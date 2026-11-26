@@ -76,6 +76,11 @@ All notable changes to fabrikant are documented here. The format follows
   rounds only since the last escalation, so resuming an escalated PR grants a fresh budget.
 - `scripts/ci-matrix-pytest.py`: pytest dying from a signal is a crash, not a red result — the entry is rerun once
   and a lasting crash exits with 75 (`transient`) instead of 1.
+- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
+  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
+  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
+  In a sandboxed step a `scripts/…` path the worktree has itself runs from the worktree; on the host the spec
+  directory's helper keeps running.
 
 ## [0.1.0] - 2026-11-25
 
