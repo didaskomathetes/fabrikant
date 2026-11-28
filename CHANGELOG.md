@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `fabrikant validate` and spec loading (server start) warn about `github_identity` on agent steps and on
+  `sandboxed: true` shell steps: the agent or step can read that token. A warning only; limit the token's
+  permissions, or do the GitHub calls in a separate shell step.
 - Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
   worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
   runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.

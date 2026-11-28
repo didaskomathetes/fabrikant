@@ -30,7 +30,7 @@ from .runmodel import FAILED_RUN_STATUSES, RunStatus
 from .runs import STEP_MARKS, claim_run, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
-from .specs import collect_projects, load_projects
+from .specs import collect_projects, identity_warnings, load_projects
 
 # Exit codes of `golden` / `eval`: a real regression must be distinguishable from infrastructure errors.
 EXIT_OK = 0
@@ -83,6 +83,8 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
+            for warning in identity_warnings(spec):
+                print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
     sys.exit(0 if ok else 1)
