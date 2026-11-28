@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
+  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
+  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
+  In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself runs from the worktree;
+  on the host, and whenever the step has a token, the spec directory's helper keeps running. Repo code run by a step
+  with `github_identity` can read that token.
+- The agent sandbox image builds on arm64 too (per-architecture OpenCode binary and checksum).
 - Loop option `exclusive_group`: loops of the same group never run at the same time for the same issue/PR (e.g. a
   review loop and a fix loop on one PR). A trigger run blocked this way is dropped like one over `max_parallel`
   (with `reconcile` it fires again on the next poll); queued manual runs and resumes wait. A run paused for
