@@ -1,6 +1,7 @@
 # ADR 0028: Worktree pro Run statt Projekt-Lock
 
 **Status:** Akzeptiert (2026-10-20, Merge #238; vorgeschlagen 2026-10-20; geändert 2026-10-23: Worktree-Lease statt Single-Process-Garantie, #237/PR #328)
+**Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Ersetzt:** den Projekt-Lock (`runs.project_lock`, Referenz im Issue: ADR 0001 §4).
 **Ändert:** ADR 0015 (Warten auf den Projekt-Lock wird zum Warten auf einen Run-Slot) und
 ADR 0020 (`worktree: false`-Loops belegen keinen Slot statt eines eigenen Locks).
@@ -109,3 +110,20 @@ würden sich dort überlappen (Git-Index, Dateien). Daher gilt für diese Specs 
 Homelab-Betrieb). Bei container-basierten Runs (Sandbox pro Run mit eigenem Checkout,
 vgl. #20) löst es sich auf; der Sync-back von Änderungen für repo-less Specs bleibt dort
 offen.
+
+## Amendment 2026-11-28: `exclusive_group`
+
+Loops of a project that name the same `exclusive_group` never run at the same time for the same
+issue/PR (for example review and reply on one PR).
+
+- The reference is the issue/PR the run started with, recorded on the run. Runs without a reference
+  (cron) are not grouped; `issue_number` and `pr_number` are different references.
+- A run paused for approval keeps holding its reference for the whole group until it is decided. Trigger
+  runs blocked this way are dropped; queued runs and resumes wait and re-check the run store, without
+  holding back trigger runs of the project while they wait.
+- If two group-mates are paused on the same reference, the older run (by run id, which starts with the
+  timestamp) resumes first.
+- The run store is read outside the claim lock; the lookup is repeated if a run released its claim
+  meanwhile. A queued run retries an unreadable store with backoff and fails after a fixed number of
+  attempts.
+- Like slots and dedup, the guarantee holds only within one fabrikant process.
