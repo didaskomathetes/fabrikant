@@ -6,7 +6,8 @@ SQL backend. Run logs (``runs/<project>/<id>.log``) remain files."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TypedDict
 
@@ -137,6 +138,12 @@ def dedupe_key(variables: dict | None) -> str:
     return ""
 
 
+def claim_item(variables: Mapping | None) -> str:
+    """Issue/PR reference a run is claimed under: the one recorded at its start (:data:`CLAIM_KEY_VAR`),
+    else derived from its vars (also for runs that started without a reference and got one later)."""
+    return (variables or {}).get(CLAIM_KEY_VAR) or dedupe_key(dict(variables or {}))
+
+
 def mark_priority_waiter(scope: str, delta: int) -> None:
     """Count priority waiters of a scope (:func:`lock_key`) (+1 when queueing, -1 on abort)."""
     with _slots_cond:
@@ -149,39 +156,67 @@ def mark_priority_waiter(scope: str, delta: int) -> None:
 
 
 def paused_dedupe_keys(
-    project: str, loop: str, exclude_run_id: str | None = None, *, also: Iterable[str] = ()
+    project: str,
+    loop: str,
+    exclude_run_id: str | None = None,
+    *,
+    also: Iterable[str] = (),
+    skip: Callable[[dict], bool] | None = None,
 ) -> set[str]:
     """Issue/PR references (:func:`dedupe_key`) of paused `needs_approval` runs of loop `loop`
     (and of the loops in `also`, e.g. the other members of its `exclusive_group`).
 
     `exclude_run_id` leaves out the run that is being resumed itself —
-    its own record would otherwise block the resume."""
+    its own record would otherwise block the resume. `skip` leaves out further records."""
     loops = {loop, *also}
     keys: set[str] = set()
     for r in STORE.load_records(project, RunStatus.NEEDS_APPROVAL):
-        if r.get("id") == exclude_run_id or r.get("loop") not in loops:
+        if r.get("id") == exclude_run_id or r.get("loop") not in loops or (skip and skip(r)):
             continue
         vars_ = r.get("vars")
         variables = vars_ if isinstance(vars_, dict) else {}
-        key = variables.get(CLAIM_KEY_VAR, dedupe_key(variables))
+        key = claim_item(variables)
         if key:
             keys.add(key)
     return keys
 
 
-def _paused_conflict(project: str, loops: list[str], item: str, exclude_run_id: str | None) -> bool:
-    """Check the relevant paused runs while the claim condition is held."""
-    return bool(item and loops and item in paused_dedupe_keys(project, loops[0], exclude_run_id, also=loops[1:]))
+def _paused_conflict(project: str, loop: str, loops: list[str], item: str, exclude_run_id: str | None) -> bool:
+    """Is `item` held by a paused run of `loops`? Call while the claim condition is held.
+
+    A resume (`exclude_run_id`) of loop `loop` ignores group-mates that started after it: two paused
+    group-mates on one issue/PR would otherwise wait for each other forever once both are approved.
+    Run ids start with their timestamp, so the older run goes first."""
+    if not item or not loops:
+        return False
+
+    def is_younger_mate(record: dict) -> bool:
+        return bool(exclude_run_id) and record.get("loop") != loop and str(record.get("id")) > str(exclude_run_id)
+
+    return item in paused_dedupe_keys(project, loops[0], exclude_run_id, also=loops[1:], skip=is_younger_mate)
 
 
 def _wait_for_paused_decision(scope: str) -> None:
     """Yield priority while waiting for an approval decision, which may come from another process."""
+    # No notify here: no waiter depends on the count, and waiters waking each other would spin the CPU.
     _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
-    _slots_cond.notify_all()
     try:
         _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
     finally:
         _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+
+
+def _read_resumed(run_id: str, project: str, retry: bool) -> dict | None:
+    """Record of the run being resumed. `retry` (blocking claim in a worker thread): a store error must
+    not kill the thread and strand the queued run, so it is logged and the read repeated."""
+    while True:
+        try:
+            return STORE.get_record(run_id, project)
+        except Exception as e:  # noqa: BLE001 — any backend error; the claim has to survive it
+            if not retry:
+                raise
+            print(t("runs.claim_store_error", project=project, e=e))
+            time.sleep(config.PAUSED_GROUP_RECHECK_SECONDS)
 
 
 def claim_run(
@@ -212,9 +247,8 @@ def claim_run(
     scope = lock_key(project, loop)
     needs_slot = scope == project
     limit = max_parallel_for(project) if needs_slot else 0
-    resumed = STORE.get_record(exclude_run_id, project) if exclude_run_id else None
-    resumed_vars = (resumed or {}).get("vars") or {}
-    item = resumed_vars.get(CLAIM_KEY_VAR, dedupe_key(variables))
+    resumed = _read_resumed(exclude_run_id, project, blocking) if exclude_run_id else None
+    item = ((resumed or {}).get("vars") or {}).get(CLAIM_KEY_VAR) or claim_item(variables)
     key = (project, loop, item)
     groups = exclusive_groups(project) if key[2] else {}
     # Paused runs release their claim but keep occupying the reference — for their own loop and for
@@ -237,7 +271,14 @@ def claim_run(
                 )
                 if free and (blocking or not _priority_waiters.get(scope)):
                     checked = mates if blocking else [loop, *mates]
-                    if not _paused_conflict(project, checked, key[2], exclude_run_id):
+                    try:
+                        conflict = _paused_conflict(project, loop, checked, key[2], exclude_run_id)
+                    except Exception as e:  # noqa: BLE001 — a queued run must outlive a store error
+                        if not blocking:
+                            raise
+                        print(t("runs.claim_store_error", project=project, e=e))
+                        conflict = True  # unknown → keep waiting, check again
+                    if not conflict:
                         break
                     if not blocking:
                         return None

@@ -665,3 +665,80 @@ def test_queued_resume_is_not_blocked_by_its_own_record(limit, monkeypatch):
     same = runs.claim_run("pausegrr", "review", {"pr_number": 5}, blocking=True)
     assert same is not None
     same.release()
+
+
+def _waiter(project: str, loop: str, variables: dict, got: list, **kwargs) -> threading.Thread:
+    thread = threading.Thread(
+        target=lambda: got.append(runs.claim_run(project, loop, variables, blocking=True, **kwargs)), daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def test_two_paused_group_waiters_do_not_wake_each_other(limit, monkeypatch):
+    _group_spec(monkeypatch, "nospin")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.2)
+    limit["n"] = 5
+    reads = []
+    original = runs.paused_dedupe_keys
+    monkeypatch.setattr(runs, "paused_dedupe_keys", lambda *a, **k: reads.append(1) or original(*a, **k))
+    _paused("nospin", "review", {"pr_number": 5}, run_id="r1")
+    _paused("nospin", "review", {"pr_number": 6}, run_id="r2")
+    got: list = []
+    waiters = [_waiter("nospin", "reply", {"pr_number": n}, got) for n in (5, 6)]
+    waiters[0].join(0.5)
+    assert len(reads) < 12  # a few periodic rechecks, not a busy loop
+    _paused("nospin", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    _paused("nospin", "review", {"pr_number": 6}, run_id="r2", status="rejected")
+    for w in waiters:
+        w.join(5)
+    assert len(got) == 2
+    for claim in got:
+        claim.release()
+
+
+def test_two_paused_group_mates_resume_oldest_first(limit, monkeypatch):
+    _group_spec(monkeypatch, "twopaused")
+    limit["n"] = 5
+    _paused("twopaused", "review", {"pr_number": 5}, run_id="r1")
+    _paused("twopaused", "reply", {"pr_number": 5}, run_id="r2")
+    assert runs.claim_run("twopaused", "reply", {"pr_number": 5}, exclude_run_id="r2") is None
+    older = runs.claim_run("twopaused", "review", {"pr_number": 5}, exclude_run_id="r1")
+    assert older is not None
+    older.release()
+
+
+@pytest.mark.parametrize("failing", ["get_record", "load_records"])
+def test_blocking_claim_survives_store_errors(limit, monkeypatch, failing):
+    _group_spec(monkeypatch, "storeerr")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.01)
+    store = runs.STORE
+    calls = []
+
+    class FlakyStore:
+        """Wraps the shared store; patching its attributes would leak into later tests."""
+
+        def __getattr__(self, name):
+            original = getattr(store, name)
+            if name != failing:
+                return original
+
+            def flaky(*args, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise OSError("store down")
+                return original(*args, **kwargs)
+
+            return flaky
+
+    monkeypatch.setattr(runs, "STORE", FlakyStore())
+    got: list = []
+    _waiter("storeerr", "reply", {"pr_number": 5}, got, exclude_run_id="r9").join(5)
+    assert len(calls) >= 2 and got and got[0] is not None
+    got[0].release()
+
+
+def test_reference_set_after_start_still_holds_the_pr(limit, monkeypatch):
+    _group_spec(monkeypatch, "latekey")
+    _paused("latekey", "reply", {runs.CLAIM_KEY_VAR: "", "pr_number": 5}, run_id="r1")
+    assert runs.claim_run("latekey", "review", {"pr_number": 5}) is None

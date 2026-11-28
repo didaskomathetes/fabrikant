@@ -161,3 +161,19 @@ def test_golden_show_unknown_name_is_clean_error(monkeypatch, capsys):
     assert _exit_code(cli.cmd_golden, _Args(golden_cmd="show", name="unknown")) == cli.EXIT_ERROR
     out = capsys.readouterr().out
     assert "unknown" in out and "KeyError" not in out
+
+
+def test_replay_and_eval_claim_with_the_original_issue_or_pr(monkeypatch):
+    """Review point PR #20: claiming without vars bypassed dedup and `exclusive_group`."""
+    from fabrikant import cli
+
+    seen = []
+    monkeypatch.setattr(cli, "claim_run", lambda p, lp, variables: seen.append(variables))
+    monkeypatch.setattr(cli, "get_run", lambda *_a: {"project": "p", "loop": "l", "vars": {"pr_number": 5}})
+    monkeypatch.setattr(cli, "get_golden", lambda *_a: {"loop": "l", "baseline_run": "r1"})
+    monkeypatch.setattr(cli.pause, "manual_block_reason", lambda *_a: None)
+    for argv in (["replay", "r1", "--yes"], ["eval", "p", "l", "--yes"]):
+        monkeypatch.setattr("sys.argv", ["fabrikant", *argv])
+        with pytest.raises(SystemExit):  # claim refused (the stub returns None)
+            cli.main()
+    assert seen == [{"pr_number": 5}, {"pr_number": 5}]

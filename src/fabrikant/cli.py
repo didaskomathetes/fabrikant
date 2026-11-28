@@ -212,7 +212,7 @@ def cmd_replay(args):
     if not _confirm_replay(args):
         print(t("cli.replay.aborted"))
         sys.exit(1)
-    claim = claim_run(project, loop, None)
+    claim = claim_run(project, loop, orig.get("vars"))  # same issue/PR → dedup + exclusive_group
     if claim is None:
         print(t("cli.replay.busy", project=project, loop=loop))
         sys.exit(1)
@@ -326,7 +326,8 @@ def cmd_eval(args):
     if not _confirm_eval(args):
         print("Aborted.")
         sys.exit(EXIT_ERROR)
-    claim = claim_run(project, loop, None)
+    baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
+    claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
         print(f"⚠ {project}: parallel run limit reached or {loop} is already running.")
         sys.exit(EXIT_ERROR)
