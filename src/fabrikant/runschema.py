@@ -1,7 +1,7 @@
 """Relational schema of the SQL run store (ADR 0034 no. 4) — SQLAlchemy Core, no ORM.
 
-Strictly relational, no JSON columns in the core: runs, steps, usage, review results (+ findings),
-verify checks, approvals (+ permissions), run variables (key/value with type) and the session log
+Strictly relational, no JSON columns in the core: runs, steps, usage, review results (+ findings and
+acceptance criteria), verify checks, approvals (+ permissions), run variables (key/value with type) and the session log
 (events, artifacts, checkpoints; ADR 0002). Status columns are restricted via ``CHECK`` to the enum values
 from :mod:`fabrikant.runmodel`, child tables hang off the run via foreign key (``ON DELETE
 CASCADE``).
@@ -32,7 +32,7 @@ from sqlalchemy import (
     Text,
 )
 
-from .runmodel import ApprovalReason, ApprovalStatus, FailureKind, RunStatus, StepStatus
+from .runmodel import AcceptanceStatus, ApprovalReason, ApprovalStatus, FailureKind, RunStatus, StepStatus
 
 # Naming convention: stable constraint names (Alembic migrations, error messages in tests).
 NAMING_CONVENTION = {
@@ -196,6 +196,21 @@ review_findings = Table(
     ),
 )
 
+review_acceptance = Table(
+    "review_acceptance",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("step_idx", Integer, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("criterion", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("evidence", Text),
+    CheckConstraint(in_enum("status", AcceptanceStatus), name="status"),
+    ForeignKeyConstraint(
+        ["run_id", "step_idx"], ["review_results.run_id", "review_results.step_idx"], ondelete="CASCADE"
+    ),
+)
+
 verify_checks = Table(
     "verify_checks",
     metadata,
@@ -294,6 +309,7 @@ RECORD_CHILD_TABLES = (
     step_usage,
     review_results,
     review_findings,
+    review_acceptance,
     verify_checks,
     approvals,
     approval_permissions,

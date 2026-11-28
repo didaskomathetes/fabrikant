@@ -312,6 +312,10 @@ class _Run:
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
 
 
+# Fields of a step result that are copied into the step's run-record entry (tracing building
+# blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
+STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
+
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
 # Step status for steps behind a `done` step (run ended successfully early).
@@ -666,9 +670,8 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             approval = approval.merged(res.get("approval"))
             _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
             return "waiting"
-        # Structured additional data from step results into the run record
-        # (tracing building blocks, e.g. LLM usage for cost exporters).
-        for extra in ("usage", "verify", "review", "verdict"):
+        # Structured additional data from step results into the run record.
+        for extra in STEP_RESULT_FIELDS:
             if extra in res:
                 step_record[extra] = res[extra]
         ok = res.get("ok", True)
@@ -779,6 +782,21 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     if paused is None:
         record["status"] = "pass"
     return paused
+
+
+def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
+    """The final record could not be written: end the run as ``error`` instead of leaving it ``running``.
+
+    Only the error fields go onto the last stored state, so whatever made the record unwritable is
+    left out. Needs a human (``environment``). Best effort: if the store is unusable altogether, the
+    reaper ends the run later."""
+    error = _t("engine.run_record_not_written", e=cause)
+    failure = Failure(FailureKind.ENVIRONMENT)
+    rn.record.update(status=RunStatus.ERROR.value, error=error, **failure.fields())
+    try:
+        STORE.abort(rn.project, rn.run_id, error=error, failure=failure)
+    except RunStoreError as e:
+        rn.emit(_t("engine.run_record_not_written", e=e))
 
 
 def _classify_run(rn: _Run) -> None:
@@ -950,8 +968,9 @@ def _run_loop(
         emit(f"■ {str(current['status']).upper()} — {loop_name}")
         return current
     except RunStoreError as e:
-        # Corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
+        # Unwritable record / corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
         emit(_t("engine.run_record_not_written", e=e))
+        _abort_unwritten(rn, e)
     log.finish(record["status"], **session_totals(run_id))
     # Update the retry chain (ADR 0036): the state controls alert damping
     # (run_failed is suppressed while the chain is pending; run_exhausted
