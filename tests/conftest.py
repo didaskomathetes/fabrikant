@@ -7,7 +7,10 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from fabrikant import config, connections, procs, sessionlog
+# Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
+os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
+
+from fabrikant import agentenv, config, connections, procs, sessionlog
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -15,6 +18,16 @@ from fabrikant.server import FabrikantHandler
 # Env-Präfixe echter externer Backends (LLM-Provider, Agent-Server), die config
 # lokal aus fabrikant.env lädt — in CI gibt es sie nicht.
 EXTERNAL_BACKEND_ENV_PREFIXES = ("FABRIKANT_LLM_", "FABRIKANT_AGENT_")
+
+# Auth- und Sandbox-Variablen, die auch aus der Shell des Entwicklers kommen können.
+AMBIENT_ENV_VARS = (
+    *agentenv.CLAUDE_AUTH_VARS,
+    *agentenv.CODEX_AUTH_VARS,
+    *agentenv.COPILOT_AUTH_VARS,
+    agentenv.EXTRA_ALLOWLIST_VAR,
+    "FABRIKANT_SANDBOX",
+    "FABRIKANT_REVIEWER_LOGIN",
+)
 
 # serve_forever() prüft das Shutdown-Flag nur alle poll_interval Sekunden; der
 # Default (0.5 s) kostete jeden HTTP-Test eine halbe Sekunde im Teardown.
@@ -57,7 +70,8 @@ def _no_real_backends(monkeypatch):
     fabrikant.env geladen) entfernen, damit lokale Läufe wie CI ohne Backends laufen. Sonst
     passieren Tests lokal nur, weil ein echtes Modell/ein echter Server antwortet — und
     schlagen in CI fehl. Tests, die ein Backend brauchen, setzen es per monkeypatch.setenv."""
-    for key in [k for k in os.environ if k.startswith(EXTERNAL_BACKEND_ENV_PREFIXES)]:
+    ambient = [k for k in os.environ if k.startswith(EXTERNAL_BACKEND_ENV_PREFIXES) or k in AMBIENT_ENV_VARS]
+    for key in ambient:
         monkeypatch.delenv(key)
     llm_registry.reset_cache()
     yield
