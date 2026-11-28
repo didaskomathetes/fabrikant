@@ -328,10 +328,10 @@ def cmd_eval(args):
         sys.exit(EXIT_ERROR)
     baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
     if baseline is None:
-        print("⚠ eval: baseline run not readable, claiming without its issue/PR (no dedup/exclusive_group for it)")
+        print(t("cli.eval_baseline_unreadable"))
     claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
-        print(f"⚠ {project}: parallel run limit reached or {loop} is already running.")
+        print(t("cli.run_limit", project=project, loop=loop))
         sys.exit(EXIT_ERROR)
     try:
         golden, baseline, record, diffs = run_eval(project, loop, name, actor=_cli_actor(), held_scope=claim.scope)

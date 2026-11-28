@@ -6,6 +6,7 @@ import pytest
 
 from fabrikant import cli
 from fabrikant.golden import GoldenError
+from fabrikant.i18n import t
 from fabrikant.replay import ReplayError
 
 
@@ -186,4 +187,4 @@ def test_eval_warns_when_the_baseline_cannot_be_read(monkeypatch, capsys):
     monkeypatch.setattr(cli, "get_golden", lambda *_a: _GOLDEN)
     monkeypatch.setattr(cli.pause, "manual_block_reason", lambda *_a: None)
     assert _exit_code(cli.cmd_eval, _Args()) == cli.EXIT_ERROR
-    assert "baseline run not readable" in capsys.readouterr().out
+    assert t("cli.eval_baseline_unreadable") in capsys.readouterr().out

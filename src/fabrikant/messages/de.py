@@ -58,6 +58,7 @@ MESSAGES: dict[str, str] = {
     "cli.unknown_spec_key": "  ⚠ {name}: unbekannter Spec-Schlüssel {key} (wird ignoriert)",
     "cli.registered": "✔ registriert: {spec}",
     "cli.var_format": "Fehler: --var erwartet K=V, ist '{kv}'",
+    "cli.eval_baseline_unreadable": "⚠ eval: Baseline-Run nicht lesbar, Start ohne dessen Issue/PR (kein Dedup/exclusive_group dafür)",
     "cli.run_limit": "⚠ {project}: Limit paralleler Runs erreicht, {loop} läuft bereits oder ein Loop derselben exclusive_group läuft für dieses Issue/diesen PR.",
     "cli.run_limit_resume": "⚠ {project}: Limit paralleler Runs erreicht, {loop} läuft bereits oder wartet auf Freigabe, oder ein Loop derselben exclusive_group läuft für dieses Issue/diesen PR.",
     "cli.run_not_found_short": "✖ Run {run_id} nicht gefunden",
