@@ -304,6 +304,10 @@ HUMAN_GATE_KEYWORDS = [
 # Parallel runs per project (ADR 0028); overridable via `max_parallel` in the spec.
 DEFAULT_MAX_PARALLEL = 3
 PAUSED_GROUP_RECHECK_SECONDS = 5.0  # approval decisions can arrive from another process
+# A queued run retries an unreadable run store with doubling waits, then gives up.
+CLAIM_STORE_RETRY_SECONDS = 5.0
+CLAIM_STORE_RETRY_MAX_SECONDS = 60.0
+CLAIM_STORE_MAX_ATTEMPTS = 10
 DEFAULT_WORKERS = 4  # Worker pool size for trigger runs, overridable via FABRIKANT_WORKERS
 
 

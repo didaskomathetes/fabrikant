@@ -206,7 +206,7 @@ def test_validate_loop_exclusive_group(tmp_path):
             specs._validate_spec(s)
         # Reported exactly once (schema: type, semantic check: empty), not by both.
         assert sum("exclusive_group" in line for line in str(exc.value).splitlines()[1:]) == 1, str(exc.value)
-        assert needle in str(exc.value)
+        assert needle in str(exc.value)  # German: conftest forces `de`
 
 
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])

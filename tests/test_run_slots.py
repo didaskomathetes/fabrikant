@@ -712,6 +712,7 @@ def test_two_paused_group_mates_resume_oldest_first(limit, monkeypatch):
 def test_blocking_claim_survives_store_errors(limit, monkeypatch, failing):
     _group_spec(monkeypatch, "storeerr")
     monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.01)
     store = runs.STORE
     calls = []
 
@@ -742,3 +743,79 @@ def test_reference_set_after_start_still_holds_the_pr(limit, monkeypatch):
     _group_spec(monkeypatch, "latekey")
     _paused("latekey", "reply", {runs.CLAIM_KEY_VAR: "", "pr_number": 5}, run_id="r1")
     assert runs.claim_run("latekey", "review", {"pr_number": 5}) is None
+
+
+def test_queued_worker_gives_up_on_a_permanently_broken_store(limit, monkeypatch):
+    _group_spec(monkeypatch, "deadstore")
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(config, "CLAIM_STORE_MAX_ATTEMPTS", 3)
+    calls, gave_up = [], threading.Event()
+
+    def broken(*_args, **_kwargs):
+        calls.append(1)
+        raise OSError("store gone")
+
+    held = runs.claim_run("deadstore", "reply", {"pr_number": 5})
+    assert held is not None
+    monkeypatch.setattr(runs, "paused_dedupe_keys", broken)
+    got: list = []
+
+    def wait_for_claim() -> None:
+        try:
+            runs.claim_run("deadstore", "review", {"pr_number": 6}, blocking=True)
+        except OSError as e:
+            got.append(e)
+            gave_up.set()
+
+    threading.Thread(target=wait_for_claim, daemon=True).start()
+    assert gave_up.wait(5)
+    assert len(calls) == 3 and got and not runs.has_priority_waiter(runs.lock_key("deadstore", "review"))
+    held.release()
+
+
+def test_store_is_read_outside_the_claim_lock(limit, monkeypatch):
+    """A slow store must not stall releases and claims of other items."""
+    _group_spec(monkeypatch, "slowstore")
+    limit["n"] = 5
+    entered, finish = threading.Event(), threading.Event()
+
+    def slow(*_args, **_kwargs):
+        if not entered.is_set():  # only the first lookup hangs
+            entered.set()
+            assert finish.wait(5)
+        return set()
+
+    monkeypatch.setattr(runs, "paused_dedupe_keys", slow)
+    got: list = []
+    first = threading.Thread(target=lambda: got.append(runs.claim_run("slowstore", "review", {"pr_number": 5})))
+    first.start()
+    assert entered.wait(5)
+    other = runs.claim_run("slowstore", "other", {"pr_number": 9})  # granted while the first lookup still hangs
+    assert other is not None
+    other.release()
+    finish.set()
+    first.join(5)
+    assert got and got[0] is not None
+    got[0].release()
+
+
+def test_priority_worker_reports_a_claim_that_gave_up(limit, monkeypatch):
+    failed = threading.Event()
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)  # the worker re-raises
+    real = engine.claim_run
+
+    def claim(*args, **kwargs):
+        if kwargs.get("blocking"):
+            raise OSError("store gone")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "claim_run", claim)
+    limit["n"] = 1
+    held = real("gaveup", "other", {"pr_number": 9})
+    assert held is not None
+    assert engine.spawn_priority_worker(
+        "gaveup", "develop", {"pr_number": 5}, work=lambda _c: None, on_start_error=failed.set
+    )
+    assert failed.wait(5)
+    runs.mark_priority_waiter(runs.lock_key("gaveup", "develop"), -1)  # the stubbed claim never took it back
+    held.release()
