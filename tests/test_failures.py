@@ -251,6 +251,11 @@ def test_git_output(stderr, kind):
         ("Error: 429 Too Many Requests", K.TRANSIENT),
         ("API Error: 500 Internal error", K.TRANSIENT),
         ('API Error: 401 {"type":"error"}', K.ENVIRONMENT),
+        # Real: claude_code with a revoked or invalid login
+        ("Failed to authenticate: OAuth token revoked. Please log in again...", K.ENVIRONMENT),
+        ("Failed to authenticate. API Error: 401 Invalid bearer token", K.ENVIRONMENT),
+        ("OAuth token has expired. Please run /login", K.ENVIRONMENT),
+        ("Added a test for the OAuth token refresh", K.UNKNOWN),
         # Zahlen ohne HTTP-Kontext (z. B. im Agent-Ergebnis von claude_code) sind kein Status-Code
         ("Fixed 401 lint findings in 502 files", K.UNKNOWN),
         ("You exceeded your current quota: insufficient_quota", K.ENVIRONMENT),

@@ -50,6 +50,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A `claude_code` step whose login is dead (`OAuth token revoked` or `expired`) fails as `environment` instead of
+  `unknown`.
 - Network blips (DNS, dropped connections) no longer fail a run whose work is done: GitHub/GitLab API calls and
   `git fetch`/`push`/`pull` retry transient errors with growing waits (about 2 minutes) before the step fails as
   `transient` ([run retry](docs/runs.md#run-retry-adr-0036)). A write POST (new issue, comment, GraphQL mutation) is

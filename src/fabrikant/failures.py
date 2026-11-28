@@ -216,6 +216,8 @@ _AGENT_SELF_RESETTING = re.compile(
     re.IGNORECASE,
 )
 _AGENT_ENVIRONMENT = re.compile(
+    # A dead OAuth login ("OAuth token revoked. Please log in again") carries no status code.
+    r"oauth token (?:has |was )?(?:been )?(?:revoked|expired)|"
     r"insufficient_quota|check your (?:plan and )?billing|billing (?:details|issue|error|problem)"
     r"|credit balance is too low|payment required|quota exceeded|usage limit reached"
     r"|hit your usage limit|usage_limit_reached|credits_depleted"
