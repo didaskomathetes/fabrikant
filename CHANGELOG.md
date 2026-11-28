@@ -6,6 +6,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-28
+
 ### Added
 
 - `fabrikant validate` and spec loading (server start) warn about `github_identity` on agent steps and on
@@ -117,5 +119,6 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.0
 [0.1.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.1.0
