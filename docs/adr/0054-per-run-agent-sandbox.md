@@ -4,6 +4,7 @@
 offen sind das Sandbox-Image und die Host-Ausführung von Repo-Code (s. „Offene Punkte“).
 Ursprünglich unter der Nummer 0052 vorgeschlagen; umnummeriert, weil die Nummer an „Benannte Verbindungen“ (PR #508) ging.
 Am 2026-11-06 überarbeitet: Austausch über git-Bundles statt Worktree-Mount.
+Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the container.
 **Betrifft:** Security (Code-Ausführung, OWASP ASI05), One-Shot-CLI-Backends, Deployment.
 **Issue:** #520 (ersetzt/verfeinert #20 „Worker Service + Per-Run Sandbox").
 
@@ -120,3 +121,11 @@ Mit `FABRIKANT_SANDBOX=1` hüllt `OneShotCliBackend.send_prompt` den Agent-Befeh
 - **Caches:** ein Cache-Volume pro Projekt (nicht das Host-Home) gegen kalte Caches.
 - **Mehrere Agent-Steps pro Run** (z. B. `pr-reply`): funktionieren (jeder Step klont den
   aktuellen Worktree-Stand), kosten aber pro Step einen Austausch.
+
+## Amendment 2026-11-28: packaged helper scripts
+
+fabrikant's helper scripts ship inside the package (`fabrikant/scripts/`, variable
+`{fabrikant_scripts}`). That directory is mounted read-only at the same path into the agent container,
+so prompts and commands that call a helper work there with an installed wheel as well as in a checkout.
+This is a second exception, besides the git exchange, to "the container does not see the host". It
+holds only code that ships with fabrikant: no configuration, state or secrets.
