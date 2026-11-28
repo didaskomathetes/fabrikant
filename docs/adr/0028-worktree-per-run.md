@@ -1,6 +1,6 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20, merge #238; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee, #237/PR #328)
+**Status:** Accepted (2026-10-20, merge #238; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee, #237/PR #328; amended 2026-11-28: corrections to match the implementation)
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
@@ -127,3 +127,28 @@ issue/PR (for example review and reply on one PR).
   meanwhile. A queued run retries an unreadable store with backoff and fails after a fixed number of
   attempts.
 - Like slots and dedup, the guarantee holds only within one fabrikant process.
+
+## Amendment 2026-11-28: corrections to match the implementation
+
+- **Dedup and paused runs** (replaces "a paused `needs_approval` run does not count as active"): a paused run
+  holds no slot and no in-memory claim, but a trigger run for the same loop and issue/PR is refused while it is
+  paused (ADR 0043). Queued runs and resumes ignore paused runs of their own loop. The check against running
+  runs is in-memory; paused runs are read from the run store.
+- **Waiting:** manual runs from the UI, API, chat and MCP, and their approved resumes, wait for a slot. CLI
+  `run`, `approve`, `replay` and `eval` do not wait; they exit if no claim can be granted.
+- **Agent state on resume:** the worktree is not re-seeded. It keeps its files, and changes are merged against
+  the snapshot taken at the first start. A change made before a pause can overwrite a newer value written by
+  another run during the pause.
+- **Worker pool:** `FABRIKANT_WORKERS` limits pool work (trigger runs, scheduled retries) only; priority runs
+  use their own threads.
+- **Lease locking:** writing, renewing, releasing and the cleanup claim run under `gitops.lease_lock`. The final
+  removal of an unchanged lease in `remove_worktree` does not.
+- **`repo_lock` duration:** it can be held longer than ~600 s, because `git fetch` retries transient errors. The
+  lease timeout does not depend on it.
+- **Lease storage:** leases remain files; the SQL run store (ADR 0034) does not replace them.
+- **Issue references:** the issue and PR numbers in the text above (except in the `exclusive_group` amendment)
+  refer to the tracker used before the repository was imported, not to this repository. Cross-process slots and
+  dedup (cited as #280) are not covered by this ADR.
+- **Sandbox:** the per-run agent sandbox (ADR 0054) works on its own clone and applies the result to the host
+  worktree. Specs without `repo:` remain fixed at `max_parallel: 1`.
+
