@@ -161,5 +161,5 @@ the key can no longer be accepted and silently ignored.
 
 - **Token exposure:** with `github_identity`, repo code run by the step (build files, tests, scripts that
   exist only in the worktree) can read that role's token inside the container. The egress allowlist
-  (ADR 0051) is the only barrier. Steps that run untrusted code should have no identity, or a
-  least-privilege token.
+  (ADR 0051) does not protect the token, because GitHub is always reachable. Steps that run untrusted
+  code should have no identity, or a least-privilege token.
