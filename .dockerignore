@@ -7,7 +7,12 @@
 runs
 state
 sessionlog.db*
-fabrikant.env
+# env files and their backup/editor copies hold secrets; the examples ship with the package (COPY src)
+**/fabrikant.env*
+**/.fabrikant.env*
+**/fabrik.env*
+**/.fabrik.env*
+!**/fabrikant.env.example
 .coverage
 tests
 docs

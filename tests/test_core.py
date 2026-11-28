@@ -1,13 +1,14 @@
 """Core: now_id, list_runs, gate logic (run_loop), spec loading, HTTP auth."""
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import fabrikant
-from fabrikant import specs
+from fabrikant import config, specs
 
 
 # ---------------------------------------------------------------- now_id
@@ -130,7 +131,7 @@ def test_all_pass(runs_dir, projects_dir):
 
 
 def test_ctx_exposes_fabrikant_home(runs_dir, projects_dir):
-    """{fabrikant_home}: Prompts fremder Projekte finden fabriks Helfer-Scripts."""
+    """{fabrikant_home}: Prompts fremder Projekte finden fabrikants Helfer-Scripts."""
     e = _write_spec(projects_dir, "tctx_home", [{"name": "s1", "cmd": "echo {fabrikant_home}"}])
     rec = fabrikant.run_loop(e, "t")
     assert rec["steps"][0]["summary"] == str(fabrikant.config.FABRIKANT_HOME)
@@ -309,3 +310,14 @@ def test_static_sends_no_cache_header():
     assert sent["code"] == 200
     assert headers.get("Cache-Control") == "no-cache"
     assert headers.get("Content-Type") == "text/javascript"
+
+
+def test_env_file_is_skipped_when_opted_out(tmp_path, monkeypatch):
+    env_file = tmp_path / config.ENV_FILE_NAME
+    env_file.write_text("FABRIKANT_TEST_MARKER=loaded\n")
+    monkeypatch.delenv("FABRIKANT_TEST_MARKER", raising=False)
+    config._load_env_file(env_file)  # conftest sets the opt-out
+    assert "FABRIKANT_TEST_MARKER" not in os.environ
+    monkeypatch.delenv(config.NO_ENV_FILE_VAR)
+    config._load_env_file(env_file)
+    assert os.environ.pop("FABRIKANT_TEST_MARKER") == "loaded"
