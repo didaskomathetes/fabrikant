@@ -479,7 +479,9 @@ def test_fabrikant_data_from_env_file(tmp_path):
     """FABRIKANT_DATA aus fabrikant.env wirkt auf die Pfad-Konstanten (Env-File vor den Konstanten geladen)."""
     home, data = tmp_path / "home", tmp_path / "data"
     _write(home / "fabrikant.env", f"FABRIKANT_DATA={data}\n")
-    env = {k: v for k, v in os.environ.items() if k != "FABRIKANT_DATA"} | {"FABRIKANT_HOME": str(home)}
+    # Drop the suite-wide opt-out: this test is about loading an env file.
+    skipped = ("FABRIKANT_DATA", config.NO_ENV_FILE_VAR)
+    env = {k: v for k, v in os.environ.items() if k not in skipped} | {"FABRIKANT_HOME": str(home)}
     out = subprocess.run(
         [sys.executable, "-c", "from fabrikant import config; print(config.PROJECTS_DIR)"],
         env=env,

@@ -1,9 +1,11 @@
 """Guards für den CI-Workflow (docs/ci.md): keine Secret-/state-Leaks."""
 
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +59,26 @@ def test_perf_tests_run_serially():
 
 def test_state_and_token_gitignored():
     assert "state/" in (ROOT / ".gitignore").read_text().split()
+
+
+@pytest.mark.parametrize(
+    ("path", "ignored"),
+    [
+        ("fabrikant.env", True),
+        ("fabrikant.env.bak", True),
+        ("fabrikant.env~", True),
+        (".fabrikant.env.swp", True),
+        ("deploy/fabrikant.env.old", True),
+        ("fabrik.env.bak", True),
+        ("fabrikant.env.example", False),
+        ("src/fabrikant/examples/fabrikant.env.example", False),
+    ],
+)
+def test_env_file_copies_gitignored(path, ignored):
+    """Backup/editor copies of the env file hold the same secrets; the examples stay committable."""
+    # --no-index: judge the rules alone, tracked files would otherwise never count as ignored.
+    result = subprocess.run(["git", "check-ignore", "--quiet", "--no-index", path], cwd=ROOT, check=False)
+    assert result.returncode == (0 if ignored else 1)
 
 
 def test_workflow_at_repo_root_where_github_discovers_it():
