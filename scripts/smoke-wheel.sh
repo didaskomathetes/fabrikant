@@ -4,6 +4,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+repo="$PWD"
 work="$(mktemp -d)"
 trap 'kill "${pid:-0}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -24,32 +25,7 @@ fabrikant init . >/dev/null
 fabrikant validate projects/hello.fabrikant.yaml
 fabrikant run hello greet | grep -q "hello from fabrikant"
 # Every helper script a bundled template runs must ship in the wheel (-I: only the installed package).
-"$work/venv/bin/python" -I - <<'PY'
-import re
-import subprocess
-import sys
-
-from fabrikant import config
-
-RUNNERS = {".py": sys.executable, ".sh": "bash"}
-# scripts/ of a checkout (via {fabrikant_home} or relative) does not exist next to an installed wheel.
-CHECKOUT_REF = re.compile(r"(?:\{fabrikant_home\}/|(?<![\w./}-]))scripts/[\w-]+\.(?:py|sh)")
-referenced = set()
-for template in sorted((config.PACKAGE_DIR / "templates").glob("*.loop.yaml")):
-    lines = template.read_text(encoding="utf-8").splitlines()
-    code = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
-    if CHECKOUT_REF.search(code):
-        sys.exit(f"{template.name}: use {{fabrikant_scripts}}/..., the checkout's scripts/ is not in the wheel")
-    referenced.update(re.findall(r"\{fabrikant_scripts\}/([\w./-]+)", code))
-if not referenced:
-    sys.exit("no bundled template references {fabrikant_scripts}: this check tests nothing")
-for name in sorted(referenced):
-    script = config.SCRIPTS_DIR / name
-    if not script.is_file():
-        sys.exit(f"{name}: referenced by a bundled template but missing in the wheel ({script})")
-    subprocess.run([RUNNERS[script.suffix], str(script), "--help"], check=True, stdout=subprocess.DEVNULL)
-    print(f"helper script OK: {name}")
-PY
+"$work/venv/bin/python" -I "$repo/scripts/check-bundled-helpers.py"
 port=$((20000 + RANDOM % 10000))
 fabrikant serve --port "$port" >"$work/serve.log" 2>&1 &
 pid=$!

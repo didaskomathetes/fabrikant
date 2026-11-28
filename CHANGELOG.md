@@ -56,6 +56,8 @@ All notable changes to fabrikant are documented here. The format follows
   Docker image contained; as the step is non-gating, escalation silently never happened. The helper now ships in
   the package (`fabrikant/scripts/pr-status.py`); `scripts/pr-status.py` in a checkout is a shim for existing specs
   and prompts. The wheel smoke test runs `--help` on every script a bundled template references.
+- A `claude_code` step whose login is dead (`OAuth token revoked` or `expired`) fails as `environment` instead of
+  `unknown`.
 - Network blips (DNS, dropped connections) no longer fail a run whose work is done: GitHub/GitLab API calls and
   `git fetch`/`push`/`pull` retry transient errors with growing waits (about 2 minutes) before the step fails as
   `transient` ([run retry](docs/runs.md#run-retry-adr-0036)). A write POST (new issue, comment, GraphQL mutation) is
@@ -78,6 +80,12 @@ All notable changes to fabrikant are documented here. The format follows
   rounds only since the last escalation, so resuming an escalated PR grants a fresh budget.
 - `scripts/ci-matrix-pytest.py`: pytest dying from a signal is a crash, not a red result — the entry is rerun once
   and a lasting crash exits with 75 (`transient`) instead of 1.
+
+### Changed
+
+- The source distribution contains only what the package build needs (`src/fabrikant`, `README.md`,
+  `LICENSE` and project metadata). Docs, tests, CI and deployment files are no longer shipped; get them from
+  the repository.
 
 ## [0.1.0] - 2026-11-25
 

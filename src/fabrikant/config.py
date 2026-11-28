@@ -56,6 +56,11 @@ def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, c
 FABRIKANT_HOME = default_home(os.environ)
 
 
+# Set (to anything) to import fabrikant without the operator's `fabrikant.env`: the test suite does, so that
+# local tokens and switches (e.g. FABRIKANT_SANDBOX) cannot change test results.
+NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
+
+
 def _load_env_file(p: Path):
     """fabrikant.env: KEY=VALUE lines (os.environ wins).
 
@@ -63,7 +68,7 @@ def _load_env_file(p: Path):
     `LC_ALL=C` (container, systemd) the default encoding would be ASCII and
     non-ASCII bytes in the file would crash the import.
     """
-    if not p.is_file():
+    if os.environ.get(NO_ENV_FILE_VAR) or not p.is_file():
         return
     for line in p.read_text(encoding="utf-8").splitlines():
         line = line.strip()

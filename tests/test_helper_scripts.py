@@ -3,18 +3,18 @@ older spellings (`scripts/…`, `{fabrikant_home}/scripts/…`) keep working."""
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 
 import pytest
-from helpers import SCRIPTS_DIR
+from helpers import SCRIPTS_DIR, load_script
 
-from fabrikant import config, templates
+from fabrikant import config
 from fabrikant.spec_sources import resolve_script_paths
 
 SHIM = SCRIPTS_DIR / "pr-status.py"
 PACKAGED = config.SCRIPTS_DIR / "pr-status.py"
+CHECK = load_script("check-bundled-helpers.py", "check_bundled_helpers")
 
 
 def _run(script, *args: str) -> subprocess.CompletedProcess[str]:
@@ -28,13 +28,24 @@ def test_checkout_shim_behaves_like_the_packaged_script(args):
 
 
 def test_bundled_templates_reference_only_packaged_scripts():
-    referenced = set()
-    for path in templates.template_files().values():
-        text = path.read_text(encoding="utf-8")
-        assert "{fabrikant_home}/scripts" not in text, path.name
-        referenced.update(re.findall(r"\{fabrikant_scripts\}/([\w./-]+)", text))
+    referenced = CHECK.referenced_helpers(CHECK.bundled_templates())
     assert "pr-status.py" in referenced
     assert all((config.SCRIPTS_DIR / name).is_file() for name in referenced)
+
+
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("python3 {fabrikant_home}/scripts/pr-status.py", "checkout"),
+        ("bash scripts/helper.sh", "checkout"),
+        ("make test\n# {fabrikant_scripts}/only-in-a-comment.py", "tests nothing"),
+    ],
+)
+def test_helper_check_rejects_unshippable_templates(tmp_path, command, error):
+    template = tmp_path / f"x{config.TEMPLATE_SUFFIX}"
+    template.write_text(command, encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        CHECK.referenced_helpers([template])
 
 
 def test_relative_script_path_falls_back_to_the_packaged_script(monkeypatch, tmp_path):
