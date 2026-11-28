@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from fabrikant.agentenv import AGENT_ENV_ALLOWLIST, build_agent_env, passthrough
+from fabrikant.agentenv import (
+    AGENT_ENV_ALLOWLIST,
+    CLAUDE_AUTH_VARS,
+    CODEX_AUTH_VARS,
+    COPILOT_AUTH_VARS,
+    build_agent_env,
+    passthrough,
+)
 
 
 @pytest.fixture
@@ -66,6 +73,9 @@ def test_backends_pass_only_their_own_auth(monkeypatch):
     from fabrikant.backends.codex import CodexBackend
     from fabrikant.backends.copilot import CopilotBackend
 
+    # config loads the checkout's fabrikant.env on import: drop any auth it (or the shell) brought along.
+    for var in (*CLAUDE_AUTH_VARS, *CODEX_AUTH_VARS, *COPILOT_AUTH_VARS):
+        monkeypatch.delenv(var, raising=False)
     for var, val in (
         ("ANTHROPIC_API_KEY", "a"),
         ("OPENAI_API_KEY", "o"),
