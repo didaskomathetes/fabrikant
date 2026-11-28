@@ -54,7 +54,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import egress
@@ -659,9 +659,8 @@ def run_shell(
 
     top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
     rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
-    cfg = SandboxConfig.from_env()  # before the exchange: a config error must not leave refs/tmpdir behind
-    cfg.shell_tmp_exec = True
-    cfg.helper_files = tuple(dict.fromkeys(helper_files))
+    # Read before the exchange: a config error must not leave refs/tmpdir behind.
+    cfg = replace(SandboxConfig.from_env(), shell_tmp_exec=True, helper_files=tuple(dict.fromkeys(helper_files)))
     ex = prepare_exchange(session_id, top, default_branch_refs(top))
     argv = render_docker_cmd(cfg, session_id, ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd], ex, env)
     try:
