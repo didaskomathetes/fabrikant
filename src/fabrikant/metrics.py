@@ -1,6 +1,6 @@
 """KPI metrics: minimal counter registry + Prometheus text export.
 
-Factory KPIs (framework-v1-draft.md §5) need an export point.
+Factory KPIs (docs/roadmap.md, Factory KPIs) need an export point.
 Deliberately minimal (stdlib, no prometheus_client dependency): counters with
 label dimensions; `render()` returns Prometheus text format, scrapable via
 `GET /api/metrics` (control plane).
@@ -42,10 +42,10 @@ def _escape_label_value(value: str) -> str:
 def render_samples(
     name: str, help: str, kind: str, label_names: list[str], items: Iterable[tuple[tuple[str, ...], float]]
 ) -> str:
-    """Eine Metrik-Familie (HELP/TYPE + Samples) als Prometheus-Textformat.
+    """One metric family (HELP/TYPE + samples) in Prometheus text format.
 
-    HELP wird gemäß Expositionsformat escaped (Backslash → ``\\\\``); rohe Backslashes würden die
-    Zeile syntaktisch beschädigen. Label-Werte werden ebenfalls escaped."""
+    HELP is escaped per the exposition format (backslash → ``\\\\``); raw backslashes would corrupt the
+    line syntactically. Label values are escaped as well."""
     help_text = help.replace("\\", "\\\\")
     lines = [f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"]
     for key, val in items:
@@ -140,7 +140,7 @@ def render() -> str:
     return "\n".join(c.render() for c in cs) + "\n"
 
 
-# KPIs (framework-v1-draft.md §5). Each counter is registered where the
+# KPIs (docs/roadmap.md, Factory KPIs). Each counter is registered where the
 # feature lives and incremented at the actual event — the export is
 # thereby never empty and reflects the production state.
 #
