@@ -7,7 +7,10 @@ __pycache__/
 .venv/
 coverage.xml
 coverage.json
-fabrikant.env
+# env files hold secrets, and so do their backup and editor copies (.bak, .old, ~, swap files)
+fabrikant.env*
+.fabrikant.env*
+!fabrikant.env.example
 selftest/reports/
 # GitHub-App-Private-Keys gehören nach ~/.config/fabrikant/ (0600), nie ins Repo
 *.pem
@@ -19,4 +22,5 @@ selftest/reports/
 .coverage
 features.md
 # old local env file name; may still contain secrets on a developer machine
-fabrik.env
+fabrik.env*
+.fabrik.env*
