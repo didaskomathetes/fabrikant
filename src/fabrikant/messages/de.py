@@ -540,6 +540,7 @@ MESSAGES: dict[str, str] = {
     "specs.agent_tool_list_empty": "{where}: agent {key} darf nicht leer sein (Key weglassen für den Backend-Default)",
     "specs.agent_tool_list_must_be": "{where}: agent {key} muss String oder Liste von Strings sein (ist {v2!r})",
     "specs.github_identity_must_be_one": "{where}: github_identity muss einer von {v2} sein (ist {gid!r})",
+    "specs.github_identity_token_readable": "{where}: github_identity: der Agent/Step kann dieses Token lesen und an beliebige Ziele auf GitHub senden; die Berechtigungen des Tokens begrenzen oder die GitHub-Aufrufe in einem separaten Shell-Step ausführen",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed gilt nur für shell-Steps und muss true/false sein",
     "specs.github_identity_only_for_step_types": "{where}: github_identity gilt nur für {v2}-Steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir muss String sein",
