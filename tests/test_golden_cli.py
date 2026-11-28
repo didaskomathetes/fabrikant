@@ -6,6 +6,7 @@ import pytest
 
 from fabrikant import cli
 from fabrikant.golden import GoldenError
+from fabrikant.i18n import t
 from fabrikant.replay import ReplayError
 
 
@@ -113,7 +114,7 @@ def test_eval_user_accepts(golden_known, claim, monkeypatch):
 def test_eval_claim_refused(golden_known, monkeypatch, capsys):
     monkeypatch.setattr(cli, "claim_run", lambda *a, **k: None)
     assert _exit_code(cli.cmd_eval, _Args()) == cli.EXIT_ERROR
-    assert "already running" in capsys.readouterr().out
+    assert t("cli.run_limit", project="p", loop="l") in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("exc", [GoldenError("g"), ReplayError("r"), RuntimeError("bug")])
@@ -161,3 +162,29 @@ def test_golden_show_unknown_name_is_clean_error(monkeypatch, capsys):
     assert _exit_code(cli.cmd_golden, _Args(golden_cmd="show", name="unknown")) == cli.EXIT_ERROR
     out = capsys.readouterr().out
     assert "unknown" in out and "KeyError" not in out
+
+
+def test_replay_and_eval_claim_with_the_original_issue_or_pr(monkeypatch):
+    """Review point PR #20: claiming without vars bypassed dedup and `exclusive_group`."""
+    from fabrikant import cli
+
+    seen = []
+    monkeypatch.setattr(cli, "claim_run", lambda p, lp, variables: seen.append(variables))
+    monkeypatch.setattr(cli, "get_run", lambda *_a: {"project": "p", "loop": "l", "vars": {"pr_number": 5}})
+    monkeypatch.setattr(cli, "get_golden", lambda *_a: {"loop": "l", "baseline_run": "r1"})
+    monkeypatch.setattr(cli.pause, "manual_block_reason", lambda *_a: None)
+    for argv in (["replay", "r1", "--yes"], ["eval", "p", "l", "--yes"]):
+        monkeypatch.setattr("sys.argv", ["fabrikant", *argv])
+        with pytest.raises(SystemExit):  # claim refused (the stub returns None)
+            cli.main()
+    assert seen == [{"pr_number": 5}, {"pr_number": 5}]
+
+
+def test_eval_warns_when_the_baseline_cannot_be_read(monkeypatch, capsys):
+    """Without the baseline the claim has no issue/PR to guard: say so instead of staying silent."""
+    monkeypatch.setattr(cli, "claim_run", lambda *_a: None)
+    monkeypatch.setattr(cli, "get_run", lambda *_a: None)
+    monkeypatch.setattr(cli, "get_golden", lambda *_a: _GOLDEN)
+    monkeypatch.setattr(cli.pause, "manual_block_reason", lambda *_a: None)
+    assert _exit_code(cli.cmd_eval, _Args()) == cli.EXIT_ERROR
+    assert t("cli.eval_baseline_unreadable") in capsys.readouterr().out

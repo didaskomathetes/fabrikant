@@ -37,6 +37,7 @@ _DERIVED_KEYS = frozenset(
         "note",
         "run_id",
         "fabrikant_home",
+        "fabrikant_scripts",
         "branch",
         "head",
     }

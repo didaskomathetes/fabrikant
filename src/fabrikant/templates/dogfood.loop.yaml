@@ -42,6 +42,7 @@ loop:
     - name: test
       type: shell
       cmd: "{test_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 900
       failure_kind: outcome
     - name: ship

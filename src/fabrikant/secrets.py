@@ -28,6 +28,13 @@ _runtime_secrets: list[str] = []  # spec env values, registered per run
 _sources: list[Callable[[], list[str]]] = []  # weitere Secret-Quellen (z. B. UI-Connections)
 
 
+def register_secret(value: str) -> None:
+    """Mask a secret value that only becomes known at runtime (e.g. a freshly read role token)."""
+    with _env_lock:
+        if len(value) >= MIN_SECRET_LEN and value not in _runtime_secrets:
+            _runtime_secrets.append(value)
+
+
 def register_source(source: Callable[[], list[str]]) -> None:
     """Register an additional source for secret values (idempotent)."""
     if source not in _sources:

@@ -1,6 +1,6 @@
 # Loop template `escalation` (ADR 0059): items with the label `needs human` → waiting gate run in the
 # fabrikant UI/CLI. Approve = resume (label removed, loops continue), reject = give up
-# (label stays). The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`).
+# (label stays). The label is set by the packaged `pr-status.py` (`escalate`, `escalation-check --escalate`).
 # Usage (ADR 0047):  escalation: {use: escalation}
 params:
   repo: null

@@ -32,6 +32,10 @@ then `fabrikant validate`.
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
 
+`review-pr` ends with a deterministic escalation check on the host: it runs the packaged
+`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` (the server Docker image ships
+`gh`; pass `GH_TOKEN`). The step is non-gating, so look for it in the run log if PRs are never escalated.
+
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
 

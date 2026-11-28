@@ -524,6 +524,19 @@ def test_fix_check_failure_blocks_commit_and_push(monkeypatch, tmp_path):
     assert ran[0][1] == pr_review.DEFAULT_FIX_CHECK_TIMEOUT_S
 
 
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_fix_checks_use_the_shell_sandbox_only_on_request_and_without_identity(monkeypatch, tmp_path, flag):
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    steps = []
+    monkeypatch.setattr(pr_review, "_step_shell", lambda ctx, step, emit: steps.append(step) or {"ok": True})
+    step = {"repo": "o/r", "model": "critic", "fix_checks": ["lint"], "github_identity": "dev"}
+    if flag is not None:
+        step["fix_checks_sandboxed"] = flag
+    assert pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)["ok"] is True
+    assert [s["sandboxed"] for s in steps] == [flag is True]
+    assert all("github_identity" not in s and "env" not in s for s in steps)
+
+
 def test_no_fix_checks_runs_nothing(monkeypatch, tmp_path):
     _patch(monkeypatch, [CHANGES, APPROVED])
     ran = _fake_shell(monkeypatch, {})

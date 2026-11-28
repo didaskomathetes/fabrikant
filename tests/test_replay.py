@@ -74,6 +74,7 @@ def test_pinned_vars_filters_derived_and_env():
             "trigger": "on_issue:#42",
             "note": "n",
             "fabrikant_home": "/home",
+            "fabrikant_scripts": "/pkg/scripts",
             "spec_path": "/x.fabrikant.yaml",
             "env_key": "from-env",
             "emitted": "value",

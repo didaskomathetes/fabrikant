@@ -15,7 +15,7 @@ You work with the same model as the develop loop (builder model).
    neither reply, nor fix, nor merge.
 4. For each PR, determine the **new comments** deterministically (ADR 0024) — do NOT
    filter them yourself from the raw JSON:
-   `python3 scripts/pr-status.py new-comments <num> --repo didaskomathetes/fabrikant --state state/replied-comments.json`
+   `python3 "{fabrikant_scripts}/pr-status.py" new-comments <num> --repo didaskomathetes/fabrikant --state state/replied-comments.json`
    → JSON list `[{key, kind, id, author, created, body, url}]`, chronological. `kind`:
    - `review` — review summary (from the review-pr loop or a human)
    - `inline` — inline comment on a code line (additionally `path`, `line`,
@@ -26,7 +26,7 @@ You work with the same model as the develop loop (builder model).
    developer use the same account.
 6. **If there are no new foreign comments:**
    a. Merge check (deterministic, per PR):
-      `python3 scripts/pr-status.py merge-check <num> --repo didaskomathetes/fabrikant`
+      `python3 "{fabrikant_scripts}/pr-status.py" merge-check <num> --repo didaskomathetes/fabrikant`
       → `{"action": ..., "reason": ...}`. `"wait"` with `ADR-Nummer … kollidiert` in the `reason`
       (ADR 0032): rebase the PR branch onto the base, `python3 scripts/check-adr-numbers.py fix`,
       then `… check`, commit, push — the next merge check releases it.
@@ -122,7 +122,7 @@ You work with the same model as the develop loop (builder model).
         another repo/team, a policy or product decision) → `blocked`; or it goes well
         beyond the issue's acceptance criteria → `scope`. First do what is within
         your reach (tests, PR body with the actual scope). Then:
-        `python3 scripts/pr-status.py escalate <num> --repo didaskomathetes/fabrikant --builder --kind blocked|scope --why "<done: … / open: … / who: …>"`
+        `python3 "{fabrikant_scripts}/pr-status.py" escalate <num> --repo didaskomathetes/fabrikant --builder --kind blocked|scope --why "<done: … / open: … / who: …>"`
         (`--builder` is mandatory: as the builder you may only escalate `blocked`/`scope`,
         ADR 0059 §3 — `stalled`/`exhausted`/`access` are set by the host only.) This sets the label
         `needs human` and posts the reasoning; afterwards do not work on this PR
@@ -139,7 +139,7 @@ You work with the same model as the develop loop (builder model).
         is fully addressed** (suggestion applied or fix pushed — verify in the diff).
         Rejected, only partly addressed, question, ADR PR or issue →
         leave the thread **open**; it blocks the merge until a human decides:
-        `python3 scripts/pr-status.py resolve-thread <num> --repo didaskomathetes/fabrikant --comment-id <id>`
+        `python3 "{fabrikant_scripts}/pr-status.py" resolve-thread <num> --repo didaskomathetes/fabrikant --comment-id <id>`
       - `review` / `comment` → `gh pr comment <num> --repo didaskomathetes/fabrikant --body-file state/reply-<num>.md`,
         first line: reference (`Re: <url>`).
    e. Record the `key` from step 4 in `state/replied-comments.json`.

@@ -30,9 +30,18 @@ then `fabrikant validate`.
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
 
+`review-pr` ends with a deterministic escalation check on the host: it runs the packaged
+`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` (the server Docker image ships
+`gh`; pass `GH_TOKEN`). The step is non-gating, so look for it in the run log if PRs are never escalated.
+
 Templates carry no version numbers: they are versioned by the repository history.
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
+
+Steps that execute repo code (lint, tests, docs checks, `fix_checks`) are marked `sandboxed: true` /
+`fix_checks_sandboxed: true`. With `FABRIKANT_SANDBOX` on they run in the agent container without any GitHub
+token, so the image needs the project's tools and installs go through the egress allowlist. With the sandbox
+off they run on the host and log a warning.
 
 ## Examples
 
