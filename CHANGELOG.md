@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
+  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
+  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
+  In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself runs from the worktree;
+  on the host, and whenever the step has a token, the spec directory's helper keeps running. Repo code run by a step
+  with `github_identity` can read that token.
+- The agent sandbox image builds on arm64 too (per-architecture OpenCode binary and checksum).
 - Variable `{fabrikant_scripts}`: the helper scripts shipped inside the package (also mounted read-only at the same
   path into the agent sandbox). Bundled templates use it. The server Docker image now includes `gh`.
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
