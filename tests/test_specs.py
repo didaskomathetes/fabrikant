@@ -243,6 +243,17 @@ def test_validate_loop_exclusive_group(tmp_path):
         assert needle in str(exc.value)  # German: conftest forces `de`
 
 
+def test_validate_fix_checks_sandboxed(tmp_path):
+    ok = {"type": "pr_review", "repo": "o/r", "model": "m", "fix_checks": ["t"], "fix_checks_sandboxed": True}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), ok))
+    for bad in (
+        {**ok, "fix_checks_sandboxed": "yes"},
+        {"type": "shell", "cmd": "true", "fix_checks_sandboxed": True},
+    ):
+        with pytest.raises(ValueError, match="fix_checks_sandboxed gilt nur für pr_review"):
+            specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
+
+
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])
 def test_validate_agent_tool_lists(tmp_path, key):
     base = _valid_spec(str(tmp_path))

@@ -41,6 +41,7 @@ loop:
     - name: verify
       type: shell
       cmd: "{verify_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 300
       failure_kind: outcome  # red = real result (ADR 0035)
     - name: ship

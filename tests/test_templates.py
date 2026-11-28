@@ -281,3 +281,19 @@ def test_commit_add_param_default_and_override(name):
 
     assert ship_add({}) == [":/"]
     assert ship_add({"commit_add": ["docs"]}) == ["docs"]
+
+
+# Shell steps that run trusted fabrikant helpers with a token, not repo code: they stay on the host.
+HOST_SHELL_STEPS = {("review-pr", "escalation-check")}
+
+
+@pytest.mark.parametrize("path", sorted((config.PACKAGE_DIR / "templates").glob("*.loop.yaml")), ids=lambda p: p.stem)
+def test_bundled_templates_run_repo_code_sandboxed_without_identity(path):
+    name = path.name.removesuffix(".loop.yaml")
+    for step in yaml.safe_load(path.read_text(encoding="utf-8"))["loop"]["steps"]:
+        if step["type"] == "shell" and (name, step["name"]) not in HOST_SHELL_STEPS:
+            assert step.get("sandboxed") is True, step["name"]
+            assert "github_identity" not in step, step["name"]
+        if "fix_checks" in step:
+            assert step.get("fix_checks_sandboxed") is True, step["name"]
+        assert step["type"] != "verify", "check the verify steps' checks for repo code, then extend this test"

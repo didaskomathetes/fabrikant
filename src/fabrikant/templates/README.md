@@ -38,6 +38,11 @@ Templates carry no version numbers: they are versioned by the repository history
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
 
+Steps that execute repo code (lint, tests, docs checks, `fix_checks`) are marked `sandboxed: true` /
+`fix_checks_sandboxed: true`. With `FABRIKANT_SANDBOX` on they run in the agent container without any GitHub
+token, so the image needs the project's tools and installs go through the egress allowlist. With the sandbox
+off they run on the host and log a warning.
+
 ## Examples
 
 ### docs — documentation PRs

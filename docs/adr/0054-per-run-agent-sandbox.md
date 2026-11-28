@@ -9,6 +9,7 @@ which resolves the open point „Repo-Code läuft weiter auf dem Host“ (see th
 Amendment 2026-11-28: with `github_identity` the spec's helper wins over the worktree's copy; token exposure
 stated as a consequence.
 Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the container.
+Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed.
 **Betrifft:** Security (Code-Ausführung, OWASP ASI05), One-Shot-CLI-Backends, Deployment.
 **Issue:** #520 (ersetzt/verfeinert #20 „Worker Service + Per-Run Sandbox").
 
@@ -179,3 +180,16 @@ fabrikant's helper scripts ship inside the package (`fabrikant/scripts/`, variab
 so prompts and commands that call a helper work there with an installed wheel as well as in a checkout.
 This is a second exception, besides the git exchange, to "the container does not see the host". It
 holds only code that ships with fabrikant: no configuration, state or secrets.
+
+## Amendment 2026-11-28: repo-code checks run sandboxed
+
+**Decision:** the bundled templates mark every step that runs repo code as sandboxed (`develop`, `hotfix`,
+`dogfood`, `docs`: lint, test, docs check). `pr_review` gets `fix_checks_sandboxed: true`, which runs the
+`fix_checks` through the shell step's sandbox path (`sandbox.run_shell`); `develop` and `hotfix` set it.
+
+These containers get no GitHub identity: `pr_review` hands none to the checks, and a shell step's container
+never takes GitHub token variables from the agent env allowlist (including `FABRIKANT_AGENT_ENV_EXTRA`).
+
+**Consequences:** with `FABRIKANT_SANDBOX` on, the sandbox image must provide the project's tools, and
+installs go through the egress allowlist. With the sandbox off, the commands run on the host as before and a
+warning is logged; there is no fail-closed mode.
