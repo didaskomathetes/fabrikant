@@ -12,7 +12,9 @@ All notable changes to fabrikant are documented here. The format follows
   worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
   runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
   In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself runs from the worktree;
-  on the host, and whenever the step has a token, the spec directory's helper keeps running.
+  on the host, and whenever the step has a token, the spec directory's helper keeps running. Repo code run by a step
+  with `github_identity` can read that token.
+- The agent sandbox image builds on arm64 too (per-architecture OpenCode binary and checksum).
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
   The engine ignores them, so a typo or a key from a newer fabrikant version would otherwise silently have no
   effect. `x-` keys and keys a step plugin declares in its schema (literal or via `patternProperties`) are exempt

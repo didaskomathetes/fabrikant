@@ -659,3 +659,25 @@ def test_shell_identity_token_is_redacted_from_output(tmp_path, monkeypatch):
     step = {"type": "shell", "cmd": 'echo "got $GH_TOKEN"', "github_identity": "reviewer"}
     res = _step_shell(_ctx(tmp_path), step, NOOP)
     assert res["summary"] == "got [REDACTED]" and "rotated-token-value" not in res["output"]
+
+
+def test_shell_host_does_not_resolve_paths_leaving_scripts(tmp_path, monkeypatch):
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    ctx = _spec_with_helper(tmp_path)
+    res = _step_shell(ctx, {"type": "shell", "cmd": "cat scripts/../secret.env"}, NOOP)
+    assert res["ok"] is False  # stays relative to the worktree, where the file does not exist
+
+
+def test_shell_sandboxed_reviewer_gets_only_the_reviewer_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "ambient-reviewer-token")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {"GH_TOKEN": f"{role}-token", "GITHUB_TOKEN": f"{role}-token", "FABRIKANT_ENV_FILE": "/h"},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    step = {"type": "shell", "cmd": "gh pr view 1", "sandboxed": True, "github_identity": "reviewer"}
+    _step_shell(_ctx(tmp_path), step, NOOP)
+    env = calls[0]["env"]
+    assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == "reviewer-token"
+    assert "GITHUB_REVIEWER_TOKEN" not in env and "FABRIKANT_ENV_FILE" not in env
