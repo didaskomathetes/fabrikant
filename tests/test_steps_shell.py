@@ -460,10 +460,11 @@ def test_shell_github_identity_sets_role_token(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "fabrikant.steps.shell.github_env", lambda role: {"PATH": os.environ["PATH"], "GH_TOKEN": f"tok-{role}"}
     )
-    step = {"type": "shell", "cmd": 'echo "$GH_TOKEN"', "github_identity": "reviewer"}
+    # Print only the role part: the token itself is masked in the output.
+    step = {"type": "shell", "cmd": 'echo "role=${GH_TOKEN#tok-}"', "github_identity": "reviewer"}
     res = _step_shell(_ctx(tmp_path), step, NOOP)
     assert res["ok"] is True
-    assert "tok-reviewer" in res["output"]
+    assert "role=reviewer" in res["output"]
 
 
 def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
@@ -610,3 +611,51 @@ def test_shell_blank_stdout_after_markers_falls_back_to_stderr(tmp_path):
     cmd = "echo; echo '::fabrikant-warning::w'; echo oops >&2; exit 1"
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": cmd}, NOOP)
     assert res["summary"] == "exit 1: oops"
+
+
+# ---------------------------------------------------------------- helper mounts and tokens (PR #17 review)
+def _spec_with_helper(tmp_path):
+    spec = tmp_path / "spec"
+    (spec / "scripts").mkdir(parents=True)
+    (spec / "scripts" / "check.sh").write_text("echo ok\n")
+    (spec / "secret.env").write_text("TOKEN=x\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    return {"workdir": str(work), "spec_path": str(spec / "spec.yaml")}
+
+
+@pytest.mark.parametrize(
+    ("cmd", "value"),
+    [
+        ("sh scripts/../secret.env", ""),  # `..` in the template
+        ("echo {title}", "scripts/../secret.env"),  # traversal from untrusted context
+        ("echo {title}", "scripts/check.sh"),  # context must not choose mounts at all
+    ],
+)
+def test_shell_sandbox_mounts_only_helpers_named_in_the_template(tmp_path, monkeypatch, cmd, value):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    calls = _capture_run_shell(monkeypatch)
+    _step_shell(_spec_with_helper(tmp_path) | {"title": value}, {"type": "shell", "cmd": cmd, "sandboxed": True}, NOOP)
+    assert calls[0]["helper_files"] == ()
+
+
+def test_shell_sandboxed_with_identity_runs_the_spec_helper(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok"})
+    calls = _capture_run_shell(monkeypatch)
+    ctx, spec_dir = _same_named_helper(tmp_path)
+    step = {"type": "shell", "cmd": "sh scripts/which.sh", "sandboxed": True, "github_identity": "reviewer"}
+    _step_shell(ctx, step, NOOP)
+    helper = str(spec_dir / "scripts" / "which.sh")
+    assert calls[0]["cmd"] == f"sh {helper}" and calls[0]["helper_files"] == (helper,)
+
+
+def test_shell_identity_token_is_redacted_from_output(tmp_path, monkeypatch):
+    from fabrikant import secrets
+
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.setattr(secrets, "_runtime_secrets", [])
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "rotated-token-value"})
+    step = {"type": "shell", "cmd": 'echo "got $GH_TOKEN"', "github_identity": "reviewer"}
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["summary"] == "got [REDACTED]" and "rotated-token-value" not in res["output"]

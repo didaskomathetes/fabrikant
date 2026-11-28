@@ -60,7 +60,7 @@ from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, github_env, process_env
 from ..i18n import t
 from ..procs import run_group
 from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
-from ..secrets import _redact
+from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
@@ -76,6 +76,12 @@ def _container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]
     """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`."""
     tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
     return build_agent_env({**tokens, **step_env})
+
+
+def _mask_tokens(identity_env: dict[str, str] | None) -> None:
+    """Mask the role token: a rotated or project-file token is not in the startup secret snapshot."""
+    for name in _TOKEN_VARS:
+        register_secret((identity_env or {}).get(name, ""))
 
 
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:
@@ -122,19 +128,23 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
         emit(f"  ⚠ {t('steps.shell.sandbox_disabled_host_fallback')}")
-    # Worktree-first only in the sandbox: on the host the trusted spec-directory helper must run, not
-    # a same-named script the PR under test ships (it would run with the host env and tokens).
-    helpers: list[str] = []
-    cmd = resolve_script_paths(
-        _substitute(raw_cmd, ctx), ctx.get("spec_path"), workdir if sandboxed else None, helpers if sandboxed else None
-    )
     role = str(step.get("github_identity") or "").strip()
+    # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
+    # helper must run, not a same-named script the PR under test ships (it would get the token).
+    worktree_first = workdir if sandboxed and not role else None
+    cmd = resolve_script_paths(_substitute(raw_cmd, ctx), ctx.get("spec_path"), worktree_first)
+    # Mounts come from the template only: substituted values (issue titles, agent output) must not
+    # pick which host files the container sees.
+    helpers: list[str] = []
+    if sandboxed:
+        resolve_script_paths(raw_cmd, ctx.get("spec_path"), worktree_first, helpers)
     try:
         identity_env = github_env(role) if role else None
     except (RuntimeError, ValueError) as e:
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="github-identity")
+    _mask_tokens(identity_env)
     env = _build_env(ctx, env_step, identity_env, sandboxed)
     timeout = int(step.get("timeout", 600))
     # Log the template (with {placeholders}), NOT the substituted command:

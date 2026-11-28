@@ -128,6 +128,8 @@ def resolve_script_paths(
     def replace(match: re.Match[str]) -> str:
         raw = match.group(0)
         rel = raw.removeprefix("./")
+        if ".." in Path(rel).parts:  # would leave scripts/ (e.g. `scripts/../fabrikant.env`)
+            return raw
         if workdir is not None and (Path(workdir) / rel).is_file():
             return raw
         path = resolve_relative(rel, spec_path)

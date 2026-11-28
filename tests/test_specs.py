@@ -672,3 +672,9 @@ def test_validate_done_marker_only_shell(tmp_path):
     step = {"type": "http", "url": "http://x", "done_marker": True}
     with pytest.raises(ValueError, match="done_marker gilt nur für shell-Steps"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
+    check = {"type": "llm", "prompt": "x", "sandboxed": True}
+    with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))

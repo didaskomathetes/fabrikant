@@ -461,6 +461,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
         # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
         if isinstance(chk, dict) and extra_context.KEY in chk:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
+        if isinstance(chk, dict):
+            errs += _validate_step_common(chk, cwhere)
     return errs
 
 
