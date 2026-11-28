@@ -165,6 +165,13 @@ the key can no longer be accepted and silently ignored.
   (ADR 0051) does not protect the token, because GitHub is always reachable. Steps that run untrusted
   code should have no identity, or a least-privilege token.
 
+## Amendment 2026-11-28: warning for `github_identity` on agent and sandboxed steps
+
+`fabrikant validate` and spec loading warn when an agent step, or a shell step with `sandboxed: true`, sets
+`github_identity`: the agent or step can read that token and send it anywhere on GitHub. It is a warning, not an
+error, so existing specs keep working. Spec authors should limit the token's permissions, or make the GitHub
+calls in a separate shell step.
+
 ## Amendment 2026-11-28: packaged helper scripts
 
 fabrikant's helper scripts ship inside the package (`fabrikant/scripts/`, variable

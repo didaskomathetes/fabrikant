@@ -1,111 +1,154 @@
-# ADR 0028: Worktree pro Run statt Projekt-Lock
+# ADR 0028: Worktree per run instead of project lock
 
-**Status:** Akzeptiert (2026-10-20, Merge #238; vorgeschlagen 2026-10-20; geändert 2026-10-23: Worktree-Lease statt Single-Process-Garantie, #237/PR #328)
-**Ersetzt:** den Projekt-Lock (`runs.project_lock`, Referenz im Issue: ADR 0001 §4).
-**Ändert:** ADR 0015 (Warten auf den Projekt-Lock wird zum Warten auf einen Run-Slot) und
-ADR 0020 (`worktree: false`-Loops belegen keinen Slot statt eines eigenen Locks).
-**Hinweis:** Im Issue #181/#190 als „ADR 0019“ geführt; die Nummer war auf main bereits für
-Pause/Resume/Disable vergeben (beim Rebase auf 0023 verschoben, bei der
-Nummern-Bereinigung 2026-10-20 auf 0028).
+**Status:** Accepted (2026-10-20, merge #238; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee, #237/PR #328; amended 2026-11-28: corrections to match the implementation)
+**Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
+**Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
+**Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
+ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
+**Note:** Listed as “ADR 0019” in issue #181/#190; the number was already taken on main by
+pause/resume/disable (moved to 0023 during the rebase, and to 0028 in the
+number cleanup of 2026-10-20).
 
-## Kontext
+## Context
 
-Alle Loops eines Projekts teilten sich einen Worktree und liefen über einen
-Projekt-Lock seriell. Ein `develop`-Run (Timeout 3600 s) blockierte so bis zu
-eine Stunde lang `review-pr`, `pr-reply`, `refine` und `sonar-scan`; Cron- und
-Poll-Runs ohne Lock wurden verworfen.
+All loops of a project shared one worktree and ran serially through a
+project lock. A `develop` run (timeout 3600 s) thus blocked `review-pr`, `pr-reply`,
+`refine` and `sonar-scan` for up to an hour; cron and
+poll runs that did not get the lock were dropped.
 
-## Entscheidung
+## Decision
 
-- **Worktree pro Run:** `<WORKTREES_DIR>/<projekt>/<run_id>`, detached auf
-  `origin/<branch>`, angelegt beim Run-Start. Ein Resume nach Approval nutzt den
-  vorhandenen Worktree unverändert (kein fetch/reset). Specs ohne `repo:`
-  arbeiten weiter direkt im `root` (keine Isolation, kein Cleanup), siehe „Specs ohne `repo:`“.
-- **Cleanup:** Am Run-Ende (pass/fail/error) und beim Reject wird der Worktree
-  entfernt; ein Run in `needs_approval` behält ihn. Beim Server-Start entfernt
-  `cleanup_orphaned_worktrees` Worktrees verwaister Runs (Crash/Kill) und
-  Legacy-Worktrees (`<projekt>/` als gemeinsamer Worktree). Worktrees pausierter
-  Runs bleiben.
-- **Run-Slots statt Lock:** `max_parallel` (Projekt-Spec, int ≥ 1, Default
-  `config.DEFAULT_MAX_PARALLEL` = 3) begrenzt gleichzeitige Runs pro Projekt.
-  Trigger-Runs (Cron/Poll) über dem Limit werden **verworfen** (der nächste Tick
-  versucht es erneut). Manuelle/Chat-Runs und freigegebene Resumes **warten** auf
-  einen freien Slot und haben Vorrang vor neuen Trigger-Runs (ADR 0015).
-  `worktree: false`-Loops (ADR 0020) belegen keinen Slot (kein Worktree).
-- **Dedup:** Pro Loop + Issue/PR (`issue_number`/`pr_number`) höchstens ein aktiver
-  Run; Loops ohne Bezug (Cron) höchstens einen pro Loop. Die Prüfung ist
-  prozesslokal (in-memory, atomar mit dem Slot-Erwerb); ein pausierter
-  `needs_approval`-Run zählt nicht als aktiv.
-- **Cleanup-Fehler:** Agent-State-Merge und Worktree-Cleanup werden getrennt
-  behandelt. Fehler (`OSError`, git-Subprozess) und ein nach dem Entfernen noch
-  vorhandener Worktree landen als `state_merge_error` / `worktree_cleanup_error` im
-  Run-Record und im Run-Log; der Run-Status bleibt unverändert. Schlägt der Merge
-  fehl, bleibt der Worktree (enthält den ungemergten Stand) bis zum nächsten
-  Server-Start stehen.
-- **Gemeinsamer Agent-State:** `state/replied-comments.json` und
-  `state/reviewed-prs.json` liegen kanonisch unter `STATE_DIR/agent/<projekt>/`.
-  Der Run bekommt beim Start (und Resume) eine Kopie im Worktree (`<workdir>/state/`,
-  Agent-Prompts bleiben unverändert). Am Run-Ende bzw. bei der Pause werden nur
-  die **Änderungen des Runs** (neue/geänderte/gelöschte Keys gegenüber dem
-  Snapshot) unter Datei-Lock (Thread-Lock + `flock`) in den gemeinsamen Stand
-  gemerged — parallele Updates gehen nicht verloren.
-  Der `state`-Step sperrt sein Read-Modify-Write mit demselben Lock.
+- **Worktree per run:** `<WORKTREES_DIR>/<project>/<run_id>`, detached at
+  `origin/<branch>`, created at run start. A resume after approval uses the
+  existing worktree unchanged (no fetch/reset). Specs without `repo:`
+  keep working directly in `root` (no isolation, no cleanup), see “Specs without `repo:`”.
+- **Cleanup:** At run end (pass/fail/error) and on reject the worktree is
+  removed; a run in `needs_approval` keeps it. At server start,
+  `cleanup_orphaned_worktrees` removes worktrees of orphaned runs (crash/kill) and
+  legacy worktrees (`<project>/` as a shared worktree). Worktrees of paused
+  runs stay.
+- **Run slots instead of a lock:** `max_parallel` (project spec, int ≥ 1, default
+  `config.DEFAULT_MAX_PARALLEL` = 3) limits concurrent runs per project.
+  Trigger runs (cron/poll) over the limit are **dropped** (the next tick
+  tries again). Manual/chat runs and approved resumes **wait** for
+  a free slot and take priority over new trigger runs (ADR 0015).
+  `worktree: false` loops (ADR 0020) occupy no slot (no worktree).
+- **Dedup:** At most one active run per loop + issue/PR (`issue_number`/`pr_number`);
+  at most one per loop for loops without a reference (cron). The check is
+  process-local (in-memory, atomic with the slot acquisition); a paused
+  `needs_approval` run does not count as active.
+- **Cleanup errors:** Agent state merge and worktree cleanup are handled
+  separately. Errors (`OSError`, git subprocess) and a worktree that still exists after
+  removal end up as `state_merge_error` / `worktree_cleanup_error` in the
+  run record and in the run log; the run status stays unchanged. If the merge
+  fails, the worktree (which holds the unmerged state) stays until the next
+  server start.
+- **Shared agent state:** `state/replied-comments.json` and
+  `state/reviewed-prs.json` live canonically under `STATE_DIR/agent/<project>/`.
+  The run gets a copy in the worktree at start (and resume) (`<workdir>/state/`,
+  agent prompts stay unchanged). At run end or on pause, only
+  the **changes of the run** (new/changed/deleted keys compared with the
+  snapshot) are merged into the shared state under a file lock (thread lock + `flock`)
+  — parallel updates are not lost.
+  The `state` step guards its read-modify-write with the same lock.
 
-## Konsequenzen
+## Consequences
 
-- Lange Runs blockieren kurze nicht mehr. Der Worker-Pool (`FABRIKANT_WORKERS`) begrenzt
-  die Parallelität zusätzlich — für echte Parallelität muss er > 1 sein.
-- Mehr Plattenplatz und `git fetch`-Last (ein Worktree pro Run); gleichzeitige Runs
-  desselben Projekts dürfen nicht denselben Branch auschecken (Branch-Namen pro
-  Issue/Run, vgl. #25; Dedup deckt den Regelfall ab).
-- Der Slot-Zähler ist prozesslokal: `fabrikant approve` (CLI) zählt nicht gegen einen
-  laufenden Server. Der Agent-State ist dagegen prozessübergreifend gelockt.
-- Andere Dateien in `state/` (z. B. `reply-<n>.md`, `review-<n>.json`) sind
-  run-lokal und gehen mit dem Worktree verloren; nur die zwei oben genannten werden
-  geteilt. Weitere gemeinsame Dateien: `agent_state.SHARED_FILES` erweitern.
+- Long runs no longer block short ones. The worker pool (`FABRIKANT_WORKERS`) limits
+  parallelism additionally — for real parallelism it must be > 1.
+- More disk space and `git fetch` load (one worktree per run); concurrent runs
+  of the same project must not check out the same branch (branch names per
+  issue/run, cf. #25; dedup covers the normal case).
+- The slot counter is process-local: `fabrikant approve` (CLI) does not count against a
+  running server. The agent state, in contrast, is locked across processes.
+- Other files in `state/` (e.g. `reply-<n>.md`, `review-<n>.json`) are
+  run-local and are lost with the worktree; only the two named above are
+  shared. For further shared files: extend `agent_state.SHARED_FILES`.
 
-## Worktree-Lease und Single-Process-Garantie
+## Worktree lease and single-process guarantee
 
-Jeder Run-Worktree hat eine Lease-Datei `<WORKTREES_DIR>/<projekt>/<run_id>.lease`
-(JSON: `pid`, `heartbeat`, `token`; außerhalb des Git-Trees). Sie wird vor dem Anlegen des
-Worktrees geschrieben, per Heartbeat-Thread alle `config.WORKTREE_LEASE_HEARTBEAT_S` (30 s)
-erneuert und erst nach Agent-State-Merge und Worktree-Cleanup (Run-Ende, Pause) bzw. bei der
-Worktree-Entfernung gelöscht. Der Heartbeat erneuert nur die eigene Lease (Token); ist sie
-weg oder übernommen, legt er sie nicht neu an. Schreiben/Erneuern/Löschen der Lease laufen
-unter einem projektweiten `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<projekt>.lock`);
-der Lock ist hostlokal, mehrere Instanzen/Hosts regelt #280. Im Cleanup läuft nur die
-Prüfung + der Claim („Lease prüfen → Lease entfernen“) unter `lease_lock`; das eigentliche
-Entfernen des Worktrees (`remove_worktree`, unter `repo_lock`) erfolgt **außerhalb** von
-`lease_lock`, damit `lease_lock` nie über die `repo_lock`-Erwerbung gehalten wird
-(`repo_lock` kann bis zu ~600 s blockieren: `git fetch` + `git worktree add` eines
-parallelen Runs). Der Claim ist sicher, weil Worktree-Pfade nach eindeutigem `run_id`
-geschlüsselt sind: ein neuer Run schreibt nie eine Lease auf einen gecleanten Pfad, und der
-Heartbeat des verwaisten Runs ist tot.
-`cleanup_orphaned_worktrees` überspringt einen Worktree, dessen Lease von einem
-**anderen** Prozess stammt, dessen PID lebt und dessen Heartbeat jünger als
-`config.WORKTREE_LEASE_TIMEOUT_S` (300 s) ist. Fehlende/korrupte Lease, eigene PID, tote
-PID oder abgelaufener Heartbeat schützen nicht; `needs_approval` schützt weiterhin.
-Das Timeout muss nur das Heartbeat-Intervall plus einen Puffer für ein einmalig
-blockiertes Heartbeat-Schreiben übersteigen (`300 s > 30 s + Puffer`), **nicht** den
-`repo_lock`-Halt: da `lease_lock` nur für die kurze Prüfung/den Claim gehalten wird,
-können Heartbeats lebender Runs nie so lange blockiert werden, dass eine lebende Lease
-abläuft.
+Every run worktree has a lease file `<WORKTREES_DIR>/<project>/<run_id>.lease`
+(JSON: `pid`, `heartbeat`, `token`; outside the git tree). It is written before the
+worktree is created, renewed by a heartbeat thread every `config.WORKTREE_LEASE_HEARTBEAT_S` (30 s),
+and deleted only after agent state merge and worktree cleanup (run end, pause) or on
+worktree removal. The heartbeat renews only its own lease (token); if the lease is
+gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
+under a project-wide `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<project>.lock`);
+the lock is host-local, multiple instances/hosts are handled by #280. In cleanup, only the
+check + the claim (“check lease → remove lease”) run under `lease_lock`; the actual
+removal of the worktree (`remove_worktree`, under `repo_lock`) happens **outside** of
+`lease_lock`, so that `lease_lock` is never held across the acquisition of `repo_lock`
+(`repo_lock` can block for up to ~600 s: `git fetch` + `git worktree add` of a
+parallel run). The claim is safe because worktree paths are keyed by a unique
+`run_id`: a new run never writes a lease to a cleaned-up path, and the
+heartbeat of the orphaned run is dead.
+`cleanup_orphaned_worktrees` skips a worktree whose lease comes from
+**another** process whose PID is alive and whose heartbeat is younger than
+`config.WORKTREE_LEASE_TIMEOUT_S` (300 s). A missing/corrupt lease, the own PID, a dead
+PID or an expired heartbeat do not protect; `needs_approval` still protects.
+The timeout only has to exceed the heartbeat interval plus a buffer for a one-off
+blocked heartbeat write (`300 s > 30 s + buffer`), **not** the time
+`repo_lock` is held: since `lease_lock` is held only for the short check/claim,
+heartbeats of live runs can never be blocked so long that a live lease
+expires.
 
-Damit löscht ein zweiter Prozess (Server, `fabrikant run`/`approve`) keine Worktrees
-laufender Runs mehr. **Weiterhin offen** und nicht unterstützt: Slots (`max_parallel`),
-Dedup und Vorrang-Warter (`runs.claim_run`) sind prozesslokal; parallele Prozesse auf
-demselben Projekt können das Slot-Limit überschreiten und denselben Trigger doppelt
-starten. Prozessübergreifende Slots/Dedup sind ein Folge-Thema (#280). Einschränkung: PID-Prüfung
-gilt nur auf demselben Host.
+This way, a second process (server, `fabrikant run`/`approve`) no longer deletes worktrees of
+running runs. **Still open** and not supported: slots (`max_parallel`),
+dedup and priority waiters (`runs.claim_run`) are process-local; parallel processes on
+the same project can exceed the slot limit and start the same trigger
+twice. Cross-process slots/dedup are a follow-up topic (#280). Limitation: the PID check
+only applies on the same host.
 
-## Specs ohne `repo:`
+## Specs without `repo:`
 
-Ohne `repo:` gibt es keinen Worktree; Runs arbeiten direkt im `root`. Parallele Runs
-würden sich dort überlappen (Git-Index, Dateien). Daher gilt für diese Specs fest
-`max_parallel: 1` (`runs.max_parallel_for`, ein gesetzter höherer Wert wird ignoriert).
-`worktree: false`-Loops sind davon ausgenommen (eigene Scratch-Workdir).
+Without `repo:` there is no worktree; runs work directly in `root`. Parallel runs
+would overlap there (git index, files). Therefore `max_parallel: 1` is fixed for these
+specs (`runs.max_parallel_for`, a configured higher value is ignored).
+`worktree: false` loops are exempt from this (own scratch workdir).
 
-**Known Gap:** Das Problem besteht nur bei geteiltem Dateisystem (Single-Machine/
-Homelab-Betrieb). Bei container-basierten Runs (Sandbox pro Run mit eigenem Checkout,
-vgl. #20) löst es sich auf; der Sync-back von Änderungen für repo-less Specs bleibt dort
-offen.
+**Known Gap:** The problem exists only with a shared file system (single-machine/
+homelab operation). With container-based runs (sandbox per run with its own checkout,
+cf. #20) it goes away; the sync-back of changes for repo-less specs remains
+open there.
+
+## Amendment 2026-11-28: `exclusive_group`
+
+Loops of a project that name the same `exclusive_group` never run at the same time for the same
+issue/PR (for example review and reply on one PR).
+
+- The reference is the issue/PR the run started with, recorded on the run. Runs without a reference
+  (cron) are not grouped; `issue_number` and `pr_number` are different references.
+- A run paused for approval keeps holding its reference for the whole group until it is decided. Trigger
+  runs blocked this way are dropped; queued runs and resumes wait and re-check the run store, without
+  holding back trigger runs of the project while they wait.
+- If two group-mates are paused on the same reference, the older run (by run id, which starts with the
+  timestamp) resumes first.
+- The run store is read outside the claim lock; the lookup is repeated if a run released its claim
+  meanwhile. A queued run retries an unreadable store with backoff and fails after a fixed number of
+  attempts.
+- Like slots and dedup, the guarantee holds only within one fabrikant process.
+
+## Amendment 2026-11-28: corrections to match the implementation
+
+- **Dedup and paused runs** (replaces "a paused `needs_approval` run does not count as active"): a paused run
+  holds no slot and no in-memory claim, but a trigger run for the same loop and issue/PR is refused while it is
+  paused (ADR 0043). Queued runs and resumes ignore paused runs of their own loop. The check against running
+  runs is in-memory; paused runs are read from the run store.
+- **Waiting:** manual runs from the UI, API, chat and MCP, and their approved resumes, wait for a slot. CLI
+  `run`, `approve`, `replay` and `eval` do not wait; they exit if no claim can be granted.
+- **Agent state on resume:** the worktree is not re-seeded. It keeps its files, and changes are merged against
+  the snapshot taken at the first start. A change made before a pause can overwrite a newer value written by
+  another run during the pause.
+- **Worker pool:** `FABRIKANT_WORKERS` limits pool work (trigger runs, scheduled retries) only; priority runs
+  use their own threads.
+- **Lease locking:** writing, renewing, releasing and the cleanup claim run under `gitops.lease_lock`. The final
+  removal of an unchanged lease in `remove_worktree` does not.
+- **`repo_lock` duration:** it can be held longer than ~600 s, because `git fetch` retries transient errors. The
+  lease timeout does not depend on it.
+- **Lease storage:** leases remain files; the SQL run store (ADR 0034) does not replace them.
+- **Issue references:** the issue and PR numbers in the text above (except in the `exclusive_group` amendment)
+  refer to the tracker used before the repository was imported, not to this repository. Cross-process slots and
+  dedup (cited as #280) are not covered by this ADR.
+- **Sandbox:** the per-run agent sandbox (ADR 0054) works on its own clone and applies the result to the host
+  worktree. Specs without `repo:` remain fixed at `max_parallel: 1`.
+

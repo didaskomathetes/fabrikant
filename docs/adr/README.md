@@ -48,7 +48,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0025](0025-alert-dedup-fingerprint.md) | Alert deduplication by fingerprint (instead of an issue per run) | Accepted; personal name replaced by GitHub handle 2026-11-26 |
 | [0026](0026-alert-log-tail-redaction.md) | Redaction of the alert `log_tail` | Accepted |
 | [0027](0027-on-webhook-trigger.md) | `on_webhook` trigger (HMAC, tunnel CORS) | Accepted; references fixed 2026-11-26 |
-| [0028](0028-worktree-per-run.md) | Worktree pro Run statt Projekt-Lock (`max_parallel`, geteilter Agent-State) | Akzeptiert (geändert 2026-10-23) |
+| [0028](0028-worktree-per-run.md) | Worktree per run instead of project lock (`max_parallel`, shared agent state) | Accepted (changed 2026-10-23; amended 2026-11-28: `exclusive_group`, corrections to match the implementation) |
 | [0030](0030-auth-local-users-roles.md) | Authentication + authorization (local users, roles) | Accepted; references fixed 2026-11-26 |
 | [0031](0031-issue-duplicates-dependencies.md) | Duplicate/dependency detection in refine, missing prerequisites as an issue, blocker gate in develop (`skip_blocked`), backfill | Accepted |
 | [0032](0032-adr-number-check.md) | ADR numbers — assignment, collision check, renumbering | Accepted |
@@ -69,7 +69,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — Agent-Internetzugang nur über den Allowlist-Proxy | Akzeptiert |
 | [0052](0052-named-connections.md) | Benannte Verbindungen — LLM-Provider und Agent-Backends in der UI konfigurieren | Akzeptiert (2026-11-06) |
 | [0053](0053-sonar-pr-project-cleanup.md) | Sonar-PR-Projekte nach Merge/Close aufräumen (Python-Helfer, fail-safe, advisory im main-Scan) | Akzeptiert (2026-11-13) |
-| [0054](0054-per-run-agent-sandbox.md) | Per-Run-Agent-Sandbox — One-Shot-CLI-Agenten in einem Docker-Container | In Überarbeitung (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure, packaged helper scripts) |
+| [0054](0054-per-run-agent-sandbox.md) | Per-Run-Agent-Sandbox — One-Shot-CLI-Agenten in einem Docker-Container | In Überarbeitung (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts) |
 | [0055](0055-ui-delegated-event-handlers.md) | UI ohne Inline-Event-Handler (data-* + Delegation) | Akzeptiert (2026-11-13) |
 | [0056](0056-deployment-profile-adapter-registry.md) | Deployment-Profil (`homelab\|cloud`) mit Adapter-Registry am Composition Root | Akzeptiert (2026-11-13) |
 | [0057](0057-run-launcher-ports-adapters.md) | Run-Launcher — Port/Adapter für das Ausführungs-Substrat (`FABRIKANT_LAUNCHER`) | Akzeptiert (2026-11-18) |

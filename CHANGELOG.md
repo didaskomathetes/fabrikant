@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `fabrikant validate` and spec loading (server start) warn about `github_identity` on agent steps and on
+  `sandboxed: true` shell steps: the agent or step can read that token. A warning only; limit the token's
+  permissions, or do the GitHub calls in a separate shell step.
 - Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
   worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
   runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
@@ -15,6 +18,11 @@ All notable changes to fabrikant are documented here. The format follows
   on the host, and whenever the step has a token, the spec directory's helper keeps running. Repo code run by a step
   with `github_identity` can read that token.
 - The agent sandbox image builds on arm64 too (per-architecture OpenCode binary and checksum).
+- Loop option `exclusive_group`: loops of the same group never run at the same time for the same issue/PR (e.g. a
+  review loop and a fix loop on one PR). A trigger run blocked this way is dropped like one over `max_parallel`
+  (with `reconcile` it fires again on the next poll); queued manual runs and resumes wait. A run paused for
+  approval keeps holding its issue/PR for the whole group.
+  `fabrikant replay` and `eval` now claim with the original run's issue/PR, so they are refused while it is busy.
 - Variable `{fabrikant_scripts}`: the helper scripts shipped inside the package (also mounted read-only at the same
   path into the agent sandbox). Bundled templates use it. The server Docker image now includes `gh`.
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
