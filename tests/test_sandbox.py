@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import egress, sandbox
+from fabrikant import config, egress, sandbox
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 
 _REAL_STOP_CONTAINER = sandbox.stop_container  # vor dem autouse-Mock
@@ -246,7 +246,7 @@ def test_sweep_is_best_effort(monkeypatch, caplog, exc):
 def test_render_docker_cmd_mounts_helper_scripts_read_only_at_host_path():
     """Commands call `{fabrikant_home}/scripts/…` by host path: the same path must exist (read-only)
     in the container, otherwise e.g. a sandboxed test step cannot run the CI matrix script."""
-    cfg = sandbox.SandboxConfig(image="i", user="1:1", helper_scripts="/opt/fabrikant/scripts")
+    cfg = sandbox.SandboxConfig(image="i", user="1:1", helper_scripts=("/opt/fabrikant/scripts",))
     cmd = sandbox.render_docker_cmd(cfg, "s", ["codex"], _EX, {"PATH": "/usr/bin"})
     mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
     assert "/opt/fabrikant/scripts:/opt/fabrikant/scripts:ro" in mounts
@@ -256,14 +256,16 @@ def test_render_docker_cmd_mounts_helper_scripts_read_only_at_host_path():
 def test_sandbox_config_from_env_points_helper_scripts_at_fabrikant_home(tmp_path, monkeypatch):
     (tmp_path / "scripts").mkdir()
     monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)
-    assert sandbox.SandboxConfig.from_env({}).helper_scripts == str(tmp_path / "scripts")
+    expected = (str(config.SCRIPTS_DIR), str(tmp_path / "scripts"))  # both directories are mounted
+    assert sandbox.SandboxConfig.from_env({}).helper_scripts == expected
 
 
 def test_sandbox_config_without_helper_scripts_dir_mounts_nothing(tmp_path, monkeypatch):
     """No `scripts/` under FABRIKANT_HOME (installed wheel): no `-v`, docker would create the directory."""
     monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)
+    monkeypatch.setattr(sandbox, "SCRIPTS_DIR", tmp_path / "missing")
     cfg = sandbox.SandboxConfig.from_env({})
-    assert cfg.helper_scripts == ""
+    assert cfg.helper_scripts == ()
     cmd = sandbox.render_docker_cmd(cfg, "s", ["codex"], _EX, {"PATH": "/usr/bin"})
     assert not any(m.startswith(str(tmp_path)) for m in (cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"))
 
@@ -271,6 +273,22 @@ def test_sandbox_config_without_helper_scripts_dir_mounts_nothing(tmp_path, monk
 def test_render_docker_cmd_labels_container():
     cmd = sandbox.render_docker_cmd(_cfg(), "s", ["codex"], _EX, {"PATH": "/usr/bin"})
     assert cmd[cmd.index("--label") + 1] == sandbox.AGENT_LABEL
+
+
+def test_render_docker_cmd_mounts_helper_scripts_read_only():
+    cfg = _cfg()
+    cfg.helper_scripts = ("/opt/pkg/fabrikant/scripts",)
+    cmd = sandbox.render_docker_cmd(cfg, "s", ["codex"], _EX, {})
+    mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
+    assert "/opt/pkg/fabrikant/scripts:/opt/pkg/fabrikant/scripts:ro" in mounts
+    assert cmd.index("--entrypoint") > cmd.index("/opt/pkg/fabrikant/scripts:/opt/pkg/fabrikant/scripts:ro")
+
+
+def test_config_from_env_mounts_packaged_scripts_only_if_present(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)  # no checkout scripts/
+    assert sandbox.SandboxConfig.from_env({}).helper_scripts == (str(config.SCRIPTS_DIR),)
+    monkeypatch.setattr(sandbox, "SCRIPTS_DIR", tmp_path / "missing")
+    assert sandbox.SandboxConfig.from_env({}).helper_scripts == ()
 
 
 # --- git-Austausch (ohne Docker: das Entrypoint-Skript läuft lokal mit Host-Pfaden) -----------------

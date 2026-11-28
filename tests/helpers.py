@@ -16,12 +16,13 @@ T = TypeVar("T")
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
 
-def load_script(filename: str, name: str) -> ModuleType:
-    """Skript aus ``scripts/`` als Modul ``name`` laden (Dateinamen mit Bindestrich sind nicht importierbar).
+def load_script(filename: str, name: str, directory: Path = SCRIPTS_DIR) -> ModuleType:
+    """Skript aus ``directory`` (Default: ``scripts/``) als Modul ``name`` laden.
 
+    Nötig, weil Dateinamen mit Bindestrich nicht importierbar sind.
     Registriert das Modul vor dem Ausführen in ``sys.modules`` — dataclasses lösen Annotationen darüber auf.
     """
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
+    spec = importlib.util.spec_from_file_location(name, directory / filename)
     assert spec is not None and spec.loader is not None, filename
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module

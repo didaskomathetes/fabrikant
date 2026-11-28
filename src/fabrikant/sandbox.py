@@ -17,7 +17,10 @@ hardening:
     host path variables (HOME, PATH, XDG_*, TMPDIR, …) are STRIPPED and
     replaced by container defaults (overrides come LAST → win).
 
-No mount of the worktree. The container does not see the host, exchange only via git:
+No mount of the worktree. The container does not see the host, exchange only via git (the other
+host content: fabrikant's helper script directories, mounted read-only at the same path so that
+`{fabrikant_scripts}/…` and `{fabrikant_home}/scripts/…` resolve in the container too, and for shell
+steps the spec helpers named in their command):
 
   1. Host (`prepare_exchange`): state of the worktree (HEAD + uncommitted changes,
      via a temporary index — index and HEAD of the worktree stay untouched)
@@ -58,7 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import egress
-from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
+from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .i18n import t
 
 log = logging.getLogger(__name__)
@@ -212,12 +215,15 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     return env.get(ENABLE_VAR, "").strip().lower() in _TRUTHY
 
 
-def _helper_scripts_dir() -> str:
-    """`FABRIKANT_HOME/scripts` if it exists, else empty (no mount): `docker run -v` would create a
-    missing source directory on the host (root-owned with a rootful daemon), e.g. under the
-    `~/.local/share/fabrikant` home of an installed wheel, which has no `scripts/`."""
-    path = FABRIKANT_HOME / HELPER_SCRIPTS_DIR
-    return str(path) if path.is_dir() else ""
+def _helper_script_dirs() -> tuple[str, ...]:
+    """The helper script directories to mount: the packaged ones (`{fabrikant_scripts}`) and
+    `FABRIKANT_HOME/scripts` (`{fabrikant_home}/scripts/…` in a checkout).
+
+    Only existing directories: `docker run -v` would create a missing source directory on the host
+    (root-owned with a rootful daemon), e.g. under the `~/.local/share/fabrikant` home of an installed
+    wheel, which has no `scripts/`."""
+    candidates = (SCRIPTS_DIR, FABRIKANT_HOME / HELPER_SCRIPTS_DIR)
+    return tuple(dict.fromkeys(str(path) for path in candidates if path.is_dir()))
 
 
 @dataclass
@@ -234,9 +240,8 @@ class SandboxConfig:
     # ADR 0051: egress proxy in the sandbox network. Default = the proxy container started by
     # `fabrikant egress start`; without a running proxy agent HTTP calls fail (fail-closed).
     proxy_url: str = ""
-    # Host directory mounted read-only at the SAME path, so commands that call fabrikant's helper
-    # scripts by host path (`{fabrikant_home}/scripts/…`) work in the container too. Empty → no mount.
-    helper_scripts: str = ""
+    # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
+    helper_scripts: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -255,7 +260,7 @@ class SandboxConfig:
             network=env.get(NETWORK_VAR, "") or DEFAULT_NETWORK,
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
-            helper_scripts=_helper_scripts_dir(),
+            helper_scripts=_helper_script_dirs(),
         )
 
     @property
@@ -500,7 +505,7 @@ def render_docker_cmd(
     duplicate `-e` Docker applies the last one, so that one wins."""
     mounts = ["-v", f"{exchange.in_bundle}:{IN_BUNDLE}:ro", "-v", f"{exchange.out_dir}:{OUT_DIR}"]
     helpers = shell.helper_files if shell else ()
-    for path in ((cfg.helper_scripts,) if cfg.helper_scripts else ()) + helpers:
+    for path in dict.fromkeys(cfg.helper_scripts + helpers):
         mounts += ["-v", f"{path}:{path}:ro"]
     cmd: list[str] = [
         "docker",

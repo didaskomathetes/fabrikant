@@ -20,6 +20,8 @@ from .i18n import t
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
+# Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
+SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
@@ -282,7 +284,7 @@ def runs_archive_dir() -> Path:
     return STATE_DIR / "runs-archive"
 
 
-# Escalation to a human (ADR 0059). Same values as in scripts/pr-status.py
+# Escalation to a human (ADR 0059). Same values as in SCRIPTS_DIR/pr-status.py
 # (host script without package import; tests/test_escalation.py checks they match).
 HUMAN_LABEL = "needs human"
 ESCALATION_KINDS = ("blocked", "stalled", "exhausted", "scope", "access")
