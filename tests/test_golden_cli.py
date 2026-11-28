@@ -114,7 +114,7 @@ def test_eval_user_accepts(golden_known, claim, monkeypatch):
 def test_eval_claim_refused(golden_known, monkeypatch, capsys):
     monkeypatch.setattr(cli, "claim_run", lambda *a, **k: None)
     assert _exit_code(cli.cmd_eval, _Args()) == cli.EXIT_ERROR
-    assert "already running" in capsys.readouterr().out
+    assert t("cli.run_limit", project="p", loop="l") in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("exc", [GoldenError("g"), ReplayError("r"), RuntimeError("bug")])
