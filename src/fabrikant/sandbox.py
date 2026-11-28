@@ -17,7 +17,9 @@ hardening:
     host path variables (HOME, PATH, XDG_*, TMPDIR, …) are STRIPPED and
     replaced by container defaults (overrides come LAST → win).
 
-No mount of the worktree. The container does not see the host, exchange only via git:
+No mount of the worktree. The container does not see the host, exchange only via git (the one
+other host content: fabrikant's packaged helper scripts `config.SCRIPTS_DIR`, mounted read-only at the
+same path, so that `{fabrikant_scripts}/…` in a prompt resolves in the container too):
 
   1. Host (`prepare_exchange`): state of the worktree (HEAD + uncommitted changes,
      via a temporary index — index and HEAD of the worktree stay untouched)
@@ -58,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import egress
-from .config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
+from .config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .i18n import t
 
 log = logging.getLogger(__name__)
@@ -214,6 +216,8 @@ class SandboxConfig:
     # ADR 0051: egress proxy in the sandbox network. Default = the proxy container started by
     # `fabrikant egress start`; without a running proxy agent HTTP calls fail (fail-closed).
     proxy_url: str = ""
+    # Host directory with fabrikant's helper scripts, mounted read-only at the SAME path. Empty → no mount.
+    helper_scripts: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -232,6 +236,8 @@ class SandboxConfig:
             network=env.get(NETWORK_VAR, "") or DEFAULT_NETWORK,
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
+            # Only an existing directory: `docker run -v` would create a missing source on the host.
+            helper_scripts=str(SCRIPTS_DIR) if SCRIPTS_DIR.is_dir() else "",
         )
 
     @property
@@ -509,6 +515,8 @@ def render_docker_cmd(
         "-w",
         WORK_DIR,
     ]
+    if cfg.helper_scripts:
+        cmd += ["-v", f"{cfg.helper_scripts}:{cfg.helper_scripts}:ro"]
     for key in sorted(env):
         if key in SANDBOX_ENV_STRIP:
             continue

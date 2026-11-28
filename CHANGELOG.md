@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Variable `{fabrikant_scripts}`: the helper scripts shipped inside the package (also mounted read-only at the same
+  path into the agent sandbox). Bundled templates use it. The server Docker image now includes `gh`.
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
   The engine ignores them, so a typo or a key from a newer fabrikant version would otherwise silently have no
   effect. `x-` keys and keys a step plugin declares in its schema (literal or via `patternProperties`) are exempt
@@ -50,6 +52,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The bundled `review-pr` template ran `{fabrikant_home}/scripts/pr-status.py`, which neither the wheel nor the
+  Docker image contained; as the step is non-gating, escalation silently never happened. The helper now ships in
+  the package (`fabrikant/scripts/pr-status.py`); `scripts/pr-status.py` in a checkout is a shim for existing specs
+  and prompts. The wheel smoke test runs `--help` on every script a bundled template references.
 - Network blips (DNS, dropped connections) no longer fail a run whose work is done: GitHub/GitLab API calls and
   `git fetch`/`push`/`pull` retry transient errors with growing waits (about 2 minutes) before the step fails as
   `transient` ([run retry](docs/runs.md#run-retry-adr-0036)). A write POST (new issue, comment, GraphQL mutation) is

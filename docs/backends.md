@@ -178,7 +178,8 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
-  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The image needs the agent CLI
+  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The only other host content is
+  fabrikant's packaged helper scripts (`{fabrikant_scripts}`), mounted read-only at the same path. The image needs the agent CLI
   and git; template with claude-code, codex, copilot, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with

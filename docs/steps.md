@@ -158,5 +158,7 @@ lock; scratch cleanup errors land in the run log.
 ## Substitution
 
 In `cmd`/`env`/`text`/`prompt`: `{project}`, `{root}`, `{workdir}`, `{branch}`, `{head}`, `{loop}`, `{trigger}`,
-`{run_id}`, `{fabrikant_home}` (fabrikant checkout, e.g. for `{fabrikant_home}/scripts/pr-status.py` from other
-projects) + all `env:` variables of the spec. Trigger variables are listed in [triggers.md](triggers.md).
+`{run_id}`, `{fabrikant_home}` (installation home: runs, state, `fabrikant.env`), `{fabrikant_scripts}` (helper
+scripts shipped in the package, e.g. `python3 "{fabrikant_scripts}/pr-status.py"` from any project; also mounted
+read-only into the agent sandbox) + all `env:` variables of the spec. The older spelling
+`{fabrikant_home}/scripts/pr-status.py` works only where the home is a source checkout. Trigger variables are listed in [triggers.md](triggers.md).

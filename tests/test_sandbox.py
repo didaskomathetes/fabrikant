@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import egress, sandbox
+from fabrikant import config, egress, sandbox
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
 
 _REAL_STOP_CONTAINER = sandbox.stop_container  # vor dem autouse-Mock
@@ -231,6 +231,21 @@ def test_sweep_is_best_effort(monkeypatch, caplog, exc):
 def test_render_docker_cmd_labels_container():
     cmd = sandbox.render_docker_cmd(_cfg(), "s", ["codex"], _EX, {"PATH": "/usr/bin"})
     assert cmd[cmd.index("--label") + 1] == sandbox.AGENT_LABEL
+
+
+def test_render_docker_cmd_mounts_helper_scripts_read_only():
+    cfg = _cfg()
+    cfg.helper_scripts = "/opt/pkg/fabrikant/scripts"
+    cmd = sandbox.render_docker_cmd(cfg, "s", ["codex"], _EX, {})
+    mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
+    assert "/opt/pkg/fabrikant/scripts:/opt/pkg/fabrikant/scripts:ro" in mounts
+    assert cmd.index("--entrypoint") > cmd.index("/opt/pkg/fabrikant/scripts:/opt/pkg/fabrikant/scripts:ro")
+
+
+def test_config_from_env_mounts_packaged_scripts_only_if_present(monkeypatch, tmp_path):
+    assert sandbox.SandboxConfig.from_env({}).helper_scripts == str(config.SCRIPTS_DIR)
+    monkeypatch.setattr(sandbox, "SCRIPTS_DIR", tmp_path / "missing")
+    assert sandbox.SandboxConfig.from_env({}).helper_scripts == ""
 
 
 # --- git-Austausch (ohne Docker: das Entrypoint-Skript läuft lokal mit Host-Pfaden) -----------------
