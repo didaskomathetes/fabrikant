@@ -319,7 +319,7 @@ def claim_run(
     registered: bool = False,
     exclude_run_id: str | None = None,
 ) -> RunClaim | None:
-    """Reserves a run (ADR 0028): dedup + slot (max_parallel) for worktree loops.
+    """Reserves a run (ADR 0028): dedup, `exclusive_group` and slot (max_parallel, worktree loops only).
 
     None if for loop + issue/PR a run is already active or paused
     (`needs_approval`) (dedup), another loop of the same `exclusive_group` runs for this

@@ -177,3 +177,13 @@ def test_replay_and_eval_claim_with_the_original_issue_or_pr(monkeypatch):
         with pytest.raises(SystemExit):  # claim refused (the stub returns None)
             cli.main()
     assert seen == [{"pr_number": 5}, {"pr_number": 5}]
+
+
+def test_eval_warns_when_the_baseline_cannot_be_read(monkeypatch, capsys):
+    """Without the baseline the claim has no issue/PR to guard: say so instead of staying silent."""
+    monkeypatch.setattr(cli, "claim_run", lambda *_a: None)
+    monkeypatch.setattr(cli, "get_run", lambda *_a: None)
+    monkeypatch.setattr(cli, "get_golden", lambda *_a: _GOLDEN)
+    monkeypatch.setattr(cli.pause, "manual_block_reason", lambda *_a: None)
+    assert _exit_code(cli.cmd_eval, _Args()) == cli.EXIT_ERROR
+    assert "baseline run not readable" in capsys.readouterr().out

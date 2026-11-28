@@ -327,6 +327,8 @@ def cmd_eval(args):
         print("Aborted.")
         sys.exit(EXIT_ERROR)
     baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
+    if baseline is None:
+        print("⚠ eval: baseline run not readable, claiming without its issue/PR (no dedup/exclusive_group for it)")
     claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
         print(f"⚠ {project}: parallel run limit reached or {loop} is already running.")
