@@ -92,6 +92,25 @@ def _redact(s: str) -> str:
     return s
 
 
+def _redact_fields(entry: object, keys: tuple[str, ...]) -> None:
+    """Mask the string values of ``keys`` in place (non-dicts and non-strings are left alone)."""
+    if isinstance(entry, dict):
+        for k in keys:
+            if isinstance(entry.get(k), str):
+                entry[k] = _redact(entry[k])
+
+
+def _redact_review(review: object) -> None:
+    """Mask the free texts of a step's ``review``: reviewers quote the diff they judge."""
+    if not isinstance(review, dict):
+        return
+    _redact_fields(review, ("summary",))
+    for finding in review.get("findings") or []:
+        _redact_fields(finding, ("text", "suggestion"))
+    for check in review.get("acceptance") or []:
+        _redact_fields(check, ("criterion", "evidence"))
+
+
 def _redact_record(record: dict) -> dict:
     """Mask secrets in record fields BEFORE the record is written as JSON
     (run JSON is readable in the UI via /api/run/{id} — must carry no token)."""
@@ -105,6 +124,7 @@ def _redact_record(record: dict) -> dict:
             for k in ("output", "summary"):
                 if v.get(k):
                     v[k] = _redact(v[k])
+        _redact_review(s.get("review"))
     for k in ("error", "note"):
         if record.get(k):
             record[k] = _redact(record[k])

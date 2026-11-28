@@ -119,7 +119,7 @@ Runs are read and written only via the run store (`fabrikant.runstore.STORE`); t
 
 - `sql` (default): relational schema (SQLAlchemy Core + Alembic) under `FABRIKANT_DB_URL`, default
   `sqlite:///$FABRIKANT_HOME/state/fabrikant.db` (WAL, `busy_timeout`, foreign keys). Tables for runs, steps,
-  usage, review results, verify checks, approvals, run variables and the session log (`run_events`,
+  usage, review results (with findings and acceptance criteria), verify checks, approvals, run variables and the session log (`run_events`,
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.

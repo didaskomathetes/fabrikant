@@ -74,6 +74,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Runs with a `review` or `pr_review` step were not saved by the SQL run store (the default) since 0.0.1:
+  `review.acceptance` was rejected, so the approval pause or run end crashed and the run stayed `running`. The
+  acceptance criteria are now stored (new table `review_acceptance`; the database migrates on first access).
+  Results of runs affected before the upgrade are not recoverable from the database.
+- A run whose record the store rejects now ends as `error` (`failure_kind: environment`) instead of staying
+  `running`.
+- Review summaries, findings and acceptance evidence are masked for secrets like other run-record texts.
 - The bundled `review-pr` template ran `{fabrikant_home}/scripts/pr-status.py`, which neither the wheel nor the
   Docker image contained; as the step is non-gating, escalation silently never happened. The helper now ships in
   the package (`fabrikant/scripts/pr-status.py`); `scripts/pr-status.py` in a checkout is a shim for existing specs
