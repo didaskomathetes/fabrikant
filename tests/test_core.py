@@ -137,6 +137,13 @@ def test_ctx_exposes_fabrikant_home(runs_dir, projects_dir):
     assert rec["steps"][0]["summary"] == str(fabrikant.config.FABRIKANT_HOME)
 
 
+def test_ctx_exposes_fabrikant_scripts(runs_dir, projects_dir):
+    """{fabrikant_scripts}: the packaged helper scripts, independent of FABRIKANT_HOME."""
+    e = _write_spec(projects_dir, "tctx_scripts", [{"name": "s1", "cmd": "echo {fabrikant_scripts}"}])
+    rec = fabrikant.run_loop(e, "t")
+    assert rec["steps"][0]["summary"] == str(fabrikant.config.SCRIPTS_DIR)
+
+
 def test_run_loop_respects_given_run_id(runs_dir, projects_dir):
     """Vorgegebene run_id (Server: im POST-Response an die UI, bevor der
     Worker den Record schreibt) → Record + Log tragen exakt diese Id."""

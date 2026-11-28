@@ -8,11 +8,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -409,6 +410,46 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
 IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
+log = logging.getLogger(__name__)
+_logged_identity_warnings: set[str] = set()
+
+
+def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
+    """``(location, step)`` for every step, including (nested) ``verify.checks``."""
+    if not isinstance(steps, list):
+        return
+    for i, st in enumerate(steps):
+        if isinstance(st, dict):
+            where = f"{prefix} {i}"
+            yield where, st
+            yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
+
+
+def identity_warnings(spec: dict) -> list[str]:
+    """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
+    ``sandboxed: true`` shell steps. A warning only, never a validation error."""
+    found: list[str] = []
+    for lname, ldef in (spec.get("loops") or {}).items():
+        steps = ldef.get("steps") if isinstance(ldef, dict) else None
+        for where, st in _walk_steps(steps, f"loop {lname} step"):
+            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+            if exposed and st.get("github_identity"):
+                found.append(_t("specs.github_identity_token_readable", where=where))
+    return found
+
+
+def _log_identity_warnings(projects: dict[str, dict]) -> None:
+    """Log :func:`identity_warnings` once per process: specs are reloaded on every tick and request.
+
+    Logged (stderr), not printed: stdout carries the protocol of ``fabrikant mcp``."""
+    for name, spec in projects.items():
+        for warning in identity_warnings(spec):
+            msg = f"{name}: {warning}"
+            if msg not in _logged_identity_warnings:
+                _logged_identity_warnings.add(msg)
+                log.warning("[fabrikant] %s", msg)
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
@@ -622,6 +663,10 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             errs += _validate_worktree(lname, ldef, steps)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
+            group = ldef.get("exclusive_group")
+            # The schema checks the type (string); only the empty check here, so errors are not reported twice.
+            if isinstance(group, str) and not group.strip():
+                errs.append(_t("specs.loop_exclusive_group_must_be", lname=lname, group=group))
             errs += _validate_retry_cron(spec, lname, ldef)
             for i, st in enumerate(steps):
                 if isinstance(st, dict):
@@ -779,6 +824,7 @@ def load_project(name: str) -> dict | None:
         except Exception as e:
             spec = {"name": name, "_error": str(e)}
         spec.setdefault("_path", str(f))
+        _log_identity_warnings({name: spec})
         return branches.apply_overrides({name: spec})[name]
     return None
 
@@ -789,4 +835,6 @@ def load_projects() -> dict[str, dict]:
     Branch overrides (state/branch-overrides.json, ADR 0004) are laid over them
     at the end, so server/engine/CLI see the branch chosen at runtime.
     """
-    return branches.apply_overrides(collect_projects()[0])
+    projects = collect_projects()[0]
+    _log_identity_warnings(projects)
+    return branches.apply_overrides(projects)

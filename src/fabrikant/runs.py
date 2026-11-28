@@ -5,8 +5,12 @@ SQL backend. Run logs (``runs/<project>/<id>.log``) remain files."""
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
@@ -16,6 +20,7 @@ from .runmodel import Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
+CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
 
 # Status mark per step status (CLI `runs show`, `fabrikant run`).
 STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}
@@ -62,17 +67,25 @@ class RunClaim:
         return self.scope == self._project
 
     def release(self) -> None:
+        global _release_seq
         with _slots_cond:
             if self._released:
                 return
             self._released = True
+            _release_seq += 1
             _active_keys.discard(self._key)
             if self.uses_slot:
                 _slots_used[self._project] = max(0, _slots_used.get(self._project, 0) - 1)
             _slots_cond.notify_all()
 
 
+log = logging.getLogger(__name__)
+# Errors of a run store that a queued (blocking) claim retries; anything else is a bug and propagates.
+_STORE_ERRORS = (OSError, RunStoreError, RecordError, sqlite3.Error)
+
 _slots_cond = threading.Condition()
+# Counts releases: a paused-run lookup made outside the lock is only valid if none happened meanwhile.
+_release_seq = 0
 _slots_used: dict[str, int] = {}
 _active_keys: set[tuple[str, str, str]] = set()
 # Priority waiters per scope (approved resumes, queued manual runs): new
@@ -99,12 +112,48 @@ def max_parallel_for(project: str, spec: dict | None = None) -> int:
     return max(1, value)
 
 
+def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
+    """Loop → `exclusive_group` of the spec: loops of the same group never run at the same time for the same
+    issue/PR (e.g. `review-pr` + `pr-reply`: no review of a head that the running fix is about to replace).
+    Like the dedup, the check against running runs is process-local; concurrent processes for the same
+    project are unsupported (ADR 0028)."""
+    from .specs import load_projects
+
+    try:
+        if spec is None:
+            spec = load_projects().get(project) or {}
+    except (OSError, ValueError) as e:
+        log.warning("%s: spec unreadable, exclusive_group is not enforced for this claim: %s", project, e)
+        return {}
+    loops = spec.get("loops") or {}
+    return {
+        name: group
+        for name, lp in loops.items()
+        if isinstance(lp, dict) and isinstance((group := lp.get("exclusive_group")), str) and group
+    }
+
+
+def _group_busy(key: tuple[str, str, str], groups: Mapping[str, str]) -> bool:
+    """Is another loop of the same `exclusive_group` already running for the same issue/PR?"""
+    project, loop, item = key
+    group = groups.get(loop)
+    if not group or not item:
+        return False
+    return any(p == project and i == item and lp != loop and groups.get(lp) == group for p, lp, i in _active_keys)
+
+
 def dedupe_key(variables: dict | None) -> str:
     """Issue/PR reference of a run ("" = loop without reference, e.g. cron)."""
     for k in config.DEDUPE_VARS:
         if variables and variables.get(k) not in (None, ""):
             return f"{k}={variables[k]}"
     return ""
+
+
+def claim_item(variables: Mapping | None) -> str:
+    """Issue/PR reference a run is claimed under: the one recorded at its start (:data:`CLAIM_KEY_VAR`),
+    else derived from its vars (also for runs that started without a reference and got one later)."""
+    return (variables or {}).get(CLAIM_KEY_VAR) or dedupe_key(dict(variables or {}))
 
 
 def mark_priority_waiter(scope: str, delta: int) -> None:
@@ -118,20 +167,147 @@ def mark_priority_waiter(scope: str, delta: int) -> None:
         _slots_cond.notify_all()
 
 
-def paused_dedupe_keys(project: str, loop: str, exclude_run_id: str | None = None) -> set[str]:
-    """Issue/PR references (:func:`dedupe_key`) of paused `needs_approval` runs of loop `loop`.
+def paused_dedupe_keys(
+    project: str,
+    loop: str,
+    exclude_run_id: str | None = None,
+    *,
+    also: Iterable[str] = (),
+    skip: Callable[[dict], bool] | None = None,
+) -> set[str]:
+    """Issue/PR references (:func:`dedupe_key`) of paused `needs_approval` runs of loop `loop`
+    (and of the loops in `also`, e.g. the other members of its `exclusive_group`).
 
     `exclude_run_id` leaves out the run that is being resumed itself —
-    its own record would otherwise block the resume."""
+    its own record would otherwise block the resume. `skip` leaves out further records."""
+    loops = {loop, *also}
     keys: set[str] = set()
     for r in STORE.load_records(project, RunStatus.NEEDS_APPROVAL):
-        if r.get("id") == exclude_run_id or r.get("loop") != loop:
+        if r.get("id") == exclude_run_id or r.get("loop") not in loops or (skip and skip(r)):
             continue
         vars_ = r.get("vars")
-        key = dedupe_key(vars_ if isinstance(vars_, dict) else None)
+        variables = vars_ if isinstance(vars_, dict) else {}
+        key = claim_item(variables)
         if key:
             keys.add(key)
     return keys
+
+
+class _StoreRetry:
+    """Bounded retries with backoff for the store reads of a blocking claim."""
+
+    def __init__(self, project: str, blocking: bool):
+        self.project, self.blocking, self.failures = project, blocking, 0
+
+    def delay(self, error: Exception) -> float:
+        """Seconds to wait before reading again; re-raises `error` once the claim must give up."""
+        self.failures += 1
+        if not self.blocking or self.failures >= config.CLAIM_STORE_MAX_ATTEMPTS:
+            raise error
+        log.warning(t("runs.claim_store_error", project=self.project, e=error))
+        return min(config.CLAIM_STORE_RETRY_SECONDS * 2 ** (self.failures - 1), config.CLAIM_STORE_RETRY_MAX_SECONDS)
+
+
+@dataclass(frozen=True)
+class _ClaimRequest:
+    """What one claim asks for, and the checks that decide whether it can be granted."""
+
+    key: tuple[str, str, str]  # (project, loop, issue/PR)
+    scope: str
+    limit: int | None  # max_parallel; None = the loop needs no slot
+    groups: Mapping[str, str]  # loop -> exclusive_group
+    blocking: bool
+    exclude_run_id: str | None
+
+    def is_free(self) -> bool:
+        """No active run holds the key or its group and a slot is available (call under `_slots_cond`)."""
+        project = self.key[0]
+        return (
+            self.key not in _active_keys
+            and not _group_busy(self.key, self.groups)
+            and (self.limit is None or _slots_used.get(project, 0) < self.limit)
+        )
+
+    def paused_loops(self) -> list[str]:
+        """Loops whose paused runs hold the item: group-mates, and for trigger claims the own loop
+        (a blocking claim ignores it, ADR 0043)."""
+        loop = self.key[1]
+        group = self.groups.get(loop)
+        mates = [lp for lp, g in self.groups.items() if g == group and lp != loop] if group else []
+        return mates if self.blocking else [loop, *mates]
+
+    def paused_conflict(self) -> bool:
+        """Is the item held by a paused run? Reads the run store.
+
+        A resume ignores group-mates that started after it: two paused group-mates on one issue/PR
+        would otherwise wait for each other forever once both are approved. Run ids start with their
+        timestamp, so the older run goes first."""
+        project, loop, item = self.key
+        loops = self.paused_loops()
+        if not item or not loops:
+            return False
+
+        def is_younger_mate(record: dict) -> bool:
+            resumed = self.exclude_run_id
+            return bool(resumed) and record.get("loop") != loop and str(record.get("id")) > str(resumed)
+
+        return item in paused_dedupe_keys(project, loops[0], self.exclude_run_id, also=loops[1:], skip=is_younger_mate)
+
+
+def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
+    """Record of the run being resumed (a blocking claim rides out store errors)."""
+    while True:
+        try:
+            return STORE.get_record(run_id, project)
+        except _STORE_ERRORS as e:
+            time.sleep(retry.delay(e))
+
+
+def _wait_without_priority(scope: str, seconds: float) -> None:
+    """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
+    can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
+    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
+    try:
+        _slots_cond.wait(seconds)
+    finally:
+        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+
+
+def _take(request: _ClaimRequest) -> bool:
+    """Wait for and reserve the requested key. False: a non-blocking claim cannot be granted.
+
+    The store is read outside the lock, so a slow store does not stall other claims and releases.
+    A pause is persisted before its claim is released, so a lookup is still valid if no release
+    happened since it started; otherwise it is repeated."""
+    retry = _StoreRetry(request.key[0], request.blocking)
+    while True:
+        with _slots_cond:
+            if not (request.is_free() and (request.blocking or not _priority_waiters.get(request.scope))):
+                if not request.blocking:
+                    return False
+                _slots_cond.wait()
+                continue
+            seen = _release_seq
+        pause_for = 0.0
+        try:
+            held_by_pause = request.paused_conflict()
+        except _STORE_ERRORS as e:
+            held_by_pause, pause_for = True, retry.delay(e)
+        with _slots_cond:
+            if held_by_pause:
+                if not request.blocking:
+                    return False
+                # A decision (approve/reject) does not notify the condition: re-check periodically.
+                _wait_without_priority(request.scope, pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
+                continue
+            if seen != _release_seq or not request.is_free():
+                continue
+            if not request.blocking and _priority_waiters.get(request.scope):
+                return False
+            _active_keys.add(request.key)
+            if request.limit is not None:
+                _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
+            return True
 
 
 def claim_run(
@@ -143,10 +319,11 @@ def claim_run(
     registered: bool = False,
     exclude_run_id: str | None = None,
 ) -> RunClaim | None:
-    """Reserves a run (ADR 0028): dedup + slot (max_parallel) for worktree loops.
+    """Reserves a run (ADR 0028): dedup, `exclusive_group` and slot (max_parallel, worktree loops only).
 
     None if for loop + issue/PR a run is already active or paused
-    (`needs_approval`) (dedup), the limit
+    (`needs_approval`) (dedup), another loop of the same `exclusive_group` runs for this
+    issue/PR (:func:`exclusive_groups`), the limit
     is reached or a priority waiter in the same scope is waiting (ADR 0015) and
     `blocking=False`. `blocking=True` is a priority claim: it waits for a
     free slot **and** for the end of an active run of the same loop +
@@ -154,39 +331,31 @@ def claim_run(
     non-blocking claims yield to it meanwhile. ``registered=True``: the
     caller has already registered synchronously via :func:`mark_priority_waiter`
     (before the thread start, so trigger runs yield immediately); the entry
-    is removed again here. `exclude_run_id` (resume): the resumed run
-    itself does not block its own claim."""
+    is removed again here. A blocking claim also waits while a group-mate
+    (same `exclusive_group`) is paused for approval on the same issue/PR; it
+    does not count as a priority waiter meanwhile. `exclude_run_id` (resume):
+    the resumed run itself does not block its own claim. A blocking claim
+    retries run-store errors and raises after `CLAIM_STORE_MAX_ATTEMPTS`."""
     scope = lock_key(project, loop)
-    needs_slot = scope == project
-    limit = max_parallel_for(project) if needs_slot else 0
-    key = (project, loop, dedupe_key(variables))
-    # Paused runs release their claim but keep occupying the reference; the
-    # resume (blocking or exclude_run_id) is exempt. File I/O deliberately
-    # outside the lock.
-    if not blocking and key[2] and key[2] in paused_dedupe_keys(project, loop, exclude_run_id):
-        return None
-    with _slots_cond:
-        if blocking and not registered:
-            _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
-        try:
-            while True:
-                free = key not in _active_keys and (not needs_slot or _slots_used.get(project, 0) < limit)
-                if free and (blocking or not _priority_waiters.get(scope)):
-                    break
-                if not blocking:
-                    return None
-                _slots_cond.wait()
-        finally:
-            if blocking:
-                n = _priority_waiters.get(scope, 0) - 1
-                if n > 0:
-                    _priority_waiters[scope] = n
-                else:
-                    _priority_waiters.pop(scope, None)
-        _active_keys.add(key)
-        if needs_slot:
-            _slots_used[project] = _slots_used.get(project, 0) + 1
-    return RunClaim(project, scope, key)
+    if blocking and not registered:
+        mark_priority_waiter(scope, +1)
+    try:
+        resumed = _read_resumed(exclude_run_id, project, _StoreRetry(project, blocking)) if exclude_run_id else None
+        item = ((resumed or {}).get("vars") or {}).get(CLAIM_KEY_VAR) or claim_item(variables)
+        request = _ClaimRequest(
+            key=(project, loop, item),
+            scope=scope,
+            limit=max_parallel_for(project) if scope == project else None,
+            groups=exclusive_groups(project) if item else {},
+            blocking=blocking,
+            exclude_run_id=exclude_run_id,
+        )
+        if not _take(request):
+            return None
+    finally:
+        if blocking:
+            mark_priority_waiter(scope, -1)
+    return RunClaim(project, scope, request.key)
 
 
 def has_priority_waiter(scope: str) -> bool:

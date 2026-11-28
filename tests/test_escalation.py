@@ -1,6 +1,6 @@
 """Eskalation an einen Menschen (ADR 0059): escalation-Step (Pause, Fortsetzen, schon erledigt),
 `exclude_labels` am on_pr-/on_issue-Trigger, Spec-Validierung, ApprovalRequest.kind und der
-Gleichstand der Konstanten zwischen Paket und Host-Skript `scripts/pr-status.py`."""
+Gleichstand der Konstanten zwischen Paket und Host-Skript `fabrikant/scripts/pr-status.py`."""
 
 from __future__ import annotations
 
@@ -225,11 +225,11 @@ def test_validate_exclude_labels(trig, ok):
     assert (not errs) is ok, errs
 
 
-# ── Gleichstand Paket ↔ scripts/pr-status.py ──
+# ── Gleichstand Paket ↔ fabrikant/scripts/pr-status.py ──
 
 
 def test_constants_match_pr_status_script():
-    script = load_script("pr-status.py", "pr_status_escalation")
+    script = load_script("pr-status.py", "pr_status_escalation", config.SCRIPTS_DIR)
     assert script.HUMAN_LABEL == config.HUMAN_LABEL
     assert script.ESCALATION_KINDS == config.ESCALATION_KINDS
     assert script.ESCALATE_MARKER_RE.pattern == escalation.ESCALATE_MARKER_RE.pattern

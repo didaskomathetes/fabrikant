@@ -61,7 +61,7 @@ Your assessment follows the project rules:
       - On re-review (the PR already has a fabrikant review — the trigger also
         fires on updates): first check whether the earlier review points have actually
         been addressed — the open threads:
-        `python3 scripts/pr-status.py threads {pr_number} --repo didaskomathetes/fabrikant`.
+        `python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo didaskomathetes/fabrikant`.
         Then the rest as usual.
       - Check whether merge conflicts exist and flag them if so.
       - Conclusion: `approved` or `changes requested`
@@ -90,7 +90,7 @@ Your assessment follows the project rules:
         do not repeat points for which an open thread already exists.
       Post (sets event/SHA, caps inline comments, moves lines outside the diff into
       the summary, posts at most once per SHA):
-      `python3 scripts/pr-status.py post-review {pr_number} --repo didaskomathetes/fabrikant --payload state/review-{pr_number}.json`
+      `python3 "{fabrikant_scripts}/pr-status.py" post-review {pr_number} --repo didaskomathetes/fabrikant --payload state/review-{pr_number}.json`
       NO additional `gh pr comment`/`gh pr review`.
       Response `"stale": true` (head moved since loading the context): post
       nothing and finish with `Head changed — re-review in the next run`.

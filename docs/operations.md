@@ -69,6 +69,18 @@ run runs per loop + issue/PR. `state/replied-comments.json` and `state/reviewed-
 into `state/agent/<project>/`. Operation: exactly **one** fabrikant process per project (see ADR 0028). True
 parallelism needs `FABRIKANT_WORKERS` > 1.
 
+**`exclusive_group`** (loop option, e.g. on `review-pr` and `pr-reply`): loops with the same group never run at the
+same time for the same issue/PR.
+
+- A trigger run blocked this way is dropped like one over the limit (with `reconcile` it fires again on the next
+  poll); queued runs wait.
+- A run paused for approval holds its issue/PR for the whole group until it is decided; of two paused group-mates on
+  the same issue/PR, the older one resumes first. Waiting runs recheck the run store every five seconds, so decisions
+  made by another process release them too.
+- Slots, dedup and `exclusive_group` only hold within one fabrikant process: a standalone `fabrikant run`/`approve`
+  next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
+  start a group-mate for the same issue/PR. Don't start loops of a project by CLI while its server is running.
+
 ## One-off: label migration (`ready to develop` → `ready for development`)
 
 Relabel existing issues once (needs `gh`, create the label first):

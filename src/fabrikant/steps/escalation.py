@@ -1,6 +1,6 @@
 """Step: escalation — waiting gate run for an item escalated to a human (ADR 0059).
 
-The label (`needs human`, spec field `label`) is set by `scripts/pr-status.py` (`escalate` /
+The label (`needs human`, spec field `label`) is set by the packaged helper `pr-status.py` (`escalate` /
 `escalation-check --escalate`) together with a marker comment. This step makes the
 escalation visible and actionable in the fabrikant UI:
 
@@ -43,7 +43,7 @@ RESUME_FLAG = "escalation_acknowledged"
 # round-budgeting steps (pr_review and the lapsed `exhausted` path) read and add to their own budget.
 GRANT_ROUNDS_CTX = "escalation_granted_rounds"
 DEFAULT_GRANT_ROUNDS = 2  # fresh budget per approval (matches the pr_review default)
-# Same format as scripts/pr-status.py ESCALATE_MARKER_RE (tests/test_escalation.py checks this).
+# Same format as ESCALATE_MARKER_RE in fabrikant/scripts/pr-status.py (tests/test_escalation.py checks this).
 ESCALATE_MARKER_RE = re.compile(r"<!-- fabrikant-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
 _ANY_MARKER_RE = re.compile(r"<!--\s*fabrikant-[^>]*-->")
 MANUAL_KIND = "blocked"  # a label without a marker (set by hand) counts as a block

@@ -36,7 +36,7 @@ loop:
     - name: escalation-check
       type: shell
       cmd: >-
-        python3 {fabrikant_home}/scripts/pr-status.py escalation-check {pr_number} --repo {repo}
+        python3 "{fabrikant_scripts}/pr-status.py" escalation-check {pr_number} --repo {repo}
         --stall-rounds {stall_rounds} --human-label "{human_label}" --escalate
       timeout: 120
       gate: false  # check hangs must not fail the review (no session retry)

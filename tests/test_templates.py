@@ -67,7 +67,7 @@ def test_template_defaults_cover_all_placeholders(name):
         "run_id",
         "pr_number",
         "pr_title",
-        "fabrikant_home",
+        "fabrikant_scripts",
     }, f"{name}: unresolved placeholders {unresolved}"
 
 
