@@ -55,7 +55,10 @@ def main() -> None:
         script = config.SCRIPTS_DIR / name
         if not script.is_file():
             sys.exit(f"{name}: referenced by a bundled template but not installed ({script})")
-        subprocess.run([RUNNERS[script.suffix], str(script), "--help"], check=True, stdout=subprocess.DEVNULL)
+        runner = RUNNERS.get(script.suffix)
+        if runner is None:
+            sys.exit(f"{name}: no runner for {script.suffix!r} helpers (add it to RUNNERS)")
+        subprocess.run([runner, str(script), "--help"], check=True, stdout=subprocess.DEVNULL)
         print(f"helper script OK: {name}")
 
 

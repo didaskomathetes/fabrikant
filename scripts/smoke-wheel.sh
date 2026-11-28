@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test of the *built* wheel in a clean virtualenv (ADR 0069): install, `fabrikant init`, validate,
-# run a loop, run the helper scripts of the bundled templates, serve the UI. Usage: bash scripts/smoke-wheel.sh [path/to/fabrikant-*.whl]
+# run a loop, run the helper scripts of the bundled templates, serve the UI.
+# Usage: bash scripts/smoke-wheel.sh [path/to/fabrikant-*.whl]
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

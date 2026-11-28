@@ -48,6 +48,30 @@ def test_helper_check_rejects_unshippable_templates(tmp_path, command, error):
         CHECK.referenced_helpers([template])
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "error"),
+    [
+        ("missing.py", None, "not installed"),
+        ("helper.rb", "", "no runner"),
+        ("broken.py", "raise SystemExit(3)", None),
+        ("fine.py", "", None),
+    ],
+)
+def test_helper_check_runs_every_referenced_helper(monkeypatch, tmp_path, name, content, error):
+    if content is not None:
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    monkeypatch.setattr(config, "SCRIPTS_DIR", tmp_path)
+    monkeypatch.setattr(CHECK, "referenced_helpers", lambda _templates: {name})
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            CHECK.main()
+    elif name == "broken.py":
+        with pytest.raises(subprocess.CalledProcessError):
+            CHECK.main()
+    else:
+        CHECK.main()
+
+
 def test_relative_script_path_falls_back_to_the_packaged_script(monkeypatch, tmp_path):
     """Installed wheel: neither the spec nor FABRIKANT_HOME has scripts/, the package does."""
     monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path / "home")
