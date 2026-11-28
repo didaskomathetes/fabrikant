@@ -141,6 +141,23 @@ def test_shell_sandboxed_keeps_worktree_helper_relative(tmp_path, monkeypatch):
     assert calls[0]["cmd"] == "sh scripts/which.sh" and str(spec_dir) not in calls[0]["cmd"]
 
 
+def test_shell_sandbox_mounts_resolved_spec_helper(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    calls = _capture_run_shell(monkeypatch)
+    spec = tmp_path / "spec"
+    helper = spec / "scripts" / "check.sh"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("echo ok\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    _step_shell(
+        {"workdir": str(work), "spec_path": str(spec / "spec.yaml")},
+        {"type": "shell", "cmd": "sh scripts/check.sh", "sandboxed": True},
+        NOOP,
+    )
+    assert calls[0]["helper_files"] == (str(helper),)
+
+
 def test_shell_timeout(tmp_path):
     """Timeout wirft subprocess.TimeoutExpired (wird von der Engine gefangen)."""
     import subprocess
@@ -437,6 +454,118 @@ def test_shell_without_verdict_has_no_field(tmp_path):
     assert "verdict" not in res
 
 
+# ---------------------------------------------------------------- github_identity (ADR 0010)
+def test_shell_github_identity_sets_role_token(tmp_path, monkeypatch):
+    """`github_identity: reviewer` → `gh` in the command runs with that role's token."""
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env", lambda role: {"PATH": os.environ["PATH"], "GH_TOKEN": f"tok-{role}"}
+    )
+    step = {"type": "shell", "cmd": 'echo "$GH_TOKEN"', "github_identity": "reviewer"}
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    assert "tok-reviewer" in res["output"]
+
+
+def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
+    """The identity env is laid OVER the project env: `github_env` carries no HOME (and PATH only with
+    the gh wrapper), yet `gh`/`git` in the command need both."""
+    monkeypatch.setenv("HOME", "/home/someone")
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
+    step = {"type": "shell", "cmd": 'echo "$HOME|$GH_TOKEN"', "github_identity": "dev"}
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is True
+    assert "/home/someone|tok" in res["output"]
+
+
+def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monkeypatch):
+    def _missing(role):
+        raise RuntimeError("GITHUB_REVIEWER_TOKEN not available")
+
+    monkeypatch.setattr("fabrikant.steps.shell.github_env", _missing)
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "github_identity": "reviewer"}, NOOP)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "GITHUB_REVIEWER_TOKEN" in res["summary"]
+
+
+# ---------------------------------------------------------------- sandboxed (ADR 0054)
+def _capture_run_shell(monkeypatch):
+    calls = []
+
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=()):
+        calls.append({"cmd": cmd, "workdir": workdir, "env": env, "helper_files": helper_files})
+        return subprocess.CompletedProcess([], 0, "in-container\n", "")
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", fake)
+    return calls
+
+
+def test_shell_sandboxed_runs_in_container_with_scrubbed_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("SOME_HOST_SECRET", "s3cret")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.github_env",
+        lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", "FABRIKANT_ENV_FILE": "/h"},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    step = {"type": "shell", "cmd": "make lint", "sandboxed": True, "github_identity": "dev", "env": {"X": "{v}"}}
+    res = _step_shell(_ctx(tmp_path, v="val"), step, NOOP)
+    assert res["ok"] is True and "in-container" in res["output"]
+    env = calls[0]["env"]
+    assert env["X"] == "val" and env["GH_TOKEN"] == "tok"
+    assert "SOME_HOST_SECRET" not in env and "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
+
+
+def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("GH_TOKEN", "host-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "host-token")
+    calls = _capture_run_shell(monkeypatch)
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "make test", "sandboxed": True}, NOOP)
+    assert res["ok"] is True
+    assert "GH_TOKEN" not in calls[0]["env"] and "GITHUB_TOKEN" not in calls[0]["env"]
+
+
+def test_shell_sandboxed_without_global_switch_runs_on_host(tmp_path, monkeypatch):
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    calls = _capture_run_shell(monkeypatch)
+    messages = []
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "echo host", "sandboxed": True}, messages.append)
+    assert res["ok"] is True and "host" in res["output"] and calls == []
+    from fabrikant.i18n import t
+
+    assert any(t("steps.shell.sandbox_disabled_host_fallback") in msg for msg in messages)
+
+
+def test_shell_sandbox_error_fails_as_environment(tmp_path, monkeypatch):
+    from fabrikant import sandbox
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+
+    def boom(*a, **k):
+        raise sandbox.SandboxError("result rejected: symlink")
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", boom)
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "sandboxed": True}, NOOP)
+    assert res["ok"] is False and res["failure_kind"] == "environment" and "symlink" in res["summary"]
+
+
+def test_shell_sandboxed_missing_result_fails_as_environment_not_outcome(tmp_path, monkeypatch):
+    """A test step with `failure_kind: outcome` whose result export failed is an infrastructure failure."""
+    from fabrikant import sandbox
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+
+    def no_result(*a, **k):
+        raise sandbox.SandboxError(sandbox.t("sandbox.shell_result_missing", code=1))
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", no_result)
+    step = {"type": "shell", "cmd": "make test", "sandboxed": True, "failure_kind": "outcome"}
+    res = _step_shell(_ctx(tmp_path), step, NOOP)
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert sandbox.t("sandbox.shell_result_missing", code=1) in res["summary"]
+
+
 # ---------------------------------------------------------------- warnings / done
 @pytest.mark.parametrize("exit_code", [0, 3])
 def test_shell_warning_lines_go_to_log_and_output_end(tmp_path, exit_code):
@@ -481,111 +610,3 @@ def test_shell_blank_stdout_after_markers_falls_back_to_stderr(tmp_path):
     cmd = "echo; echo '::fabrikant-warning::w'; echo oops >&2; exit 1"
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": cmd}, NOOP)
     assert res["summary"] == "exit 1: oops"
-
-
-# ---------------------------------------------------------------- github_identity (ADR 0010)
-def test_shell_github_identity_sets_role_token(tmp_path, monkeypatch):
-    """`github_identity: reviewer` → `gh` in the command runs with that role's token."""
-    monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env", lambda role: {"PATH": os.environ["PATH"], "GH_TOKEN": f"tok-{role}"}
-    )
-    step = {"type": "shell", "cmd": 'echo "$GH_TOKEN"', "github_identity": "reviewer"}
-    res = _step_shell(_ctx(tmp_path), step, NOOP)
-    assert res["ok"] is True
-    assert "tok-reviewer" in res["output"]
-
-
-def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
-    """The identity env is laid OVER the project env: `github_env` carries no HOME (and PATH only with
-    the gh wrapper), yet `gh`/`git` in the command need both."""
-    monkeypatch.setenv("HOME", "/home/someone")
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
-    step = {"type": "shell", "cmd": 'echo "$HOME|$GH_TOKEN"', "github_identity": "dev"}
-    res = _step_shell(_ctx(tmp_path), step, NOOP)
-    assert res["ok"] is True
-    assert "/home/someone|tok" in res["output"]
-
-
-def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monkeypatch):
-    def _missing(role):
-        raise RuntimeError("GITHUB_REVIEWER_TOKEN not available")
-
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", _missing)
-    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "github_identity": "reviewer"}, NOOP)
-    assert res["ok"] is False
-    assert res["failure_kind"] == "environment"
-    assert "GITHUB_REVIEWER_TOKEN" in res["summary"]
-
-
-# ---------------------------------------------------------------- sandboxed (ADR 0054)
-def _capture_run_shell(monkeypatch):
-    calls = []
-
-    def fake(session_id, cmd, workdir, env, timeout):
-        calls.append({"cmd": cmd, "workdir": workdir, "env": env})
-        return subprocess.CompletedProcess([], 0, "in-container\n", "")
-
-    monkeypatch.setattr("fabrikant.sandbox.run_shell", fake)
-    return calls
-
-
-def test_shell_sandboxed_runs_in_container_with_scrubbed_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setenv("SOME_HOST_SECRET", "s3cret")
-    monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env",
-        lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", "FABRIKANT_ENV_FILE": "/h"},
-    )
-    calls = _capture_run_shell(monkeypatch)
-    step = {"type": "shell", "cmd": "make lint", "sandboxed": True, "github_identity": "dev", "env": {"X": "{v}"}}
-    res = _step_shell(_ctx(tmp_path, v="val"), step, NOOP)
-    assert res["ok"] is True and "in-container" in res["output"]
-    env = calls[0]["env"]
-    assert env["X"] == "val" and env["GH_TOKEN"] == "tok"
-    assert "SOME_HOST_SECRET" not in env and "FABRIKANT_ENV_FILE" not in env  # agent allowlist (ADR 0050)
-
-
-def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setenv("GH_TOKEN", "host-token")
-    monkeypatch.setenv("GITHUB_TOKEN", "host-token")
-    calls = _capture_run_shell(monkeypatch)
-    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "make test", "sandboxed": True}, NOOP)
-    assert res["ok"] is True
-    assert "GH_TOKEN" not in calls[0]["env"] and "GITHUB_TOKEN" not in calls[0]["env"]
-
-
-def test_shell_sandboxed_without_global_switch_runs_on_host(tmp_path, monkeypatch):
-    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
-    calls = _capture_run_shell(monkeypatch)
-    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "echo host", "sandboxed": True}, NOOP)
-    assert res["ok"] is True and "host" in res["output"] and calls == []
-
-
-def test_shell_sandbox_error_fails_as_environment(tmp_path, monkeypatch):
-    from fabrikant import sandbox
-
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-
-    def boom(*a, **k):
-        raise sandbox.SandboxError("result rejected: symlink")
-
-    monkeypatch.setattr("fabrikant.sandbox.run_shell", boom)
-    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "sandboxed": True}, NOOP)
-    assert res["ok"] is False and res["failure_kind"] == "environment" and "symlink" in res["summary"]
-
-
-def test_shell_sandboxed_missing_result_fails_as_environment_not_outcome(tmp_path, monkeypatch):
-    """A test step with `failure_kind: outcome` whose result export failed is an infrastructure failure."""
-    from fabrikant import sandbox
-
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-
-    def no_result(*a, **k):
-        raise sandbox.SandboxError(sandbox.t("sandbox.shell_result_missing", code=1))
-
-    monkeypatch.setattr("fabrikant.sandbox.run_shell", no_result)
-    step = {"type": "shell", "cmd": "make test", "sandboxed": True, "failure_kind": "outcome"}
-    res = _step_shell(_ctx(tmp_path), step, NOOP)
-    assert res["ok"] is False and res["failure_kind"] == "environment"
-    assert "kein Ergebnis aus dem Container" in res["summary"]

@@ -12,6 +12,11 @@ All notable changes to fabrikant are documented here. The format follows
   review loop and a fix loop on one PR). A trigger run blocked this way is dropped like one over `max_parallel`
   (with `reconcile` it fires again on the next poll); queued manual runs and resumes wait. A run paused for
   approval keeps holding its issue/PR for the whole group.
+- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
+  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
+  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
+  In a sandboxed step a `scripts/…` path the worktree has itself runs from the worktree; on the host the spec
+  directory's helper keeps running.
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
   The engine ignores them, so a typo or a key from a newer fabrikant version would otherwise silently have no
   effect. `x-` keys and keys a step plugin declares in its schema (literal or via `patternProperties`) are exempt
@@ -76,11 +81,6 @@ All notable changes to fabrikant are documented here. The format follows
   rounds only since the last escalation, so resuming an escalated PR grants a fresh budget.
 - `scripts/ci-matrix-pytest.py`: pytest dying from a signal is a crash, not a red result — the entry is rerun once
   and a lasting crash exits with 75 (`transient`) instead of 1.
-- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
-  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
-  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
-  In a sandboxed step a `scripts/…` path the worktree has itself runs from the worktree; on the host the spec
-  directory's helper keeps running.
 
 ## [0.1.0] - 2026-11-25
 

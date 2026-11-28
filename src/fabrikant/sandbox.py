@@ -151,7 +151,10 @@ ref="$1"; shift
 mkdir -p {work_dir}/repo && cd {work_dir}/repo || exit {EX_EXCHANGE}
 {{ git init -q && git fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
   && git checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
-git fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 2>/dev/null || true
+refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
+if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
+  git fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
+fi
 rc=0
 "$@" || rc=$?
 {{ git add -A && git {unstage} {dirs} \\
@@ -232,6 +235,8 @@ class SandboxConfig:
     # Host directory mounted read-only at the SAME path, so commands that call fabrikant's helper
     # scripts by host path (`{fabrikant_home}/scripts/…`) work in the container too. Empty → no mount.
     helper_scripts: str = ""
+    helper_files: tuple[str, ...] = ()
+    shell_tmp_exec: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -485,6 +490,9 @@ def render_docker_cmd(
     (HOME=/root) or shadow the image binaries (host PATH). Afterwards
     the container defaults (`SANDBOX_ENV_OVERRIDES`) come LAST — with a
     duplicate `-e` Docker applies the last one, so that one wins."""
+    mounts = ["-v", f"{exchange.in_bundle}:{IN_BUNDLE}:ro", "-v", f"{exchange.out_dir}:{OUT_DIR}"]
+    for path in ((cfg.helper_scripts,) if cfg.helper_scripts else ()) + cfg.helper_files:
+        mounts += ["-v", f"{path}:{path}:ro"]
     cmd: list[str] = [
         "docker",
         "run",
@@ -513,8 +521,9 @@ def render_docker_cmd(
         str(cfg.pids_limit),
         "--read-only",
         "--tmpfs",
-        # exec: test runners and build tools put executables there (pytest's tmp_path, uv, pip builds).
-        f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}",  # nosec B108 # tmpfs in the container, not the host /tmp
+        # Shell test runners and build tools may put executables in /tmp; retain the original
+        # mount options for agent containers.
+        (f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}" if cfg.shell_tmp_exec else f"/tmp:size={SMALL_TMPFS_SIZE}"),  # nosec B108
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
@@ -524,15 +533,10 @@ def render_docker_cmd(
         f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",
         "-u",
         cfg.effective_user,
-        "-v",
-        f"{exchange.in_bundle}:{IN_BUNDLE}:ro",
-        "-v",
-        f"{exchange.out_dir}:{OUT_DIR}",
+        *mounts,
         "-w",
         WORK_DIR,
     ]
-    if cfg.helper_scripts:
-        cmd[-2:-2] = ["-v", f"{cfg.helper_scripts}:{cfg.helper_scripts}:ro"]
     for key in sorted(env):
         if key in SANDBOX_ENV_STRIP:
             continue
@@ -630,7 +634,12 @@ _SHELL_IN_SUBDIR = f'cd "$1" || exit {EX_EXCHANGE}; exec sh -c "$2"'
 
 
 def run_shell(
-    session_id: str, cmd: str, workdir: str, env: dict[str, str], timeout: float
+    session_id: str,
+    cmd: str,
+    workdir: str,
+    env: dict[str, str],
+    timeout: float,
+    helper_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run a shell step's command in the agent container.
 
@@ -651,6 +660,8 @@ def run_shell(
     top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
     rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
     cfg = SandboxConfig.from_env()  # before the exchange: a config error must not leave refs/tmpdir behind
+    cfg.shell_tmp_exec = True
+    cfg.helper_files = tuple(dict.fromkeys(helper_files))
     ex = prepare_exchange(session_id, top, default_branch_refs(top))
     argv = render_docker_cmd(cfg, session_id, ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd], ex, env)
     try:

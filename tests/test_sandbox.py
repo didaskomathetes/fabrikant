@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -77,6 +78,21 @@ def test_container_name_is_docker_safe():
     assert "/" not in name and len(name) <= 63
 
 
+def test_helper_file_is_mounted_read_only():
+    cfg = sandbox.SandboxConfig(helper_files=("/external/scripts/check.sh",))
+    cmd = sandbox.render_docker_cmd(cfg, "test", ["true"], _EX, {})
+    assert "/external/scripts/check.sh:/external/scripts/check.sh:ro" in cmd
+
+
+def test_shell_tmp_exec_does_not_change_agent_default():
+    cfg = sandbox.SandboxConfig()
+    agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
+    cfg.shell_tmp_exec = True
+    shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {})
+    assert "/tmp:size=256m" in agent_cmd
+    assert "/tmp:rw,exec,mode=1777,size=256m" in shell_cmd
+
+
 def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
     return sandbox.SandboxConfig(image="test/img:1", user="1000:1000", proxy_url=proxy_url)
 
@@ -115,7 +131,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     # Arbeitsklon im tmpfs (exec für Build-Tools, Größe begrenzt), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
-        "/tmp:rw,exec,mode=1777,size=256m",  # exec: test runners and build tools run from /tmp
+        "/tmp:size=256m",  # agent sandbox retains its original options
         "/home/agent:rw,mode=1777,size=256m",
         "/work:rw,exec,mode=1777,size=2g",
     ]
@@ -611,6 +627,24 @@ def test_run_shell_runs_in_subdir_with_origin_main_and_returns_changes(repo, tmp
     assert p.stdout.splitlines() == ["base ok", "pkg"]  # origin/main in the clone, cwd = subdirectory
     assert (repo / "pkg" / "fixed.txt").read_text() == "fmt\n"  # the change came back
     assert "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")  # cleaned up
+
+
+def test_remote_ref_fetch_failure_is_reported(repo, tmp_path, monkeypatch):
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    real_git = shutil.which("git")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "git"
+    wrapper.write_text(
+        '#!/bin/sh\ncase "$*" in *refs/remotes/\\** ) echo "remote fetch failed" >&2; exit 42;; esac\n'
+        f'exec "{real_git}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    _local_container(monkeypatch, tmp_path)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.run_shell("shell-fetch-fail", "touch should-not-run", str(repo), {}, timeout=60)
+    assert not (repo / "should-not-run").exists()
 
 
 def test_run_shell_propagates_exit_code_and_keeps_git_metadata_out(repo, tmp_path, monkeypatch):
