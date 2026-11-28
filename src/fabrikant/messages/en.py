@@ -540,6 +540,7 @@ MESSAGES: dict[str, str] = {
     "specs.agent_tool_list_empty": "{where}: agent {key} must not be empty (omit the key for the backend default)",
     "specs.agent_tool_list_must_be": "{where}: agent {key} must be a string or a list of strings (is {v2!r})",
     "specs.github_identity_must_be_one": "{where}: github_identity must be one of {v2} (is {gid!r})",
+    "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed applies only to pr_review steps and must be true/false",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed applies only to shell steps and must be true/false",
     "specs.github_identity_only_for_step_types": "{where}: github_identity applies only to {v2} steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir must be a string",

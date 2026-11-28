@@ -474,6 +474,7 @@
         "fix_timeout": { "$ref": "#/$defs/numeric", "description": "pr_review: fix agent timeout in seconds (integer >= 1)." },
         "fix_check_timeout": { "$ref": "#/$defs/numeric", "description": "pr_review: fix check timeout in seconds (integer >= 1)." },
         "fix_checks": { "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
+        "fix_checks_sandboxed": { "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
         "fix_commit": { "type": "boolean", "description": "pr_review: commit fix rounds to the PR branch." },
         "pr": { "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "type": "boolean", "description": "pr_merge: update the branch before merging." },

@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `pr_review`: `fix_checks_sandboxed: true` runs the `fix_checks` in the agent container, without any GitHub token.
+- The bundled templates (`develop`, `hotfix`, `dogfood`, `docs`) run their lint, test, docs-check and fix-check
+  commands sandboxed. With `FABRIKANT_SANDBOX` on, the agent sandbox image therefore needs the project's tools, and
+  package installs go through the egress allowlist. With the sandbox off nothing changes except a warning per step.
+  GitHub token variables listed in `FABRIKANT_AGENT_ENV_EXTRA` no longer reach sandboxed shell steps.
 - Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
   worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
   runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.

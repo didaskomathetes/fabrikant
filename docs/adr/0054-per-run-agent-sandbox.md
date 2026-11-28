@@ -8,6 +8,7 @@ Amendment 2026-11-25: shell steps that run repo code can run in the sandbox (`sa
 which resolves the open point „Repo-Code läuft weiter auf dem Host“ (see the amendment below).
 Amendment 2026-11-28: with `github_identity` the spec's helper wins over the worktree's copy; token exposure
 stated as a consequence.
+Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed.
 **Betrifft:** Security (Code-Ausführung, OWASP ASI05), One-Shot-CLI-Backends, Deployment.
 **Issue:** #520 (ersetzt/verfeinert #20 „Worker Service + Per-Run Sandbox").
 
@@ -163,3 +164,16 @@ the key can no longer be accepted and silently ignored.
   exist only in the worktree) can read that role's token inside the container. The egress allowlist
   (ADR 0051) does not protect the token, because GitHub is always reachable. Steps that run untrusted
   code should have no identity, or a least-privilege token.
+
+## Amendment 2026-11-28: repo-code checks run sandboxed
+
+**Decision:** the bundled templates mark every step that runs repo code as sandboxed (`develop`, `hotfix`,
+`dogfood`, `docs`: lint, test, docs check). `pr_review` gets `fix_checks_sandboxed: true`, which runs the
+`fix_checks` through the shell step's sandbox path (`sandbox.run_shell`); `develop` and `hotfix` set it.
+
+These containers get no GitHub identity: `pr_review` hands none to the checks, and a shell step's container
+never takes GitHub token variables from the agent env allowlist (including `FABRIKANT_AGENT_ENV_EXTRA`).
+
+**Consequences:** with `FABRIKANT_SANDBOX` on, the sandbox image must provide the project's tools, and
+installs go through the egress allowlist. With the sandbox off, the commands run on the host as before and a
+warning is logged; there is no fail-closed mode.

@@ -417,6 +417,10 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
     errs = []
     if "sandboxed" in st and (st.get("type") != "shell" or not isinstance(st["sandboxed"], bool)):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
+    if "fix_checks_sandboxed" in st and (
+        st.get("type") != "pr_review" or not isinstance(st["fix_checks_sandboxed"], bool)
+    ):
+        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:

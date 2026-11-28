@@ -681,3 +681,19 @@ def test_shell_sandboxed_reviewer_gets_only_the_reviewer_token(tmp_path, monkeyp
     env = calls[0]["env"]
     assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == "reviewer-token"
     assert "GITHUB_REVIEWER_TOKEN" not in env and "FABRIKANT_ENV_FILE" not in env
+
+
+def test_sandboxed_fix_checks_reach_the_container_without_any_token(tmp_path, monkeypatch):
+    """pr_review `fix_checks_sandboxed` takes the shell path; even allowlisted token variables stay out."""
+    from fabrikant.steps.pr_review import _run_fix_checks
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "GH_TOKEN,GITHUB_TOKEN,GITHUB_REVIEWER_TOKEN,EXTRA_OK")
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN"):
+        monkeypatch.setenv(name, "host-token")
+    monkeypatch.setenv("EXTRA_OK", "yes")
+    calls = _capture_run_shell(monkeypatch)
+    step = {"fix_checks": ["make lint", "make test"], "fix_checks_sandboxed": True}
+    assert _run_fix_checks(_ctx(tmp_path), step, NOOP) is None
+    assert [c["cmd"] for c in calls] == ["make lint", "make test"]
+    assert all("host-token" not in c["env"].values() and c["env"]["EXTRA_OK"] == "yes" for c in calls)
