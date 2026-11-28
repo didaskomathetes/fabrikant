@@ -258,7 +258,7 @@ MESSAGES: dict[str, str] = {
     "egress.is_not_a_file": "{v1}={file!r} is not a file",
     "egress.docker_not_found_the_egress": "docker not found (the egress proxy needs Docker)",
     "egress.must_be_a_number_currently": "{v1} must be a number (currently: {raw_port!r})",
-    "engine.waiting_for_approval_fabrikant_approve": "⏸ {sname} waiting for approval: `fabrikant approve {v2} {v3}`",
+    "engine.waiting_for_approval_fabrikant_approve": "⏸ {sname} waiting for approval: `fabrikant approve {v3} --project {v2}`",
     "engine.tier_pause_approval_required_fabrikant": "⏸ Tier {v1}: PAUSE — approval required: `fabrikant approve {v2} --project {v3}`",
     "engine.worktree_cleanup_incomplete_still_exists": "⚠ Worktree cleanup incomplete: {v1} still exists",
     "engine.config_changed_scope_run_follows": "Config changed (scope {held_scope!r} → {current!r}): run follows the current spec",

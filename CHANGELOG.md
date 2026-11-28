@@ -6,7 +6,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-28
+## [0.2.0] - 2026-11-29
 
 ### Added
 
@@ -74,6 +74,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The pause message of an approval step prints a working command (`fabrikant approve <run_id> --project <name>`).
 - Runs with a `review` or `pr_review` step were not saved by the SQL run store (the default) since 0.0.1:
   `review.acceptance` was rejected, so the approval pause or run end crashed and the run stayed `running`. The
   acceptance criteria are now stored (new table `review_acceptance`; the database migrates on first access).
