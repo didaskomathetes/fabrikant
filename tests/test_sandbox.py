@@ -79,16 +79,15 @@ def test_container_name_is_docker_safe():
 
 
 def test_helper_file_is_mounted_read_only():
-    cfg = sandbox.SandboxConfig(helper_files=("/external/scripts/check.sh",))
-    cmd = sandbox.render_docker_cmd(cfg, "test", ["true"], _EX, {})
+    shell = sandbox.ShellOptions(helper_files=("/external/scripts/check.sh",))
+    cmd = sandbox.render_docker_cmd(sandbox.SandboxConfig(), "test", ["true"], _EX, {}, shell)
     assert "/external/scripts/check.sh:/external/scripts/check.sh:ro" in cmd
 
 
 def test_shell_tmp_exec_does_not_change_agent_default():
     cfg = sandbox.SandboxConfig()
     agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
-    cfg.shell_tmp_exec = True
-    shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {})
+    shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {}, sandbox.ShellOptions())
     assert "/tmp:size=256m" in agent_cmd
     assert "/tmp:rw,exec,mode=1777,size=256m" in shell_cmd
 
@@ -602,7 +601,7 @@ def test_parse_raw_diff():
 def _local_container(monkeypatch, tmp_path: Path) -> None:
     """Replace `docker run` with the entrypoint script on the host (same argv tail)."""
 
-    def render(cfg, session_id, agent_cmd, ex, env):
+    def render(cfg, session_id, agent_cmd, ex, env, shell=None):
         script = sandbox.entrypoint_script(
             work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
         )
@@ -685,7 +684,9 @@ def test_run_shell_failed_clone_setup_is_sandbox_error(repo, tmp_path, monkeypat
 
 def test_run_shell_without_container_start_is_sandbox_error(repo, tmp_path, monkeypatch):
     """`docker run` fails before the entrypoint (e.g. image missing, exit 125): no bundle → SandboxError."""
-    monkeypatch.setattr(sandbox, "render_docker_cmd", lambda cfg, sid, cmd, ex, env: ["sh", "-c", "exit 125"])
+    monkeypatch.setattr(
+        sandbox, "render_docker_cmd", lambda cfg, sid, cmd, ex, env, shell=None: ["sh", "-c", "exit 125"]
+    )
     monkeypatch.setattr(sandbox, "docker_cli_env", lambda env: dict(os.environ))
     with pytest.raises(sandbox.SandboxError, match=r"Exit 125\)"):
         sandbox.run_shell("shell-t9", "true", str(repo), {}, timeout=60)

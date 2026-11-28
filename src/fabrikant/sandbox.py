@@ -54,7 +54,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import egress
@@ -93,6 +93,8 @@ UNPRIVILEGED_USER = "10001:10001"
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_PATCH_BYTES = 128 * 1024 * 1024
 SMALL_TMPFS_SIZE = "256m"  # /tmp and /home/agent (HOME)
+AGENT_TMPFS = f"/tmp:size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
+SHELL_TMPFS = f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
 # File modes a result must not create: symlink (points out of the worktree) and
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
@@ -235,8 +237,6 @@ class SandboxConfig:
     # Host directory mounted read-only at the SAME path, so commands that call fabrikant's helper
     # scripts by host path (`{fabrikant_home}/scripts/…`) work in the container too. Empty → no mount.
     helper_scripts: str = ""
-    helper_files: tuple[str, ...] = ()
-    shell_tmp_exec: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -266,6 +266,13 @@ class SandboxConfig:
             return self.user
         uid = os.getuid()
         return UNPRIVILEGED_USER if uid == 0 else f"{uid}:{os.getgid()}"
+
+
+@dataclass(frozen=True)
+class ShellOptions:
+    """What a shell step's container needs beyond the hardening config (per call, never from the env)."""
+
+    helper_files: tuple[str, ...] = ()  # spec helpers, mounted read-only at their host path
 
 
 @dataclass(frozen=True)
@@ -478,8 +485,9 @@ def render_docker_cmd(
     agent_cmd: list[str],
     exchange: Exchange,
     env: dict[str, str],
+    shell: ShellOptions | None = None,
 ) -> list[str]:
-    """`docker run` argv for an agent run (hardening flags, exchange, see module docstring).
+    """`docker run` argv for an agent run or, with ``shell``, a shell step (hardening flags, exchange, see module docstring).
 
     Secrets are NOT in the argv (visible in `ps`/`docker inspect`): `-e KEY` without a value lets
     docker read the value from the env of the CLI process — the caller starts it with `env`
@@ -491,7 +499,8 @@ def render_docker_cmd(
     the container defaults (`SANDBOX_ENV_OVERRIDES`) come LAST — with a
     duplicate `-e` Docker applies the last one, so that one wins."""
     mounts = ["-v", f"{exchange.in_bundle}:{IN_BUNDLE}:ro", "-v", f"{exchange.out_dir}:{OUT_DIR}"]
-    for path in ((cfg.helper_scripts,) if cfg.helper_scripts else ()) + cfg.helper_files:
+    helpers = shell.helper_files if shell else ()
+    for path in ((cfg.helper_scripts,) if cfg.helper_scripts else ()) + helpers:
         mounts += ["-v", f"{path}:{path}:ro"]
     cmd: list[str] = [
         "docker",
@@ -521,9 +530,8 @@ def render_docker_cmd(
         str(cfg.pids_limit),
         "--read-only",
         "--tmpfs",
-        # Shell test runners and build tools may put executables in /tmp; retain the original
-        # mount options for agent containers.
-        (f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}" if cfg.shell_tmp_exec else f"/tmp:size={SMALL_TMPFS_SIZE}"),  # nosec B108
+        # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
+        SHELL_TMPFS if shell else AGENT_TMPFS,
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
@@ -660,9 +668,16 @@ def run_shell(
     top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
     rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
     # Read before the exchange: a config error must not leave refs/tmpdir behind.
-    cfg = replace(SandboxConfig.from_env(), shell_tmp_exec=True, helper_files=tuple(dict.fromkeys(helper_files)))
+    cfg = SandboxConfig.from_env()
     ex = prepare_exchange(session_id, top, default_branch_refs(top))
-    argv = render_docker_cmd(cfg, session_id, ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd], ex, env)
+    argv = render_docker_cmd(
+        cfg,
+        session_id,
+        ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd],
+        ex,
+        env,
+        ShellOptions(helper_files=tuple(dict.fromkeys(helper_files))),
+    )
     try:
         proc = run_group(argv, timeout=timeout, env=docker_cli_env(env), stdin=subprocess.DEVNULL)
     except BaseException:

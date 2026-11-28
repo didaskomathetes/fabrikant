@@ -285,6 +285,11 @@ def _validate_approval_when(st: dict, where: str) -> list[str]:
     return errs
 
 
+# Pseudo step type in the `worktree: false` error: a plain shell step is fine without a worktree, a sandboxed
+# one is not. It is the spec's own wording (`sandboxed`, `shell`), so it is not translated.
+SANDBOXED_SHELL_TYPE = "sandboxed shell"
+
+
 def _worktree_types(steps: list) -> set[str]:
     """Step types that require a worktree, also in (nested) `verify.checks`."""
     found: set[str] = set()
@@ -294,7 +299,7 @@ def _worktree_types(steps: list) -> set[str]:
         if st.get("type") in step_registry.worktree_types():
             found.add(st["type"])
         if st.get("type") == "shell" and st.get("sandboxed") is True:
-            found.add("sandboxed shell")
+            found.add(SANDBOXED_SHELL_TYPE)
         checks = st.get("checks")
         if isinstance(checks, list):
             found |= _worktree_types(checks)
