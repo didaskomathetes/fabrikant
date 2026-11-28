@@ -16,6 +16,7 @@ from .runmodel import Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
+CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
 
 # Status mark per step status (CLI `runs show`, `fabrikant run`).
 STEP_MARKS = {"pass": "✔", "fail": "✖", "timeout": "⏱", "error": "✖", "waiting": "⏸", StepStatus.SKIPPED.value: "–"}
@@ -102,7 +103,8 @@ def max_parallel_for(project: str, spec: dict | None = None) -> int:
 def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
     """Loop → `exclusive_group` of the spec: loops of the same group never run at the same time for the same
     issue/PR (e.g. `review-pr` + `pr-reply`: no review of a head that the running fix is about to replace).
-    Like the dedup, the check against running runs is process-local (ADR 0028: one process per project)."""
+    Like the dedup, the check against running runs is process-local; concurrent processes for the same
+    project are unsupported (ADR 0028)."""
     from .specs import load_projects
 
     try:
@@ -111,7 +113,11 @@ def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
     except (OSError, ValueError):
         return {}
     loops = spec.get("loops") or {}
-    return {name: str(lp["exclusive_group"]) for name, lp in loops.items() if (lp or {}).get("exclusive_group")}
+    return {
+        name: group
+        for name, lp in loops.items()
+        if isinstance(lp, dict) and isinstance((group := lp.get("exclusive_group")), str) and group
+    }
 
 
 def _group_busy(key: tuple[str, str, str], groups: Mapping[str, str]) -> bool:
@@ -156,24 +162,26 @@ def paused_dedupe_keys(
         if r.get("id") == exclude_run_id or r.get("loop") not in loops:
             continue
         vars_ = r.get("vars")
-        key = dedupe_key(vars_ if isinstance(vars_, dict) else None)
+        variables = vars_ if isinstance(vars_, dict) else {}
+        key = variables.get(CLAIM_KEY_VAR, dedupe_key(variables))
         if key:
             keys.add(key)
     return keys
 
 
-# Re-check interval of a blocking claim waiting for a paused group-mate's approval decision.
-_PAUSED_RECHECK_S = 5.0
+def _paused_conflict(project: str, loops: list[str], item: str, exclude_run_id: str | None) -> bool:
+    """Check the relevant paused runs while the claim condition is held."""
+    return bool(item and loops and item in paused_dedupe_keys(project, loops[0], exclude_run_id, also=loops[1:]))
 
 
-def _mate_paused(project: str, mates: list[str], item: str, exclude_run_id: str | None) -> bool:
-    """Is a group-mate paused for approval on `item`? Called under `_slots_cond`: the lock is released for
-    the file I/O (like the non-blocking check, it must not block other claims)."""
-    _slots_cond.release()
+def _wait_for_paused_decision(scope: str) -> None:
+    """Yield priority while waiting for an approval decision, which may come from another process."""
+    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
+    _slots_cond.notify_all()
     try:
-        return item in paused_dedupe_keys(project, mates[0], exclude_run_id, also=mates[1:])
+        _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
     finally:
-        _slots_cond.acquire()
+        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
 
 
 def claim_run(
@@ -204,22 +212,23 @@ def claim_run(
     scope = lock_key(project, loop)
     needs_slot = scope == project
     limit = max_parallel_for(project) if needs_slot else 0
-    key = (project, loop, dedupe_key(variables))
+    resumed = STORE.get_record(exclude_run_id, project) if exclude_run_id else None
+    resumed_vars = (resumed or {}).get("vars") or {}
+    item = resumed_vars.get(CLAIM_KEY_VAR, dedupe_key(variables))
+    key = (project, loop, item)
     groups = exclusive_groups(project) if key[2] else {}
     # Paused runs release their claim but keep occupying the reference — for their own loop and for
     # the other loops of their `exclusive_group` (an approval gate holds the issue/PR until it is
     # decided); the resume (exclude_run_id) is exempt. A blocking claim ignores its own loop's paused
     # runs (ADR 0043) but waits for paused group-mates (checked below, once the reference is free).
-    # File I/O deliberately outside the lock.
+    # A pause is persisted before its active claim is released. Read the store while holding
+    # the claim lock so a release cannot occur between the read and acquiring a new claim.
     group = groups.get(loop)
     mates = [lp for lp, g in groups.items() if g == group and lp != loop] if group else []
-    if not blocking and key[2] and key[2] in paused_dedupe_keys(project, loop, exclude_run_id, also=mates):
-        return None
     with _slots_cond:
         if blocking and not registered:
             _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
         try:
-            mates_clear = not (blocking and mates)
             while True:
                 free = (
                     key not in _active_keys
@@ -227,22 +236,15 @@ def claim_run(
                     and (not needs_slot or _slots_used.get(project, 0) < limit)
                 )
                 if free and (blocking or not _priority_waiters.get(scope)):
-                    if mates_clear:
+                    checked = mates if blocking else [loop, *mates]
+                    if not _paused_conflict(project, checked, key[2], exclude_run_id):
                         break
-                    if not _mate_paused(project, mates, key[2], exclude_run_id):
-                        mates_clear = True  # lock was released for the I/O → re-evaluate `free`
-                        continue
+                    if not blocking:
+                        return None
                     # A decision (approve/reject) does not notify the condition → re-check periodically; meanwhile
                     # don't hold back trigger runs of the scope (a decision can take days).
-                    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
-                    _slots_cond.notify_all()
-                    try:
-                        _slots_cond.wait(_PAUSED_RECHECK_S)
-                    finally:
-                        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+                    _wait_for_paused_decision(scope)
                     continue
-                if blocking and mates:
-                    mates_clear = False  # a mate may pause while we wait → check again once free
                 if not blocking:
                     return None
                 _slots_cond.wait()
