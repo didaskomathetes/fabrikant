@@ -74,6 +74,8 @@ fabrikant run hello greet               # run the hello example once
 fabrikant serve                         # engine + UI + scheduler on http://127.0.0.1:8321
 ```
 
+Next steps: [getting started](docs/getting-started.md).
+
 A spec is a few lines of YAML (the hello example, bundled with `fabrikant init`):
 
 ```yaml
