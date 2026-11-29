@@ -19,6 +19,11 @@ All notable changes to fabrikant are documented here. The format follows
   the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
 
+### Fixed
+
+- German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
+  (`lauf` keeps working as an alias).
+
 ### Security
 
 - The password inside a URL value such as `FABRIKANT_DB_URL` is masked in run logs, run records, exports and the API.
