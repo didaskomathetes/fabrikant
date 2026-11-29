@@ -15,8 +15,10 @@ All notable changes to fabrikant are documented here. The format follows
 - With `FABRIKANT_SANDBOX=1`, command-line LLM providers (`FABRIKANT_LLM_*_CLI`) failed on every call (`not a git
   repository`). Each call now runs in the container in an empty throwaway repository. The container does not see the
   host's CLI login: set the credential in the environment
-  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)). This makes `claude` work; `copilot`
-  still fails in the sandbox because it does not fit into the container's `HOME`.
+  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)).
+- Sandboxed `copilot` failed with `ENOSPC`: the CLI unpacks about 260 MB into `HOME`, a 256 MB tmpfs in the container.
+  The agent sandbox image now brings the package unpacked; rebuild the image. The Copilot API hosts are still not in the
+  default egress allowlist; [backends](docs/backends.md#copilot-github-copilot-cli) says which to add.
 
 ### Changed
 
