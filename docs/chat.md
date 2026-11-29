@@ -38,7 +38,8 @@ sandbox image and the egress proxy must be set up as for agent steps
 ([security layers](backends.md#security-layers-for-agent-processes)).
 
 `copilot` also needs the API hosts of your plan on the egress allowlist ([copilot](backends.md#copilot-github-copilot-cli)).
-A signed-in `copilot` run in the sandbox has not been verified yet.
+So far a signed-in `copilot` has been run in the sandbox only up to the service's quota error: a successful model
+reply there is not verified yet. Use a fine-grained token with only "Copilot Requests" as `COPILOT_GITHUB_TOKEN`.
 
 ## Connections (ADR 0052)
 
