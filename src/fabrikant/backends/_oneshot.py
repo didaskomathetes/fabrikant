@@ -131,12 +131,16 @@ class OneShotCliBackend:
         return self.stale_after
 
     # ------------------------------------------------------------- Mechanik
+    def _cli_available(self) -> bool:
+        # In a remote run pod the CLI is part of the sandbox pod's image, not of this one (ADR 0072).
+        return sandbox.relay_active() or shutil.which(self._cli()) is not None
+
     def health(self) -> bool:
-        return shutil.which(self._cli()) is not None
+        return self._cli_available()
 
     def diagnose(self) -> str | None:
         cli = self._cli()
-        return None if shutil.which(cli) else t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return None if self._cli_available() else t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
 
     def unhealthy_kind(self) -> FailureKind:
         return FailureKind.ENVIRONMENT  # unhealthy here means: CLI not in PATH
@@ -164,7 +168,7 @@ class OneShotCliBackend:
             # result comes back in poll() (no mount of the worktree).
             cfg = sandbox.SandboxConfig.from_env()
             s["sandbox"] = sandbox.prepare_exchange(session_id, directory)
-            cmd = sandbox.render_docker_cmd(cfg, session_id, cmd, s["sandbox"], env)
+            cmd = sandbox.render_sandbox_cmd(cfg, session_id, cmd, s["sandbox"], env)
         kwargs["env"] = sandbox.docker_cli_env(env) if sandbox.sandbox_enabled() else env
         try:
             proc = subprocess.Popen(cmd, **kwargs)

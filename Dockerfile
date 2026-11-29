@@ -23,7 +23,8 @@ RUN apt-get update \
     && useradd --uid 10001 --create-home fabrikant \
     && mkdir /data && chown fabrikant /data
 COPY --from=build /dist/*.whl /tmp/
-RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl
+# k8s: the client of the Kubernetes runner (FABRIKANT_LAUNCHER=k8s).
+RUN pip install --no-cache-dir "$(ls /tmp/*.whl)[k8s]" && rm /tmp/*.whl
 USER fabrikant
 ENV FABRIKANT_HOME=/data \
     FABRIKANT_AUTH=local \

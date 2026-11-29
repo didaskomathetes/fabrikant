@@ -514,14 +514,21 @@ def loop_run_triggers(project: str, loop: str, statuses: tuple[str, ...] | None 
 def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
-    Single node: runs live only in the server process, so a 'running' record before
-    the start is dead. `needs_approval` stays (paused, resumable).
+    Single node: runs live in the server process, so a 'running' record before the start is dead —
+    except runs that still execute on a remote substrate (ADR 0072). If the substrate cannot be
+    asked, nothing is reaped (the dead-man's switch ends such records later). `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).
     Returns the cleaned-up run ids."""
     from . import retry_chains  # local: retry_chains imports get_run from this module
+    from .engine import substrate_run_ids  # local: engine imports this module
     from .specs import load_projects
 
+    try:
+        keep = substrate_run_ids()
+    except Exception as e:
+        print(t("runs.substrate_unknown", e=e))
+        return []
     reaped: list[str] = []
     projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
     try:
@@ -531,6 +538,8 @@ def reap_orphaned_runs() -> list[str]:
         running = []
     for r in running:
         project, run_id = r["project"], r.get("id", "")
+        if run_id in keep:
+            continue
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
         try:

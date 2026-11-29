@@ -25,6 +25,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history, a single run, or its export |
 | `runs show <run_id> [--project <PROJECT>]` | Show a single run (fields, steps, session log) |
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
+| `runs cancel <run_id> [--project <PROJECT>]` | Cancel a running remote run |
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec change proposals made by agents |

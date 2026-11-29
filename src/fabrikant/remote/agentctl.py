@@ -1,0 +1,97 @@
+"""Commands the server runs inside the run pod (:data:`COMMAND` followed by the arguments).
+
+The server initiates every transfer, so it also works behind NAT and the pod needs neither
+credentials nor a route to the server. All binary content travels as base64 text.
+
+- ``put PATH LENGTH``  append LENGTH base64 characters from stdin to PATH (below the exchange dir)
+- ``touch PATH``       create a marker
+- ``remove PATH``      delete a file (before it is written again)
+- ``poll AFTER``       JSON: result parts above AFTER, completion marker, pending sandbox commands
+- ``get PATH``         base64 content of a file
+- ``has PATH``         exit 0 if PATH exists, else 1
+
+The server polls through these commands, so they must start quickly: :data:`COMMAND` imports this
+package as the top-level package ``remote``, without ``fabrikant/__init__.py`` and everything it
+loads. This module and the ones it imports therefore use the standard library only.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from typing import BinaryIO, TextIO
+
+from .delivery import DirectoryDelivery
+from .paths import IoPaths
+from .relay import pending_requests
+
+_BOOTSTRAP = (
+    "import importlib.util,sys;"
+    "sys.path.append(importlib.util.find_spec('fabrikant').submodule_search_locations[0]);"
+    "from remote.agentctl import main;"
+    "sys.exit(main())"
+)
+COMMAND = ("python", "-I", "-c", _BOOTSTRAP)
+
+
+def _put(paths: IoPaths, relpath: str, length: int, stdin: BinaryIO) -> None:
+    encoded = b""
+    while len(encoded) < length:  # the exec channel cannot signal end of input: read exactly `length`
+        chunk = stdin.read(length - len(encoded))
+        if not chunk:
+            raise ValueError(f"input ended after {len(encoded)} of {length} bytes")
+        encoded += chunk
+    target = paths.resolve(relpath)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("ab") as f:
+        f.write(base64.b64decode(encoded, validate=True))
+
+
+def _poll(paths: IoPaths, after: int) -> str:
+    delivery = DirectoryDelivery(paths.outbox).fetch(after)
+    completion = delivery.completion
+    return json.dumps(
+        {
+            "parts": [p.to_wire() for p in delivery.parts],
+            "complete": None if completion is None else {"parts": completion.parts, "error": completion.error},
+            "more": delivery.more,
+            "sandboxes": [r.to_wire() for r in pending_requests(paths)],
+        }
+    )
+
+
+def run(argv: list[str], paths: IoPaths, stdin: BinaryIO, stdout: TextIO) -> int:
+    """Execute one command; 2 for unknown commands or invalid arguments."""
+    try:
+        match argv:
+            case ["put", relpath, length]:
+                _put(paths, relpath, int(length), stdin)
+            case ["touch", relpath]:
+                target = paths.resolve(relpath)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            case ["remove", relpath]:
+                paths.resolve(relpath).unlink(missing_ok=True)
+            case ["poll", after]:
+                stdout.write(_poll(paths, int(after)))
+            case ["get", relpath]:
+                stdout.write(base64.b64encode(paths.resolve(relpath).read_bytes()).decode())
+            case ["has", relpath]:
+                return 0 if paths.resolve(relpath).exists() else 1
+            case _:
+                print(f"unknown command: {argv[:1]}", file=sys.stderr)
+                return 2
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f"agentctl: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point."""
+    return run(sys.argv[1:] if argv is None else argv, IoPaths.from_env(), sys.stdin.buffer, sys.stdout)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

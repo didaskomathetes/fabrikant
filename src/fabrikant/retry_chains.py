@@ -39,6 +39,7 @@ from .failures import parse_kind, parse_retry_after
 from .filelock import locked
 from .gitops import SPEC_ENV_FILE_KEY, project_github
 from .i18n import t as _t
+from .launcher.request import RunRequest
 from .retry import RetryPolicy
 from .runmodel import FAILED_RUN_STATUSES, FailureKind, InvalidTransition, RunStatus, check_transition
 from .runs import RunClaim, get_run, load_records
@@ -979,21 +980,23 @@ class _Attempt:
         """Execute the loop with a held run slot. The record carries the
         key of this chain (``chain_key``), not one computed from the
         (meanwhile possibly changed) spec."""
-        from .engine import run_loop
+        from .engine import execute_run  # local: engine imports this module
 
         c = self.chain
         try:
-            run_loop(
-                c.project,
-                c.loop,
-                trigger=_trigger_for_key(c.trigger_key, initial_vars, per_update=self._per_update()),
-                initial_vars=initial_vars,
-                run_id=self.run_id,
-                attempt=self.attempt,
-                retry_of=c.last_run_id,
-                held_scope=scope,
-                actor=self.actor,
-                chain_key=c.trigger_key,
+            execute_run(
+                RunRequest(
+                    c.project,
+                    c.loop,
+                    trigger=_trigger_for_key(c.trigger_key, initial_vars, per_update=self._per_update()),
+                    initial_vars=initial_vars,
+                    run_id=self.run_id,
+                    attempt=self.attempt,
+                    retry_of=c.last_run_id,
+                    held_scope=scope,
+                    actor=self.actor,
+                    chain_key=c.trigger_key,
+                )
             )
         except Exception as e:
             print(f"[fabrikant] Retry-Versuch {self.run_id} fehlgeschlagen: {e}")

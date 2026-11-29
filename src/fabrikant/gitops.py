@@ -233,6 +233,24 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
     raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
 
 
+def bundle_branch(repo_root: Path, branch: str, dest: Path) -> str:
+    """Fetch ``origin/<branch>`` and write it as a git bundle to ``dest``; returns the ref in the bundle.
+
+    :class:`GitError` if the fetch or the bundle fails."""
+    ref = f"refs/remotes/origin/{branch}"
+    with repo_lock(repo_root):
+        _git_fetch(repo_root, branch)
+        p = subprocess.run(
+            ["git", "-C", str(repo_root), "bundle", "create", "-q", str(dest), ref],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    if p.returncode != 0:
+        raise GitError(f"git bundle failed: {_redact(p.stderr.strip())}", p.stderr)
+    return ref
+
+
 def worktree_roots() -> list[Path]:
     """Worktree roots: current first, then the legacy root in the repo (ADR 0047, addendum)."""
     roots = [config.WORKTREES_DIR]

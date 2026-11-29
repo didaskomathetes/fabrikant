@@ -1,9 +1,9 @@
 # fabrikant Helm chart
 
-Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a persistent volume.
+Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a persistent volume, and optionally the
+[Kubernetes runner](#runner).
 
-> **Warning: runs execute inside the server pod, without the Docker sandbox** (ADR 0054), until a Kubernetes runner
-> exists. Agent and shell steps share the pod's filesystem and user with the server, so they can reach the user store,
+> **Warning: without `runner.enabled`, runs execute inside the server pod, without the Docker sandbox** (ADR 0054). Agent and shell steps share the pod's filesystem and user with the server, so they can reach the user store,
 > the run store, the secret key and the credentials you give the pod, and their network access is not restricted.
 > Only run specs, repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX`: there is no Docker.
 
@@ -109,6 +109,67 @@ git config --global user.email "fabrikant@example.com"
 git clone https://github.com/<owner>/<repo> /data/repos/<repo>
 fabrikant project add /data/repos/<repo>
 ```
+
+## Runner
+
+With `runner.enabled=true` every run is a Kubernetes Job and agents and `sandboxed: true` steps run in pods of their
+own ([how it works and what it cannot do yet](../../../docs/kubernetes.md), ADR 0072). It is experimental.
+
+Requirements:
+
+- Tested with k3s 1.37 only; Kubernetes 1.27 or newer is expected to work (not verified).
+- A network plugin that **enforces** NetworkPolicies, including egress and `ipBlock`. Without it, run pods fail their
+  isolation check and no run starts.
+- A namespace for the runner (recommended: not the release namespace), labelled
+  `pod-security.kubernetes.io/enforce=restricted`.
+- A sandbox image with `sh`, `git`, coreutils, `tar` and the agent CLIs ([`deploy/agent-sandbox/`](../../agent-sandbox/Dockerfile)),
+  and a server/run image with the `k8s` extra (the repository's `Dockerfile`) in a registry the cluster can pull from.
+  Pin both by digest.
+
+```bash
+kubectl create namespace fabrikant-runs
+kubectl label namespace fabrikant-runs pod-security.kubernetes.io/enforce=restricted
+kubectl -n fabrikant-runs create secret generic fabrikant-run-env --from-env-file=<your-env-file>
+helm upgrade --install fabrikant deploy/helm/fabrikant -n fabrikant --wait \
+  --set runner.enabled=true --set runner.namespace=fabrikant-runs --set runner.existingSecret=fabrikant-run-env \
+  --set runner.sandboxImage.repository=<registry>/agent-sandbox --set runner.sandboxImage.digest=sha256:<digest>
+```
+
+Then prove that blocked traffic really is blocked (repeat after every install or network change):
+
+```bash
+helm -n fabrikant test fabrikant
+kubectl -n fabrikant-runs logs fabrikant-netcheck
+```
+
+| Value | Default | Meaning |
+|---|---|---|
+| `server.enabled` | `true` | `false`: runner objects only, for a server outside the cluster |
+| `runner.namespace` | release namespace | Namespace of run, sandbox and proxy pods (must exist) |
+| `runner.image` / `sandboxImage` | `image` / required | Images of run and sandbox pods |
+| `runner.existingSecret`, `runner.env` | none | Environment of the run pods |
+| `runner.workers` | `4` | Concurrent trigger runs of the server |
+| `runner.resources`, `dataSizeLimit` | see `values.yaml` | Requests, limits and volume sizes |
+| `runner.startupTimeoutSeconds` / `runTimeoutSeconds` / `resultRetentionSeconds` | 300 / 3600 / 3600 | Time to start, to run, and to be fetched |
+| `runner.runtimeClassName`, `nodeSelector`, `tolerations` | none | Placement, e.g. a sandboxing runtime |
+| `runner.serviceAccount.annotations`, `launcher.serviceAccount.annotations` | none | E.g. workload identity |
+| `runner.egressProxy.allowlist` / `image` / `port` / `resources` | none / pinned tinyproxy | Egress proxy |
+| `runner.networkPolicy.enabled` | `true` | Policies and the pods' isolation check |
+| `runner.networkPolicy.blockedCidrs`, `dns`, `proxyExtraEgress`, `runExtraEgress` | private ranges, kube-dns, none | Adjust to your cluster |
+
+### Server outside the cluster
+
+Install with `--set server.enabled=false` and the same `runner.*` values. Then, on the machine of the server
+(`pip install 'fabrikant[k8s]'`):
+
+```bash
+kubectl -n fabrikant get configmap fabrikant-runner -o jsonpath='{.data.runner\.json}' > runner.json
+kubectl -n fabrikant create token fabrikant-launcher   # put it into a kubeconfig of its own
+FABRIKANT_LAUNCHER=k8s FABRIKANT_K8S_CONFIG=$PWD/runner.json KUBECONFIG=<that kubeconfig> fabrikant serve
+```
+
+The account may only manage Jobs and pods in the runner namespace. Its token expires: issue it for a suitable
+`--duration` and renew it.
 
 ## Data
 

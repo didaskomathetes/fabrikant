@@ -106,6 +106,12 @@ def resolve_relative(raw: str | Path, spec_path: str | Path | None) -> Path:
     return config.FABRIKANT_HOME / p
 
 
+def script_references(text: str) -> list[str]:
+    """The ``scripts/...`` references in a string, relative (without ``./``); paths leaving it are skipped."""
+    found = (m.group(0).removeprefix("./") for m in _SCRIPT_PATH_RE.finditer(text))
+    return [rel for rel in found if ".." not in Path(rel).parts]
+
+
 def resolve_script_paths(
     command: str,
     spec_path: str | Path | None,

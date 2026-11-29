@@ -226,6 +226,46 @@ class SessionLog:
             return
         self._exec("UPDATE sessions SET status=? WHERE session_id=?", (status, self.session_id))
 
+    # -- entries recorded elsewhere (remote runs, ADR 0072): sequence and time are the producer's
+    def ensure_session(self) -> None:
+        """Create the session row without an event (JSON store; the SQL store has the run record)."""
+        if self._sql(lambda log: None):
+            return
+        self._exec(
+            "INSERT OR IGNORE INTO sessions (session_id, project, loop, trigger, status, spec_hash, started_at) "
+            "VALUES (?, ?, ?, ?, 'running', ?, ?)",
+            (self.session_id, self.project, self.loop, self.trigger, self.spec_hash, _ts()),
+        )
+
+    def last_seq(self) -> int:
+        """Highest event sequence stored for this session (0 = none)."""
+        found: list[int] = []
+        if self._sql(lambda log: found.append(log.last_seq(self.session_id))):
+            return found[0] if found else 0
+        row = self._fetchone("SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?", (self.session_id,))
+        return int(row[0]) if row else 0
+
+    def import_event(self, seq: int, ts: str, kind: str, step_name: str, step_type: str, status: str, data: str):
+        """Store an event as recorded by the producer (``data``: redacted JSON text)."""
+        row = (seq, ts, kind, _redact(step_name), _redact(step_type), status, _redact(data))
+        if self._sql(lambda log: log.event(self.session_id, *row)):
+            return
+        self._exec(
+            "INSERT INTO events (session_id, seq, ts, kind, step_name, step_type, status, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (self.session_id, *row),
+        )
+
+    def close_session(self, status: str) -> None:
+        """Set status, end and token sums of the session row without a ``run_end`` event (JSON store)."""
+        if self._sql(lambda log: None):
+            return
+        totals = session_totals(self.session_id)
+        self._exec(
+            "UPDATE sessions SET status=?, finished_at=?, tokens_in=?, tokens_out=?, cost_usd=? WHERE session_id=?",
+            (status, _ts(), totals["tokens_in"], totals["tokens_out"], totals["cost_usd"], self.session_id),
+        )
+
     def finish(self, status: str, tokens_in: int = 0, tokens_out: int = 0, cost_usd: float = 0.0) -> None:
         self.event("run_end", status=status)
         if self._sql(lambda log: None):  # Status/end are in the run, sums from step_done events

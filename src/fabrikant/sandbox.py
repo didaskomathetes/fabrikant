@@ -63,6 +63,7 @@ from pathlib import Path
 from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .i18n import t
+from .remote import relay
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,9 @@ PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
+RUNTIME_VAR = "FABRIKANT_SANDBOX_RUNTIME"
+DOCKER_RUNTIME = "docker"
+RELAY_RUNTIME = "relay"  # inside a remote run pod: the server runs the command in a separate pod (ADR 0072)
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 
@@ -215,6 +219,12 @@ def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     return env.get(ENABLE_VAR, "").strip().lower() in _TRUTHY
 
 
+def relay_active(env: Mapping[str, str] | None = None) -> bool:
+    """Sandboxed commands run in separate pods through the relay (inside a remote run pod)."""
+    env = os.environ if env is None else env
+    return sandbox_enabled(env) and env.get(RUNTIME_VAR) == RELAY_RUNTIME
+
+
 def _helper_script_dirs() -> tuple[str, ...]:
     """The helper script directories to mount: the packaged ones (`{fabrikant_scripts}`) and
     `FABRIKANT_HOME/scripts` (`{fabrikant_home}/scripts/…` in a checkout).
@@ -242,6 +252,7 @@ class SandboxConfig:
     proxy_url: str = ""
     # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
     helper_scripts: tuple[str, ...] = ()
+    runtime: str = DOCKER_RUNTIME
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -261,6 +272,7 @@ class SandboxConfig:
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
             helper_scripts=_helper_script_dirs(),
+            runtime=env.get(RUNTIME_VAR, "") or DOCKER_RUNTIME,
         )
 
     @property
@@ -375,6 +387,11 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
     tree = _git(workdir, "write-tree", env=index_env).stdout.decode().strip()
     msg = "fabrikant-sandbox: worktree state before the agent step"
     return _git(workdir, "commit-tree", tree, "-p", head, "-m", msg, env=index_env).stdout.decode().strip()
+
+
+def snapshot_worktree(workdir: str, tmpdir: Path) -> str:
+    """Commit of the worktree's current state, uncommitted changes included; HEAD, index and files stay untouched."""
+    return _worktree_commit(workdir, tmpdir)
 
 
 def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
@@ -495,6 +512,43 @@ def finish_exchange(ex: Exchange, workdir: str) -> str | None:
         discard_exchange(ex, workdir)
 
 
+def fixed_container_env(cfg: SandboxConfig) -> dict[str, str]:
+    """Variables every sandbox container gets, set after (and winning over) the passed environment."""
+    fixed = dict(SANDBOX_ENV_OVERRIDES)
+    if cfg.proxy_url:
+        # Upper and lower case: curl/wget read only `http_proxy`, others only the uppercase ones.
+        for name, value in (
+            ("HTTP_PROXY", cfg.proxy_url),
+            ("HTTPS_PROXY", cfg.proxy_url),
+            ("NO_PROXY", NO_PROXY_HOSTS),
+        ):
+            fixed[name] = fixed[name.lower()] = value
+    return fixed
+
+
+def render_sandbox_cmd(
+    cfg: SandboxConfig,
+    session_id: str,
+    agent_cmd: list[str],
+    exchange: Exchange,
+    env: dict[str, str],
+    shell: ShellOptions | None = None,
+) -> list[str]:
+    """The argv that runs ``agent_cmd`` sandboxed: ``docker run``, or the relay client in a remote run pod."""
+    if cfg.runtime != RELAY_RUNTIME:
+        return render_docker_cmd(cfg, session_id, agent_cmd, exchange, env, shell)
+    passed = {k: v for k, v in env.items() if k not in SANDBOX_ENV_STRIP}
+    return relay.render_relay_cmd(
+        container_name(session_id),
+        agent_cmd,
+        exchange.ref,
+        exchange.in_bundle,
+        exchange.out_dir,
+        {**passed, **fixed_container_env(cfg)},
+        helpers=cfg.helper_scripts + (shell.helper_files if shell else ()),
+    )
+
+
 def render_docker_cmd(
     cfg: SandboxConfig,
     session_id: str,
@@ -565,16 +619,8 @@ def render_docker_cmd(
         if key in SANDBOX_ENV_STRIP:
             continue
         cmd += ["-e", key]
-    for key, value in SANDBOX_ENV_OVERRIDES.items():
+    for key, value in fixed_container_env(cfg).items():
         cmd += ["-e", f"{key}={value}"]
-    if cfg.proxy_url:
-        # Upper and lower case: curl/wget read only `http_proxy`, others only the uppercase ones.
-        for name, value in (
-            ("HTTP_PROXY", cfg.proxy_url),
-            ("HTTPS_PROXY", cfg.proxy_url),
-            ("NO_PROXY", NO_PROXY_HOSTS),
-        ):
-            cmd += ["-e", f"{name}={value}", "-e", f"{name.lower()}={value}"]
     cmd += ["--entrypoint", "sh", cfg.image, "-c", entrypoint_script(), "fabrikant-sandbox", exchange.ref]
     cmd.extend(agent_cmd)
     return cmd
@@ -595,7 +641,13 @@ def docker_cli_env(base: Mapping[str, str], host: Mapping[str, str] | None = Non
 
 
 def stop_container(session_id: str) -> None:
-    """Best-effort `docker rm -f` — idempotent (no-op if the container is gone)."""
+    """Best-effort `docker rm -f` — idempotent (no-op if the container is gone).
+
+    In a remote run pod the server is told to delete the sandbox pod instead."""
+    if os.environ.get(RUNTIME_VAR) == RELAY_RUNTIME:  # set by the runner for the whole run pod
+        with contextlib.suppress(OSError, ValueError):
+            relay.stop_relay(container_name(session_id))
+        return
     # Docker daemon hangs: cancel() should not hang with it.
     with contextlib.suppress(subprocess.TimeoutExpired, OSError):  # OSError: docker not installed
         subprocess.run(
@@ -686,7 +738,7 @@ def run_shell(
     # Read before the exchange: a config error must not leave refs/tmpdir behind.
     cfg = SandboxConfig.from_env()
     ex = prepare_exchange(session_id, top, default_branch_refs(top))
-    argv = render_docker_cmd(
+    argv = render_sandbox_cmd(
         cfg,
         session_id,
         ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd],

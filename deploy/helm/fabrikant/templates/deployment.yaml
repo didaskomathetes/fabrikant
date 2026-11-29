@@ -1,3 +1,4 @@
+{{- if .Values.server.enabled }}
 {{- /* Variables the chart sets itself; `env` must not repeat them. */ -}}
 {{- $managed := dict
   "FABRIKANT_HOME" .Values.persistence.mountPath
@@ -5,6 +6,11 @@
   "FABRIKANT_PORT" (.Values.containerPort | toString)
   "FABRIKANT_AUTH" .Values.auth.mode
   "FABRIKANT_COOKIE_SECURE" (ternary "1" "0" .Values.auth.cookieSecure) -}}
+{{- if .Values.runner.enabled }}
+{{- $_ := set $managed "FABRIKANT_LAUNCHER" "k8s" }}
+{{- $_ := set $managed "FABRIKANT_K8S_CONFIG" "/etc/fabrikant/runner/runner.json" }}
+{{- $_ := set $managed "FABRIKANT_WORKERS" (.Values.runner.workers | toString) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,9 +27,14 @@ spec:
       {{- include "fabrikant.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.podAnnotations .Values.runner.enabled }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.runner.enabled }}
+        checksum/runner-settings: {{ include "fabrikant.runnerSettings" . | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "fabrikant.selectorLabels" . | nindent 8 }}
@@ -31,7 +42,13 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- if .Values.runner.enabled }}
+      # The server creates the run Jobs: it needs the token of the launcher account (and nothing more).
+      serviceAccountName: {{ include "fabrikant.launcherName" . }}
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       # Service links would inject e.g. FABRIKANT_PORT=tcp://... for a Service named `fabrikant`.
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -98,6 +115,11 @@ spec:
               mountPath: {{ .Values.persistence.mountPath }}
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.runner.enabled }}
+            - name: runner-settings
+              mountPath: /etc/fabrikant/runner
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -105,6 +127,11 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.tmp.sizeLimit }}
+        {{- if .Values.runner.enabled }}
+        - name: runner-settings
+          configMap:
+            name: {{ include "fabrikant.fullname" . }}-runner
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -117,3 +144,4 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
