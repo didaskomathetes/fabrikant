@@ -63,6 +63,8 @@ check "bandit" "${BANDIT[@]}" --severity-level medium
 check "spec-reference aktuell" uv run python scripts/generate-spec-reference.py --check
 # Generated tables in other pages (issue #105)
 check "generated docs up to date" uv run python scripts/docgen.py --check
+# List of public names, compared by CI for breaking changes (issue #134)
+check "public names up to date" uv run python scripts/contract.py --check
 if [ "${#failed[@]}" -gt 0 ]; then
   log "ROT: ${failed[*]}"
   exit "$EX_FINDINGS"
