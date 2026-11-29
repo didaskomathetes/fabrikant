@@ -9,6 +9,7 @@ Current documentation for the fabrikant framework. Architecture decisions are in
 
 | Document | Role |
 |---|---|
+| [getting-started.md](getting-started.md) | First steps and the recommended opt-ins that are off by default. |
 | [roadmap.md](roadmap.md) | The plan: P0→P3 phases with a status per item (shipped / in-flight / open / deferred / dropped), the first wins, and known contradictions. |
 | [architecture.md](architecture.md) | Overview: principles, building blocks, where each topic is documented. |
 | [configuration.md](configuration.md) | Env variables, spec sources, `vars`, loop templates, GitHub identity/signed commits, deployment profile. |

@@ -62,6 +62,10 @@ pip install fabrikant
 
 ## Getting started
 
+> **Some recommended features are off by default**, for a safe and simple default setup: the agent sandbox,
+> approval before every merge, API authentication and passing PR review threads to agents. Check
+> [recommended opt-ins](docs/getting-started.md#recommended-opt-ins) before you point fabrikant at a real repository.
+
 ```bash
 mkdir my-factory && cd my-factory
 fabrikant init                          # projects/hello.fabrikant.yaml, fabrikant.env, plugins/ skeleton
@@ -69,6 +73,8 @@ fabrikant validate                      # check the specs
 fabrikant run hello greet               # run the hello example once
 fabrikant serve                         # engine + UI + scheduler on http://127.0.0.1:8321
 ```
+
+Next steps: [getting started](docs/getting-started.md).
 
 A spec is a few lines of YAML (the hello example, bundled with `fabrikant init`):
 

@@ -1,0 +1,73 @@
+# Getting started
+
+Install and run the hello example as in the [README](../README.md#getting-started). Then decide which of the opt-ins
+below your project needs.
+
+## Recommended opt-ins
+
+These are **off by default**. Some are protections that need a setup first (Docker, users, a token). Others widen
+what agents read, so you should turn them on knowingly.
+
+| Opt-in | What you get | Turn on when |
+|---|---|---|
+| [Agent sandbox](#agent-sandbox) | Agents and repository code run in a container without direct network access | agents work on code or issues you don't fully control; recommended for any real repository |
+| [Approval before merge](#approval-before-merge) | A human decides every merge | the base branch matters |
+| [API token or login](#api-token-or-login) | Writing requests need a credential; users and roles | other people or programs can reach the server |
+| [Review threads as context](#review-threads-as-context) | A comment on a PR reaches the reviewing agent | everyone who can comment on the PR is trusted to steer an agent |
+
+### Agent sandbox
+
+Without it, agents and the lint and test commands run on your host.
+
+1. Build the image from a checkout of this repository (it is not part of the package yet):
+   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox`. It needs your project's tools too.
+2. Start the egress proxy: `fabrikant egress start`. Add the hosts your builds need with `FABRIKANT_EGRESS_ALLOWLIST`.
+3. Set `FABRIKANT_SANDBOX=1` in `fabrikant.env` and restart the server.
+
+Limits: the sandbox needs the root of the git worktree as the step's workdir (so no `repo.subpath`), and `llm` or
+`human_gate` steps need an HTTP LLM provider; a CLI provider does not work with the sandbox on. Details:
+[security layers](backends.md#security-layers-for-agent-processes).
+
+### Approval before merge
+
+The `develop` template pauses for a human only when `human_gate` finds a change critical, and merges otherwise. To
+decide every merge yourself, insert an approval step after the gate:
+
+```yaml
+loops:
+  develop:
+    use: develop
+    with: {}  # your parameters
+    insert:
+      - after: gate
+        steps:
+          - {name: merge-approval, type: shell, approval: true, cmd: "true"}
+```
+
+Approve with `fabrikant approve <run_id> --project <name>` or in the UI. Also protect the base branch on your code
+host; `pr_merge` relies on that for required reviews.
+
+### API token or login
+
+By default the server listens on `127.0.0.1` only and asks for no credential. Set `FABRIKANT_TOKEN` to require a
+token for writing requests, or `FABRIKANT_AUTH=local` (or `oidc`) for users and roles. Binding to another address
+requires `local` or `oidc`. See [auth](auth.md).
+
+### Review threads as context
+
+The `pr_review` step and the `review-pr` template do not read PR comments by themselves. To hand the open review threads to the reviewer, add
+them to `review_context` (works for the `develop` and `review-pr` templates; needs `gh` on the host):
+
+```yaml
+loops:
+  review-pr:
+    use: review-pr
+    with:
+      review_context:
+        - name: threads
+          cmd: 'python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo owner/name'
+```
+
+Anyone who can comment on the pull request then writes into the prompt of an agent, and in `develop` that prompt
+also reaches the fix round, which pushes code. The content is marked as untrusted data, which lowers the risk of
+prompt injection but does not remove it. Leave `trusted` unset. Size limits: [extra_context](steps.md#extra_context-all-llm-nodes).
