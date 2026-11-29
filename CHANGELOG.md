@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
 
 ## [0.2.0] - 2026-11-29
