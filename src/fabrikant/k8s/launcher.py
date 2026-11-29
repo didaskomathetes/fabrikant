@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .. import config, hosting, retry_chains
 from ..failures import SetupError
@@ -54,7 +54,9 @@ _INPUT_PATH = "inbox/input.tar.gz"
 _START_PATH = "inbox/start"
 _ACK_PATH = "ack"
 _LOG_LINES = 20
-_UPLOAD_ATTEMPTS = 5
+_API_ATTEMPTS = 5
+
+T = TypeVar("T")
 
 
 class RunFailed(Exception):
@@ -109,11 +111,11 @@ class RunSupervisor:
         """Supervise to the end; returns the final record. The Job is deleted afterwards."""
         try:
             job, attached = self._ensure_job()
-            pod = self._wait_until_running(job)
+            pod = self._wait_until_running(job, attached)
             if pod is not None:
                 channel = AgentChannel(self.cluster, pod.name, WORKER_CONTAINER)
                 self._deliver_input(channel, attached)
-                self._watch(job, channel)
+                self._watch(job, channel, attached)
         except RunFailed as e:
             self.importer.fail(str(e), e.kind)
         except Exception as e:  # whatever happens, the run must not stay `running`
@@ -125,7 +127,7 @@ class RunSupervisor:
         return self.importer.record
 
     def _ensure_job(self) -> tuple[JobState, bool]:
-        job = self.cluster.get_job(self.name)
+        job = self._retrying(lambda: self.cluster.get_job(self.name))
         if job is not None:
             return job, True
         if reasons := unsupported_reasons(self.spec, self.request.loop, self.request):
@@ -138,10 +140,24 @@ class RunSupervisor:
                 raise
             return existing, True
 
-    def _remaining(self, job: JobState, budget: float) -> float:
-        """Deadline (on ``self.clock``) of a time budget that started when the Job was created."""
+    def _deadline(self, job: JobState, budget: float, attached: bool) -> float:
+        """Deadline (on ``self.clock``) of a time budget that started when the Job was created.
+
+        A Job taken over after a server restart gets at least the startup time again: an old Job
+        must not fail on the first API error."""
         age = (datetime.now(UTC) - job.created).total_seconds() if job.created else 0.0
-        return self.clock() + budget - max(age, 0.0)
+        deadline = self.clock() + budget - max(age, 0.0)
+        return max(deadline, self.clock() + self.settings.startup_timeout_seconds) if attached else deadline
+
+    def _retrying(self, call: Callable[[], T]) -> T:
+        """``call`` with a few attempts over transient cluster errors."""
+        for _ in range(_API_ATTEMPTS - 1):
+            try:
+                return call()
+            except ClusterError as e:
+                self._note(e)
+                self.sleep(self.settings.poll_interval_seconds)
+        return call()
 
     def _cancel_requested(self, job: JobState) -> None:
         actor = job.annotations.get(ANNOTATION_CANCEL)
@@ -163,9 +179,9 @@ class RunSupervisor:
                     reason += "\n" + scrub_text(tail)
         return reason
 
-    def _wait_until_running(self, job: JobState) -> PodState | None:
+    def _wait_until_running(self, job: JobState, attached: bool) -> PodState | None:
         """The running run pod (startup timeout, separate from the run timeout)."""
-        deadline = self._remaining(job, self.settings.startup_timeout_seconds)
+        deadline = self._deadline(job, self.settings.startup_timeout_seconds, attached)
         pod: PodState | None = None
         while True:
             try:
@@ -186,7 +202,7 @@ class RunSupervisor:
             self.sleep(self.settings.poll_interval_seconds)
 
     def _deliver_input(self, channel: AgentChannel, attached: bool) -> None:
-        if channel.has(_START_PATH):
+        if self._retrying(lambda: channel.has(_START_PATH)):
             return  # delivered before a server restart
         if attached:
             # A recovered request carries no free text: the input cannot be rebuilt faithfully.
@@ -195,17 +211,13 @@ class RunSupervisor:
             archive = Path(tmp) / "input.tar.gz"
             runinput.pack(self.spec, self.request, archive)
             data = archive.read_bytes()
-        for attempt in range(1, _UPLOAD_ATTEMPTS + 1):
-            try:
-                channel.remove(_INPUT_PATH)  # a failed attempt may have left a part of it
-                channel.put(_INPUT_PATH, data)
-                channel.touch(_START_PATH)
-                return
-            except ClusterError as e:
-                if attempt == _UPLOAD_ATTEMPTS:
-                    raise
-                self._note(e)
-                self.sleep(self.settings.poll_interval_seconds)
+
+        def upload() -> None:
+            channel.remove(_INPUT_PATH)  # a failed attempt may have left a part of it
+            channel.put(_INPUT_PATH, data)
+            channel.touch(_START_PATH)
+
+        self._retrying(upload)
 
     def _note(self, error: Exception) -> None:
         """Remember a transient error (logged once per message); the deadlines bound the retries."""
@@ -214,7 +226,7 @@ class RunSupervisor:
             log.warning("run %s: %s", self.request.run_id, message)
             self._last_error = message
 
-    def _watch(self, job: JobState, channel: AgentChannel) -> None:
+    def _watch(self, job: JobState, channel: AgentChannel, attached: bool) -> None:
         self._broker = SandboxBroker(
             self.cluster,
             self.settings,
@@ -225,7 +237,8 @@ class RunSupervisor:
             self.layout,
             self.clock,
         )
-        deadline = self._remaining(job, self.settings.startup_timeout_seconds + self.settings.run_timeout_seconds)
+        budget = self.settings.startup_timeout_seconds + self.settings.run_timeout_seconds
+        deadline = self._deadline(job, budget, attached)
         while True:
             more = False
             try:
@@ -239,9 +252,10 @@ class RunSupervisor:
                     raise RunFailed(
                         t("k8s.launcher.pod_lost", reason=self._pod_failure(pod, job)), FailureKind.INTERRUPTED
                     )
-                self._cancel_requested(job)  # after the sync: what the run produced so far is kept
             except ClusterError as e:
                 self._note(e)
+            # After the sync, so that what the run produced is kept, but also when the sync fails.
+            self._cancel_requested(job)
             if self.clock() > deadline:
                 raise RunFailed(
                     t(
@@ -260,6 +274,8 @@ class RunSupervisor:
         for part in poll.delivery.parts:
             self.importer.apply(part)
             self._cursor = part.seq
+        if self.importer.ended:  # ended from outside: stop supervising
+            return True, False
         completion = poll.delivery.completion
         if completion is not None and self._cursor >= completion.parts:
             repo = Path(self.spec["root"]) if self.spec.get("repo") else None
@@ -312,8 +328,12 @@ class KubernetesLauncher(InProcessLauncher):
         request = request.with_run_id()
         spec = load_projects().get(request.project)
         if not spec or spec.get("_error") or request.loop not in spec.get("loops", {}):
-            reason = spec.get("_error") if spec else None
-            raise SetupError(reason or t("k8s.launcher.unknown_loop", project=request.project, loop=request.loop))
+            reason = (spec.get("_error") if spec else None) or t(
+                "k8s.launcher.unknown_loop", project=request.project, loop=request.loop
+            )
+            if self.cluster.get_job(job_name(self.settings, request.run_id)) is None:
+                raise SetupError(reason)
+            return self._abandon(request, reason)  # taken over after a restart: it cannot be supervised
         spec_hash = ""
         with contextlib.suppress(OSError, KeyError):
             spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
@@ -325,7 +345,19 @@ class KubernetesLauncher(InProcessLauncher):
             return importer.record
         with project_github(spec), hosting.spec_context(spec):
             RunSupervisor(self.cluster, self.settings, spec, request, importer, layout=self.layout).run()
-            self._book(spec, request, importer.record)
+            if not importer.ended_externally:  # whoever ended it has booked it
+                self._book(spec, request, importer.record)
+        return importer.record
+
+    def _abandon(self, request: RunRequest, reason: str) -> dict:
+        """End a run whose spec no longer allows supervising it, and remove its Job."""
+        importer = RunImporter(request, "", request.chain_key, self.settings.max_result_bytes)
+        importer.open()
+        if not importer.ended:
+            importer.fail(reason, FailureKind.ENVIRONMENT)
+            if not importer.ended_externally:
+                retry_chains.record_run_end(request.project, importer.record, load_projects())
+        self._delete(request.run_id)
         return importer.record
 
     def _book(self, spec: dict, request: RunRequest, record: dict) -> None:

@@ -1,7 +1,7 @@
 """Run input: everything a remote run needs, packed on the server and unpacked in the run pod.
 
 The archive holds the run request, the expanded spec reduced to the one loop, the spec-relative
-files that loop references (prompt files, ``scripts/...``) and a git bundle of the repository branch.
+files that loop references (prompt files, ``scripts/...``) and a git bundle of the origin's branches.
 The pod therefore needs no access to the server's filesystem and no credentials to start working.
 """
 
@@ -97,7 +97,7 @@ def _referenced_files(spec: dict, loop: dict, spec_path: str) -> dict[str, Path]
 
 
 def pack(spec: dict, request: RunRequest, dest: Path) -> None:
-    """Write the input archive of ``request`` to ``dest`` (fetches the spec's repository branch first)."""
+    """Write the input archive of ``request`` to ``dest`` (fetches the spec's repository first)."""
     loop = copy.deepcopy(spec["loops"][request.loop])
     shipped = {k: v for k, v in spec.items() if k not in _SERVER_ONLY_KEYS}
     shipped["loops"] = {request.loop: loop}
@@ -109,7 +109,7 @@ def pack(spec: dict, request: RunRequest, dest: Path) -> None:
         bundle = staging / BUNDLE_NAME
         if repo:
             root = Path(spec["root"])
-            ref = gitops.bundle_branch(root, repo["branch"], bundle)
+            ref = gitops.bundle_origin(root, repo["branch"], bundle)
             documents[REPO_NAME] = asdict(
                 RepoInfo(
                     branch=repo["branch"],
@@ -131,10 +131,10 @@ def pack(spec: dict, request: RunRequest, dest: Path) -> None:
 
 
 def _checkout(info: RepoInfo, bundle: Path, mirror: Path, root: Path) -> None:
-    """Local mirror of the bundled branch as ``origin`` (the run fetches offline), real remote for pushes."""
+    """Local mirror of the bundled branches as ``origin`` (the run fetches offline), real remote for pushes."""
     mirror.mkdir(parents=True)
     _git(mirror, "init", "-q", "--bare")
-    _git(mirror, "fetch", "-q", str(bundle), f"refs/remotes/origin/{info.branch}:refs/heads/{info.branch}")
+    _git(mirror, "fetch", "-q", str(bundle), "refs/remotes/origin/*:refs/heads/*", "^refs/remotes/origin/HEAD")
     _git(mirror, "symbolic-ref", "HEAD", f"refs/heads/{info.branch}")
     root.parent.mkdir(parents=True, exist_ok=True)
     _git(root.parent, "clone", "-q", "--branch", info.branch, str(mirror), str(root))

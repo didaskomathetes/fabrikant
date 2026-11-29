@@ -8,7 +8,7 @@ With `FABRIKANT_LAUNCHER=k8s` every run executes as a Kubernetes Job instead of 
 
 1. The server writes the run record (`running`), creates a Job and, once its pod runs, copies in the input: the
    expanded spec reduced to the loop, the files it references (`prompt_file`, `scripts/...` next to the spec) and a git
-   bundle of `repo.branch`.
+   bundle of all branches of `origin` (so that a run can continue an existing branch; the run starts on `repo.branch`).
 2. The run pod executes the loop with the ordinary engine. Agents and `sandboxed: true` steps run in a further pod
    each, which the server creates on the run pod's request.
 3. While the run executes, the server polls the pod and imports record, log, session log and files. Secrets are masked
@@ -61,7 +61,8 @@ Other differences from local execution:
 - Shell steps without `sandboxed: true` (and `verify` checks) run in the run pod, next to its credentials. Mark every
   step that executes repository code with `sandboxed: true`.
 - Sandboxed agents get the agent environment of ADR 0050, including model API keys; those values pass through the
-  server's memory and the exec channel.
+  server's memory and the exec channel. While a sandboxed command runs, they are also written to the `emptyDir`
+  volumes of both pods, which live on the node's disk.
 - The server's account can create pods in the runner namespace and exec into them, hence read every Secret there. Give
   the runner its own namespace.
 - Allowlisted hosts are a possible way out for data, as in the Docker sandbox (ADR 0051). The allowlist applies to run

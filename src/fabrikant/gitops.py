@@ -233,15 +233,18 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
     raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
 
 
-def bundle_branch(repo_root: Path, branch: str, dest: Path) -> str:
-    """Fetch ``origin/<branch>`` and write it as a git bundle to ``dest``; returns the ref in the bundle.
+def bundle_origin(repo_root: Path, branch: str, dest: Path) -> str:
+    """Fetch origin and write all its branches as a git bundle to ``dest``; returns the ref of ``branch``.
 
-    :class:`GitError` if the fetch or the bundle fails."""
+    All branches, because a run may continue one that exists already (a rework of a pull request).
+    :class:`GitError` if the fetch or the bundle fails, or ``branch`` does not exist on origin."""
     ref = f"refs/remotes/origin/{branch}"
     with repo_lock(repo_root):
-        _git_fetch(repo_root, branch)
+        _git_fetch(repo_root, branch)  # fails for a branch that origin does not have
+        _git_fetch(repo_root, "*")
         p = subprocess.run(
-            ["git", "-C", str(repo_root), "bundle", "create", "-q", str(dest), ref],
+            ["git", "-C", str(repo_root), "bundle", "create", "-q", str(dest)]
+            + ["--exclude=refs/remotes/origin/HEAD", "--remotes=origin"],
             capture_output=True,
             text=True,
             timeout=300,

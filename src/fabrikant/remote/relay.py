@@ -21,7 +21,8 @@ from .paths import IoPaths
 
 CLIENT_PATH = Path(__file__).with_name("relay_client.py")
 # Where fabrikant's helper files end up in the sandbox pod (its root filesystem is read-only).
-HELPERS_DIR = "/work/.fabrikant-helpers"
+HELPERS_SUBDIR = ".fabrikant-helpers"
+HELPERS_DIR = f"/work/{HELPERS_SUBDIR}"
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
 
 # Files of a request directory.
@@ -83,17 +84,24 @@ def pending_requests(paths: IoPaths) -> list[PendingSandbox]:
     ]
 
 
-def _relocate_helpers(command: list[str], helpers: tuple[str, ...], archive: Path) -> tuple[list[str], bool]:
-    """Pack the host paths in ``helpers`` that the command uses and point the command at their new place."""
-    used = [Path(p) for p in helpers if any(p in arg for arg in command) and Path(p).exists()]
-    if not used:
-        return command, False
+def _pack_helpers(helpers: tuple[str, ...], archive: Path) -> dict[str, str]:
+    """Pack the host paths in ``helpers``; returns ``{host path: path in the sandbox pod}``.
+
+    All of them are shipped: a prompt may name a script that appears nowhere in the command."""
+    sources = [Path(p) for p in dict.fromkeys(helpers) if Path(p).exists()]
+    if not sources:
+        return {}
     with tarfile.open(archive, "w:gz") as tar:
-        for index, source in enumerate(used):
+        for index, source in enumerate(sources):
             tar.add(source, arcname=f"{index}/{source.name}", filter=_skip_caches)
-            target = f"{HELPERS_DIR}/{index}/{source.name}"
-            command = [arg.replace(str(source), target) for arg in command]
-    return command, True
+    targets = {str(source): f"{HELPERS_DIR}/{index}/{source.name}" for index, source in enumerate(sources)}
+    return dict(sorted(targets.items(), key=lambda item: -len(item[0])))  # longest first
+
+
+def _relocate(text: str, targets: Mapping[str, str]) -> str:
+    for source, target in targets.items():
+        text = text.replace(source, target)
+    return text
 
 
 def _skip_caches(info):
@@ -112,20 +120,33 @@ def render_relay_cmd(
 ) -> list[str]:
     """Write the request and return the argv of the local client that stands in for the container.
 
-    ``env`` is the complete container environment (it contains the credentials the command is meant
-    to have; it stays on the pods' memory-backed volumes and the exec channel)."""
+    ``env`` is the complete container environment. It contains the credentials the command is meant
+    to have: they are written to the pods' emptyDir volumes (on the node's disk) until
+    :func:`stop_relay` or the end of the pod, and pass through the exec channel."""
     paths = paths or IoPaths.from_env()
     directory = request_dir(paths, session)
     directory.mkdir(parents=True)
     shutil.copyfile(in_bundle, directory / BUNDLE_NAME)
-    command, has_helpers = _relocate_helpers(list(command), helpers, directory / HELPERS_NAME)
-    request = SandboxRequest(session, ref, tuple(command), dict(env), has_helpers)
+    targets = _pack_helpers(helpers, directory / HELPERS_NAME)
+    request = SandboxRequest(
+        session,
+        ref,
+        tuple(_relocate(arg, targets) for arg in command),
+        {name: _relocate(value, targets) for name, value in env.items()},
+        bool(targets),
+    )
     (directory / REQUEST_NAME).write_text(request.to_json(), encoding="utf-8")
-    return [sys.executable, "-I", str(CLIENT_PATH), str(directory), str(out_dir)]
+    # The client applies the same relocation to stdin (the prompt).
+    return [sys.executable, "-I", str(CLIENT_PATH), str(directory), str(out_dir), json.dumps(targets)]
 
 
 def stop_relay(session: str, paths: IoPaths | None = None) -> None:
-    """Tell the server that the session is over: it deletes the pod. Idempotent."""
+    """Tell the server that the session is over: it deletes the pod. Idempotent.
+
+    Also removes the request's files: they hold credentials and a copy of the repository."""
     directory = request_dir(paths or IoPaths.from_env(), session)
     if directory.is_dir():
-        (directory / CANCEL_NAME).touch()
+        (directory / CANCEL_NAME).touch()  # first: the server must not pick the request up again
+        for name in (REQUEST_NAME, BUNDLE_NAME, HELPERS_NAME, STDIN_NAME):
+            (directory / name).unlink(missing_ok=True)
+        shutil.rmtree(directory / RESPONSE_DIR, ignore_errors=True)

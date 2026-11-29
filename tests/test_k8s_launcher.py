@@ -6,15 +6,19 @@ import contextlib
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import yaml
 from k8s_fake import FakeCluster
 
-from fabrikant import config, engine, sessionlog
-from fabrikant.k8s.launcher import KubernetesLauncher
-from fabrikant.k8s.manifests import ANNOTATION_CANCEL
+from fabrikant import config, engine, runstore, sessionlog
+from fabrikant.failures import SetupError
+from fabrikant.k8s import broker
+from fabrikant.k8s.cluster import JobState
+from fabrikant.k8s.launcher import KubernetesLauncher, RunSupervisor
+from fabrikant.k8s.manifests import ANNOTATION_CANCEL, worker_job
 from fabrikant.k8s.settings import RunnerSettings
 from fabrikant.launcher import RunRequest
 from fabrikant.runs import get_run, get_run_log, reap_orphaned_runs
@@ -182,7 +186,8 @@ def test_agent_and_sandboxed_steps_run_in_separate_pods(project, cluster):
     assert _git(project, "show", "refs/fabrikant/runs/r-a:app.py") == "answer = 42"
 
 
-def test_sandbox_pod_that_cannot_be_created_fails_the_step(project, cluster):
+def test_sandbox_pod_that_cannot_be_created_fails_the_step(project, cluster, monkeypatch):
+    monkeypatch.setattr(broker, "ERROR_WINDOW_S", 0.0)
     cluster.fail_next["create_pod"] = 99
     record = _launcher(cluster).execute(RunRequest("demo", "agent", run_id="r-s"))
     assert record["status"] == "fail" or record["status"] == "error"
@@ -333,6 +338,58 @@ def test_server_restart_takes_over_running_jobs(project, cluster, monkeypatch):
     _wait(lambda: get_run("r-r", "demo")["status"] == "error")  # type: ignore[index]
     log = get_run_log("r-r", "demo") or ""
     assert log.count("$ echo started; sleep 60") == 1, "fetching the parts again does not duplicate the log"
+
+
+def _in_thread(launcher, request):
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.update(launcher.execute(request)))
+    thread.start()
+    return thread, result
+
+
+def test_cancel_works_while_the_pod_cannot_be_synced(project, cluster):
+    launcher = _launcher(cluster)
+    thread, result = _in_thread(launcher, RunRequest("demo", "slow", run_id="r-cs"))
+    _wait(lambda: "sleep 60" in (get_run_log("r-cs", "demo") or ""))
+    cluster.fail_next["exec"] = 10_000
+    assert launcher.cancel("r-cs", "test")
+    thread.join(30)
+    assert result["status"] == "error" and "test" in result["error"]
+
+
+def test_a_run_ended_from_outside_is_not_booked_again(project, cluster, monkeypatch):
+    launcher = _launcher(cluster)
+    booked: list = []
+    monkeypatch.setattr(engine, "book_run_end", lambda *a: booked.append(a))
+    thread, result = _in_thread(launcher, RunRequest("demo", "slow", run_id="r-e"))
+    _wait(lambda: "sleep 60" in (get_run_log("r-e", "demo") or ""))
+    runstore.STORE.reap("demo", "r-e", error="stale")
+    # The next record part meets the ended record; cancelling makes sure there is a write.
+    launcher.cancel("r-e", "test")
+    thread.join(30)
+    assert result["error"] == "stale" and not booked and not cluster.jobs
+
+
+def test_a_job_whose_spec_is_gone_is_ended_after_a_restart(project, cluster, projects_dir):
+    launcher = _launcher(cluster)
+    request = RunRequest("demo", "slow", run_id="r-bs")
+    cluster.run_worker = False
+    cluster.create_job(worker_job(launcher.settings, request, ""))
+    (projects_dir / "demo.fabrikant.yaml").unlink()
+    record = launcher.execute(request)
+    assert record["status"] == "error" and not cluster.jobs
+    with pytest.raises(SetupError):
+        launcher.execute(RunRequest("demo", "slow", run_id="r-new"))
+
+
+def test_an_old_job_survives_an_api_error_after_a_restart(project, cluster):
+    settings = _settings()
+    supervisor = RunSupervisor(cluster, settings, {}, RunRequest("demo", "slow", run_id="r-o"), None, clock=lambda: 0.0)  # type: ignore[arg-type]
+    old = JobState("j", "u", created=datetime(2000, 1, 1, tzinfo=UTC))
+    assert supervisor._deadline(old, 100, attached=True) == settings.startup_timeout_seconds
+    assert supervisor._deadline(old, 100, attached=False) < 0
+    cluster.fail_next["get_job"] = 2
+    assert supervisor._retrying(lambda: cluster.get_job("j")) is None
 
 
 def test_reaper_leaves_records_alone_when_the_cluster_cannot_be_asked(runs_dir, cluster, monkeypatch):

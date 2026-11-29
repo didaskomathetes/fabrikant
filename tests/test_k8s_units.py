@@ -247,10 +247,13 @@ def test_broker_limits_the_number_of_sandbox_pods(tmp_path):
     reported: list[tuple[str, bytes]] = []
 
     class Worker:
+        def has(self, relpath):
+            return False
+
         def get(self, relpath):
             return request if relpath.endswith("request.json") else b""
 
-        def put(self, relpath, data):
+        def write(self, relpath, offset, data):
             reported.append((relpath, data))
 
     cluster = FakeCluster(tmp_path)
@@ -275,10 +278,13 @@ def test_broker_reports_a_pod_that_never_starts(tmp_path):
     reported: dict[str, bytes] = {}
 
     class Worker:
+        def has(self, relpath):
+            return False
+
         def get(self, relpath):
             return request if relpath.endswith("request.json") else b""
 
-        def put(self, relpath, data):
+        def write(self, relpath, offset, data):
             reported[relpath] = data
 
     class Pending(FakeCluster):
@@ -320,10 +326,13 @@ def test_broker_rides_out_short_api_failures(tmp_path):
     reported: dict[str, bytes] = {}
 
     class Worker:
+        def has(self, relpath):
+            return False
+
         def get(self, relpath):
             return request if relpath.endswith("request.json") else b""
 
-        def put(self, relpath, data):
+        def write(self, relpath, offset, data):
             reported[relpath] = data
 
     class Flaky(FakeCluster):
@@ -355,6 +364,119 @@ def test_broker_rides_out_short_api_failures(tmp_path):
     for _ in range(broker.MAX_CONSECUTIVE_ERRORS + 2):
         made.tick(pending)
     assert not reported, "no failure is reported for errors that pass"
+
+
+class _RunPod:
+    """Run pod of one sandbox request, with switchable exec failures."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.down = False
+        self.request = SandboxRequest("s", "ref", ("true",)).to_json().encode()
+
+    def has(self, relpath):
+        return relpath in self.files
+
+    def get(self, relpath):
+        return self.request if relpath.endswith("request.json") else b""
+
+    def write(self, relpath, offset, data):
+        if self.down:
+            raise ClusterError("exec unavailable")
+        self.files[relpath] = self.files.get(relpath, b"")[:offset] + data
+
+
+def _broker(cluster, worker, clock=lambda: 0.0):
+    settings = RunnerSettings.from_mapping(MINIMAL)
+    return broker.SandboxBroker(cluster, settings, "r", JobState("j", "u"), worker, "", clock=clock)
+
+
+def test_broker_does_not_run_an_answered_request_again(tmp_path):
+    worker = _RunPod()
+    worker.files["sandbox/s/response/exit"] = b"0\n"
+    cluster = FakeCluster(tmp_path)
+    _broker(cluster, worker).tick((PendingSandbox("s", True, False),))  # a restarted server
+    assert not cluster.created_pods
+
+
+def test_broker_keeps_trying_to_report_a_failure(tmp_path):
+    class Gone(FakeCluster):
+        def create_pod(self, manifest):
+            pass
+
+        def get_pod(self, name):
+            return None
+
+        def delete_pod(self, name):
+            pass
+
+    worker = _RunPod()
+    made = _broker(Gone(tmp_path), worker)
+    pending = (PendingSandbox("s", True, False),)
+    made.tick(pending)  # created
+    worker.down = True
+    made.tick(pending)  # the pod is gone and the run pod cannot be told
+    made.tick(pending)
+    assert not worker.files
+    worker.down = False
+    made.tick(pending)
+    assert worker.files["sandbox/s/response/exit"] == b"70\n"
+
+
+def test_broker_gives_up_only_after_errors_have_lasted(tmp_path):
+    class Down(FakeCluster):
+        def create_pod(self, manifest):
+            raise ClusterError("unavailable")
+
+    worker, now = _RunPod(), [0.0]
+    made = _broker(Down(tmp_path), worker, clock=lambda: now[0])
+    pending = (PendingSandbox("s", True, False),)
+    for _ in range(broker.MAX_CONSECUTIVE_ERRORS + 3):
+        made.tick(pending)
+    assert not worker.files, "many errors in a short time are not enough"
+    now[0] = broker.ERROR_WINDOW_S
+    made.tick(pending)
+    assert "sandbox/s/response/exit" in worker.files
+
+
+def test_broker_does_not_restart_a_running_command(tmp_path):
+    class Started(FakeCluster):
+        def __init__(self, root):
+            super().__init__(root)
+            self.scripts: list[str] = []
+
+        def create_pod(self, manifest):
+            raise AlreadyExists("from before the restart")
+
+        def get_pod(self, name):
+            from fabrikant.k8s.cluster import PodState
+
+            return PodState(name, "Running")
+
+        def exec(self, pod, container, argv, stdin=b""):
+            self.scripts.append(argv[2])
+            return ExecResult(0, b"7")  # the size of the start marker
+
+    cluster = Started(tmp_path)
+    made = _broker(cluster, _RunPod())
+    pending = (PendingSandbox("s", True, False),)
+    made.tick(pending)
+    made.tick(pending)
+    assert len(cluster.scripts) == 1, "only the check for the start marker, nothing is uploaded again"
+
+
+def test_positional_writes_can_be_repeated(tmp_path):
+    cluster = FakeCluster(tmp_path)
+    (tmp_path / "io").mkdir()
+    cluster.jobs["j"] = {"io": tmp_path / "io"}
+    channel = transfer.AgentChannel(cluster, "j-pod", "worker")
+    for _ in range(2):
+        channel.write("out", 0, b"abc")
+        channel.write("out", 3, b"def")
+    assert channel.get("out") == b"abcdef"
+    with pytest.raises(ClusterError, match="exit 2"):  # the gap
+        channel.write("out", 10, b"x")
+    cluster.jobs.clear()
 
 
 def test_cancel_with_an_unreachable_cluster(runs_dir, monkeypatch, tmp_path):

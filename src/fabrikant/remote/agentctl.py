@@ -4,6 +4,7 @@ The server initiates every transfer, so it also works behind NAT and the pod nee
 credentials nor a route to the server. All binary content travels as base64 text.
 
 - ``put PATH LENGTH``  append LENGTH base64 characters from stdin to PATH (below the exchange dir)
+- ``write PATH OFFSET LENGTH``  the same, but at byte OFFSET of PATH: repeating it changes nothing
 - ``touch PATH``       create a marker
 - ``remove PATH``      delete a file (before it is written again)
 - ``poll AFTER``       JSON: result parts above AFTER, completion marker, pending sandbox commands
@@ -35,7 +36,7 @@ _BOOTSTRAP = (
 COMMAND = ("python", "-I", "-c", _BOOTSTRAP)
 
 
-def _put(paths: IoPaths, relpath: str, length: int, stdin: BinaryIO) -> None:
+def _put(paths: IoPaths, relpath: str, length: int, stdin: BinaryIO, offset: int | None = None) -> None:
     encoded = b""
     while len(encoded) < length:  # the exec channel cannot signal end of input: read exactly `length`
         chunk = stdin.read(length - len(encoded))
@@ -44,8 +45,17 @@ def _put(paths: IoPaths, relpath: str, length: int, stdin: BinaryIO) -> None:
         encoded += chunk
     target = paths.resolve(relpath)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("ab") as f:
-        f.write(base64.b64decode(encoded, validate=True))
+    data = base64.b64decode(encoded, validate=True)
+    if offset is None:
+        with target.open("ab") as f:
+            f.write(data)
+        return
+    size = target.stat().st_size if target.is_file() else 0
+    if not 0 <= offset <= size:
+        raise ValueError(f"gap in {relpath}: offset {offset}, size {size}")
+    with target.open("r+b" if target.is_file() else "wb") as f:
+        f.seek(offset)  # no truncation: a reader may be past this point
+        f.write(data)
 
 
 def _poll(paths: IoPaths, after: int) -> str:
@@ -67,6 +77,8 @@ def run(argv: list[str], paths: IoPaths, stdin: BinaryIO, stdout: TextIO) -> int
         match argv:
             case ["put", relpath, length]:
                 _put(paths, relpath, int(length), stdin)
+            case ["write", relpath, offset, length]:
+                _put(paths, relpath, int(length), stdin, int(offset))
             case ["touch", relpath]:
                 target = paths.resolve(relpath)
                 target.parent.mkdir(parents=True, exist_ok=True)

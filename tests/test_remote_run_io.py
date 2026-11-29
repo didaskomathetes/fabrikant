@@ -225,7 +225,8 @@ def test_relay_replaces_docker_run_and_stop(tmp_path, monkeypatch):
     )
 
     directory = paths.sandbox / "fabrikant-agent-s1"
-    assert argv[:2] == [sys.executable, "-I"] and argv[-2] == str(directory)
+    assert argv[:2] == [sys.executable, "-I"] and argv[3] == str(directory)
+    assert json.loads(argv[-1]) == {str(helpers): f"{relay.HELPERS_DIR}/0/helpers"}
     request = relay.SandboxRequest.from_json((directory / "request.json").read_text())
     assert request.env["API_KEY"] == "k" and request.env["HOME"] == "/home/agent"
     assert request.env["HTTPS_PROXY"] == "http://10.0.0.1:8888"
@@ -234,10 +235,59 @@ def test_relay_replaces_docker_run_and_stop(tmp_path, monkeypatch):
 
     sandbox.stop_container("s1")
     assert (directory / "cancel").is_file()
+    assert [p.name for p in directory.iterdir()] == ["cancel"], "no credentials or repository copy stay behind"
     assert relay.pending_requests(paths)[0].cancelled
     sandbox.stop_container("unknown")  # idempotent
     with pytest.raises(ValueError, match="invalid"):
         relay.request_dir(paths, "../x")
+
+
+def test_helpers_named_only_in_prompt_or_environment_are_shipped(tmp_path):
+    helpers = tmp_path / "scripts"
+    helpers.mkdir()
+    (helpers / "status.py").write_text("print()\n")
+    (tmp_path / "in.bundle").write_bytes(b"bundle")
+    argv = relay.render_relay_cmd(
+        "s2",
+        ["agent"],
+        "ref",
+        tmp_path / "in.bundle",
+        tmp_path,
+        {"TOOLS": f"{helpers}/status.py"},
+        helpers=(str(helpers),),
+        paths=IoPaths(tmp_path / "io"),
+    )
+    directory = tmp_path / "io" / "sandbox" / "s2"
+    request = relay.SandboxRequest.from_json((directory / "request.json").read_text())
+    moved = f"{relay.HELPERS_DIR}/0/scripts/status.py"
+    assert request.has_helpers and request.env["TOOLS"] == moved
+    (directory / "response").mkdir()
+    (directory / "response" / "exit").write_text("0\n")
+    prompt = io.BytesIO(f"run {helpers}/status.py".encode())
+    relay_client.relay(directory, tmp_path, prompt, io.BytesIO(), io.BytesIO(), json.loads(argv[-1]))
+    assert (directory / "stdin").read_text() == f"run {moved}"
+
+
+def test_input_contains_every_branch_of_the_origin(tmp_path):
+    origin, root, other = tmp_path / "origin.git", tmp_path / "root", tmp_path / "other"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    _repo(other)
+    _git(other, "remote", "add", "origin", str(origin))
+    _git(other, "push", "-q", "origin", "main")
+    subprocess.run(["git", "clone", "-q", str(origin), str(root)], check=True, capture_output=True)
+    _git(other, "checkout", "-q", "-b", "feat/issue-5")
+    (other / "work.txt").write_text("earlier work\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-q", "-m", "work")
+    _git(other, "push", "-q", "origin", "feat/issue-5")
+    spec = {"name": "demo", "root": str(root), "repo": {"branch": "main"}, "loops": {"l": {"steps": []}}}
+
+    runinput.pack(spec, RunRequest("demo", "l", run_id="r"), tmp_path / "input.tar.gz")
+    runinput.unpack(tmp_path / "input.tar.gz", tmp_path / "home")
+
+    pod = tmp_path / "home" / "repos" / "demo"
+    assert _git(pod, "show", "origin/feat/issue-5:work.txt") == "earlier work"
+    assert _git(pod, "rev-parse", "--abbrev-ref", "HEAD") == "main"
 
 
 def test_relay_client_mirrors_the_response(tmp_path):

@@ -62,6 +62,13 @@ class AgentChannel(PodChannel):
         for chunk in encoded_chunks(data):
             self._agentctl("put", relpath, str(len(chunk)), stdin=chunk)
 
+    def write(self, relpath: str, offset: int, data: bytes) -> None:
+        """Write ``data`` at ``offset``; safe to repeat when a reply was lost or after a server restart."""
+        if not data:
+            self.touch(relpath)
+        for index, chunk in enumerate(encoded_chunks(data)):
+            self._agentctl("write", relpath, str(offset + index * CHUNK_BYTES), str(len(chunk)), stdin=chunk)
+
     def remove(self, relpath: str) -> None:
         """Delete a file (``put`` appends: remove before writing a file again)."""
         self._agentctl("remove", relpath)

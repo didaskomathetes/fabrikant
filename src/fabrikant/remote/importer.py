@@ -57,6 +57,7 @@ class RunImporter:
         self.max_bytes = max_bytes
         self.record: dict[str, Any] = {}
         self.ended = False  # the stored run has a final status: nothing more is imported
+        self.ended_externally = False  # someone else ended it while it was being imported
         self._result: dict[str, Any] = {}
         self._status = ""
         self._files: set[str] = set()
@@ -140,7 +141,7 @@ class RunImporter:
         try:
             STORE.write(self.request.project, self.request.run_id, record, expect=RunStatus.RUNNING)
         except PreconditionError:  # ended from outside (stale reaper): that record applies
-            self.ended = True
+            self.ended = self.ended_externally = True
             self.record = STORE.get_record(self.request.run_id, self.request.project) or self.record
             return
         except RunStoreError as e:
@@ -167,7 +168,8 @@ class RunImporter:
             )
 
     def _apply_file(self, chunk: FileChunk) -> None:
-        pattern = re.escape(self.request.run_id) + r"[A-Za-z0-9._-]*"
+        # The rest may come from a step name; anything but separators and control characters.
+        pattern = re.escape(self.request.run_id) + r"[^/\\\x00-\x1f\x7f]*"
         if not re.fullmatch(pattern, chunk.name) or Path(chunk.name).suffix in (".json", ".log", ".lock"):
             raise DeliveryError(f"invalid run file name: {chunk.name!r}")
         self._write_at(runs_dir_for(self.request.project) / chunk.name, chunk.offset, chunk.data)

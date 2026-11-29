@@ -1,6 +1,7 @@
 """Stand-in for a sandbox container's process, run as a script with the standard library only.
 
-``relay_client.py REQUEST_DIR OUT_DIR``: captures stdin, then mirrors what the server writes to
+``relay_client.py REQUEST_DIR OUT_DIR [RELOCATIONS]``: captures stdin (replacing the paths named in
+the JSON object RELOCATIONS), then mirrors what the server writes to
 ``REQUEST_DIR/response`` (stdout, stderr), copies the result bundle to OUT_DIR and exits with the
 command's exit code. It deliberately imports nothing from fabrikant: its environment is the
 scrubbed environment of the sandboxed command (ADR 0050).
@@ -8,6 +9,7 @@ scrubbed environment of the sandboxed command (ADR 0050).
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import time
@@ -36,9 +38,19 @@ def _finished(marker: Path) -> bool:
     return marker.is_file() and marker.read_bytes().endswith(b"\n")
 
 
-def relay(directory: Path, out_dir: Path, stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO) -> int:
+def relay(
+    directory: Path,
+    out_dir: Path,
+    stdin: BinaryIO,
+    stdout: BinaryIO,
+    stderr: BinaryIO,
+    relocations: dict[str, str] | None = None,
+) -> int:
     """Run one session to its end; returns the exit code."""
-    (directory / "stdin").write_bytes(stdin.read())
+    data = stdin.read()
+    for source, target in (relocations or {}).items():
+        data = data.replace(source.encode(), target.encode())
+    (directory / "stdin").write_bytes(data)
     (directory / "ready").touch()
     response = directory / "response"
     offsets = {"stdout": 0, "stderr": 0}
@@ -62,7 +74,8 @@ def relay(directory: Path, out_dir: Path, stdin: BinaryIO, stdout: BinaryIO, std
 
 def main() -> int:
     directory, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
-    return relay(directory, out_dir, sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer)
+    relocations = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    return relay(directory, out_dir, sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer, relocations)
 
 
 if __name__ == "__main__":  # pragma: no cover

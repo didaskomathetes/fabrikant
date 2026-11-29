@@ -100,12 +100,19 @@ def test_log_and_events_can_be_imported_again(importer):
         (_part(1, PartKind.FILE, FileChunk("other.bundle", 0, b"").encode()), "file name"),
         (_part(1, PartKind.FILE, FileChunk("r-1.json", 0, b"").encode()), "file name"),
         (_part(1, PartKind.FILE, FileChunk("r-1.log", 0, b"").encode()), "file name"),
+        (_part(1, PartKind.FILE, FileChunk("r-1-a/../x", 0, b"").encode()), "file name"),
+        (_part(1, PartKind.FILE, FileChunk("r-1-a\nb", 0, b"").encode()), "file name"),
         (_part(1, PartKind.LOG, b"x" * 100_001), "100000"),
     ],
 )
 def test_malformed_parts_are_rejected(importer, part, message):
     with pytest.raises(DeliveryError, match=message):
         importer.apply(part)
+
+
+def test_run_files_may_carry_step_names_with_spaces_and_umlauts(importer):
+    importer.apply(_part(1, PartKind.FILE, FileChunk("r-1-Prüfe den Code.prompt.md", 0, b"p").encode()))
+    assert (config.RUNS_DIR / "demo" / "r-1-Prüfe den Code.prompt.md").read_bytes() == b"p"
 
 
 def test_unwritable_record_is_a_delivery_error(importer):
