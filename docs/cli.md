@@ -7,14 +7,14 @@
 
 <!-- [[[cog gen.cli_commands() ]]] -->
 
-Global options, written before the command: `--profile <homelab|cloud>` (Deployment profile (default: $FABRIKANT_PROFILE or homelab)).
+Global options, written before the command: `--profile <homelab|cloud>` (Deployment profile; default: $FABRIKANT_PROFILE, otherwise homelab).
 
 | Command | Purpose |
 |---|---|
 | `init [<dir>]` | Scaffold a project directory (specs, fabrikant.env, plugin skeleton) |
 | `list` | Show projects + loops |
 | `validate [<specs>...] [--offline]` | Validate specs |
-| `project add <path>` | Register a target-repo spec (project add <path>, ADR 0047) |
+| `project add <path>` | Register the fabrikant spec of a target repository (ADR 0047) |
 | `template list` | List all templates (bundled + user dir) with required parameters |
 | `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
@@ -22,23 +22,23 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
 | `golden show <project> [<name>]` | Show goldens |
 | `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes]` | Compare a loop against its golden baseline |
-| `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history (show/export: single run + session log) |
+| `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history, a single run, or its export |
 | `runs show <run_id> [--project <PROJECT>]` | Show a single run (fields, steps, session log) |
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
-| `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec-change proposals made by agents (list/show/apply/reject) |
+| `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec change proposals made by agents |
 | `approve <run_id> [--project <PROJECT>]` | Approve a needs_approval run (resumes it) |
 | `reject <run_id> [--project <PROJECT>]` | Reject a needs_approval run (ends it) |
-| `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Run JSON + session log → SQL run store (ADR 0034, idempotent) |
-| `import-runs` | P0 run JSONs → SQLite session log (ADR 0002) |
-| `retry-backfill` | Create chains for fully failed triggers (one-off, idempotent, ADR 0036) |
+| `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
+| `import-runs` | Import run JSON files into the session log of the JSON run store (ADR 0002) |
+| `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
 | `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
 | `resume <project> [<loop>]` | Resume project/loop |
 | `disable <project> [<loop>] [--until <ISO>]` | Block triggers AND manual runs |
 | `user add\|passwd\|role <name> [viewer\|operator\|admin] [--password-stdin]` | Manage users (FABRIKANT_AUTH=local, ADR 0030) |
-| `chat <message>...` | Chat command / LLM copilot |
-| `alert [<test>] [--project <PROJECT>]` | Test alert channels (alert test [--project X]) |
+| `chat <message>...` | Send a chat command or question to the copilot |
+| `alert [<test>] [--project <PROJECT>]` | Send a test message to the alert channels |
 | `agent-env` | Print the scrubbed agent env as KEY=VALUE (ADR 0050, for opencode-serve) |
 | `egress start\|stop\|status` | Default-deny egress proxy (ADR 0051) |
 | `fetch <url> [--approved-domains <APPROVED_DOMAINS>] [--approved-urls <APPROVED_URLS>] [--out <OUT>] [--ledger <LEDGER>] [--spec <SPEC>] [--loop <LOOP>] [--detectors <DETECTORS>] [--json]` | Research fetcher: fetch a page, clean it, injection scan (ADR 0060) |
@@ -48,8 +48,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | Command | Argument | Meaning |
 |---|---|---|
 | `init` | `<dir>` | Target directory (default: current directory) |
-| `validate` | `<specs>...` | only these spec files (default: all sources) |
-| `validate` | `--offline` | skip host-dependent checks (root directory) — CI |
+| `validate` | `<specs>...` | Only these spec files (default: all sources) |
+| `validate` | `--offline` | Skip checks that depend on this machine, such as the root directory (for CI) |
 | `project` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
 | `template create` | `<name>` | Template name (e.g. develop, docs, hotfix, dogfood) |
 | `template create` | `--project <PROJECT>` | Project name for the scaffolded spec (default: template name) |
@@ -61,7 +61,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `golden capture` | `<run_id>` | Id of the finished baseline run |
 | `golden capture` | `--name <NAME>` | Golden name (default: loop name) |
 | `golden capture` | `--force` | Capture even if the run is already the baseline of another golden (its mark is replaced) |
-| `golden show` | `<name>` | a specific golden (default: all) |
+| `golden show` | `<name>` | A specific golden (default: all) |
 | `eval` | `<project>` | Project (omit with --golden) |
 | `eval` | `<loop>` | Loop (omit with --golden) |
 | `eval` | `--name <NAME>` | Golden name (default: loop name) |
@@ -77,7 +77,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
 | `pause` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
 | `disable` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
-| `user` | `viewer\|operator\|admin` | Role (add: default viewer) |
+| `user` | `viewer\|operator\|admin` | Role of the user (add: default viewer) |
 | `user` | `--password-stdin` | Read the password from stdin (automation) |
 | `fetch` | `<url>` | URL to fetch (requires auto-approval) |
 | `fetch` | `--approved-domains <APPROVED_DOMAINS>` | Comma-separated domains (auto-approval) |
