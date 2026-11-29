@@ -40,17 +40,18 @@ class UnsafeBlockError(Exception):
 
 
 @contextlib.contextmanager
-def _english() -> Iterator[None]:
-    """Messages in English, whatever the language of the machine that generates."""
-    previous = os.environ.get("FABRIKANT_LANG")
-    os.environ["FABRIKANT_LANG"] = "en"
+def _environment(**values: str) -> Iterator[None]:
+    """Set environment variables for the duration of the block, then restore the previous state."""
+    previous = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
     try:
         yield
     finally:
-        if previous is None:
-            del os.environ["FABRIKANT_LANG"]
-        else:
-            os.environ["FABRIKANT_LANG"] = previous
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _cell(text: str) -> str:
@@ -85,22 +86,21 @@ def _value_name(action: argparse.Action) -> str:
     return action.dest if not action.option_strings else action.dest.upper()
 
 
-def _usage(action: argparse.Action) -> str:
-    """How one argument is written on the command line."""
+def _notation(action: argparse.Action) -> str:
+    """One argument as written on the command line, without the brackets that mark it optional."""
     name = _value_name(action)
     if not action.option_strings:
         # A fixed set of words is written as the words themselves, a value as <name>.
         word = name if action.choices is not None else f"<{name}>"
-        if action.nargs == "?":
-            return f"[{word}]"
-        if action.nargs == "*":
-            return f"[{word}...]"
-        if action.nargs == "+":
-            return f"{word}..."
-        return word
+        return f"{word}..." if action.nargs in ("*", "+") else word
     flag = action.option_strings[0]
-    text = flag if action.nargs == 0 else f"{flag} <{name}>"
-    return text if action.required else f"[{text}]"
+    return flag if action.nargs == 0 else f"{flag} <{name}>"
+
+
+def _usage(action: argparse.Action) -> str:
+    """:func:`_notation` in the usage line: optional arguments in brackets."""
+    optional = not action.required if action.option_strings else action.nargs in ("?", "*")
+    return f"[{_notation(action)}]" if optional else _notation(action)
 
 
 def _commands(
@@ -124,7 +124,7 @@ def cli_parser() -> argparse.ArgumentParser:
 
 
 def render_cli(parser: argparse.ArgumentParser | None = None) -> str:
-    with _english():
+    with _environment(FABRIKANT_LANG="en"):  # help texts in English, whatever the machine's language
         parser = parser or cli_parser()
         commands = list(_commands(parser))
     rows, details = [], []
@@ -132,13 +132,11 @@ def render_cli(parser: argparse.ArgumentParser | None = None) -> str:
         usage = " ".join([command, *(_usage(a) for a in _arguments(child))])
         rows.append((f"`{_cell(usage)}`", _cell(summary)))
         details += [
-            (f"`{command}`", f"`{_cell(_usage(a).strip('[]'))}`", _cell(a.help or ""))
-            for a in _arguments(child)
-            if a.help
+            (f"`{command}`", f"`{_cell(_notation(a))}`", _cell(a.help or "")) for a in _arguments(child) if a.help
         ]
     parts = [
         "Global options, written before the command: "
-        + ", ".join(f"`{_usage(a).strip('[]')}` ({_cell(a.help or '')})" for a in _arguments(parser))
+        + ", ".join(f"`{_notation(a)}` ({_cell(a.help or '')})" for a in _arguments(parser))
         + ".",
         _table(("Command", "Purpose"), rows),
         "### Arguments and options",
@@ -258,20 +256,6 @@ def main(argv: list[str] | None = None, pages: list[Path] | None = None) -> int:
     ):
         options = [*mode, "-U", "-I", str(SCRIPTS_DIR), "-p", "import docgen as gen", "--verbosity=1"]
         return Cog().main(["cog", *options, *(str(page) for page in pages)])
-
-
-@contextlib.contextmanager
-def _environment(**values: str) -> Iterator[None]:
-    previous = {key: os.environ.get(key) for key in values}
-    os.environ.update(values)
-    try:
-        yield
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
 
 
 if __name__ == "__main__":
