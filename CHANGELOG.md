@@ -6,6 +6,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+
 ### Added
 
 - Docs: [getting started](docs/getting-started.md) lists recommended opt-ins that are off by default.
