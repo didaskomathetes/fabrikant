@@ -4,29 +4,23 @@ Integration tests: real engine, git (with a bare ``origin``), run worktree, revi
 the real ``claude_code`` backend. Only the ``claude`` program (``tests/sandbox_stub/claude``) and the
 GitHub API are stand-ins.
 
-``host`` runs the stand-in as a host process. ``docker`` runs it in a real agent container, so the
-changes travel back through the sandbox exchange; it needs the image from ``tests/sandbox_stub``::
-
-    docker build -t fabrikant-sandbox-stub tests/sandbox_stub
-    FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+The stand-in runs on the host and, with the changes travelling back through the sandbox exchange, in a
+real agent container (see the ``agent_runtime`` fixture).
 """
 
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-from fabrikant import config, engine, gitops, sandbox
+from fabrikant import config, engine, gitops
 from fabrikant.i18n import t
 from fabrikant.steps import pr_review
 
-STUB_DIR = Path(__file__).parent / "sandbox_stub"
-IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
 PROJECT = "guard"
 BRANCH = "feature/answer"
 PR_NUMBER = 7
@@ -43,21 +37,6 @@ class _Repos:
     origin: Path  # bare repository standing in for GitHub
     root: Path  # the project's checkout
     reviews: list[str] = field(default_factory=list)  # events posted by the reviewer
-
-
-@pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
-def agent_runtime(request, monkeypatch) -> str:
-    # The backend wants `claude` on the host PATH even when it runs in the container.
-    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
-    if request.param == "host":
-        return "host"
-    image = os.environ.get(IMAGE_ENV)
-    if not image:
-        pytest.skip(f"{IMAGE_ENV} is not set (see the module docstring)")
-    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
-    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
-    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-in needs no network
-    return "docker"
 
 
 @pytest.fixture
