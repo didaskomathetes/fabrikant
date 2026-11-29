@@ -33,10 +33,12 @@ background, a CLI is killed. The model dropdown sits in the chat's title bar.
 
 With `FABRIKANT_SANDBOX=1` every CLI call runs in the agent container (ADR 0054), in an empty throwaway repository
 that is removed afterwards. The container does not see the host's CLI login, so set the credential in
-`fabrikant.env`: `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`.
-The sandbox image and the egress proxy must be set up as for agent steps
-([security layers](backends.md#security-layers-for-agent-processes)); the Copilot API hosts (`*.githubcopilot.com`)
-are not among the proxy's built-in hosts, add them to `FABRIKANT_EGRESS_ALLOWLIST`.
+`fabrikant.env`: `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for `claude`. The sandbox image and the egress proxy
+must be set up as for agent steps ([security layers](backends.md#security-layers-for-agent-processes)).
+
+**`copilot` does not work in the sandbox yet:** on its first run it unpacks more into `HOME` than the container
+provides, and its API hosts (`*.githubcopilot.com`) are not among the proxy's built-in hosts. With the sandbox on,
+use `claude` or an HTTP provider.
 
 ## Connections (ADR 0052)
 

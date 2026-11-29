@@ -25,8 +25,9 @@ Without it, agents and the lint and test commands run on your host.
 3. Set `FABRIKANT_SANDBOX=1` in `fabrikant.env` and restart the server.
 
 Limits: the sandbox needs the root of the git worktree as the step's workdir (so no `repo.subpath`). Command-line LLM
-providers run in the sandbox too and then need their credential in the environment, not just a CLI login
-([LLM providers](chat.md#cli-providers-and-the-sandbox)). Details:
+providers run in the sandbox too: `claude` then needs its credential in the environment, not just a CLI login, and
+`copilot` does not work there yet ([LLM providers](chat.md#cli-providers-and-the-sandbox)). `copilot` is the `develop`
+template's default gate provider, so set `gate_provider` to another one. Details:
 [security layers](backends.md#security-layers-for-agent-processes).
 
 ### Approval before merge

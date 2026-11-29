@@ -15,7 +15,8 @@ All notable changes to fabrikant are documented here. The format follows
 - With `FABRIKANT_SANDBOX=1`, command-line LLM providers (`FABRIKANT_LLM_*_CLI`) failed on every call (`not a git
   repository`). Each call now runs in the container in an empty throwaway repository. The container does not see the
   host's CLI login: set the credential in the environment
-  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)).
+  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)). This makes `claude` work; `copilot`
+  still fails in the sandbox because it does not fit into the container's `HOME`.
 
 ## [0.2.0] - 2026-11-29
 
