@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for the `copilot` CLI as LLM provider (tests/test_llm_cli_integration.py): answers with the
+# prompt it got on stdin and its working directory, on one line.
+prompt=$(cat | tr '\n' ' ')
+echo "written during an LLM call" > leftover.txt
+printf '{"type": "result", "result": "prompt=%s cwd=%s"}\n' "$prompt" "$(pwd)"

@@ -17,7 +17,8 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
   name → underscores in the env prefix).
 - **CLI providers** (`_CLI` instead of `_URL`, auth = the CLI's login, no key): `FABRIKANT_LLM_CLAUDE_CLI=claude`
   / `FABRIKANT_LLM_COPILOT_CLI=copilot` + `_MODEL`. Runs without tools and without repo instructions (plain text
-  answer); `temperature`/`max_tokens` are ignored.
+  answer); `temperature`/`max_tokens` are ignored. With the sandbox on, see
+  [below](#cli-providers-and-the-sandbox).
 - **Legacy** (one endpoint, becomes provider `default`): `FABRIKANT_LLM_URL`, `FABRIKANT_LLM_MODEL`, optionally
   `FABRIKANT_LLM_KEY`.
 
@@ -27,6 +28,15 @@ current specs + the latest failed runs; if it proposes a spec change, it is vali
 `apply <project>` (nothing is written without consent). While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar.
+
+### CLI providers and the sandbox
+
+With `FABRIKANT_SANDBOX=1` every CLI call runs in the agent container (ADR 0054), in an empty throwaway repository
+that is removed afterwards. The container does not see the host's CLI login, so set the credential in
+`fabrikant.env`: `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`.
+The sandbox image and the egress proxy must be set up as for agent steps
+([security layers](backends.md#security-layers-for-agent-processes)); the Copilot API hosts (`*.githubcopilot.com`)
+are not among the proxy's built-in hosts, add them to `FABRIKANT_EGRESS_ALLOWLIST`.
 
 ## Connections (ADR 0052)
 

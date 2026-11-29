@@ -10,6 +10,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Docs: [getting started](docs/getting-started.md) lists recommended opt-ins that are off by default.
 
+### Fixed
+
+- With `FABRIKANT_SANDBOX=1`, command-line LLM providers (`FABRIKANT_LLM_*_CLI`) failed on every call (`not a git
+  repository`). Each call now runs in the container in an empty throwaway repository. The container does not see the
+  host's CLI login: set the credential in the environment
+  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)).
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

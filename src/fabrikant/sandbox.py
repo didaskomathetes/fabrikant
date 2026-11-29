@@ -329,6 +329,17 @@ def _git(
     return p
 
 
+def init_scratch_repo(path: str) -> None:
+    """Make the empty directory ``path`` a git worktree with one empty commit: the least the exchange
+    needs, for a call that carries no repository content (CLI LLM calls).
+
+    Raises:
+        SandboxError: git failed."""
+    _git(path, "init", "-q")
+    commit = ("commit", "-q", "--no-verify", "--allow-empty", "--no-gpg-sign", "-m", "fabrikant-sandbox: scratch")
+    _git(path, *commit, env=_GIT_IDENTITY)
+
+
 def _require_worktree_root(workdir: str) -> None:
     """`workdir` must be the root of a git worktree. In a subdirectory the
     bundle would contain the whole repo and the root-relative patch would be applied in the wrong place."""

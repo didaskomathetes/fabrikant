@@ -19,7 +19,7 @@ Jobs run in the repository root (no `working-directory`).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
 - `sandbox`: integration tests with a real agent container (`pytest -m docker`). It builds the tiny image from
-  `tests/sandbox_stub/` (git plus a stand-in `claude`), so it needs no tokens, model or network at test time.
+  `tests/sandbox_stub/` (git plus stand-in agent CLIs), so it needs no tokens, model or network at test time.
   Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image.
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 

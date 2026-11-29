@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +14,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sessionlog
+from fabrikant import agentenv, config, connections, procs, sandbox, sessionlog
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -35,6 +36,9 @@ AMBIENT_ENV_VARS = (
 # serve_forever() prüft das Shutdown-Flag nur alle poll_interval Sekunden; der
 # Default (0.5 s) kostete jeden HTTP-Test eine halbe Sekunde im Teardown.
 SERVER_POLL_INTERVAL_S = 0.01
+# Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
+STUB_DIR = Path(__file__).parent / "sandbox_stub"
+SANDBOX_IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
 
 
 # Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
@@ -189,3 +193,24 @@ def _default_message_language(monkeypatch):
     Tests of the default language itself unset the variable explicitly (see test_backend_i18n.py).
     """
     monkeypatch.setenv("FABRIKANT_LANG", "de")
+
+
+@pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
+def agent_runtime(request, monkeypatch) -> str:
+    """Where the stand-in agent CLIs run: as host processes (``host``) or in a real agent container
+    (``docker``). The latter needs the image::
+
+        docker build -t fabrikant-sandbox-stub tests/sandbox_stub
+        FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+    """
+    # The agent backends want their CLI on the host PATH even when it runs in the container.
+    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
+    if request.param == "host":
+        return "host"
+    image = os.environ.get(SANDBOX_IMAGE_ENV)
+    if not image:
+        pytest.skip(f"{SANDBOX_IMAGE_ENV} is not set (see the agent_runtime fixture)")
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
+    return "docker"
