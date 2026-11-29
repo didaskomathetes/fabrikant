@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fabrikant import engine
 
 
+@pytest.mark.run_stores
 def test_agent_step_records_builder_model_and_backend(runs_dir, projects_dir, tmp_path, monkeypatch):
     root = tmp_path / "root"
     root.mkdir()

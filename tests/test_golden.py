@@ -12,8 +12,12 @@ import json
 import threading
 
 import pytest
+from helpers import put_run, stored_run
 
 from fabrikant import cli, golden, replay
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -31,8 +35,6 @@ def _write_spec(projects_dir, name="p", root=None, loops=None):
 
 
 def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
-    d = runs_dir / project
-    d.mkdir(parents=True, exist_ok=True)
     rec = {
         "id": rid,
         "project": project,
@@ -44,7 +46,7 @@ def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
         "steps": [],
     }
     rec.update(extra)
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
     return rec
 
 
@@ -526,7 +528,7 @@ def test_save_golden_marks_baseline_run_in_store(projects_dir, runs_dir):
     _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS)
     g = golden.capture_golden("p", "l", "orig-1")
     golden.save_golden("p", "mygolden", g)
-    rec = json.loads((runs_dir / "p" / "orig-1.json").read_text(encoding="utf-8"))
+    rec = stored_run("orig-1", "p")
     assert rec["golden"] == "mygolden"
 
 

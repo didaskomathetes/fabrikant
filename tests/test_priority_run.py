@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 
 import pytest
-from helpers import not_none
+from helpers import not_none, put_run
 
 from fabrikant import chat, engine, runs
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 class _FailingThread:
@@ -113,11 +115,9 @@ def test_start_priority_run_thread_start_fails_cleans_up(held, runs_dir, monkeyp
 
 def test_requeue_queued_runs(held, runs_dir, monkeypatch):
     """Server-Restart: queued-Records werden mit ihren Variablen wieder eingereiht."""
-    d = runs_dir / "prio"
-    d.mkdir(parents=True, exist_ok=True)
     rec = {"id": "r1", "project": "prio", "loop": "l", "trigger": "chat", "note": "n", "status": "queued"}
-    (d / "r1.json").write_text(json.dumps({**rec, "queued_vars": {"k": "v"}, "started": "2026"}))
-    (d / "r2.json").write_text(json.dumps({**rec, "id": "r2", "status": "pass", "started": "2026"}))
+    put_run("prio", {**rec, "queued_vars": {"k": "v"}, "started": "2026"})
+    put_run("prio", {**rec, "id": "r2", "status": "pass", "started": "2026"})
     done = threading.Event()
     calls = []
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: (calls.append(k), done.set()))

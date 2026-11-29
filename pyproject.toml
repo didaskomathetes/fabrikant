@@ -82,6 +82,7 @@ dev = [
     "pyjwt[crypto]>=2.8",
     "pip-audit>=2.10.1",
     "pysonar>=1.9.0.5762",
+    "psycopg[binary]>=3.2",
 ]
 
 [tool.sonar]
@@ -144,6 +145,7 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
+    "run_stores(*backends): run the test on each run store backend (default without arguments: all); unmarked: sql",
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
     "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
 ]

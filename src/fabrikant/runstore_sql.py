@@ -27,8 +27,9 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from sqlalchemy import (
     exists,
     func,
     insert,
+    inspect,
     literal,
     or_,
     select,
@@ -747,6 +749,27 @@ class SqlSessionLog:
         return {"events": events, "checkpoints": checkpoints, "artifacts": artifacts}
 
 
+def peek_run_ids(url: str, statuses: Collection[str]) -> list[str]:
+    """Sorted ids of the runs with one of ``statuses``, read without creating or migrating the database
+    (for checks from outside while the service owns the schema, e.g. the auto-update).
+
+    No database or no ``runs`` table yet → empty. Unreadable database → :class:`RunStoreError`."""
+    parsed = make_url(url)
+    in_memory = parsed.database in (None, "", ":memory:")
+    if parsed.get_backend_name() == "sqlite" and not in_memory and not Path(str(parsed.database)).is_file():
+        return []
+    engine = make_engine(url)
+    try:
+        with _db_errors(), engine.connect() as conn:
+            if not inspect(conn).has_table(runs.name):
+                return []
+            return sorted(conn.execute(select(runs.c.id).where(runs.c.status.in_(statuses))).scalars())
+    except sqlite3.Error as e:  # raised unwrapped by the connection pragmas
+        raise RunStoreError(_t("runstore_sql.db_error", e=e)) from e
+    finally:
+        engine.dispose()
+
+
 _STORES: dict[str, SqlRunStore] = {}
 _STORES_GUARD = threading.Lock()
 
@@ -786,5 +809,6 @@ __all__ = [
     "encode_record",
     "make_engine",
     "migrate",
+    "peek_run_ids",
     "store_for_url",
 ]

@@ -6,6 +6,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/fabrikant-autoupdate.py` looks for active runs in the configured run store. It only read the JSON run
+  files, so with the default SQL store it restarted the service during running runs.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

@@ -9,6 +9,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
@@ -44,6 +45,7 @@ def _rec(**kw):
 
 
 # ---------------------------------------------------------------- Backend-Auswahl, Engine, Migration
+@sqlite_only
 def test_default_backend_is_sql_and_db_url_lives_in_state_dir(tmp_path, monkeypatch):
     monkeypatch.delenv(config.RUN_STORE_ENV)
     assert config.run_store_backend() == config.RUN_STORE_SQL
@@ -61,12 +63,14 @@ def test_unknown_backend_is_rejected(monkeypatch):
         config.run_store_backend()
 
 
+@sqlite_only
 def test_sql_backend_uses_default_sqlite_file_in_state_dir(sql):
     assert sql.engine.url.database == str(config.STATE_DIR / config.DB_FILENAME)
     assert (config.STATE_DIR / config.DB_FILENAME).is_file()
     assert STORE.backend() is sql  # einmal je URL angelegt
 
 
+@sqlite_only
 def test_sqlite_pragmas(sql):
     with sql.engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
@@ -235,9 +239,9 @@ def test_deleting_a_run_cascades_to_children(sql):
         (_rec(steps=[{"name": "a", "type": "t", "status": "pass", "usage": {"tokens": 1}}]), "usage: unknown fields"),
         (_rec(steps=[{"name": "a", "type": "t", "status": "pass", "review": {"verdict": "x", "pr": "abc"}}]), "pr"),
         (_rec(approval={"reason": "step", "permissions": [1]}), "permissions"),
-        (_rec(status="weird"), "Status|CHECK"),
-        (_rec(steps=[{"name": "a", "status": "pass"}]), "NOT NULL"),  # type fehlt
-        (_rec(status="pass", failure_kind="outcome"), "CHECK"),  # failure_kind nur bei fail/error
+        (_rec(status="weird"), "(?i)status|check"),
+        (_rec(steps=[{"name": "a", "status": "pass"}]), "(?i)not.null"),  # type fehlt
+        (_rec(status="pass", failure_kind="outcome"), "(?i)check"),  # failure_kind nur bei fail/error
     ],
 )
 def test_invalid_records_are_rejected_and_nothing_is_written(sql, record, reason):

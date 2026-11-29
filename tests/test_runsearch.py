@@ -11,10 +11,13 @@ import urllib.error
 import urllib.request
 
 import pytest
-from helpers import not_none
+from helpers import not_none, put_run
 
 from fabrikant import config, runsearch
 from fabrikant.runstore import STORE
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture
@@ -44,7 +47,7 @@ def _save(runs_dir, rec):
     """Record ablegen wie das aktive Backend: JSON als Datei (inkl. Altbestand), SQL über den Store
     (ohne Übergangsprüfung — Testdaten setzen Status direkt)."""
     if config.run_store_backend() == config.RUN_STORE_SQL:
-        STORE.backend()._modify(rec["project"], rec["id"], lambda _current: dict(rec))
+        put_run(rec["project"], rec)
         return
     d = (runs_dir or config.RUNS_DIR) / rec["project"]
     d.mkdir(parents=True, exist_ok=True)
@@ -209,6 +212,7 @@ def test_limit_is_clamped(idx):
     assert len(runsearch.search_runs("p", limit=10_000)["runs"]) == 3
 
 
+@pytest.mark.run_stores("json")
 def test_directory_wins_over_record_project(json_idx):
     idx = json_idx
     rec = _rec(1, project="project-b")
@@ -219,6 +223,7 @@ def test_directory_wins_over_record_project(json_idx):
     assert _ids(runsearch.search_runs("project-b")) == []
 
 
+@pytest.mark.run_stores("json")
 def test_project_inferred_from_directory(json_idx):
     idx = json_idx
     d = idx / "dirproj"
@@ -229,6 +234,7 @@ def test_project_inferred_from_directory(json_idx):
     assert _ids(runsearch.search_runs("dirproj")) == [rec["id"]]
 
 
+@pytest.mark.run_stores("json")
 def test_unknown_status_is_excluded_from_search(json_idx):
     """Record mit unbekanntem Status ist nicht im Modell darstellbar → aus der Suche
     ausgeschlossen (nicht nur Status-Filter-Verfehlung), nur über load_report sichtbar
@@ -244,6 +250,7 @@ def test_unknown_status_is_excluded_from_search(json_idx):
     assert len(report.failures) == 1 and "unknown status" in report.failures[0].reason
 
 
+@pytest.mark.run_stores("json")
 def test_same_run_id_in_two_projects_is_kept_separate(json_idx):
     idx = json_idx
     a, b = _rec(1, project="a", note="alpha"), _rec(1, project="b", note="beta")
@@ -356,6 +363,7 @@ def _assert_queries_within_budget():
         assert dt < PERF_BUDGET_S, (kw, dt)
 
 
+@pytest.mark.run_stores("json")
 @pytest.mark.perf
 def test_search_under_200ms_with_3k_runs(json_idx):
     _save_all(_perf_records(PERF_RUNS_JSON))
@@ -376,6 +384,7 @@ def test_sql_search_under_200ms_with_10k_runs(runs_dir, monkeypatch):
     _assert_queries_within_budget()
 
 
+@pytest.mark.run_stores("json")
 def test_api_run_resolves_by_project_for_duplicate_ids(json_idx, api):
     idx = json_idx
     for proj in ("p1", "p2"):

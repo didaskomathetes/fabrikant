@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from helpers import put_run, stored_run
 
 import fabrikant
 from fabrikant import runsearch, specs
@@ -13,6 +14,9 @@ from fabrikant.runmodel import FailureKind
 from fabrikant.runstore import parse_run
 from fabrikant.steps import notify
 from fabrikant.steps.shell import _step_shell
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _spec(projects_dir, name: str, steps: str) -> str:
@@ -32,7 +36,7 @@ def test_run_takes_kind_of_aborting_step(runs_dir, projects_dir):
     assert rec["steps"][0]["failure_kind"] == "environment"
     assert rec["failure_kind"] == "environment"
     # persistiert und typisiert lesbar
-    stored = json.loads((runs_dir / name / f"{rec['id']}.json").read_text())
+    stored = stored_run(rec["id"], name)
     assert parse_run(stored).failure_kind is FailureKind.ENVIRONMENT
 
 
@@ -83,7 +87,7 @@ def test_new_run_record_carries_trigger_key(runs_dir, projects_dir):
     (projects_dir / "fk_tkey.fabrikant.yaml").write_text(spec)
     rec = fabrikant.run_loop("fk_tkey", "t", trigger="on_issue:#42")
     assert rec["trigger_key"] == "issue:owner/repo#42"
-    stored = json.loads((runs_dir / "fk_tkey" / f"{rec['id']}.json").read_text())
+    stored = stored_run(rec["id"], "fk_tkey")
     assert stored["trigger_key"] == "issue:owner/repo#42"
 
 
@@ -198,12 +202,10 @@ def test_stored_kind_and_retry_after_are_read():
 
 # ---------------------------------------------------------------- Suche
 def _write(runs_dir, run_id, status, kind=None):
-    d = runs_dir / "p"
-    d.mkdir(exist_ok=True)
     rec = _rec(status, id=run_id, started=f"2026-10-2{run_id[-1]}T00:00:00+00:00")
     if kind:
         rec["failure_kind"] = kind
-    (d / f"{run_id}.json").write_text(json.dumps(rec))
+    put_run("p", rec)
 
 
 def test_search_filters_by_failure_kind(runs_dir):

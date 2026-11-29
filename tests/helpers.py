@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import io
 import sys
@@ -11,7 +12,28 @@ from pathlib import Path
 from types import ModuleType
 from typing import TypeVar
 
+from fabrikant.runs import runs_dir_for
+from fabrikant.runstore import STORE
+
 T = TypeVar("T")
+
+
+def put_run(project: str, record: dict) -> dict:
+    """Store ``record`` as is on the active run store backend, replacing an existing run.
+
+    Like the engine it also creates the project's log directory (``runs/<project>/``).
+
+    Seeding for tests: no transition checks. The record must be one the SQL store accepts too
+    (known fields only); ``loop`` defaults to ``""``. Returns the stored (redacted) copy."""
+    seeded = {"loop": "", **copy.deepcopy(record)}
+    runs_dir_for(project)
+    return STORE._modify(project, seeded["id"], lambda _current: seeded)
+
+
+def stored_run(run_id: str, project: str | None = None) -> dict:
+    """Raw record of an existing run from the active run store backend."""
+    return not_none(STORE.get_record(run_id, project))
+
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 

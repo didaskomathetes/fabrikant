@@ -1,0 +1,51 @@
+"""Run the SQL-backend tests against PostgreSQL instead of SQLite (CI job ``postgres``).
+
+Set ``FABRIKANT_TEST_DB_URL`` to a throwaway database, e.g.
+``postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres``. Every test that falls back to the
+default DB URL gets its own schema there, created on first use and not dropped afterwards."""
+
+from __future__ import annotations
+
+import os
+import threading
+import uuid
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+
+from fabrikant import config
+
+TEST_DB_URL_ENV = "FABRIKANT_TEST_DB_URL"
+TEST_DB_URL = os.environ.get(TEST_DB_URL_ENV, "")
+
+sqlite_only = pytest.mark.skipif(bool(TEST_DB_URL), reason=f"SQLite-specific ({TEST_DB_URL_ENV} is set)")
+
+
+class SchemaPerTest:
+    """Replacement for ``config.db_url``: the default DB is a schema of its own in ``server_url``."""
+
+    def __init__(self, server_url: str):
+        self._server_url = server_url
+        self._schema = f"t_{uuid.uuid4().hex}"
+        self._url = ""
+        self._lock = threading.Lock()  # runs of one test resolve the URL from several threads
+        self._default_url = config.db_url
+
+    def __call__(self) -> str:
+        if os.environ.get(config.DB_URL_ENV):  # the test chose a database itself
+            return self._default_url()
+        with self._lock:
+            if not self._url:
+                self._url = self._create_schema()
+        return self._url
+
+    def _create_schema(self) -> str:
+        engine = create_engine(self._server_url, isolation_level="AUTOCOMMIT")
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(f"CREATE SCHEMA {self._schema}"))
+        finally:
+            engine.dispose()
+        url = make_url(self._server_url).update_query_dict({"options": f"-csearch_path={self._schema}"})
+        return url.render_as_string(hide_password=False)

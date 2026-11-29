@@ -11,6 +11,9 @@ import json
 import os
 import urllib.request
 
+import pytest
+from helpers import stored_run
+
 from fabrikant import llm
 from fabrikant.chat import _approval_detail
 from fabrikant.engine import (
@@ -21,6 +24,9 @@ from fabrikant.engine import (
     _step_intent,
     run_loop,
 )
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, tmp_path, name, *, tier=None, github=None, steps_yaml):
@@ -520,7 +526,7 @@ def test_approval_detail_persisted_in_record_json(runs_dir, projects_dir, tmp_pa
 
     reloaded = get_run(rec["id"], "appr_json")
     assert reloaded["approval"]["issue"] == "https://github.com/o/r/issues/3"
-    assert json.loads((runs_dir / "appr_json" / f"{rec['id']}.json").read_text())["approval"]["step"] == "g"
+    assert stored_run(rec["id"], "appr_json")["approval"]["step"] == "g"
 
 
 # ---------------------------------------------------------------- Migration PR #302

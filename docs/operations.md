@@ -43,7 +43,7 @@ login you also need `loginctl enable-linger`.
 with `--ff-only` (only on branch `main`; with local commits/conflicts it aborts with exit 1, nothing is
 overwritten), runs `uv sync` if `pyproject.toml`/`uv.lock` changed and restarts `fabrikant.service` if anything
 in the checkout has changed since the start commit (`state/serve-commit`, written via `ExecStartPre`). Restarts
-happen only when idle — if `running`/`queued` runs exist, it is deferred to the next tick (a restart would orphan
+happen only when idle — if the run store has `running`/`queued` runs, it is deferred to the next tick (a restart would orphan
 them as `error`/`interrupted`; auto-retry kicks in if configured, ADR 0036). `needs_approval` runs don't block.
 
 GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see

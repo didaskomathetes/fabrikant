@@ -3,10 +3,13 @@
 import json
 
 import pytest
+from helpers import put_run
 
 from fabrikant import config, costs, runsearch
 from fabrikant.runmodel import Run, RunStatus, Step, StepStatus, Usage
-from fabrikant.runstore import STORE
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _step(name, usage=None):
@@ -76,7 +79,7 @@ def _write(runs_dir, rid, project, started, cost):
         "steps": [{"name": "a", "type": "agent", "status": "pass", "usage": usage}],
     }
     if config.run_store_backend() == config.RUN_STORE_SQL:
-        STORE.backend()._modify(project, rid, lambda _current: dict(rec))
+        put_run(project, rec)
         return
     d = runs_dir / project
     d.mkdir(exist_ok=True)
