@@ -6,6 +6,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
+  (default unchanged), e.g. for repositories that require Conventional Commits.
+
 ### Changed
 
 - Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
