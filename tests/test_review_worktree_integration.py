@@ -30,7 +30,7 @@ IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
 PROJECT = "guard"
 BRANCH = "feature/answer"
 PR_NUMBER = 7
-# What the stand-in reviewer changes. Its hidden file is left out: the container never sends ignored files back.
+# What the stand-in reviewer changes in both runtimes (the container never sends its hidden file back).
 LEFT_BEHIND = ("uv.lock", ".gitignore", "README.md", "app.py")
 
 
@@ -47,8 +47,9 @@ class _Repos:
 
 @pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
 def agent_runtime(request, monkeypatch) -> str:
+    # The backend wants `claude` on the host PATH even when it runs in the container.
+    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
     if request.param == "host":
-        monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
         return "host"
     image = os.environ.get(IMAGE_ENV)
     if not image:
@@ -136,6 +137,8 @@ def test_fix_round_pushes_only_the_developers_changes(agent_runtime, projects_di
     discarded = [line for line in _log(record).splitlines() if t("review_worktree.discarded", paths="") in line]
     assert len(discarded) == 2  # one per review round
     assert all(path in discarded[0] for path in LEFT_BEHIND)
+    # Only a host session leaves the hidden file behind, so this also proves where the stand-in ran.
+    assert ("hidden.txt" in discarded[0]) is (agent_runtime == "host")
 
 
 def test_review_step_leaves_the_run_worktree_unchanged(agent_runtime, projects_dir, runs_dir, repos):
