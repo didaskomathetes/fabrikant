@@ -30,7 +30,7 @@ from .runmodel import FAILED_RUN_STATUSES, RunStatus
 from .runs import STEP_MARKS, claim_run, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
-from .specs import collect_projects, load_projects
+from .specs import collect_projects, identity_warnings, load_projects
 
 # Exit codes of `golden` / `eval`: a real regression must be distinguishable from infrastructure errors.
 EXIT_OK = 0
@@ -83,6 +83,8 @@ def cmd_validate(args):
             print(t("cli.validate_loops", name=name, n=len(spec["loops"])))
             for key in specschema.unknown_keys(spec):
                 print(t("cli.unknown_spec_key", name=name, key=key))
+            for warning in identity_warnings(spec):
+                print(f"  ⚠ {name}: {warning}")
             if not args.offline:
                 _warn_connection_refs(name, spec)
     sys.exit(0 if ok else 1)
@@ -212,7 +214,7 @@ def cmd_replay(args):
     if not _confirm_replay(args):
         print(t("cli.replay.aborted"))
         sys.exit(1)
-    claim = claim_run(project, loop, None)
+    claim = claim_run(project, loop, orig.get("vars"))  # same issue/PR → dedup + exclusive_group
     if claim is None:
         print(t("cli.replay.busy", project=project, loop=loop))
         sys.exit(1)
@@ -326,9 +328,12 @@ def cmd_eval(args):
     if not _confirm_eval(args):
         print("Aborted.")
         sys.exit(EXIT_ERROR)
-    claim = claim_run(project, loop, None)
+    baseline = get_run(g.get("baseline_run", ""), project)  # its issue/PR is what the eval works on
+    if baseline is None:
+        print(t("cli.eval_baseline_unreadable"))
+    claim = claim_run(project, loop, (baseline or {}).get("vars"))
     if claim is None:
-        print(f"⚠ {project}: parallel run limit reached or {loop} is already running.")
+        print(t("cli.run_limit", project=project, loop=loop))
         sys.exit(EXIT_ERROR)
     try:
         golden, baseline, record, diffs = run_eval(project, loop, name, actor=_cli_actor(), held_scope=claim.scope)
@@ -833,6 +838,7 @@ def main(argv=None):
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
+    config.warn_deprecated_run_store()
     args.func(args)
 
 

@@ -1,4 +1,4 @@
-"""scripts/pr-status.py (ADR 0024) — Merge-Entscheidung (Review-Marker vs. GitHub-Review,
+"""fabrikant/scripts/pr-status.py (ADR 0024) — Merge-Entscheidung (Review-Marker vs. GitHub-Review,
 offene Threads), Review-Posting (Event, Cap, 422-Fallback, Idempotenz), Kommentar-Quellen,
 Threads und CLI (gh gemockt)."""
 
@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 from helpers import load_script
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pr-status.py"
+from fabrikant import config
+
+SCRIPT = config.SCRIPTS_DIR / "pr-status.py"
 REVIEWER = "owner"
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -20,7 +21,8 @@ REPO = "o/r"
 
 @pytest.fixture(scope="module")
 def mod():
-    return load_script(SCRIPT.name, "pr_status")
+    # Module name inside the package so that `--cov=fabrikant` (CI gate) measures the script.
+    return load_script(SCRIPT.name, "fabrikant.scripts.pr_status", SCRIPT.parent)
 
 
 @pytest.fixture(autouse=True)

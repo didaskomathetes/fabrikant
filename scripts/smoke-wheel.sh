@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Smoke test of the *built* wheel in a clean virtualenv (ADR 0069): install, `fabrikant init`, validate,
-# run a loop, serve the UI. Usage: bash scripts/smoke-wheel.sh [path/to/fabrikant-*.whl]
+# run a loop, run the helper scripts of the bundled templates, serve the UI.
+# Usage: bash scripts/smoke-wheel.sh [path/to/fabrikant-*.whl]
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+repo="$PWD"
 work="$(mktemp -d)"
 trap 'kill "${pid:-0}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -23,6 +25,8 @@ mkdir "$work/factory" && cd "$work/factory"   # outside any checkout: cwd is not
 fabrikant init . >/dev/null
 fabrikant validate projects/hello.fabrikant.yaml
 fabrikant run hello greet | grep -q "hello from fabrikant"
+# Every helper script a bundled template runs must ship in the wheel (-I: only the installed package).
+"$work/venv/bin/python" -I "$repo/scripts/check-bundled-helpers.py"
 port=$((20000 + RANDOM % 10000))
 fabrikant serve --port "$port" >"$work/serve.log" 2>&1 &
 pid=$!

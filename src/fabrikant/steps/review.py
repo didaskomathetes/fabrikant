@@ -23,7 +23,7 @@ import os
 from ..context import _substitute
 from ..failures import failed
 from ..i18n import t as _t
-from ..runmodel import FailureKind
+from ..runmodel import AcceptanceStatus, FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
 from .extra_context import render_extra_context
@@ -45,7 +45,7 @@ DEFAULT_REVIEW_BACKEND = "opencode"
 # This many findings are named in the summary of a failed review.
 SUMMARY_FINDINGS = 5
 # Status vocabulary of the AC verification (ADR 0013 stage 2).
-ACCEPTANCE_STATUSES = ("met", "unmet", "unverifiable")
+ACCEPTANCE_STATUSES = tuple(s.value for s in AcceptanceStatus)
 
 
 def _validate_acceptance(raw: object) -> list[dict] | None:

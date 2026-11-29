@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers import http_error, not_none
+from helpers import http_error, not_none, put_run
 
 from fabrikant import config, pause, retry_chains, specs
 from fabrikant.retry import RetryPolicy
@@ -43,6 +43,9 @@ from fabrikant.retry_chains import (
     validate_retry_cron,
 )
 from fabrikant.runmodel import FailureKind, InvalidTransition, check_transition
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 FINISHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -1313,8 +1316,7 @@ def test_retry_now_missing_returns_none(store, monkeypatch):
 
 # ---------------------------------------------------------------- release_stale_claims
 def _write_run(runs_dir, rec):
-    (runs_dir / "p").mkdir(parents=True, exist_ok=True)
-    (runs_dir / "p" / f"{rec['id']}.json").write_text(json.dumps({"project": "p", "loop": "l", **rec}))
+    put_run("p", {"project": "p", "loop": "l", **rec})
 
 
 def test_release_stale_claims_frees_inactive(store, monkeypatch, runs_dir, fake_now):

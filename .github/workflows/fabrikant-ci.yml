@@ -35,6 +35,32 @@ jobs:
       - name: Perf-budget tests (serial, otherwise wall-clock noise)
         run: uv run pytest -m perf
 
+  postgres:
+    # The same suite with the SQL run store on PostgreSQL instead of SQLite (tests/pg_support.py).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres # throwaway database of this job
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Unit tests on PostgreSQL
+        run: uv run pytest -m "not browser and not perf" -n auto
+        env:
+          FABRIKANT_TEST_DB_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest

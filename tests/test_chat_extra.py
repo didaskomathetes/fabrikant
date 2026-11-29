@@ -7,9 +7,12 @@ import threading
 import time
 
 import pytest
-from helpers import not_none
+from helpers import not_none, put_run, stored_run
 
 from fabrikant import chat, config, engine, llm, runs
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture
@@ -120,9 +123,7 @@ def test_chat_lauf_starts(projects_dir, tmp_path, monkeypatch):
 
 
 def test_chat_runs(projects_dir, runs_dir):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "pass"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "pass"})
     assert "r1" in chat._chat("runs p")
 
 
@@ -149,33 +150,27 @@ def test_chat_resume_not_found(runs_dir):
 
 
 def test_chat_resume_wrong_status(runs_dir):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "pass"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "pass"})
     reply, resumed = chat._chat_resume("p", "r1", True)
     assert "nicht needs_approval" in reply
     assert resumed is False
 
 
 def test_chat_resume_reject(runs_dir, monkeypatch, tmp_path):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
     scratch = tmp_path / "scratch" / "r1"
     scratch.mkdir(parents=True)
     monkeypatch.setattr(config, "SCRATCH_DIR", scratch.parent)
     out, resumed = chat._chat_resume("p", "r1", False)
     assert "abgelehnt" in out
     assert resumed is False
-    assert json.loads((d / "r1.json").read_text())["status"] == "rejected"
+    assert stored_run("r1", "p")["status"] == "rejected"
     assert not scratch.exists()
 
 
 def test_chat_resume_reject_updates_retry_chain(runs_dir, monkeypatch):
     """Abgelehnter Versuch → Kette wird aktualisiert (dismissed, Claim frei)."""
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
     ended = []
     monkeypatch.setattr(
         engine.retry_chains, "record_run_end", lambda project, run: ended.append((project, run["status"]))
@@ -185,35 +180,26 @@ def test_chat_resume_reject_updates_retry_chain(runs_dir, monkeypatch):
 
 
 def test_chat_resume_reject_logs_scratch_cleanup_failure(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
 
     monkeypatch.setattr(engine, "_cleanup_scratch", lambda _run_id, emit: emit("Scratch-Cleanup fehlgeschlagen"))
     out, resumed = chat._chat_resume("p", "r1", False)
 
     assert "abgelehnt" in out
     assert resumed is False
-    assert "Scratch-Cleanup fehlgeschlagen" in (d / "r1.log").read_text()
+    assert "Scratch-Cleanup fehlgeschlagen" in (runs_dir / "p" / "r1.log").read_text()
 
 
 def test_chat_resume_approve(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: None)
     out, resumed = chat._chat_resume("p", "r1", True)
     assert "setzt fort" in out
     assert resumed is True
 
 
-def _needs_approval_run(runs_dir, rid="r1"):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{rid}.json").write_text(
-        json.dumps({"id": rid, "project": "p", "loop": "l", "status": "needs_approval", "started": "2026"})
-    )
-    return d / f"{rid}.json"
+def _needs_approval_run(rid="r1"):
+    put_run("p", {"id": rid, "project": "p", "loop": "l", "status": "needs_approval", "started": "2026"})
 
 
 def _held_lock(monkeypatch):
@@ -229,7 +215,7 @@ def _held_lock(monkeypatch):
 
 def test_chat_resume_lock_busy_queues_and_resumes_after_release(runs_dir, monkeypatch):
     """Projekt am Limit → Freigabe wird eingereiht und nach Slot-Freigabe fortgesetzt (ADR 0015)."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     resumed_ids = []
     done = threading.Event()
@@ -242,7 +228,7 @@ def test_chat_resume_lock_busy_queues_and_resumes_after_release(runs_dir, monkey
     out, resumed = chat._chat_resume("p", "r1", True)
     assert "gespeichert" in out
     assert resumed is True
-    rec = json.loads(f.read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "needs_approval"
     assert rec["approval_queued"]
     assert not done.wait(0.2), "darf nicht laufen, solange der andere Run den Slot hält"
@@ -255,7 +241,7 @@ def test_chat_resume_lock_busy_queues_and_resumes_after_release(runs_dir, monkey
 def test_chat_resume_disabled_while_queued_is_dropped(runs_dir, monkeypatch):
     """Während des Wartens deaktiviert (ADR 0019) → kein Resume, der Run bleibt
     needs_approval und kann nach Resume erneut freigegeben werden."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     resumed_ids = []
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: resumed_ids.append(k["resume_id"]))
@@ -268,16 +254,16 @@ def test_chat_resume_disabled_while_queued_is_dropped(runs_dir, monkeypatch):
         time.sleep(0.01)
     assert "r1" not in chat._resume_workers, "Resume-Worker hat sich nicht beendet"
     assert resumed_ids == [], "Resume trotz Disable gestartet"
-    assert json.loads(f.read_text())["status"] == "needs_approval"
+    assert stored_run("r1", "p")["status"] == "needs_approval"
 
 
 def test_chat_resume_queued_records_approved_by(runs_dir, monkeypatch):
     """Eingereihte Freigabe (kein Slot) hält den Approver trotzdem im Audit fest."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: None)
     chat._chat_resume("p", "r1", True, actor="anna")
-    rec = json.loads(f.read_text())
+    rec = stored_run("r1", "p")
     assert rec["approval_queued"]
     assert rec["approved_by"] == "anna"
     lock.release()
@@ -286,7 +272,7 @@ def test_chat_resume_queued_records_approved_by(runs_dir, monkeypatch):
 def test_queued_resume_wins_against_new_run_after_release(runs_dir, monkeypatch):
     """Regression: nach Lock-Freigabe darf kein neuer Trigger-Run die wartende
     Freigabe überholen (ohne Vorrang verhungerte die Freigabe)."""
-    _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)  # laufender Run
     release_resume = threading.Event()
     started = threading.Event()
@@ -308,7 +294,7 @@ def test_queued_resume_wins_against_new_run_after_release(runs_dir, monkeypatch)
 
 
 def test_chat_resume_queued_twice_starts_one_worker(runs_dir, monkeypatch):
-    _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     calls = []
     done = threading.Event()
@@ -325,7 +311,7 @@ def test_chat_resume_queued_twice_starts_one_worker(runs_dir, monkeypatch):
 
 def test_chat_resume_queued_then_rejected_does_not_resume(runs_dir, monkeypatch):
     """Reject während des Wartens gewinnt: der Worker prüft den Status nach dem Slot-Erwerb."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     calls = []
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
@@ -336,17 +322,17 @@ def test_chat_resume_queued_then_rejected_does_not_resume(runs_dir, monkeypatch)
     while "r1" in chat._resume_workers and time.time() < deadline:
         time.sleep(0.02)
     assert calls == []
-    assert json.loads(f.read_text())["status"] == "rejected"
+    assert stored_run("r1", "p")["status"] == "rejected"
 
 
 def test_chat_resume_queued_approval_with_actor_can_be_rejected(runs_dir, monkeypatch):
     """Wartende Freigabe mit Audit (approved_by gesetzt) bleibt ablehnbar."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     calls = []
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True, actor="ann")
-    assert json.loads(f.read_text())["approved_by"] == "ann"
+    assert stored_run("r1", "p")["approved_by"] == "ann"
     out, _ = chat._chat_resume("p", "r1", False, actor="bob")
     assert "abgelehnt" in out
     lock.release()
@@ -354,13 +340,13 @@ def test_chat_resume_queued_approval_with_actor_can_be_rejected(runs_dir, monkey
     while "r1" in chat._resume_workers and time.time() < deadline:
         time.sleep(0.02)
     assert calls == []
-    rec = json.loads(f.read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "rejected" and rec["rejected_by"] == "bob" and "approval_queued" not in rec
 
 
 def test_chat_resume_blocked_worker_revokes_approval(runs_dir, monkeypatch):
     """Loop während des Wartens deaktiviert: Freigabe zurückgenommen, Run erneut entscheidbar."""
-    f = _needs_approval_run(runs_dir)
+    _needs_approval_run()
     lock = _held_lock(monkeypatch)
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: pytest.fail("darf nicht fortsetzen"))
     monkeypatch.setattr(chat.pause, "manual_block_reason", lambda *a: "deaktiviert")
@@ -369,7 +355,7 @@ def test_chat_resume_blocked_worker_revokes_approval(runs_dir, monkeypatch):
     deadline = time.time() + 5
     while "r1" in chat._resume_workers and time.time() < deadline:
         time.sleep(0.02)
-    rec = json.loads(f.read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "needs_approval" and rec["approved_by"] is None and "approval_queued" not in rec
     assert chat.requeue_approved_runs() == []
     out, _ = chat._chat_resume("p", "r1", False, actor="bob")
@@ -393,11 +379,9 @@ def test_start_resume_worker_existing_worker_claims_nothing(monkeypatch):
 
 def test_requeue_approved_runs(runs_dir, monkeypatch):
     """Nach Restart: eingereihte Freigaben bekommen wieder einen Worker, andere nicht."""
-    f = _needs_approval_run(runs_dir, "r1")
-    rec = json.loads(f.read_text())
-    rec["approval_queued"] = "2026-10-19T00:00:00"
-    f.write_text(json.dumps(rec))
-    _needs_approval_run(runs_dir, "r2")  # nicht freigegeben
+    _needs_approval_run("r1")
+    put_run("p", {**stored_run("r1", "p"), "approval_queued": "2026-10-19T00:00:00"})
+    _needs_approval_run("r2")  # nicht freigegeben
     lock = _held_lock(monkeypatch)
     done = threading.Event()
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: done.set())
@@ -413,9 +397,7 @@ def test_chat_resume_thread_start_fails(runs_dir, monkeypatch):
     nicht — der Slot müsste sonst für immer gehalten werden. Der Run bleibt
     needs_approval; der Client kann erneut approven.
     """
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
 
     monkeypatch.setattr(runs, "max_parallel_for", lambda _name: 1)
 
@@ -434,15 +416,13 @@ def test_chat_resume_thread_start_fails(runs_dir, monkeypatch):
     assert free is not None, "Slot muss bei Thread-Start-Fehler freigegeben werden"
     free.release()
     # Run bleibt needs_approval (wird nicht fortgesetzt)
-    assert json.loads((d / "r1.json").read_text())["status"] == "needs_approval"
+    assert stored_run("r1", "p")["status"] == "needs_approval"
 
 
 @pytest.mark.parametrize("max_parallel", [1, 0])  # Slot frei bzw. ausgelastet (queued)
 def test_chat_resume_thread_start_fails_reverts_audit(runs_dir, monkeypatch, max_parallel):
     """Thread-Start-Fehler → kein approved_by/approval_queued im Record zurücklassen."""
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
     monkeypatch.setattr(runs, "max_parallel_for", lambda _name: max_parallel)
     if max_parallel == 0:
         monkeypatch.setattr(engine, "claim_run", lambda *a, **k: None)
@@ -457,9 +437,9 @@ def test_chat_resume_thread_start_fails_reverts_audit(runs_dir, monkeypatch, max
     monkeypatch.setattr(chat.threading, "Thread", _FailingThread)
     _, resumed = chat._chat_resume("p", "r1", True, actor="anna")
     assert resumed is False
-    rec = json.loads((d / "r1.json").read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "needs_approval"
-    assert rec["approved_by"] is None
+    assert rec.get("approved_by") is None
     assert "approval_queued" not in rec
 
 

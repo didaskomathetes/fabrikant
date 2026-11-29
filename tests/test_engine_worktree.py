@@ -6,8 +6,14 @@ import json
 import subprocess
 import threading
 
+import pytest
+from helpers import stored_run
+
 from fabrikant import agent_state, config
 from fabrikant.engine import run_loop
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _git(cwd, *a):
@@ -94,8 +100,8 @@ def test_agent_state_merged_into_shared_state(runs_dir, projects_dir, tmp_path, 
     assert json.loads(shared.read_text()) == {"1": "sha1", "7": "sha7"}
 
 
-def _stored(runs_dir, name, rec):
-    return json.loads((runs_dir / name / f"{rec['id']}.json").read_text())
+def _stored(name, rec):
+    return stored_run(rec["id"], name)
 
 
 def test_worktree_cleanup_error_is_persisted_not_raised(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -110,7 +116,7 @@ def test_worktree_cleanup_error_is_persisted_not_raised(runs_dir, projects_dir, 
     rec = run_loop(name, "s")
     assert rec["status"] == "pass"  # Cleanup-Fehler kippt den Run nicht
     assert "Worktree-Cleanup fehlgeschlagen" in rec["worktree_cleanup_error"]
-    assert "Worktree-Cleanup fehlgeschlagen" in _stored(runs_dir, name, rec)["worktree_cleanup_error"]
+    assert "Worktree-Cleanup fehlgeschlagen" in _stored(name, rec)["worktree_cleanup_error"]
     log = (runs_dir / name / f"{rec['id']}.log").read_text()
     assert "Worktree-Cleanup fehlgeschlagen" in log
 
@@ -159,7 +165,7 @@ def test_state_merge_error_is_persisted_and_keeps_worktree(runs_dir, projects_di
     rec = run_loop(name, "s")
     assert rec["status"] == "pass"
     assert "Agent-State-Merge fehlgeschlagen" in rec["state_merge_error"]
-    assert "Agent-State-Merge fehlgeschlagen" in _stored(runs_dir, name, rec)["state_merge_error"]
+    assert "Agent-State-Merge fehlgeschlagen" in _stored(name, rec)["state_merge_error"]
     assert "worktree_cleanup_error" not in rec
     assert cleanups == []
     assert (tmp_path / "wt" / name / rec["id"]).is_dir()
@@ -181,7 +187,7 @@ def test_cleanup_error_on_pause_is_persisted(runs_dir, projects_dir, tmp_path, m
     monkeypatch.setattr(engine.agent_state, "merge_back", boom)
     rec = run_loop(name, "s")
     assert rec["status"] == "needs_approval"
-    assert "Agent-State-Merge fehlgeschlagen" in _stored(runs_dir, name, rec)["state_merge_error"]
+    assert "Agent-State-Merge fehlgeschlagen" in _stored(name, rec)["state_merge_error"]
     assert (tmp_path / "wt" / name / rec["id"]).is_dir()  # Pause behält den Worktree
 
 

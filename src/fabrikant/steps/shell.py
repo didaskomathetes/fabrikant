@@ -56,7 +56,7 @@ from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
-from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, github_env, process_env
+from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
 from ..procs import run_group
 from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
@@ -73,9 +73,13 @@ def run_shell(cmd: str, workdir: str, env: dict, timeout: int) -> subprocess.Com
 
 
 def _container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]) -> dict[str, str]:
-    """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`."""
+    """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`.
+
+    GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
+    a step without `github_identity` gets no token unless its own `env:` sets one."""
     tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
-    return build_agent_env({**tokens, **step_env})
+    inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens()}
+    return {**inherited, **tokens, **step_env}
 
 
 def _mask_tokens(identity_env: dict[str, str] | None) -> None:

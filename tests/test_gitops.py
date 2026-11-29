@@ -7,7 +7,7 @@ import urllib.error
 from collections.abc import Callable
 
 import pytest
-from helpers import http_error
+from helpers import http_error, put_run
 
 from fabrikant import gitops
 
@@ -213,9 +213,9 @@ def test_remove_worktree_reports_remaining_dir(tmp_path, monkeypatch):
     assert stray.exists()
 
 
+@pytest.mark.run_stores
 def test_cleanup_orphaned_worktrees(tmp_path, monkeypatch, projects_dir, runs_dir):
     """Beim Start: verwaiste Run-Worktrees und Legacy-Worktrees weg; needs_approval bleibt."""
-    import json
 
     from fabrikant import config
 
@@ -227,9 +227,8 @@ def test_cleanup_orphaned_worktrees(tmp_path, monkeypatch, projects_dir, runs_di
     crashed = gitops.ensure_worktree(_spec(repo), "crashed")
     paused = gitops.ensure_worktree(_spec(repo), "paused")
     active = gitops.ensure_worktree(_spec(repo), "active")
-    (runs_dir / "p").mkdir()
-    (runs_dir / "p" / "crashed.json").write_text(json.dumps({"id": "crashed", "status": "running"}))
-    (runs_dir / "p" / "paused.json").write_text(json.dumps({"id": "paused", "status": "needs_approval"}))
+    put_run("p", {"id": "crashed", "status": "running"})
+    put_run("p", {"id": "paused", "status": "needs_approval"})
     removed = gitops.cleanup_orphaned_worktrees(active_run_ids={"active"})
     assert [p.name for p in removed] == ["crashed"]
     assert not crashed.exists()
@@ -444,8 +443,8 @@ def test_worktree_roots_dedups_same_dir(tmp_path, monkeypatch):
     assert gitops.worktree_roots() == [tmp_path / "wt"]
 
 
+@pytest.mark.run_stores
 def test_cleanup_orphaned_worktrees_covers_legacy_root(tmp_path, monkeypatch, projects_dir, runs_dir):
-    import json
 
     from fabrikant import config
 
@@ -461,8 +460,7 @@ def test_cleanup_orphaned_worktrees_covers_legacy_root(tmp_path, monkeypatch, pr
         wt.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), "HEAD"], check=True)
     new_crashed = gitops.ensure_worktree(_spec(repo), "new-crashed")
-    (runs_dir / "p").mkdir()
-    (runs_dir / "p" / "old-paused.json").write_text(json.dumps({"id": "old-paused", "status": "needs_approval"}))
+    put_run("p", {"id": "old-paused", "status": "needs_approval"})
 
     removed = gitops.cleanup_orphaned_worktrees()
 

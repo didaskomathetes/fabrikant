@@ -59,10 +59,13 @@ Step def:
     fix_timeout: 1800      # optional; timeout of the fix-round agent session in s (default 1800)
     fix_checks: [cmd, …]   # optional; shell checks (e.g. lint/test) after the fix, BEFORE commit/push
     fix_check_timeout: 900 # optional; timeout per fix check in s (default 900)
+    fix_checks_sandboxed: false # optional; run fix_checks like a `sandboxed: true` shell step (ADR 0054)
 
 `fix_checks` run in the step workdir after the fix agent has made changes. If
 one fails, nothing is committed or pushed and the step fails (`outcome`) with the
 output tail of the check — so after `ship` no unchecked builder code reaches the PR any more.
+With `fix_checks_sandboxed: true` and `FABRIKANT_SANDBOX` on they run in the agent container, without any
+GitHub identity; with the sandbox off they run on the host.
 """
 
 from __future__ import annotations
@@ -91,7 +94,7 @@ from .review import (
     _review_field,
     _summarize_findings,
 )
-from .shell import _step_shell
+from .shell import SANDBOXED_KEY, _step_shell
 
 _FIX_TEMPLATE = (
     "You are the developer of this branch. An independent reviewer requested changes.\n"
@@ -122,6 +125,7 @@ DEFAULT_MAX_FINDINGS = 5
 VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
+FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -295,10 +299,14 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     """Run ``fix_checks`` in the workdir. None = all green (or none); otherwise the error result.
 
     Uses the shell step (redaction, timeout group, exit-code classes); a red check is a
-    real result (``outcome``), environment errors (126/127/75/78) keep their class."""
+    real result (``outcome``), environment errors (126/127/75/78) keep their class. The checks execute
+    code the fix agent wrote: ``fix_checks_sandboxed`` takes the shell step's sandbox path. The step def
+    handed over never carries a ``github_identity``."""
     timeout = int(step.get("fix_check_timeout") or DEFAULT_FIX_CHECK_TIMEOUT_S)
+    sandboxed = step.get(FIX_CHECKS_SANDBOXED_KEY) is True
     for cmd in step.get("fix_checks") or []:
-        res = _step_shell(ctx, {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome"}, emit)
+        check = {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome", SANDBOXED_KEY: sandboxed}
+        res = _step_shell(ctx, check, emit)
         if not res.get("ok"):
             tail = "\n".join(str(res.get("output") or "").strip().splitlines()[-_CHECK_TAIL_LINES:])
             return failed(

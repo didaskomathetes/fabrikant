@@ -299,6 +299,7 @@ def test_spec_with_unknown_route_target_is_invalid(incident):
     assert "unbekannter Loop 'hotfx'" in err
 
 
+@pytest.mark.run_stores
 def test_intake_accepts_sentry_signature_header_case_insensitive(incident, fabrikant_url):  # noqa: F811
     """HTTP-Header sind case-insensitiv; Proxies/HTTP/2 (Tunnel) liefern sie kleingeschrieben."""
     body = json.dumps(SENTRY).encode()
@@ -314,6 +315,7 @@ def test_intake_accepts_sentry_signature_header_case_insensitive(incident, fabri
     assert _runs("triage")
 
 
+@pytest.mark.run_stores
 def test_e2e_alert_to_triage_to_hotfix_pr(incident, fabrikant_url):  # noqa: F811
     status, resp = _post(f"{fabrikant_url}/api/alert/incident/triage", SENTRY, _signed(SENTRY))
     assert status == 200 and resp["started"]
@@ -327,6 +329,7 @@ def test_e2e_alert_to_triage_to_hotfix_pr(incident, fabrikant_url):  # noqa: F81
     assert len(incident["prs"]) == 1 and incident["prs"][0]["title"] == "hotfix: KeyError: x"
 
 
+@pytest.mark.run_stores
 def test_e2e_unknown_alert_gets_no_hotfix(incident, fabrikant_url):  # noqa: F811
     incident["answer"]["text"] = json.dumps({"category": "noise"})
     status, _ = _post(f"{fabrikant_url}/api/alert/incident/triage", SENTRY, _signed(SENTRY))
@@ -336,6 +339,7 @@ def test_e2e_unknown_alert_gets_no_hotfix(incident, fabrikant_url):  # noqa: F81
     assert not _runs("hotfix") and not incident["prs"]
 
 
+@pytest.mark.run_stores
 def test_e2e_failed_verify_blocks_pr(incident, fabrikant_url, monkeypatch):  # noqa: F811
     spec = (config.PROJECTS_DIR / "incident.fabrikant.yaml").read_text().replace("grep -q fixed fix.txt", "false")
     (config.PROJECTS_DIR / "incident.fabrikant.yaml").write_text(spec)
@@ -345,6 +349,7 @@ def test_e2e_failed_verify_blocks_pr(incident, fabrikant_url, monkeypatch):  # n
     assert not incident["prs"]
 
 
+@pytest.mark.run_stores
 def test_intake_rejects_unsigned_and_unknown(incident, fabrikant_url):  # noqa: F811
     assert _post(f"{fabrikant_url}/api/alert/incident/triage", SENTRY)[0] == 401
     assert _post(f"{fabrikant_url}/api/alert/incident/nope", SENTRY, _signed(SENTRY))[0] == 401
@@ -356,6 +361,7 @@ def test_intake_422_on_bad_payload(incident, fabrikant_url):  # noqa: F811
     assert _post(f"{fabrikant_url}/api/alert/incident/triage", {"x": 1}, _signed({"x": 1}))[0] == 422
 
 
+@pytest.mark.run_stores
 def test_intake_cloudwatch_ok_state_ignored(incident, fabrikant_url):  # noqa: F811
     spec = (config.PROJECTS_DIR / "incident.fabrikant.yaml").read_text().replace("source: sentry", "source: cloudwatch")
     (config.PROJECTS_DIR / "incident.fabrikant.yaml").write_text(spec)

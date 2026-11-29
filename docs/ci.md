@@ -1,7 +1,7 @@
 # CI
 
-Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `browser`,
-`package`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
+Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
+`browser`, `package`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
@@ -14,6 +14,8 @@ Jobs run in the repository root (no `working-directory`).
   `pytest -m "not browser and not perf" -n auto` (parallel via pytest-xdist, with `--cov=fabrikant`; coverage gate
   `fail_under = 90` in `pyproject.toml`). Finally `pytest -m perf` runs serially, because wall-clock budgets don't
   tolerate CPU contention from parallel workers.
+- `postgres`: `pytest -m "not browser and not perf" -n auto` against a PostgreSQL service container
+  (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-backends-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).

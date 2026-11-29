@@ -50,11 +50,13 @@ loop:
     - name: lint
       type: shell
       cmd: "{lint_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 300
       failure_kind: outcome
     - name: test
       type: shell
       cmd: "{test_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 900
       failure_kind: outcome
     - name: ship
@@ -86,6 +88,7 @@ loop:
       fix_timeout: "{fix_timeout}"
       # Fix rounds commit after lint/test of `ship` — same checks before every fix push.
       fix_checks: ["{lint_cmd}", "{test_cmd}"]
+      fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
     - name: gate
       type: human_gate
       repo: "{repo}"

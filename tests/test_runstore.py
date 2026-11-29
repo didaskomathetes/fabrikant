@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from helpers import put_run
 
 from fabrikant import runs
 from fabrikant.runmodel import ApprovalReason, ApprovalStatus, RunStatus, StepStatus
@@ -23,6 +24,9 @@ from fabrikant.runstore import (
     valid_project,
     valid_run_id,
 )
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _rec(**kw):
@@ -233,10 +237,10 @@ def test_store_stat_race_with_delete(runs_dir, monkeypatch):
     assert loaded == [] and report.failures[0].reason == "file vanished"
 
 
-def test_runs_typed_readers(runs_dir):
-    _save(runs_dir, _rec(id="a", started="2026-01-01T00:00:00", status="needs_approval"))
-    _save(runs_dir, _rec(id="b", started="2026-01-02T00:00:00", status="needs_approval"))
-    _save(runs_dir, _rec(id="c", status="pass"))
+def test_runs_typed_readers():
+    put_run("p", _rec(id="a", started="2026-01-01T00:00:00", status="needs_approval"))
+    put_run("p", _rec(id="b", started="2026-01-02T00:00:00", status="needs_approval"))
+    put_run("p", _rec(id="c", status="pass"))
     assert [r.id for r in runs.pending_approval_runs()] == ["b", "a"]
     assert runs.pending_approval_runs("zzz") == []
     assert len(runs.load_runs("p")) == 3

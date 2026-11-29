@@ -135,6 +135,7 @@ def test_invalid_check_def_fails(tmp_path):
 
 
 # ---------------------------------------------------------------- Engine-Level
+@pytest.mark.run_stores
 def test_failed_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
     """Auch bei status=fail muss der 'verify'-Key mit Pro-Check-Daten im Record stehen."""
     root = tmp_path / "proj"
@@ -150,6 +151,7 @@ def test_failed_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
     assert v["verify"][0]["ok"] is False
 
 
+@pytest.mark.run_stores
 def test_verify_with_llm_subcheck(clean_llm, monkeypatch, runs_dir, projects_dir, tmp_path):
     """llm-Sub-Check (der spätere LLM-Judge-Pfad) läuft über verify korrekt durch."""
     monkeypatch.setattr(

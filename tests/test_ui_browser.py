@@ -22,6 +22,7 @@ import json
 import threading
 
 import pytest
+from helpers import put_run, stored_run
 
 from fabrikant import config
 
@@ -166,9 +167,6 @@ def fabrikant_home(tmp_path, monkeypatch):
     (home / "projects").mkdir(parents=True)
     (home / "runs" / "uitest").mkdir(parents=True)
     (home / "projects" / "uitest.fabrikant.yaml").write_text(SPEC_YAML.replace("__ROOT__", str(home)))
-    (home / "runs" / "uitest" / f"{RUN_ID}.json").write_text(json.dumps(RUN_RECORD))
-    (home / "runs" / "uitest" / f"{RUN_ID_APPROVAL}.json").write_text(json.dumps(RUN_RECORD_APPROVAL))
-    (home / "runs" / "uitest" / f"{RUN_ID_APPROVAL_OLD}.json").write_text(json.dumps(RUN_RECORD_APPROVAL_OLD))
     # Rohes Log des Fake-Runs → Test für den Log-Toggle im Run-Panel.
     (home / "runs" / "uitest" / f"{RUN_ID}.log").write_text(
         "[00:00:00] run start\n[00:00:01] step check: ok\n[00:00:05] run done\n", encoding="utf-8"
@@ -176,6 +174,8 @@ def fabrikant_home(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")  # pause/resume-Tests
+    for record in (RUN_RECORD, RUN_RECORD_APPROVAL, RUN_RECORD_APPROVAL_OLD):
+        put_run("uitest", record)
     return home
 
 
@@ -289,7 +289,7 @@ def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):
     zeigt Klasse, letzten Fehler, Versuchszahl und die Aktionen *jetzt erneut* /
     *verwerfen* (analog Freigaben)."""
     (fabrikant_home / "state").mkdir(exist_ok=True)
-    (fabrikant_home / "runs" / "uitest" / f"{RUN_ID_SHELVED}.json").write_text(json.dumps(RUN_RECORD_SHELVED))
+    put_run("uitest", RUN_RECORD_SHELVED)
     (fabrikant_home / "state" / "retry-chains.json").write_text(
         json.dumps(
             {
@@ -430,10 +430,9 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     lg.finish("pass")
 
     # Verdict lives in the run record (not the session log): give step-00 one.
-    rec_path = fabrikant_home / "runs" / "uitest" / f"{RUN_ID}.json"
-    rec = json.loads(rec_path.read_text())
+    rec = stored_run(RUN_ID, "uitest")
     rec["steps"][0]["verdict"] = "pass"
-    rec_path.write_text(json.dumps(rec))
+    put_run("uitest", rec)
 
     _select_project(page)
     _open_run(page, RUN_ID)
@@ -459,9 +458,7 @@ def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     d = fabrikant_home / "runs" / "uitest"
     log = d / f"{rid}.log"
     log.write_text("".join(f"early {i}\n" for i in range(200)))
-    (d / f"{rid}.json").write_text(
-        json.dumps({"id": rid, "project": "uitest", "loop": "lint", "status": "running", "steps": []})
-    )
+    put_run("uitest", {"id": rid, "project": "uitest", "loop": "lint", "status": "running", "steps": []})
     _select_project(page)
     _open_run(page, rid)
     page.wait_for_selector("#runpanel:not(.hidden)")
@@ -521,15 +518,14 @@ def test_approve_follows_run_through_resume_race(page, monkeypatch):
         def flip():
             import time
 
-            p = config.RUNS_DIR / "uitest" / f"{RUN_ID_APPROVAL}.json"
-            rec = json.loads(p.read_text())
+            rec = stored_run(RUN_ID_APPROVAL, "uitest")
             time.sleep(1.0)
             rec["status"] = "running"
-            p.write_text(json.dumps(rec))
+            put_run("uitest", rec)
             time.sleep(1.0)
             rec["status"] = "pass"
             rec["finished"] = "2026-01-02T00:00:10Z"
-            p.write_text(json.dumps(rec))
+            put_run("uitest", rec)
 
         threading.Thread(target=flip, daemon=True).start()
         return "▶ Approval — setzt fort", True
@@ -668,8 +664,7 @@ def test_history_refreshes_while_loop_spec_open(page, fabrikant_home):
     _select_project(page)
     page.click("#loop-lint")
     page.wait_for_selector("#loopspec-lint .loopspec-step", timeout=5000)
-    rec_file = fabrikant_home / "runs" / "uitest" / f"{RUN_ID}.json"
-    rec_file.write_text(json.dumps({**RUN_RECORD, "status": "needs_approval"}))
+    put_run("uitest", {**RUN_RECORD, "status": "needs_approval"})
     page.evaluate("refresh()")
     page.wait_for_selector(f"#h-list .histrow[data-run='{RUN_ID}'] .badge.needs_approval", timeout=5000)
     assert "hidden" not in page.get_attribute("#loopspec-lint", "class")
@@ -710,14 +705,13 @@ def _open_history(page):
     page.wait_for_selector("#h-list .histrow")
 
 
-def _write_filler_runs(fabrikant_home, n=60):
+def _write_filler_runs(n=60):
     """n zusätzliche lint-Runs (Dezember 2025); Run 3 trägt die Notiz 'needle-run'."""
-    d = fabrikant_home / "runs" / "uitest"
     for i in range(n):
         rid = f"20251201T{i:06d}Z-lint"
         rec = {**RUN_RECORD, "id": rid, "started": f"2025-12-01T00:{i // 60:02d}:{i % 60:02d}Z"}
         rec["note"] = "needle-run" if i == 3 else "filler"
-        (d / f"{rid}.json").write_text(json.dumps(rec))
+        put_run("uitest", rec)
 
 
 def _rows(page):
@@ -735,7 +729,7 @@ def test_history_replaces_recent_runs_section(page):
 
 def test_history_search_filter_and_load_more(page, fabrikant_home):
     """Historie: Suche, Status-Filter und "mehr laden" erreichen auch Runs jenseits der ersten Seite."""
-    _write_filler_runs(fabrikant_home)
+    _write_filler_runs()
     _open_history(page)
     assert _rows(page) == 20
     for n in (40, 60, 63):  # 60 + 3 Fixture-Runs
@@ -761,7 +755,7 @@ def test_history_refresh_keeps_loaded_pages_and_scroll(page, fabrikant_home):
     Regression: Nach "mehr laden" setzte der 5-s-Refresh die Liste auf die erste
     Seite zurück — die Liste schrumpfte und die Scroll-Position sprang in die Specs.
     """
-    _write_filler_runs(fabrikant_home)
+    _write_filler_runs()
     _open_history(page)
     page.click("#h-more")
     page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 40")
@@ -769,8 +763,7 @@ def test_history_refresh_keeps_loaded_pages_and_scroll(page, fabrikant_home):
     top = page.eval_on_selector("#detail", "el => el.scrollTop")
     # Statusänderung eines bereits geladenen Runs → muss nach dem Refresh sichtbar sein.
     rid = "20251201T000050Z-lint"
-    p = fabrikant_home / "runs" / "uitest" / f"{rid}.json"
-    p.write_text(json.dumps({**json.loads(p.read_text()), "status": "fail"}))
+    put_run("uitest", {**stored_run(rid, "uitest"), "status": "fail"})
     page.evaluate("refresh()")
     page.wait_for_selector(f"#h-list .histrow[data-run='{rid}'] .badge.fail", timeout=5000)
     assert _rows(page) == 40
@@ -817,20 +810,18 @@ def test_history_reject_from_list_with_confirmation(page):
     page.once("dialog", lambda dlg: dlg.dismiss())
     row.locator("button:has-text('ablehnen')").click()
     page.wait_for_timeout(300)
-    assert (
-        json.loads((config.RUNS_DIR / "uitest" / f"{RUN_ID_APPROVAL}.json").read_text())["status"] == "needs_approval"
-    )
+    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
     page.once("dialog", lambda dlg: dlg.accept())
     row.locator("button:has-text('ablehnen')").click()
     page.wait_for_function("document.querySelectorAll('.histrow button').length === 2")
-    assert json.loads((config.RUNS_DIR / "uitest" / f"{RUN_ID_APPROVAL}.json").read_text())["status"] == "rejected"
+    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "rejected"
 
 
 def test_history_row_attributes_survive_quotes(page, fabrikant_home):
     """Run-Ids mit Anführungszeichen bleiben im data-*-Attribut (esc maskiert Quotes)."""
     rid = 'x" data-pwned="1'
     rec = {**RUN_RECORD, "id": rid, "started": "2026-01-03T00:00:00Z"}
-    (fabrikant_home / "runs" / "uitest" / "quoted.json").write_text(json.dumps(rec))
+    put_run("uitest", rec)
     _open_history(page)
     assert page.locator("#h-list [data-pwned]").count() == 0
     assert page.locator("#h-list .histrow").first.get_attribute("data-run") == rid
@@ -870,7 +861,7 @@ def _write_failed_run(home, run_id, kind, started, steps=()):
     rec.update(started=started, finished=started, steps=list(steps))
     if kind:
         rec["failure_kind"] = kind
-    (home / "runs" / "uitest" / f"{run_id}.json").write_text(json.dumps(rec))
+    put_run("uitest", rec)
 
 
 def test_history_shows_and_filters_failure_kind(page, fabrikant_home):
