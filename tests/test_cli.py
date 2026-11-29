@@ -8,6 +8,8 @@ import json
 import pytest
 
 from fabrikant import cli, retry_chains
+from fabrikant.messages import de as messages_de
+from fabrikant.messages import en as messages_en
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -445,3 +447,24 @@ def test_cmd_agent_env_skips_values_with_newlines(monkeypatch, capsys):
     cap = capsys.readouterr()
     assert "GOOD=ok" in cap.out and "INJECTED" not in cap.out and "BAD=" not in cap.out
     assert "BAD" in cap.err
+
+
+@pytest.mark.parametrize("catalog", [messages_de.MESSAGES, messages_en.MESSAGES], ids=["de", "en"])
+@pytest.mark.parametrize(
+    ("key", "args"),
+    [
+        # Same argument names as the two call sites in engine.py.
+        ("engine.waiting_for_approval_fabrikant_approve", {"sname": "gate", "v2": "my-project", "v3": "run-1"}),
+        ("engine.tier_pause_approval_required_fabrikant", {"v1": 1, "v2": "run-1", "v3": "my-project"}),
+    ],
+    ids=["step", "tier"],
+)
+def test_approval_hints_print_a_command_the_cli_accepts(monkeypatch, catalog, key, args):
+    """The command in a pause message must parse and address the right run and project."""
+    seen = []
+    monkeypatch.setattr(cli, "cmd_approve", lambda ns: seen.append((ns.run_id, ns.project)))
+    command = catalog[key].format(**args).split("`")[1].split()
+
+    cli.main(command[1:])
+
+    assert seen == [("run-1", "my-project")]
