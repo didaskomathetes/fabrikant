@@ -126,7 +126,7 @@ its mechanics one by one, mostly on the homelab profile.
 
 | Draft item | Status | Pointer |
 |---|---|---|
-| Cloud deployment profile (ECS/GKE, autoscale with hard cap, Vault, non-human identities, audit export) | open (needs approval) | issue #102 |
+| Cloud deployment profile (ECS/GKE, autoscale with hard cap, Vault, non-human identities, audit export) | open (needs approval) | issue #114 |
 | Multi-project / multi-team + cost dashboards | open (needs approval) | issue #101 (cost rollup first: issue #126) |
 | Incident round-trip (alert → triage → hotfix-PR) | shipped | ADR 0045 |
 | ACP backend (OpenHands via SDK/ACP) | deferred — observe, not adopt | ADR 0044 |
