@@ -1,7 +1,7 @@
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
-`browser`, `package`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
+`sandbox`, `browser`, `package`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
@@ -18,6 +18,9 @@ Jobs run in the repository root (no `working-directory`).
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-backends-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
+- `sandbox`: integration tests with a real agent container (`pytest -m docker`). It builds the tiny image from
+  `tests/sandbox_stub/` (git plus a stand-in `claude`), so it needs no tokens, model or network at test time.
+  Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image.
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 
 ## No leaks through artifacts

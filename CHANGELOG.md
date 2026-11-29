@@ -81,6 +81,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 - `scripts/fabrikant-autoupdate.py` looks for active runs in the configured run store. It only read the JSON run
   files, so with the default SQL store it restarted the service during running runs.
+- File changes made by the review session of a `review` or `pr_review` step are discarded (since 0.1.0 they stayed
+  in the run worktree, and a fix round committed and pushed them, e.g. a lock file written while running the tests).
+  The run log names the discarded files. In a project without a `repo` block they are only reported.
 - The pause message of an approval step prints a working command (`fabrikant approve <run_id> --project <name>`).
 - Runs with a `review` or `pr_review` step were not saved by the SQL run store (the default) since 0.0.1:
   `review.acceptance` was rejected, so the approval pause or run end crashed and the run stayed `running`. The

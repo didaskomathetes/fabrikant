@@ -147,5 +147,6 @@ addopts = "-q"
 markers = [
     "run_stores(*backends): run the test on each run store backend (default without arguments: all); unmarked: sql",
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
+    "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",
     "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
 ]
