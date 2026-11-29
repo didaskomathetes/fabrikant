@@ -9,7 +9,8 @@ container image goes to GHCR. The maintainers configure both once; contributors 
 
 ## Per release
 
-1. Bump `version` in `pyproject.toml`, merge to `main`.
+1. Bump `version` in `pyproject.toml` and `appVersion` in `deploy/helm/fabrikant/Chart.yaml` (a test compares them),
+   merge to `main`.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow checks tag == version, builds, runs
    `twine check` and the wheel smoke test (`scripts/smoke-wheel.sh`), publishes to PyPI and pushes
    `ghcr.io/didaskomathetes/fabrikant:{X.Y.Z,latest}`.

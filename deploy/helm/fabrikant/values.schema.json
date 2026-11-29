@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"},
+        "digest": {"type": "string", "pattern": "^(sha256:[a-f0-9]{64})?$"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "mode": {"enum": ["local", "oidc"]},
+        "cookieSecure": {"type": "boolean"}
+      }
+    },
+    "existingSecret": {"type": "string"},
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "containerPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+    "runAsUser": {"type": "integer", "minimum": 1},
+    "runAsGroup": {"type": "integer", "minimum": 1}
+  }
+}

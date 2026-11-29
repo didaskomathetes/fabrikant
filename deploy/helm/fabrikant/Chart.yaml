@@ -1,0 +1,10 @@
+apiVersion: v2
+name: fabrikant
+description: The fabrikant server (HTTP API, web UI, scheduler and in-process runs) with a persistent home volume.
+type: application
+version: 0.1.0
+# The fabrikant release the default image tag points to; matches `version` in pyproject.toml (tested).
+appVersion: "0.2.0"
+home: https://github.com/didaskomathetes/fabrikant
+sources:
+  - https://github.com/didaskomathetes/fabrikant

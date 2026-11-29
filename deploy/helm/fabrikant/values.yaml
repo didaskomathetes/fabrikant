@@ -1,0 +1,85 @@
+# Defaults of the fabrikant chart. See README.md. No secrets belong in a values file: use `existingSecret`.
+
+image:
+  repository: ghcr.io/didaskomathetes/fabrikant
+  # Empty: the chart's appVersion.
+  tag: ""
+  # `sha256:...`; wins over `tag`.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+auth:
+  # FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode.
+  # `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables.
+  mode: local
+  # FABRIKANT_COOKIE_SECURE=1: the browser sends the session cookie over HTTPS only.
+  cookieSecure: true
+
+# Name of a Secret in the release namespace; each key becomes an environment variable of the server
+# (FABRIKANT_TOKEN, FABRIKANT_SECRET_KEY, FABRIKANT_DB_URL, GITHUB_TOKEN, ...).
+existingSecret: ""
+
+# Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
+env: {}
+
+# Port the server listens on inside the pod (FABRIKANT_PORT).
+containerPort: 8321
+
+service:
+  type: ClusterIP
+  port: 8321
+  annotations: {}
+
+ingress:
+  enabled: false
+  # Empty: the cluster's default ingress class.
+  className: ""
+  # Required when enabled.
+  host: ""
+  annotations: {}
+  tls:
+    # Adds a `tls` section for `host`; without `secretName` the controller's default certificate applies.
+    enabled: false
+    secretName: ""
+
+# FABRIKANT_HOME and HOME of the server: users, run store (SQLite), session log, keys, specs,
+# registered repositories and their worktrees.
+persistence:
+  mountPath: /data
+  size: 10Gi
+  # Empty: the cluster's default storage class.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # Use this claim instead of creating one.
+  existingClaim: ""
+  # Keep the created claim (and the data) on `helm uninstall`.
+  keep: true
+
+# Writable /tmp; the root filesystem is read-only.
+tmp:
+  sizeLimit: 1Gi
+
+# uid/gid of the image's `fabrikant` user.
+runAsUser: 10001
+runAsGroup: 10001
+
+# Runs execute inside the server pod: size the limits for your loops, not just for the server.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+    ephemeral-storage: 256Mi
+  limits:
+    memory: 2Gi
+    ephemeral-storage: 2Gi
+
+terminationGracePeriodSeconds: 30
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
