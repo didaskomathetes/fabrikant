@@ -11,6 +11,9 @@ Flow per round:
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
+Whatever the review session of step 2 changes in the worktree is discarded
+(:mod:`fabrikant.review_worktree`), so a fix round commits only what the developer agent did.
+
 Convergence (ADR 0039): the reviewer reports at most `max_findings` findings
 (most severe first). From round 2 on it gets the previous round's findings and checks
 first whether they are fixed; new findings then only count if they
@@ -79,6 +82,7 @@ from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
@@ -283,7 +287,7 @@ def _review_diff(
     # local models occasionally deliver this (#80). A backend error (ok: False)
     # is NOT retried (the agent step has its own retry logic, ADR 0012).
     for attempt in range(1 + VERDICT_RETRIES):
-        res = _step_agent_backend(ctx, step, emit, backend, prompt)
+        res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
         if not res.get("ok"):
             return None, res
         verdict = _parse_verdict(res.get("output", ""))

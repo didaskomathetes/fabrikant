@@ -61,6 +61,26 @@ jobs:
         env:
           FABRIKANT_TEST_DB_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres
 
+  sandbox:
+    # Integration tests with a real agent container (tests/sandbox_stub: stand-in agent, no tokens, no network).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Build the stand-in sandbox image
+        run: docker build -t fabrikant-sandbox-stub tests/sandbox_stub
+      - name: Sandbox integration tests
+        run: uv run pytest -m docker
+        env:
+          FABRIKANT_TEST_SANDBOX_IMAGE: fabrikant-sandbox-stub
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest

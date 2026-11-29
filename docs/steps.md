@@ -76,6 +76,11 @@ linked issue go into the reviewer's prompt as untrusted data; at least one `unme
 `changes_requested` (bounded fix rounds), `unverifiable` doesn't block but is traceable in the review text and
 in the run record.
 
+**Review sessions don't change the run.** The reviewer of a `review` or `pr_review` step only answers with a
+verdict. Whatever its session changes in the run worktree (files, index, `HEAD`; also what the sandbox copies back)
+is discarded afterwards and named in the run log, so a `pr_review` fix round can't commit it. Ignored files are left
+alone. In a project without a `repo` block the run works in your own checkout; there the changes are only reported.
+
 ## `extra_context` (all LLM nodes)
 
 Additional prompt context for `llm`, `agent`, `review`, `pr_review` (review and fix prompt) and `human_gate`. At

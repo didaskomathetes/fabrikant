@@ -1,7 +1,8 @@
 """Step: review — cross-model cold critic (ADR 0003, issue #12).
 
 Starts an agent session with a **different model** than the builder step
-(fresh context, no bias). The reviewer verdict lands in the run record
+(fresh context, no bias). File changes of that session are discarded
+(:mod:`fabrikant.review_worktree`). The reviewer verdict lands in the run record
 (`review` field: verdict, findings). `changes_requested` → step fails →
 run fails (findings in the summary). So the reviewer can
 reset the run, the builder cannot.
@@ -23,6 +24,7 @@ import os
 from ..context import _substitute
 from ..failures import failed
 from ..i18n import t as _t
+from ..review_worktree import discarding_changes
 from ..runmodel import AcceptanceStatus, FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
@@ -160,7 +162,8 @@ def _step_review(ctx: dict, step: dict, emit) -> dict:
     else:
         prompt = _REVIEW_TEMPLATE.replace("{target}", target)
     prompt += render_extra_context(ctx, step, emit)
-    res = _step_agent_backend(ctx, step, emit, _resolve_backend(step), prompt)
+    backend = _resolve_backend(step)
+    res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
     if not res.get("ok"):
         return res  # Backend error — no verdict
     verdict = _parse_verdict(res.get("output", ""))
