@@ -6,26 +6,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
-
-- Docs: [getting started](docs/getting-started.md) lists recommended opt-ins that are off by default.
-
-### Fixed
-
-- With `FABRIKANT_SANDBOX=1`, command-line LLM providers (`FABRIKANT_LLM_*_CLI`) failed on every call (`not a git
-  repository`). Each call now runs in the container in an empty throwaway repository. The container does not see the
-  host's CLI login: set the credential in the environment
-  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)).
-- Sandboxed `copilot` failed with `ENOSPC`: the CLI unpacks about 260 MB into `HOME`, a 256 MB tmpfs in the container.
-  The agent sandbox image now brings the package unpacked; rebuild the image. The Copilot API hosts are still not in the
-  default egress allowlist; [backends](docs/backends.md#copilot-github-copilot-cli) says which to add.
-
-### Changed
-
-- The command, MCP tool and template parameter tables of the docs are generated from the code
-  (`uv run python scripts/docgen.py`, checked by `scripts/lint.sh`; #105). Hand-maintained gaps in the API routes,
-  environment variables and agent step keys are filled in.
-
 ## [0.2.0] - 2026-11-29
 
 ### Added
@@ -83,6 +63,7 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell step markers: with the opt-in `done_marker: true`, a line `::fabrikant-done::` (exit 0) ends the run
   early and successfully (without the key the line is ordinary output, so test/lint output or echoed PR text
   cannot skip later gates); lines `::fabrikant-warning::<text>` report non-fatal problems (⚠ in the run log, `WARNING:` at the end of the output).
+- Docs: [getting started](docs/getting-started.md) lists recommended opt-ins that are off by default.
 
 ### Security
 
@@ -140,12 +121,22 @@ All notable changes to fabrikant are documented here. The format follows
   rounds only since the last escalation, so resuming an escalated PR grants a fresh budget.
 - `scripts/ci-matrix-pytest.py`: pytest dying from a signal is a crash, not a red result — the entry is rerun once
   and a lasting crash exits with 75 (`transient`) instead of 1.
+- With `FABRIKANT_SANDBOX=1`, command-line LLM providers (`FABRIKANT_LLM_*_CLI`) failed on every call (`not a git
+  repository`). Each call now runs in the container in an empty throwaway repository. The container does not see the
+  host's CLI login: set the credential in the environment
+  ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)).
+- Sandboxed `copilot` failed with `ENOSPC`: the CLI unpacks about 260 MB into `HOME`, a 256 MB tmpfs in the container.
+  The agent sandbox image now brings the package unpacked; rebuild the image. The Copilot API hosts are still not in the
+  default egress allowlist; [backends](docs/backends.md#copilot-github-copilot-cli) says which to add. A reply from a signed-in `copilot` in the sandbox has not been verified yet.
 
 ### Changed
 
 - The source distribution contains only what the package build needs (`src/fabrikant`, `README.md`,
   `LICENSE` and project metadata). Docs, tests, CI and deployment files are no longer shipped; get them from
   the repository.
+- The command, MCP tool and template parameter tables of the docs are generated from the code
+  (`uv run python scripts/docgen.py`, checked by `scripts/lint.sh`; #105). Hand-maintained gaps in the API routes,
+  environment variables and agent step keys are filled in.
 
 ## [0.1.0] - 2026-11-25
 
