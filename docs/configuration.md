@@ -22,6 +22,26 @@ Field-level reference of the spec: [spec-reference.md](spec-reference.md) (gener
 | `FABRIKANT_RUN_STORE`, `FABRIKANT_DB_URL`, `FABRIKANT_SECRET_KEY` | [Run store](runs.md#run-store-adr-0034), [connections](chat.md#connections-adr-0052) |
 | `FABRIKANT_URL` | Base URL used by the relay dispatcher (default `http://127.0.0.1:8321`) |
 | `FABRIKANT_PROFILE` | [Deployment profile](#deployment-profile-adr-0056) |
+| `FABRIKANT_PORT` | Port of `fabrikant serve` (default 8321; `--port` wins) |
+| `FABRIKANT_LANG` | Language of CLI and server messages: `en` (default) or `de` |
+| `FABRIKANT_AGENT_STALE_AFTER` | Seconds without progress before an agent session counts as stale (default 900; the step's `stale_after` wins) |
+| `FABRIKANT_FETCH_DETECTORS` | Comma-separated injection detectors of `fabrikant fetch` (default `regex`) |
+| `FABRIKANT_REVIEWER_LOGIN` | Login of the reviewer identity for the escalation check of `review-pr`; default: asked from `gh`, which GitHub App tokens may not do |
+| `FABRIKANT_GITLAB_HOST` | GitLab host (default `gitlab.com`; the spec's `gitlab_host` wins) |
+| `FABRIKANT_GITLAB_TOKEN`, `FABRIKANT_GITLAB_TOKEN_FILE` | GitLab token, or the file holding it (default `~/.config/gitlab/token`) |
+
+Agent sandbox and egress proxy ([security layers](backends.md#security-layers-for-agent-processes)):
+
+| Variable | Meaning |
+|---|---|
+| `FABRIKANT_SANDBOX_IMAGE` | Image of the agent containers (default `fabrikant/agent-sandbox:latest`) |
+| `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS`, `FABRIKANT_SANDBOX_PIDS_LIMIT` | Resource limits per container (defaults `4g`, `2`, `512`) |
+| `FABRIKANT_SANDBOX_WORK_SIZE` | Size of the working clone's tmpfs, counted against the memory limit (default `2g`) |
+| `FABRIKANT_SANDBOX_USER` | `uid:gid` inside the container (default: the host user; `10001:10001` when fabrikant runs as root) |
+| `FABRIKANT_SANDBOX_NETWORK` | Docker network of the agent containers (default `fabrikant-sandbox`) |
+| `FABRIKANT_EGRESS_PORT`, `FABRIKANT_EGRESS_IMAGE` | Host port (default 8899) and image of the egress proxy |
+| `FABRIKANT_EGRESS_PROXY_URL` | Proxy URL as the agent containers see it (default: the fabrikant egress proxy) |
+| `FABRIKANT_EGRESS_SUBNET`, `FABRIKANT_SANDBOX_SUBNET` | Subnets of the two Docker networks (defaults `172.27.0.0/16`, `172.28.0.0/16`) |
 
 ## Minimal spec
 
