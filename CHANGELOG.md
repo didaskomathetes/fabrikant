@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
+  [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
+  the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
 
 ## [0.2.0] - 2026-11-29

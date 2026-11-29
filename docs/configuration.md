@@ -6,42 +6,134 @@ Field-level reference of the spec: [spec-reference.md](spec-reference.md) (gener
 
 ## Environment variables
 
+Values come from the environment or from `fabrikant.env` in `FABRIKANT_HOME` (the environment wins). Never print or
+commit the values marked as secret. More on the topics: [authentication](auth.md),
+[run store](runs.md#run-store-adr-0034), [agent backends](backends.md),
+[security layers](backends.md#security-layers-for-agent-processes), [chat and LLM providers](chat.md#llm-copilot),
+[connections](chat.md#connections-adr-0052), [worktrees](operations.md#parallel-runs-and-worktrees-adr-0028),
+[deployment profile](#deployment-profile-adr-0056).
+
+The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](development.md)).
+
+<!-- [[[cog gen.environment_variables() ]]] -->
+
+### Installation and paths
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_HOME` | — | Home of runs and state. Unset: the current directory if it holds `fabrikant.env`, the checkout, or the XDG data directory |
+| `FABRIKANT_DATA` | `FABRIKANT_HOME` | Data directory for own specs and templates |
+| `FABRIKANT_PROJECTS_PATH` | — | Extra spec search path, colon-separated |
+| `FABRIKANT_WORKTREES` | `$XDG_STATE_HOME/fabrikant/worktrees/<installation>` | Root of the run worktrees |
+| `FABRIKANT_LANG` | `en` | Language of CLI and server messages: `en` or `de` |
+| `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
+
+### Server, authentication and API
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
+| `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher |
+| `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
+| `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
+| `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
+| `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
+| `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
+| `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |
+| `FABRIKANT_OIDC_CLIENT_SECRET` (secret) | — | OIDC client secret (required for `oidc`) |
+| `FABRIKANT_OIDC_REDIRECT_URI` | — | OIDC redirect URI (required for `oidc`) |
+| `FABRIKANT_OIDC_ROLE_MAP` | — | `group=role,...` (required for `oidc`) |
+| `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
+| `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
+
+### Runs and run store
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_RUN_STORE` | `sql` | `sql`, or the deprecated `json` |
+| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store; may contain a password |
+| `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
+| `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
+| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
+| `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
+| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Truthy: the MCP server offers approve and reject |
+| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: the MCP server offers spec change proposals |
+
+### Agent backends
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_AGENT_BACKEND` | — | Agent backend when a step names none |
+| `FABRIKANT_AGENT_ENDPOINT` | — | Endpoint of the agent server (opencode) |
+| `FABRIKANT_AGENT_MODEL` | — | Model when a step names none |
+| `FABRIKANT_AGENT_USERNAME` | — | User name for the agent server |
+| `FABRIKANT_AGENT_PASSWORD` (secret) | — | Password for the agent server |
+| `FABRIKANT_AGENT_STALE_AFTER` | `900` | Seconds without progress before a session counts as stale (`stale_after` of the step wins) |
+| `FABRIKANT_AGENT_ENV_EXTRA` | — | Comma-separated names of further variables passed to agent processes |
+| `FABRIKANT_CODEX_SANDBOX` | `workspace-write` | Sandbox mode of the `codex` CLI (`sandbox` of the step wins) |
+| `FABRIKANT_COPILOT_TOOLS` | — | Tools the `copilot` CLI may use (`tools` of the step wins) |
+| `FABRIKANT_FETCH_DETECTORS` | `regex` | Comma-separated injection detectors of `fabrikant fetch` |
+
+### LLM providers
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_LLM_PROVIDERS` | — | Comma-separated names of the LLM providers |
+| `FABRIKANT_LLM_<NAME>_URL` | — | Endpoint of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
+| `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
+| `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
+| `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
+| `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
+| `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+
+### Agent sandbox and egress proxy
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
+| `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
+| `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
+| `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
+| `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
+| `FABRIKANT_SANDBOX_WORK_SIZE` | `2g` | Size of the working clone's tmpfs, counted against the memory limit |
+| `FABRIKANT_SANDBOX_USER` | the host user; `10001:10001` as root | `uid:gid` inside the container |
+| `FABRIKANT_SANDBOX_NETWORK` | `fabrikant-sandbox` | Docker network of the agent containers |
+| `FABRIKANT_SANDBOX_SUBNET` | `172.28.0.0/16` | Subnet of the sandbox network |
+| `FABRIKANT_EGRESS_PORT` | `8899` | Host port of the egress proxy |
+| `FABRIKANT_EGRESS_IMAGE` | tinyproxy, pinned by digest | Image of the egress proxy |
+| `FABRIKANT_EGRESS_SUBNET` | `172.27.0.0/16` | Subnet of the egress network |
+| `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
+| `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
+| `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
+
+### Code hosting
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_ENV_FILE` | `~/.config/fabrikant/fabrikant.env` | Env file with the GitHub tokens |
+| `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
+| `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
+| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
+| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token |
+| `FABRIKANT_GITLAB_TOKEN_FILE` | `~/.config/gitlab/token` | File holding the GitLab token |
+
+### Set by fabrikant or its tests
+
 | Variable | Meaning |
 |---|---|
-| `FABRIKANT_HOME` | Home of runs, state and session log. Default: the directory holding `fabrikant.env` when you start from it (see `fabrikant init`), else `~/.local/share/fabrikant` ([plugins.md](plugins.md#install)) |
-| `FABRIKANT_DATA` | Alternative data dir; specs are looked up in `FABRIKANT_DATA/projects` |
-| `FABRIKANT_ENV_FILE` | Path to the env file with `GITHUB_TOKEN` (default `~/.config/fabrikant/fabrikant.env`) |
-| `GITHUB_TOKEN` | GitHub API token (developer identity) |
-| `FABRIKANT_TOKEN` | Optional bearer token for the API `POST` routes ([auth](auth.md)) |
-| `FABRIKANT_WORKERS` | Worker pool size for trigger runs (default 4) |
-| `FABRIKANT_WORKTREES` | Worktree root, see [operations](operations.md#parallel-runs-and-worktrees-adr-0028) |
-| `FABRIKANT_PROJECTS_PATH` | Extra spec search path, colon-separated |
-| `FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}` | LLM providers ([chat](chat.md#llm-copilot)) |
-| `FABRIKANT_AGENT_*`, `FABRIKANT_SANDBOX`, `FABRIKANT_EGRESS_*` | Agent backends ([backends](backends.md)) |
-| `FABRIKANT_AUTH`, `FABRIKANT_OIDC_*`, `FABRIKANT_SESSION_TTL` | [Authentication](auth.md) |
-| `FABRIKANT_RUN_STORE`, `FABRIKANT_DB_URL`, `FABRIKANT_SECRET_KEY` | [Run store](runs.md#run-store-adr-0034), [connections](chat.md#connections-adr-0052) |
-| `FABRIKANT_URL` | Base URL used by the relay dispatcher (default `http://127.0.0.1:8321`) |
-| `FABRIKANT_PROFILE` | [Deployment profile](#deployment-profile-adr-0056) |
-| `FABRIKANT_PORT` | Port of `fabrikant serve` (default 8321; `--port` wins) |
-| `FABRIKANT_LANG` | Language of CLI and server messages: `en` (default) or `de` |
-| `FABRIKANT_AGENT_STALE_AFTER` | Seconds without progress before an agent session counts as stale (default 900; the step's `stale_after` wins) |
-| `FABRIKANT_FETCH_DETECTORS` | Comma-separated injection detectors of `fabrikant fetch` (default `regex`) |
-| `FABRIKANT_REVIEWER_LOGIN` | Login of the reviewer identity for the escalation check of `review-pr`; default: asked from `gh`, which GitHub App tokens may not do |
-| `FABRIKANT_GITLAB_HOST` | GitLab host (default `gitlab.com`; the spec's `gitlab_host` wins) |
-| `FABRIKANT_GITLAB_TOKEN`, `FABRIKANT_GITLAB_TOKEN_FILE` | GitLab token, or the file holding it (default `~/.config/gitlab/token`) |
+| `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
+| `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
-Agent sandbox and egress proxy ([security layers](backends.md#security-layers-for-agent-processes)):
+<!-- [[[end]]] -->
 
-| Variable | Meaning |
-|---|---|
-| `FABRIKANT_SANDBOX_IMAGE` | Image of the agent containers (default `fabrikant/agent-sandbox:latest`) |
-| `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS`, `FABRIKANT_SANDBOX_PIDS_LIMIT` | Resource limits per container (defaults `4g`, `2`, `512`) |
-| `FABRIKANT_SANDBOX_WORK_SIZE` | Size of the working clone's tmpfs, counted against the memory limit (default `2g`) |
-| `FABRIKANT_SANDBOX_USER` | `uid:gid` inside the container (default: the host user; `10001:10001` when fabrikant runs as root) |
-| `FABRIKANT_SANDBOX_NETWORK` | Docker network of the agent containers (default `fabrikant-sandbox`) |
-| `FABRIKANT_EGRESS_PORT`, `FABRIKANT_EGRESS_IMAGE` | Host port (default 8899) and image of the egress proxy |
-| `FABRIKANT_EGRESS_PROXY_URL` | Proxy URL as the agent containers see it (default: the fabrikant egress proxy) |
-| `FABRIKANT_EGRESS_SUBNET`, `FABRIKANT_SANDBOX_SUBNET` | Subnets of the two Docker networks (defaults `172.27.0.0/16`, `172.28.0.0/16`) |
+Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB_REVIEWER_TOKEN` (reviewer
+identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
+credentials.
 
 ## Minimal spec
 

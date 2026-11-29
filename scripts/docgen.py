@@ -26,7 +26,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
-PAGES = ("docs/cli.md", "docs/mcp.md", "docs/templates.md")
+PAGES = ("docs/cli.md", "docs/configuration.md", "docs/mcp.md", "docs/templates.md")
 TEMPLATES_DIR = REPO_ROOT / "src" / "fabrikant" / "templates"
 TEMPLATE_SUFFIX = ".loop.yaml"
 EMPTY = "—"
@@ -200,6 +200,29 @@ def render_templates() -> str:
     return "\n\n".join(parts)
 
 
+# --- Environment variables -------------------------------------------------------------------------
+
+
+def render_env_vars() -> str:
+    """One table per area; variables an operator doesn't set come last."""
+    from fabrikant import config
+
+    def name(var: config.EnvVar) -> str:
+        return f"`{var.name}`" + (" (secret)" if var.secret else "")
+
+    parts = []
+    for area in config.EnvArea:
+        rows = [
+            (name(v), _cell(v.default), _cell(v.description))
+            for v in config.ENV_VARS
+            if v.area is area and not v.internal
+        ]
+        parts.append(f"### {area.value}\n\n{_table(('Variable', 'Default', 'Meaning'), rows)}")
+    internal = [(name(v), _cell(v.description)) for v in config.ENV_VARS if v.internal]
+    parts.append(f"### Set by fabrikant or its tests\n\n{_table(('Variable', 'Meaning'), internal)}")
+    return "\n\n".join(parts)
+
+
 # --- Blocks and pages ------------------------------------------------------------------------------
 
 
@@ -221,7 +244,13 @@ def template_parameters() -> None:
     _emit(render_templates())
 
 
-BLOCKS: dict[str, Callable[[], None]] = {f.__name__: f for f in (cli_commands, mcp_tools, template_parameters)}
+def environment_variables() -> None:
+    _emit(render_env_vars())
+
+
+BLOCKS: dict[str, Callable[[], None]] = {
+    f.__name__: f for f in (cli_commands, environment_variables, mcp_tools, template_parameters)
+}
 
 
 def verify_blocks(page: Path) -> list[str]:
