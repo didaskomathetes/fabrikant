@@ -63,6 +63,14 @@ RUN npm install -g --omit=dev --no-fund --no-audit \
         "@github/copilot@${COPILOT_VERSION}" \
     && npm cache clean --force
 
+# copilot unpacks about 260 MB into its cache on first run. In the sandbox HOME is a small, empty tmpfs per run,
+# so unpack once here into a read-only directory the CLI then loads from.
+ENV COPILOT_PKG_CACHE_HOME=/opt/copilot-pkg
+RUN HOME=/tmp/copilot-unpack copilot --version \
+    && rm -rf /tmp/copilot-unpack \
+    && test -n "$(ls -A "$COPILOT_PKG_CACHE_HOME")" \
+    && chmod -R a+rX,go-w "$COPILOT_PKG_CACHE_HOME"
+
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 
 # Mount points (read-only root FS: docker would otherwise create them at runtime; explicit here).

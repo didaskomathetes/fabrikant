@@ -6,25 +6,25 @@
 params:
   repo: null  # owner/name — issues, PR, review, merge
   prompt_file: null  # builder prompt (relative to the spec, falls back to FABRIKANT_HOME)
-  lint_cmd: null
-  test_cmd: null
+  lint_cmd: null  # lint command; also run before every fix push
+  test_cmd: null  # test command; also run before every fix push
   builder_model: null  # builder model = configuration (ADR 0022)
   builder_variant: ""  # opencode: model variant (reasoning effort, e.g. medium); empty = model default
   reviewer_model: null  # cross-model reviewer: ≠ builder (ADR 0001)
-  builder_backend: claude_code
-  reviewer_backend: copilot
+  builder_backend: claude_code  # agent backend that writes the change
+  reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
-  base: main
-  branch_prefix: fabrikant/auto
-  issue_label: ready for development
+  base: main  # base branch of the pull request
+  branch_prefix: fabrikant/auto  # work branch is <prefix>/<issue number>
+  issue_label: ready for development  # issues with this label are picked up
   pr_label: fabrikant-develop  # develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir can be a subpath
-  review_rounds: 2
+  review_rounds: 2  # fix rounds after the reviewer requests changes
   fix_timeout: 1800  # timeout per fix round of the PR review (builder session), s
-  builder_timeout: 3600
-  poll: 60
-  priority_labels: [p0, p1, p2, p3]
+  builder_timeout: 3600  # timeout of the builder agent step, in seconds
+  poll: 60  # seconds between two polls of the trigger
+  priority_labels: [p0, p1, p2, p3]  # pick order by label, first is most urgent (ADR 0021)
   builder_context: []  # extra_context of the builder step (changes)
   review_context: []  # extra_context of the review step (pr_review: review and fix prompt)
   human_label: needs human  # do not (re)pick up escalated issues (ADR 0059)

@@ -32,7 +32,7 @@ cron-vs-retry intervals, alert route cycles, template parameters) additionally r
 `src/fabrikant/specs.py`. `fabrikant validate` runs both and warns about keys the schema doesn't know
 (a typo or a key from a newer fabrikant version would otherwise silently have no effect).
 
-Legend: **required** = mandatory, *italic* = optional. Types in ``code``.
+The Status column says whether a field is required or optional. Types in `code`.
 """
 
 

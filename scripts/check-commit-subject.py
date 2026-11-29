@@ -13,12 +13,12 @@ import sys
 
 # The version bump each type asks for is documented in CONTRIBUTING.md.
 TYPES = ("feat", "fix", "perf", "docs", "test", "refactor", "build", "ci", "chore", "style", "revert")
-SUBJECT = re.compile(rf"^(?:{'|'.join(TYPES)})(?:\([a-z0-9][a-z0-9_./-]*\))?!?: \S.*$")
+SUBJECT = re.compile(rf"(?:{'|'.join(TYPES)})(?:\([a-z0-9][a-z0-9_./-]*\))?!?: \S.*")
 
 
 def is_valid(subject: str) -> bool:
     """True for ``type(scope)!: description``; scope and ``!`` (breaking change) are optional."""
-    return SUBJECT.match(subject) is not None
+    return SUBJECT.fullmatch(subject) is not None
 
 
 def main(argv: list[str], env: dict[str, str]) -> int:

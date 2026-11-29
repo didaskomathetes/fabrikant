@@ -8,15 +8,15 @@ params:
   prompt_file: null  # docs prompt (relative to the spec, fallback FABRIKANT_HOME)
   builder_model: null  # model choice is configuration (ADR 0022)
   builder_variant: ""  # opencode: reasoning effort; empty = model default
-  builder_backend: claude_code
+  builder_backend: claude_code  # agent backend that writes the change
   verify_cmd: "true"  # optional docs check (lint, link check); "true" = no-op
-  base: main
-  branch_prefix: fabrikant/docs
+  base: main  # base branch of the pull request
+  branch_prefix: fabrikant/docs  # work branch is <prefix>/<issue number>
   issue_label: docs  # issues this loop picks up
-  pr_label: fabrikant-docs
-  builder_timeout: 1800
+  pr_label: fabrikant-docs  # label of the pull requests this loop opens
+  builder_timeout: 1800  # timeout of the builder agent step, in seconds
   commit_add: [":/"]  # repo root — workdir may be a subpath
-  poll: 60
+  poll: 60  # seconds between two polls of the trigger
 loop:
   description: "Docs: issue with label {issue_label} → agent writes/updates docs → verify → PR (manual merge)"
   tier: 2

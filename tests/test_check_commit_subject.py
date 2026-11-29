@@ -17,7 +17,7 @@ _spec.loader.exec_module(check)
     [
         "feat: add a thing",
         "fix(review): discard changes",
-        "docs(adr): ADR 0071 - results are data",
+        "docs(adr): record a decision",
         "chore(deps): bump docker/login-action from 3 to 4",
         "feat(runstore)!: remove the JSON backend",
         "refactor!: drop the old API",
@@ -39,6 +39,7 @@ def test_conventional_subjects_pass(subject):
         "fix: ",
         "Fix: x",
         "feat(): x",
+        "fix: x\n",
     ],
 )
 def test_other_subjects_are_rejected_with_a_hint(subject, capsys):

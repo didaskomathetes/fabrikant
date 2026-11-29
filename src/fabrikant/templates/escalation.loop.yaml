@@ -3,10 +3,10 @@
 # (label stays). The label is set by the packaged `pr-status.py` (`escalate`, `escalation-check --escalate`).
 # Usage (ADR 0047):  escalation: {use: escalation}
 params:
-  repo: null
+  repo: null  # GitHub or GitLab repository, owner/name
   item_label: fabrikant  # fabrikant PRs only (AND with human_label)
-  human_label: needs human
-  poll: 60
+  human_label: needs human  # items with this label wait for a human
+  poll: 60  # seconds between two polls of the trigger
 loop:
   description: "Escalation (ADR 0059): PR with '{human_label}' → pause with reasoning → human resumes or gives up"
   tier: 1

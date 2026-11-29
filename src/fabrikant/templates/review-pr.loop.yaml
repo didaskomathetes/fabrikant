@@ -2,13 +2,13 @@
 # Usage (ADR 0047):  review-pr: {use: review-pr, with: {prompt_file: ..., model: ...}}
 # `params`: defaults; `null` = required (via `with:` or spec `vars:`).
 params:
-  repo: null
+  repo: null  # GitHub or GitLab repository, owner/name
   prompt_file: null  # review prompt (relative to the spec, falls back to FABRIKANT_HOME)
   reviewer_model: null  # ≠ builder model (guiding principle 4)
-  reviewer_backend: copilot
+  reviewer_backend: copilot  # agent backend of the reviewer
   pr_label: fabrikant  # manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010)
-  poll: 300
-  timeout: 1800
+  poll: 300  # seconds between two polls of the trigger
+  timeout: 1800  # timeout of the review agent step, in seconds
   review_context: []  # extra_context of the review step
   human_label: needs human  # do not review escalated PRs (ADR 0059)
   stall_rounds: 2  # this many changes_requested rounds without a builder commit → escalation `stalled`

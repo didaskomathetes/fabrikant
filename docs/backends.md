@@ -159,6 +159,13 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   summary shows 0 tokens (like codex).
 - **Auth:** `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained PAT with "Copilot Requests") —
   belongs in the deployment environment, not the spec. `COPILOT_AUTO_UPDATE=false` is set per process.
+- **Sandbox (`FABRIKANT_SANDBOX=1`):** the default egress allowlist does not contain the Copilot API. Add the hosts
+  of your plan with `FABRIKANT_EGRESS_ALLOWLIST`, e.g. for an individual plan
+  `api.githubcopilot.com,api.individual.githubcopilot.com` ([GitHub's allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)),
+  and restart the proxy (`fabrikant egress start`). The sandbox image brings the CLI's package already unpacked;
+  rebuild an image built before this fix. The token enters the container: use a fine-grained token with only "Copilot
+  Requests", not the OAuth token of `copilot login` or `gh`, which can carry far broader access such as `repo`.
+  A successful model reply from sandboxed `copilot` is not verified yet.
 - **Staleness:** like codex — `stale_after` (default 900 s) is the backstop for hung processes.
 
 ## Security layers for agent processes
