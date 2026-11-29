@@ -1,0 +1,14 @@
+fabrikant {{ .Chart.AppVersion }} is deployed as {{ include "fabrikant.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+{{ if .Values.ingress.enabled -}}
+URL: https://{{ .Values.ingress.host }}/ (needs TLS at the ingress)
+{{- else -}}
+Reach it with: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fabrikant.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+{{- end }}
+{{ if eq .Values.auth.mode "local" }}
+Create the first admin (the password is read from stdin, at least 8 characters):
+
+  kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ include "fabrikant.fullname" . }} -- \
+    fabrikant user add admin admin --password-stdin < password-file
+{{ end }}
+WARNING: runs execute inside the server pod, without the Docker sandbox. Run trusted loops only.
