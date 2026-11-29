@@ -10,7 +10,7 @@ Runs periodically (systemd timer `fabrikant-autoupdate.timer`) in the main check
   3. Restart needed if anything under `fabrikant/` changed since the commit with
      which the service was started (`state/serve-commit`, written by the
      `ExecStartPre` of `fabrikant.service`). If the file is missing → restart.
-  4. Restart only when idle: if a run is running/waiting (`running`/`queued`), it is
+  4. Restart only when idle: if the run store has a run running/waiting (`running`/`queued`), it is
      skipped — the next timer tick tries again. A restart
      in the middle of a run would orphan it (`reap_orphaned_runs` → `error`,
      no auto-retry, ADR 0014). `needs_approval` does not block (survives restarts).
@@ -73,7 +73,22 @@ def serve_commit() -> str | None:
 
 
 def busy_runs(runs_dir: Path | None = None) -> list[str]:
-    """Run IDs with a status from BUSY_STATUSES (default: RUNS_DIR); broken records are ignored."""
+    """Run IDs with a status from BUSY_STATUSES, from the run store of the installation
+    (`FABRIKANT_RUN_STORE`, ADR 0034); `runs_dir` forces the JSON files there.
+
+    JSON: broken records are ignored. SQL: read only (no migration, the running service owns
+    the schema); an unreadable database raises RuntimeError."""
+    # Imported here, after `pull` and `uv sync`: a broken import must not keep a fix from being pulled.
+    from fabrikant import config
+
+    if runs_dir is None and config.run_store_backend() == config.RUN_STORE_SQL:
+        from fabrikant.runstore import RunStoreError
+        from fabrikant.runstore_sql import peek_run_ids
+
+        try:
+            return peek_run_ids(config.db_url(), BUSY_STATUSES)
+        except RunStoreError as e:
+            raise RuntimeError(f"cannot read the run store: {e}") from e
     busy = []
     for f in (runs_dir or RUNS_DIR).glob("*/*.json"):
         try:
@@ -100,7 +115,11 @@ def main() -> int:
     started = serve_commit()
     if started is not None and not changed(started, head, "."):
         return 0
-    busy = busy_runs()
+    try:
+        busy = busy_runs()
+    except RuntimeError as e:
+        print(f"[autoupdate] Restart deferred, {e}", file=sys.stderr)
+        return 1
     if busy:
         print(f"[autoupdate] Restart deferred — active runs: {', '.join(sorted(busy))}")
         return 0

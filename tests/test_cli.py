@@ -6,8 +6,14 @@ import argparse
 import json
 
 import pytest
+from helpers import put_run, stored_run
 
 from fabrikant import cli, retry_chains
+from fabrikant.messages import de as messages_de
+from fabrikant.messages import en as messages_en
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -25,10 +31,8 @@ def _write_spec(projects_dir, name="p", root=None, loops=None):
 
 
 def _write_run(runs_dir, project, rid, status="pass", loop="l"):
-    d = runs_dir / project
-    d.mkdir(parents=True, exist_ok=True)
     rec = {"id": rid, "project": project, "loop": loop, "status": status, "started": "2024-01-01T00:00:00Z"}
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
     return rec
 
 
@@ -176,7 +180,9 @@ def test_cmd_run_rejects_busy_lock(projects_dir, tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit) as e:
             cli.cmd_run(type("A", (), {"project": "p", "loop": "l", "note": "", "var": []})())
         assert e.value.code == 1
-        assert "läuft bereits" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "läuft bereits" in out
+        assert "exclusive_group" in out  # also names the exclusive_group block reason
     finally:
         lock.release()
 
@@ -250,7 +256,7 @@ def test_resume_sync_reject(runs_dir, capsys):
     _write_run(runs_dir, "p", "r1", "needs_approval")
     out = cli._resume_sync("p", "r1", False)
     assert "abgelehnt" in out
-    assert json.loads((runs_dir / "p" / "r1.json").read_text())["status"] == "rejected"
+    assert stored_run("r1", "p")["status"] == "rejected"
 
 
 def test_resume_sync_reject_updates_retry_chain(runs_dir, monkeypatch, capsys):
@@ -282,13 +288,7 @@ def test_resume_sync_approve_with_pr_vars(runs_dir, projects_dir, tmp_path, monk
     _write_spec(
         projects_dir, "p", root=tmp_path / "proj", loops={"approval": {"steps": [{"type": "shell", "cmd": "true"}]}}
     )
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(
-        json.dumps(
-            {"id": "r1", "project": "p", "loop": "approval", "status": "needs_approval", "vars": {"pr_number": 5}}
-        )
-    )
+    put_run("p", {"id": "r1", "project": "p", "loop": "approval", "status": "needs_approval", "vars": {"pr_number": 5}})
     monkeypatch.setattr(cli, "run_loop", lambda *a, **k: {"status": "pass", "loop": "approval", "steps": []})
     out = cli._resume_sync("p", "r1", True)
     assert "PASS" in out
@@ -342,6 +342,17 @@ def test_cmd_agent_env_scrubs_secrets(monkeypatch, capsys):
     assert "GITHUB_TOKEN" not in out
 
 
+@pytest.mark.run_stores("sql")
+def test_cmd_import_runs_refuses_sql_store(monkeypatch, capsys):
+    """The legacy sessionlog importer does not apply to the SQL store (migrate-runs does)."""
+    monkeypatch.setattr("fabrikant.sessionlog.import_runs", lambda d: pytest.fail("must not import"))
+    with pytest.raises(SystemExit) as e:
+        cli.cmd_import_runs(None)
+    assert e.value.code == 1
+    assert "migrate-runs" in capsys.readouterr().out
+
+
+@pytest.mark.run_stores("json")
 def test_cmd_import_runs(runs_dir, monkeypatch, capsys):
     monkeypatch.setattr("fabrikant.sessionlog.import_runs", lambda d: 3)
     cli.cmd_import_runs(None)
@@ -429,8 +440,8 @@ def test_resume_sync_failed_resume_stays_decidable(runs_dir, projects_dir, tmp_p
 
     monkeypatch.setattr(cli, "run_loop", _boom)
     assert "Resume fehlgeschlagen" in cli._resume_sync("p", "r1", True)
-    rec = json.loads((runs_dir / "p" / "r1.json").read_text())
-    assert rec["status"] == "needs_approval" and rec["approved_by"] is None
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "needs_approval" and rec.get("approved_by") is None
     assert "abgelehnt" in cli._resume_sync("p", "r1", False)
 
 
@@ -443,3 +454,24 @@ def test_cmd_agent_env_skips_values_with_newlines(monkeypatch, capsys):
     cap = capsys.readouterr()
     assert "GOOD=ok" in cap.out and "INJECTED" not in cap.out and "BAD=" not in cap.out
     assert "BAD" in cap.err
+
+
+@pytest.mark.parametrize("catalog", [messages_de.MESSAGES, messages_en.MESSAGES], ids=["de", "en"])
+@pytest.mark.parametrize(
+    ("key", "args"),
+    [
+        # Same argument names as the two call sites in engine.py.
+        ("engine.waiting_for_approval_fabrikant_approve", {"sname": "gate", "v2": "my-project", "v3": "run-1"}),
+        ("engine.tier_pause_approval_required_fabrikant", {"v1": 1, "v2": "run-1", "v3": "my-project"}),
+    ],
+    ids=["step", "tier"],
+)
+def test_approval_hints_print_a_command_the_cli_accepts(monkeypatch, catalog, key, args):
+    """The command in a pause message must parse and address the right run and project."""
+    seen = []
+    monkeypatch.setattr(cli, "cmd_approve", lambda ns: seen.append((ns.run_id, ns.project)))
+    command = catalog[key].format(**args).split("`")[1].split()
+
+    cli.main(command[1:])
+
+    assert seen == [("run-1", "my-project")]

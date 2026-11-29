@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 import uuid
 from collections.abc import Mapping
@@ -20,6 +21,8 @@ from .i18n import t
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
+# Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
+SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
@@ -272,6 +275,23 @@ def run_store_backend() -> str:
     return backend
 
 
+def run_store_deprecation() -> str | None:
+    """Warning for the deprecated JSON backend (removal: #62), or None if it isn't selected.
+
+    Reads the raw value, so that an unknown value is still only reported when the store is used.
+    """
+    if os.environ.get(RUN_STORE_ENV, "").strip().lower() != RUN_STORE_JSON:
+        return None
+    return t("config.run_store_json_deprecated", env=RUN_STORE_ENV, value=RUN_STORE_JSON)
+
+
+def warn_deprecated_run_store() -> None:
+    """Print :func:`run_store_deprecation` to stderr (stdout carries command output and MCP messages)."""
+    warning = run_store_deprecation()
+    if warning:
+        print(f"⚠ {warning}", file=sys.stderr)
+
+
 def db_url() -> str:
     """SQLAlchemy URL of the SQL run store: ``FABRIKANT_DB_URL`` or SQLite in the state dir."""
     return os.environ.get(DB_URL_ENV) or f"sqlite:///{STATE_DIR / DB_FILENAME}"
@@ -282,7 +302,7 @@ def runs_archive_dir() -> Path:
     return STATE_DIR / "runs-archive"
 
 
-# Escalation to a human (ADR 0059). Same values as in scripts/pr-status.py
+# Escalation to a human (ADR 0059). Same values as in SCRIPTS_DIR/pr-status.py
 # (host script without package import; tests/test_escalation.py checks they match).
 HUMAN_LABEL = "needs human"
 ESCALATION_KINDS = ("blocked", "stalled", "exhausted", "scope", "access")
@@ -308,6 +328,11 @@ HUMAN_GATE_KEYWORDS = [
 
 # Parallel runs per project (ADR 0028); overridable via `max_parallel` in the spec.
 DEFAULT_MAX_PARALLEL = 3
+PAUSED_GROUP_RECHECK_SECONDS = 5.0  # approval decisions can arrive from another process
+# A queued run retries an unreadable run store with doubling waits, then gives up.
+CLAIM_STORE_RETRY_SECONDS = 5.0
+CLAIM_STORE_RETRY_MAX_SECONDS = 60.0
+CLAIM_STORE_MAX_ATTEMPTS = 10
 DEFAULT_WORKERS = 4  # Worker pool size for trigger runs, overridable via FABRIKANT_WORKERS
 
 

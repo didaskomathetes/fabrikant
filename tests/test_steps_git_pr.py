@@ -191,6 +191,7 @@ def test_step_git_push_custom_protected(tmp_path):
     assert "dev" in res["summary"]
 
 
+@pytest.mark.run_stores
 def test_run_loop_continues_after_clean_tree_commit(runs_dir, projects_dir, tmp_path):
     # run_loop bricht bei einem No-Op-Commit nicht ab und fährt mit dem
     # nächsten Step fort (Regression: Issue #62).

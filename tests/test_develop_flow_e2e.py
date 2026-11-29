@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from fabrikant import gitops, scheduler
 from fabrikant.engine import run_loop
 from fabrikant.steps import human_gate, pr_review
@@ -156,6 +158,7 @@ def _builder_vars():
     return {"last_agent_backend": BUILDER_BACKEND, "last_agent_model": BUILDER_MODEL}
 
 
+@pytest.mark.run_stores
 def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Vollständiger develop-Kern: PR (Label) → Review (Dual-Identity) → Gate-Pause → Resume → Merge."""
     calls = _patch_externals(monkeypatch, [APPROVED], ADR_FILES)
@@ -195,6 +198,7 @@ def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, mon
     assert calls["merge"] == [("tok-dev", {"merge_method": "squash"})]
 
 
+@pytest.mark.run_stores
 def test_develop_flow_fix_round_uses_builder(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Dual-Identity (ADR 0010): changes_requested → Fix-Runde nutzt den BUILDER,
     Re-Review den REVIEWER. Der Builder darf nicht selbst reviewen."""
@@ -220,6 +224,7 @@ def test_develop_flow_fix_round_uses_builder(runs_dir, projects_dir, tmp_path, m
     assert rec["waiting_step"] == "gate"
 
 
+@pytest.mark.run_stores
 def test_develop_flow_non_critical_automerger(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Ohne ADR-Pfad greift keine Heuristik → die LLM-Meinung (gemockt: nicht kritisch)
     entscheidet → der Loop läuft autonom durch bis zum Merge (keine Pause)."""
@@ -253,6 +258,7 @@ def _pr(num, labels, sha="abc123"):
     }
 
 
+@pytest.mark.run_stores
 def test_on_pr_fires_on_develop_labeled_pr(monkeypatch):
     """Label-Split gegen Doppel-Review: der review-pr-Loop (on_pr, Label `fabrikant`)
     feuert auf PRs mit Label `fabrikant` (manuelle/Refactor-PRs, früher auch develop-PRs).

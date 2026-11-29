@@ -279,11 +279,16 @@ def _persist_vars(record: dict, ctx: dict) -> None:
     LLM outputs, …). Only JSON-serializable values land in the record; `log`
     (SessionLog) thereby drops out. `last_agent_output` is capped so
     the record stays small (only consumer: review step)."""
+    from .runs import CLAIM_KEY_VAR
+
+    claim_key = (record.get("vars") or {}).get(CLAIM_KEY_VAR)
     record["vars"] = {
         k: (_cap(str(v)) if k == "last_agent_output" else v)
         for k, v in ctx.items()
         if isinstance(v, (str, int, float, bool))
     }
+    if claim_key is not None:
+        record["vars"][CLAIM_KEY_VAR] = claim_key
 
 
 @dataclass
@@ -306,6 +311,10 @@ class _Run:
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
 
+
+# Fields of a step result that are copied into the step's run-record entry (tracing building
+# blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
+STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
 
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
@@ -455,9 +464,11 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             "trigger": rn.trigger,
             "note": note,
             "run_id": rn.run_id,
-            # fabrikant checkout: prompts of other projects use it to call fabrikant's helper scripts
-            # (e.g. scripts/pr-status.py) from their own worktree.
+            # Installation home. An installed wheel has no helper scripts here (see `fabrikant_scripts`).
             "fabrikant_home": str(config.FABRIKANT_HOME),
+            # Packaged helper scripts (e.g. pr-status.py): specs and prompts of other projects call them
+            # from their own worktree, in a checkout as well as with an installed wheel.
+            "fabrikant_scripts": str(config.SCRIPTS_DIR),
             "log": rn.log,
         }
     )
@@ -659,9 +670,8 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             approval = approval.merged(res.get("approval"))
             _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
             return "waiting"
-        # Structured additional data from step results into the run record
-        # (tracing building blocks, e.g. LLM usage for cost exporters).
-        for extra in ("usage", "verify", "review", "verdict"):
+        # Structured additional data from step results into the run record.
+        for extra in STEP_RESULT_FIELDS:
             if extra in res:
                 step_record[extra] = res[extra]
         ok = res.get("ok", True)
@@ -772,6 +782,21 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     if paused is None:
         record["status"] = "pass"
     return paused
+
+
+def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
+    """The final record could not be written: end the run as ``error`` instead of leaving it ``running``.
+
+    Only the error fields go onto the last stored state, so whatever made the record unwritable is
+    left out. Needs a human (``environment``). Best effort: if the store is unusable altogether, the
+    reaper ends the run later."""
+    error = _t("engine.run_record_not_written", e=cause)
+    failure = Failure(FailureKind.ENVIRONMENT)
+    rn.record.update(status=RunStatus.ERROR.value, error=error, **failure.fields())
+    try:
+        STORE.abort(rn.project, rn.run_id, error=error, failure=failure)
+    except RunStoreError as e:
+        rn.emit(_t("engine.run_record_not_written", e=e))
 
 
 def _classify_run(rn: _Run) -> None:
@@ -895,6 +920,10 @@ def _run_loop(
         chain_key,
         replay_of,
     )
+    if not resume_id:
+        from .runs import CLAIM_KEY_VAR, dedupe_key
+
+        record.setdefault("vars", {})[CLAIM_KEY_VAR] = dedupe_key(initial_vars)
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""))
     log.start()  # INSERT OR IGNORE — on resume the session already exists
 
@@ -939,8 +968,9 @@ def _run_loop(
         emit(f"■ {str(current['status']).upper()} — {loop_name}")
         return current
     except RunStoreError as e:
-        # Corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
+        # Unwritable record / corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
         emit(_t("engine.run_record_not_written", e=e))
+        _abort_unwritten(rn, e)
     log.finish(record["status"], **session_totals(run_id))
     # Update the retry chain (ADR 0036): the state controls alert damping
     # (run_failed is suppressed while the chain is pending; run_exhausted
@@ -1376,7 +1406,15 @@ def spawn_priority_worker(
                 raise
 
     def target() -> None:
-        acquired = held or claim_run(project, loop, variables, blocking=True, registered=True)
+        try:
+            acquired = held or claim_run(
+                project, loop, variables, blocking=True, registered=True, exclude_run_id=exclude_run_id
+            )
+        except Exception:
+            # The claim gave up (e.g. run store unreadable): fail the queued record instead of stranding it.
+            if on_start_error:
+                on_start_error()
+            raise
         assert acquired is not None  # blocking=True always returns a claim
         try:
             work(acquired)

@@ -116,6 +116,7 @@ def test_list_and_get_endpoints(fabrikant_url, spec_file):
     assert _req(f"{fabrikant_url}{PROPOSALS}/..%2Fx")[0] in (400, 404)
 
 
+@pytest.mark.run_stores
 def test_projects_payload_counts_pending_proposals(fabrikant_url, spec_file):
     pr = _propose(spec_file, {"loops": {"new": NEW_LOOP}})
     (project,) = json.loads(_req(fabrikant_url + "/api/projects")[1])

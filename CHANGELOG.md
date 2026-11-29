@@ -6,8 +6,32 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 
+- `fabrikant validate` and spec loading (server start) warn about `github_identity` on agent steps and on
+  `sandboxed: true` shell steps: the agent or step can read that token. A warning only; limit the token's
+  permissions, or do the GitHub calls in a separate shell step.
+- `pr_review`: `fix_checks_sandboxed: true` runs the `fix_checks` in the agent container, without any GitHub token.
+- The bundled templates (`develop`, `hotfix`, `dogfood`, `docs`) run their lint, test, docs-check and fix-check
+  commands sandboxed. With `FABRIKANT_SANDBOX` on, the agent sandbox image therefore needs the project's tools, and
+  package installs go through the egress allowlist. With the sandbox off nothing changes except a warning per step.
+  GitHub token variables listed in `FABRIKANT_AGENT_ENV_EXTRA` no longer reach sandboxed shell steps.
+- Shell steps: `sandboxed: true` runs the command in the per-run agent container (ADR 0054), with a clone of the
+  worktree plus the remote default branch and fabrikant's `scripts/` mounted read-only; `github_identity: dev|reviewer`
+  runs `gh`/`git` as that role. Both keys are now rejected on step types that ignore them.
+  In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself runs from the worktree;
+  on the host, and whenever the step has a token, the spec directory's helper keeps running. Repo code run by a step
+  with `github_identity` can read that token.
+- The agent sandbox image builds on arm64 too (per-architecture OpenCode binary and checksum).
+- Loop option `exclusive_group`: loops of the same group never run at the same time for the same issue/PR (e.g. a
+  review loop and a fix loop on one PR). A trigger run blocked this way is dropped like one over `max_parallel`
+  (with `reconcile` it fires again on the next poll); queued manual runs and resumes wait. A run paused for
+  approval keeps holding its issue/PR for the whole group.
+  `fabrikant replay` and `eval` now claim with the original run's issue/PR, so they are refused while it is busy.
+- Variable `{fabrikant_scripts}`: the helper scripts shipped inside the package (also mounted read-only at the same
+  path into the agent sandbox). Bundled templates use it. The server Docker image now includes `gh`.
 - `fabrikant validate` warns about spec keys the schema doesn't know (`⚠ <project>: unknown spec key <path>: <key>`).
   The engine ignores them, so a typo or a key from a newer fabrikant version would otherwise silently have no
   effect. `x-` keys and keys a step plugin declares in its schema (literal or via `patternProperties`) are exempt
@@ -48,8 +72,27 @@ All notable changes to fabrikant are documented here. The format follows
   `.claude/settings.json`. On hosts with an enterprise `managed-mcp.json` Claude Code refuses
   `--strict-mcp-config`, so such steps fail as a configuration error (`environment`).
 
+### Deprecated
+
+- The JSON run store (`FABRIKANT_RUN_STORE=json`) is deprecated and will be removed in 0.3.0 (#62). Switch with
+  `fabrikant migrate-runs`.
+
 ### Fixed
 
+- `scripts/fabrikant-autoupdate.py` looks for active runs in the configured run store. It only read the JSON run
+  files, so with the default SQL store it restarted the service during running runs.
+- The pause message of an approval step prints a working command (`fabrikant approve <run_id> --project <name>`).
+- Runs with a `review` or `pr_review` step were not saved by the SQL run store (the default) since 0.0.1:
+  `review.acceptance` was rejected, so the approval pause or run end crashed and the run stayed `running`. The
+  acceptance criteria are now stored (new table `review_acceptance`; the database migrates on first access).
+  Results of runs affected before the upgrade are not recoverable from the database.
+- A run whose record the store rejects now ends as `error` (`failure_kind: environment`) instead of staying
+  `running`.
+- Review summaries, findings and acceptance evidence are masked for secrets like other run-record texts.
+- The bundled `review-pr` template ran `{fabrikant_home}/scripts/pr-status.py`, which neither the wheel nor the
+  Docker image contained; as the step is non-gating, escalation silently never happened. The helper now ships in
+  the package (`fabrikant/scripts/pr-status.py`); `scripts/pr-status.py` in a checkout is a shim for existing specs
+  and prompts. The wheel smoke test runs `--help` on every script a bundled template references.
 - A `claude_code` step whose login is dead (`OAuth token revoked` or `expired`) fails as `environment` instead of
   `unknown`.
 - Network blips (DNS, dropped connections) no longer fail a run whose work is done: GitHub/GitLab API calls and
@@ -91,5 +134,6 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.0
 [0.1.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.1.0

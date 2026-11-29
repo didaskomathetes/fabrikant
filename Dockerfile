@@ -15,9 +15,10 @@ COPY src ./src
 RUN python -m build --wheel --outdir /dist
 
 FROM python:${PYTHON_VERSION}-slim
-# git: fabrikant drives worktrees/branches by argument list; ca-certificates: HTTPS to hosting providers.
+# git: fabrikant drives worktrees/branches by argument list; gh: helper scripts of the bundled loop templates
+# (e.g. review-pr); ca-certificates: HTTPS to hosting providers.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git gh ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home fabrikant \
     && mkdir /data && chown fabrikant /data

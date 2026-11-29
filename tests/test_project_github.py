@@ -189,6 +189,7 @@ def test_spec_rejects_invalid_github_env_file(value, tmp_path):
         _validate_spec(spec)
 
 
+@pytest.mark.run_stores
 def test_run_loop_applies_project_token_file(runs_dir, projects_dir, tmp_path):
     import fabrikant
 
