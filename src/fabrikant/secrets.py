@@ -24,8 +24,9 @@ _EXTRA_SECRET_FILES = [
 # Shorter values are not masked (otherwise the masking would hit arbitrary short words in the log).
 MIN_SECRET_LEN = 8
 # Credentials inside URL values (database, proxy), whatever the variable is called. The password runs up to the
-# last "@", so that unescaped "/", "#", "?" or "@" in it don't cut it short.
-_URL_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/@:]*:(.*)@[^@]*$")
+# last "@", so that unescaped "/", "#", "?" or "@" in it don't cut it short. A host with a port ("host:8080/a@b",
+# "[::1]:80") is not user and password.
+_URL_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/@:?#\[]*:(?!\d{1,5}(?:[/?#]|$))(.*)@[^@]*$")
 _URL_QUERY_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*?[?&](?:ssl)?password=([^&#]+)")
 _extra_secrets_cache: list[str] | None = None
 _env_lock = threading.Lock()
@@ -94,9 +95,12 @@ def _secrets() -> list[str]:
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    vals.extend(_runtime_secrets)
+    registered = list(_runtime_secrets)
     for source in _sources:
-        vals.extend(source())
+        registered.extend(source())
+    vals.extend(registered)
+    # Spec env and runtime values are masked whole; a URL among them also hides its password on its own.
+    vals.extend(password for value in registered for password in _secret_values("", value))
     return vals
 
 

@@ -43,6 +43,10 @@ def test_percent_encoded_password_is_masked_in_both_forms(monkeypatch):
         "https://db.example:5432/path",
         "not a url: with@sign",
         "postgresql://u:short@db.example/x",
+        "http://host.example:8080/user@foo.com",
+        "https://api.example:8443/v1?mail=someone@b.c",
+        "https://[2001:db8::1]:8443/scope/pkg@1.2.3",
+        "https://example.org?filter=from:somebody@b.c",
     ],
 )
 def test_values_without_a_maskable_password(value):
@@ -56,3 +60,10 @@ def test_url_password_from_an_env_file_is_masked(monkeypatch, tmp_path):
     monkeypatch.setattr(secrets, "_extra_secrets_cache", None)
 
     assert secrets._redact(f"got {PASSWORD}") == "got [REDACTED]"
+
+
+def test_password_of_a_registered_url_value_is_masked_on_its_own(monkeypatch):
+    """Spec env and step identity values are registered whole; their URL password must not slip through alone."""
+    monkeypatch.setattr(secrets, "_runtime_secrets", [f"postgresql://u:{PASSWORD}@db.example/x"])
+
+    assert secrets._redact(f"password {PASSWORD}") == "password [REDACTED]"
