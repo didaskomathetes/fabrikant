@@ -25,7 +25,8 @@ changes that:
   rename, import source). A marker on the test wins over the module's.
 
 Seed and read runs with `helpers.put_run` / `helpers.stored_run`, not by writing `runs/<project>/<id>.json`:
-the SQL store never sees such a file, and it rejects fields and values the engine does not write.
+the SQL store never sees such a file, and it rejects fields and values the engine does not write. The default
+database of a test starts as a copy of one migrated SQLite template (`tests/sqlite_support.py`).
 
 To run the suite on PostgreSQL, point `FABRIKANT_TEST_DB_URL` at a throwaway database (one schema per test,
 not dropped afterwards):

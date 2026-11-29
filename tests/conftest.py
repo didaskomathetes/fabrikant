@@ -11,6 +11,7 @@ import pytest
 os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 
 from pg_support import TEST_DB_URL, SchemaPerTest
+from sqlite_support import SqliteFromTemplate, build_template
 
 from fabrikant import agentenv, config, connections, procs, sessionlog
 from fabrikant import llm as llm_registry
@@ -58,8 +59,13 @@ def run_store_name(request):
     return getattr(request, "param", config.RUN_STORE_SQL)
 
 
+@pytest.fixture(scope="session")
+def _sqlite_template(tmp_path_factory):
+    return build_template(tmp_path_factory.mktemp("sqlite") / "template.db")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name):
+def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_template):
     """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/, sessionlog.db)
     für jeden Test in ein tmp-Verzeichnis um. Ohne das schreiben Engine-Tests,
     die nur PROJECTS_DIR isolieren, Run-Records ins echte fabrikant/runs/ (sichtbar
@@ -76,8 +82,9 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name):
     # The default DB (SQLite) lives in the isolated state dir; backend choice: see `run_store_name`.
     monkeypatch.setenv(config.RUN_STORE_ENV, run_store_name)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
-    if TEST_DB_URL:  # PostgreSQL instead of the SQLite file (see pg_support)
-        monkeypatch.setattr(config, "db_url", SchemaPerTest(TEST_DB_URL))
+    # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
+    default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
+    monkeypatch.setattr(config, "db_url", default_db)
     monkeypatch.setattr(sessionlog, "_conn", None)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
 
