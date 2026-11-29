@@ -9,7 +9,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import load_script
+from helpers import load_script, put_run
+
+from fabrikant import config
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "fabrikant-autoupdate.py"
 
@@ -73,6 +75,10 @@ def _set_serve_commit(home: Path, sha: str) -> None:
 
 
 def _write_run(home: Path, run_id: str, status: str) -> None:
+    """A run as the service stores it: JSON file in the checkout, or the SQL store of the installation."""
+    if config.run_store_backend() == config.RUN_STORE_SQL:
+        put_run("p", {"id": run_id, "status": status})
+        return
     d = home / "runs" / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{run_id}.json").write_text(json.dumps({"status": status}))
@@ -110,6 +116,7 @@ def test_missing_serve_commit_restarts(mod, repos, calls):
     assert calls == [("systemctl", "--user", "restart", mod.SERVICE)]
 
 
+@pytest.mark.run_stores
 def test_busy_run_defers_restart_then_restarts(mod, repos, calls):
     _, _, home = repos
     _write_run(home, "r1", "running")
@@ -119,6 +126,25 @@ def test_busy_run_defers_restart_then_restarts(mod, repos, calls):
     _write_run(home, "r1", "pass")
     assert mod.main() == 0
     assert calls == [("systemctl", "--user", "restart", mod.SERVICE)]
+
+
+@pytest.mark.run_stores("sql")
+def test_unreadable_run_store_fails_without_restart(mod, repos, calls, monkeypatch, tmp_path, capsys):
+    """Unknown busy state → no restart (it could orphan a run)."""
+    (tmp_path / "broken.db").write_text("this is no database")
+    monkeypatch.setenv(config.DB_URL_ENV, f"sqlite:///{tmp_path / 'broken.db'}")
+    assert mod.main() == 1
+    assert calls == []
+    assert "cannot read the run store" in capsys.readouterr().err
+
+
+@pytest.mark.run_stores("sql")
+def test_busy_check_does_not_create_or_migrate_the_database(mod, tmp_path, monkeypatch):
+    """The check runs on freshly pulled code while the old service is still up: read only."""
+    db = tmp_path / "state" / "fabrikant.db"
+    monkeypatch.setenv(config.DB_URL_ENV, f"sqlite:///{db}")
+    assert mod.busy_runs() == []
+    assert not db.exists()
 
 
 def test_dependency_change_runs_uv_sync(mod, repos, calls):

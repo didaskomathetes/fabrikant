@@ -9,9 +9,13 @@ import urllib.error
 import urllib.request
 
 import pytest
+from helpers import put_run
 
 from fabrikant import auth, config, connections, engine, secrets
 from fabrikant.server import FabrikantHandler
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 RUN_ID = "20260101T000000Z-t"
 APPROVAL_RUN_ID = "20260102T000000Z-t-appr"
@@ -30,28 +34,26 @@ def fabrikant_home(tmp_path, monkeypatch):
         "  t:\n    description: loop-t\n    triggers:\n      - {type: manual}\n"
         '    steps:\n      - {type: shell, name: a, cmd: "true"}\n'
     )
-    (home / "runs" / "uitest" / f"{RUN_ID}.json").write_text(
-        json.dumps(
-            {"id": RUN_ID, "project": "uitest", "loop": "t", "status": "pass", "started": "2024-01-01T00:00:00Z"}
-        )
-    )
-    (home / "runs" / "uitest" / f"{RUN_ID}.log").write_text("logline\n", encoding="utf-8")
-    (home / "runs" / "uitest" / f"{APPROVAL_RUN_ID}.json").write_text(
-        json.dumps(
-            {
-                "id": APPROVAL_RUN_ID,
-                "project": "uitest",
-                "loop": "t",
-                "status": "needs_approval",
-                "started": "2024-01-02T00:00:00Z",
-                "approval": {"reason": "approval", "what": "Shell-Befehl: true", "tier": 2},
-            }
-        )
-    )
     monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")
     monkeypatch.setattr(config, "WEB_DIR", home / "web")
+    (home / "runs" / "uitest" / f"{RUN_ID}.log").write_text("logline\n", encoding="utf-8")
+    put_run(
+        "uitest",
+        {"id": RUN_ID, "project": "uitest", "loop": "t", "status": "pass", "started": "2024-01-01T00:00:00Z"},
+    )
+    put_run(
+        "uitest",
+        {
+            "id": APPROVAL_RUN_ID,
+            "project": "uitest",
+            "loop": "t",
+            "status": "needs_approval",
+            "started": "2024-01-02T00:00:00Z",
+            "approval": {"reason": "step", "what": "Shell-Befehl: true", "tier": 2},
+        },
+    )
     return home
 
 
@@ -116,21 +118,20 @@ def test_get_projects_shelved_list(fabrikant_url, fabrikant_home):
         '      - {type: shell, name: a, cmd: "true"}\n'
     )
     rid = "20260103T000000Z-t"
-    (fabrikant_home / "runs" / "uitest" / f"{rid}.json").write_text(
-        json.dumps(
-            {
-                "id": rid,
-                "project": "uitest",
-                "loop": "t",
-                "trigger": "on_issue:#42",
-                "trigger_key": "issue:owner/repo#42",
-                "status": "fail",
-                "failure_kind": "transient",
-                "error": "network timeout",
-                "attempt": 2,
-                "started": "2024-01-03T00:00:00Z",
-            }
-        )
+    put_run(
+        "uitest",
+        {
+            "id": rid,
+            "project": "uitest",
+            "loop": "t",
+            "trigger": "on_issue:#42",
+            "trigger_key": "issue:owner/repo#42",
+            "status": "fail",
+            "failure_kind": "transient",
+            "error": "network timeout",
+            "attempt": 2,
+            "started": "2024-01-03T00:00:00Z",
+        },
     )
     chains = {
         "uitest::t::issue:owner/repo#42": {
@@ -206,18 +207,17 @@ def test_get_run_retry_info_only_for_active_chain_current_attempt(fabrikant_url,
         '      - {type: shell, name: a, cmd: "true"}\n'
     )
     rid = "20260103T000000Z-t"
-    (fabrikant_home / "runs" / "uitest" / f"{rid}.json").write_text(
-        json.dumps(
-            {
-                "id": rid,
-                "project": "uitest",
-                "loop": "t",
-                "trigger": "on_issue:#42",
-                "trigger_key": "issue:owner/repo#42",
-                "status": "fail",
-                "started": "2024-01-03T00:00:00Z",
-            }
-        )
+    put_run(
+        "uitest",
+        {
+            "id": rid,
+            "project": "uitest",
+            "loop": "t",
+            "trigger": "on_issue:#42",
+            "trigger_key": "issue:owner/repo#42",
+            "status": "fail",
+            "started": "2024-01-03T00:00:00Z",
+        },
     )
     chain_file = fabrikant_home / "state" / "retry-chains.json"
     chain_file.write_text(
@@ -247,18 +247,17 @@ def test_get_run_retry_info_only_for_active_chain_current_attempt(fabrikant_url,
 
     # Älterer Versuch desselben Schlüssels: keine Ketten-Info.
     old_id = "20260102T000000Z-t"
-    (fabrikant_home / "runs" / "uitest" / f"{old_id}.json").write_text(
-        json.dumps(
-            {
-                "id": old_id,
-                "project": "uitest",
-                "loop": "t",
-                "trigger": "on_issue:#42",
-                "trigger_key": "issue:owner/repo#42",
-                "status": "fail",
-                "started": "2024-01-02T00:00:00Z",
-            }
-        )
+    put_run(
+        "uitest",
+        {
+            "id": old_id,
+            "project": "uitest",
+            "loop": "t",
+            "trigger": "on_issue:#42",
+            "trigger_key": "issue:owner/repo#42",
+            "status": "fail",
+            "started": "2024-01-02T00:00:00Z",
+        },
     )
     status, body, _ = _get(f"{fabrikant_url}/api/run/{old_id}")
     assert status == 200

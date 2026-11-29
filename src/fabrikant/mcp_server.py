@@ -632,6 +632,7 @@ def serve_stdio(options: McpOptions | None = None) -> None:
 
 def main() -> None:
     """Console-script entry point (``fabrikant-mcp``); ``fabrikant mcp`` adds the CLI flags."""
+    config.warn_deprecated_run_store()
     serve_stdio()
 
 

@@ -12,6 +12,9 @@ import pytest
 from fabrikant import engine, sessionlog
 from fabrikant.engine import STEP_SKIPPED, run_loop
 
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
+
 
 def _write_spec(projects_dir, tmp_path, name, steps_yaml, tier=None):
     root = tmp_path / f"root-{name}"
@@ -67,13 +70,10 @@ def test_done_skips_remaining_steps(runs_dir, projects_dir, tmp_path, done_on):
     log = (runs_dir / "done_skip" / f"{rec['id']}.log").read_text()
     assert "2 Step(s) übersprungen" in log
     # Skipped-Steps erhalten wie ausgeführte Steps ein step_done-Event (Session-Log).
-    db = sessionlog.connect()
     skipped = [
-        r[0]
-        for r in db.execute(
-            "SELECT step_name FROM events WHERE session_id=? AND kind='step_done' AND status=? ORDER BY seq",
-            (rec["id"], STEP_SKIPPED),
-        )
+        e["step_name"]
+        for e in sessionlog.session_log_dump(rec["id"])["events"]
+        if e["kind"] == "step_done" and e["status"] == STEP_SKIPPED
     ]
     assert skipped == ["after1", "after2"]
 

@@ -11,6 +11,9 @@ from fabrikant import cli, config, runs, sessionlog
 from fabrikant.runmigrate import migrate_runs
 from fabrikant.runstore_sql import store_for_url
 
+# Migration source: the legacy JSON store and sessionlog.db; tests switch to SQL explicitly.
+pytestmark = pytest.mark.run_stores("json")
+
 FINDING = {"severity": "high", "text": "t", "suggestion": "fix it", "file": "x.py"}
 
 

@@ -9,9 +9,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from helpers import put_run, stored_run
+from sqlalchemy.exc import SQLAlchemyError
 
-from fabrikant import gitops, retry_chains, scheduler
+from fabrikant import config, gitops, retry_chains, runs, scheduler
+from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 class _FakeSched(Scheduler):
@@ -351,14 +357,12 @@ def test_check_issue_api_error(monkeypatch):
 
 
 # ---------------------------------------------------------------- _check_issue reconcile (ADR 0014)
-def _write_run(runs_dir, num, status="pass", loop="l", project="p"):
-    d = runs_dir / project
-    d.mkdir(parents=True, exist_ok=True)
-    rec = {"loop": loop, "trigger": f"on_issue:#{num}", "status": status}
-    (d / f"{loop}-{num}-{status}.json").write_text(json.dumps(rec))
+def _write_run(num, status="pass", loop="l", project="p"):
+    rec = {"id": f"{loop}-{num}-{status}", "loop": loop, "trigger": f"on_issue:#{num}", "status": status}
+    put_run(project, rec)
 
 
-def _mk_reconcile_test(monkeypatch, runs_dir, issues, **trig_extra):
+def _mk_reconcile_test(monkeypatch, issues, **trig_extra):
     """Fake-API mit Pagination: liefert `issues` (älteste zuerst) seitenweise."""
     s = _FakeSched()
     fired, urls = [], []
@@ -369,7 +373,6 @@ def _mk_reconcile_test(monkeypatch, runs_dir, issues, **trig_extra):
         page = int(u.split("&page=")[1].split("&")[0])
         return issues[(page - 1) * per : page * per]
 
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", runs_dir)
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "tok")
@@ -379,7 +382,7 @@ def _mk_reconcile_test(monkeypatch, runs_dir, issues, **trig_extra):
 
 def test_check_issue_reconcile_first_poll_fires_on_backlog(monkeypatch, tmp_path):
     """Erst-Poll feuert auf Bestand (älteste zuerst), gedrosselt auf den Default."""
-    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(n) for n in (3, 5, 7)])
+    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (3, 5, 7)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#3", "on_issue:#5"]
     assert scheduler.DEFAULT_MAX_PER_POLL == 2
@@ -388,10 +391,10 @@ def test_check_issue_reconcile_first_poll_fires_on_backlog(monkeypatch, tmp_path
 
 def test_check_issue_reconcile_restart_skips_issues_with_any_run(monkeypatch, tmp_path):
     """Neue Scheduler-Instanz (Restart): Issues mit Run (auch fehlgeschlagen) feuern nicht erneut."""
-    _write_run(tmp_path, 3, status="pass")
-    _write_run(tmp_path, 5, status="error")  # fehlgeschlagen → kein Auto-Retry
-    _write_run(tmp_path, 7, status="pass", loop="other")  # anderer Loop zählt nicht
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(n) for n in (3, 5, 7, 9)])
+    _write_run(3, status="pass")
+    _write_run(5, status="error")  # fehlgeschlagen → kein Auto-Retry
+    _write_run(7, status="pass", loop="other")  # anderer Loop zählt nicht
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (3, 5, 7, 9)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#7", "on_issue:#9"]
 
@@ -400,12 +403,12 @@ def test_check_issue_reconcile_no_second_run_for_pending_retry_chain(monkeypatch
     """Regression (#290, baut auf #258 auf): #42 hat Run 0 (fail) und eine pending-Retry-Kette
     mit claimed, noch nicht geschriebenem Versuch. Der Poll darf für #42 keinen zweiten Run
     starten — der Kette-Versuch ist der einzige Run. Neu aufgetauchtes #43 feuert unverändert."""
-    _write_run(tmp_path, 42, status="fail")  # Run 0
+    _write_run(42, status="fail")  # Run 0
     now = datetime.now(UTC)
     store = retry_chains.ChainStore(path=tmp_path / "chains.json")
     store.create("p", "l", "issue:o/r#42", next_attempt_at=now - timedelta(minutes=1), last_run_id="r1", now=now)
     assert store.claim("p", "l", "issue:o/r#42", "r2", now)  # Versuch läuft (kein Record)
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(42), _issue(43)])
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(42), _issue(43)])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#43"]
     chain = store.get("p", "l", "issue:o/r#42")
@@ -414,11 +417,11 @@ def test_check_issue_reconcile_no_second_run_for_pending_retry_chain(monkeypatch
 
 def test_check_issue_reconcile_throttle_and_progress(monkeypatch, tmp_path):
     """max_per_poll begrenzt pro Poll; Folge-Polls arbeiten den Rest ab."""
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(n) for n in (1, 2, 3)], max_per_poll=1)
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(n) for n in (1, 2, 3)], max_per_poll=1)
     for _ in range(4):
         s._check_issue("p", "l", {"github": "o/r"}, trig)
         if fired:
-            _write_run(tmp_path, int(fired[-1].split("#")[1]))  # Run-Record wie engine.run_loop
+            _write_run(int(fired[-1].split("#")[1]))  # Run-Record wie engine.run_loop
     assert fired == ["on_issue:#1", "on_issue:#2", "on_issue:#3"]
 
 
@@ -426,9 +429,9 @@ def test_check_issue_reconcile_paginates_past_processed_page(monkeypatch, tmp_pa
     """Erste Seite komplett verarbeitet → nächste Seite wird gelesen; danach Stopp."""
     per = scheduler.GH_PER_PAGE
     for n in range(1, per + 1):
-        _write_run(tmp_path, n)
+        _write_run(n)
     issues = [_issue(n) for n in range(1, per + 3)]
-    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, tmp_path, issues)
+    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, issues)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == [f"on_issue:#{per + 1}", f"on_issue:#{per + 2}"]
     assert len(urls) == 2
@@ -437,14 +440,14 @@ def test_check_issue_reconcile_paginates_past_processed_page(monkeypatch, tmp_pa
 def test_check_issue_reconcile_label_filter_and_prs(monkeypatch, tmp_path):
     """Labels gehen (gequotet) an die API; PRs aus der Issues-API feuern nicht."""
     items = [{"number": 1, "title": "pr", "pull_request": {}}, _issue(2)]
-    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, tmp_path, items, labels=["ready for development"])
+    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, items, labels=["ready for development"])
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#2"]
     assert "&labels=ready%20for%20development" in urls[0]
 
 
 def test_check_issue_reconcile_invalid_max_per_poll_clamped(monkeypatch, tmp_path):
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(1), _issue(2)], max_per_poll=0)
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(1), _issue(2)], max_per_poll=0)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#1"]
 
@@ -456,7 +459,7 @@ def _dep_issue(num, total_blocked_by=0):
 
 def _mk_blocked_test(monkeypatch, tmp_path, issues, blockers: dict[int, list[tuple]]):
     """Reconcile-Test mit Fake-Blocker-API: `blockers` = {issue: [(nummer, state[, state_reason]), …]}."""
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, issues, skip_blocked=True)
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, issues, skip_blocked=True)
     dep_calls: list[int] = []
 
     def _blocked_by(repo, number, tok, kind="blocked_by"):
@@ -530,7 +533,7 @@ def test_skip_blocked_api_error_fails_closed(monkeypatch, tmp_path):
 
 def test_skip_blocked_off_ignores_dependencies(monkeypatch, tmp_path):
     """Ohne skip_blocked bleibt das Verhalten unverändert (kein Dependency-Call)."""
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_dep_issue(1, 1)])
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_dep_issue(1, 1)])
     monkeypatch.setattr(gitops, "_gh_dependencies", lambda *a: pytest.fail("kein Call erwartet"))
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#1"]
@@ -547,21 +550,23 @@ def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, capsys):
     assert "#9, #10" in capsys.readouterr().out
 
 
+@pytest.mark.run_stores("json")
 def test_loop_run_triggers(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(tmp_path, 1, status="running")
-    _write_run(tmp_path, 2, status="pass")
+    _write_run(1, status="running")
+    _write_run(2, status="pass")
     (tmp_path / "p" / "broken.json").write_text("{nicht json")
     assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1", "on_issue:#2"}
     assert scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES) == {"on_issue:#1"}
     assert scheduler.loop_run_triggers("missing", "l") == set()
 
 
+@pytest.mark.run_stores("json")
 def test_loop_run_triggers_unexpected_read_error_propagates(tmp_path, monkeypatch):
     """Unerwartete Read-Fehler (z. B. PermissionError) propagieren — ein
     unvollständiges Set würde die Reconcile-Idempotenz brechen (Doppel-Run)."""
     monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(tmp_path, 1, status="pass")
+    _write_run(1, status="pass")
     (tmp_path / "p" / "boom.json").write_text("{}")
 
     real_read_text = Path.read_text
@@ -576,10 +581,11 @@ def test_loop_run_triggers_unexpected_read_error_propagates(tmp_path, monkeypatc
         scheduler.loop_run_triggers("p", "l")
 
 
+@pytest.mark.run_stores("json")
 def test_loop_run_triggers_io_error_skipped(tmp_path, monkeypatch, capsys):
     """I/O-Fehler (Datei zwischen glob und read gelöscht) werden übersprungen."""
     monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(tmp_path, 1, status="pass")
+    _write_run(1, status="pass")
     (tmp_path / "p" / "gone.json").write_text("{}")
 
     real_read_text = Path.read_text
@@ -595,11 +601,12 @@ def test_loop_run_triggers_io_error_skipped(tmp_path, monkeypatch, capsys):
     assert "gone.json" in out
 
 
+@pytest.mark.run_stores("json")
 def test_loop_run_triggers_wrong_toplevel_structure_skipped(tmp_path, monkeypatch, capsys):
     """Syntaktisch gültiges JSON mit falscher Top-Level-Struktur (z. B. [],
     null, String) wird übersprungen, statt mit AttributeError abzubrechen."""
     monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(tmp_path, 1, status="pass")
+    _write_run(1, status="pass")
     (tmp_path / "p" / "list.json").write_text("[]")
     (tmp_path / "p" / "null.json").write_text("null")
     (tmp_path / "p" / "string.json").write_text('"boom"')
@@ -613,7 +620,7 @@ def test_loop_run_triggers_wrong_toplevel_structure_skipped(tmp_path, monkeypatc
 def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, capsys):
     """Unerwarteter Fehler beim Lesen der Run-Records bricht den Reconcile-Poll
     ab (kein Feuer) — kein Doppel-Run, wenn ein Run-Record existiert."""
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, [_issue(1), _issue(2)])
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, [_issue(1), _issue(2)])
 
     def _boom(project, loop, statuses=None):
         raise PermissionError("simulated")
@@ -632,26 +639,23 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
     # Run vor 10h in 'running' → stale (Default-Limit 6h)
     old = time.time() - 10 * 3600
     from datetime import datetime
 
     started = datetime.fromtimestamp(old, tz=UTC).isoformat()
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
-    )
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
     sent = []
     monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: sent.append(1) or [])
     s = _FakeSched()
     s._check_stale_runs()
-    rec = json.loads((d / "r1.json").read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "error"
     assert "stale" in rec["error"]
     assert rec["failure_kind"] == "interrupted"  # ADR 0035: Dead-Man's-Switch → interrupted
 
 
+@pytest.mark.run_stores("json")
 def test_stale_runs_write_is_atomic(runs_dir, projects_dir, monkeypatch):
     """Crash beim Rename: alter Record bleibt intakt (kein 0-Byte-/Halb-Record)."""
     from datetime import datetime
@@ -683,54 +687,70 @@ def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, m
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
     old = time.time() - 10 * 3600
     started = datetime.fromtimestamp(old, tz=UTC).isoformat()
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
-    )
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
     monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
     before = metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale")
     s = _FakeSched()
     s._check_stale_runs()
     # Stale Run → error + genau eine Zählerhöhung.
-    rec = json.loads((d / "r1.json").read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "error"
     assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
 
 
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
     from datetime import datetime
 
     started = datetime.now(UTC).isoformat()
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
-    )
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
     s = _FakeSched()
     s._check_stale_runs()
-    rec = json.loads((d / "r1.json").read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "running"  # unverändert
 
 
 def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(json.dumps({"id": "r1", "project": "p", "loop": "l", "status": "pass"}))
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "pass"})
     s = _FakeSched()
     s._check_stale_runs()
-    rec = json.loads((d / "r1.json").read_text())
+    rec = stored_run("r1", "p")
     assert rec["status"] == "pass"
 
 
+@pytest.mark.run_stores("json")
 def test_stale_runs_skips_corrupt(runs_dir, monkeypatch):
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     (d / "bad.json").write_text("{not json")
     s = _FakeSched()
     s._check_stale_runs()  # darf nicht crashen
+
+
+def _reap_stale() -> list:
+    _FakeSched()._check_stale_runs()
+    return []
+
+
+@pytest.mark.run_stores("sql")
+@pytest.mark.parametrize("reap", [_reap_stale, runs.reap_orphaned_runs], ids=["stale", "orphaned"])
+def test_reaping_rolls_back_when_the_db_write_fails(projects_dir, monkeypatch, reap):
+    """A failing transaction leaves run and child rows untouched (SQL counterpart of the atomic rename)."""
+    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
+    step = {"name": "s", "type": "shell", "status": "pass"}
+    put_run("p", {"id": "r1", "loop": "l", "status": "running", "started": started, "steps": [step]})
+    before = stored_run("r1", "p")
+    save = SqlRunStore._save
+
+    def _save_then_fail(conn, rows, *, exists):
+        save(conn, rows, exists=exists)
+        raise SQLAlchemyError("simulated crash before commit")
+
+    monkeypatch.setattr(SqlRunStore, "_save", staticmethod(_save_then_fail))
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
+    assert reap() == []
+    assert stored_run("r1", "p") == before
 
 
 # ---------------------------------------------------------------- on_issue priority_labels (ADR 0021)
@@ -752,7 +772,7 @@ def test_priority_rank():
 def test_check_issue_reconcile_priority_before_age(monkeypatch, tmp_path):
     """Höhere Priorität vor Alter; gleiche Stufe älteste zuerst; unlabelt zuletzt."""
     issues = [_prio_issue(1), _prio_issue(2, "p3"), _prio_issue(3, "p1"), _prio_issue(4, "p0"), _prio_issue(5, "p1")]
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, issues, max_per_poll=3, priority_labels=PRIO)
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, issues, max_per_poll=3, priority_labels=PRIO)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#4", "on_issue:#3", "on_issue:#5"]
 
@@ -761,16 +781,16 @@ def test_check_issue_reconcile_priority_reads_all_pages(monkeypatch, tmp_path):
     """Mit Prioritäten kein Lazy-Abbruch: ein p0 auf Seite 2 schlägt ältere unlabelte Issues."""
     per = scheduler.GH_PER_PAGE
     issues = [_prio_issue(n) for n in range(1, per + 1)] + [_prio_issue(per + 1, "p0")]
-    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, tmp_path, issues, max_per_poll=1, priority_labels=PRIO)
+    s, fired, urls, trig = _mk_reconcile_test(monkeypatch, issues, max_per_poll=1, priority_labels=PRIO)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == [f"on_issue:#{per + 1}"]
     assert len(urls) == 2
 
 
 def test_check_issue_reconcile_priority_skips_processed(monkeypatch, tmp_path):
-    _write_run(tmp_path, 2, status="error")
+    _write_run(2, status="error")
     issues = [_prio_issue(1, "p2"), _prio_issue(2, "p0")]
-    s, fired, _, trig = _mk_reconcile_test(monkeypatch, tmp_path, issues, priority_labels=PRIO)
+    s, fired, _, trig = _mk_reconcile_test(monkeypatch, issues, priority_labels=PRIO)
     s._check_issue("p", "l", {"github": "o/r"}, trig)
     assert fired == ["on_issue:#1"]
 
@@ -801,33 +821,30 @@ def test_check_issue_event_mode_priority_same_tier_oldest_first(monkeypatch):
 def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     """running → error (Grund+finished), needs_approval unverändert, kein Alert,
     und r1 zählt danach nicht mehr als aktiv (loop_run_triggers)."""
-    from fabrikant import runs
-
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
     rec = {"id": "r1", "project": "p", "loop": "l", "trigger": "on_pr:#1", "status": "running"}
     appr = {"id": "r2", "project": "p", "loop": "l", "trigger": "on_pr:#2", "status": "needs_approval"}
-    (d / "r1.json").write_text(json.dumps(rec))
-    (d / "r2.json").write_text(json.dumps(appr))
-    (d / "broken.json").write_text("{nicht json")
+    put_run("p", rec)
+    put_run("p", appr)
+    appr = stored_run("r2", "p")
+    if config.run_store_backend() == config.RUN_STORE_JSON:
+        (runs_dir / "p" / "broken.json").write_text("{nicht json")  # a broken record must not stop the reaper
     sent = []
     monkeypatch.setattr(scheduler, "_notify", lambda spec, r, **kw: sent.append(1) or [])
     assert runs.reap_orphaned_runs() == ["r1"]
-    got = json.loads((d / "r1.json").read_text())
+    got = stored_run("r1", "p")
     assert got["status"] == "error"
     assert got["error"] == "abgebrochen: fabrikant serve neu gestartet"
     assert got["finished"]
     assert got["failure_kind"] == "interrupted"  # ADR 0035: Reaper → interrupted
-    assert json.loads((d / "r2.json").read_text()) == appr
+    assert stored_run("r2", "p") == appr
     assert sent == []
     active = scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES)
     assert active == {"on_pr:#2"}
 
 
+@pytest.mark.run_stores("json")
 def test_reap_orphaned_runs_write_failure_keeps_record(runs_dir, monkeypatch):
     """Schlägt das atomare Schreiben fehl, bleibt der alte Record intakt und wird übersprungen."""
-    from fabrikant import runs
-
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
     rec = {"id": "r1", "project": "p", "loop": "l", "status": "running"}

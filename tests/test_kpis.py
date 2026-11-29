@@ -3,10 +3,13 @@
 import json
 
 import pytest
+from helpers import put_run
 
 from fabrikant import config, kpis, metrics
 from fabrikant.runmodel import FailureKind, ReviewResult, Run, RunStatus, Step, StepStatus, VerifyCheck
-from fabrikant.runstore import STORE
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _step(review=None, verify=()):
@@ -110,7 +113,7 @@ def _write(runs_dir, rid, project, started, finished, status="pass", failure_kin
     if failure_kind:
         rec["failure_kind"] = failure_kind
     if config.run_store_backend() == config.RUN_STORE_SQL:
-        STORE.backend()._modify(project, rid, lambda _current: dict(rec))
+        put_run(project, rec)
         return
     d = runs_dir / project
     d.mkdir(exist_ok=True)

@@ -152,6 +152,7 @@ def test_comments_are_paginated(monkeypatch):
     assert [c["id"] for c in escalation._comments(get_provider("o/r"), "o/r", 7)] == [1, 2, 3]
 
 
+@pytest.mark.run_stores
 def test_engine_pauses_and_resume_continues(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Durch die Engine: Pause mit kind im Record, Resume entfernt das Label."""
     from fabrikant import engine

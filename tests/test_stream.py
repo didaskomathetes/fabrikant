@@ -6,17 +6,20 @@ import http.client
 import json
 
 import pytest
+from helpers import put_run
 
 from fabrikant import secrets, sessionlog, stream
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 RID = "20260101T000000Z-s"
 SECRET = "s3cr3t-value-123456"
 
 
 def _write(runs_dir, status="pass", log="", rid=RID):
+    put_run("p", {"id": rid, "project": "p", "loop": "l", "status": status})
     d = runs_dir / "p"
-    d.mkdir(exist_ok=True)
-    (d / f"{rid}.json").write_text(json.dumps({"id": rid, "project": "p", "loop": "l", "status": status}))
     if log is not None:
         (d / f"{rid}.log").write_bytes(log.encode())
     return d / f"{rid}.log"
@@ -178,6 +181,7 @@ def test_read_chunk_missing_file(tmp_path):
 
 # ---------------------------------------------------------------- Transkript
 def test_transcript_roles_and_pagination(fresh_db):
+    put_run("p", {"id": RID, "status": "running"})  # the SQL session log hangs off the run
     lg = sessionlog.SessionLog(RID, "p", "l")
     lg.start()
     lg.event("prompt", step_name="dev", step_type="agent", text="do it")
@@ -191,6 +195,7 @@ def test_transcript_roles_and_pagination(fresh_db):
     assert sessionlog.transcript("other") == []
 
 
+@pytest.mark.run_stores("json")
 def test_transcript_db_error_returns_empty(fresh_db, monkeypatch):
     def boom(*a, **k):
         raise sessionlog.sqlite3.Error("x")

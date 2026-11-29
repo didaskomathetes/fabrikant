@@ -72,8 +72,15 @@ All notable changes to fabrikant are documented here. The format follows
   `.claude/settings.json`. On hosts with an enterprise `managed-mcp.json` Claude Code refuses
   `--strict-mcp-config`, so such steps fail as a configuration error (`environment`).
 
+### Deprecated
+
+- The JSON run store (`FABRIKANT_RUN_STORE=json`) is deprecated and will be removed in 0.3.0 (#62). Switch with
+  `fabrikant migrate-runs`.
+
 ### Fixed
 
+- `scripts/fabrikant-autoupdate.py` looks for active runs in the configured run store. It only read the JSON run
+  files, so with the default SQL store it restarted the service during running runs.
 - The pause message of an approval step prints a working command (`fabrikant approve <run_id> --project <name>`).
 - Runs with a `review` or `pr_review` step were not saved by the SQL run store (the default) since 0.0.1:
   `review.acceptance` was rejected, so the approval pause or run end crashed and the run stayed `running`. The

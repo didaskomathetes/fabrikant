@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 import uuid
 from collections.abc import Mapping
@@ -272,6 +273,23 @@ def run_store_backend() -> str:
             t("config.expected_one_of", v1=RUN_STORE_ENV, backend=backend, v3=", ".join(RUN_STORE_BACKENDS))
         )
     return backend
+
+
+def run_store_deprecation() -> str | None:
+    """Warning for the deprecated JSON backend (removal: #62), or None if it isn't selected.
+
+    Reads the raw value, so that an unknown value is still only reported when the store is used.
+    """
+    if os.environ.get(RUN_STORE_ENV, "").strip().lower() != RUN_STORE_JSON:
+        return None
+    return t("config.run_store_json_deprecated", env=RUN_STORE_ENV, value=RUN_STORE_JSON)
+
+
+def warn_deprecated_run_store() -> None:
+    """Print :func:`run_store_deprecation` to stderr (stdout carries command output and MCP messages)."""
+    warning = run_store_deprecation()
+    if warning:
+        print(f"⚠ {warning}", file=sys.stderr)
 
 
 def db_url() -> str:

@@ -10,8 +10,12 @@ from __future__ import annotations
 import json
 
 import pytest
+from helpers import put_run
 
 from fabrikant import cli, replay
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -29,8 +33,6 @@ def _write_spec(projects_dir, name="p", root=None, loops=None):
 
 
 def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
-    d = runs_dir / project
-    d.mkdir(parents=True, exist_ok=True)
     rec = {
         "id": rid,
         "project": project,
@@ -42,7 +44,7 @@ def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
         "steps": [],
     }
     rec.update(extra)
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
     return rec
 
 

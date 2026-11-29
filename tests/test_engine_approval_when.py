@@ -11,6 +11,9 @@ import pytest
 
 from fabrikant.engine import _approval_condition, run_loop
 
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
+
 
 def _write_spec(projects_dir, tmp_path, name, steps_yaml, tier=None):
     root = tmp_path / f"root-{name}"

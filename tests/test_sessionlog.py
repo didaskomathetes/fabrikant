@@ -5,9 +5,13 @@ import json
 import sqlite3
 
 import pytest
+from helpers import put_run, stored_run
 
-from fabrikant import secrets, sessionlog
+from fabrikant import config, secrets, sessionlog
 from fabrikant.engine import run_loop
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture
@@ -19,11 +23,34 @@ def fresh_db(tmp_path, monkeypatch):
     monkeypatch.setattr(sessionlog, "_conn", None)
 
 
-def _events(c, sid):
-    return [r[0] for r in c.execute("SELECT kind FROM events WHERE session_id=? ORDER BY seq", (sid,))]
+# Events, checkpoints and artifacts are read through ``session_log_dump`` (both backends). The ``sessions``
+# table is the JSON backend's projection of the run; with the SQL store the session is the run itself.
+
+
+def _events(sid):
+    return [e["kind"] for e in sessionlog.session_log_dump(sid)["events"]]
+
+
+def _event_data(sid, kind):
+    return [json.loads(e["data"]) for e in sessionlog.session_log_dump(sid)["events"] if e["kind"] == kind]
+
+
+def _checkpoints(sid):
+    return sessionlog.session_log_dump(sid)["checkpoints"]
+
+
+def _has_session_table():
+    return config.run_store_backend() == config.RUN_STORE_JSON
+
+
+def _session_log(sid, project="proj", loop="loop", **kwargs):
+    """Session log of a stored run (the SQL store hangs the log off the run)."""
+    put_run(project, {"id": sid, "loop": loop, "status": "running"})
+    return sessionlog.SessionLog(sid, project, loop, **kwargs)
 
 
 # ---------------------------------------------------------------- Schema
+@pytest.mark.run_stores("json")
 def test_schema_created(fresh_db):
     tables = {r[0] for r in fresh_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"sessions", "events", "artifacts", "checkpoints"} <= tables
@@ -31,7 +58,7 @@ def test_schema_created(fresh_db):
 
 # ---------------------------------------------------------------- Lifecycle
 def test_lifecycle(fresh_db):
-    lg = sessionlog.SessionLog("s1", "proj", "loop", trigger="cron", spec_hash="abc")
+    lg = _session_log("s1", trigger="cron", spec_hash="abc")
     lg.start()
     lg.event("step_start", step_name="a", step_type="shell")
     lg.event("step_done", step_name="a", step_type="shell", status="pass", duration_s=1.0)
@@ -39,42 +66,44 @@ def test_lifecycle(fresh_db):
     lg.artifact("a", "report", "/tmp/x.md")
     lg.finish("pass", tokens_in=10, tokens_out=5, cost_usd=0.001)
 
-    row = fresh_db.execute(
-        "SELECT status, tokens_in, tokens_out, cost_usd, source FROM sessions WHERE session_id='s1'"
-    ).fetchone()
-    assert row == ("pass", 10, 5, 0.001, "native")
-    assert _events(fresh_db, "s1") == ["run_start", "step_start", "step_done", "run_end"]
-    cp = fresh_db.execute("SELECT step_idx, step_name, status FROM checkpoints WHERE session_id='s1'").fetchall()
-    assert cp == [(0, "a", "pass")]
-    ar = fresh_db.execute("SELECT kind, path FROM artifacts WHERE session_id='s1'").fetchall()
-    assert ar == [("report", "/tmp/x.md")]
+    if _has_session_table():
+        row = fresh_db.execute(
+            "SELECT status, tokens_in, tokens_out, cost_usd, source FROM sessions WHERE session_id='s1'"
+        ).fetchone()
+        assert row == ("pass", 10, 5, 0.001, "native")
+    assert _events("s1") == ["run_start", "step_start", "step_done", "run_end"]
+    assert [(c["step_idx"], c["step_name"], c["status"]) for c in _checkpoints("s1")] == [(0, "a", "pass")]
+    artifacts = sessionlog.session_log_dump("s1")["artifacts"]
+    assert [(a["kind"], a["path"]) for a in artifacts] == [("report", "/tmp/x.md")]
 
 
 def test_set_status_without_run_end(fresh_db):
-    lg = sessionlog.SessionLog("s2", "proj", "loop")
+    lg = _session_log("s2")
     lg.start()
     lg.set_status("needs_approval")
     lg.event("approval", step_name="a")
-    status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='s2'").fetchone()[0]
-    assert status == "needs_approval"
-    assert "run_end" not in _events(fresh_db, "s2")
+    if _has_session_table():
+        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='s2'").fetchone()[0]
+        assert status == "needs_approval"
+    assert _events("s2") == ["run_start", "approval"]
 
 
-def test_reap_orphaned_run_finishes_sessionlog(fresh_db, runs_dir):
+def test_reap_orphaned_run_finishes_sessionlog(fresh_db):
     from fabrikant import runs
 
-    lg = sessionlog.SessionLog("orphan-1", "proj", "loop")
+    lg = _session_log("orphan-1")
     lg.start()
-    d = runs_dir / "proj"
-    d.mkdir()
-    (d / "orphan-1.json").write_text(json.dumps({"id": "orphan-1", "project": "proj", "status": "running"}))
 
     assert runs.reap_orphaned_runs() == ["orphan-1"]
-    record = json.loads((d / "orphan-1.json").read_text())
-    row = fresh_db.execute("SELECT status, finished_at FROM sessions WHERE session_id='orphan-1'").fetchone()
-    assert row == ("error", record["finished"])
+    record = stored_run("orphan-1", "proj")
+    assert record["status"] == "error"
+    assert _events("orphan-1") == ["run_start"]
+    if _has_session_table():
+        row = fresh_db.execute("SELECT status, finished_at FROM sessions WHERE session_id='orphan-1'").fetchone()
+        assert row == ("error", record["finished"])
 
 
+@pytest.mark.run_stores("json")
 def test_finish_orphaned_run_sqlite_error_warns(monkeypatch, capsys):
     def boom():
         raise sqlite3.OperationalError("disk I/O error")
@@ -84,6 +113,7 @@ def test_finish_orphaned_run_sqlite_error_warns(monkeypatch, capsys):
     assert "disk I/O error" in capsys.readouterr().out
 
 
+@pytest.mark.run_stores("json")
 def test_serve_reaps_before_scheduler(monkeypatch):
     from fabrikant import server
 
@@ -113,7 +143,7 @@ def test_serve_reaps_before_scheduler(monkeypatch):
 def test_resume_no_seq_collision(fresh_db):
     # Review M1/L3: Resume setzt den seq-Counter an, Status zurück auf running,
     # keine doppelte sessions-Zeile.
-    lg = sessionlog.SessionLog("r1", "proj", "loop")
+    lg = _session_log("r1")
     lg.start()
     lg.event("step_start", step_name="a", step_type="shell")
     lg.set_status("needs_approval")
@@ -121,35 +151,34 @@ def test_resume_no_seq_collision(fresh_db):
     lg2.start()
     lg2.event("step_done", step_name="a", step_type="shell", status="pass")
     lg2.finish("pass")
-    seqs = [r[0] for r in fresh_db.execute("SELECT seq FROM events WHERE session_id='r1' ORDER BY seq")]
+    seqs = [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]]
     assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs)  # eindeutig + monoton
     assert len(seqs) == 5
-    n = fresh_db.execute("SELECT COUNT(*) FROM sessions WHERE session_id='r1'").fetchone()[0]
-    assert n == 1
-    status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='r1'").fetchone()[0]
-    assert status == "pass"
+    if _has_session_table():
+        n = fresh_db.execute("SELECT COUNT(*) FROM sessions WHERE session_id='r1'").fetchone()[0]
+        assert n == 1
+        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='r1'").fetchone()[0]
+        assert status == "pass"
 
 
 def test_checkpoint_duplicate_kept(fresh_db):
     # Review M3: append-only — Dup-Checkpoint (Step-Rerun) bleibt das alte.
-    lg = sessionlog.SessionLog("s9", "p", "l")
+    lg = _session_log("s9")
     lg.start()
     lg.checkpoint(0, "a", "pass", duration_s=1.0)
     lg.checkpoint(0, "a", "pass", duration_s=9.9)
-    n = fresh_db.execute("SELECT COUNT(*) FROM checkpoints WHERE session_id='s9'").fetchone()[0]
-    assert n == 1
-    d = json.loads(fresh_db.execute("SELECT data FROM checkpoints WHERE session_id='s9'").fetchone()[0])
-    assert d["duration_s"] == 1.0
+    [checkpoint] = _checkpoints("s9")
+    assert json.loads(checkpoint["data"])["duration_s"] == 1.0
 
 
 # ---------------------------------------------------------------- Redaction
 def test_event_data_redacted(fresh_db, monkeypatch):
     monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
-    lg = sessionlog.SessionLog("s3", "proj", "loop")
+    lg = _session_log("s3")
     lg.start()
     lg.event("step_done", step_name="a", status="pass", output="PASS=geheim-wert-123 ok")
-    blobs = [r[0] for r in fresh_db.execute("SELECT data FROM events WHERE session_id='s3'")]
-    assert all("geheim-wert-123" not in b for b in blobs)
+    blobs = [e["data"] for e in sessionlog.session_log_dump("s3")["events"]]
+    assert blobs and all("geheim-wert-123" not in b for b in blobs)
 
 
 # ---------------------------------------------------------------- Importer
@@ -170,6 +199,7 @@ def _fake_run(sid="old-1", status="pass"):
     }
 
 
+@pytest.mark.run_stores("json")
 def test_import_runs(fresh_db, runs_dir):
     d = runs_dir / "oldproj"
     d.mkdir()
@@ -177,7 +207,7 @@ def test_import_runs(fresh_db, runs_dir):
     assert sessionlog.import_runs(runs_dir) == 1
     row = fresh_db.execute("SELECT source, status FROM sessions WHERE session_id='old-1'").fetchone()
     assert row == ("import", "pass")
-    assert _events(fresh_db, "old-1") == ["step_done", "step_done"]
+    assert _events("old-1") == ["step_done", "step_done"]
     cps = fresh_db.execute(
         "SELECT step_idx, status FROM checkpoints WHERE session_id='old-1' ORDER BY step_idx"
     ).fetchall()
@@ -186,6 +216,7 @@ def test_import_runs(fresh_db, runs_dir):
     assert sessionlog.import_runs(runs_dir) == 0
 
 
+@pytest.mark.run_stores("json")
 def test_import_skips_native_sessions(fresh_db, runs_dir):
     lg = sessionlog.SessionLog("native-1", "p", "l")
     lg.start()
@@ -197,6 +228,7 @@ def test_import_skips_native_sessions(fresh_db, runs_dir):
     assert status == ("native", "running")
 
 
+@pytest.mark.run_stores("json")
 def test_import_best_effort_connect(fresh_db, runs_dir, monkeypatch):
     # Review M2: Connect-Fehler → 0, keine Exception.
     def _boom(*a, **k):
@@ -206,6 +238,7 @@ def test_import_best_effort_connect(fresh_db, runs_dir, monkeypatch):
     assert sessionlog.import_runs(runs_dir) == 0
 
 
+@pytest.mark.run_stores("json")
 def test_import_skips_broken_files(fresh_db, runs_dir):
     # Review M2: defekte Dateien werden übersprungen, gute landen.
     d = runs_dir / "oldproj"
@@ -218,6 +251,7 @@ def test_import_skips_broken_files(fresh_db, runs_dir):
     assert row == ("import",)
 
 
+@pytest.mark.run_stores("json")
 def test_import_backfills_usage(fresh_db, runs_dir):
     # Review L6: importierte Sessions tragen die Step-Usage-Summen.
     rec = _fake_run(sid="u-1")
@@ -245,11 +279,12 @@ def test_engine_writes_sessionlog(fresh_db, projects_dir, tmp_path):
     _write_spec(projects_dir, tmp_path, "slproj", "- name: ok\n  type: shell\n  cmd: echo hi\n")
     rec = run_loop("slproj", "s", trigger="test")
     assert rec["status"] == "pass"
-    row = fresh_db.execute("SELECT status, tokens_in, source FROM sessions WHERE session_id=?", (rec["id"],)).fetchone()
-    assert row == ("pass", 0, "native")
-    assert _events(fresh_db, rec["id"]) == ["run_start", "step_start", "step_done", "run_end"]
-    cp = fresh_db.execute("SELECT step_name, status FROM checkpoints WHERE session_id=?", (rec["id"],)).fetchall()
-    assert cp == [("ok", "pass")]
+    assert stored_run(rec["id"])["status"] == "pass"
+    if _has_session_table():
+        query = "SELECT status, tokens_in, source FROM sessions WHERE session_id=?"
+        assert fresh_db.execute(query, (rec["id"],)).fetchone() == ("pass", 0, "native")
+    assert _events(rec["id"]) == ["run_start", "step_start", "step_done", "run_end"]
+    assert [(c["step_name"], c["status"]) for c in _checkpoints(rec["id"])] == [("ok", "pass")]
 
 
 def test_engine_approval_event(fresh_db, projects_dir, tmp_path):
@@ -261,9 +296,11 @@ def test_engine_approval_event(fresh_db, projects_dir, tmp_path):
     )
     rec = run_loop("gateproj", "s", trigger="test")
     assert rec["status"] == "needs_approval"
-    status = fresh_db.execute("SELECT status FROM sessions WHERE session_id=?", (rec["id"],)).fetchone()[0]
-    assert status == "needs_approval"
-    assert "approval" in _events(fresh_db, rec["id"])
+    assert stored_run(rec["id"])["status"] == "needs_approval"
+    if _has_session_table():
+        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id=?", (rec["id"],)).fetchone()[0]
+        assert status == "needs_approval"
+    assert "approval" in _events(rec["id"])
 
 
 # ---------------------------------------------------------------- Agent
@@ -328,19 +365,15 @@ def test_agent_events_landed(fresh_db, projects_dir, tmp_path, monkeypatch):
     )
     rec = run_loop("agentproj", "s", trigger="test")
     assert rec["status"] == "pass"
-    kinds = _events(fresh_db, rec["id"])
+    kinds = _events(rec["id"])
     assert "tool_call" in kinds and "message" in kinds and "cost" in kinds
-    tools = [
-        json.loads(r[0]).get("tool")
-        for r in fresh_db.execute(
-            "SELECT data FROM events WHERE session_id=? AND kind='tool_call' ORDER BY seq", (rec["id"],)
-        )
-    ]
+    tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
     assert tools == ["read", "bash"]  # Dedupe: read nur einmal
-    row = fresh_db.execute(
-        "SELECT tokens_in, tokens_out, cost_usd FROM sessions WHERE session_id=?", (rec["id"],)
-    ).fetchone()
-    assert row == (10, 5, 0.001)  # keine Doppelzählung
+    # keine Doppelzählung
+    assert sessionlog.session_totals(rec["id"]) == {"tokens_in": 10, "tokens_out": 5, "cost_usd": 0.001}
+    if _has_session_table():
+        query = "SELECT tokens_in, tokens_out, cost_usd FROM sessions WHERE session_id=?"
+        assert fresh_db.execute(query, (rec["id"],)).fetchone() == (10, 5, 0.001)
 
 
 class _FlakyTranscriptOpenCode(_FakeOpenCode):
@@ -374,12 +407,7 @@ def test_agent_empty_transcript_poll_does_not_duplicate_tools(fresh_db, projects
     )
     rec = run_loop("agentproj3", "s", trigger="test")
     assert rec["status"] == "pass"
-    tools = [
-        json.loads(r[0]).get("tool")
-        for r in fresh_db.execute(
-            "SELECT data FROM events WHERE session_id=? AND kind='tool_call' ORDER BY seq", (rec["id"],)
-        )
-    ]
+    tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
     # Poll 1: Tool aus der Message; Poll 2 (leeres Transcript): nur das neue "bash".
     assert [t["tool"] if isinstance(t, dict) else t for t in tools] == ["read", "bash"]
 

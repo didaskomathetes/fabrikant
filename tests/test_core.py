@@ -1,14 +1,17 @@
 """Core: now_id, list_runs, gate logic (run_loop), spec loading, HTTP auth."""
 
-import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import put_run, stored_run
 
 import fabrikant
 from fabrikant import config, specs
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 # ---------------------------------------------------------------- now_id
@@ -26,10 +29,8 @@ def test_now_id_has_uuid_suffix():
 
 # ---------------------------------------------------------------- list_runs
 def _seed_runs(runs_dir):
-    (runs_dir / "A").mkdir()
-    (runs_dir / "B").mkdir()
-    (runs_dir / "A" / "old.json").write_text(json.dumps({"id": "old", "started": "2020-01-01T00:00:00Z"}))
-    (runs_dir / "B" / "new.json").write_text(json.dumps({"id": "new", "started": "2024-01-01T00:00:00Z"}))
+    put_run("A", {"id": "old", "status": "pass", "started": "2020-01-01T00:00:00Z"})
+    put_run("B", {"id": "new", "status": "pass", "started": "2024-01-01T00:00:00Z"})
 
 
 def test_list_runs_sorts_newest_first(runs_dir):
@@ -63,7 +64,7 @@ def test_get_run_log_missing_is_none(runs_dir):
     (runs_dir / "A").mkdir()
     assert fabrikant.get_run_log("keiner") is None
     # JSON ohne zugehörige .log → None (ältere Runs).
-    (runs_dir / "A" / "only.json").write_text(json.dumps({"id": "only"}))
+    put_run("A", {"id": "only", "status": "pass"})
     assert fabrikant.get_run_log("only") is None
 
 
@@ -156,7 +157,7 @@ def test_run_loop_respects_given_run_id(runs_dir, projects_dir):
     )
     rec = fabrikant.run_loop(d, "t", run_id="20260101T000000Z-fixed-t")
     assert rec["id"] == "20260101T000000Z-fixed-t"
-    assert (runs_dir / d / "20260101T000000Z-fixed-t.json").is_file()
+    assert stored_run("20260101T000000Z-fixed-t", d)["status"]
     assert (runs_dir / d / "20260101T000000Z-fixed-t.log").is_file()
 
 

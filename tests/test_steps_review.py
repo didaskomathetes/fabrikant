@@ -202,6 +202,7 @@ _SPEC_AGENT_REVIEW = (
 )
 
 
+@pytest.mark.run_stores
 def test_engine_review_pass(fresh_projects, tmp_path, monkeypatch):
     projects_dir, fresh_db_env = fresh_projects
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)
@@ -216,6 +217,7 @@ def test_engine_review_pass(fresh_projects, tmp_path, monkeypatch):
     assert rev["usage"]["model"] == "critic-1"
 
 
+@pytest.mark.run_stores
 def test_engine_review_fail(fresh_projects, tmp_path, monkeypatch):
     projects_dir, fresh_db_env = fresh_projects
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)
@@ -229,6 +231,7 @@ def test_engine_review_fail(fresh_projects, tmp_path, monkeypatch):
     assert "Bug in Zeile 5" in rev["summary"]
 
 
+@pytest.mark.run_stores
 def test_engine_review_same_model_fails(fresh_projects, tmp_path, monkeypatch):
     projects_dir, fresh_db_env = fresh_projects
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)

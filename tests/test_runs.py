@@ -6,8 +6,12 @@ import json
 from typing import Any
 
 import pytest
+from helpers import put_run
 
 from fabrikant import runs
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write(runs_dir, project, rid, status="pass", loop="l", log=None):
@@ -20,7 +24,7 @@ def _write(runs_dir, project, rid, status="pass", loop="l", log=None):
         "status": status,
         "started": "2024-01-01T00:00:00Z",
     }
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
     if log is not None:
         (d / f"{rid}.log").write_text(log)
     return rec
@@ -93,6 +97,7 @@ def test_list_runs_limit(runs_dir):
     assert len(out) == 3
 
 
+@pytest.mark.run_stores("json")
 def test_list_runs_skips_corrupt(runs_dir):
     _write(runs_dir, "p", "r1")
     d = runs_dir / "p"
@@ -101,6 +106,7 @@ def test_list_runs_skips_corrupt(runs_dir):
     assert [r["id"] for r in out] == ["r1"]
 
 
+@pytest.mark.run_stores("json")
 @pytest.mark.parametrize("payload", ["[]", "null", '"str"', "42"])
 def test_list_runs_skips_non_object_json(runs_dir, payload):
     _write(runs_dir, "p", "r1")
@@ -114,11 +120,11 @@ def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
     Loops folgen (früher: nur die 20 neuesten → "nie gelaufen")."""
     old = _write(runs_dir, "p", "r-old", status="fail", loop="rare")
     old["finished"] = "2024-01-01T00:01:00Z"
-    (runs_dir / "p" / "r-old.json").write_text(json.dumps(old))
+    put_run("p", old)
     for i in range(30):
         rec = _write(runs_dir, "p", f"r-{i:02d}", loop="busy")
         rec["started"] = f"2024-02-01T00:00:{i:02d}Z"
-        (runs_dir / "p" / f"r-{i:02d}.json").write_text(json.dumps(rec))
+        put_run("p", rec)
     last = runs.last_run_per_loop(runs.load_runs("p"))
     assert last["rare"] == {
         "status": "fail",
@@ -132,10 +138,11 @@ def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
 def test_last_run_per_loop_skips_records_without_loop(runs_dir):
     rec = _write(runs_dir, "p", "r-noloop")
     del rec["loop"]
-    (runs_dir / "p" / "r-noloop.json").write_text(json.dumps(rec))
+    put_run("p", rec)
     assert runs.last_run_per_loop(runs.load_runs("p")) == {}
 
 
+@pytest.mark.run_stores("json")
 def test_last_run_per_loop_ignores_records_without_valid_id(runs_dir):
     """Ein neueres, aber id-loses Record verdrängt den letzten gültigen Run nicht."""
     _write(runs_dir, "p", "r-ok", loop="lint")
@@ -174,10 +181,8 @@ def test_select_pending_approvals_filters_and_sorts():
 
 
 def test_list_runs_sorted_by_started(runs_dir):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "old.json").write_text(json.dumps({"id": "old", "started": "2020-01-01"}))
-    (d / "new.json").write_text(json.dumps({"id": "new", "started": "2024-01-01"}))
+    put_run("p", {"id": "old", "status": "pass", "started": "2020-01-01"})
+    put_run("p", {"id": "new", "status": "pass", "started": "2024-01-01"})
     out = runs.list_runs("p")
     assert [r["id"] for r in out] == ["new", "old"]
 
@@ -200,14 +205,13 @@ def test_pending_approvals_all_projects(runs_dir):
 
 
 def test_pending_approvals_sorted_newest_first(runs_dir):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "old.json").write_text(json.dumps({"id": "old", "status": "needs_approval", "started": "2020-01-01"}))
-    (d / "new.json").write_text(json.dumps({"id": "new", "status": "needs_approval", "started": "2024-01-01"}))
+    put_run("p", {"id": "old", "status": "needs_approval", "started": "2020-01-01"})
+    put_run("p", {"id": "new", "status": "needs_approval", "started": "2024-01-01"})
     out = runs.pending_approvals("p")
     assert [r["id"] for r in out] == ["new", "old"]
 
 
+@pytest.mark.run_stores("json")
 def test_pending_approvals_skips_corrupt_and_strips_steps_output(runs_dir):
     _write(runs_dir, "p", "r1", status="needs_approval")
     d = runs_dir / "p"
@@ -218,6 +222,7 @@ def test_pending_approvals_skips_corrupt_and_strips_steps_output(runs_dir):
     assert all("steps_output" not in r for r in out)
 
 
+@pytest.mark.run_stores("json")
 def test_pending_approvals_tolerates_non_string_started(runs_dir):
     _write(runs_dir, "p", "r1", status="needs_approval")
     (runs_dir / "p" / "r2.json").write_text(json.dumps({"id": "r2", "status": "needs_approval", "started": 42}))
@@ -225,6 +230,7 @@ def test_pending_approvals_tolerates_non_string_started(runs_dir):
     assert {r["id"] for r in runs.list_runs("p")} == {"r1", "r2"}
 
 
+@pytest.mark.run_stores("json")
 def test_load_records_propagates_unexpected_io_errors(runs_dir, monkeypatch):
     _write(runs_dir, "p", "r1", status="needs_approval")
 
@@ -275,6 +281,7 @@ def test_get_run_log_invalid_id(runs_dir):
 
 
 # ---------------------------------------------------------------- List/Get ignorieren .tmp-Rückstände
+@pytest.mark.run_stores("json")
 def test_list_get_ignore_stray_tmp(runs_dir):
     """Eine verwaiste .tmp (Crash-Rückstand) stört List/Get nicht."""
     _write(runs_dir, "p", "r1")
@@ -292,6 +299,7 @@ def test_claim_run_registered_waiter_is_consumed(runs_dir):
     claim.release()
 
 
+@pytest.mark.run_stores("json")
 def test_pending_approvals_skips_records_without_valid_id(runs_dir):
     d = runs_dir / "p"
     d.mkdir(parents=True, exist_ok=True)
@@ -320,6 +328,7 @@ def test_project_traversal_rejected(runs_dir):
         assert runs.list_runs(bad) == []
 
 
+@pytest.mark.run_stores("json")
 @pytest.mark.parametrize("bad_loop", [["a"], {"a": 1}, 7, "", None])
 def test_last_run_per_loop_skips_non_string_loop(runs_dir, bad_loop):
     """Beschädigte `loop`-Werte (unhashbar/numerisch/leer) kippen die Projektion nicht."""
@@ -330,6 +339,7 @@ def test_last_run_per_loop_skips_non_string_loop(runs_dir, bad_loop):
     assert list(runs.last_run_per_loop(runs.load_runs("p"))) == ["ok"]
 
 
+@pytest.mark.run_stores("json")
 def test_last_run_per_loop_skips_unloadable_and_normalizes_fields(runs_dir):
     """Unbekannter Status → Record nicht ladbar (kein "null"-Badge); beschädigtes `finished` → ""."""
     bad = _write(runs_dir, "p", "r-bad", loop="l")

@@ -10,7 +10,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from fabrikant import config, schedule
+from fabrikant import config, runs, schedule
+
+# slowloop runs until this file appears (fixture teardown), at most SLOW_RUN_MAX_POLLS * 50 ms.
+RELEASE_FILE = "release-slow-runs"
+SLOW_RUN_MAX_POLLS = 600
 
 
 @pytest.fixture
@@ -35,7 +39,8 @@ def sched_home(tmp_path, monkeypatch):
         "    description: slow-loop (Queue-Test, eigener Scope ohne Worktree)\n"
         "    worktree: false\n"
         "    triggers:\n      - {type: manual}\n"
-        '    steps:\n      - {type: shell, name: a, cmd: "sleep 30"}\n'
+        "    steps:\n      - type: shell\n        name: a\n"
+        f"        cmd: 'for i in $(seq {SLOW_RUN_MAX_POLLS}); do [ -e {home / RELEASE_FILE} ] && break; sleep 0.05; done'\n"
     )
     monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
@@ -46,7 +51,21 @@ def sched_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def sched_url(sched_home, clean_token, live_server):
-    return live_server()
+    yield live_server()
+    _finish_slow_runs(sched_home)
+
+
+def _finish_slow_runs(home, timeout_s: float = 30.0) -> None:
+    """Release slowloop and wait for its runs: run slots are process-global, a run that outlives its
+    test would block the next one (e.g. the same test on the other run store backend)."""
+    (home / RELEASE_FILE).touch()
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        snapshot = runs.slot_snapshot()
+        if not any(key[0] == "sched" for key in snapshot["active"]) and not snapshot["priority_waiters"]:
+            return
+        time.sleep(0.02)
+    pytest.fail("slowloop runs did not finish")
 
 
 def _req(url, method="GET", body=None):
@@ -59,6 +78,7 @@ def _req(url, method="GET", body=None):
         return e.code, json.loads(e.read().decode() or "{}")
 
 
+@pytest.mark.run_stores
 def test_get_schedule_shape(sched_url):
     status, body = _req(f"{sched_url}/api/schedule")
     assert status == 200
@@ -86,6 +106,7 @@ def test_get_schedule_shape(sched_url):
     assert loop["next"] == sorted(loop["next"])
 
 
+@pytest.mark.run_stores
 def test_onetime_post_and_delete_roundtrip(sched_url):
     # Ansetzen (Uhrzeit heute — parse_when rollt zurück, falls schon vorbei)
     at = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=37)
@@ -146,6 +167,7 @@ def test_onetime_post_validation(sched_url):
         assert "error" in body
 
 
+@pytest.mark.run_stores
 def test_queue_shows_running_and_waiting(sched_url):
     """Queue-Sektion: laufender Run (Elapsed) + zweiter Run wartet (slot/Scope).
 
@@ -185,6 +207,7 @@ def test_queue_shows_running_and_waiting(sched_url):
     assert proj["slots_used"] == 0 and proj["slots_limit"] == 1
 
 
+@pytest.mark.run_stores
 def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     """Pool-Queue: `now` nur, solange belegte Worker + FIFO-Position < Pool-Größe."""
     from fabrikant import server
