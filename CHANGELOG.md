@@ -14,6 +14,11 @@ All notable changes to fabrikant are documented here. The format follows
   the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
 
+### Security
+
+- The password inside a URL value such as `FABRIKANT_DB_URL` is masked in run logs, run records, exports and the API.
+  It was shown in clear text when a step printed the variable.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

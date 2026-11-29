@@ -1,4 +1,4 @@
-"""Secret masking for logs & run records (env + env files + spec env)."""
+"""Secret masking for logs & run records (env + env files + spec env, including passwords inside URL values)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import config
 from .i18n import t
@@ -22,6 +23,10 @@ _EXTRA_SECRET_FILES = [
 ]
 # Shorter values are not masked (otherwise the masking would hit arbitrary short words in the log).
 MIN_SECRET_LEN = 8
+# Credentials inside URL values (database, proxy), whatever the variable is called. The password runs up to the
+# last "@", so that unescaped "/", "#", "?" or "@" in it don't cut it short.
+_URL_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/@:]*:(.*)@[^@]*$")
+_URL_QUERY_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*?[?&](?:ssl)?password=([^&#]+)")
 _extra_secrets_cache: list[str] | None = None
 _env_lock = threading.Lock()
 _runtime_secrets: list[str] = []  # spec env values, registered per run
@@ -41,9 +46,19 @@ def register_source(source: Callable[[], list[str]]) -> None:
         _sources.append(source)
 
 
+def _secret_values(name: str, value: str) -> list[str]:
+    """What to mask of the variable ``name=value``: the whole value if the name says it is a secret, and the
+    password of a URL value, as written and percent-decoded."""
+    found = [value] if _SECRET_NAME_RE.search(name) else []
+    for pattern in (_URL_PASSWORD_RE, _URL_QUERY_PASSWORD_RE):
+        if match := pattern.search(value):
+            found += [match.group(1), unquote(match.group(1))]
+    return [v for v in dict.fromkeys(found) if len(v) >= MIN_SECRET_LEN]
+
+
 def _scan_environ() -> list[str]:
     """Read secret values from os.environ (iterates the environment — call only at quiet moments)."""
-    return [v for k, v in os.environ.items() if v and len(v) >= MIN_SECRET_LEN and _SECRET_NAME_RE.search(k)]
+    return [secret for k, v in os.environ.items() for secret in _secret_values(k, v)]
 
 
 _env_secrets: list[str] = _scan_environ()  # Snapshot at import (process start, still single-threaded)
@@ -74,8 +89,8 @@ def _secrets() -> list[str]:
             try:
                 for line in f.read_text().splitlines():
                     m = re.match(r'^\s*([A-Z0-9_]+)=["\']?([^"\']+)', line)
-                    if m and _SECRET_NAME_RE.search(m.group(1)) and len(m.group(2).strip()) >= MIN_SECRET_LEN:
-                        _extra_secrets_cache.append(m.group(2).strip())
+                    if m:
+                        _extra_secrets_cache.extend(_secret_values(m.group(1), m.group(2).strip()))
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
