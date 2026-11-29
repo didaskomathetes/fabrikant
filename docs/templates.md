@@ -61,6 +61,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
 | `base` | `"main"` | base branch of the pull request |
 | `branch_prefix` | `"fabrikant/auto"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"fabrikant"` | starts the PR title and commit subject, e.g. "feat" for Conventional Commits |
 | `issue_label` | `"ready for development"` | issues with this label are picked up |
 | `pr_label` | `"fabrikant-develop"` | develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass |
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
@@ -135,6 +136,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
 | `base` | **required** | release branch — hotfixes rarely target main |
 | `branch_prefix` | `"fabrikant/hotfix"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"hotfix"` | starts the PR title and commit subject, e.g. "feat" for Conventional Commits |
 | `issue_label` | `"hotfix"` | issues this loop picks up |
 | `pr_label` | `"fabrikant-hotfix"` | label of the pull requests this loop opens |
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |

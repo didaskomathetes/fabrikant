@@ -17,6 +17,7 @@ params:
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
   base: null  # release branch — hotfixes rarely target main
   branch_prefix: fabrikant/hotfix  # work branch is <prefix>/<issue number>
+  title_prefix: hotfix  # starts the PR title and commit subject, e.g. "feat" for Conventional Commits
   issue_label: hotfix  # issues this loop picks up
   pr_label: fabrikant-hotfix  # label of the pull requests this loop opens
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
@@ -63,7 +64,7 @@ loop:
       type: git
       commit:
         add: "{commit_add}"
-        message: "hotfix: {issue_title} (Issue #{issue_number}, auto)"
+        message: "{title_prefix}: {issue_title} (Issue #{issue_number}, auto)"
       push: true
     - name: pr
       type: pr
@@ -71,7 +72,7 @@ loop:
       base: "{base}"
       head: "{branch_prefix}/{issue_number}"
       labels: ["{pr_label}"]
-      title: "hotfix: {issue_title} (auto)"
+      title: "{title_prefix}: {issue_title} (auto)"
       body: |
         Closes #{issue_number}
 
