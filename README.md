@@ -63,7 +63,7 @@ pip install fabrikant
 ## Getting started
 
 > **Some recommended features are off by default**, for a safe and simple default setup: the agent sandbox,
-> approval before every merge, API authentication and passing PR review threads to agents. Check
+> an approval step before every merge, API authentication and passing PR review threads to agents. Check
 > [recommended opt-ins](docs/getting-started.md#recommended-opt-ins) before you point fabrikant at a real repository.
 
 ```bash

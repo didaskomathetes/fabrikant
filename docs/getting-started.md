@@ -31,13 +31,20 @@ Limits: the sandbox needs the root of the git worktree as the step's workdir (so
 ### Approval before merge
 
 The `develop` template pauses for a human only when `human_gate` finds a change critical, and merges otherwise. To
-decide every merge yourself, insert an approval step after the gate:
+decide every merge yourself, insert an approval step after the gate. Replace the values under `with` with your own;
+all of them are required:
 
 ```yaml
 loops:
   develop:
     use: develop
-    with: {}  # your parameters
+    with:
+      repo: owner/name
+      prompt_file: prompts/develop.md
+      lint_cmd: "make lint"
+      test_cmd: "make test"
+      builder_model: <builder model>
+      reviewer_model: <a different model>
     insert:
       - after: gate
         steps:
@@ -55,14 +62,18 @@ requires `local` or `oidc`. See [auth](auth.md).
 
 ### Review threads as context
 
-The `pr_review` step and the `review-pr` template do not read PR comments by themselves. To hand the open review threads to the reviewer, add
-them to `review_context` (works for the `develop` and `review-pr` templates; needs `gh` on the host):
+The `pr_review` step and the `review-pr` template do not read PR comments by themselves. To hand the open review
+threads to the reviewer, add them to `review_context` (works for the `develop` and `review-pr` templates; needs `gh`
+on the host):
 
 ```yaml
 loops:
   review-pr:
     use: review-pr
     with:
+      repo: owner/name  # also in the command below
+      prompt_file: prompts/review.md
+      reviewer_model: <review model>
       review_context:
         - name: threads
           cmd: 'python3 "{fabrikant_scripts}/pr-status.py" threads {pr_number} --repo owner/name'
