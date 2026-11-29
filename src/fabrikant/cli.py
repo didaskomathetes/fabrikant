@@ -838,6 +838,7 @@ def main(argv=None):
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
+    config.warn_deprecated_run_store()
     args.func(args)
 
 

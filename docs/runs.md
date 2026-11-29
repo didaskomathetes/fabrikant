@@ -123,7 +123,9 @@ Runs are read and written only via the run store (`fabrikant.runstore.STORE`); t
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
-- `json`: the former storage `runs/<project>/<id>.json` (fallback, tests).
+- `json`: the former storage `runs/<project>/<id>.json`. **Deprecated** since 0.2.0 and removed in 0.3.0
+  ([#62](https://github.com/didaskomathetes/fabrikant/issues/62)); the CLI warns while it is selected. Switch with
+  `fabrikant migrate-runs` (below).
 
 Existing run JSON and `sessionlog.db` are taken over by `fabrikant migrate-runs` (first `--dry-run`: writes
 nothing and lists every record that can't be mapped or that differs, with run ID and reason; idempotent). After a

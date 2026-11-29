@@ -228,6 +228,7 @@ MESSAGES: dict[str, str] = {
     "backends.opencode.session_inactive_for_s_no": "Session inaktiv seit {v1}s (keine Aktivität)",
     "backends.registry.agent_step_unknown_backend_available": "agent-step: unbekanntes Backend '{backend_name}' (verfügbar: {v2})",
     "config.expected_one_of": "{v1}={backend!r}: erwartet eines von {v3}",
+    "config.run_store_json_deprecated": "{env}={value} ist veraltet und wird in 0.3.0 entfernt. `fabrikant migrate-runs --dry-run`, dann `fabrikant migrate-runs` ausführen und {env} entfernen.",
     "connections.agent_connection_unknown": "{loop}/{step}: Agent-Verbindung '{name}' unbekannt",
     "connections.connection_secret_cannot_be_decrypted": "Verbindung '{v1}': Secret nicht entschlüsselbar — neu eintragen",
     "connections.name_1_48_characters_from": "Name: 1-48 Zeichen aus Buchstaben, Ziffern, '.', '_', '-' (nicht am Anfang)",
