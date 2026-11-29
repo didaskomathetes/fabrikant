@@ -6,6 +6,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
