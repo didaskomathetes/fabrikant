@@ -6,6 +6,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Docs: [getting started](docs/getting-started.md) lists recommended opt-ins that are off by default.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

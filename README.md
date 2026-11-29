@@ -62,6 +62,10 @@ pip install fabrikant
 
 ## Getting started
 
+> **Some recommended features are off by default**, for a safe and simple default setup: the agent sandbox,
+> approval before every merge, API authentication and passing PR review threads to agents. Check
+> [recommended opt-ins](docs/getting-started.md#recommended-opt-ins) before you point fabrikant at a real repository.
+
 ```bash
 mkdir my-factory && cd my-factory
 fabrikant init                          # projects/hello.fabrikant.yaml, fabrikant.env, plugins/ skeleton
