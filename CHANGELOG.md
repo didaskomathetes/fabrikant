@@ -20,6 +20,12 @@ All notable changes to fabrikant are documented here. The format follows
   The agent sandbox image now brings the package unpacked; rebuild the image. The Copilot API hosts are still not in the
   default egress allowlist; [backends](docs/backends.md#copilot-github-copilot-cli) says which to add.
 
+### Changed
+
+- The command, MCP tool and template parameter tables of the docs are generated from the code
+  (`uv run python scripts/docgen.py`, checked by `scripts/lint.sh`; #105). Hand-maintained gaps in the API routes,
+  environment variables and agent step keys are filled in.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

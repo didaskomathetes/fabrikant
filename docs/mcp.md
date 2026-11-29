@@ -13,6 +13,27 @@ values are redacted.
 (opencode: `"mcp": { "fabrikant": { "type": "local", "command": ["fabrikant", "mcp"] } }`. Without a global install:
 `"command": "uv", "args": ["run", "--project", "/path/to/fabrikant", "fabrikant", "mcp"]`.)
 
+<!-- [[[cog gen.mcp_tools() ]]] -->
+
+| Tool | Offered | What it does |
+|---|---|---|
+| `list_projects` | always | List all fabrikant projects (YAML specs) with their description. |
+| `get_spec` | always | Expanded spec of a project (loops, steps, triggers) plus content hash (`_hash`). |
+| `get_raw_spec` | always | Raw (un-expanded) spec of a project plus content hash (`_hash`, the edit source). |
+| `validate_spec` | always | Validate project specs against the JSON schema (like `fabrikant validate`). Pass `project` for one project, or omit it to validate every project. Returns valid + per-project errors. |
+| `list_runs` | always | Run records, newest first; optional project / status / limit filters. |
+| `get_run` | always | One run record by id (falls back to all projects if project omitted). |
+| `get_run_log` | always | Run log as plain text, bounded to the last `lines` lines (default 2000). |
+| `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval). |
+| `list_approvals` | always | Open approval requests: runs in status `needs_approval`, newest first. |
+| `start_run` | unless `--read-only` | Start a loop run (mirrors `POST /api/runs`); queued if at the parallel limit. |
+| `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). |
+| `reject_run` | with `--allow-approvals` | Reject a `needs_approval` run: ends the loop here (atomic, audited as actor 'mcp'). |
+| `propose_spec_change` | with `--allow-spec-write` | Propose a spec change for human approval; nothing is written until a human applies it. |
+| `list_spec_proposals` | with `--allow-spec-write` | List spec-change proposals (pending / applied / rejected), newest first. |
+
+<!-- [[[end]]] -->
+
 Risky tools are opt-in (not even listed otherwise); `--read-only` wins over all of them:
 
 | Flag (env) | Adds |

@@ -8,11 +8,23 @@ uv sync                 # venv + dependencies (runtime + dev)
 uv run pytest           # unit/integration tests
 uv run pytest -m "not browser and not perf" -n auto   # parallel (pytest-xdist), much faster
 uv run ruff format .    # format
-bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), spec-reference up to date
+bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```
 
 `scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
+
+### Generated reference tables
+
+The command tables in [cli.md](cli.md), the tool table in [mcp.md](mcp.md) and the parameter tables in
+[templates.md](templates.md) are generated from the argument parser, the MCP tool list and the templates'
+`params:` blocks (their comments are the descriptions). After changing one of these, run
+`uv run python scripts/docgen.py` and commit the pages with the code; `scripts/lint.sh` fails otherwise.
+
+A generated block is a [cog](https://cog.readthedocs.io) marker with one call, `<!-- [[[cog gen.<name>() ]]] -->`
+up to `<!-- [[[end]]] -->`; edit only the text outside it. Cog runs the code between the markers, so
+`scripts/docgen.py` refuses anything but the functions in its `BLOCKS`. Always run it through that script, not with
+`cog` directly. A new block needs a function there and, for a new page, an entry in `PAGES`.
 
 ### Run store backends in tests
 
