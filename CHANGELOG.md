@@ -18,6 +18,12 @@ All notable changes to fabrikant are documented here. The format follows
   ([CLI providers and the sandbox](docs/chat.md#cli-providers-and-the-sandbox)). This makes `claude` work; `copilot`
   still fails in the sandbox because it does not fit into the container's `HOME`.
 
+### Changed
+
+- The command, MCP tool and template parameter tables of the docs are generated from the code
+  (`uv run python scripts/docgen.py`, checked by `scripts/lint.sh`; #105). Hand-maintained gaps in the API routes,
+  environment variables and agent step keys are filled in.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

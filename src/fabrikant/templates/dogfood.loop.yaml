@@ -7,17 +7,17 @@
 params:
   repo: null  # owner/name — issue, PR
   prompt_file: null  # builder prompt (relative to the spec, fallback FABRIKANT_HOME)
-  test_cmd: null
+  test_cmd: null  # test command; also run before every fix push
   builder_model: null  # model choice is configuration (ADR 0022)
   builder_variant: ""  # opencode: reasoning effort; empty = model default
-  builder_backend: claude_code
-  base: main
-  branch_prefix: fabrikant/dogfood
+  builder_backend: claude_code  # agent backend that writes the change
+  base: main  # base branch of the pull request
+  branch_prefix: fabrikant/dogfood  # work branch is <prefix>/<issue number>
   issue_label: fabrikant  # issues this loop picks up
-  pr_label: fabrikant-dogfood
-  builder_timeout: 3600
+  pr_label: fabrikant-dogfood  # label of the pull requests this loop opens
+  builder_timeout: 3600  # timeout of the builder agent step, in seconds
   commit_add: [":/"]  # repo root — workdir may be a subpath
-  poll: 120
+  poll: 120  # seconds between two polls of the trigger
 loop:
   description: "Dogfood (ADR 0001 on-ramp): issue with label {issue_label} → agent → test → PR (manual merge)"
   tier: 2

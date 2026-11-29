@@ -649,7 +649,8 @@ def cmd_retry_backfill(_args):
     print(t("cli.backfill_done", pending=s.pending, exhausted=s.exhausted, skipped=s.skipped))
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
+    """The parser of the ``fabrikant`` command; ``docs/cli.md`` is generated from it."""
     ap = argparse.ArgumentParser(prog="fabrikant", description=t("cli.description"))
     ap.add_argument(
         "--profile",
@@ -729,10 +730,10 @@ def main(argv=None):
     runs_sub = p.add_subparsers(dest="runs_cmd")
     ps = runs_sub.add_parser("show", help=t("cli.help.runs_show"))
     ps.add_argument("run_id")
-    ps.add_argument("--project", default=None, dest="show_project")
+    ps.add_argument("--project", default=None, dest="show_project", metavar="PROJECT")
     pe = runs_sub.add_parser("export", help=t("cli.help.runs_export"))
     pe.add_argument("run_id")
-    pe.add_argument("--project", default=None, dest="export_project")
+    pe.add_argument("--project", default=None, dest="export_project", metavar="PROJECT")
     p.set_defaults(func=cmd_runs)
 
     p = sub.add_parser("serve", help=t("cli.help.serve"))
@@ -831,7 +832,11 @@ def main(argv=None):
     )
     p.add_argument("--json", action="store_true", help="Result as JSON")
     p.set_defaults(func=cmd_fetch)
+    return ap
 
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
     try:
         # Composition root: resolve profile and adapters once at startup (ADR 0056)

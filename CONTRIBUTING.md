@@ -10,6 +10,7 @@ In short:
 - Open an issue or discussion before large changes; significant design decisions are recorded as ADRs in
   [docs/adr/](docs/adr/README.md).
 - Keep changes small and tested (`scripts/lint.sh` and `pytest` must pass; the coverage gate is 90%).
+- Parts of the reference docs are [generated](docs/development.md#generated-reference-tables); don't edit them by hand.
 - Write docs, comments, commit messages and PR descriptions in English.
 - Step plugins live in their own packages: see [docs/plugins.md](docs/plugins.md).
 

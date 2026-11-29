@@ -7,24 +7,24 @@
 params:
   repo: null  # owner/name — issue, PR, review, merge
   prompt_file: null  # fix prompt (relative to the spec, fallback FABRIKANT_HOME)
-  lint_cmd: null
-  test_cmd: null
+  lint_cmd: null  # lint command; also run before every fix push
+  test_cmd: null  # test command; also run before every fix push
   builder_model: null  # model choice is configuration (ADR 0022)
   builder_variant: ""  # opencode: reasoning effort; empty = model default
-  builder_backend: claude_code
+  builder_backend: claude_code  # agent backend that writes the change
   reviewer_model: null  # cross-model reviewer ≠ builder (ADR 0001)
-  reviewer_backend: copilot
+  reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
   base: null  # release branch — hotfixes rarely target main
-  branch_prefix: fabrikant/hotfix
+  branch_prefix: fabrikant/hotfix  # work branch is <prefix>/<issue number>
   issue_label: hotfix  # issues this loop picks up
-  pr_label: fabrikant-hotfix
+  pr_label: fabrikant-hotfix  # label of the pull requests this loop opens
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir may be a subpath
-  review_rounds: 1
-  fix_timeout: 900
-  builder_timeout: 1800
-  poll: 30
+  review_rounds: 1  # fix rounds after the reviewer requests changes
+  fix_timeout: 900  # timeout per fix round, in seconds
+  builder_timeout: 1800  # timeout of the builder agent step, in seconds
+  poll: 30  # seconds between two polls of the trigger
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
   tier: 2

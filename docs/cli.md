@@ -1,33 +1,107 @@
 # CLI reference
 
 `fabrikant` is the console script from `pyproject.toml`. From a source checkout use `uv run fabrikant ...` or
-`python -m fabrikant ...`. `fabrikant <command> --help` is authoritative; global option:
-`--profile homelab|cloud` (or `FABRIKANT_PROFILE`, see [configuration](configuration.md#deployment-profile-adr-0056)).
+`python -m fabrikant ...`. The tables below are generated from the argument parser
+(`uv run python scripts/docgen.py`); `fabrikant <command> --help` shows the same. Deployment profiles:
+[configuration](configuration.md#deployment-profile-adr-0056).
+
+<!-- [[[cog gen.cli_commands() ]]] -->
+
+Global options, written before the command: `--profile <homelab|cloud>` (Deployment profile (default: $FABRIKANT_PROFILE or homelab)).
 
 | Command | Purpose |
 |---|---|
-| `init [DIR]` | Scaffold a project directory (starter spec, `fabrikant.env`, plugin skeleton; ADR 0069) |
-| `serve [--port N] [--host H]` | Engine + UI + scheduler on `127.0.0.1:8321` |
-| `list` | Projects and loops |
-| `validate [--offline] [SPEC...]` | Check specs; `--offline` skips the host-dependent `root` check (CI) |
-| `project add <repo-path>` | Register a target repo that carries `.fabrikant/fabrikant.yaml` |
-| `run <project> <loop> [--note "..."] [--var K=V]` | Start a run |
-| `runs [--project X] [--limit N]` | List runs |
-| `runs show <run_id> [--project X]` | One run: fields, steps, session log counts |
-| `runs export <run_id> [--project X]` | One run + session log as JSON |
-| `approve <run_id>` / `reject <run_id>` `[--project X]` | Resume or abort a `needs_approval` run |
-| `pause` / `disable <project> [loop] [--until ISO]`, `resume <project> [loop]` | [Pause/disable](triggers.md#pause--disable-adr-0019) |
-| `replay <run_id> [--project X] [--yes]` | Deterministic re-execution (ADR 0061) |
-| `golden capture\|show`, `eval <project> <loop>` or `eval --golden <run-id>` | Golden-run baselines and regression check (ADR 0065); `capture` marks the run in the run store, `--force` re-marks a run that carries another golden (ADR 0068) |
-| `chat "..."` | [Chat](chat.md) command or LLM copilot |
-| `alert test [--project X]` | Test alert channels |
-| `user add\|passwd\|role <name> [role]` | Local users ([auth](auth.md)) |
-| `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server on stdio (ADR 0064); also `fabrikant-mcp` |
-| `proposals list\|show\|apply\|reject [id]` | Review spec-change proposals made by MCP agents; `apply` shows the patch and needs `--yes` ([MCP](mcp.md)) |
-| `template list`, `template create <name> [--project X] [--out DIR] [--force]` | Loop template library ([templates](templates.md), ADR 0067) |
-| `fetch <url> ...` | Research fetcher with injection scan (ADR 0060) |
-| `agent-env` | Print the scrubbed env for a shared `opencode serve` ([backends](backends.md#security-layers-for-agent-processes)) |
-| `egress start\|stop\|status` | Egress proxy for agent containers (ADR 0051) |
-| `migrate-runs [--dry-run]`, `import-runs`, `retry-backfill` | One-off data migrations ([runs](runs.md)) |
+| `init [<dir>]` | Scaffold a project directory (specs, fabrikant.env, plugin skeleton) |
+| `list` | Show projects + loops |
+| `validate [<specs>...] [--offline]` | Validate specs |
+| `project add <path>` | Register a target-repo spec (project add <path>, ADR 0047) |
+| `template list` | List all templates (bundled + user dir) with required parameters |
+| `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
+| `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
+| `replay <run_id> [--project <PROJECT>] [--yes]` | Re-execute a finished run with pinned inputs (ADR 0061) |
+| `golden capture <project> <loop> <run_id> [--name <NAME>] [--force]` | Pin a golden from a finished run |
+| `golden show <project> [<name>]` | Show goldens |
+| `eval [<project>] [<loop>] [--name <NAME>] [--golden <RUN_ID>] [--yes]` | Compare a loop against its golden baseline |
+| `runs [--project <PROJECT>] [--limit <LIMIT>]` | Run history (show/export: single run + session log) |
+| `runs show <run_id> [--project <PROJECT>]` | Show a single run (fields, steps, session log) |
+| `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
+| `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
+| `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
+| `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec-change proposals made by agents (list/show/apply/reject) |
+| `approve <run_id> [--project <PROJECT>]` | Approve a needs_approval run (resumes it) |
+| `reject <run_id> [--project <PROJECT>]` | Reject a needs_approval run (ends it) |
+| `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Run JSON + session log → SQL run store (ADR 0034, idempotent) |
+| `import-runs` | P0 run JSONs → SQLite session log (ADR 0002) |
+| `retry-backfill` | Create chains for fully failed triggers (one-off, idempotent, ADR 0036) |
+| `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
+| `resume <project> [<loop>]` | Resume project/loop |
+| `disable <project> [<loop>] [--until <ISO>]` | Block triggers AND manual runs |
+| `user add\|passwd\|role <name> [viewer\|operator\|admin] [--password-stdin]` | Manage users (FABRIKANT_AUTH=local, ADR 0030) |
+| `chat <message>...` | Chat command / LLM copilot |
+| `alert [<test>] [--project <PROJECT>]` | Test alert channels (alert test [--project X]) |
+| `agent-env` | Print the scrubbed agent env as KEY=VALUE (ADR 0050, for opencode-serve) |
+| `egress start\|stop\|status` | Default-deny egress proxy (ADR 0051) |
+| `fetch <url> [--approved-domains <APPROVED_DOMAINS>] [--approved-urls <APPROVED_URLS>] [--out <OUT>] [--ledger <LEDGER>] [--spec <SPEC>] [--loop <LOOP>] [--detectors <DETECTORS>] [--json]` | Research fetcher: fetch a page, clean it, injection scan (ADR 0060) |
+
+### Arguments and options
+
+| Command | Argument | Meaning |
+|---|---|---|
+| `init` | `<dir>` | Target directory (default: current directory) |
+| `validate` | `<specs>...` | only these spec files (default: all sources) |
+| `validate` | `--offline` | skip host-dependent checks (root directory) — CI |
+| `project` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
+| `template create` | `<name>` | Template name (e.g. develop, docs, hotfix, dogfood) |
+| `template create` | `--project <PROJECT>` | Project name for the scaffolded spec (default: template name) |
+| `template create` | `--out <OUT>` | Output directory (default: the primary projects dir) |
+| `template create` | `--force` | Overwrite an existing spec file |
+| `run` | `--var <K=V>` | Initial variable (may be repeated) |
+| `replay` | `--project <PROJECT>` | Project (otherwise derived from the run) |
+| `replay` | `--yes` | Skip confirmation (required without a TTY) |
+| `golden capture` | `<run_id>` | Id of the finished baseline run |
+| `golden capture` | `--name <NAME>` | Golden name (default: loop name) |
+| `golden capture` | `--force` | Capture even if the run is already the baseline of another golden (its mark is replaced) |
+| `golden show` | `<name>` | a specific golden (default: all) |
+| `eval` | `<project>` | Project (omit with --golden) |
+| `eval` | `<loop>` | Loop (omit with --golden) |
+| `eval` | `--name <NAME>` | Golden name (default: loop name) |
+| `eval` | `--golden <RUN_ID>` | Resolve the golden from this run's run-store mark (ADR 0068) |
+| `eval` | `--yes` | Skip the confirmation prompt (required without a TTY) |
+| `serve` | `--port <PORT>` | Port (default 8321 / FABRIKANT_PORT) |
+| `serve` | `--host <HOST>` | Bind address (default 127.0.0.1 / FABRIKANT_HOST; otherwise FABRIKANT_AUTH=local) |
+| `mcp` | `--read-only` | Hide and block start_run, approvals and spec-write tools |
+| `mcp` | `--allow-approvals` | Offer approve_run/reject_run (opt-in: otherwise an agent could bypass human approval) |
+| `mcp` | `--allow-spec-write` | Offer propose_spec_change and list_spec_proposals (opt-in; a human applies via `fabrikant proposals apply`) |
+| `proposals` | `--yes` | Apply without showing the patch first |
+| `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
+| `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
+| `pause` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
+| `disable` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
+| `user` | `viewer\|operator\|admin` | Role (add: default viewer) |
+| `user` | `--password-stdin` | Read the password from stdin (automation) |
+| `fetch` | `<url>` | URL to fetch (requires auto-approval) |
+| `fetch` | `--approved-domains <APPROVED_DOMAINS>` | Comma-separated domains (auto-approval) |
+| `fetch` | `--approved-urls <APPROVED_URLS>` | Comma-separated exact URLs (auto-approval) |
+| `fetch` | `--out <OUT>` | Output dir (sources/ + quarantine/) |
+| `fetch` | `--ledger <LEDGER>` | Provenance ledger (JSONL) |
+| `fetch` | `--spec <SPEC>` | Project spec (YAML) with access profiles |
+| `fetch` | `--loop <LOOP>` | Loop/run name for profile resolution (default: relay) |
+| `fetch` | `--detectors <DETECTORS>` | Comma-separated injection detectors: regex (default), llm-guard (extra injection-llm-guard); otherwise FABRIKANT_FETCH_DETECTORS |
+| `fetch` | `--json` | Result as JSON |
+
+<!-- [[[end]]] -->
+
+## Notes
+
+- `serve` listens on `127.0.0.1:8321` by default. `fabrikant-mcp` is the same server as `mcp` ([MCP](mcp.md)).
+- `approve` resumes and `reject` aborts a `needs_approval` run.
+- `pause`, `disable`, `resume`: [pause/disable](triggers.md#pause--disable-adr-0019). `user`: local users ([auth](auth.md)).
+- `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
+  `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
+- `proposals apply` shows the patch and needs `--yes` ([MCP](mcp.md)). `chat`: [chat](chat.md).
+  `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
+- `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
+  ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers
+  (ADR 0051). `migrate-runs`, `import-runs` and `retry-backfill` are one-off data migrations ([runs](runs.md)).
 
 Exit codes of `golden`/`eval`: 0 ok / no regression, 1 regression, 2 error or inconclusive.
