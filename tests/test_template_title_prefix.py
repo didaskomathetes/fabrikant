@@ -4,6 +4,8 @@ import pytest
 import yaml
 
 from fabrikant import config, specs
+from fabrikant.scheduler import issue_vars
+from fabrikant.spec_expand import substitute
 
 DEFAULTS = {"develop": "fabrikant", "hotfix": "hotfix"}
 
@@ -31,3 +33,12 @@ def test_prefix_can_be_set(template, projects_dir, tmp_path):
     title, message = _titles(template, projects_dir, tmp_path, title_prefix="fix(core)")
 
     assert title.startswith("fix(core): ") and message.startswith("fix(core): ")
+
+
+@pytest.mark.parametrize("template", DEFAULTS)
+def test_prefix_can_follow_the_issue_label(template, projects_dir, tmp_path):
+    title, message = _titles(template, projects_dir, tmp_path, title_prefix="{issue_commit_type}")
+    values = issue_vars({"number": 7, "title": "Crash on empty config", "labels": [{"name": "bug"}]})
+
+    assert substitute(title, values) == "fix: Crash on empty config (auto)"
+    assert substitute(message, values) == "fix: Crash on empty config (Issue #7, auto)"

@@ -105,12 +105,24 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
 
 
+# Conventional Commits type per issue label, the larger version bump first (it wins).
+_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("documentation", "docs"))
+_DEFAULT_COMMIT_TYPE = "chore"
+
+
+def _issue_commit_type(labels: list | None) -> str:
+    """Commit type for an issue's labels (names, or objects with ``name``); ``chore`` if none says."""
+    names = {str((lbl.get("name") if isinstance(lbl, dict) else lbl) or "").lower() for lbl in labels or []}
+    return next((kind for label, kind in _COMMIT_TYPE_BY_LABEL if label in names), _DEFAULT_COMMIT_TYPE)
+
+
 def issue_vars(issue: dict) -> dict:
     """Trigger variables of an on_issue run from a GitHub issue (untrusted!)."""
     return {
         "issue_number": issue["number"],
         "issue_title": issue.get("title", ""),
         "issue_body": issue.get("body") or "",
+        "issue_commit_type": _issue_commit_type(issue.get("labels")),  # fixed set, safe in titles
     }
 
 

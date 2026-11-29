@@ -880,6 +880,7 @@ def test_trigger_vars_helpers():
         "issue_number": 1,
         "issue_title": "t",
         "issue_body": "",
+        "issue_commit_type": "chore",
     }
     v = pr_vars({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}})
     assert (v["pr_number"], v["pr_head_ref"], v["pr_head_sha"], v["pr_body"]) == (7, "b", "s", "")

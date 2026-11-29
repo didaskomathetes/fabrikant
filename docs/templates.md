@@ -41,6 +41,11 @@ sample parameters and validates the result against the spec schema.
 
 ## Parameters
 
+For repositories that require [Conventional Commits](https://www.conventionalcommits.org/), set `title_prefix`
+of `develop` or `hotfix` to `"{issue_commit_type}"`. Each issue run then takes the type from the issue's labels:
+`enhancement` gives `feat`, `bug` gives `fix`, `documentation` gives `docs`, anything else `chore`. With several of
+them, the first in this order wins. Mark a breaking change by editing the title before the merge.
+
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
 <!-- [[[cog gen.template_parameters() ]]] -->
@@ -61,7 +66,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
 | `base` | `"main"` | base branch of the pull request |
 | `branch_prefix` | `"fabrikant/auto"` | work branch is <prefix>/<issue number> |
-| `title_prefix` | `"fabrikant"` | starts the PR title and commit subject, e.g. "feat" for Conventional Commits |
+| `title_prefix` | `"fabrikant"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
 | `issue_label` | `"ready for development"` | issues with this label are picked up |
 | `pr_label` | `"fabrikant-develop"` | develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass |
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
@@ -136,7 +141,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
 | `base` | **required** | release branch — hotfixes rarely target main |
 | `branch_prefix` | `"fabrikant/hotfix"` | work branch is <prefix>/<issue number> |
-| `title_prefix` | `"hotfix"` | starts the PR title and commit subject, e.g. "feat" for Conventional Commits |
+| `title_prefix` | `"hotfix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
 | `issue_label` | `"hotfix"` | issues this loop picks up |
 | `pr_label` | `"fabrikant-hotfix"` | label of the pull requests this loop opens |
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
