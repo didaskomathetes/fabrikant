@@ -194,6 +194,7 @@ MESSAGES: dict[str, str] = {
     "alerts.alert_route_routes_must_be": "{where}: alert_route routes muss Mapping Kategorie → Loop (Strings) sein",
     "alerts.alert_route_fallback_must_be": "{where}: alert_route fallback muss ein Loop-Name (String) sein",
     "alerts.on_alert_source_must_be": "{where}: on_alert source muss einer von {v2} sein (ist {v3!r})",
+    "alerts.on_alert_no_replay_protection": "{where}: on_alert unterstützt {flag} nicht (jeder Alert würde abgelehnt); bitte entfernen",
     "alerts.on_alert_needs_secret_env": "{where}: on_alert braucht secret_env (Name der Env-Variable mit dem Shared Secret)",
     "alerts.invalid_json": "ungültiges JSON",
     "alerts.cloudwatch_message_is_not_json": "CloudWatch-Message kein JSON",
