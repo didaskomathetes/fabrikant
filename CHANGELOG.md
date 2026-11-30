@@ -29,10 +29,12 @@ All notable changes to fabrikant are documented here. The format follows
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
 
+## [0.2.1] - 2026-11-30
+
 ### Security
 
 - The password inside a URL value such as `FABRIKANT_DB_URL` is masked in run logs, run records, exports and the API.
-  It was shown in clear text when a step printed the variable.
+  It was shown in clear text when a step printed the variable. Records written by 0.2.0 or earlier are not rewritten.
 
 ## [0.2.0] - 2026-11-29
 
@@ -176,6 +178,7 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.1
 [0.2.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.0
 [0.1.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.1.0
