@@ -104,3 +104,20 @@ def test_short_secret_shows_masking_hint(page):
     assert "not masked in logs" in page.inner_text("#cf-secret-hint")
     page.fill("#cf-secret", "long-enough-secret")
     assert page.inner_text("#cf-secret-hint") == ""
+
+
+def test_connection_form_hints(page):
+    """Name rule for new connections; the endpoint hint only for the HTTP LLM driver."""
+    page.click("#settingstoggle")
+    page.wait_for_selector("text=no connections yet")
+    page.click("#connadd")
+    assert "no spaces" in page.inner_text("#cf-name-hint")
+    assert page.is_hidden("#cf-endpoint-hint")  # agent backend
+    page.select_option("#cf-kind", "llm")
+    page.select_option("#cf-driver", "http")
+    assert "/v1/chat/completions" in page.inner_text("#cf-endpoint-hint")
+    assert page.get_attribute("#cf-endpoint", "placeholder").endswith("/v1/chat/completions")
+    other = page.eval_on_selector("#cf-driver", "s => [...s.options].map(o => o.value).find(v => v !== 'http')")
+    page.select_option("#cf-driver", other)
+    assert page.is_hidden("#cf-endpoint-hint")
+    assert page.get_attribute("#cf-endpoint", "placeholder") == ""
