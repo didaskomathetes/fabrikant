@@ -52,8 +52,8 @@ and posts with the reviewer token.
 - **Review-only outcome:** with `max_rounds: 0`, a posted `changes_requested` is a successful run
   with verdict `changes_requested`, not a failure. A review that could not be posted is a failure.
 
-The posting rules exist in `scripts/pr-status.py` (`post-review`) and, partly, in `pr_review`. They
-move into the package as one implementation that both call.
+The posting rules exist in `src/fabrikant/scripts/pr-status.py` (`post-review`; `scripts/pr-status.py`
+is a compat shim) and, partly, in `pr_review`. They are unified into one implementation that both call.
 
 ### 3. Structured results for `agent` steps
 
