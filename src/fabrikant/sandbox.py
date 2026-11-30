@@ -136,7 +136,9 @@ _GIT_QUIET_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # (Exclude pathspecs do not work: on an ignored directory `git add` ends with exit 1.)
 _LIST_CARRY = ("ls-files", "-o", "-z", f"--exclude-per-directory={HARNESS_LOCAL_FILE}", "--")
 _UNSTAGE_CARRY = ("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--")
-_FORCE_ADD = ("-c", "advice.addEmptyPathspec=false", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
+# `git add` prints "Nothing specified, nothing added." for an empty list (the advice flag only
+# mutes the hint, not the message), so the entrypoint skips it when the listing is empty.
+_FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
 
 
 def entrypoint_script(
