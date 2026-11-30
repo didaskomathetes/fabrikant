@@ -41,6 +41,10 @@ All notable changes to fabrikant are documented here. The format follows
 - A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
   Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
   Docker sandbox.
+- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
+  uninstall) or an external database from a Secret with certificate verification; the server's ServiceAccount and the
+  settings of the Kubernetes sandbox runtime (`sandbox.kubernetes.*`, step namespace from
+  `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in #174, #115).
 
 ### Changed
 

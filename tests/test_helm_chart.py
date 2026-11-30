@@ -28,11 +28,18 @@ def _render(*args: str) -> dict[str, dict]:
     return {doc["kind"]: doc for doc in yaml.safe_load_all(result.stdout) if doc}
 
 
-def _server(objects: dict[str, dict]) -> tuple[dict, dict, dict[str, str]]:
-    """Pod spec, server container and its environment."""
+def _render_all(*args: str) -> list[dict]:
+    """Every rendered object (several of a kind possible)."""
+    result = _helm("template", "fabrikant", str(CHART), *args)
+    assert result.returncode == 0, result.stderr
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+def _server(objects: dict[str, dict]) -> tuple[dict, dict, dict]:
+    """Pod spec, server container and its environment (``value``, or ``valueFrom`` for Secret references)."""
     pod = objects["Deployment"]["spec"]["template"]["spec"]
     container = pod["containers"][0]
-    return pod, container, {e["name"]: e["value"] for e in container["env"]}
+    return pod, container, {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
 
 
 def test_app_version_matches_the_package():
@@ -64,6 +71,8 @@ def test_defaults_require_login_and_keep_data(needs_helm):
         "FABRIKANT_HOME": "/data",
         "FABRIKANT_PORT": "8321",
         "HOME": "/data",
+        # Kubernetes execution ADR (#174), decision 10: the chart's PostgreSQL by default.
+        "FABRIKANT_DB_URL": {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "url"}},
     }
     # A Service named `fabrikant` would otherwise inject FABRIKANT_PORT=tcp://...
     assert pod["enableServiceLinks"] is False
@@ -105,6 +114,103 @@ def test_optional_values(needs_helm):
     ],
 )
 def test_unsafe_or_incomplete_values_are_rejected(needs_helm, setting: str, message: str):
+    result = _helm("template", "fabrikant", str(CHART), "--set", setting)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+# ── database (Kubernetes execution ADR, #174, decision 10) ──
+def _of_kind(objects: list[dict], kind: str) -> dict[str, dict]:
+    return {o["metadata"]["name"]: o for o in objects if o["kind"] == kind}
+
+
+@needs_helm
+def test_postgresql_by_default_keeps_password_and_volume():
+    objects = _render_all()
+    secret = _of_kind(objects, "Secret")["fabrikant-postgresql"]
+    assert secret["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}  # survives uninstall
+    password = secret["stringData"]["password"]
+    assert len(password) == 32 and password.isalnum()
+    url = "postgresql+psycopg://fabrikant:" + password + "@fabrikant-postgresql:5432/fabrikant"
+    assert secret["stringData"]["url"] == url
+    sts = _of_kind(objects, "StatefulSet")["fabrikant-postgresql"]["spec"]
+    assert sts["persistentVolumeClaimRetentionPolicy"] == {"whenDeleted": "Retain", "whenScaled": "Retain"}
+    pod = sts["template"]["spec"]
+    [container] = pod["containers"]
+    assert container["image"].startswith("postgres:") and "@sha256:" in container["image"]
+    assert pod["automountServiceAccountToken"] is False and pod["securityContext"]["runAsNonRoot"] is True
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    assert env["POSTGRES_PASSWORD"] == {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "password"}}
+
+
+@needs_helm
+def test_database_pod_is_not_selected_by_the_server():
+    objects = _render_all()
+    server_selector = _of_kind(objects, "Deployment")["fabrikant"]["spec"]["selector"]["matchLabels"]
+    db_labels = _of_kind(objects, "StatefulSet")["fabrikant-postgresql"]["spec"]["template"]["metadata"]["labels"]
+    assert not server_selector.items() <= db_labels.items()
+    server_service = _of_kind(objects, "Service")["fabrikant"]["spec"]["selector"]
+    assert not server_service.items() <= db_labels.items()
+
+
+@needs_helm
+@pytest.mark.parametrize(("ca", "root"), [("", "system"), ("db-ca", "/etc/fabrikant/db-ca/ca.crt")])
+def test_external_database_is_verified(ca: str, root: str):
+    objects = _render("--set", f"postgresql.enabled=false,database.existingSecret=db,database.tls.caSecret={ca}")
+    assert "StatefulSet" not in objects
+    pod, container, env = _server(objects)
+    assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "url"}}
+    assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == root
+    mounted = {m["name"] for m in container["volumeMounts"]}
+    assert ("db-ca" in mounted) is bool(ca)
+
+
+# ── Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR, #174) ──
+K8S = "sandbox.kubernetes.enabled=true,sandbox.kubernetes.namespace=steps,sandbox.kubernetes.image=agent@sha256:1"
+
+
+@needs_helm
+def test_server_token_only_with_the_kubernetes_runtime():
+    pod, _, env = _server(_render())
+    assert pod["automountServiceAccountToken"] is False and pod["serviceAccountName"] == "fabrikant"
+    assert "FABRIKANT_SANDBOX_RUNTIME" not in env
+    objects = _render("--set", K8S)
+    pod, _, env = _server(objects)
+    assert pod["automountServiceAccountToken"] is True
+    assert objects["ServiceAccount"]["automountServiceAccountToken"] is False  # only this pod mounts it
+    assert env["FABRIKANT_SANDBOX"] == "1" and env["FABRIKANT_SANDBOX_RUNTIME"] == "kubernetes"
+    assert env["FABRIKANT_SANDBOX_IMAGE"] == "agent@sha256:1" and env["FABRIKANT_K8S_NAMESPACE"] == "steps"
+    assert env["FABRIKANT_K8S_NETWORK_ISOLATION"] == "required"
+    assert env["FABRIKANT_K8S_PROXY_URL"] == "http://steps-fabrikant-steps-egress-proxy.steps.svc:8888"
+    assert env["FABRIKANT_K8S_GATE_IMAGE"] == container_image(objects)
+
+
+def container_image(objects: dict[str, dict]) -> str:
+    return _server(objects)[1]["image"]
+
+
+@needs_helm
+def test_kubernetes_runtime_without_isolation_sets_no_proxy():
+    _, _, env = _server(_render("--set", K8S + ",sandbox.kubernetes.networkIsolation=off"))
+    assert env["FABRIKANT_K8S_NETWORK_ISOLATION"] == "off"
+    assert "FABRIKANT_K8S_PROXY_URL" not in env and "FABRIKANT_K8S_GATE_IMAGE" not in env
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        ("sandbox.kubernetes.enabled=true,sandbox.kubernetes.image=a", "sandbox.kubernetes.namespace is required"),
+        ("sandbox.kubernetes.enabled=true,sandbox.kubernetes.namespace=s", "sandbox.kubernetes.image is required"),
+        (K8S + ",env.FABRIKANT_K8S_NAMESPACE=x", "set by the chart"),
+        ("env.FABRIKANT_DB_URL=x", "set by the chart"),
+        ("postgresql.enabled=false", "needs database.existingSecret"),
+        ("postgresql.image=postgres:17", "postgresql/image"),
+        (K8S + ",sandbox.kubernetes.networkIsolation=maybe", "networkIsolation"),
+    ],
+)
+def test_incomplete_database_or_runtime_values_are_rejected(setting: str, message: str):
     result = _helm("template", "fabrikant", str(CHART), "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
