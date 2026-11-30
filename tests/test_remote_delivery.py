@@ -82,7 +82,7 @@ def test_agentctl_put_appends_and_poll_reports(tmp_path):
     for chunk in (b"hello ", b"world"):
         encoded = base64.b64encode(chunk)
         assert _ctl(paths, "put", "inbox/f", str(len(encoded)), stdin=encoded + b"ignored")[0] == 0
-    assert base64.b64decode(_ctl(paths, "get", "inbox/f")[1]) == b"hello world"
+    assert base64.b64decode(_ctl(paths, "get", "inbox/f", "0", "100")[1]) == b"hello world"
     assert _ctl(paths, "has", "inbox/f")[0] == 0 and _ctl(paths, "has", "inbox/g")[0] == 1
     assert _ctl(paths, "touch", "sandbox/s-1/ready")[0] == 0
 
@@ -98,10 +98,10 @@ def test_agentctl_put_appends_and_poll_reports(tmp_path):
     "argv",
     [
         ["touch", "../escape"],
-        ["get", "/etc/passwd"],
+        ["get", "/etc/passwd", "0", "10"],
         ["put", "f", "8"],
         ["put", "f", "many"],
-        ["get", "missing"],
+        ["get", "missing", "0", "10"],
         ["unknown"],
         [],
     ],

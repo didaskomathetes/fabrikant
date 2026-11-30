@@ -80,7 +80,13 @@ class AgentChannel(PodChannel):
         return self.run([*agentctl.COMMAND, "has", relpath]).code == 0
 
     def get(self, relpath: str) -> bytes:
-        return base64.b64decode(self._agentctl("get", relpath))
+        """A whole file, fetched in chunks: the client's time for one exec grows quadratically with its size."""
+        data = bytearray()
+        while True:
+            chunk = base64.b64decode(self._agentctl("get", relpath, str(len(data)), str(CHUNK_BYTES)))
+            data += chunk
+            if len(chunk) < CHUNK_BYTES:
+                return bytes(data)
 
     def poll(self, after: int) -> Poll:
         raw = self._agentctl("poll", str(after))

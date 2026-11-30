@@ -465,6 +465,22 @@ def test_broker_does_not_restart_a_running_command(tmp_path):
     assert len(cluster.scripts) == 1, "only the check for the start marker, nothing is uploaded again"
 
 
+def test_large_files_are_fetched_in_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr(transfer, "CHUNK_BYTES", 4)
+    (tmp_path / "io").mkdir()
+    (tmp_path / "io" / "big").write_bytes(b"0123456789")
+    (tmp_path / "io" / "exact").write_bytes(b"01234567")
+    cluster = FakeCluster(tmp_path)
+    cluster.jobs["j"] = {"io": tmp_path / "io"}
+    calls: list = []
+    original = cluster.exec
+    cluster.exec = lambda *a, **k: calls.append(a[2][-3]) or original(*a, **k)  # type: ignore[method-assign]
+    channel = transfer.AgentChannel(cluster, "j-pod", "worker")
+    assert channel.get("big") == b"0123456789" and len(calls) == 3
+    assert channel.get("exact") == b"01234567"
+    cluster.jobs.clear()
+
+
 def test_positional_writes_can_be_repeated(tmp_path):
     cluster = FakeCluster(tmp_path)
     (tmp_path / "io").mkdir()

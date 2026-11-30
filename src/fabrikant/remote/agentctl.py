@@ -8,7 +8,7 @@ credentials nor a route to the server. All binary content travels as base64 text
 - ``touch PATH``       create a marker
 - ``remove PATH``      delete a file (before it is written again)
 - ``poll AFTER``       JSON: result parts above AFTER, completion marker, pending sandbox commands
-- ``get PATH``         base64 content of a file
+- ``get PATH OFFSET LENGTH``  base64 of up to LENGTH bytes of a file from OFFSET
 - ``has PATH``         exit 0 if PATH exists, else 1
 
 The server polls through these commands, so they must start quickly: :data:`COMMAND` imports this
@@ -87,8 +87,10 @@ def run(argv: list[str], paths: IoPaths, stdin: BinaryIO, stdout: TextIO) -> int
                 paths.resolve(relpath).unlink(missing_ok=True)
             case ["poll", after]:
                 stdout.write(_poll(paths, int(after)))
-            case ["get", relpath]:
-                stdout.write(base64.b64encode(paths.resolve(relpath).read_bytes()).decode())
+            case ["get", relpath, offset, length]:
+                with paths.resolve(relpath).open("rb") as f:
+                    f.seek(int(offset))
+                    stdout.write(base64.b64encode(f.read(int(length))).decode())
             case ["has", relpath]:
                 return 0 if paths.resolve(relpath).exists() else 1
             case _:
