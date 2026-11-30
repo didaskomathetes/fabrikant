@@ -2,7 +2,7 @@
 
 The port (:class:`RunLauncher`) separates the core's scheduling policy
 (``engine.py``) from the execution substrate. Today: :class:`InProcessLauncher`
-(worker pool + daemon threads) and Kubernetes Jobs (:mod:`fabrikant.k8s`, ADR 0072). Further
+(worker pool + daemon threads) and Kubernetes Jobs (:mod:`fabrikant.k8s`, ADR 0073). Further
 substrates register in :mod:`fabrikant.launcher.registry` without changing the core.
 """
 

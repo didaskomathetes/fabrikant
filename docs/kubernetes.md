@@ -1,7 +1,7 @@
 # Kubernetes runner (experimental)
 
 With `FABRIKANT_LAUNCHER=k8s` every run executes as a Kubernetes Job instead of inside the server
-([ADR 0072](adr/0072-remote-run-execution-kubernetes.md), status Proposed). Install the cluster side with the
+([ADR 0073](adr/0073-remote-run-execution-kubernetes.md), status Proposed). Install the cluster side with the
 [Helm chart](../deploy/helm/fabrikant/README.md#runner); the server may run in the cluster or outside it.
 
 ## How a run executes

@@ -226,7 +226,7 @@ class SessionLog:
             return
         self._exec("UPDATE sessions SET status=? WHERE session_id=?", (status, self.session_id))
 
-    # -- entries recorded elsewhere (remote runs, ADR 0072): sequence and time are the producer's
+    # -- entries recorded elsewhere (remote runs, ADR 0073): sequence and time are the producer's
     def ensure_session(self) -> None:
         """Create the session row without an event (JSON store; the SQL store has the run record)."""
         if self._sql(lambda log: None):

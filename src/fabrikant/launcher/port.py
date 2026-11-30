@@ -1,7 +1,7 @@
 """Run launcher port (ports & adapters / hexagonal).
 
 The port is the contract defined by the core (``engine.py``) for the
-**execution substrate**. It has two sides (ADR 0072):
+**execution substrate**. It has two sides (ADR 0073):
 
 - *server-side work* (``submit``/``submit_priority``): zero-argument callables that claim a run
   slot, supervise one run and release the slot. They never leave the server process.

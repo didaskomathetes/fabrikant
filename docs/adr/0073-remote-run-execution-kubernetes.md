@@ -1,6 +1,6 @@
-# ADR 0072: Remote run execution — serializable run request, result delivery, Kubernetes runner
+# ADR 0073: Remote run execution — serializable run request, result delivery, Kubernetes runner
 
-**Status:** Proposed (2026-11-29; amended 2026-11-30: branches in the run input)
+**Status:** Proposed (2026-11-29; amended 2026-11-30: branches in the run input; renumbered from 0072)
 **Related:** issue #115 (epic #114), ADR 0057 (run launcher), ADR 0051 (egress), ADR 0054 (sandbox), ADR 0050 (agent env), ADR 0034 (run store), ADR 0036 (retry)
 
 ## Context

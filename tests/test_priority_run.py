@@ -48,7 +48,7 @@ def _wait_status(rid: str, status: str) -> dict:
     return rec
 
 
-# `run_loop` receives every field of the run request (ADR 0072); these are the ones a priority run leaves unset.
+# `run_loop` receives every field of the run request (ADR 0073); these are the ones a priority run leaves unset.
 _REQUEST_DEFAULTS = {"resume_id": None, "attempt": 0, "retry_of": "", "chain_key": "", "replay_of": ""}
 
 

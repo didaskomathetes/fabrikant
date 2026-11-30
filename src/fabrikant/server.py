@@ -1351,7 +1351,7 @@ def _exit_on_signals() -> None:
 
 
 def _take_over_remote_runs() -> None:
-    """Supervise again what still executes on a remote substrate (ADR 0072). Best effort."""
+    """Supervise again what still executes on a remote substrate (ADR 0073). Best effort."""
     try:
         for run_id in sorted(recover_runs()):
             print(t("server.remote_run_taken_over", run_id=run_id))

@@ -13,7 +13,7 @@ All notable changes to fabrikant are documented here. The format follows
 - A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
   Standard, persistent volume, login required, optional ingress). Without the runner, runs execute inside the server
   pod, without the Docker sandbox.
-- Experimental [Kubernetes runner](docs/kubernetes.md) (`FABRIKANT_LAUNCHER=k8s`, extra `fabrikant[k8s]`, ADR 0072):
+- Experimental [Kubernetes runner](docs/kubernetes.md) (`FABRIKANT_LAUNCHER=k8s`, extra `fabrikant[k8s]`, ADR 0073):
   one Job per run, sandboxed commands in separate pods, default-deny network policies with an egress proxy, results
   imported while the run executes, for a server inside or outside the cluster.
 - `fabrikant runs cancel <id>` and `POST /api/run/<id>/cancel` cancel a remote run.

@@ -88,7 +88,7 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# Kubernetes runner: one Job per run, sandboxed commands in separate pods (ADR 0072).
+# Kubernetes runner: one Job per run, sandboxed commands in separate pods (ADR 0073).
 runner:
   enabled: false
   # Namespace of run, sandbox and proxy pods; it must exist. Empty: the release namespace. A dedicated

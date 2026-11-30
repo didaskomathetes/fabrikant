@@ -1,4 +1,4 @@
-"""What goes into a remote run and what it publishes: input archive, code result, scrubbing, relay (ADR 0072)."""
+"""What goes into a remote run and what it publishes: input archive, code result, scrubbing, relay (ADR 0073)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Kubernetes runner pieces: settings, manifests, network check, proxy config, client adapter, wiring (ADR 0072)."""
+"""Kubernetes runner pieces: settings, manifests, network check, proxy config, client adapter, wiring (ADR 0073)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Branches a remote run needs from ``origin``, as far as they are known when it starts (ADR 0072)."""
+"""Branches a remote run needs from ``origin``, as far as they are known when it starts (ADR 0073)."""
 
 from __future__ import annotations
 

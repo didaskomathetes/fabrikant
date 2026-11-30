@@ -1,4 +1,4 @@
-"""Result delivery port, local-directory adapter, and the commands the server runs in the run pod (ADR 0072)."""
+"""Result delivery port, local-directory adapter, and the commands the server runs in the run pod (ADR 0073)."""
 
 from __future__ import annotations
 

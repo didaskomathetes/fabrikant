@@ -28,7 +28,7 @@ Current documentation for the fabrikant framework. Architecture decisions are in
 | [development.md](development.md) | Dev setup, tests, lint gate. |
 | [backends.md](backends.md) | Agent backends (`opencode`, `claude_code`, `codex`, `copilot`): interface, transports, models, permissions, auth, sandbox/egress layers. |
 | [ci.md](ci.md) | GitHub CI workflow (`test`, `postgres`, `sandbox`, `browser`, `package` jobs; `release.yml` for tags), secrets handling, artifact-leak rules. |
-| [kubernetes.md](kubernetes.md) | Kubernetes runner: one Job per run, sandbox pods, network isolation, limitations (ADR 0072). |
+| [kubernetes.md](kubernetes.md) | Kubernetes runner: one Job per run, sandbox pods, network isolation, limitations (ADR 0073). |
 | [../deploy/helm/fabrikant/](../deploy/helm/fabrikant/README.md) | Helm chart: server, runner and egress proxy. |
 | [plugins.md](plugins.md) | Installing fabrikant (pip/Docker), `fabrikant init`, writing step plugins (ADR 0069). |
 | [releasing.md](releasing.md) | Release process: tag-driven PyPI + GHCR publish (ADR 0069). |

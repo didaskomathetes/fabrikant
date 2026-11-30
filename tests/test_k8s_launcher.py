@@ -1,4 +1,4 @@
-"""Runs on the Kubernetes launcher, end to end against a fake cluster whose pods are real processes (ADR 0072)."""
+"""Runs on the Kubernetes launcher, end to end against a fake cluster whose pods are real processes (ADR 0073)."""
 
 from __future__ import annotations
 

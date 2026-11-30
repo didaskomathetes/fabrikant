@@ -515,7 +515,7 @@ def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
     Single node: runs live in the server process, so a 'running' record before the start is dead —
-    except runs that still execute on a remote substrate (ADR 0072). If the substrate cannot be
+    except runs that still execute on a remote substrate (ADR 0073). If the substrate cannot be
     asked, nothing is reaped (the dead-man's switch ends such records later). `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).

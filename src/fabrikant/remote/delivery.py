@@ -1,4 +1,4 @@
-"""Result delivery port: how a remote run's results reach the server (ADR 0072).
+"""Result delivery port: how a remote run's results reach the server (ADR 0073).
 
 A run publishes numbered, immutable parts and, last, a completion marker. The server fetches the
 parts after the last number it has seen. Fetching the same part twice is harmless, because every

@@ -1,4 +1,4 @@
-"""Import of delivered results into the run store: idempotent, and the pod's content is untrusted (ADR 0072)."""
+"""Import of delivered results into the run store: idempotent, and the pod's content is untrusted (ADR 0073)."""
 
 from __future__ import annotations
 

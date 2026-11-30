@@ -233,7 +233,7 @@ def render_proxy_config(
     from `_filter_pattern` would match no host, everything would be blocked. `Allow`
     restricts the *clients* to the pinned bridge subnets.
 
-    On Kubernetes (ADR 0072) there are no pinned subnets and the log goes to stdout:
+    On Kubernetes (ADR 0073) there are no pinned subnets and the log goes to stdout:
     ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there)."""
     subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [

@@ -1,4 +1,4 @@
-"""Remote run execution, independent of the substrate (ADR 0072).
+"""Remote run execution, independent of the substrate (ADR 0073).
 
 - :mod:`.delivery`: result delivery port and its local-directory adapter.
 - :mod:`.runinput`: what a remote run needs (spec, files, repository), packed on the server.

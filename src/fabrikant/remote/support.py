@@ -1,4 +1,4 @@
-"""What a remote run cannot do yet: refused before dispatch instead of failing half-way (ADR 0072)."""
+"""What a remote run cannot do yet: refused before dispatch instead of failing half-way (ADR 0073)."""
 
 from __future__ import annotations
 

@@ -293,7 +293,7 @@ def _persist_vars(record: dict, ctx: dict) -> None:
 
 @dataclass(frozen=True)
 class RunHooks:
-    """How a substrate changes a run (ADR 0072).
+    """How a substrate changes a run (ADR 0073).
 
     ``book_end=False``: retry chain and alerts are not booked here, because whoever dispatched the run
     does it (:func:`book_run_end`). ``before_cleanup`` is called with the run's workdir before a
@@ -1175,7 +1175,7 @@ def check_launcher() -> None:
 
 
 def execute_run(request: RunRequest) -> dict:
-    """Execute a run on the configured substrate and block until it has ended (ADR 0072)."""
+    """Execute a run on the configured substrate and block until it has ended (ADR 0073)."""
     return _get_launcher().execute(request)
 
 

@@ -113,7 +113,7 @@ fabrikant project add /data/repos/<repo>
 ## Runner
 
 With `runner.enabled=true` every run is a Kubernetes Job and agents and `sandboxed: true` steps run in pods of their
-own ([how it works and what it cannot do yet](../../../docs/kubernetes.md), ADR 0072). It is experimental.
+own ([how it works and what it cannot do yet](../../../docs/kubernetes.md), ADR 0073). It is experimental.
 
 Requirements:
 

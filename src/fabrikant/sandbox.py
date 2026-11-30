@@ -78,7 +78,7 @@ WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 RUNTIME_VAR = "FABRIKANT_SANDBOX_RUNTIME"
 DOCKER_RUNTIME = "docker"
-RELAY_RUNTIME = "relay"  # inside a remote run pod: the server runs the command in a separate pod (ADR 0072)
+RELAY_RUNTIME = "relay"  # inside a remote run pod: the server runs the command in a separate pod (ADR 0073)
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 

@@ -1,4 +1,4 @@
-"""Sandboxed commands of a remote run, executed by the server in a separate pod (ADR 0072).
+"""Sandboxed commands of a remote run, executed by the server in a separate pod (ADR 0073).
 
 The run pod has no Kubernetes credentials, so it cannot create pods. Instead of ``docker run``, the
 sandbox starts the small client :mod:`fabrikant.remote.relay_client`, which behaves like the

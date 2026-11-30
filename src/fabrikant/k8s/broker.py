@@ -1,4 +1,4 @@
-"""The server's side of sandboxed commands: one pod per request of the run pod (ADR 0072).
+"""The server's side of sandboxed commands: one pod per request of the run pod (ADR 0073).
 
 The sandbox pod has no credentials and no route to the run pod; the server carries the request
 (command, environment, worktree bundle, stdin) there and the output and result bundle back.

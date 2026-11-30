@@ -132,7 +132,7 @@ class OneShotCliBackend:
 
     # ------------------------------------------------------------- Mechanik
     def _cli_available(self) -> bool:
-        # In a remote run pod the CLI is part of the sandbox pod's image, not of this one (ADR 0072).
+        # In a remote run pod the CLI is part of the sandbox pod's image, not of this one (ADR 0073).
         return sandbox.relay_active() or shutil.which(self._cli()) is not None
 
     def health(self) -> bool:

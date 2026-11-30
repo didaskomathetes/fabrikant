@@ -1,4 +1,4 @@
-"""Serializable run request: everything a substrate needs to execute one run (ADR 0072)."""
+"""Serializable run request: everything a substrate needs to execute one run (ADR 0073)."""
 
 from __future__ import annotations
 
