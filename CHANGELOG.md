@@ -10,6 +10,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
+- Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
+  `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 
 ### Changed
