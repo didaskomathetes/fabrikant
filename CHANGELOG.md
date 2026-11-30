@@ -21,6 +21,7 @@ All notable changes to fabrikant are documented here. The format follows
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
   the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+- Contributing: CI fails a pull request that removes or newly requires a public name without `!` in its title.
 
 ### Fixed
 
