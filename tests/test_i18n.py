@@ -13,6 +13,7 @@ import re
 import pytest
 
 from fabrikant import config
+from fabrikant.messages import de, en
 
 WEB_DIR = config.WEB_DIR
 I18N_DIR = WEB_DIR / "i18n"
@@ -160,3 +161,28 @@ def test_document_language_matches_the_static_fallback_text():
     pairs = re.findall(r'data-i18n="([^"]+)"[^>]*>([^<]+)<', src)
     assert pairs
     assert [k for k, text in pairs if catalog.get(k) != html.unescape(text).strip()] == []
+
+
+def _code_spans(text: str) -> list[str]:
+    """Backticked commands of a message; `<…>`, `[…]` and `{…}` arguments (translatable) normalised."""
+    return sorted(re.sub(r"<[^>]*>|\[[^\]]*\]|\{[^}]*\}", "_", span) for span in re.findall(r"`([^`\n]+)`", text))
+
+
+def _catalog_pairs() -> list[tuple[str, str, str]]:
+    web = {lang: json.loads((WEB_DIR / "i18n" / f"{lang}.json").read_text(encoding="utf-8")) for lang in LANGS}
+    return [
+        (key, catalog["en"][key], catalog["de"][key])
+        for catalog in ({"en": en.MESSAGES, "de": de.MESSAGES}, web)
+        for key in catalog["en"]
+    ]
+
+
+def test_commands_are_not_translated():
+    differing = {key for key, english, german in _catalog_pairs() if _code_spans(english) != _code_spans(german)}
+    assert not differing
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_chat_input_sample_uses_the_canonical_command(lang):
+    catalog = json.loads((WEB_DIR / "i18n" / f"{lang}.json").read_text(encoding="utf-8"))
+    assert " run my-app lint " in catalog["chat.inputPlaceholder"]

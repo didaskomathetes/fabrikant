@@ -16,6 +16,7 @@ params:
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
   base: main  # base branch of the pull request
   branch_prefix: fabrikant/auto  # work branch is <prefix>/<issue number>
+  title_prefix: fabrikant  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
   issue_label: ready for development  # issues with this label are picked up
   pr_label: fabrikant-develop  # develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
@@ -70,7 +71,7 @@ loop:
       type: git
       commit:
         add: "{commit_add}"
-        message: "fabrikant: {issue_title} (Issue #{issue_number}, auto)"
+        message: "{title_prefix}: {issue_title} (Issue #{issue_number}, auto)"
       push: true
     - name: pr
       type: pr
@@ -78,7 +79,7 @@ loop:
       base: "{base}"
       head: "{branch_prefix}/{issue_number}"
       labels: ["{pr_label}"]
-      title: "fabrikant: {issue_title} (auto)"
+      title: "{title_prefix}: {issue_title} (auto)"
       # `Closes #N`: GitHub closes the issue on merge (ADR 0013). Without issue_number,
       # no valid closing keyword is produced.
       body: |

@@ -38,6 +38,7 @@ RESERVED_VARS = frozenset(
         "issue_number",
         "issue_title",
         "issue_body",
+        "issue_commit_type",
         "labels",
         "pr_number",
         "pr_title",

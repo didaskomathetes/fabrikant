@@ -29,6 +29,12 @@ Pull requests are squash-merged, so the PR title becomes the commit on `main`.
 | `revert:` | undoes an earlier commit | as the undone change |
 | `!` before the colon, or a `BREAKING CHANGE:` footer | incompatible change | major; minor while the version is 0.x |
 
+CI checks for some breaking changes (the `breaking-change` job). `docs/public-contract.json` lists the names users
+depend on: CLI commands and arguments, MCP tools, template parameters, environment and runtime variables and the spec format. After
+changing one, run `uv run python scripts/contract.py`. A removed or newly required name, or a value no longer
+accepted, needs the `!`. So does an incompatible signature in the plugin API `fabrikant.sdk`, which the job compares
+with [Griffe](https://mkdocstrings.github.io/griffe/). The job does not see changes in behaviour behind an unchanged name: mark those yourself.
+
 Versions are still set by hand ([releasing](docs/releasing.md)); the subjects prepare automatic versioning.
 
 By contributing you agree that your contribution is licensed under the Apache License 2.0 ([LICENSE](LICENSE)).

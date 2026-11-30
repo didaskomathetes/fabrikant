@@ -1071,7 +1071,7 @@ def test_attempt_vars_issue_uses_repo_from_key(monkeypatch):
     monkeypatch.setattr(retry_chains, "_gh_get", fake_get)
     vars, api_error = _attempt_vars("issue:org/other#42")
     assert api_error is False
-    assert vars == {"issue_number": 42, "issue_title": "t", "issue_body": "b"}
+    assert vars == {"issue_number": 42, "issue_title": "t", "issue_body": "b", "issue_commit_type": "chore"}
     assert seen == [("org/other", "issue", "42")]
 
 
