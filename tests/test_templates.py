@@ -297,3 +297,12 @@ def test_bundled_templates_run_repo_code_sandboxed_without_identity(path):
         if "fix_checks" in step:
             assert step.get("fix_checks_sandboxed") is True, step["name"]
         assert step["type"] != "verify", "check the verify steps' checks for repo code, then extend this test"
+
+
+@pytest.mark.parametrize("template", ["develop", "docs", "dogfood", "hotfix"])
+def test_work_branch_starts_at_the_pull_request_base(template):
+    """Issue #144: the branch a template opens a PR from starts at the branch the PR targets."""
+    loop = yaml.safe_load((config.PACKAGE_DIR / "templates" / f"{template}.loop.yaml").read_text())["loop"]
+    steps = {step["name"]: step for step in loop["steps"]}
+
+    assert steps["prepare"]["base"] == steps["pr"]["base"] == "{base}"

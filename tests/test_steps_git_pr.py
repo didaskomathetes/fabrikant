@@ -544,3 +544,56 @@ def test_step_pr_rejects_invalid_head(tmp_path, monkeypatch):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "t")
     with pytest.raises(ValueError):
         pr._step_pr(_ctx(tmp_path), {"repo": "o/r", "head": "bad branch"})
+
+
+# ---------------------------------------------------------------- _step_git: base (issue #144)
+def _sh(repo, *args) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo_with_release(tmp_path):
+    """``origin/release/1.0`` at c1; main (and the checkout) one commit ahead of it."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "push", "-q", "origin", "HEAD:refs/heads/release/1.0")
+    (repo / "unreleased.txt").write_text("u")
+    _sh(repo, "add", ".")
+    _sh(repo, "commit", "-q", "-m", "unreleased")
+    _sh(repo, "push", "-q", "origin", "main")
+    return repo
+
+
+def test_new_branch_starts_at_base_not_head(tmp_path):
+    repo = _repo_with_release(tmp_path)
+    # the local tracking ref is stale or missing: the step fetches the base itself
+    _sh(repo, "update-ref", "-d", "refs/remotes/origin/release/1.0")
+
+    res = git._step_git({**_ctx(repo), "line": "1.0"}, {"branch": "fix/7", "base": "release/{line}"})
+
+    assert res["summary"] == "branch fix/7"
+    assert _sh(repo, "log", "--format=%s") == "c1"
+    # no upstream: a bare `git push` must never target the base branch
+    assert _sh(repo, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/7") == ""
+
+
+def test_existing_branch_keeps_its_commits(tmp_path):
+    repo = _repo_with_release(tmp_path)
+    _sh(repo, "branch", "fix/7")  # e.g. left by an earlier run of the same issue
+
+    git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/1.0"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "unreleased"
+
+
+def test_missing_base_branch_fails(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    with pytest.raises(RuntimeError, match="git fetch"):
+        git._step_git(_ctx(repo), {"branch": "fix/7", "base": "release/9.9"})
+    assert _sh(repo, "branch", "--list", "fix/7") == ""
+
+
+def test_invalid_base_name_is_rejected(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    with pytest.raises(ValueError):
+        git._step_git(_ctx(repo), {"branch": "fix/7", "base": "{unset}"})

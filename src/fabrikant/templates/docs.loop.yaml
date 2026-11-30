@@ -31,6 +31,7 @@ loop:
     - name: prepare
       type: git
       branch: "{branch_prefix}/{issue_number}"
+      base: "{base}"  # a new work branch starts where the pull request goes
     - name: write
       type: agent
       backend: "{builder_backend}"

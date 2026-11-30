@@ -16,7 +16,7 @@ params:
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
   base: main  # base branch of the pull request
   branch_prefix: fabrikant/auto  # work branch is <prefix>/<issue number>
-  title_prefix: fabrikant  # starts the PR title and commit subject, e.g. "feat" for Conventional Commits
+  title_prefix: fabrikant  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
   issue_label: ready for development  # issues with this label are picked up
   pr_label: fabrikant-develop  # develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
@@ -47,6 +47,7 @@ loop:
     - name: prepare
       type: git
       branch: "{branch_prefix}/{issue_number}"
+      base: "{base}"  # a new work branch starts where the pull request goes
     - name: changes
       type: agent
       backend: "{builder_backend}"

@@ -35,7 +35,7 @@ header {
 #llmselect {
   background: var(--panel2); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 8px; font-family: var(--mono); font-size: 12px;
-  cursor: pointer; max-width: 220px;
+  cursor: pointer; max-width: 260px;
 }
 #llmselect:focus { outline: none; border-color: var(--acc); }
 #llmselect:disabled { opacity: .5; cursor: not-allowed; }
@@ -582,6 +582,7 @@ a { color: var(--run); }
   border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-family: var(--mono); }
 .connform .connbuttons { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
 .connform .connerror { color: var(--err); }
+.connform .connnote { color: var(--dim); font-size: 0.85em; margin-top: -4px; }
 .connform .connhint { color: var(--warn); font-size: 0.85em; }
 .connform label.inline { display: flex; gap: 6px; align-items: center; }
 
