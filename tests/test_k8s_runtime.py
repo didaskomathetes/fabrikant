@@ -33,6 +33,8 @@ from urllib3.exceptions import MaxRetryError  # noqa: E402
 from websocket import ABNF  # noqa: E402
 
 from fabrikant import sandbox  # noqa: E402
+from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
+from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, session_label  # noqa: E402
@@ -263,6 +265,20 @@ def test_runtime_without_namespace_is_a_sandbox_error(monkeypatch):
     monkeypatch.delenv("FABRIKANT_K8S_NAMESPACE", raising=False)
     with pytest.raises(sandbox.SandboxError, match="FABRIKANT_K8S_NAMESPACE"):
         runtime.KubernetesRuntime()
+
+
+@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, CopilotBackend])
+def test_agent_cli_is_not_required_on_the_server(monkeypatch, backend_cls):
+    """The CLI runs in the pod: a server image without agent CLIs passes the health gate (first k3d run:
+    every agent step failed with "CLI 'claude' not in PATH")."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "kubernetes")
+    monkeypatch.setattr("shutil.which", lambda *a, **kw: None)
+    assert runtime.KubernetesRuntime().has_program("claude") is None
+    be = backend_cls()
+    assert be.health() is True and be.diagnose() is None
 
 
 def test_stop_sweep_and_diagnose_never_raise(monkeypatch):

@@ -110,6 +110,10 @@ class KubernetesRuntime:
             return t("k8s.runtime.unreachable", namespace=self.settings.namespace, error=e)
         return None
 
+    def has_program(self, program: str) -> None:
+        """Programs come from the execution image; the server's own ``PATH`` and image say nothing about them."""
+        return None
+
     def _delete(self, selector: str) -> int:
         """Best effort: a cluster error is logged, never raised (stop and sweep must not fail a step)."""
         try:
