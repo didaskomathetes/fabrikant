@@ -75,6 +75,14 @@ def test_corrupt_ref_is_not_a_missing_one(tmp_path, ref, content):
         git._step_git(_ctx(repo), {"branch": "work"})
 
 
+def test_config_warning_does_not_make_a_missing_ref_a_failure(tmp_path):
+    repo = _make_repo(tmp_path)
+    with (repo / ".git" / "config").open("a") as config_file:
+        config_file.write("[core]\n\tfsync = bogus\n")
+
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
 def test_step_git_noop(tmp_path):
     res = git._step_git(_ctx(tmp_path), {})
     assert res["ok"] is True

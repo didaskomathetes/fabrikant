@@ -37,8 +37,8 @@ STAGE_ALL = ":/"
 
 # git subcommands with network access: retry on transient errors (netretry).
 _NET_SUBCOMMANDS = frozenset({"fetch", "push", "pull"})
-# What git (in the C locale) says about a corrupt ref it skips: "broken ref", "dangling symref".
-_IGNORED_REF_WARNING = "warning: ignoring "
+# What git (in the C locale) says about a corrupt ref it skips. Other "ignoring …" warnings are about config.
+_CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dangling symref ")
 
 
 def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -66,7 +66,7 @@ def _ref_exists(base: Path, ref: str) -> bool:
     A corrupt ref also exits 1, with a warning: that is a failure too, or a new branch would silently replace it."""
     args = ("rev-parse", "--verify", "--quiet", ref)
     p = _run_git(base, args, env={**os.environ, "LC_ALL": "C"})  # the warning is matched by its text
-    if p.returncode not in (0, 1) or (p.returncode == 1 and _IGNORED_REF_WARNING in p.stderr):
+    if p.returncode not in (0, 1) or (p.returncode == 1 and any(w in p.stderr for w in _CORRUPT_REF_WARNINGS)):
         raise _git_error(args, p)
     return p.returncode == 0
 
