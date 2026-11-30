@@ -40,6 +40,9 @@ import uuid
 from .. import procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
+from ..execution.exchange import ExchangeExecution
+from ..execution.port import ExecutionRequest
+from ..execution.registry import create_runtime, runtime_for
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -151,23 +154,25 @@ class OneShotCliBackend:
         if s["proc"] is not None:
             raise RuntimeError(t("backends._oneshot.one_shot_backend_exactly_one", v1=self.name))
         kwargs: dict = dict(
-            cwd=directory,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group — cancel() can kill the group
         )
         env = build_agent_env({**(self._env() or {}), **self.extra_env})
-        cmd = self._build_cmd()
-        if sandbox.sandbox_enabled():
-            # ADR 0054: agent command in the hardened container; worktree state goes in via git bundle,
-            # result comes back in poll() (no mount of the worktree).
-            cfg = sandbox.SandboxConfig.from_env()
-            s["sandbox"] = sandbox.prepare_exchange(session_id, directory)
-            cmd = sandbox.render_docker_cmd(cfg, session_id, cmd, s["sandbox"], env)
-        kwargs["env"] = sandbox.docker_cli_env(env) if sandbox.sandbox_enabled() else env
+        # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
+        # hardened container or pod; the worktree state goes in via git bundle and the result comes back
+        # in poll() (no mount of the worktree).
+        runtime = runtime_for(sandbox.sandbox_enabled())
+        request = ExecutionRequest(session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env)
+        execution = runtime.start(request)
+        if isinstance(execution, ExchangeExecution):
+            s["sandbox"] = execution.exchange
+            s["sandbox_root"] = execution.top  # the worktree root the result is applied to
+            s["runtime"] = runtime  # cancel() stops through the same runtime
+        kwargs.update(cwd=execution.cwd, env=execution.env)
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(execution.argv, **kwargs)
         except OSError:
             self._discard_sandbox(s, directory)
             raise
@@ -220,7 +225,7 @@ class OneShotCliBackend:
         if exchange is not None:
             # Take over the container's result into the worktree — also on exit ≠ 0
             # (like an agent on the host whose changes remain after an error).
-            error = sandbox.finish_exchange(exchange, directory)
+            error = sandbox.finish_exchange(exchange, s.get("sandbox_root", directory))
             if error:
                 return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {error}"}, rc, err)
         return self._with_exit(self._parse(out, err, rc), rc, err)
@@ -251,12 +256,12 @@ class OneShotCliBackend:
             procs.kill_group(proc)
             procs.untrack(proc)
         if exchange is not None:
-            # killpg only terminates the docker CLI — the container keeps running.
-            sandbox.stop_container(session_id)
-            sandbox.discard_exchange(exchange, directory)
+            # killpg only terminates the runtime's client process — the container or pod keeps running.
+            (s.get("runtime") or create_runtime()).stop(session_id)
+            sandbox.discard_exchange(exchange, s.get("sandbox_root", directory))
 
     @staticmethod
     def _discard_sandbox(s: dict, directory: str) -> None:
         exchange = s.pop("sandbox", None)
         if exchange is not None:
-            sandbox.discard_exchange(exchange, directory)
+            sandbox.discard_exchange(exchange, s.get("sandbox_root", directory))

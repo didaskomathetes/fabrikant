@@ -197,6 +197,10 @@ Can be enabled individually; see the ADRs.
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
   `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
+- **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
+  sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
+  (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Every adapter passes the same contract suite
+  (`tests/test_sandbox_runtime_contract.py`).
 
 ## opencode setup and behavior
 

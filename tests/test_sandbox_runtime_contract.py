@@ -1,0 +1,306 @@
+"""Contract suite of the sandbox runtime port (ADR 0075 decision 12, ``fabrikant.execution.port``).
+
+Every adapter runs the same cases through the real callers (``execution.runner.run``, which shell steps
+use, ``sandbox.run_shell`` and a one-shot agent backend). Targets (tests/sandbox_runtimes.py): ``host``
+(the host adapter), ``host-exchange`` (the exchange without a container) and ``docker`` (marker ``docker``,
+needs the stub image); further adapters register their target there.
+
+    docker build -t fabrikant-sandbox-stub tests/sandbox_stub
+    FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker tests/test_sandbox_runtime_contract.py
+
+Cases marked "isolated" check what only the exchange does (what comes back is checked, a missing result is
+an error); the host works in the worktree itself and has neither.
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from sandbox_runtimes import HOST_EXCHANGE_RUNTIME, TARGETS, HostExchangeRuntime, Target, target_params
+
+from fabrikant import procs, sandbox
+from fabrikant.backends import OneShotCliBackend
+from fabrikant.execution import ExecutionRequest, SandboxRuntime, create_runtime, runtime_for
+from fabrikant.execution import registry as runtime_registry
+from fabrikant.execution.runner import run
+
+_POLL_DEADLINE_S = 120.0
+_SLEEP_LONG = "sleep 600"
+
+
+@pytest.fixture(params=target_params())
+def target(request, monkeypatch) -> Target:
+    """Configure the environment for one runtime adapter."""
+    tgt = TARGETS[request.param]
+    tgt.configure(monkeypatch)
+    return tgt
+
+
+def _runtime(target: Target) -> SandboxRuntime:
+    return runtime_for(target.isolated)
+
+
+def _sh(cwd: Path, *cmd: str) -> str:
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("one\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "init")
+    return wt
+
+
+def _request(session_id: str, cmd: str, workdir: Path, env: dict[str, str] | None = None, helpers=()):
+    return ExecutionRequest(
+        session_id=session_id,
+        cmd=("sh", "-c", cmd),
+        workdir=str(workdir),
+        env={"PATH": os.environ["PATH"], **(env or {})},
+        helper_files=tuple(helpers),
+        shell_step=True,
+        extra_refs=sandbox.default_branch_refs(str(workdir)),
+    )
+
+
+def _run(target: Target, session_id: str, cmd: str, workdir: Path, timeout: float = 0, **kw):
+    req = _request(session_id, cmd, workdir, **kw)
+    return run(_runtime(target), req, timeout or target.startup_s + 60, stdin=subprocess.DEVNULL)
+
+
+def _no_exchange_left(repo: Path) -> bool:
+    return "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")
+
+
+def _assert_stopped(target: Target, session_id: str) -> None:
+    if target.name == HOST_EXCHANGE_RUNTIME:
+        assert session_id in HostExchangeRuntime.stopped
+    assert target.leftovers(session_id) == []
+    _runtime(target).stop(session_id)  # idempotent
+
+
+# ── what every runtime shares ──
+
+
+def test_adapter_satisfies_the_port(target):
+    runtime = _runtime(target)
+    assert isinstance(runtime, SandboxRuntime)
+    assert runtime.name == target.name and runtime.isolated is target.isolated
+    assert runtime.diagnose() is None
+
+
+def test_exit_code_output_and_changes_come_back(target, repo):
+    cmd = "cat a.txt; echo to-stderr >&2; echo two >> a.txt; echo new > b.txt; exit 3"
+    p = _run(target, "contract-exit", cmd, repo)
+    assert p.returncode == 3
+    assert p.stdout == "one\n" and "to-stderr" in p.stderr
+    assert (repo / "a.txt").read_text() == "one\ntwo\n" and (repo / "b.txt").read_text() == "new\n"
+    assert _no_exchange_left(repo)
+
+
+def test_env_values_reach_the_command_but_not_the_argv(target, repo):
+    secret = "contract-secret-value"
+    execution = _runtime(target).start(_request("contract-argv", "true", repo, {"CONTRACT_TOKEN": secret}))
+    try:
+        assert not any(secret in arg for arg in execution.argv)
+    finally:
+        execution.discard()
+    p = _run(target, "contract-env", 'printf %s "$CONTRACT_TOKEN"', repo, env={"CONTRACT_TOKEN": secret})
+    assert p.stdout == secret
+
+
+def test_subdirectory_and_helper_file(target, repo, tmp_path):
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "m.txt").write_text("m\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pkg")
+    helper_dir = tmp_path / "spec" / "scripts"
+    helper_dir.mkdir(parents=True)
+    helper = helper_dir / "check.sh"
+    helper.write_text("echo helper-ran\n")
+    p = _run(target, "contract-sub", f'basename "$PWD"; sh {helper}; echo x > made.txt', repo / "pkg", helpers=[helper])
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == ["pkg", "helper-ran"]
+    assert (repo / "pkg" / "made.txt").read_text() == "x\n"
+
+
+def test_remote_default_branch_is_available(target, repo):
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    p = _run(target, "contract-ref", "git rev-parse -q --verify origin/main >/dev/null && echo base-ok", repo)
+    assert p.stdout.strip() == "base-ok", p.stderr
+
+
+def test_output_is_forwarded_while_the_command_runs(target, repo):
+    """The client forwards output as it is written, not when the command ends (ADR 0075 decision 3)."""
+    execution = _runtime(target).start(_request("contract-stream", f"echo started; {_SLEEP_LONG}", repo))
+    proc = subprocess.Popen(
+        execution.argv,
+        cwd=execution.cwd,
+        env=execution.env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], target.startup_s + 30)
+        assert ready, "no output while the command was running"
+        assert proc.stdout.readline() == b"started\n"
+        assert proc.poll() is None  # the command is still sleeping
+    finally:
+        procs.kill_group(proc)
+        proc.wait()
+        execution.discard()
+    _assert_stopped(target, "contract-stream")
+    assert _no_exchange_left(repo)
+
+
+def test_output_before_a_timeout_is_kept(target, repo):
+    cmd = f"echo before; echo err-before >&2; touch started; {_SLEEP_LONG}"
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        _run(target, "contract-timeout", cmd, repo, timeout=target.startup_s + 2)
+    assert b"before" in (exc.value.output or b"") and b"err-before" in (exc.value.stderr or b"")
+    _assert_stopped(target, "contract-timeout")
+    assert _no_exchange_left(repo)
+    # An isolated execution's changes are discarded on timeout; on the host they are already there.
+    assert (repo / "started").exists() is (not target.isolated)
+
+
+class _CatBackend(OneShotCliBackend):
+    """Agent stand-in: writes its prompt into the worktree and answers on stdout."""
+
+    name = "contract-cat"
+
+    def _cli(self) -> str:
+        return "sh"
+
+    def _build_cmd(self) -> list[str]:
+        return ["sh", "-c", "cat > prompt.txt; echo answered"]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+
+def _poll_until_done(be: OneShotCliBackend, sid: str, repo: Path) -> dict:
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    res = be.poll(sid, str(repo))
+    while res["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.1)
+        res = be.poll(sid, str(repo))
+    return res
+
+
+def test_agent_stdin_stdout_and_result(target, repo):
+    be = _CatBackend()
+    sid = be.create_task(str(repo), "t")
+    be.send_prompt(sid, "the prompt", str(repo))
+    res = _poll_until_done(be, sid, repo)
+    assert res["status"] == "done", res
+    assert res["text"].strip() == "answered"
+    assert (repo / "prompt.txt").read_text() == "the prompt"
+    assert _no_exchange_left(repo)
+
+
+def test_agent_in_a_subdirectory(target, repo):
+    """The agent runs in its working directory; an isolated runtime still exchanges the whole worktree."""
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "keep.txt").write_text("k\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "pkg")
+    be = _CatBackend()
+    sid = be.create_task(str(repo / "pkg"), "t")
+    be.send_prompt(sid, "sub prompt", str(repo / "pkg"))
+    res = _poll_until_done(be, sid, repo / "pkg")
+    assert res["status"] == "done", res
+    assert (repo / "pkg" / "prompt.txt").read_text() == "sub prompt"
+    assert not (repo / "prompt.txt").exists()
+    assert _no_exchange_left(repo)
+
+
+def test_agent_cancel_stops_the_execution(target, repo):
+    class _Sleeper(_CatBackend):
+        def _build_cmd(self) -> list[str]:
+            return ["sh", "-c", f"cat >/dev/null; {_SLEEP_LONG}"]
+
+    be = _Sleeper()
+    sid = be.create_task(str(repo), "t")
+    be.send_prompt(sid, "x", str(repo))
+    time.sleep(1)
+    be.cancel(sid, str(repo))
+    assert _no_exchange_left(repo)
+    _assert_stopped(target, sid)
+    assert _poll_until_done(be, sid, repo)["status"] != "running"
+
+
+# ── isolated runtimes only: the exchange ──
+
+
+@pytest.fixture
+def isolated(target) -> Target:
+    if not target.isolated:
+        pytest.skip("the host works in the worktree itself: no exchange")
+    return target
+
+
+def test_missing_result_is_a_sandbox_error_not_an_outcome(isolated, repo):
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.run_shell("contract-noresult", "rm -rf .git; exit 1", str(repo), {}, timeout=isolated.startup_s + 60)
+    assert _no_exchange_left(repo)
+
+
+def test_the_result_goes_through_the_exchange_checks(isolated, repo):
+    """A path with a `.git` component never reaches the worktree: the shared exchange code rejects it."""
+    cmd = "mkdir -p sub/.git && echo x > sub/.git/config && echo kept > kept.txt"
+    sandbox.run_shell("contract-gitpath", cmd, str(repo), {}, timeout=isolated.startup_s + 60)
+    assert not (repo / "sub" / ".git").exists() and (repo / "kept.txt").read_text() == "kept\n"
+
+
+def test_run_shell_uses_the_configured_runtime(isolated, repo):
+    p = sandbox.run_shell("contract-run-shell", "echo hi", str(repo), {}, timeout=isolated.startup_s + 60)
+    assert p.stdout == "hi\n" and create_runtime().name == isolated.name
+
+
+# ── registry ──
+
+
+def test_not_isolated_is_the_host_whatever_is_configured(monkeypatch):
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "docker")
+    assert runtime_for(False).name == "host" and runtime_for(False).isolated is False
+
+
+def test_unknown_runtime_is_a_sandbox_error(monkeypatch):
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "nope")
+    with pytest.raises(sandbox.SandboxError, match="docker"):
+        create_runtime()
+
+
+def test_unloadable_runtime_is_a_sandbox_error(monkeypatch):
+    monkeypatch.setitem(runtime_registry.ADAPTERS, "broken", "fabrikant_missing_module:X")
+    with pytest.raises(sandbox.SandboxError, match="broken"):
+        create_runtime("broken")
+
+
+def test_start_failure_leaves_no_exchange(monkeypatch, repo):
+    """A transport that fails while rendering its command must not leave refs or bundles behind."""
+
+    class _Broken(HostExchangeRuntime):
+        def command(self, *a, **k):
+            raise sandbox.SandboxError("cannot render")
+
+    monkeypatch.setattr(HostExchangeRuntime, "command", _Broken.command)
+    TARGETS[HOST_EXCHANGE_RUNTIME].configure(monkeypatch)
+    with pytest.raises(sandbox.SandboxError, match="cannot render"):
+        runtime_for(True).start(_request("contract-broken", "true", repo))
+    assert _no_exchange_left(repo)

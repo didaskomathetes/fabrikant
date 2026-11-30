@@ -59,10 +59,14 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
 from .i18n import t
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .execution.port import SandboxRuntime
 
 log = logging.getLogger(__name__)
 
@@ -290,7 +294,7 @@ class Exchange:
     tmpdir: Path
     base: str  # Commit of the worktree state before the agent step
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
-    session_id: str = ""  # for `stop_container` before reading in the result
+    session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
 
     @property
     def in_bundle(self) -> Path:
@@ -381,10 +385,18 @@ def _reject_escaping_symlinks(workdir: str) -> None:
         current = target
 
 
+def worktree_root(workdir: str) -> str:
+    """Root of the git worktree that contains ``workdir``.
+
+    Raises:
+        SandboxError: ``workdir`` is not inside a git worktree."""
+    return _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+
+
 def _require_worktree_root(workdir: str) -> None:
     """`workdir` must be the root of a git worktree. In a subdirectory the
     bundle would contain the whole repo and the root-relative patch would be applied in the wrong place."""
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+    top = worktree_root(workdir)
     if os.path.realpath(top) != os.path.realpath(workdir):
         raise SandboxError(t("sandbox.sandbox_needs_the_worktree_root", top=top, workdir=workdir))
 
@@ -524,17 +536,27 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
 def finish_exchange(ex: Exchange, workdir: str) -> str | None:
     """After process end: take over the result and clean up. Error message or None.
 
-    The container is ended beforehand: after a timeout/kill of the docker CLI it may keep running
-    and still write to `/out` while we read."""
+    The execution is stopped beforehand through its runtime (``execution.registry``): after a
+    timeout/kill of the client process it may keep running and still write to `/out` while we read."""
     try:
         if ex.session_id:
-            stop_container(ex.session_id)
+            _runtime().stop(ex.session_id)
         apply_result(ex, workdir)
         return None
     except (SandboxError, OSError) as e:
         return str(e)
     finally:
         discard_exchange(ex, workdir)
+
+
+def _runtime() -> SandboxRuntime:
+    """The configured isolated sandbox runtime (chosen by ``execution.registry``, default Docker).
+
+    Raises:
+        SandboxError: unknown or unavailable runtime."""
+    from .execution.registry import create_runtime  # local: the registry's adapters import this module
+
+    return create_runtime()
 
 
 def render_docker_cmd(
@@ -695,10 +717,6 @@ def default_branch_refs(workdir: str) -> tuple[str, ...]:
     return ()
 
 
-# `sh -c` in the container: change into the step's subdirectory, then run the command.
-_SHELL_IN_SUBDIR = f'cd "$1" || exit {EX_EXCHANGE}; exec sh -c "$2"'
-
-
 def run_shell(
     session_id: str,
     cmd: str,
@@ -707,7 +725,7 @@ def run_shell(
     timeout: float,
     helper_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Run a shell step's command in the agent container.
+    """Run a shell step's command in an isolated execution (the configured sandbox runtime).
 
     Same exchange as for agents: the worktree state (plus the remote default branch) goes in as a
     bundle, changes come back through `finish_exchange`. `workdir` may be a subdirectory of the
@@ -721,32 +739,18 @@ def run_shell(
 
     Raises:
         SandboxError: the exchange failed before or after the run (no result bundle, result rejected)."""
-    from .procs import run_group  # local: procs registers atexit hooks
+    from .execution.port import ExecutionRequest  # local: the execution package imports this module
+    from .execution.runner import run
 
     _reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
-    rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
-    # Read before the exchange: a config error must not leave refs/tmpdir behind.
-    cfg = SandboxConfig.from_env()
-    ex = prepare_exchange(session_id, top, default_branch_refs(top))
-    argv = render_docker_cmd(
-        cfg,
-        session_id,
-        ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd],
-        ex,
-        env,
-        ShellOptions(helper_files=tuple(dict.fromkeys(helper_files))),
+    runtime = _runtime()
+    request = ExecutionRequest(
+        session_id=session_id,
+        cmd=("sh", "-c", cmd),
+        workdir=workdir,
+        env=env,
+        helper_files=helper_files,
+        shell_step=True,
+        extra_refs=default_branch_refs(workdir),
     )
-    try:
-        proc = run_group(argv, timeout=timeout, env=docker_cli_env(env), stdin=subprocess.DEVNULL)
-    except BaseException:
-        stop_container(session_id)
-        discard_exchange(ex, top)
-        raise
-    has_result = os.path.lexists(ex.result_bundle)  # docker run has returned: the container is done
-    error = finish_exchange(ex, top)
-    if error:
-        raise SandboxError(error)
-    if not has_result:
-        raise SandboxError(t("sandbox.shell_result_missing", code=proc.returncode))
-    return proc
+    return run(runtime, request, timeout, stdin=subprocess.DEVNULL)

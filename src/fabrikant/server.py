@@ -45,6 +45,8 @@ from . import (
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
 from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
+from .execution import registry
+from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .i18n import t as _t
@@ -1327,6 +1329,21 @@ def _exit_on_signals() -> None:
         signal.signal(sig, _exit)
 
 
+def _check_sandbox_runtime() -> None:
+    """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
+
+    Never fails the start: a runtime problem fails the sandboxed steps (class `environment`), not the server."""
+    try:
+        runtime = create_runtime()
+    except sandbox.SandboxError as e:
+        print(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
+        return
+    if problem := runtime.diagnose():
+        print(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
+    if n := runtime.sweep():
+        print(f"[fabrikant] removed {n} orphaned sandbox executions")
+
+
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030)."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
@@ -1338,8 +1355,8 @@ def serve(port: int | None = None, host: str | None = None):
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
-    if sandbox.sandbox_enabled() and (n := sandbox.sweep_stale_containers()):
-        print(f"[fabrikant] removed {n} orphaned sandbox containers")
+    if sandbox.sandbox_enabled():
+        _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
     for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)
         print(f"[fabrikant] removed orphaned worktree: {wt}")
