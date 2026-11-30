@@ -17,6 +17,7 @@ def _commit_type(labels: list) -> str:
         (["enhancement"], "feat"),
         (["documentation"], "docs"),
         (["Bug"], "fix"),
+        (["hotfix"], "fix"),  # the label the hotfix template picks up
         (["p1", "bug", "ready for development"], "fix"),
         (["bug", "enhancement"], "feat"),  # the larger version bump wins
         (["documentation", "bug"], "fix"),

@@ -2908,6 +2908,13 @@ function renderConnections() {
     `<div id="connformbox"></div>`;
 }
 
+// Example URL for the HTTP LLM driver: the server requests the endpoint exactly as entered.
+const LLM_HTTP_ENDPOINT_EXAMPLE = "http://127.0.0.1:11434/v1/chat/completions";
+
+// A note below a form field; `data-i18n` lets a language switch retranslate it.
+const connNote = (id, key, text) =>
+  `<span></span><span class="connnote" id="${id}" data-i18n="${key}">${esc(text)}</span>`;
+
 function connForm(c) {
   const isNew = !c || c.source === "env";
   const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", username: "", secret_set: false, is_default: false };
@@ -2917,10 +2924,12 @@ function connForm(c) {
     `<label for="cf-${id}">${esc(label)}</label><input id="cf-${id}" type="text" value="${esc(val)}" autocomplete="off" ${extra}>`;
   $("#connformbox").innerHTML =
     `<form class="connform" id="connform"><h3>${esc(t(c ? "settings.editing" : "settings.new", { name: cur.name }))}</h3>` +
-    field("name", t("settings.name"), cur.name, isNew ? "" : "readonly") +
+    field("name", t("settings.name"), cur.name, isNew ? 'aria-describedby="cf-name-hint"' : "readonly") +
+    (isNew ? connNote("cf-name-hint", "settings.nameHint", t("settings.nameHint")) : "") +
     `<label for="cf-kind">${esc(t("settings.kind"))}</label><select id="cf-kind">${kindOpts}</select>` +
     `<label for="cf-driver">${esc(t("settings.driver"))}</label><select id="cf-driver"></select>` +
-    field("endpoint", t("settings.endpoint"), cur.endpoint) +
+    field("endpoint", t("settings.endpoint"), cur.endpoint, 'aria-describedby="cf-endpoint-hint"') +
+    connNote("cf-endpoint-hint", "settings.endpointHint", t("settings.endpointHint")) +
     field("model", t("settings.model"), cur.model) +
     `<span id="cf-username-row" style="display:contents">${field("username", t("settings.username"), cur.username)}</span>` +
     `<label for="cf-secret">${esc(t("settings.secret"))}</label><input id="cf-secret" type="password" autocomplete="new-password" ` +
@@ -2932,6 +2941,7 @@ function connForm(c) {
     `<button class="ghost" type="button" id="cf-cancel">${esc(t("settings.cancel"))}</button><span class="connerror" id="cf-error"></span></div></form>`;
   syncConnDriver(cur.driver);
   $("#cf-secret").addEventListener("input", syncSecretHint);
+  $("#cf-driver").addEventListener("change", syncEndpointHint);
 }
 
 // Short secrets are not masked by log masking (secrets.MIN_SECRET_LEN) — hint about that while typing.
@@ -2950,6 +2960,16 @@ function syncConnDriver(selected) {
   $("#cf-driver").innerHTML = (connData.drivers[kind] || []).map((d) =>
     `<option value="${esc(d)}"${d === selected ? " selected" : ""}>${esc(d)}</option>`).join("");
   $("#cf-username-row").style.display = kind === "agent" ? "contents" : "none";
+  syncEndpointHint();
+}
+
+// Only the HTTP LLM driver expects the full chat completions URL.
+function syncEndpointHint() {
+  const isLlmHttp = $("#cf-kind").value === "llm" && $("#cf-driver").value === "http";
+  $("#cf-endpoint").placeholder = isLlmHttp ? LLM_HTTP_ENDPOINT_EXAMPLE : "";
+  const note = $("#cf-endpoint-hint");
+  note.hidden = !isLlmHttp;
+  note.previousElementSibling.hidden = !isLlmHttp; // the empty grid cell in front of it
 }
 
 async function saveConnection(e) {
@@ -3105,19 +3125,25 @@ async function chatApprove(project, runId, ok) {
 }
 
 // ---- LLM providers ----
+/** Placeholder entry of the disabled dropdown; `data-i18n` lets a language switch retranslate it. */
+function llmPlaceholder(key, text) {
+  return `<option value="" data-i18n="${key}">${esc(text)}</option>`;
+}
+
 async function refreshLlm() {
   const sel = $("#llmselect");
   if (!sel) return;
   try {
     const data = await api("/api/llm");
+    const providers = data.providers || [];
     const prev = sel.value || data.active;
-    sel.innerHTML = (data.providers || []).map((p) =>
+    sel.innerHTML = providers.map((p) =>
       `<option value="${esc(p.name)}"${p.name === data.active ? " selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`
-    ).join("");
+    ).join("") || llmPlaceholder("llm.none", t("llm.none"));
     if (!sel.value && prev) sel.value = prev;
-    sel.disabled = !(data.providers || []).length;
+    sel.disabled = !providers.length;
   } catch (e) {
-    sel.innerHTML = `<option value="">${esc(t("llm.offline"))}</option>`;
+    sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
   }
 }

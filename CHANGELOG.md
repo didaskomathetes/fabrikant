@@ -10,8 +10,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
-- Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` or
-  `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
+  `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 
 ### Changed
 
@@ -20,6 +21,12 @@ All notable changes to fabrikant are documented here. The format follows
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
   the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+
+### Fixed
+
+- German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
+  (`lauf` keeps working as an alias).
+- The chat's LLM dropdown was empty when no provider is configured; it now says so.
 
 ### Security
 

@@ -43,8 +43,8 @@ sample parameters and validates the result against the spec schema.
 
 For repositories that require [Conventional Commits](https://www.conventionalcommits.org/), set `title_prefix`
 of `develop` or `hotfix` to `"{issue_commit_type}"`. Each issue run then takes the type from the issue's labels:
-`enhancement` gives `feat`, `bug` gives `fix`, `documentation` gives `docs`, anything else `chore`. With several of
-them, the first in this order wins. Mark a breaking change by editing the title before the merge.
+`enhancement` gives `feat`, `bug` or `hotfix` gives `fix`, `documentation` gives `docs`, anything else `chore`. With
+several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a breaking change by editing the title before the merge.
 
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
