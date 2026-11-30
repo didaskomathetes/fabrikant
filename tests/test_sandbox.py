@@ -328,6 +328,22 @@ def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> int:
     return p.returncode
 
 
+@pytest.mark.parametrize("command", ["true", "mkdir -p .fabrikant-session && echo n > .fabrikant-session/note"])
+def test_entrypoint_adds_no_output_of_its_own(repo, tmp_path, command):
+    """Git says "Nothing specified, nothing added." for an empty list; it must not end up in a step's stderr."""
+    ex = sandbox.prepare_exchange("s-quiet", str(repo))
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    p = subprocess.run(
+        ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", command], env=env, capture_output=True
+    )
+    assert p.returncode == 0
+    assert p.stderr == b""
+    sandbox.discard_exchange(ex, str(repo))
+
+
 def _state(wt: Path) -> tuple[str, str, str]:
     return _sh(wt, "git", "rev-parse", "HEAD"), _sh(wt, "git", "diff", "--cached"), _sh(wt, "git", "for-each-ref")
 

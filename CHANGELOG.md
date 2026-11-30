@@ -25,6 +25,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.

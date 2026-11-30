@@ -163,7 +163,8 @@ fi
 rc=0
 "$@" || rc=$?
 {{ git add -A && git {unstage} {dirs} \\
-  && git {listing} {dirs} | GIT_LITERAL_PATHSPECS=1 git {force_add} \\
+  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+  && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
