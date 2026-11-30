@@ -12,6 +12,10 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+server:
+  # false: only the runner objects, for a server that runs outside the cluster (see README.md, "Runner").
+  enabled: true
+
 auth:
   # FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode.
   # `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables.
@@ -67,7 +71,7 @@ tmp:
 runAsUser: 10001
 runAsGroup: 10001
 
-# Runs execute inside the server pod: size the limits for your loops, not just for the server.
+# Without `runner.enabled`, runs execute inside the server pod: size the limits for your loops, not just for the server.
 resources:
   requests:
     cpu: 100m
@@ -83,3 +87,79 @@ podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# Kubernetes runner: one Job per run, sandboxed commands in separate pods (ADR 0073).
+runner:
+  enabled: false
+  # Namespace of run, sandbox and proxy pods; it must exist. Empty: the release namespace. A dedicated
+  # namespace is recommended: whoever may create pods in it can read its Secrets.
+  namespace: ""
+  # Image of the run pods; empty fields fall back to `image`.
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  # Image of the sandbox pods (agents and `sandboxed: true` steps), see deploy/agent-sandbox/.
+  # Pin it by digest. Required when the runner is enabled.
+  sandboxImage:
+    repository: ""
+    tag: ""
+    digest: ""
+  # Secret in the runner namespace whose keys become environment variables of the run pods
+  # (hosting tokens, model API keys). Sandbox pods only get the agent allowlist of these (ADR 0050).
+  existingSecret: ""
+  # Further environment variables of the run pods.
+  env: {}
+  serviceAccount:
+    # Of run and sandbox pods (no permissions, token never mounted); e.g. workload identity annotations.
+    annotations: {}
+  launcher:
+    serviceAccount:
+      # Of the server: may manage Jobs and pods in the runner namespace.
+      annotations: {}
+  runtimeClassName: ""
+  nodeSelector: {}
+  tolerations: []
+  # Concurrent trigger runs (FABRIKANT_WORKERS of the server); `max_parallel` of a spec applies too.
+  workers: 4
+  resources:
+    worker:
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 256Mi}
+      limits: {memory: 2Gi, ephemeral-storage: 4Gi}
+    sandbox:
+      requests: {cpu: 100m, memory: 256Mi, ephemeral-storage: 256Mi}
+      limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 4Gi}
+  # Size limit of each writable volume of a run or sandbox pod.
+  dataSizeLimit: 4Gi
+  startupTimeoutSeconds: 300
+  runTimeoutSeconds: 3600
+  # How long a finished run pod waits for the server to fetch its results.
+  resultRetentionSeconds: 3600
+  egressProxy:
+    # tinyproxy, the same pinned image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE).
+    image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
+    port: 8888
+    # Domains in addition to the built-in allowlist (subdomains included).
+    allowlist: []
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 256Mi}
+  networkPolicy:
+    # Needs a network plugin that enforces NetworkPolicies; check with `helm test`. While enabled, run and
+    # sandbox pods start only once isolation is in force (an init container fails them otherwise).
+    enabled: true
+    dns:
+      namespaceSelector: {kubernetes.io/metadata.name: kube-system}
+      podSelector: {k8s-app: kube-dns}
+    # The proxy may reach the internet on 80/443, except these ranges (private, link-local/metadata, ...).
+    blockedCidrs:
+      - 0.0.0.0/8
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 127.0.0.0/8
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    # Further egress rules (NetworkPolicyEgressRule), e.g. for a model server in your network.
+    proxyExtraEgress: []
+    runExtraEgress: []

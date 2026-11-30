@@ -85,3 +85,4 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0067](0067-template-library.md) | Template library — curated, documented loop templates + `fabrikant template` CLI | Accepted (2026-11-24) |
 | [0068](0068-golden-run-store-mark.md) | Golden Runs — run-store mark + `fabrikant eval --golden <run-id>` | Accepted (2026-11-24) |
 | [0069](0069-distribution-and-plugin-contract.md) | Distribution and Plugin Contract — `pip install fabrikant`, Docker, step plugins | Accepted (2026-11-24) |
+| [0073](0073-remote-run-execution-kubernetes.md) | Remote run execution — serializable run request, result delivery, Kubernetes runner | Proposed (2026-11-29; amended 2026-11-30: branches in the run input; renumbered from 0072) |

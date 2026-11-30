@@ -19,19 +19,39 @@ from typing import Any
 
 from .. import config
 from .port import LauncherStatus
+from .request import RunRequest
 
 
 class InProcessLauncher:
     """Run launcher that executes work in this process (port: :class:`RunLauncher`)."""
 
     name = "inprocess"
+    supports_resume = True
 
-    def __init__(self, pool_factory: Callable[[], Any], pool_or_none: Callable[[], Any | None]):
+    def __init__(
+        self,
+        pool_factory: Callable[[], Any],
+        pool_or_none: Callable[[], Any | None],
+        run_local: Callable[[RunRequest], dict] | None = None,
+    ):
         # pool_factory: returns the (possibly newly created) pool — for submit.
         # pool_or_none: returns the current pool or None — for status/shutdown
         # (deliberately creates no pool if None).
+        # run_local: executes a request in this process (the core's run_loop).
         self._pool_factory = pool_factory
         self._pool_or_none = pool_or_none
+        self._run_local = run_local
+
+    def execute(self, request: RunRequest) -> dict:
+        if self._run_local is None:
+            raise RuntimeError("this launcher was built without a local run function")
+        return self._run_local(request)
+
+    def cancel(self, run_id: str, actor: str | None = None) -> bool:
+        return False  # a thread cannot be stopped from outside
+
+    def recover(self) -> list[RunRequest]:
+        return []
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)

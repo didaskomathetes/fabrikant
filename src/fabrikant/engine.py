@@ -36,7 +36,7 @@ from .gitops import (
     run_worktree_path,
 )
 from .i18n import t as _t
-from .launcher import LauncherStatus, RunLauncher, create_launcher
+from .launcher import LauncherStatus, RunLauncher, RunRequest, create_launcher
 from .runmodel import FAILED_RUN_STATUSES, RunStatus, StepStatus
 from .runs import (
     RunClaim,
@@ -291,6 +291,18 @@ def _persist_vars(record: dict, ctx: dict) -> None:
         record["vars"][CLAIM_KEY_VAR] = claim_key
 
 
+@dataclass(frozen=True)
+class RunHooks:
+    """How a substrate changes a run (ADR 0073).
+
+    ``book_end=False``: retry chain and alerts are not booked here, because whoever dispatched the run
+    does it (:func:`book_run_end`). ``before_cleanup`` is called with the run's workdir before a
+    finished run removes its worktree."""
+
+    book_end: bool = True
+    before_cleanup: Callable[[Path], None] | None = None
+
+
 @dataclass
 class _Run:
     """Runtime bundle of a run_loop call (record, log, emit, paths)."""
@@ -310,6 +322,7 @@ class _Run:
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
+    hooks: RunHooks = field(default_factory=RunHooks)
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -836,6 +849,7 @@ def run_loop(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    hooks: RunHooks | None = None,
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -853,7 +867,8 @@ def run_loop(
     chain_key: key of the retry chain whose claim the attempt holds; ""
     = compute from spec + trigger.
     replay_of: run id of the original if this is a replay (ADR 0061);
-    "" = no replay."""
+    "" = no replay.
+    hooks: substrate hooks (:class:`RunHooks`)."""
     spec = load_projects().get(project_name)
     if not spec:
         raise SetupError(_t("engine.unknown_project", project_name=project_name))
@@ -881,6 +896,7 @@ def run_loop(
             retry_of,
             chain_key,
             replay_of,
+            hooks or RunHooks(),
         )
 
 
@@ -901,6 +917,7 @@ def _run_loop(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    hooks: RunHooks | None = None,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot."""
     run_dir = runs_dir_for(project_name)
@@ -935,6 +952,7 @@ def _run_loop(
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
     rn = _Run(spec, project_name, trigger, run_id, run_dir, record, log, emit, worktree=with_worktree)
+    rn.hooks = hooks or RunHooks()
     for line in notes:
         emit(line)
     try:
@@ -953,6 +971,8 @@ def _run_loop(
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
+    if rn.worktree and rn.base is not None and rn.hooks.before_cleanup is not None:
+        rn.hooks.before_cleanup(rn.base)
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)
@@ -972,16 +992,22 @@ def _run_loop(
         emit(_t("engine.run_record_not_written", e=e))
         _abort_unwritten(rn, e)
     log.finish(record["status"], **session_totals(run_id))
-    # Update the retry chain (ADR 0036): the state controls alert damping
-    # (run_failed is suppressed while the chain is pending; run_exhausted
-    # fires exactly once when the budget is used up). Best effort: a
-    # store error (full file system) must not skip the alert.
+    if rn.hooks.book_end:
+        book_run_end(spec, project_name, loop_name, record, emit)
+    emit(f"■ {record['status'].upper()} — {loop_name}")
+    return record
+
+
+def book_run_end(spec: dict, project_name: str, loop_name: str, record: dict, emit: Callable[[str], None]) -> None:
+    """Retry chain and alerts of a finished run.
+
+    The retry-chain state (ADR 0036) controls alert damping (run_failed is suppressed while the chain is
+    pending; run_exhausted fires exactly once when the budget is used up). Best effort: a store error
+    (full file system) must not skip the alert."""
     chain_info = retry_chains.on_run_finished_safe(spec, project_name, loop_name, record)
     sent = _notify(spec, record, retry_state=chain_info.get("state"))
     if sent:
         emit("⚠ Alerts gesendet: " + ", ".join(sent))
-    emit(f"■ {record['status'].upper()} — {loop_name}")
-    return record
 
 
 def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]], dict]]:
@@ -1135,8 +1161,78 @@ def _get_launcher() -> RunLauncher:
                 config.configured_launcher(),
                 pool_factory=lambda: _get_run_pool(),
                 pool_or_none=lambda: _run_pool,
+                run_local=lambda request: run_loop(request.project, request.loop, **request.run_loop_kwargs()),
             )
         return _launcher
+
+
+def check_launcher() -> None:
+    """Build the configured launcher now, so a broken setup stops the server at start (``ValueError``)."""
+    try:
+        _get_launcher()
+    except RuntimeError as e:
+        raise ValueError(str(e)) from e
+
+
+def execute_run(request: RunRequest) -> dict:
+    """Execute a run on the configured substrate and block until it has ended (ADR 0073)."""
+    return _get_launcher().execute(request)
+
+
+def supports_resume() -> bool:
+    """Whether the configured substrate can continue a paused (`needs_approval`) run."""
+    return _get_launcher().supports_resume
+
+
+def substrate_run_ids() -> set[str]:
+    """Ids of the runs that execute outside this process; raises if the substrate cannot be asked."""
+    return {r.run_id for r in _get_launcher().recover()}
+
+
+def recover_runs() -> set[str]:
+    """After a server restart: take over runs that are still executing on the substrate.
+
+    Each is supervised again with a priority claim; returns their run ids. Raises if the substrate
+    cannot be asked."""
+    requests = _get_launcher().recover()
+    for request in requests:
+
+        def work(held: RunClaim, request: RunRequest = request) -> None:
+            try:
+                execute_run(request)
+            except Exception as e:
+                print(f"[fabrikant] Run {request.run_id} could not be taken over: {e}")
+
+        spawn_priority_worker(request.project, request.loop, request.dedupe_vars(), work=work)
+    return {r.run_id for r in requests}
+
+
+class CancelError(RuntimeError):
+    """A run cannot be cancelled; ``not_found`` distinguishes an unknown run."""
+
+    def __init__(self, message: str, not_found: bool = False):
+        super().__init__(message)
+        self.not_found = not_found
+
+
+def cancel_run(run_id: str, project: str | None = None, actor: str | None = None) -> dict:
+    """Request the cancellation of a running run; returns its record as it is now.
+
+    The substrate ends the run asynchronously (status ``error``). :class:`CancelError` if the run is
+    unknown, not running, or the substrate cannot stop it."""
+    record = get_run(run_id, project)
+    if record is None:
+        raise CancelError(_t("engine.cancel.not_found", run_id=run_id), not_found=True)
+    if record.get("status") != RunStatus.RUNNING:
+        raise CancelError(_t("engine.cancel.not_running", run_id=run_id, status=record.get("status")))
+    try:
+        launcher = _get_launcher()
+        accepted = launcher.cancel(record["id"], actor)
+    except RuntimeError as e:  # the substrate cannot be asked
+        raise CancelError(str(e)) from e
+    if not accepted:
+        raise CancelError(_t("engine.cancel.unsupported", run_id=run_id, substrate=launcher.name))
+    return record
 
 
 # Queued, not yet started triggers (project, loop, trigger) → submission time
@@ -1232,7 +1328,7 @@ def _safe_run(
         if claim is None:
             return
         try:
-            run_loop(name, lname, trigger=trigger, initial_vars=initial_vars, held_scope=claim.scope)
+            execute_run(RunRequest(name, lname, trigger=trigger, initial_vars=initial_vars, held_scope=claim.scope))
         except Exception as e:
             print(f"[fabrikant] Trigger-Run {name}/{lname} fehlgeschlagen: {e}")
         finally:
@@ -1343,15 +1439,17 @@ def start_priority_run(
                 print(f"[fabrikant] Run {name}/{lname} verworfen: {blocked}")
                 _fail_queued_record(name, run_id, blocked)
                 return
-            run_loop(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=held.scope,
-                actor=actor,
+            execute_run(
+                RunRequest(
+                    name,
+                    lname,
+                    trigger=trigger,
+                    note=note,
+                    initial_vars=initial_vars,
+                    run_id=run_id,
+                    held_scope=held.scope,
+                    actor=actor,
+                )
             )
         except Exception as e:
             print(f"[fabrikant] Run {name}/{lname} fehlgeschlagen: {e}")

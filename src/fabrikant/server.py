@@ -44,7 +44,16 @@ from . import (
 )
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
+from .engine import (
+    CancelError,
+    cancel_run,
+    check_launcher,
+    pool_status,
+    queued_trigger_snapshot,
+    recover_runs,
+    requeue_queued_runs,
+    start_priority_run,
+)
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .i18n import t as _t
@@ -424,6 +433,18 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         payload = {"started": not queued, "queued": queued, "project": name, "loop": lname, "run_id": run_id}
         return RunStartResult(payload, 202 if queued else 200)
 
+    def _cancel_run(self, run_id: str) -> None:
+        """POST /api/run/<id>/cancel[?project=]: request the end of a running run (operator).
+
+        202: the substrate ends the run shortly. 404 unknown run; 409 not running, or the substrate
+        cannot cancel (in-process runs)."""
+        try:
+            record = cancel_run(run_id, self._query_param("project"), actor=self._audit_actor)
+        except CancelError as e:
+            self._json({"error": str(e)}, 404 if e.not_found else 409)
+            return
+        self._json({"ok": True, "run_id": record["id"], "project": record["project"]}, 202)
+
     def _static(self, rel: str):
         f = config.WEB_DIR / (rel or "index.html")
         # is_relative_to: `parent !=` would also refuse subdirectories under WEB_DIR
@@ -724,6 +745,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "cancelled": ok})
         elif path.startswith(PROPOSALS_PATH + "/"):
             self._proposal_decide(path)
+        elif path.startswith("/api/run/") and path.endswith("/cancel"):
+            self._cancel_run(path[len("/api/run/") : -len("/cancel")])
         elif path in ("/api/approve", "/api/reject"):
             payload = self._read_json()
             if payload is None:
@@ -1327,6 +1350,15 @@ def _exit_on_signals() -> None:
         signal.signal(sig, _exit)
 
 
+def _take_over_remote_runs() -> None:
+    """Supervise again what still executes on a remote substrate (ADR 0073). Best effort."""
+    try:
+        for run_id in sorted(recover_runs()):
+            print(t("server.remote_run_taken_over", run_id=run_id))
+    except Exception as e:
+        print(t("runs.substrate_unknown", e=e))
+
+
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030)."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
@@ -1335,12 +1367,14 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    check_launcher()  # a broken FABRIKANT_LAUNCHER setup stops here, not at the first run
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if sandbox.sandbox_enabled() and (n := sandbox.sweep_stale_containers()):
         print(f"[fabrikant] removed {n} orphaned sandbox containers")
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
+    _take_over_remote_runs()
     for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise

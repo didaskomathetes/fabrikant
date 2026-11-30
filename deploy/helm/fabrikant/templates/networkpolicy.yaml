@@ -1,0 +1,96 @@
+{{- if and .Values.runner.enabled .Values.runner.networkPolicy.enabled }}
+{{- $namespace := include "fabrikant.runnerNamespace" . }}
+{{- $installation := include "fabrikant.installation" . }}
+{{- $name := include "fabrikant.fullname" . | trunc 40 | trimSuffix "-" }}
+{{- $policy := .Values.runner.networkPolicy }}
+# Default deny, in and out, for every pod of the runner (and the whole namespace if it is dedicated).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-default-deny
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "fabrikant.runnerLabels" . | nindent 4 }}
+spec:
+  {{- if ne $namespace .Release.Namespace }}
+  podSelector: {}
+  {{- else }}
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation }}
+  {{- end }}
+  policyTypes: [Ingress, Egress]
+---
+# Run, sandbox and check pods may only talk to the egress proxy (no DNS, no API server, no LAN).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-to-proxy
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "fabrikant.runnerLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation }}
+    matchExpressions:
+      - {key: fabrikant.dev/component, operator: In, values: [run-worker, sandbox, netcheck]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation }}
+              fabrikant.dev/component: egress-proxy
+      ports:
+        - {protocol: TCP, port: 8888}
+    {{- with $policy.runExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# The proxy accepts the runner's pods, resolves names and reaches the internet, but no private ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-proxy
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "fabrikant.runnerLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation }}
+      fabrikant.dev/component: egress-proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation }}
+            matchExpressions:
+              - {key: fabrikant.dev/component, operator: In, values: [run-worker, sandbox, netcheck]}
+      ports:
+        - {protocol: TCP, port: 8888}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.namespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.podSelector | nindent 14 }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml $policy.blockedCidrs | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 80}
+    {{- with $policy.proxyExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

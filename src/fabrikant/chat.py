@@ -12,7 +12,7 @@ from . import auth, config, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
-from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run
+from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run, supports_resume
 from .i18n import t
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
@@ -204,6 +204,8 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     run.setdefault("approved_by", None)
     run.setdefault("rejected_by", None)
     detail = _approval_detail(run.get("approval") or {})
+    if approve and not supports_resume():
+        return t("chat.resume_unsupported", run_id=run["id"]), False
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
         # and retry-chain booking.
@@ -246,7 +248,7 @@ def requeue_approved_runs() -> list[str]:
     started = []
     for run in list_runs(limit=None):
         queued = run.get("status") == "needs_approval" and run.get("approval_queued")
-        if queued and _start_resume_worker(run["project"], run):
+        if queued and supports_resume() and _start_resume_worker(run["project"], run):
             started.append(run["id"])
     return started
 

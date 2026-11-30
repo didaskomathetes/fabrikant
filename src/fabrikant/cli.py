@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import auth, config, pause, profiles, retry_chains, scaffold, spec_proposals, spec_sources, specschema, templates
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
-from .engine import reject_run, run_loop
+from .engine import CancelError, cancel_run, reject_run, run_loop
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -357,7 +357,15 @@ def cmd_eval(args):
 
 
 def cmd_runs(args):
-    """Run history; `show`/`export` show a single run (record + session log)."""
+    """Run history; `show`/`export` show a single run, `cancel` stops a remote run."""
+    if args.runs_cmd == "cancel":
+        try:
+            cancel_run(args.run_id, args.cancel_project, actor="cli")
+        except (CancelError, ValueError) as e:
+            print(t("cli.error", error=e))
+            sys.exit(1)
+        print(t("cli.cancel_requested", run_id=args.run_id))
+        return
     if args.runs_cmd == "show":
         out = show_run(args.run_id, args.show_project)
         if out is None:
@@ -734,6 +742,9 @@ def build_parser() -> argparse.ArgumentParser:
     pe = runs_sub.add_parser("export", help=t("cli.help.runs_export"))
     pe.add_argument("run_id")
     pe.add_argument("--project", default=None, dest="export_project", metavar="PROJECT")
+    pc = runs_sub.add_parser("cancel", help=t("cli.help.runs_cancel"))
+    pc.add_argument("run_id")
+    pc.add_argument("--project", default=None, dest="cancel_project", metavar="PROJECT")
     p.set_defaults(func=cmd_runs)
 
     p = sub.add_parser("serve", help=t("cli.help.serve"))

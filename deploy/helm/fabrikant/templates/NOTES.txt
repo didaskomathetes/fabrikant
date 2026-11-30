@@ -1,3 +1,8 @@
+{{- if not .Values.server.enabled -}}
+No server was deployed. For a server outside the cluster, take the runner settings from
+`kubectl -n {{ .Release.Namespace }} get configmap {{ include "fabrikant.fullname" . }}-runner -o jsonpath='{.data.runner\.json}'`
+and a token of the account {{ include "fabrikant.launcherName" . }} (README.md, "Runner").
+{{- else -}}
 fabrikant {{ .Chart.AppVersion }} is deployed as {{ include "fabrikant.fullname" . }} in namespace {{ .Release.Namespace }}.
 
 {{ if .Values.ingress.enabled -}}
@@ -11,4 +16,12 @@ Create the first admin (the password is read from stdin, at least 8 characters):
   kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ include "fabrikant.fullname" . }} -- \
     fabrikant user add admin admin --password-stdin < password-file
 {{ end }}
+{{- end }}
+{{- if .Values.runner.enabled }}
+Runs execute as Jobs in namespace {{ include "fabrikant.runnerNamespace" . }}. Check the network policies now:
+
+  helm -n {{ .Release.Namespace }} test {{ .Release.Name }}
+  kubectl -n {{ include "fabrikant.runnerNamespace" . }} logs {{ include "fabrikant.fullname" . | trunc 54 | trimSuffix "-" }}-netcheck
+{{- else }}
 WARNING: runs execute inside the server pod, without the Docker sandbox. Run trusted loops only.
+{{- end }}

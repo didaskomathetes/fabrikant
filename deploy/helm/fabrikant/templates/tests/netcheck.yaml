@@ -1,0 +1,51 @@
+{{- if and .Values.runner.enabled .Values.runner.networkPolicy.enabled }}
+{{- $proxy := include "fabrikant.proxyName" . }}
+# `helm test`: proves from a pod like a sandbox pod that blocked traffic really is blocked.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "fabrikant.fullname" . | trunc 54 | trimSuffix "-" }}-netcheck
+  namespace: {{ include "fabrikant.runnerNamespace" . }}
+  labels:
+    fabrikant.dev/installation: {{ include "fabrikant.installation" . }}
+    fabrikant.dev/component: netcheck
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  # Service links give the proxy's cluster IP without DNS (which must be blocked).
+  enableServiceLinks: true
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.runner.runtimeClassName }}
+  runtimeClassName: {{ . }}
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: {{ .Values.runAsUser }}
+    runAsGroup: {{ .Values.runAsGroup }}
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: netcheck
+      image: {{ include "fabrikant.runnerImage" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command: ["python", "-m", "fabrikant.k8s.netcheck"]
+      env:
+        - {name: FABRIKANT_NO_ENV_FILE, value: "1"}
+        - {name: FABRIKANT_HOME, value: /tmp}
+        - name: FABRIKANT_NETCHECK_PROXY
+          value: "$({{ $proxy | upper | replace "-" "_" }}_SERVICE_HOST):{{ .Values.runner.egressProxy.port }}"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests: {cpu: 10m, memory: 64Mi}
+        limits: {memory: 256Mi}
+{{- end }}

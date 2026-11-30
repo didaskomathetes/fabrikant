@@ -1,11 +1,15 @@
 """Run launcher port (ports & adapters / hexagonal).
 
 The port is the contract defined by the core (``engine.py``) for the
-**execution substrate**: *where* a fully specified run-work call
-is executed. The **scheduling policy** (claim, dedup, priority,
-``queued`` records) lives in the core and stays substrate-independent; the launcher
-only decides whether the work runs in a thread (in-process), a k8s job or
-an ECS task.
+**execution substrate**. It has two sides (ADR 0073):
+
+- *server-side work* (``submit``/``submit_priority``): zero-argument callables that claim a run
+  slot, supervise one run and release the slot. They never leave the server process.
+- *the run itself* (``execute``): a serializable :class:`~fabrikant.launcher.request.RunRequest`,
+  executed in this process, in a Kubernetes Job, ...
+
+The **scheduling policy** (claim, dedup, priority, ``queued`` records) lives in the core and
+stays substrate-independent.
 
 Structural (duck typing) — adapters do not have to inherit, they only have to fulfill the
 signature (like :class:`fabrikant.backends.port.AgentBackend`).
@@ -15,6 +19,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Protocol, TypedDict, runtime_checkable
+
+from .request import RunRequest
 
 
 class LauncherStatus(TypedDict):
@@ -29,14 +35,16 @@ class LauncherStatus(TypedDict):
 
 @runtime_checkable
 class RunLauncher(Protocol):
-    """Substrate that executes run work (in-process threads, k8s jobs, ECS tasks).
+    """Substrate that executes runs (in-process threads, k8s jobs, ECS tasks).
 
     `name` is a class attribute (substrate identifier, e.g. "inprocess").
-    Work callables are zero-arg closures built by the core (claim + ``run_loop``
-    + release); the launcher executes them and knows nothing about runs.
+    `supports_resume` is False if the substrate cannot continue a paused (`needs_approval`) run.
+    Work callables are zero-arg closures built by the core (claim + ``execute``
+    + release); the launcher runs them in the server process and knows nothing about them.
     """
 
     name: str
+    supports_resume: bool
 
     def submit(self, work: Callable[[], None]) -> None:
         """Fire-and-forget work item (trigger runs, retry attempts).
@@ -52,6 +60,24 @@ class RunLauncher(Protocol):
         In-process: own daemon thread (blocks on the slot, occupies no
         pool worker). If the context does not start, ``RuntimeError`` is
         passed on — the core then cleans up claim/wait counter."""
+        ...
+
+    def execute(self, request: RunRequest) -> dict:
+        """Execute one run and block until it has ended; returns the final run record.
+
+        The record is in the run store when this returns, and a substrate failure is a record with
+        status ``error``, not an exception. A remote substrate attaches to a run that is already
+        executing under the same ``run_id`` instead of starting it twice."""
+        ...
+
+    def cancel(self, run_id: str, actor: str | None = None) -> bool:
+        """Request the end of a running run. False if the substrate cannot (or knows no such run)."""
+        ...
+
+    def recover(self) -> list[RunRequest]:
+        """Runs that are still executing outside this process (after a server restart).
+
+        In-process: none, runs die with the server. Raises if the substrate cannot be asked."""
         ...
 
     def status(self) -> LauncherStatus:

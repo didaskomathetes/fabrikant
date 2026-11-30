@@ -48,6 +48,10 @@ def _wait_status(rid: str, status: str) -> dict:
     return rec
 
 
+# `run_loop` receives every field of the run request (ADR 0073); these are the ones a priority run leaves unset.
+_REQUEST_DEFAULTS = {"resume_id": None, "attempt": 0, "retry_of": "", "chain_key": "", "replay_of": ""}
+
+
 def test_start_priority_run_free_lock_runs_immediately(runs_dir, monkeypatch):
     done = threading.Event()
     calls = []
@@ -56,6 +60,7 @@ def test_start_priority_run_free_lock_runs_immediately(runs_dir, monkeypatch):
     assert queued is False
     assert done.wait(5)
     assert calls[0][1] == {
+        **_REQUEST_DEFAULTS,
         "trigger": "manual",
         "note": "n",
         "initial_vars": {"a": "1"},
@@ -126,6 +131,7 @@ def test_requeue_queued_runs(held, runs_dir, monkeypatch):
     assert done.wait(5)
     assert calls == [
         {
+            **_REQUEST_DEFAULTS,
             "trigger": "chat",
             "note": "n",
             "initial_vars": {"k": "v"},

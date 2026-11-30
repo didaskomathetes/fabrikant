@@ -28,6 +28,7 @@ Prometheus gauges, `/api/webhook/...`, `/api/alert/...` see [triggers.md](trigge
 | `/api/run/<id>/stream?project=` | GET | Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` (byte offset); secrets redacted (ADR 0038) |
 | `/api/run/<id>/transcript?after=&limit=` | GET | Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038) |
 | `/api/run/<id>/events` | GET | Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON string); works for legacy JSON and SQL runs. Backs the web UI trace view (issue #128) |
+| `/api/run/<id>/cancel?project=` | POST | Cancel a running remote run ([Kubernetes runner](kubernetes.md)): 202, the run ends shortly as `error`; 404 unknown; 409 not running, or the launcher cannot cancel (in-process) |
 | `/api/chat` | POST `{"message","project","req_id"}` | Chat (command or LLM); answers with `req_id` |
 | `/api/chat/cancel` | POST `{"req_id"}` | Cancel a running chat request (UI button) |
 | `/api/approve` / `/api/reject` | POST `{"project","run_id"}` | Approval gate; the response contains `resumed` (bool) |

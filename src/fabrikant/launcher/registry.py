@@ -6,8 +6,7 @@ adapters. New substrates (``k8s``, ``ecs``) register here — the core
 does not change (analogous to :mod:`fabrikant.backends.registry`).
 
 The factory receives the dependencies injected by the core as keyword arguments
-(in-process: ``pool_factory``/``pool_or_none``); substrates with different
-requirements define their own parameters.
+(``pool_factory``/``pool_or_none``/``run_local``).
 """
 
 from __future__ import annotations
@@ -19,9 +18,18 @@ from ..i18n import t
 from .inprocess import InProcessLauncher
 from .port import RunLauncher
 
+
+def _kubernetes(**kwargs: Any) -> RunLauncher:
+    """Kubernetes adapter, imported only when selected (optional extra ``k8s``)."""
+    from ..k8s.launcher import KubernetesLauncher
+
+    return KubernetesLauncher.from_env(**kwargs)
+
+
 # name → Adapter-Factory. Reihenfolge = Reihenfolge in Fehlermeldungen.
 ADAPTERS: dict[str, Callable[..., RunLauncher]] = {
     "inprocess": InProcessLauncher,
+    "k8s": _kubernetes,
 }
 
 

@@ -57,7 +57,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs |
-| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs: `inprocess` or `k8s` |
+| `FABRIKANT_K8S_CONFIG` | — | Settings file of the Kubernetes runner (required with `k8s`) |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Truthy: the MCP server offers approve and reject |
@@ -126,6 +127,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_IO_DIR` | Exchange directory inside a run pod |
+| `FABRIKANT_WORKER_INPUT_TIMEOUT` | Seconds a run pod waits for its input |
+| `FABRIKANT_WORKER_RETENTION` | Seconds a run pod waits to be fetched |
+| `FABRIKANT_WORKER_PUBLISH_INTERVAL` | Seconds between result publications |
+| `FABRIKANT_NETCHECK_PROXY` | `host:port` of the proxy for the network check |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker`, or `relay` inside a run pod |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 

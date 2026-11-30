@@ -210,6 +210,27 @@ def redact_text(text: str) -> str:
     return text
 
 
+# All patterns but the last (generic ``key=value`` assignments), which would mangle ordinary code and logs.
+_TOKEN_PATTERNS = _REDACT_PATTERNS[:-1]
+
+
+def scrub_text(text: str) -> str:
+    """Mask known secret values and unambiguous token formats: for content that leaves the machine."""
+    text = _redact(text)
+    for pat, repl in _TOKEN_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+
+def scrub(obj: Any) -> Any:
+    """:func:`scrub_text` applied to every string of a JSON-like structure (keys unchanged)."""
+    if isinstance(obj, dict):
+        return {k: scrub(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [scrub(v) for v in obj]
+    return scrub_text(obj) if isinstance(obj, str) else obj
+
+
 def redact_log_tail(text: str) -> str:
     """`redact_text` controlled via `config.ALERT_LOG_REDACTION`. Fail-safe: on
     a redaction error the text is returned unredacted (+ warning), so
