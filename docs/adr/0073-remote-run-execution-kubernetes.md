@@ -9,6 +9,92 @@ Runs execute inside the server process. ADR 0057 names Kubernetes as a later sub
 zero-argument callables, which cannot be sent anywhere. The server must be able to run in the cluster, in a container
 elsewhere, or on a laptop behind NAT; run pods execute repository code and agents and must be treated as untrusted.
 
+## Architecture
+
+Components. The server keeps the scheduling policy and initiates every connection; the pods never call the server.
+All server-to-pod traffic (input, results, sandbox exchange) goes through the Kubernetes API as `pods/exec`.
+NetworkPolicies are default-deny: run and sandbox pods reach only the egress proxy, which may not reach private
+or link-local ranges.
+
+```mermaid
+flowchart LR
+    subgraph server["Fabrikant server (in the cluster, in a container, or behind NAT)"]
+        engine["engine + worker threads<br/>(claim, dedup, priority, retry, alerts)"]
+        launcher["KubernetesLauncher<br/>execute / cancel / recover"]
+        supervisor["RunSupervisor (per run)"]
+        importer["RunImporter<br/>(untrusted, idempotent)"]
+        broker["SandboxBroker (per run)"]
+    end
+
+    subgraph cluster["Kubernetes cluster, runner namespace"]
+        api["Kubernetes API"]
+        subgraph job["Run Job (one per run, backoffLimit 0)"]
+            netcheck["netcheck init container<br/>(fails the pod if isolation is not in force)"]
+            worker["worker: run_loop (engine)<br/>holds the credentials"]
+            outbox["outbox (DirectoryDelivery layout)"]
+            relay["relay client<br/>(sandbox requests)"]
+        end
+        sbx["Sandbox pod (per sandboxed command)<br/>no credentials, no route to the run pod"]
+        proxy["egress proxy (tinyproxy)"]
+    end
+
+    internet["internet (allowlisted hosts)"]
+
+    engine --> launcher --> supervisor
+    supervisor --> importer
+    supervisor --> broker
+    supervisor -- "create Job, poll" --> api
+    supervisor -- "pods/exec: input, results, ack" --> worker
+    broker -- "create pod, pods/exec: request in, output out" --> sbx
+    netcheck -. "gates the pod" .-> worker
+    worker --> outbox
+    worker --> relay
+    worker -- "egress only via proxy" --> proxy
+    sbx -- "egress only via proxy" --> proxy
+    proxy --> internet
+```
+
+Run lifecycle. The server's worker thread blocks in `execute` until the run ends, so `FABRIKANT_WORKERS` and
+`max_parallel` cap the number of Jobs. The import is idempotent: a restarted server re-fetches from the start and
+neither duplicates output nor re-runs an answered sandbox command.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant E as Engine (server)
+    participant S as Supervisor + Broker (server)
+    participant K as Kubernetes API
+    participant R as Run pod (worker)
+    participant X as Sandbox pod
+
+    E->>S: execute(RunRequest)
+    S->>K: create Job (backoffLimit: 0)
+    loop until the pod is Running
+        S->>K: poll Job and pod
+    end
+    S->>R: pods/exec: input.tar.gz, start marker
+    R->>R: unpack the input, run_loop (engine)
+    loop every poll
+        S->>R: pods/exec: read new outbox parts
+        R-->>S: record snapshots, log text, session entries, file chunks (scrubbed)
+        S->>S: import (idempotent, untrusted)
+    end
+    opt sandboxed step
+        R->>R: relay client writes request, worktree bundle, stdin
+        S->>K: create sandbox pod
+        S->>X: pods/exec: bundle, stdin, env, cmd.sh, start marker
+        X->>X: run the command
+        S->>X: pods/exec: stream stdout/stderr, read exit, fetch result bundle
+        S->>R: pods/exec: write the response (stdout/stderr/exit/bundle)
+    end
+    R->>R: final publish, completion marker last
+    S->>R: pods/exec: read the completion, fetch the git bundle
+    S->>S: bundle to refs/fabrikant/runs/<id>, book the run end
+    S->>R: pods/exec: ack
+    R-->>S: exit 0
+    S->>K: delete the Job
+```
+
 ## Decision
 
 ### 1. The launcher port has two sides
