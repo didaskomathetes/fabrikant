@@ -360,7 +360,7 @@
         "title": { "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
         "body": { "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },
         "head": { "type": "string", "description": "pr: head branch (default: the run branch)." },
-        "base": { "type": "string", "description": "pr: base branch (default: project base branch)." },
+        "base": { "type": "string", "description": "git: a new `branch` starts at origin/<base> (fetched), default the workdir HEAD. pr: base branch (default: project base branch)." },
         "labels": {
           "oneOf": [
             { "type": "string" },

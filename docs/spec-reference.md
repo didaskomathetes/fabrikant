@@ -81,7 +81,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `title` | string | optional | pr: PR title. issue (create/edit): issue title. Templates allowed. |
 | `body` | string | optional | http: request body (template allowed). |
 | `head` | string | optional | pr: head branch (default: the run branch). |
-| `base` | string | optional | pr: base branch (default: project base branch). |
+| `base` | string | optional | git: a new `branch` starts at origin/<base> (fetched), default the workdir HEAD. pr: base branch (default: project base branch). |
 | `labels` | string / list of string | optional | pr/issue: labels to set (list or comma-separated string). |
 | `prompt` | string | optional | agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file. |
 | `prompt_file` | string | optional | agent/review: prompt file path (relative to the project root). |

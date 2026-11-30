@@ -3,6 +3,9 @@
 `commit` on a clean tree is a successful no-op
 ("nothing to commit") — idempotent re-runs/resumes do not abort.
 
+`branch` reuses an existing work branch. A new one starts at `origin/<base>` (fetched first) if `base` is
+set, else at the workdir's HEAD (the project branch).
+
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`).
 
@@ -21,7 +24,7 @@ from .. import config, netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..failures import GitError, failed
-from ..gitops import repo_lock
+from ..gitops import _git_fetch, repo_lock
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..secrets import _redact
@@ -60,6 +63,14 @@ def _unstaged_paths(ctx: dict, base: Path) -> list[str]:
     return sorted({p for p in (changed + "\n" + untracked).splitlines() if p})
 
 
+def _fetched_base(ctx: dict, base: Path, name: str) -> str:
+    """Fetch the base branch a new work branch starts from; returns its tracking ref."""
+    name = validate_branch_name(_substitute(name, ctx))
+    with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
+        _git_fetch(base, name)
+    return f"origin/{name}"
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
     summary_parts = []
@@ -75,7 +86,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
     if branch:
         validate_branch_name(branch)
         # Start point priority: origin/<branch> (track, remote ref exists)
-        # → local branch (exists) → HEAD (NEW branch from the base).
+        # → local branch (exists) → NEW branch: origin/<base> if given (issue #144), else HEAD.
         # check=False: a missing ref is exit 1 — normal case, no gate.
         start_point = "HEAD"
         if _git(ctx, base, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
@@ -84,7 +95,11 @@ def _step_git(ctx: dict, step: dict) -> dict:
             ctx, base, "rev-parse", "--verify", "--quiet", f"origin/{branch}", check=False
         ):
             start_point = f"origin/{branch}"
-        _git(ctx, base, "checkout", "-B", branch, start_point)
+        options: list[str] = []
+        if start_point == "HEAD" and step.get("base"):
+            start_point = _fetched_base(ctx, base, str(step["base"]))
+            options = ["--no-track"]  # the base must not become the upstream of the work branch
+        _git(ctx, base, "checkout", *options, "-B", branch, start_point)
         summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:
