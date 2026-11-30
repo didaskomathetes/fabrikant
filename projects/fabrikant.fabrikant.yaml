@@ -357,6 +357,7 @@ loops:
     use: develop
     description: "Issue development (dual-identity, ADR 0010): refined issues → PR → LLM review (PAT) → merge (human only for critical changes)"
     with:
+      title_prefix: "{issue_commit_type}"  # PR titles must follow Conventional Commits
       prompt_file: prompts/fabrikant-develop.prompt.md
       builder_model: "{builder_model}"
       builder_variant: "{builder_variant}"
