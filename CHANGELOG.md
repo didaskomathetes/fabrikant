@@ -27,6 +27,21 @@ All notable changes to fabrikant are documented here. The format follows
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
   the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
 - Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+- Contributing: CI fails a pull request that removes or newly requires a public name without `!` in its title.
+
+### Fixed
+
+- Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
+- Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
+  the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
+  accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
+- German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
+  (`lauf` keeps working as an alias).
+- The chat's LLM dropdown was empty when no provider is configured; it now says so.
+
+## [0.2.1] - 2026-11-30
 
 ### Security
 
