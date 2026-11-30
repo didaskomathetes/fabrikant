@@ -120,6 +120,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   ```yaml
   - type: agent
     backend: claude_code
+    prompt_file: prompts/review.md
     tools: [Read, Grep, Glob, Edit, Write]
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
