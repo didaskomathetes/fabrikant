@@ -1,6 +1,6 @@
 # ADR 0072: Reference documentation is generated from the code
 
-**Status:** Proposed
+**Status:** Accepted (2026-11-30)
 **Affects:** ADR 0047 (spec sources, templates), ADR 0064 (MCP server). Issue #105.
 
 ## Context
@@ -23,7 +23,8 @@ environment variables were missing from the docs. The spec reference, generated 
    describes variables; it does not read them. Code keeps reading them where they are used. The secret mark only
    labels the docs; it does not drive masking.
 5. A `FABRIKANT_*` variable that the code names in a string literal, or in a bundled script, template or deployment
-   file, must be registered, and every operator setting must appear in `fabrikant.env.example`. Tests enforce both.
+   file, must be registered, and every operator setting — a variable not marked as set by fabrikant itself or its
+   tests (item 4) — must appear in `fabrikant.env.example`. Tests enforce both.
 6. `docs/spec-reference.md` keeps its own generator.
 
 ## Consequences
