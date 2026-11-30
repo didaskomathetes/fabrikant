@@ -1,31 +1,33 @@
-# ADR 0056: Deployment-Profil (`homelab|cloud`) mit Adapter-Registry am Composition Root
+# ADR 0056: Deployment profile (`homelab|cloud`) with an adapter registry at the composition root
 
-**Status:** Akzeptiert (2026-11-13)
-**Betrifft:** ADR 0034 (SQLite/Postgres-Storage), Folge-Issues #19, #28
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-13)
+**Affects:** ADR 0034 (SQLite/Postgres storage), follow-up issues #19, #28
 
-Mehrere geplante Issues (#19 Postgres-Registry/Queue, #28 Cloud-Profil) unterscheiden
-`homelab` und `cloud`. Ohne zentralen Mechanismus landet das als `if profile == …` oder
-Feature-Flag in der Business-Logik.
+## Context
 
-## Entscheidung
+Several planned issues (#19 Postgres registry/queue, #28 cloud profile) distinguish
+`homelab` and `cloud`. Without a central mechanism this ends up as `if profile == …` or a
+feature flag in the business logic.
 
-1. **Profil statt Feature-Flags.** Ein Deployment-Profil `homelab|cloud` wird gewählt per
-   `--profile` (CLI) > `FABRIKANT_PROFILE` (Env) > Default `homelab`. Ungültige Werte
-   scheitern mit einer Meldung, die die erlaubten Werte nennt.
-2. **Adapter-Auswahl am Composition Root.** Eine `AdapterRegistry` bildet `(Profil, Port)` auf
-   eine Adapter-Factory ab. Die Auflösung passiert einmal beim Start (`cli.main` →
-   `profiles.compose`); die Business-Logik erhält fertige Adapter und kennt den Profilnamen nicht.
-3. **Erweiterbar.** Neue Ports (Secrets, Queue, Worker) und Adapter werden registriert, die
-   Auswahl-Logik bleibt unverändert. Zunächst nur Port `storage`: `homelab` = lokaler Store
-   (Run-JSONs + SQLite-Session-Log), `cloud` = Platzhalter (`NotImplementedError`, Folge-Issues).
-4. **Absicherung:** `tests/test_profiles.py` scheitert, wenn ein Profilname oder `Profile` außerhalb
-   von `profiles.py` und `cli.py` (Composition Root) im Code auftaucht.
+## Decision
 
-## Konsequenzen
+1. **Profile instead of feature flags.** A deployment profile `homelab|cloud` is selected via
+   `--profile` (CLI) > `FABRIKANT_PROFILE` (env) > default `homelab`. Invalid values
+   fail with a message that lists the allowed values.
+2. **Adapter selection at the composition root.** An `AdapterRegistry` maps `(profile, port)` to
+   an adapter factory. Resolution happens once at startup (`cli.main` →
+   `profiles.compose`); the business logic receives ready-made adapters and does not know the profile name.
+3. **Extensible.** New ports (secrets, queue, worker) and adapters are registered, the
+   selection logic stays unchanged. For now only the port `storage`: `homelab` = local store
+   (run JSONs + SQLite session log), `cloud` = placeholder (`NotImplementedError`, follow-up issues).
+4. **Safeguard:** `tests/test_profiles.py` fails if a profile name or `Profile` shows up in the code
+   outside `profiles.py` and `cli.py` (composition root).
 
-- (+) Profil-Unterschiede sind an einer Stelle sichtbar; Cloud-Adapter kommen ohne Eingriff in die Engine.
-- (−) Mit `--profile cloud` bricht jeder Befehl ab, bis ein Cloud-Storage-Adapter existiert (gewollt, fail fast).
-- (−) Das Adapter-Objekt (`LocalStorage`) ist vorerst nur Beschreibung der lokalen Pfade; die
-  Storage-Schnittstelle selbst definiert ADR 0034 (`RunStore`).
+## Consequences
+
+- (+) Profile differences are visible in one place; cloud adapters are added without touching the engine.
+- (−) With `--profile cloud` every command aborts until a cloud storage adapter exists (intended, fail fast).
+- (−) For the time being the adapter object (`LocalStorage`) is only a description of the local paths; the
+  storage interface itself is defined by ADR 0034 (`RunStore`).

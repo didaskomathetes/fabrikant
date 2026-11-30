@@ -33,6 +33,25 @@ Critical review of the proposal against the guiding principles
 - **Principle 6 (don't overbuild):** a dedicated QA loop plus a dedicated QA
   block is new infrastructure before the simple levers are exhausted.
 
+## Overview
+
+The staged flow: refine writes AC with a verification hint, the develop PR carries `Closes #N`, `pr_review` checks
+the AC before the merge, and the merge closes the issue. An optional stage-3 QA agent after the merge can reopen the
+issue if it finds a missed AC.
+
+```mermaid
+flowchart TD
+    A["refine: AC with a verification hint per criterion"] --> B["develop: PR starts with Closes #N"]
+    B --> C{"pr_review: AC check (before the merge)"}
+    C -- "at least one unmet" --> D["changes_requested → bounded fix rounds"]
+    D --> C
+    C -- "no unmet AC" --> E["merge to main"]
+    E --> F["GitHub closes the issue"]
+    E -. "optional stage 3: read-only QA agent checks the AC on main" .-> G{"QA verdict per AC"}
+    G -- "missed AC" --> H["issue reopened with a comment + label qa-failed (a human decides)"]
+    G -- "all met" --> I["issue stays closed"]
+```
+
 ## Decision
 
 Staged. Each stage is useful on its own; the next one comes only when needed.
