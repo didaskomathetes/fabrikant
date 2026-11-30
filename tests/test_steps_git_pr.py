@@ -60,6 +60,21 @@ def test_ref_exists(tmp_path):
     assert not git._ref_exists(repo, "refs/heads/nope")
 
 
+@pytest.mark.parametrize(
+    ("ref", "content"),
+    [("refs/remotes/origin/work", "garbage\n"), ("refs/heads/work", "ref: refs/heads/gone\n")],
+    ids=["broken", "dangling"],
+)
+def test_corrupt_ref_is_not_a_missing_one(tmp_path, ref, content):
+    repo = _make_repo(tmp_path)
+    path = repo / ".git" / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+    with pytest.raises(RuntimeError, match="warning: ignoring"):
+        git._step_git(_ctx(repo), {"branch": "work"})
+
+
 def test_step_git_noop(tmp_path):
     res = git._step_git(_ctx(tmp_path), {})
     assert res["ok"] is True
