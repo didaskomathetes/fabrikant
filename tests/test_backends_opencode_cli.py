@@ -168,7 +168,10 @@ def test_parse_events_error_message_v2_2_5_shape():
     assert parse_events(out)[4] == "model not found"
 
 
-def test_backend_cmd_env_and_parse(conn):
+def test_backend_cmd_env_and_parse(conn, monkeypatch):
+    # The adapter exists only with the sandbox on: opencode comes from the image, never the server's PATH.
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setattr("shutil.which", lambda *a, **kw: None)
     be = OpenCodeCliBackend(model="lan/qwen", variant="high")
     be.create_task("/tmp", "t", [{"permission": "bash", "pattern": "*", "action": "deny"}])
     assert be._build_cmd() == ["opencode", "run", "--standalone", "--format", "json", "--model", "lan/qwen#high"]

@@ -50,3 +50,7 @@ class DockerRuntime:
 
     def diagnose(self) -> str | None:
         return None if shutil.which(DOCKER_CLI) else t("execution.docker.cli_missing", cli=DOCKER_CLI)
+
+    def has_program(self, program: str) -> None:
+        """Programs come from the sandbox image, not from the host's ``PATH`` (which the container does not get)."""
+        return None

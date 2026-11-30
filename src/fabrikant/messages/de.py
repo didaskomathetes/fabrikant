@@ -218,6 +218,7 @@ MESSAGES: dict[str, str] = {
     "auth.user_already_exists": "Benutzer '{name}' existiert bereits",
     "auth.user_unknown": "Benutzer '{name}' unbekannt",
     "backends._oneshot.backend_cli_not_in_path": "{v1}-Backend: CLI '{cli}' nicht im PATH",
+    "backends._oneshot.cli_not_started": "{v1}-Backend: CLI '{cli}' konnte dort, wo der Agent läuft, nicht gestartet werden (Exit {code}): sie fehlt im Sandbox-Image ({var}) oder ist nicht ausführbar",
     "backends._oneshot.one_shot_backend_exactly_one": "{v1}: One-Shot-Backend — genau ein Prompt pro Session",
     "backends._oneshot.popen_without_stdin": "{v1}: Popen ohne stdin",
     "backends._oneshot.inactive_for_s_no_activity": "{v1} inaktiv seit {v2}s (keine Aktivität)",

@@ -31,7 +31,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
-  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged. A
+  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
+  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
+  it, and a CLI missing there fails the step as `environment` with a message naming it. A
   contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
   timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
   stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start

@@ -9,6 +9,7 @@ nothing left to do.
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass, field
 
 from .port import ExecutionRequest
@@ -46,3 +47,7 @@ class HostRuntime:
 
     def diagnose(self) -> str | None:
         return None
+
+    def has_program(self, program: str) -> bool:
+        """The command runs here: the server's own ``PATH`` decides."""
+        return shutil.which(program) is not None

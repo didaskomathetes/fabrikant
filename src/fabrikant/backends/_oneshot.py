@@ -6,7 +6,7 @@ session registry, `Popen` (prompt via stdin, own process group), the
 only define the differences:
 
   - `name`            class attribute (backend identifier)
-  - `_cli()`          binary name for `health()`
+  - `_cli()`          binary name for `health()` (looked up where the session runs)
   - `_build_cmd()`    argv WITHOUT prompt (prompt goes via stdin)
   - `_parse(out, err, rc)` → {status, text, tokens, cost, tools}
 
@@ -31,7 +31,6 @@ writing and discard the rest on shutdown (copilot:
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import threading
 import time
@@ -42,6 +41,7 @@ from ..agentenv import build_agent_env
 from ..billing import Billing
 from ..execution.port import Execution, ExecutionRequest
 from ..execution.registry import runtime_for
+from ..failures import ENVIRONMENT_EXIT_CODES
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -134,14 +134,28 @@ class OneShotCliBackend:
 
     # ------------------------------------------------------------- Mechanik
     def health(self) -> bool:
-        return shutil.which(self._cli()) is not None
+        return self._cli_problem() is None
 
     def diagnose(self) -> str | None:
-        cli = self._cli()
-        return None if shutil.which(cli) else t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return self._cli_problem()
 
     def unhealthy_kind(self) -> FailureKind:
-        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI not in PATH
+        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI missing, or the sandbox runtime misconfigured
+
+    def _cli_problem(self) -> str | None:
+        """Why the CLI cannot be started where the session will run, or None.
+
+        Asked through the sandbox runtime port (ADR 0075): on the host the server's PATH decides; an
+        isolated runtime takes the CLI from its image, which it cannot look into before the session runs
+        (no requirement on the server's PATH; a CLI missing there fails the session in `poll`)."""
+        cli = self._cli()
+        try:
+            runtime = runtime_for(sandbox.sandbox_enabled())
+        except sandbox.SandboxError as e:
+            return f"{self.name}: {e}"
+        if runtime.has_program(cli) is False:
+            return t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return None
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         sid = f"{self._sid_prefix()}{uuid.uuid4().hex[:12]}"
@@ -227,6 +241,11 @@ class OneShotCliBackend:
                 execution.finish()
             except sandbox.SandboxError as e:
                 return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}, rc, err)
+        if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
+            # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
+            text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
+            failure = {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
+            return self._with_exit(failure, rc, err)
         return self._with_exit(self._parse(out, err, rc), rc, err)
 
     @staticmethod

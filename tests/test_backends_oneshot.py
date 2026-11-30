@@ -1,11 +1,17 @@
 """OneShotCliBackend: Pipe-Mechanik gegen einen ECHTEN Subprozess (kein Fake)."""
 
+import shutil
 import sys
 import time
 import types
 from typing import cast
 
-from fabrikant.backends import OneShotCliBackend
+import pytest
+
+from fabrikant import sandbox
+from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
+from fabrikant.execution import registry as runtime_registry
+from fabrikant.runmodel import FailureKind
 
 # Deutlich größer als der Linux-Pipe-Puffer (64 KiB).
 _BIG_OUTPUT_BYTES = 1_000_000
@@ -322,3 +328,51 @@ def test_tail_short_text_and_no_newline():
     assert _tail("kurz\n") == "kurz"
     assert _tail("x" * 50, limit=10) == "x" * 10
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
+
+
+# ── where the CLI must exist: asked through the sandbox runtime port (ADR 0075) ──
+
+_ONE_SHOT_BACKENDS = [ClaudeCodeBackend, CodexBackend, CopilotBackend]
+
+
+@pytest.mark.parametrize("backend_cls", _ONE_SHOT_BACKENDS)
+@pytest.mark.parametrize("runtime", ["docker"])
+def test_isolated_cli_need_not_be_on_the_server_path(monkeypatch, backend_cls, runtime):
+    """Isolated, the CLI runs from the image: a server without it on its PATH is still healthy."""
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
+    be = backend_cls()
+    assert be.health() is True and be.diagnose() is None
+
+
+@pytest.mark.parametrize("backend_cls", _ONE_SHOT_BACKENDS)
+def test_host_cli_must_be_on_the_server_path(monkeypatch, backend_cls):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
+    be = backend_cls()
+    problem = be.diagnose()
+    assert be.health() is False and problem and be._cli() in problem
+    assert be.unhealthy_kind() is FailureKind.ENVIRONMENT
+
+
+def test_misconfigured_runtime_is_unhealthy_and_named(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "no-such-runtime")
+    be = ClaudeCodeBackend()
+    problem = be.diagnose()
+    assert be.health() is False and problem and "no-such-runtime" in problem
+    assert be.unhealthy_kind() is FailureKind.ENVIRONMENT
+
+
+class _Exit127Backend(_EchoBackend):
+    """A CLI that itself exits 127 on the host."""
+
+    def _build_cmd(self) -> list[str]:
+        return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(127)"]
+
+
+def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
+    """Only an isolated execution reads 127 as "CLI not started": on the host a missing CLI never starts."""
+    r = _final(_Exit127Backend(), tmp_path)
+    assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r

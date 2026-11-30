@@ -56,6 +56,9 @@ class HostExchangeRuntime:
     def diagnose(self) -> str | None:
         return None
 
+    def has_program(self, program: str) -> None:
+        return None  # like a real isolated runtime: only the execution can tell
+
 
 def _no_leftovers(session_id: str) -> list[str]:
     return []

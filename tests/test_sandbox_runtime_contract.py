@@ -28,6 +28,7 @@ from fabrikant.backends import OneShotCliBackend
 from fabrikant.execution import ExecutionRequest, SandboxRuntime, create_runtime, runtime_for
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.runner import run
+from fabrikant.runmodel import FailureKind
 
 _POLL_DEADLINE_S = 120.0
 _SLEEP_LONG = "sleep 600"
@@ -107,6 +108,13 @@ def test_exit_code_output_and_changes_come_back(target, repo):
     assert p.stdout == "one\n" and "to-stderr" in p.stderr
     assert (repo / "a.txt").read_text() == "one\ntwo\n" and (repo / "b.txt").read_text() == "new\n"
     assert _no_exchange_left(repo)
+
+
+def test_a_quiet_command_stays_quiet(target, repo):
+    """The runtime adds nothing to the command's output, e.g. no git message from the exchange when
+    nothing is carried ("Nothing specified, nothing added.", #149)."""
+    p = _run(target, "contract-quiet", "true", repo)
+    assert (p.returncode, p.stdout, p.stderr) == (0, "", "")
 
 
 def test_env_values_reach_the_command_but_not_the_argv(target, repo):
@@ -232,6 +240,45 @@ def test_agent_in_a_subdirectory(target, repo):
         assert res["status"] == "done", res
         assert (repo / "pkg" / "prompt.txt").read_text() == "sub prompt"
     assert not (repo / "prompt.txt").exists()
+    assert _no_exchange_left(repo)
+
+
+_MISSING_CLI = "fabrikant-contract-no-such-cli"
+
+
+class _MissingCli(_CatBackend):
+    """An agent whose CLI exists nowhere."""
+
+    def _cli(self) -> str:
+        return _MISSING_CLI
+
+    def _build_cmd(self) -> list[str]:
+        return [_MISSING_CLI]
+
+
+def test_programs_are_looked_up_where_the_command_runs(target):
+    """The host's PATH answers for the host only; an isolated runtime never asks it (ADR 0075)."""
+    runtime = _runtime(target)
+    if target.isolated:
+        assert runtime.has_program("sh") is None and runtime.has_program(_MISSING_CLI) is None
+    else:
+        assert runtime.has_program("sh") is True and runtime.has_program(_MISSING_CLI) is False
+
+
+def test_a_missing_agent_cli_is_an_environment_failure(target, repo):
+    """On the host the health gate finds it; isolated, the execution does (exit 127) and says so."""
+    be = _MissingCli()
+    if not target.isolated:
+        problem = be.diagnose()
+        assert not be.health() and problem and _MISSING_CLI in problem
+        assert be.unhealthy_kind() is FailureKind.ENVIRONMENT
+        return
+    assert be.health() and be.diagnose() is None
+    sid = be.create_task(str(repo), "t")
+    be.send_prompt(sid, "p", str(repo))
+    res = _poll_until_done(be, sid, repo)
+    assert res["status"] == "failed" and res["failure_kind"] == FailureKind.ENVIRONMENT.value, res
+    assert _MISSING_CLI in res["text"] and sandbox.IMAGE_VAR in res["text"] and res["exit_code"] == 127
     assert _no_exchange_left(repo)
 
 

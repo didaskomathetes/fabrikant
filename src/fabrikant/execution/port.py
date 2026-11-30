@@ -22,6 +22,10 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
   :meth:`SandboxRuntime.diagnose` says why the runtime cannot work, or ``None``.
+- :meth:`SandboxRuntime.has_program` answers whether a program can be started *where the command runs*,
+  never on the server when the command runs elsewhere. An isolated runtime cannot look into its image
+  before an execution: there a missing program ends the command with exit 127 (126: not executable), the
+  shell's codes for it (:data:`fabrikant.failures.ENVIRONMENT_EXIT_CODES`).
 
 Differences that stay adapter specific (documented in ADR 0054, not part of the contract): what the
 exchange does not carry (ignored files, ``.git`` metadata, symlinks) and what it rejects.
@@ -100,4 +104,11 @@ class SandboxRuntime(Protocol):
 
     def diagnose(self) -> str | None:
         """Why this runtime cannot run executions here, or ``None`` when nothing is known to be wrong."""
+        ...
+
+    def has_program(self, program: str) -> bool | None:
+        """Whether an execution of this runtime finds ``program`` on its ``PATH``.
+
+        ``None``: only an execution can tell (the program is in the execution image); a missing one then
+        ends the command with exit 127."""
         ...
