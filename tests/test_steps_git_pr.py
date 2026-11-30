@@ -47,6 +47,42 @@ def test_git_check_false_returns_stderr(tmp_path):
 
 
 # ---------------------------------------------------------------- _step_git
+def test_branch_check_reports_a_git_failure(tmp_path):
+    """Not "the branch exists" followed by a misleading checkout error (issue #156)."""
+    with pytest.raises(RuntimeError, match=r"git rev-parse .*not a git repository"):
+        git._step_git(_ctx(tmp_path), {"branch": "fix/7"})
+
+
+def test_ref_exists(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    assert git._ref_exists(repo, "HEAD")
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
+@pytest.mark.parametrize(
+    ("ref", "content"),
+    [("refs/remotes/origin/work", "garbage\n"), ("refs/heads/work", "ref: refs/heads/gone\n")],
+    ids=["broken", "dangling"],
+)
+def test_corrupt_ref_is_not_a_missing_one(tmp_path, ref, content):
+    repo = _make_repo(tmp_path)
+    path = repo / ".git" / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+    with pytest.raises(RuntimeError, match="warning: ignoring"):
+        git._step_git(_ctx(repo), {"branch": "work"})
+
+
+def test_config_warning_does_not_make_a_missing_ref_a_failure(tmp_path):
+    repo = _make_repo(tmp_path)
+    with (repo / ".git" / "config").open("a") as config_file:
+        config_file.write("[core]\n\tfsync = bogus\n")
+
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
 def test_step_git_noop(tmp_path):
     res = git._step_git(_ctx(tmp_path), {})
     assert res["ok"] is True
