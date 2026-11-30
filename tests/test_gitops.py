@@ -268,6 +268,15 @@ def test_worktree_sync_check(tmp_path):
     assert all(c in "0123456789abcdef" for c in info["head"])
 
 
+def test_worktree_sync_check_detached_uses_configured_branch(tmp_path):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "checkout", "--detach"], check=True, capture_output=True)
+    info = gitops._worktree_sync_check({"repo": {"branch": "develop"}}, repo)
+    assert info["branch"] == "develop"
+    # without a configured repo the raw value stays
+    assert gitops._worktree_sync_check({}, repo)["branch"] == "HEAD"
+
+
 # ---------------------------------------------------------------- _gh_api / _http_post
 class _FakeResp:
     def __init__(self, status, body):

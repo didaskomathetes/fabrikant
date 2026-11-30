@@ -567,16 +567,22 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
                 path.unlink(missing_ok=True)
 
 
+DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
+
+
 def _worktree_sync_check(spec: dict, base: Path) -> dict:
     """Branch/head info for logs & reports.
 
     Two separate calls: `--abbrev-ref` applies globally to all refs, so
     `rev-parse --abbrev-ref HEAD HEAD` would return the branch name for BOTH
-    (instead of branch + commit SHA)."""
+    (instead of branch + commit SHA). Run worktrees are detached (ADR 0028), so
+    `HEAD` is reported as the configured `repo.branch`."""
     branch = subprocess.run(
         ["git", "-C", str(base), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
     head = subprocess.run(["git", "-C", str(base), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if branch == DETACHED_HEAD:
+        branch = (spec.get("repo") or {}).get("branch") or branch
     return {"branch": branch or "?", "head": head or "?"}
 
 
