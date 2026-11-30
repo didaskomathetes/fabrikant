@@ -1,8 +1,8 @@
 # ADR 0075: Kubernetes execution — steps in isolated pods, the run orchestrator as a job, a shared database
 
-**Status:** Proposed (2026-11-30). Revised the same day with the maintainer's decisions on isolation,
-step images, run log, run Job dispatch, shell steps and database deployment; the ADR as a whole is not
-yet accepted.
+**Status:** Accepted (2026-12-01). Proposed 2026-11-30 and revised the same day with the maintainer's decisions
+on isolation, step images, run log, run Job dispatch, shell steps and database deployment; accepted as a whole on
+2026-12-01. The follow-up amendments listed below still need their own approval.
 **Replaces:** the design proposed in PR #136 ("Remote run execution", numbered 0073 there; not on `main`).
 **Affects:** ADR 0034 (run store), ADR 0035/0036 (failure classes, retry), ADR 0047 (spec sources),
 ADR 0050 (agent env), ADR 0051 (egress), ADR 0054 (sandbox exchange), ADR 0056 (deployment profile),
