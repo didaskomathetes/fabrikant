@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from fabrikant import gitops
+from fabrikant import gitops, specs
 from fabrikant.steps import pr_review
 
 APPROVED = json.dumps({"verdict": "approved", "findings": [], "summary": "ok"})
@@ -542,3 +542,30 @@ def test_no_fix_checks_runs_nothing(monkeypatch, tmp_path):
     ran = _fake_shell(monkeypatch, {})
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "critic"}, lambda m: None)
     assert res["ok"] is True and ran == []
+
+
+# ---------------------------------------------------------------- comment_only
+@pytest.mark.parametrize(
+    ("verdict", "label"), [(APPROVED, "Verdict: approved"), (CHANGES, "Verdict: changes requested")]
+)
+def test_comment_only_never_approves_or_requests_changes(monkeypatch, tmp_path, verdict, label):
+    calls = _patch(monkeypatch, [verdict])
+    step = {"repo": "o/r", "model": "m2", "comment_only": True, "max_rounds": 0}
+    pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    [(token, payload)] = calls["reviews"]
+    assert token == "tok-reviewer"
+    assert payload["event"] == "COMMENT"
+    assert payload["body"].startswith(label)
+
+
+@pytest.mark.parametrize(
+    ("step", "valid"),
+    [
+        ({"type": "pr_review", "comment_only": True}, True),
+        ({"type": "pr_review", "comment_only": "yes"}, False),
+        ({"type": "shell", "comment_only": True}, False),
+    ],
+)
+def test_comment_only_is_validated(step, valid):
+    errors = specs._validate_step_common(step, "loop x step 0")
+    assert (not errors) is valid

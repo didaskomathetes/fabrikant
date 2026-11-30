@@ -551,6 +551,7 @@ MESSAGES: dict[str, str] = {
     "specs.github_identity_must_be_one": "{where}: github_identity must be one of {v2} (is {gid!r})",
     "specs.github_identity_token_readable": "{where}: github_identity: the agent/step can read this token and send it anywhere on GitHub; limit the token's permissions, or do the GitHub calls in a separate shell step",
     "specs.fix_checks_sandboxed_only_for_pr_review": "{where}: fix_checks_sandboxed applies only to pr_review steps and must be true/false",
+    "specs.comment_only_only_for_pr_review": "{where}: comment_only applies only to pr_review steps and must be true/false",
     "specs.sandboxed_only_for_shell": "{where}: sandboxed applies only to shell steps and must be true/false",
     "specs.github_identity_only_for_step_types": "{where}: github_identity applies only to {v2} steps",
     "specs.agent_workdir_must_be_a": "{where}: agent workdir must be a string",

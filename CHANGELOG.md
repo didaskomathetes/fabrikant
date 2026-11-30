@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `pr_review`: `comment_only: true` posts the verdict as a COMMENT review, so the loop never approves or requests
+  changes.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or

@@ -7,7 +7,8 @@ the review identity must differ from the PR author (GitHub app).
 Flow per round:
   1. Fetch the PR diff
   2. Cross-model LLM review (verdict contract from ADR 0003)
-  3. Post the verdict as a GitHub review (APPROVE / REQUEST_CHANGES)
+  3. Post the verdict as a GitHub review (APPROVE / REQUEST_CHANGES; ``comment_only: true``: a COMMENT
+     review that names the verdict, so the loop never approves or blocks a PR)
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
@@ -56,6 +57,7 @@ Step def:
     model: <required, review model — cold critic, ≠ builder model>
     max_rounds: 2          # fix rounds after changes_requested (default 2)
     max_findings: 5        # upper bound of findings per round (default 5)
+    comment_only: false    # optional; post COMMENT reviews instead of APPROVE / REQUEST_CHANGES
     fix_backend: …         # optional; default: backend of the builder agent step
     fix_model: …           # optional; default: model of the builder agent step
     fix_variant: …         # optional; default: `variant` of the builder agent step (opencode)
@@ -124,6 +126,8 @@ _PREVIOUS_TEMPLATE = (
 )
 
 DEFAULT_MAX_FINDINGS = 5
+COMMENT_ONLY_KEY = "comment_only"  # step key (bool): never approve or request changes
+COMMENT_EVENT = "COMMENT"
 # Local models (e.g. Qwen) occasionally deliver no valid JSON verdict (#80:
 # unescaped characters in the JSON). A bounded retry heals this without discarding the round.
 VERDICT_RETRIES = 1
@@ -248,7 +252,13 @@ def _resolve_pr_number(ctx: dict, step: dict, repo: str, provider: Provider) -> 
     raise ValueError(t("steps.pr_review.pr_review_pr_number_cannot", raw=raw, branch=branch))
 
 
-def _post_review(provider: Provider, repo: str, pr_number: int, event: str, body: str) -> None:
+def _post_review(
+    provider: Provider, repo: str, pr_number: int, event: str, body: str, comment_only: bool = False
+) -> None:
+    """Post the review; with ``comment_only`` as a COMMENT whose first line carries the verdict."""
+    if comment_only:
+        verdict = "approved" if event == "APPROVE" else "changes requested"
+        event, body = COMMENT_EVENT, f"Verdict: {verdict}\n\n{body}"
     provider.post_review(repo, pr_number, event=event, body=body)
 
 
@@ -363,6 +373,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     # ADR 0059: an escalation approval grants a fresh round budget
     # (ctx variable GRANT_ROUNDS_CTX) — a resumed run is not exhausted immediately.
     max_rounds = max(0, int(step.get("max_rounds", 2))) + int(ctx.get(GRANT_ROUNDS_CTX, 0) or 0)
+    comment_only = step.get(COMMENT_ONLY_KEY) is True
     pushed_sha = ""  # head after the last fix round; empty = round 1
 
     previous: list[dict] = []  # findings of the previous round (convergence, ADR 0039)
@@ -399,7 +410,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
             if acceptance_block:
                 body += "\n\n" + acceptance_block
             body += "\n\n— fabrikant pr_review (Reviewer-Identity)"
-            _post_review(reviewer_provider, repo, pr_number, "APPROVE", body)
+            _post_review(reviewer_provider, repo, pr_number, "APPROVE", body, comment_only)
             return {
                 "ok": True,
                 "summary": f"approved (round {round_i + 1}) · {review_field['summary']}".strip(" ·"),
@@ -410,7 +421,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         body = (verdict.get("summary") or "changes requested") + "\n" + _format_findings(verdict["findings"])
         if acceptance_block:
             body += "\n" + acceptance_block
-        _post_review(reviewer_provider, repo, pr_number, "REQUEST_CHANGES", body)
+        _post_review(reviewer_provider, repo, pr_number, "REQUEST_CHANGES", body, comment_only)
         emit(f"  ⚠ changes_requested ({len(verdict['findings'])} Findings)")
         if round_i >= max_rounds:
             return failed(
