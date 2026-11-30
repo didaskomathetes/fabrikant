@@ -10,6 +10,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
+- Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 
 ### Changed
 
@@ -23,6 +24,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
+- The chat's LLM dropdown was empty when no provider is configured; it now says so.
 
 ### Security
 
