@@ -352,3 +352,29 @@ def test_relay_client_cancelled(tmp_path):
     (tmp_path / "cancel").touch()
     code = relay_client.relay(tmp_path, tmp_path, io.BytesIO(), io.BytesIO(), io.BytesIO())
     assert code == relay_client.EXIT_CANCELLED
+
+
+@pytest.mark.parametrize(
+    ("push_url", "helper"),
+    [
+        ("https://github.com/o/r", "!gh auth git-credential"),
+        ("https://gitlab.com/o/r", ""),
+        ("git@github.com:o/r.git", ""),
+    ],
+)
+def test_pod_checkout_pushes_to_github_with_the_token_through_gh(tmp_path, push_url, helper):
+    source = tmp_path / "source"
+    _repo(source)
+    _git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+    bundle = tmp_path / "repo.bundle"
+    _git(source, "bundle", "create", str(bundle), "refs/remotes/origin/main")
+    root = tmp_path / "pod" / "root"
+
+    runinput._checkout(runinput.RepoInfo(branch="main", push_url=push_url), bundle, tmp_path / "mirror.git", root)
+
+    found = subprocess.run(
+        ["git", "-C", str(root), "config", "--local", "--get", "credential.https://github.com.helper"],
+        capture_output=True,
+        text=True,
+    )
+    assert found.stdout.strip() == helper

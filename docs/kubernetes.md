@@ -26,7 +26,8 @@ NetworkPolicies no run starts (`network isolation check failed`).
 changes, and the server repository gets the ref `refs/fabrikant/runs/<id>`:
 `git log refs/fabrikant/runs/<id>`. No branch or worktree of that repository is touched. A bundle that would contain a
 secret is not delivered (the run log says so). `git: push` and `pr` steps push from the pod to the repository's
-`origin` URL; that needs credentials in `runner.existingSecret`, an HTTPS URL and the host on the proxy allowlist.
+`origin` URL; that needs credentials in `runner.existingSecret`, an HTTPS URL and the host on the proxy allowlist. For
+`github.com`, git takes `GITHUB_TOKEN` from the secret through `gh`; other hosts get no credential helper.
 
 ## Operating
 
