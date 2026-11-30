@@ -23,6 +23,38 @@ Gebraucht wird ein **projektneutrales Werkzeug**: Eine Aufgabe wird beschrieben 
 kurzen Sessions, die zu verschiedenen Zeiten starten. Der Fortschritt ist für das Team sichtbar, und
 der Erfolg wird unabhängig geprüft.
 
+## Übersicht
+
+Der Dispatcher startet fällige Sessions deterministisch; jede Session läuft als
+kurzer Run (checkout → Agent → checkin → publish). Bei `done` prüft ein
+unabhängiges, blindes Audit den Erfolg.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Dispatcher (relay-dispatch, cron)
+    participant S as Session-Run (relay-session)
+    participant A as Agent (Builder-Identität)
+    participant B as Branch fabrikant/relay/N
+    participant AU as Audit (relay-audit, Reviewer-Identität)
+    participant H as Mensch
+
+    D->>D: fälligen Task wählen (max. ein Relay-Run pro Projekt)
+    D->>S: Run starten (POST /api/runs)
+    S->>B: checkout: Freigabe prüfen, Handoff fortsetzen
+    S->>A: Agent arbeitet in kleinen Einheiten
+    A-->>S: Handoff nach jeder Einheit aktualisiert
+    S->>B: checkin: Verify, Stillstand-/Scope-Prüfung
+    S->>B: publish: Relay-Verzeichnis committen, pushen, Status-Kommentar
+    opt Task ist done
+        AU->>AU: Phase 1 blind: Invarianten mit eigenen Queries prüfen
+        AU->>B: Phase 2: Skripte/Logs gegen eigene Messungen prüfen
+        AU->>B: audit-publish: nur AUDIT.md + audit/
+        AU-->>H: Verdikt (beratend): pass → relay: audited, fail → blocked
+        H->>H: Mensch zeichnet ab
+    end
+```
+
 ## Entscheidung
 
 1. **Issue = Auftrag, Branch = Zustand.** Ein Issue mit Opt-in-Label (Default `fabrikant-relay`) ist

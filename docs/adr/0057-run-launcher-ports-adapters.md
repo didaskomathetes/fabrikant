@@ -13,6 +13,37 @@ geplante P3 (ECS/GKE, siehe Modul-Layout in `fabrikant/__init__.py`) braucht
 Remote-Ausführung (k8s-Jobs, ECS-Tasks) — ohne Trennung würde das als
 `if substrate == …`-Zweige in der Engine landen.
 
+## Komponentenübersicht
+
+Der Core definiert den Port `RunLauncher` und importiert nur die Registry; die Registry bildet
+den per `FABRIKANT_LAUNCHER` gewählten Substrat-Namen auf eine Adapter-Factory ab.
+
+```mermaid
+classDiagram
+    class RunLauncher {
+        <<port>>
+        +submit()
+        +submit_priority()
+        +status() LauncherStatus
+        +shutdown()
+    }
+    class InProcessLauncher {
+        +submit()
+        +submit_priority()
+        +status()
+        +shutdown()
+    }
+    class Registry {
+        +create_launcher()
+    }
+    class Engine {
+        +pool_status()
+    }
+    RunLauncher <|.. InProcessLauncher
+    Registry --> RunLauncher : Substrat-Name → Adapter-Factory
+    Engine --> RunLauncher : nutzt nur Port und create_launcher
+```
+
 ## Entscheidung
 
 1. **Port `RunLauncher` (`fabrikant/launcher/port.py`).** Der Core definiert den

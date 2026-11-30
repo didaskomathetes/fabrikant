@@ -8,6 +8,32 @@
 Das Run-Modal lud das Log einmalig und pollte laufende Runs; Prompts, Tool-Calls und Antworten
 der Agent-Session waren in der UI nicht sichtbar.
 
+## Architekturübersicht
+
+Der Client öffnet einen SSE-Stream; der Server liest die Log-Datei tail-artig und sendet
+`log`-, `status`- und `end`-Events plus Keepalive. Ein Abbruch wird über `Last-Event-ID` bzw.
+`?offset=` exakt am Offset fortgesetzt; ohne `EventSource` fällt das Log-Tab auf Polling zurück.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client (Run-Modal)
+    participant S as Server (SSE-Stream)
+
+    C->>S: GET /api/run/<id>/stream (EventSource)
+    loop während der Run läuft
+        S-->>C: log-Events (id = Byte-Offset), status, end
+        S-->>C: keepalive alle 15 s
+    end
+    opt Reconnect nach Verbindungsabbruch
+        C->>S: GET /api/run/<id>/stream mit Last-Event-ID bzw. ?offset=
+        S-->>C: Fortsetzung exakt am Offset (keine Duplikate)
+    end
+    alt kein EventSource oder dauerhafter Verbindungsfehler
+        C->>S: Polling von /log (Fallback)
+    end
+```
+
 ## Entscheidung
 
 1. **`GET /api/run/<id>/stream`** liefert Server-Sent Events (Stdlib, ein Thread pro Verbindung via

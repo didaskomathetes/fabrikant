@@ -15,6 +15,26 @@ Trigger beim nächsten Poll erneut ein. (2) Ein pausierter `needs_approval`-Run 
 seinen Claim frei (ADR 0028: „zählt nicht als aktiv“), ein zweiter Run desselben
 Loops + Bezugs kann starten.
 
+## Überblick
+
+Eingereihte Trigger werden in-memory dedupliziert; beim Claim blockiert ein pausierter
+`needs_approval`-Run denselben Bezug, bis auf das Resume des eigenen Runs.
+
+```mermaid
+flowchart TD
+    A["Trigger feuert (Poll-Tick)"] --> B{"Trigger (project, loop, trigger) bereits eingereiht?"}
+    B -- "ja" --> C["zweites Einreihen verwerfen (in-memory-Dedup)"]
+    B -- "nein" --> D["in Queue einreihen (Eintrag fällt, sobald work() startet)"]
+    D --> E["claim_run"]
+    E --> F{"blocking (manueller Run)?"}
+    F -- "ja" --> G["Claim wird nicht blockiert"]
+    F -- "nein" --> H{"Run mit needs_approval für selben Loop + Bezug?"}
+    H -- "nein" --> I["Claim OK"]
+    H -- "ja" --> J{"eigener Run (exclude_run_id)?"}
+    J -- "ja" --> I
+    J -- "nein" --> K["Claim = None (blockiert bis Approve/Reject)"]
+```
+
 ## Entscheidung
 
 - `_safe_run` merkt sich eingereihte Trigger `(project, loop, trigger)` in-memory und

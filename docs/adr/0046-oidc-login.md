@@ -8,6 +8,36 @@
 In Firmen läuft die Anmeldung über einen zentralen IdP (Entra ID, Okta, Keycloak, AWS Cognito).
 Eigene Passwörter pro Tool sind dort meist nicht erlaubt. Alle genannten IdPs sprechen OpenID Connect.
 
+## Ablaufübersicht
+
+Der Login folgt dem OIDC Authorization Code Flow mit PKCE: Fabrikant erzeugt `state`, `nonce`
+und die PKCE-Challenge, der IdP liefert den Code, Fabrikant tauscht ihn gegen ein ID-Token,
+prüft es per JWKS und leitet die Rolle aus dem Groups-Claim ab.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant F as Fabrikant
+    participant I as IdP (OIDC)
+
+    B->>F: GET /api/login/oidc (keine Session)
+    F->>F: state (einmalig, TTL 10 min), nonce, PKCE (S256) erzeugen
+    F-->>B: Redirect zum IdP (Authorization Code Flow)
+    B->>I: Autorisierung (state, nonce, code_challenge)
+    I-->>B: Redirect an /api/oidc/callback mit Code
+    B->>F: GET /api/oidc/callback
+    F->>I: Token-Austausch (client_secret_post)
+    I-->>F: ID-Token
+    F->>F: JWKS-Signatur + iss/aud/exp/iat/sub + nonce prüfen
+    F->>F: Rollen-Mapping (Groups-Claim → Rollen, höchste gewinnt)
+    alt gemappte Rolle
+        F-->>B: Session-Cookie setzen (Rolle fixiert)
+    else keine Rolle
+        F-->>B: 403, keine Session
+    end
+```
+
 ## Entscheidung
 
 - **Ein generischer OIDC-Client** statt einzelner Integrationen (`FABRIKANT_AUTH=oidc`, Modul `oidc.py`).

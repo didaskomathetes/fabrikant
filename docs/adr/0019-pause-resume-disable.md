@@ -8,6 +8,37 @@ During failure cascades (e.g. `review-pr` failing every 5 minutes) or
 maintenance there was no switch other than editing the spec or stopping the
 server.
 
+## Overview
+
+Per project and per loop, a run state of `active`, `paused` or `disabled`
+(optionally with `until` for auto-resume); the project state beats the loop
+state, and running runs are never affected.
+
+```mermaid
+stateDiagram-v2
+    [*] --> active
+    active --> paused: pause (UI/CLI/chat/API)
+    active --> disabled: disable
+    paused --> active: resume
+    paused --> disabled: disable
+    disabled --> active: resume
+    disabled --> paused: pause
+    paused --> active: until expires (checked every tick)
+    disabled --> active: until expires (checked every tick)
+
+    note right of paused
+        Scheduler triggers neither fire nor poll;
+        manual runs are allowed.
+        Checked at enqueue and again at execution:
+        queued trigger runs are discarded.
+    end note
+    note right of disabled
+        No scheduler triggers and no manual runs.
+        Checked at enqueue and again at execution:
+        queued trigger and manual runs are discarded.
+    end note
+```
+
 ## Decision
 
 - State `active` | `paused` | `disabled`, optionally `until` (auto-resume), per

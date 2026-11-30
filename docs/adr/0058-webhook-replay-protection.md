@@ -13,6 +13,38 @@ ausgeklammert, weil er für alle Trigger Pflicht-Header und eine neue
 Signatur-Form bedeutet hätte und damit inkompatibel mit bestehenden Aufrfern
 gewesen wäre.
 
+## Ablauf
+
+Die Prüfung läuft in fester Reihenfolge ab — Signatur zuerst, damit
+Fehlermeldungen zu Timestamp/Nonce nur für authentische Requests entstehen
+(kein Orakel) und eine falsche Signatur keine Nonce „verbrennt“.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Aufrufer
+    participant W as Webhook-Trigger (replay_protection: true)
+    participant N as NonceCache (In-Prozess, TTL 600 s)
+
+    C->>W: Request mit X-Fabrikant-Signature, X-Fabrikant-Timestamp, X-Fabrikant-Nonce
+    W->>W: 1. Signatur: HMAC über <timestamp>.<nonce>.<body>
+    alt Signatur ungültig
+        W-->>C: 401 (keine Nonce wird „verbrannt“)
+    end
+    W->>W: 2. Frischheitsfenster: |now − timestamp| ≤ ±300 s
+    alt Timestamp abgelaufen oder nicht endlich (nan, inf)
+        W-->>C: 401 „Timestamp abgelaufen“
+    end
+    W->>N: 3. Nonce bereits gesehen?
+    alt Nonce bereits verwendet
+        N-->>W: ja
+        W-->>C: 401 „Nonce bereits verwendet“
+    else neue Nonce
+        N->>N: Nonce merken (TTL = 2 × Fenster = 600 s)
+        W-->>C: 200 — Run wird gestartet
+    end
+```
+
 ## Entscheidung
 
 Replay-Schutz ist **opt-in pro Trigger** und ändert nichts am bestehenden

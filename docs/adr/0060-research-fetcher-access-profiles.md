@@ -34,6 +34,37 @@ immer privaten Code im Container. Breiter Egress für Recherche-Sessions scheide
 Außerdem gilt: Inhalte aus dem offenen Web sind der wichtigste Weg für Prompt Injection. Wer
 fremde Seiten liest, liest auch Anweisungen, die dort für Agenten versteckt wurden.
 
+## Überblick
+
+Die Session beantragt Abrufe, der Host führt sie aus; nicht automatisch
+freigegebene URLs gehen gebündelt an einen Menschen, jeder Inhalt durchläuft
+vor der Übergabe die Scan-Pipeline.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Relay-Session (Agent)
+    participant D as relay-dispatch (Host)
+    participant F as Fetcher (gehärteter Container)
+    participant P as Scan-Pipeline (Stufen A/B/C)
+    participant H as Mensch (Gate `access`)
+
+    S->>D: `fetch/requests.json` (Queries + URLs), Status `waiting_fetch`
+    D->>F: Fetch-Schritt starten (Host, kein Agent)
+    F->>F: Suche → Herkunftsprotokoll `fetch/ledger.jsonl`
+    F->>F: Freigabe: Herkunft/Profil-Domains automatisch
+    alt URL nicht automatisch freigegeben
+        F->>H: gebündelter Freigabe-Request (Eskalation `access`)
+        H-->>F: freigeben / ablehnen (oder Timeout 24 h)
+    end
+    F->>P: abgerufener Inhalt (vor der Übergabe)
+    P-->>F: `clean` / `suspicious` / `quarantined`
+    alt `quarantined`
+        F->>H: Quelle in `fetch/quarantine/` (Audit + Mensch)
+    end
+    F->>S: `sources/<id>.md` (untrusted, gerahmt)
+```
+
 ## Entscheidung
 
 Drei Mechanismen, nach Häufigkeit geordnet. Der Agent bekommt in keinem davon mehr Netz, als

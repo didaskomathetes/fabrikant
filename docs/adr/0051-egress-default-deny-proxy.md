@@ -13,6 +13,20 @@ reicht nicht (OWASP: Injection ist nicht perfekt veränderbar) — die Kontrolle
 der Plattform sitzen. ADR 0050 (Env-Allowlist) begrenzt, *was* zu stehlen ist; dieses
 ADR begrenzt, *wohin* es gehen kann.
 
+## Netzwerktopologie
+
+Agent-Container hängen im `internal`-Netz `fabrikant-sandbox` ohne direkten Internetzugang;
+jeder Egress läuft über den Tinyproxy im `fabrikant-egress`-Netz, der nur die Allowlist
+erreicht. Abgewiesene Ziele landen im Denied-Log.
+
+```mermaid
+flowchart LR
+    A["Agent-Container (fabrikant-sandbox, internal — kein direkter Internetzugang)"] --> P["Tinyproxy-Container (fabrikant-egress, Default-Deny)"]
+    H["Host-Clienten (via published Port)"] --> P
+    P -- "erlaubte Domäne (Allowlist: github.com, api.anthropic.com, …)" --> I["Internet (nur Allowlist)"]
+    P -- "nicht erlaubte Domäne" --> D["Denial (Proxying refused) → Denied-Log (Injection-Signal)"]
+```
+
 ## Entscheidung
 
 - **Netzwerktopologie (Docker):** Zwei Netzwerke — `fabrikant-egress` (Bridge, mit

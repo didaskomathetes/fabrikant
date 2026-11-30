@@ -10,6 +10,30 @@ Phase 3 verlangt den Zyklus Alert → Triage → Workflow → Hotfix-PR → Veri
 Alert-Quellen sind Sentry und CloudWatch. `on_webhook` (ADR 0027) liefert Auth und
 Payload→Variablen, kennt aber keine Alert-Formate und keine Triage.
 
+## Ablaufübersicht
+
+Ein Alert wird authentifiziert, normalisiert und von einem Triage-Loop klassifiziert; ein
+deterministisches `alert_route`-Mapping entscheidet, ob ein Hotfix-Run startet, der hinter den
+bestehenden Gates endet.
+
+```mermaid
+flowchart TD
+    A["Alert-Quelle (Sentry / CloudWatch)"] --> B["Intake: on_alert-Route (HMAC-Auth)"]
+    B --> C{"Auth / Payload gültig?"}
+    C -- "nein" --> X1["401 / 400 / 422"]
+    C -- "ja" --> D["Normalisierung zu alerts.Alert (alert_*-Variablen)"]
+    D --> E{"CloudWatch-Zustand = ALARM?"}
+    E -- "nein" --> X2["200 ignored, kein Run"]
+    E -- "ja" --> F["Triage-Loop (llm-Step, read-only)"]
+    F --> G["Kategorie: bug / infra / noise / unknown"]
+    G --> H["alert_route: deterministisches Mapping per Spec-Tabelle"]
+    H -- "ungemapp / unknown" --> X3["Fallback (Default none): kein Hotfix, Run endet pass"]
+    H -- "gemappt (z. B. bug → hotfix)" --> I["Hotfix-Run (eigener Run, eigene Gates)"]
+    I --> J["Fix (agent) → verify → pr"]
+    J --> K["Gates: pr_review / human_gate / pr_merge"]
+    K --> L["Merge"]
+```
+
 ## Entscheidung
 
 - **Intake:** neuer Trigger `on_alert` (`source: sentry|cloudwatch`, `secret_env`) und Route

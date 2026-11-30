@@ -9,6 +9,41 @@ The server binds to 127.0.0.1 and checks only Origin/an optional bearer token. A
 tunnel (cloudflared) would make it public: `POST /api/runs` without an
 `Origin` header (curl) passes the Origin check and starts shell steps.
 
+## Overview
+
+A webhook request is authenticated by an HMAC signature over the raw body;
+only a verified request with a valid payload can start a run.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller (server)
+    participant S as Server (webhook route)
+    participant R as Run
+
+    C->>S: POST /api/webhook/<project>/<loop> (body, X-Fabrikant-Signature)
+    S->>S: verify HMAC-SHA256 over the raw body
+    alt missing/wrong signature, unknown project/loop, no trigger, unset secret
+        S-->>C: 401 (uniform, no existence oracle)
+    else signature valid
+        S->>S: parse payload into variables
+        alt invalid JSON / not an object
+            S-->>C: 400
+        else missing mapped field
+            S-->>C: 422
+        else body over 1 MB
+            S-->>C: 413
+        else payload valid
+            S->>R: start run (trigger on_webhook)
+            alt project lock held
+                S-->>C: 409
+            else
+                S-->>C: 200 with run_id
+            end
+        end
+    end
+```
+
 ## Decision
 
 - **Route:** `POST /api/webhook/<project>/<loop>`; the loop needs an

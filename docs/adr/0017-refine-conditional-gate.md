@@ -28,6 +28,38 @@ uncritical issues is therefore redundant.
 In addition, `needs approval` was manual twice over: approving only set the label
 `needs approval`, after which the human had to relabel by hand on GitHub.
 
+## Overview
+
+The refine loop pauses for a human only when the classify step yields `needs
+approval` or `close proposed`; `ready for development` flows straight into
+`develop`.
+
+```mermaid
+flowchart TD
+    classify["classify step"]
+    ready["ready for development"]
+    na["needs approval"]
+    cp["close proposed"]
+
+    classify --> ready
+    classify --> na
+    classify --> cp
+
+    ready --> labelReady["label immediately, no pause"]
+    labelReady --> develop["develop starts"]
+
+    na --> labelNA["label 'needs approval' immediately"]
+    labelNA --> gateNA["pause: human gate"]
+    gateNA -- approve --> promote["'needs approval' → 'ready for development'"]
+    promote --> develop
+    gateNA -- reject --> endNA["label stays, run ends; human decides manually"]
+
+    cp --> labelCP["label 'close proposed' + close proposal in the body"]
+    labelCP --> gateCP["pause: human gate"]
+    gateCP -- approve --> closeIssue["reasoning comment + close"]
+    gateCP -- reject --> endCP["label stays, run ends; human decides manually"]
+```
+
 ## Decision
 
 In the refine loop the human decides **only** when the classify step detects

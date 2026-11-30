@@ -28,6 +28,30 @@ Host — im Container gibt es den Pfad nicht, git funktioniert dort nicht. Und d
 das nächste `git status` von fabrikant auf dem Host führt den Befehl dann mit fabrikants Rechten
 aus. Das Haupt-`.git` mit zu mounten, gäbe dem Agenten Hooks und Config des echten Repos.
 
+## Austausch-Ablauf
+
+Der Worktree wird als `base.bundle` in den Container kopiert, der Agent arbeitet in einem
+eigenen Klon und liefert ein `result.bundle` zurück, das Fabrikant prüft, bevor der
+auf dem Host berechnete Diff per `git apply` in den Worktree übernommen wird.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worktree (Host)
+    participant F as Fabrikant (Host)
+    participant C as Sandbox-Container (per Run)
+
+    F->>W: Worktree-Stand lesen (HEAD + uncommitted + untracked)
+    F->>C: base.bundle als /in (read-only) mounten
+    C->>C: Bundle nach /work/repo klonen
+    C->>C: Agent arbeitet (eigenes git)
+    C->>C: git add -A, Commit, result.bundle nach /out
+    C-->>F: result.bundle
+    F->>F: Prüfung: reguläre Datei, fsck, Abstammung, keine .git/Symlinks/Gitlinks, Größenlimits
+    F->>C: Container beenden (docker rm -f)
+    F->>W: Diff (auf dem Host berechnet) per git apply anwenden
+```
+
 ## Entscheidung
 
 Mit `FABRIKANT_SANDBOX=1` hüllt `OneShotCliBackend.send_prompt` den Agent-Befehl in

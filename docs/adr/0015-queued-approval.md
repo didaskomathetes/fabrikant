@@ -11,6 +11,20 @@ effectively blocked.
 
 ## Decision
 
+An approval given while the project lock is held is not rejected: the run is queued, a resume worker waits for the
+lock, and after acquiring it the status is re-checked — a reject while waiting wins.
+
+```mermaid
+stateDiagram-v2
+    [*] --> needs_approval
+    needs_approval --> approval_queued: approve while the project lock is held (record gets approval_queued, resumed = true)
+    approval_queued --> waiting_for_lock: resume worker waits blocking for the project lock
+    waiting_for_lock --> recheck_status: lock acquired
+    recheck_status --> needs_approval: reject while waiting wins (no resume)
+    recheck_status --> resumed: resume the run
+    resumed --> [*]
+```
+
 - Approving while the lock is held is **accepted and queued**: the run record
   gets `approval_queued: <ISO time>` and stays `needs_approval`. A resume worker
   thread waits **blocking** for the project lock and then continues. `resumed` in

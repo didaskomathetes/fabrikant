@@ -14,6 +14,24 @@ Settings-Menü der UI pflegt und die Steps beim Namen referenzieren.
 Erste Stufe: LLM-Provider und Agent-Backends. GitHub, GitHub-Apps und SonarQube folgen mit demselben
 Modell (eigene `kind`-Werte), sobald der Token-Refresh-Ablauf (ADR 0010) dafür angepasst ist.
 
+## Überblick
+
+Beim Dispatch eines Steps gilt die Rangfolge Step-Felder > `connection:` > Default-Verbindung > Env;
+Env-Provider erscheinen als schreibgeschützte Verbindungen.
+
+```mermaid
+flowchart TD
+    A["Dispatch eines agent/review/pr_review-Steps"] --> B{"Step-Felder gesetzt (backend/endpoint/model/…)?"}
+    B -- "ja" --> Z["Step-Felder gelten"]
+    B -- "nein" --> C{"explizites connection: im Step?"}
+    C -- "ja" --> C1{"bekannt und backend passt?"}
+    C1 -- "nein" --> E["Environment-Fehler"]
+    C1 -- "ja" --> D["benannte Verbindung (UI)"]
+    C -- "nein" --> F{"Default-Verbindung passt (backend fehlt oder Treiber passt)?"}
+    F -- "ja" --> G["Default-Verbindung"]
+    F -- "nein" --> H["Env-Verbindung (schreibgeschützt, source: env)"]
+```
+
 ## Entscheidung
 
 1. **Datenmodell:** Tabelle `connections` im SQL-Store (Alembic-Revision 0002, unabhängig vom

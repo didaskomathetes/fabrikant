@@ -17,6 +17,24 @@ gemeldeten Findings behoben hatte. Ursachen:
   korrigierte seine eigenen Findings, der nächste Cold Critic desselben Modells
   bewertete das.
 
+## Überblick
+
+Ab Runde 2 verifiziert der Reviewer zuerst die Findings der Vorrunde; nur neue `high`-Findings oder
+Regressionen blockieren. Fix-Runden laufen mit dem Builder, nicht mit dem Reviewer.
+
+```mermaid
+flowchart TD
+    A["Review-Runde (frischer Reviewer)"] --> B{"Runde ≥ 2?"}
+    B -- "ja" --> C["Vorrunden-Findings im Prompt: zuerst verifizieren"]
+    B -- "nein" --> D["voller Review (Runde 1)"]
+    C --> E{"alle Vorrunden-Findings behoben und kein neues high-Finding / keine Regression?"}
+    D --> E
+    E -- "ja" --> F["Verdict: approved"]
+    E -- "nein" --> G["Findings (max. 5, schwerste zuerst, mit optionaler suggestion)"]
+    G --> H["Fix-Runde durch den Builder (Backend/Modell des letzten Agent-Steps)"]
+    H --> A
+```
+
 ## Entscheidung
 
 1. **Vorrunden-Kontext:** Ab Runde 2 enthält der Review-Prompt die Findings der

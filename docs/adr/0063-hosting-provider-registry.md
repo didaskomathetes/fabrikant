@@ -24,6 +24,35 @@ Two gaps follow:
 The adapter-registry pattern is already established in the codebase (ADR 0056, deployment
 profiles; ADR 0057, `RunLauncher`). This ADR applies the same pattern to hosting.
 
+## Overview
+
+`get_provider` collapses to *resolve a name, then call its factory*. The
+registry is filled at import: built-in adapters register themselves, and
+third-party packages are discovered via entry points (a broken entry point is
+skipped, never fatal).
+
+```mermaid
+flowchart TD
+    A["get_provider(repo, spec, role)"] --> B{"explicit hosting: spec field?"}
+    B -- "yes" --> N["provider name (any registered provider)"]
+    B -- "no" --> C{"repo-URL host inference"}
+    C -- "github.com" --> N
+    C -- "any other host" --> N
+    B -- "no" --> D["default: github"]
+    D --> N
+    N --> R["registry lookup: get_factory(name)"]
+    R -- "unknown name" --> E["HostingConfigError"]
+    R -- "found" --> F["factory(repo, spec, role) → Provider"]
+
+    subgraph disc["discovery (once, at fabrikant.hosting import)"]
+        B1["built-in adapters register themselves"]
+        EP["entry points: fabrikant.hosting_provider (third-party packages)"]
+        EP -- "load_entry_points()" --> R
+        EP -- "broken entry point" --> S["skipped, never fatal"]
+        B1 --> R
+    end
+```
+
 ## Decision
 
 1. **Provider registry (`fabrikant/hosting/registry.py`).** A name → *factory* map. A **factory**

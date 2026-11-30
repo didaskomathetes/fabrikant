@@ -17,6 +17,42 @@ approve/reject check and write without atomicity, queries read all files. Run JS
 
 A different storage medium alone (such as JSON columns in a DB) does not solve this.
 
+## Overview
+
+The run and approval state machines are defined once and enforced by the store;
+the reaper can move a stuck run to `error`. The core schema is strictly relational.
+
+```mermaid
+stateDiagram-v2
+    state "Run" as run {
+        [*] --> running
+        running --> needs_approval: approval requested
+        needs_approval --> running: approved
+        needs_approval --> rejected: rejected
+        running --> pass
+        running --> fail
+        running --> error
+        needs_approval --> error: reaper
+    }
+    state "Approval" as approval {
+        [*] --> pending
+        pending --> queued
+        queued --> approved
+        pending --> approved
+        pending --> rejected
+        queued --> rejected
+    }
+```
+
+```mermaid
+erDiagram
+    RUNS ||--o{ STEPS : "has"
+    RUNS ||--o{ APPROVALS : "has"
+    RUNS ||--o{ REVIEW_RESULTS : "has"
+    RUNS ||--o{ RUN_VARIABLES : "has"
+    RUNS ||--o{ EVENTS : "has"
+```
+
 ## Decision
 
 1. **Runs are typed.** Run, step, approval, usage and review result become a domain model

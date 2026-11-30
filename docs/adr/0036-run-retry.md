@@ -25,6 +25,25 @@ Tagesende ergibt 1 246 Records → 72 (40× `develop`).
 ADR 0014 lehnte Auto-Retry wegen der Gefahr einer Endlosschleife bei dauerhaft kaputten Issues ab.
 Mit der Fehlerklassifikation lässt sich diese Gefahr gezielt ausschließen.
 
+## Übersicht
+
+Eine Kette hält den Wiederholungszustand eines Auftrags `(Projekt, Loop, Trigger)`;
+die Ereignisse aus der Entscheidung 4 treiben den Zustandsautomaten.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: Run 0 scheitert (Klasse in on, max > 0)
+    pending --> pending: Versuch n < max scheitert (Klasse in on)
+    pending --> exhausted: Versuch max scheitert / Klasse außerhalb von on
+    pending --> resolved: Run desselben Schlüssels endet pass
+    pending --> dismissed: Versuch am Approval-Gate rejected / Trigger nicht mehr gültig / UI verwerfen
+    exhausted --> pending: UI jetzt erneut (volles Budget)
+    exhausted --> resolved: Run desselben Schlüssels endet pass
+    exhausted --> dismissed: Trigger nicht mehr gültig / UI verwerfen
+    resolved --> [*]
+    dismissed --> [*]
+```
+
 ## Begriffe
 
 - **Run 0:** der reguläre Run eines Triggers (Poll, Webhook, Cron-Tick, manuell).

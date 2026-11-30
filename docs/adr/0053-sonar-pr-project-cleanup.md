@@ -13,6 +13,23 @@ und sammelte sich in SonarQube an (ein Projekt pro historischer PR). Seit #524
 entstehen **keine** `:pr-<n>`-Projekte mehr — der Bestand an Legacy-Projekten
 ist statisch und wird nur noch abgebaut.
 
+## Überblick
+
+Der tägliche main-Scan listet die Sonar-Projekte, filtert die Legacy-PR-Projekte und löscht nur
+deren, deren PR geschlossen ist; unbestimmte Statuses bleiben (fail-safe).
+
+```mermaid
+flowchart TD
+    A["täglicher main-Scan (nach Quality-Gate-OK)"] --> B["alle Sonar-Projekte listen (paginiert)"]
+    B --> C{"Key passt zu <base>:pr-<n>?"}
+    C -- "nein" --> D["bleibt unangetastet (main-Key, fremde Keys)"]
+    C -- "ja" --> E["PR-Status ermitteln (gh api)"]
+    E --> F{"Status?"}
+    F -- "open" --> G["behalten"]
+    F -- "closed (gemergt oder nicht)" --> H["Projekt löschen"]
+    F -- "unbestimmt (404, API-Fehler, kaputtes JSON)" --> G
+```
+
 ## Entscheidung
 
 1. **Python-Helfer `scripts/sonar-pr-cleanup.py`** (Muster: `scripts/pr-status.py`),
