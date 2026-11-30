@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config, gitops, spec_sources
+from ..hosting.base import GITHUB_HOST, repo_host
 from ..launcher.request import RunRequest
 from .branches import loop_branches
 
@@ -30,6 +31,9 @@ BUNDLE_NAME = "repo.bundle"
 FILES_DIR = "files"
 PROMPTS_DIR = "prompts-input"
 _PROMPT_KEY = "prompt_file"
+# git takes the GitHub token from the pod's environment through gh (the run image has no credential helper).
+_GITHUB_CREDENTIAL_KEY = f"credential.https://{GITHUB_HOST}.helper"
+_GITHUB_CREDENTIAL_HELPER = "!gh auth git-credential"
 # Spec keys that point to files or settings of the server's machine.
 _SERVER_ONLY_KEYS = (gitops.SPEC_ENV_FILE_KEY, "vars", "relay", "_path", "_error")
 
@@ -145,6 +149,8 @@ def _checkout(info: RepoInfo, bundle: Path, mirror: Path, root: Path) -> None:
     _git(root.parent, "clone", "-q", "--branch", info.branch, str(mirror), str(root))
     if info.push_url:
         _git(root, "remote", "set-url", "--push", "origin", info.push_url)
+        if info.push_url.startswith("https://") and repo_host(info.push_url) == GITHUB_HOST:
+            _git(root, "config", _GITHUB_CREDENTIAL_KEY, _GITHUB_CREDENTIAL_HELPER)
     for key, value in (("user.name", info.user_name), ("user.email", info.user_email)):
         _git(root, "config", key, value or ("fabrikant" if key == "user.name" else "fabrikant@localhost"))
 
