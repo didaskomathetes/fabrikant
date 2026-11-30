@@ -32,6 +32,11 @@ All notable changes to fabrikant are documented here. The format follows
   memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
   the runtime setting is an error, never a silent fallback to the host.
   A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
+- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
+  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
+  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
+  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
+  the `kind` CI job tests it (#115, #140).
 
 ### Changed
 

@@ -1,0 +1,34 @@
+{{- if .Values.executor.serviceAccounts }}
+# What the server's account may do here (stage 1: the server creates execution pods): manage pods and exec into
+# them to stream the exchange. No Secrets, no other resources; the namespace holds no Secrets (#140).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "steps.fullname" . }}-executor
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "steps.fullname" . }}-executor
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "steps.fullname" . }}-executor
+subjects:
+  {{- range .Values.executor.serviceAccounts }}
+  - kind: ServiceAccount
+    name: {{ required "executor.serviceAccounts[].name is required" .name }}
+    namespace: {{ required "executor.serviceAccounts[].namespace is required" .namespace }}
+  {{- end }}
+{{- end }}

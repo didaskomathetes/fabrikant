@@ -83,9 +83,10 @@ jobs:
 
   kubernetes:
     # Kubernetes sandbox runtime on a throwaway kind cluster (ADR 0075 decision 12.1): Calico enforces
-    # NetworkPolicies, the test namespace enforces the restricted Pod Security Standard. Runs the runtime contract
-    # suite, the credential checks and the develop loop with a stand-in agent. FABRIKANT_TEST_K8S_REQUIRED makes a
-    # missing cluster or setting fail the tests instead of skipping them. No tokens, no LLM.
+    # NetworkPolicies, the test namespaces enforce the restricted Pod Security Standard, the step namespace chart
+    # (deploy/helm/fabrikant-steps) isolates the execution pods. Runs the runtime contract suite, the credential and
+    # isolation checks and the develop loop with a stand-in agent. FABRIKANT_TEST_K8S_REQUIRED makes a missing
+    # cluster or setting fail the tests instead of skipping them. No tokens, no LLM.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -93,7 +94,9 @@ jobs:
       KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d # kind-linux-amd64
       KIND_CLUSTER: fabrikant-ci
       FABRIKANT_TEST_K8S_NAMESPACE: fabrikant-test
+      FABRIKANT_TEST_K8S_OPEN_NAMESPACE: fabrikant-test-open
       FABRIKANT_TEST_K8S_IMAGE: fabrikant-sandbox-stub:ci
+      FABRIKANT_TEST_K8S_GATE_IMAGE: fabrikant:ci
       FABRIKANT_TEST_K8S_CONTEXT: kind-fabrikant-ci
       FABRIKANT_TEST_K8S_REQUIRED: "1"
     steps:
@@ -112,10 +115,18 @@ jobs:
           echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
           install -m 0755 "$RUNNER_TEMP/kind" "$HOME/.local/bin/kind"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build the stand-in sandbox image
-        run: docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub
-      - name: Create the cluster (Calico, restricted namespace, image loaded)
-        run: bash scripts/kind-cluster.sh up "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE" "$FABRIKANT_TEST_K8S_IMAGE"
+      - name: Build the stand-in sandbox image and the fabrikant image (proxy config, isolation gate)
+        run: |
+          docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub
+          docker build -t "$FABRIKANT_TEST_K8S_GATE_IMAGE" .
+      - name: Create the cluster (Calico, restricted namespace, images loaded)
+        run: >-
+          bash scripts/kind-cluster.sh up "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE"
+          "$FABRIKANT_TEST_K8S_IMAGE" "$FABRIKANT_TEST_K8S_GATE_IMAGE"
+      - name: Isolate the step namespace (chart, helm test) and create one without policies
+        run: >-
+          bash scripts/kind-cluster.sh isolate "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE"
+          "$FABRIKANT_TEST_K8S_OPEN_NAMESPACE" "$FABRIKANT_TEST_K8S_GATE_IMAGE" test >> "$GITHUB_ENV"
       - name: Kubernetes tests
         run: uv run pytest -m "k8s and not perf" -n 4
 

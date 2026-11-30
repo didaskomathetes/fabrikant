@@ -19,7 +19,7 @@ from ..i18n import t
 from ..sandbox import SandboxError
 from . import cluster, manifests
 from .request import PodRequest
-from .settings import ClientProcessEnv, K8sSettings, SettingsError, client_env
+from .settings import ISOLATION_VAR, ClientProcessEnv, K8sSettings, SettingsError, client_env
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..execution.port import ExecutionRequest
@@ -103,7 +103,9 @@ class KubernetesRuntime:
         return self._delete(manifests.selector(self.settings))
 
     def diagnose(self) -> str | None:
-        """Can this process reach the cluster and see pods in the namespace?"""
+        """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off."""
+        if not self.settings.isolated:
+            log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
             cluster.can_list_pods(runtime_api(self.settings), self.settings.namespace)
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike

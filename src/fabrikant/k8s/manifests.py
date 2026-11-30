@@ -8,6 +8,10 @@ runs :data:`RUN_SCRIPT` over an exec stream whose stdout and stderr it forwards 
 copies the result bundle out and deletes the pod. The run script reads the environment and deletes it
 before the sandbox entrypoint (ADR 0054) starts any untrusted code.
 
+With network isolation (the default) the init container ``isolation-gate`` first proves that the
+NetworkPolicies of the step namespace are in force (:mod:`fabrikant.k8s.netcheck`); otherwise the pod
+fails before anything is streamed in. The pod reaches the outside only through the egress proxy.
+
 Meets the ``restricted`` Pod Security Standard: non-root, read-only root filesystem, no privilege
 escalation, all capabilities dropped, ``RuntimeDefault`` seccomp, no ServiceAccount token, no service
 links.
@@ -20,8 +24,9 @@ import re
 from typing import Any
 
 from .. import sandbox
+from . import netcheck
 from .request import PodRequest, pod_name, session_label
-from .settings import K8sSettings
+from .settings import K8sSettings, proxy_address
 
 PREFIX = "fabrikant.dev/"
 LABEL_INSTALLATION = f"{PREFIX}installation"
@@ -30,6 +35,8 @@ LABEL_SESSION = f"{PREFIX}session"
 COMPONENT = "sandbox"
 
 CONTAINER = "sandbox"
+GATE = "isolation-gate"
+GATE_RESOURCES = {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}}
 IN_DIR = os.path.dirname(sandbox.IN_BUNDLE)
 SECRETS_DIR = "/secrets"
 STDIN_FILE = f"{IN_DIR}/stdin"
@@ -41,6 +48,11 @@ SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
 RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
+CONTAINER_SECURITY = {
+    "allowPrivilegeEscalation": False,
+    "readOnlyRootFilesystem": True,
+    "capabilities": {"drop": ["ALL"]},
+}
 
 # Keeps the pod alive until the client deletes it; ends at once on SIGTERM, and by itself when no client
 # claims it in time.
@@ -124,6 +136,20 @@ def container_env(settings: K8sSettings) -> dict[str, str]:
     return env
 
 
+def gate_container(settings: K8sSettings) -> dict[str, Any]:
+    """Init container that fails the pod unless network isolation is in force (``settings.isolated``)."""
+    host, port = proxy_address(settings.proxy_url)
+    return {
+        "name": GATE,
+        "image": settings.gate_image,
+        "imagePullPolicy": settings.pull_policy,
+        "command": netcheck.gate_command(),
+        "env": [{"name": netcheck.PROXY_ENV, "value": f"{host}:{port}"}],
+        "resources": GATE_RESOURCES,
+        "securityContext": CONTAINER_SECURITY,
+    }
+
+
 def run_command(req: PodRequest) -> list[str]:
     """Argv of the exec that runs the execution in the pod (no secret in it: only the command)."""
     return ["sh", "-c", RUN_SCRIPT, "fabrikant-exec", sandbox.entrypoint_script(), req.ref, *req.cmd]
@@ -151,7 +177,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
-    container = {
+    container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,
         "imagePullPolicy": settings.pull_policy,
@@ -159,11 +185,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "workingDir": sandbox.WORK_DIR,
         "env": [{"name": k, "value": v} for k, v in container_env(settings).items()],
         "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
-        "securityContext": {
-            "allowPrivilegeEscalation": False,
-            "readOnlyRootFilesystem": True,
-            "capabilities": {"drop": ["ALL"]},
-        },
+        "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
     }
     uid, gid = _ids(req.user)
@@ -180,6 +202,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
             "fsGroup": gid,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
+        **({"initContainers": [gate_container(settings)]} if settings.isolated else {}),
         "containers": [container],
         "volumes": [{"name": name, **source} for name, source in volumes.items()],
     }
