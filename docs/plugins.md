@@ -42,7 +42,9 @@ step types, and a plugin that fails to import is logged and skipped.
 
 ## Docker
 
-The image runs `fabrikant serve` with `FABRIKANT_HOME=/data`. Add plugins by extending it:
+The image runs `fabrikant serve` with `FABRIKANT_HOME=/data`. It contains the extras `k8s` (Kubernetes sandbox
+runtime) and `postgres` (PostgreSQL driver for `FABRIKANT_DB_URL`), so it can run as a server on Kubernetes (ADR
+0075); `oidc` is not included. Add plugins by extending it:
 
 ```dockerfile
 FROM ghcr.io/didaskomathetes/fabrikant:latest

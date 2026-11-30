@@ -41,9 +41,10 @@ Documentation = "https://github.com/didaskomathetes/fabrikant/tree/main/docs"
 oidc = ["pyjwt[crypto]>=2.8"]
 # Model-based injection detector for the research fetcher (ADR 0060 stage B): pulls in torch/transformers.
 injection-llm-guard = ["llm-guard>=0.3"]
-k8s = [
-    "kubernetes>=37",
-]
+# Kubernetes sandbox runtime (ADR 0075): FABRIKANT_SANDBOX_RUNTIME=kubernetes.
+k8s = ["kubernetes>=37"]
+# PostgreSQL driver of the SQL run store (FABRIKANT_DB_URL=postgresql+psycopg://...).
+postgres = ["psycopg[binary]>=3.2"]
 
 [project.scripts]
 fabrikant = "fabrikant.cli:main"
