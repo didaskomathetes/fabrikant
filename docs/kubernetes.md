@@ -8,7 +8,8 @@ With `FABRIKANT_LAUNCHER=k8s` every run executes as a Kubernetes Job instead of 
 
 1. The server writes the run record (`running`), creates a Job and, once its pod runs, copies in the input: the
    expanded spec reduced to the loop, the files it references (`prompt_file`, `scripts/...` next to the spec) and a git
-   bundle of all branches of `origin` (so that a run can continue an existing branch; the run starts on `repo.branch`).
+   bundle of `origin`'s default branch, `repo.branch` (where the run starts) and the branches that `git` (`branch`) and
+   `pr` (`base`) steps name.
 2. The run pod executes the loop with the ordinary engine. Agents and `sandboxed: true` steps run in a further pod
    each, which the server creates on the run pod's request.
 3. While the run executes, the server polls the pod and imports record, log, session log and files. Secrets are masked
@@ -46,6 +47,9 @@ Refused before dispatch, with a message in the run:
 - approval gates and resume (`approval`, `approval_when`, tier 2 and higher, `human_gate`, `escalation`)
 - `state` and `alert_route` steps, relay specs
 - named and default agent connections stored on the server
+- branch names in `git` and `pr` steps with variables that only exist while the run executes
+
+The pod has no other branches: a shell command that refers to a further `origin/<branch>` does not find it.
 
 Other differences from local execution:
 

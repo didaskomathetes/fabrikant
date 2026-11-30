@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -211,14 +211,12 @@ def repo_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin; on auth error (URL without token) retry via token URL.
-    Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
-    refs/remotes/origin/<ref> stays stale."""
-    refspec = [tracking_refspec(ref)] if ref else []
-    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300)
+def _git_origin(repo_root: Path, command: list[str], args: list[str]) -> str:
+    """``git <command> origin <args>``; on auth error (URL without token) retry via token URL.
+    Returns the standard output."""
+    p = netretry.run_git(["git", "-C", str(repo_root), *command, "origin", *args], timeout=300)
     if p.returncode == 0:
-        return
+        return p.stdout
     token = _gh_token_safe()
     if token:
         remote = subprocess.run(
@@ -226,32 +224,68 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
         ).stdout.strip()
         if remote.startswith("https://"):
             auth_url = remote.replace("https://", f"https://x-access-token:{token}@", 1)
-            p2 = netretry.run_git(["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300)
+            p2 = netretry.run_git(["git", "-C", str(repo_root), *command, auth_url, *args], timeout=300)
             if p2.returncode == 0:
-                return
-            raise GitError(f"git fetch (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
-    raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+                return p2.stdout
+            raise GitError(f"git {command[0]} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+    raise GitError(f"git {command[0]} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
 
 
-def bundle_origin(repo_root: Path, branch: str, dest: Path) -> str:
-    """Fetch origin and write all its branches as a git bundle to ``dest``; returns the ref of ``branch``.
+def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
+    """fetch origin (with token fallback). Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
+    refs/remotes/origin/<ref> stays stale."""
+    _git_origin(repo_root, ["fetch"], [tracking_refspec(ref)] if ref else [])
 
-    All branches, because a run may continue one that exists already (a rework of a pull request).
-    :class:`GitError` if the fetch or the bundle fails, or ``branch`` does not exist on origin."""
-    ref = f"refs/remotes/origin/{branch}"
+
+@dataclass(frozen=True)
+class OriginHeads:
+    """Branches of ``origin`` as the remote reports them."""
+
+    default: str  # "" if the remote names none
+    branches: frozenset[str]
+
+
+def origin_heads(repo_root: Path) -> OriginHeads:
+    """Ask ``origin`` for its branches and its default branch."""
+    default, branches = "", set()
+    prefix = "refs/heads/"
+    for line in _git_origin(repo_root, ["ls-remote", "--symref"], []).splitlines():
+        value, _, name = line.partition("\t")
+        if value.startswith("ref: ") and name == "HEAD":
+            default = value.removeprefix("ref: ").removeprefix(prefix)
+        elif name.startswith(prefix):
+            branches.add(name.removeprefix(prefix))
+    return OriginHeads(default if default in branches else "", frozenset(branches))
+
+
+@dataclass(frozen=True)
+class OriginBundle:
+    """What :func:`bundle_origin` wrote."""
+
+    ref: str  # of the requested branch
+    default_branch: str
+
+
+def bundle_origin(repo_root: Path, branch: str, others: Iterable[str], dest: Path) -> OriginBundle:
+    """Fetch and bundle ``branch``, origin's default branch and those of ``others`` that origin has.
+
+    :class:`GitError` if a fetch or the bundle fails, or ``branch`` does not exist on origin."""
     with repo_lock(repo_root):
         _git_fetch(repo_root, branch)  # fails for a branch that origin does not have
-        _git_fetch(repo_root, "*")
+        heads = origin_heads(repo_root)
+        extra = [b for b in dict.fromkeys((heads.default, *others)) if b != branch and b in heads.branches]
+        for name in extra:
+            _git_fetch(repo_root, name)
+        refs = [f"refs/remotes/origin/{name}" for name in (branch, *extra)]
         p = subprocess.run(
-            ["git", "-C", str(repo_root), "bundle", "create", "-q", str(dest)]
-            + ["--exclude=refs/remotes/origin/HEAD", "--remotes=origin"],
+            ["git", "-C", str(repo_root), "bundle", "create", "-q", str(dest), *refs],
             capture_output=True,
             text=True,
             timeout=300,
         )
     if p.returncode != 0:
         raise GitError(f"git bundle failed: {_redact(p.stderr.strip())}", p.stderr)
-    return ref
+    return OriginBundle(refs[0], heads.default or branch)
 
 
 def worktree_roots() -> list[Path]:

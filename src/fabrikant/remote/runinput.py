@@ -1,7 +1,8 @@
 """Run input: everything a remote run needs, packed on the server and unpacked in the run pod.
 
 The archive holds the run request, the expanded spec reduced to the one loop, the spec-relative
-files that loop references (prompt files, ``scripts/...``) and a git bundle of the origin's branches.
+files that loop references (prompt files, ``scripts/...``) and a git bundle of origin's default branch,
+the target branch and the branches the loop names.
 The pod therefore needs no access to the server's filesystem and no credentials to start working.
 """
 
@@ -20,6 +21,7 @@ from typing import Any
 
 from .. import config, gitops, spec_sources
 from ..launcher.request import RunRequest
+from .branches import loop_branches
 
 REQUEST_NAME = "request.json"
 SPEC_NAME = "spec.json"
@@ -37,6 +39,7 @@ class RepoInfo:
     """Repository of the run, as the pod sets it up."""
 
     branch: str
+    default_branch: str = ""  # of origin; `origin/HEAD` in the pod
     base: str = ""  # commit of the branch in the bundle
     push_url: str = ""  # the server repository's origin, without credentials
     user_name: str = ""
@@ -109,11 +112,13 @@ def pack(spec: dict, request: RunRequest, dest: Path) -> None:
         bundle = staging / BUNDLE_NAME
         if repo:
             root = Path(spec["root"])
-            ref = gitops.bundle_origin(root, repo["branch"], bundle)
+            named = loop_branches(spec, request.loop, request).named
+            bundled = gitops.bundle_origin(root, repo["branch"], named, bundle)
             documents[REPO_NAME] = asdict(
                 RepoInfo(
                     branch=repo["branch"],
-                    base=_git(root, "rev-parse", ref),
+                    default_branch=bundled.default_branch,
+                    base=_git(root, "rev-parse", bundled.ref),
                     push_url=strip_url_credentials(_git_setting(root, "remote", "get-url", "origin")),
                     user_name=_git_setting(root, "config", "user.name"),
                     user_email=_git_setting(root, "config", "user.email"),
@@ -134,8 +139,8 @@ def _checkout(info: RepoInfo, bundle: Path, mirror: Path, root: Path) -> None:
     """Local mirror of the bundled branches as ``origin`` (the run fetches offline), real remote for pushes."""
     mirror.mkdir(parents=True)
     _git(mirror, "init", "-q", "--bare")
-    _git(mirror, "fetch", "-q", str(bundle), "refs/remotes/origin/*:refs/heads/*", "^refs/remotes/origin/HEAD")
-    _git(mirror, "symbolic-ref", "HEAD", f"refs/heads/{info.branch}")
+    _git(mirror, "fetch", "-q", str(bundle), "refs/remotes/origin/*:refs/heads/*")
+    _git(mirror, "symbolic-ref", "HEAD", f"refs/heads/{info.default_branch or info.branch}")
     root.parent.mkdir(parents=True, exist_ok=True)
     _git(root.parent, "clone", "-q", "--branch", info.branch, str(mirror), str(root))
     if info.push_url:

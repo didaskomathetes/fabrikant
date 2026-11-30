@@ -15,7 +15,7 @@ import pytest
 
 from fabrikant import config, connections, sandbox, secrets
 from fabrikant.launcher import RunRequest
-from fabrikant.remote import publisher, relay, relay_client, runinput, support
+from fabrikant.remote import branches, publisher, relay, relay_client, runinput, support
 from fabrikant.remote.delivery import DirectoryDelivery, FileChunk, PartKind
 from fabrikant.remote.paths import IoPaths
 
@@ -268,26 +268,52 @@ def test_helpers_named_only_in_prompt_or_environment_are_shipped(tmp_path):
     assert (directory / "stdin").read_text() == f"run {moved}"
 
 
-def test_input_contains_every_branch_of_the_origin(tmp_path):
+def test_input_holds_default_target_and_named_branches_only(tmp_path):
     origin, root, other = tmp_path / "origin.git", tmp_path / "root", tmp_path / "other"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     _repo(other)
     _git(other, "remote", "add", "origin", str(origin))
     _git(other, "push", "-q", "origin", "main")
     subprocess.run(["git", "clone", "-q", str(origin), str(root)], check=True, capture_output=True)
-    _git(other, "checkout", "-q", "-b", "feat/issue-5")
-    (other / "work.txt").write_text("earlier work\n")
-    _git(other, "add", "-A")
-    _git(other, "commit", "-q", "-m", "work")
-    _git(other, "push", "-q", "origin", "feat/issue-5")
-    spec = {"name": "demo", "root": str(root), "repo": {"branch": "main"}, "loops": {"l": {"steps": []}}}
+    for branch in ("release", "feat/issue-5", "feat/unrelated"):
+        _git(other, "checkout", "-q", "-b", branch, "main")
+        (other / "work.txt").write_text(f"{branch}\n")
+        _git(other, "add", "-A")
+        _git(other, "commit", "-q", "-m", "work")
+        _git(other, "push", "-q", "origin", branch)
+    steps = [
+        {"type": "git", "name": "prepare", "branch": "feat/issue-{issue_number}"},
+        {"type": "git", "name": "new", "branch": "feat/not-yet-there"},
+        {"type": "pr", "name": "pr", "base": "main"},
+    ]
+    spec = {"name": "demo", "root": str(root), "repo": {"branch": "release"}, "loops": {"l": {"steps": steps}}}
+    request = RunRequest("demo", "l", run_id="r", initial_vars={"issue_number": "5"})
 
-    runinput.pack(spec, RunRequest("demo", "l", run_id="r"), tmp_path / "input.tar.gz")
+    runinput.pack(spec, request, tmp_path / "input.tar.gz")
     runinput.unpack(tmp_path / "input.tar.gz", tmp_path / "home")
 
     pod = tmp_path / "home" / "repos" / "demo"
-    assert _git(pod, "show", "origin/feat/issue-5:work.txt") == "earlier work"
-    assert _git(pod, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+    remote = _git(pod, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin").split()
+    assert sorted(remote) == ["HEAD", "feat/issue-5", "main", "release"]
+    assert _git(pod, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/main"
+    assert _git(pod, "rev-parse", "--abbrev-ref", "HEAD") == "release"
+    assert _git(pod, "show", "origin/feat/issue-5:work.txt") == "feat/issue-5"
+
+
+def test_branch_names_unknown_at_the_start_are_refused():
+    steps = [
+        {"type": "git", "name": "prepare", "branch": "{prefix}/{picked}"},
+        {"type": "git", "name": "odd", "branch": "a b"},
+        {"type": "git", "name": "run", "branch": "tmp/{run_id}"},
+    ]
+    spec = {"repo": {"branch": "main"}, "env": {"prefix": "x"}, "loops": {"l": {"steps": steps}}}
+    request = RunRequest("p", "l", run_id="r1")
+    found = branches.loop_branches(spec, "l", request)
+    assert found.named == ("tmp/r1",), "an invalid name never reaches git"
+    assert found.unresolved == (branches.UnresolvedBranch("prepare", ("picked",)),)
+    [reason] = support.unsupported_reasons(spec, "l", request)
+    assert "picked" in reason and "prepare" in reason
+    assert not support.unsupported_reasons({**spec, "repo": None}, "l", request)
 
 
 def test_relay_client_mirrors_the_response(tmp_path):

@@ -6,6 +6,7 @@ from .. import connections
 from ..context import tier_policy
 from ..i18n import t
 from ..launcher.request import RunRequest
+from .branches import loop_branches
 
 # Step types that pause for a human, or need state that only the server has.
 UNSUPPORTED_STEP_TYPES = ("human_gate", "escalation", "state", "alert_route")
@@ -27,6 +28,16 @@ def _connection_reasons(loop: dict) -> list[str]:
     return []
 
 
+def _branch_reasons(spec: dict, loop_name: str, request: RunRequest) -> list[str]:
+    """The pod only has the branches shipped with the input: their names must be known at the start."""
+    if not spec.get("repo"):
+        return []
+    return [
+        t("remote.support.branch", step=b.step, variables=", ".join(b.variables))
+        for b in loop_branches(spec, loop_name, request).unresolved
+    ]
+
+
 def unsupported_reasons(spec: dict, loop_name: str, request: RunRequest) -> list[str]:
     """Why this run cannot execute remotely; empty if it can."""
     if request.resume_id:
@@ -39,4 +50,5 @@ def unsupported_reasons(spec: dict, loop_name: str, request: RunRequest) -> list
     ]
     if spec.get("relay"):
         reasons.append(t("remote.support.relay"))
+    reasons += _branch_reasons(spec, loop_name, request)
     return reasons + _approval_reasons(loop) + _connection_reasons(loop)

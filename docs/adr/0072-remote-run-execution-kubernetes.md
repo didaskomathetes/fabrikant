@@ -1,6 +1,6 @@
 # ADR 0072: Remote run execution — serializable run request, result delivery, Kubernetes runner
 
-**Status:** Proposed (2026-11-29)
+**Status:** Proposed (2026-11-29; amended 2026-11-30: branches in the run input)
 **Related:** issue #115 (epic #114), ADR 0057 (run launcher), ADR 0051 (egress), ADR 0054 (sandbox), ADR 0050 (agent env), ADR 0034 (run store), ADR 0036 (retry)
 
 ## Context
@@ -22,8 +22,8 @@ retry, alerts) remains in the core; the server's worker threads block while a re
 ### 2. The server initiates every connection
 
 Pods never call the server. The server creates one Job per run (`backoffLimit: 0`; retries are ADR 0036's) and then
-polls through the Kubernetes API. Input (spec, referenced files, a git bundle of the target branch) and results travel
-over `pods/exec`.
+polls through the Kubernetes API. Input (spec, referenced files, a git bundle of the default branch, the target branch
+and the branches the loop names) and results travel over `pods/exec`.
 
 Channels considered for results:
 

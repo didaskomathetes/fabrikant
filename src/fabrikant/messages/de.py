@@ -746,6 +746,7 @@ MESSAGES: dict[str, str] = {
     "remote.support.default_connection": "die Standard-Agent-Verbindung liegt auf dem Server und steht Remote-Runs nicht zur Verfügung",
     "remote.support.resume": "ein pausierter Run kann nicht remote fortgesetzt werden",
     "remote.support.step_type": "Step '{step}': Typ '{type}' wird in Remote-Runs nicht unterstützt",
+    "remote.support.branch": "Step '{step}': der Branchname braucht {variables}, das beim Start des Runs nicht bekannt ist",
     "remote.support.relay": "Relay-Specs werden in Remote-Runs nicht unterstützt",
     "remote.importer.too_large": "der Run hat mehr als {limit} Bytes Ergebnisse geliefert",
     "remote.importer.no_final_status": "der Run endete ohne Endstatus",
