@@ -3,7 +3,8 @@
 A target configures the environment for one runtime adapter and can tell what of an execution is still
 left on its substrate. ``host`` is the real host adapter; ``host-exchange`` is a test adapter that runs the
 sandbox entrypoint as a plain host process, so the isolated half of the contract (the ADR 0054 exchange)
-runs without Docker or Kubernetes; ``docker`` needs the stub image (marker ``docker``).
+runs without Docker or Kubernetes; ``docker`` needs the stub image (marker ``docker``); ``kubernetes`` a namespace and the stub image in a
+cluster (marker ``k8s``, see ``conftest.use_kubernetes_runtime``).
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 import pytest
-from conftest import SANDBOX_IMAGE_ENV
+from conftest import SANDBOX_IMAGE_ENV, use_kubernetes_runtime
 
 from fabrikant import sandbox
 from fabrikant.execution import exchange
@@ -103,15 +104,29 @@ def _docker_leftovers(session_id: str) -> list[str]:
     return out.stdout.split()
 
 
+def _kubernetes_leftovers(session_id: str) -> list[str]:
+    from fabrikant.k8s import manifests
+    from fabrikant.k8s.runtime import KubernetesRuntime, runtime_api
+
+    settings = KubernetesRuntime().settings
+    api = runtime_api(settings)
+    pods = api.list_namespaced_pod(settings.namespace, label_selector=manifests.selector(settings, session_id))
+    # A pod being deleted is still listed for a moment; it is gone once it has a deletion timestamp.
+    return [p.metadata.name for p in pods.items if p.metadata.deletion_timestamp is None]
+
+
 TARGETS: dict[str, Target] = {
     "host": Target("host", isolated=False, configure=_configure_host, startup_s=1.0),
     HOST_EXCHANGE_RUNTIME: Target(
         HOST_EXCHANGE_RUNTIME, isolated=True, configure=_configure_host_exchange, startup_s=2.0
     ),
     "docker": Target("docker", isolated=True, configure=_configure_docker, leftovers=_docker_leftovers, startup_s=20.0),
+    "kubernetes": Target(
+        "kubernetes", isolated=True, configure=use_kubernetes_runtime, leftovers=_kubernetes_leftovers, startup_s=60.0
+    ),
 }
 # pytest marker of each target that needs real infrastructure.
-MARKS: dict[str, pytest.MarkDecorator] = {"docker": pytest.mark.docker}
+MARKS: dict[str, pytest.MarkDecorator] = {"docker": pytest.mark.docker, "kubernetes": pytest.mark.k8s}
 
 
 def target_params() -> list:

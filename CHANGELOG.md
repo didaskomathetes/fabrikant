@@ -26,6 +26,10 @@ All notable changes to fabrikant are documented here. The format follows
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
+- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
+  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
+  output is forwarded while the command runs, and credentials travel into a memory-backed volume only (#115, #138).
+  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
 
 ### Changed
 

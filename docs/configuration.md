@@ -96,7 +96,15 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Default | Meaning |
 |---|---|---|
 | `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
-| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run (`docker`); another runtime needs `FABRIKANT_SANDBOX=1` |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`) |
+| `FABRIKANT_K8S_NAMESPACE` | — | Kubernetes runtime: namespace of the execution pods (required) |
+| `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
+| `FABRIKANT_K8S_PROXY_URL` | none | Kubernetes runtime: egress proxy URL for the execution pods |
+| `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
+| `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
+| `FABRIKANT_K8S_INSTALLATION` | `default` | Kubernetes runtime: label that tells installations apart |
+| `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
