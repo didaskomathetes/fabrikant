@@ -1,6 +1,6 @@
 # ADR 0071: Agent results are data; the engine performs side effects
 
-**Status:** Proposed (2026-11-26)
+**Status:** Accepted (2026-11-30)
 **Affects:** ADR 0003 (`review` verdict contract), ADR 0010 (`pr_review`, dual identity),
 ADR 0024 (review marker, `pr-reply`), ADR 0035 (failure classes), ADR 0054 (sandbox).
 
