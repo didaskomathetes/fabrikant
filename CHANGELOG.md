@@ -35,8 +35,7 @@ All notable changes to fabrikant are documented here. The format follows
   contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
   timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
   stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
-  why the runtime cannot work (e.g. no `docker` CLI). One difference: a sandboxed agent whose working directory is a
-  subdirectory of the worktree now runs there (the exchange covers the whole worktree) instead of failing.
+  why the runtime cannot work (e.g. no `docker` CLI).
 - Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
 - A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable

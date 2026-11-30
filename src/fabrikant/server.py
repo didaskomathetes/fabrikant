@@ -1345,7 +1345,8 @@ def _check_sandbox_runtime() -> None:
 
 
 def serve(port: int | None = None, host: str | None = None):
-    """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030)."""
+    """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -1354,6 +1355,7 @@ def serve(port: int | None = None, host: str | None = None):
     auth.check_bind(host)
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
+    registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()

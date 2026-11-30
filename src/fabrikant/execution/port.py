@@ -45,7 +45,9 @@ class ExecutionRequest:
 
     session_id: str
     cmd: tuple[str, ...]
-    workdir: str  # the worktree root or a subdirectory of it; the command runs there
+    # The command runs there. Shell steps: the worktree root or a subdirectory of it; isolated agent
+    # sessions: the worktree root (as before the port existed).
+    workdir: str
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
     helper_files: tuple[str, ...] = ()  # host files the command reads by path (spec helpers)
     shell_step: bool = False  # a shell step (isolated runtimes: executable /tmp), not an agent session

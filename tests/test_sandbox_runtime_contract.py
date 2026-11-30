@@ -214,17 +214,23 @@ def test_agent_stdin_stdout_and_result(target, repo):
 
 
 def test_agent_in_a_subdirectory(target, repo):
-    """The agent runs in its working directory; an isolated runtime still exchanges the whole worktree."""
+    """Unchanged by the port: on the host the agent runs in its working directory; an isolated runtime
+    refuses a session that does not start in the worktree root, before anything runs."""
     (repo / "pkg").mkdir()
     (repo / "pkg" / "keep.txt").write_text("k\n")
     _sh(repo, "git", "add", "-A")
     _sh(repo, "git", "commit", "-q", "-m", "pkg")
     be = _CatBackend()
     sid = be.create_task(str(repo / "pkg"), "t")
-    be.send_prompt(sid, "sub prompt", str(repo / "pkg"))
-    res = _poll_until_done(be, sid, repo / "pkg")
-    assert res["status"] == "done", res
-    assert (repo / "pkg" / "prompt.txt").read_text() == "sub prompt"
+    if target.isolated:
+        with pytest.raises(sandbox.SandboxError, match=r"wt/pkg"):
+            be.send_prompt(sid, "sub prompt", str(repo / "pkg"))
+        assert not (repo / "pkg" / "prompt.txt").exists()
+    else:
+        be.send_prompt(sid, "sub prompt", str(repo / "pkg"))
+        res = _poll_until_done(be, sid, repo / "pkg")
+        assert res["status"] == "done", res
+        assert (repo / "pkg" / "prompt.txt").read_text() == "sub prompt"
     assert not (repo / "prompt.txt").exists()
     assert _no_exchange_left(repo)
 
@@ -304,3 +310,44 @@ def test_start_failure_leaves_no_exchange(monkeypatch, repo):
     with pytest.raises(sandbox.SandboxError, match="cannot render"):
         runtime_for(True).start(_request("contract-broken", "true", repo))
     assert _no_exchange_left(repo)
+
+
+def test_a_finished_execution_is_stopped_through_its_own_runtime(monkeypatch, repo):
+    """`finish()` stops through the transport that started the execution, not a freshly configured runtime."""
+    TARGETS[HOST_EXCHANGE_RUNTIME].configure(monkeypatch)
+    runtime = runtime_for(True)
+
+    def _no_lookup():
+        raise AssertionError("the configured runtime was looked up again")
+
+    monkeypatch.setattr(sandbox, "_runtime", _no_lookup)
+    run(runtime, _request("contract-own-stop", "echo ok > own.txt", repo), 60, stdin=subprocess.DEVNULL)
+    assert HostExchangeRuntime.stopped == ["contract-own-stop"] and (repo / "own.txt").read_text() == "ok\n"
+
+
+# ── a chosen runtime needs the sandbox ──
+
+
+@pytest.mark.parametrize("name", ["kubernetes", "host-exchange"])
+def test_a_chosen_runtime_with_the_sandbox_off_is_an_error(monkeypatch, name):
+    """Never a silent fallback to the host: the message names both variables."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, name)
+    with pytest.raises(sandbox.SandboxError, match=f"{runtime_registry.RUNTIME_VAR}.*{sandbox.ENABLE_VAR}"):
+        runtime_for(False)
+    with pytest.raises(sandbox.SandboxError, match=name):
+        runtime_registry.check_sandbox_switch()
+
+
+@pytest.mark.parametrize("value", ["", "docker", " Docker "])
+def test_the_default_runtime_with_the_sandbox_off_stays_the_host(monkeypatch, value):
+    """Existing installations (runtime unset, or the default) keep running on the host without the sandbox."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, value)
+    assert runtime_for(False).name == "host"
+
+
+def test_a_chosen_runtime_with_the_sandbox_on_runs_unmarked_steps_on_the_host(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "kubernetes")
+    assert runtime_for(False).name == "host"

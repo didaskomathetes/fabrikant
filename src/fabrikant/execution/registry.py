@@ -59,8 +59,29 @@ def runtime_for(isolated: bool) -> SandboxRuntime:
     """The runtime of one execution: the configured isolated adapter, or the host when not isolated.
 
     Raises:
-        SandboxError: see :func:`create_runtime`."""
-    return create_runtime() if isolated else _load(HOST_RUNTIME, _HOST_ADAPTER)
+        SandboxError: see :func:`create_runtime` and :func:`check_sandbox_switch`."""
+    if isolated:
+        return create_runtime()
+    check_sandbox_switch()
+    return _load(HOST_RUNTIME, _HOST_ADAPTER)
+
+
+def check_sandbox_switch(env: Mapping[str, str] | None = None) -> None:
+    """Refuse a runtime other than the default while the sandbox (``FABRIKANT_SANDBOX``) is off.
+
+    Choosing e.g. ``kubernetes`` says "isolate my executions"; with the sandbox off everything would run
+    on the host instead, silently. Unset (or the default) keeps the long-standing behaviour.
+
+    Raises:
+        SandboxError: such a runtime is configured and the sandbox is off; the message names both variables."""
+    from ..sandbox import ENABLE_VAR, SandboxError, sandbox_enabled
+
+    env = os.environ if env is None else env
+    name = configured_runtime(env)
+    if name != DEFAULT_RUNTIME and not sandbox_enabled(env):
+        raise SandboxError(
+            t("execution.registry.runtime_needs_sandbox", name=name, runtime_var=RUNTIME_VAR, sandbox_var=ENABLE_VAR)
+        )
 
 
 def _load(name: str, target: str) -> SandboxRuntime:

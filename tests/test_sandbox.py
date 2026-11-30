@@ -731,7 +731,7 @@ def test_run_shell_timeout_stops_container_and_discards_exchange(repo, tmp_path,
 
 def test_run_shell_rejected_result_raises_sandbox_error(repo, tmp_path, monkeypatch):
     _local_container(monkeypatch, tmp_path)
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, top: "result rejected: test")
+    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, top, stop=None: "result rejected: test")
     with pytest.raises(sandbox.SandboxError, match="result rejected"):
         sandbox.run_shell("shell-t5", "true", str(repo), {}, timeout=60)
 

@@ -56,7 +56,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -533,14 +533,15 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str) -> str | None:
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> str | None:
     """After process end: take over the result and clean up. Error message or None.
 
-    The execution is stopped beforehand through its runtime (``execution.registry``): after a
-    timeout/kill of the client process it may keep running and still write to `/out` while we read."""
+    The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
+    and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
+    it, the configured runtime's (``execution.registry``)."""
     try:
         if ex.session_id:
-            _runtime().stop(ex.session_id)
+            (stop or _runtime().stop)(ex.session_id)
         apply_result(ex, workdir)
         return None
     except (SandboxError, OSError) as e:

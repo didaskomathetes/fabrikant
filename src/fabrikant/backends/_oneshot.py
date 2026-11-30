@@ -40,9 +40,8 @@ import uuid
 from .. import procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
-from ..execution.exchange import ExchangeExecution
-from ..execution.port import ExecutionRequest
-from ..execution.registry import create_runtime, runtime_for
+from ..execution.port import Execution, ExecutionRequest
+from ..execution.registry import runtime_for
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -166,16 +165,14 @@ class OneShotCliBackend:
         runtime = runtime_for(sandbox.sandbox_enabled())
         request = ExecutionRequest(session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env)
         execution = runtime.start(request)
-        if isinstance(execution, ExchangeExecution):
-            s["sandbox"] = execution.exchange
-            s["sandbox_root"] = execution.top  # the worktree root the result is applied to
-            s["runtime"] = runtime  # cancel() stops through the same runtime
         kwargs.update(cwd=execution.cwd, env=execution.env)
         try:
             proc = subprocess.Popen(execution.argv, **kwargs)
         except OSError:
-            self._discard_sandbox(s, directory)
+            execution.discard()
             raise
+        s["execution"] = execution  # poll() finishes it, cancel() discards it
+        s["isolated"] = runtime.isolated
         procs.track(proc)  # Server end terminates the group too (own session: no Ctrl+C)
         if proc.stdin is None:  # pragma: no cover — stdin=PIPE, type safety only
             raise RuntimeError(t("backends._oneshot.popen_without_stdin", v1=self.name))
@@ -205,7 +202,7 @@ class OneShotCliBackend:
             if stale is not None:
                 age = time.time() - s["started"]
                 if age > stale:
-                    if "sandbox" in s:  # stop the container, discard the exchange
+                    if s.get("isolated"):  # stop the container or pod, discard the exchange
                         self.cancel(session_id, directory)
                     # `retryable`: a hanging CLI is transient — a fresh
                     # session heals it (agent step retry, ADR 0035).
@@ -221,13 +218,15 @@ class OneShotCliBackend:
         out_b, err_b = drain.result()
         out = out_b.decode(errors="replace") if isinstance(out_b, bytes) else (out_b or "")
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            # Take over the container's result into the worktree — also on exit ≠ 0
-            # (like an agent on the host whose changes remain after an error).
-            error = sandbox.finish_exchange(exchange, s.get("sandbox_root", directory))
-            if error:
-                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {error}"}, rc, err)
+        execution: Execution | None = s.pop("execution", None)
+        if execution is not None:
+            # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
+            # host whose changes remain after an error). As before the port, a missing result is not an
+            # error of its own here: the agent's exit code and output decide.
+            try:
+                execution.finish()
+            except sandbox.SandboxError as e:
+                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}, rc, err)
         return self._with_exit(self._parse(out, err, rc), rc, err)
 
     @staticmethod
@@ -250,18 +249,12 @@ class OneShotCliBackend:
         if not s:
             return
         # First: poll() must no longer take over the result of a cancelled run.
-        exchange = s.pop("sandbox", None)
+        execution: Execution | None = s.pop("execution", None)
         proc = s["proc"]
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)
             procs.untrack(proc)
-        if exchange is not None:
-            # killpg only terminates the runtime's client process — the container or pod keeps running.
-            (s.get("runtime") or create_runtime()).stop(session_id)
-            sandbox.discard_exchange(exchange, s.get("sandbox_root", directory))
-
-    @staticmethod
-    def _discard_sandbox(s: dict, directory: str) -> None:
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            sandbox.discard_exchange(exchange, s.get("sandbox_root", directory))
+        if execution is not None:
+            # killpg only terminates the runtime's client process — the container or pod keeps running
+            # until the execution is discarded through its own runtime.
+            execution.discard()

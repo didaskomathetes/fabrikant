@@ -2,6 +2,8 @@
 
 import sys
 import time
+import types
+from typing import cast
 
 from fabrikant.backends import OneShotCliBackend
 
@@ -160,7 +162,7 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    exchange = be._sessions[sid]["sandbox"]
+    exchange = be._sessions[sid]["execution"].exchange
     cmd = captured["cmd"]
     assert cmd[0] == "docker" and cmd[1] == "run"
     assert sandbox.container_name(sid) in cmd
@@ -174,17 +176,33 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
     assert "HOME=/home/agent" in cmd
     # Prozessende: kein Ergebnis-Bundle → nichts übernommen, Austausch aufgeräumt.
     assert be.poll(sid, str(tmp_path))["status"] == "done"
-    assert not exchange.tmpdir.exists() and "sandbox" not in be._sessions[sid]
+    assert not exchange.tmpdir.exists() and "execution" not in be._sessions[sid]
 
 
-def test_sandbox_result_rejection_fails_the_step(tmp_path, monkeypatch):
-    from fabrikant import sandbox
+class _RecordingExecution:
+    """Stand-in for an execution of the sandbox runtime port (``Execution``): records finish and discard."""
 
+    def __init__(self, error: str = "") -> None:
+        self.error = error
+        self.calls: list[str] = []
+
+    def finish(self) -> bool:
+        from fabrikant import sandbox
+
+        self.calls.append("finish")
+        if self.error:
+            raise sandbox.SandboxError(self.error)
+        return True
+
+    def discard(self) -> None:
+        self.calls.append("discard")
+
+
+def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["sandbox"] = object()
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, wd: "Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
+    be._sessions[sid]["execution"] = _RecordingExecution("Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -193,19 +211,15 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path, monkeypatch):
     assert r["status"] == "failed" and "berührt .git" in r["text"]
 
 
-def test_cancel_discards_sandbox_exchange(tmp_path, monkeypatch):
-    """Abgebrochener Run: Ergebnis wird nicht übernommen, Bundle-Verzeichnis und Refs verschwinden."""
-    from fabrikant import sandbox
-
-    discarded: list = []
-    monkeypatch.setattr(sandbox, "discard_exchange", lambda ex, wd: discarded.append(ex))
+def test_cancel_discards_sandbox_exchange(tmp_path):
+    """Abgebrochener Run: Ergebnis wird nicht übernommen, die Execution wird verworfen (nicht beendet)."""
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    marker = object()
-    be._sessions[sid]["sandbox"] = marker
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
     be.cancel(sid, str(tmp_path))
-    assert discarded == [marker] and "sandbox" not in be._sessions[sid]
+    assert execution.calls == ["discard"] and "execution" not in be._sessions[sid]
 
 
 def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
@@ -231,15 +245,21 @@ def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     time.sleep(0.3)  # Prozess ist alive
+    from fabrikant.execution.docker import DockerRuntime
+    from fabrikant.execution.exchange import ExchangeExecution
+
     stopped: list[str] = []
     discarded: list = []
     monkeypatch.setattr(sandbox, "stop_container", lambda session_id: stopped.append(session_id))
     monkeypatch.setattr(sandbox, "discard_exchange", lambda ex, wd: discarded.append(ex))
-    marker = object()
-    be._sessions[sid]["sandbox"] = marker  # Run lief in der Sandbox (Env-Flag ist hier aus)
+    marker = cast(sandbox.Exchange, types.SimpleNamespace(session_id=sid))
+    # Run lief in der Sandbox (Env-Flag ist hier aus): eine Docker-Execution mit Austausch.
+    be._sessions[sid]["execution"] = ExchangeExecution(
+        exchange=marker, top=str(tmp_path), transport=DockerRuntime(), argv=[], env={}, cwd=str(tmp_path)
+    )
     be.cancel(sid, str(tmp_path))
     assert stopped == [sid] and discarded == [marker]
-    assert "sandbox" not in be._sessions[sid]  # zuerst entfernt: poll() übernimmt nichts mehr
+    assert "execution" not in be._sessions[sid]  # zuerst entfernt: poll() übernimmt nichts mehr
     # SIGKILL-Wirkung: bis zur Reapung ein Tick
     deadline = time.monotonic() + 5.0
     r = be.poll(sid, str(tmp_path))

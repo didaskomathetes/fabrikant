@@ -54,3 +54,12 @@ def test_docker_diagnose_names_a_missing_cli(monkeypatch, on_path):
 def test_sandbox_error_is_the_registry_error():
     with pytest.raises(sandbox.SandboxError):
         registry.create_runtime("nope")
+
+
+def test_a_chosen_runtime_with_the_sandbox_off_fails_the_start(monkeypatch):
+    """Checked before the port is bound: the server does not start and run everything on the host."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv(registry.RUNTIME_VAR, "kubernetes")
+    monkeypatch.setattr(server, "ThreadingHTTPServer", lambda *a, **k: pytest.fail("the server was bound"))
+    with pytest.raises(sandbox.SandboxError, match=sandbox.ENABLE_VAR):
+        server.serve(port=0, host="127.0.0.1")

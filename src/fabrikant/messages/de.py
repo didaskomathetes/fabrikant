@@ -733,6 +733,7 @@ MESSAGES: dict[str, str] = {
     "egress.no_log": "kein Log",
     "execution.registry.unknown_runtime": "Sandbox-Runtime: unbekannte Runtime '{name}' (verfügbar: {available})",
     "execution.registry.runtime_unavailable": "Sandbox-Runtime '{name}' kann nicht geladen werden (Extra fehlt?): {error}",
+    "execution.registry.runtime_needs_sandbox": "Sandbox-Runtime '{name}' ist gesetzt ({runtime_var}), aber die Sandbox ist aus: {sandbox_var}=1 setzen oder {runtime_var} entfernen, um auf dem Host zu laufen",
     "execution.docker.cli_missing": "Sandbox-Runtime docker: `{cli}` ist nicht im PATH",
     "server.sandbox_runtime_problem": "[fabrikant] Sandbox-Runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run-launcher: unbekanntes Substrat '{name}' (verfügbar: {available})",

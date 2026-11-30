@@ -199,7 +199,8 @@ Can be enabled individually; see the ADRs.
   `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
 - **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
   sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
-  (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Every adapter passes the same contract suite
+  (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
+  (at server start and for every execution), never a silent fallback to the host. Every adapter passes the same contract suite
   (`tests/test_sandbox_runtime_contract.py`).
 
 ## opencode setup and behavior

@@ -58,7 +58,7 @@ class ExchangeExecution:
     def finish(self) -> bool:
         # Checked before finish_exchange removes the exchange: the client has returned, the execution is done.
         has_result = os.path.lexists(self.exchange.result_bundle)
-        if error := sandbox.finish_exchange(self.exchange, self.top):
+        if error := sandbox.finish_exchange(self.exchange, self.top, self.transport.stop):
             raise sandbox.SandboxError(error)
         return has_result
 
@@ -70,15 +70,22 @@ class ExchangeExecution:
 def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     """Prepare the exchange for ``request`` and render the transport's client command.
 
+    A shell step may run in a subdirectory of the worktree (the command changes into it in the clone); an
+    agent session must start in the worktree root.
+
     Raises:
-        SandboxError: the worktree state could not be bundled (nothing is left behind).
+        SandboxError: the worktree state could not be bundled, or an agent session does not start in the
+            worktree root (nothing is left behind).
         RuntimeError: invalid sandbox configuration (read before the exchange, so nothing is left behind)."""
     cfg = sandbox.SandboxConfig.from_env()
-    top = sandbox.worktree_root(request.workdir)
-    rel = os.path.relpath(os.path.realpath(request.workdir), os.path.realpath(top))
     cmd = list(request.cmd)
-    if request.shell_step or rel != os.curdir:
+    if request.shell_step:
+        top = sandbox.worktree_root(request.workdir)
+        rel = os.path.relpath(os.path.realpath(request.workdir), os.path.realpath(top))
         cmd = ["sh", "-c", _IN_SUBDIR, "fabrikant-cd", rel, *cmd]
+    else:
+        # An agent session works in the worktree root: `prepare_exchange` refuses any other directory.
+        top = request.workdir
     ex = sandbox.prepare_exchange(request.session_id, top, request.extra_refs)
     try:
         options = sandbox.ShellOptions(helper_files=tuple(dict.fromkeys(request.helper_files)))

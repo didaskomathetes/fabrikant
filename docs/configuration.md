@@ -96,7 +96,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Default | Meaning |
 |---|---|---|
 | `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
-| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run (`docker`) |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run (`docker`); another runtime needs `FABRIKANT_SANDBOX=1` |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
