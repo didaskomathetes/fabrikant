@@ -657,6 +657,8 @@ MESSAGES: dict[str, str] = {
     "steps.llm.untrusted_blocks": ", {v1} untrusted blocks",
     "steps.llm.should_be_is": "'{key}' should be {typ}, is {v3}",
     "steps.llm.value_not_in_allowed_values": "'{key}': value {v!r} not in allowed values {enum}",
+    "notify.alerts_delivered": "⚠ Alerts delivered: {channels}",
+    "notify.alerts_failed": "⚠ Alerts FAILED: {channels}",
     "steps.notify.issue_error_no_issue_number": "issue:error(no issue number in API response)",
     "steps.notify.notify_no_channels_configured_only": "  ℹ notify: no channels configured — '{msg}' only in the log",
     "steps.notify.log_only_no_channels": "log only (no channels)",

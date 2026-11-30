@@ -145,6 +145,35 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[st
     return sent
 
 
+_HTTP_CODE = re.compile(r":(\d+)$")
+_ERROR_MARKER = "error("
+
+
+def _channel_failed(entry: str) -> bool:
+    """True for a ``_notify`` entry that reports an error or a non-2xx HTTP code (0 = network error)."""
+    if _ERROR_MARKER in entry:
+        return True
+    m = _HTTP_CODE.search(entry)
+    return bool(m) and not m.group(1).startswith("2")
+
+
+def split_delivery(sent: list[str]) -> tuple[list[str], list[str]]:
+    """Splits ``_notify`` channel entries into ``(delivered, failed)``."""
+    failed = [e for e in sent if _channel_failed(e)]
+    return [e for e in sent if e not in failed], failed
+
+
+def alert_summary(sent: list[str]) -> str:
+    """Log line for the alert outcome of a run: delivered and failed channels separately."""
+    delivered, failed = split_delivery(sent)
+    parts = []
+    if delivered:
+        parts.append(_t("notify.alerts_delivered", channels=", ".join(delivered)))
+    if failed:
+        parts.append(_t("notify.alerts_failed", channels=", ".join(failed)))
+    return " | ".join(parts)
+
+
 # An environment error is solved only by a human — make it immediately recognizable in the alert (ADR 0035 no. 5).
 
 

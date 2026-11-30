@@ -75,6 +75,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.extra_context import effective_step
+from .steps.notify import alert_summary
 
 
 def _trigger_link(spec: dict, trigger: str, kind: str, path: str) -> str:
@@ -979,7 +980,7 @@ def _run_loop(
     chain_info = retry_chains.on_run_finished_safe(spec, project_name, loop_name, record)
     sent = _notify(spec, record, retry_state=chain_info.get("state"))
     if sent:
-        emit("⚠ Alerts gesendet: " + ", ".join(sent))
+        emit(alert_summary(sent))
     emit(f"■ {record['status'].upper()} — {loop_name}")
     return record
 
