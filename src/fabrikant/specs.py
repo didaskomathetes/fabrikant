@@ -450,18 +450,23 @@ def _log_identity_warnings(projects: dict[str, dict]) -> None:
                 log.warning("[fabrikant] %s", msg)
 
 
+def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
+    """False if the boolean step key `key` is set on another step type or is not a boolean."""
+    return key not in st or (st.get("type") == step_type and isinstance(st[key], bool))
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
     Checked for every step, so a key on a step type that ignores it fails validation instead of
     being dropped silently at runtime."""
     errs = []
-    if "sandboxed" in st and (st.get("type") != "shell" or not isinstance(st["sandboxed"], bool)):
+    if not _is_flag_of(st, "sandboxed", "shell"):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
-    if "fix_checks_sandboxed" in st and (
-        st.get("type") != "pr_review" or not isinstance(st["fix_checks_sandboxed"], bool)
-    ):
+    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "comment_only", "pr_review"):
+        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
