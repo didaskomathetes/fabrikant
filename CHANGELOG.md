@@ -31,6 +31,8 @@ All notable changes to fabrikant are documented here. The format follows
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
+- The run log and the server log reported alerts as sent when delivery failed. Delivered and failed channels are now
+  listed separately, in the configured language.
 
 ## [0.2.1] - 2026-11-30
 
