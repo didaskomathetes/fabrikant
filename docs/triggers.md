@@ -141,6 +141,9 @@ loops:
       - {name: test, type: shell, cmd: "make test"}
 ```
 
+`replay_protection` is for `on_webhook` only; on `on_alert` the spec is rejected, as alert senders sign the body
+alone.
+
 Sources: **Sentry** — internal integration/webhook to the URL, client secret as `secret_env`. **CloudWatch** —
 alarm → SNS → relay (Lambda/API Gateway) that signs the body with HMAC (`X-Fabrikant-Signature: sha256=<hex>`)
 and forwards it; the SNS envelope is unpacked. The hotfix run is subject to the normal tier/approval gates.

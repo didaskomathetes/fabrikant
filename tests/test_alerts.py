@@ -174,6 +174,15 @@ def test_validate_route_step_rejects_cycle_via_fallback():
     assert any("Route-Zyklus" in e for e in errs)
 
 
+@pytest.mark.parametrize(("value", "errors"), [(True, 1), ("yes", 1), (False, 0)])
+def test_validate_trigger_rejects_replay_protection(value, errors):
+    """An alert carries no timestamp or nonce, so the flag would reject every one of them (issue #170)."""
+    found = alerts.validate_trigger({**TRIG, "replay_protection": value}, "w")
+
+    assert len(found) == errors
+    assert all("replay_protection" in e for e in found)
+
+
 def test_validate_trigger():
     assert alerts.validate_trigger(TRIG, "w") == []
     assert len(alerts.validate_trigger({"type": "on_alert"}, "w")) == 2

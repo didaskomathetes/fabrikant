@@ -27,6 +27,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
+  loads: remove the setting (it applies to `on_webhook` only).
 - Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
 - Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
   the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
