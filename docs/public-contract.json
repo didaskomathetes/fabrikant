@@ -607,6 +607,7 @@
   "variable/branch": {},
   "variable/head": {},
   "variable/issue_body": {},
+  "variable/issue_commit_type": {},
   "variable/issue_number": {},
   "variable/issue_title": {},
   "variable/labels": {},
