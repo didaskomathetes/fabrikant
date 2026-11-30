@@ -37,6 +37,8 @@ postgresql:
     size: 10Gi
     # Empty: the cluster's default storage class.
     storageClass: ""
+  # The server waits this long (init container) for the database before its pod restarts.
+  waitTimeoutSeconds: 300
   # uid/gid of the image's `postgres` user.
   runAsUser: 999
   runAsGroup: 999

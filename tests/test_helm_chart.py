@@ -6,7 +6,9 @@ or failed when ``FABRIKANT_TEST_HELM_REQUIRED`` is set, as in the CI jobs that i
 
 from __future__ import annotations
 
+import socket
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -124,8 +126,7 @@ def _of_kind(objects: list[dict], kind: str) -> dict[str, dict]:
     return {o["metadata"]["name"]: o for o in objects if o["kind"] == kind}
 
 
-@needs_helm
-def test_postgresql_by_default_keeps_password_and_volume():
+def test_postgresql_by_default_keeps_password_and_volume(needs_helm):
     objects = _render_all()
     secret = _of_kind(objects, "Secret")["fabrikant-postgresql"]
     assert secret["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}  # survives uninstall
@@ -144,8 +145,7 @@ def test_postgresql_by_default_keeps_password_and_volume():
     assert env["POSTGRES_PASSWORD"] == {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "password"}}
 
 
-@needs_helm
-def test_database_pod_is_not_selected_by_the_server():
+def test_database_pod_is_not_selected_by_the_server(needs_helm):
     objects = _render_all()
     server_selector = _of_kind(objects, "Deployment")["fabrikant"]["spec"]["selector"]["matchLabels"]
     db_labels = _of_kind(objects, "StatefulSet")["fabrikant-postgresql"]["spec"]["template"]["metadata"]["labels"]
@@ -154,9 +154,8 @@ def test_database_pod_is_not_selected_by_the_server():
     assert not server_service.items() <= db_labels.items()
 
 
-@needs_helm
 @pytest.mark.parametrize(("ca", "root"), [("", "system"), ("db-ca", "/etc/fabrikant/db-ca/ca.crt")])
-def test_external_database_is_verified(ca: str, root: str):
+def test_external_database_is_verified(needs_helm, ca: str, root: str):
     objects = _render("--set", f"postgresql.enabled=false,database.existingSecret=db,database.tls.caSecret={ca}")
     assert "StatefulSet" not in objects
     pod, container, env = _server(objects)
@@ -170,8 +169,7 @@ def test_external_database_is_verified(ca: str, root: str):
 K8S = "sandbox.kubernetes.enabled=true,sandbox.kubernetes.namespace=steps,sandbox.kubernetes.image=agent@sha256:1"
 
 
-@needs_helm
-def test_server_token_only_with_the_kubernetes_runtime():
+def test_server_token_only_with_the_kubernetes_runtime(needs_helm):
     pod, _, env = _server(_render())
     assert pod["automountServiceAccountToken"] is False and pod["serviceAccountName"] == "fabrikant"
     assert "FABRIKANT_SANDBOX_RUNTIME" not in env
@@ -190,14 +188,12 @@ def container_image(objects: dict[str, dict]) -> str:
     return _server(objects)[1]["image"]
 
 
-@needs_helm
-def test_kubernetes_runtime_without_isolation_sets_no_proxy():
+def test_kubernetes_runtime_without_isolation_sets_no_proxy(needs_helm):
     _, _, env = _server(_render("--set", K8S + ",sandbox.kubernetes.networkIsolation=off"))
     assert env["FABRIKANT_K8S_NETWORK_ISOLATION"] == "off"
     assert "FABRIKANT_K8S_PROXY_URL" not in env and "FABRIKANT_K8S_GATE_IMAGE" not in env
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("setting", "message"),
     [
@@ -210,7 +206,36 @@ def test_kubernetes_runtime_without_isolation_sets_no_proxy():
         (K8S + ",sandbox.kubernetes.networkIsolation=maybe", "networkIsolation"),
     ],
 )
-def test_incomplete_database_or_runtime_values_are_rejected(setting: str, message: str):
+def test_incomplete_database_or_runtime_values_are_rejected(needs_helm, setting: str, message: str):
     result = _helm("template", "fabrikant", str(CHART), "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def test_server_waits_for_its_postgresql_only(needs_helm):
+    """A fresh install: the server starts once its database answers, instead of crashing until it does."""
+    pod, container, _ = _server(_render("--set", "postgresql.waitTimeoutSeconds=60"))
+    [wait] = pod["initContainers"]
+    assert wait["image"] == container["image"] and wait["securityContext"] == container["securityContext"]
+    assert wait["command"][:2] == ["python", "-c"] and wait["command"][3:] == ["fabrikant-postgresql", "5432", "60"]
+    pod, _, _ = _server(_render("--set", "postgresql.enabled=false,database.existingSecret=db"))
+    assert "initContainers" not in pod  # an external database is the operator's to provide
+
+
+def test_wait_script_returns_once_the_database_answers_and_gives_up_after_its_bound(needs_helm):
+    """The init container's script, run here: a listening port ends the wait, a refusing one fails after the bound."""
+    pod, _, _ = _server(_render())
+    script = pod["initContainers"][0]["command"][2]
+
+    def wait(port: int, limit: str) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, "-c", script, "127.0.0.1", str(port), limit]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        assert wait(server.getsockname()[1], "30").returncode == 0
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))  # bound, never listening: connections are refused
+        result = wait(unused.getsockname()[1], "0")
+    assert result.returncode == 1 and "not reachable after 0s" in result.stderr

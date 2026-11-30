@@ -57,6 +57,39 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      {{- if .Values.postgresql.enabled }}
+      # On a fresh install the server would start before PostgreSQL answers and crash until it does. Its
+      # headless Service resolves once the database is ready; give up (pod restarts) after the bound.
+      initContainers:
+        - name: wait-for-database
+          image: {{ include "fabrikant.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -c
+            - |
+              import socket, sys, time
+              host, port, limit = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+              deadline = time.monotonic() + limit
+              while True:
+                  try:
+                      socket.create_connection((host, port), timeout=5).close()
+                      break
+                  except OSError as e:
+                      if time.monotonic() > deadline:
+                          sys.exit(f"PostgreSQL {host}:{port} not reachable after {limit:.0f}s: {e}")
+                      time.sleep(2)
+            - {{ include "fabrikant.postgresqlName" . | quote }}
+            - "5432"
+            - {{ .Values.postgresql.waitTimeoutSeconds | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- end }}
       containers:
         - name: server
           image: {{ include "fabrikant.image" . | quote }}

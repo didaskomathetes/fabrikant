@@ -93,6 +93,7 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 | `postgresql.database` / `user` | `fabrikant` | |
 | `postgresql.persistence.size` / `storageClass` | `10Gi` / cluster default | The database volume (kept on uninstall) |
 | `postgresql.resources`, `runAsUser` / `runAsGroup` | 100m / 256Mi, limit 1Gi; `999` | |
+| `postgresql.waitTimeoutSeconds` | `300` | How long the server pod waits for the database (init container) before it restarts |
 | `database.existingSecret` / `urlKey` | none / `url` | External database: Secret with the SQLAlchemy URL |
 | `database.tls.caSecret` / `caKey` | none / `ca.crt` | CA of the external database; none: the system CAs |
 | `serviceAccount.create` / `name` / `annotations` | `true` / full name / none | The server's account |
