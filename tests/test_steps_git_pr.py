@@ -47,6 +47,19 @@ def test_git_check_false_returns_stderr(tmp_path):
 
 
 # ---------------------------------------------------------------- _step_git
+def test_branch_check_reports_a_git_failure(tmp_path):
+    """Not "the branch exists" followed by a misleading checkout error (issue #156)."""
+    with pytest.raises(RuntimeError, match=r"git rev-parse .*not a git repository"):
+        git._step_git(_ctx(tmp_path), {"branch": "fix/7"})
+
+
+def test_ref_exists(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    assert git._ref_exists(repo, "HEAD")
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
 def test_step_git_noop(tmp_path):
     res = git._step_git(_ctx(tmp_path), {})
     assert res["ok"] is True
