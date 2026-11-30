@@ -106,7 +106,7 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
 
 
 # Conventional Commits type per issue label, the larger version bump first (it wins).
-_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("documentation", "docs"))
+_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("hotfix", "fix"), ("documentation", "docs"))
 _DEFAULT_COMMIT_TYPE = "chore"
 
 
