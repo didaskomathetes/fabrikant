@@ -34,6 +34,13 @@ def test_validate_ok(tmp_path):
     specs._validate_spec(_valid_spec(str(tmp_path)))  # kein Raise
 
 
+def test_sandboxed_shell_requires_worktree(tmp_path):
+    spec = _step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "sandboxed": True})
+    spec["loops"]["l1"]["worktree"] = False
+    with pytest.raises(ValueError, match="sandboxed shell"):
+        specs._validate_spec(spec)
+
+
 def test_validate_root_missing(tmp_path):
     with pytest.raises(ValueError, match="root"):
         specs._validate_spec(_valid_spec(str(tmp_path / "nope")))
@@ -194,6 +201,57 @@ def test_validate_agent_github_identity_unknown(tmp_path):
         specs._validate_spec(
             _step(_valid_spec(str(tmp_path)), {"type": "agent", "prompt": "x", "github_identity": "me"})
         )
+
+
+def test_validate_shell_github_identity_ok(tmp_path):
+    step = {"type": "shell", "cmd": "true", "github_identity": "reviewer"}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
+
+
+def test_validate_shell_github_identity_unknown(tmp_path):
+    with pytest.raises(ValueError, match="github_identity muss einer von"):
+        specs._validate_spec(
+            _step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "github_identity": "me"})
+        )
+
+
+def test_validate_github_identity_rejected_on_other_step_types(tmp_path):
+    with pytest.raises(ValueError, match="github_identity gilt nur für"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "git", "github_identity": "dev"}))
+
+
+def test_validate_shell_sandboxed(tmp_path):
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "shell", "cmd": "true", "sandboxed": True}))
+    for bad in (
+        {"type": "shell", "cmd": "true", "sandboxed": "yes"},
+        {"type": "agent", "prompt": "x", "sandboxed": True},
+    ):
+        with pytest.raises(ValueError, match="sandboxed gilt nur für shell"):
+            specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
+
+
+def test_validate_loop_exclusive_group(tmp_path):
+    s = _valid_spec(str(tmp_path))
+    s["loops"]["l1"]["exclusive_group"] = "pr-cycle"
+    specs._validate_spec(s)  # no raise
+    for bad, needle in ((" ", "exclusive_group darf nicht leer"), (5, "is not of type 'string'")):
+        s["loops"]["l1"]["exclusive_group"] = bad
+        with pytest.raises(ValueError) as exc:
+            specs._validate_spec(s)
+        # Reported exactly once (schema: type, semantic check: empty), not by both.
+        assert sum("exclusive_group" in line for line in str(exc.value).splitlines()[1:]) == 1, str(exc.value)
+        assert needle in str(exc.value)  # German: conftest forces `de`
+
+
+def test_validate_fix_checks_sandboxed(tmp_path):
+    ok = {"type": "pr_review", "repo": "o/r", "model": "m", "fix_checks": ["t"], "fix_checks_sandboxed": True}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), ok))
+    for bad in (
+        {**ok, "fix_checks_sandboxed": "yes"},
+        {"type": "shell", "cmd": "true", "fix_checks_sandboxed": True},
+    ):
+        with pytest.raises(ValueError, match="fix_checks_sandboxed gilt nur für pr_review"):
+            specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])
@@ -638,3 +696,9 @@ def test_validate_done_marker_only_shell(tmp_path):
     step = {"type": "http", "url": "http://x", "done_marker": True}
     with pytest.raises(ValueError, match="done_marker gilt nur für shell-Steps"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
+def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
+    check = {"type": "llm", "prompt": "x", "sandboxed": True}
+    with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))

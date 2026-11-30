@@ -11,6 +11,9 @@ Flow per round:
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
+Whatever the review session of step 2 changes in the worktree is discarded
+(:mod:`fabrikant.review_worktree`), so a fix round commits only what the developer agent did.
+
 Convergence (ADR 0039): the reviewer reports at most `max_findings` findings
 (most severe first). From round 2 on it gets the previous round's findings and checks
 first whether they are fixed; new findings then only count if they
@@ -59,10 +62,13 @@ Step def:
     fix_timeout: 1800      # optional; timeout of the fix-round agent session in s (default 1800)
     fix_checks: [cmd, …]   # optional; shell checks (e.g. lint/test) after the fix, BEFORE commit/push
     fix_check_timeout: 900 # optional; timeout per fix check in s (default 900)
+    fix_checks_sandboxed: false # optional; run fix_checks like a `sandboxed: true` shell step (ADR 0054)
 
 `fix_checks` run in the step workdir after the fix agent has made changes. If
 one fails, nothing is committed or pushed and the step fails (`outcome`) with the
 output tail of the check — so after `ship` no unchecked builder code reaches the PR any more.
+With `fix_checks_sandboxed: true` and `FABRIKANT_SANDBOX` on they run in the agent container, without any
+GitHub identity; with the sandbox off they run on the host.
 """
 
 from __future__ import annotations
@@ -76,6 +82,7 @@ from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
@@ -91,7 +98,7 @@ from .review import (
     _review_field,
     _summarize_findings,
 )
-from .shell import _step_shell
+from .shell import SANDBOXED_KEY, _step_shell
 
 _FIX_TEMPLATE = (
     "You are the developer of this branch. An independent reviewer requested changes.\n"
@@ -122,6 +129,7 @@ DEFAULT_MAX_FINDINGS = 5
 VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
+FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -279,7 +287,7 @@ def _review_diff(
     # local models occasionally deliver this (#80). A backend error (ok: False)
     # is NOT retried (the agent step has its own retry logic, ADR 0012).
     for attempt in range(1 + VERDICT_RETRIES):
-        res = _step_agent_backend(ctx, step, emit, backend, prompt)
+        res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
         if not res.get("ok"):
             return None, res
         verdict = _parse_verdict(res.get("output", ""))
@@ -295,10 +303,14 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     """Run ``fix_checks`` in the workdir. None = all green (or none); otherwise the error result.
 
     Uses the shell step (redaction, timeout group, exit-code classes); a red check is a
-    real result (``outcome``), environment errors (126/127/75/78) keep their class."""
+    real result (``outcome``), environment errors (126/127/75/78) keep their class. The checks execute
+    code the fix agent wrote: ``fix_checks_sandboxed`` takes the shell step's sandbox path. The step def
+    handed over never carries a ``github_identity``."""
     timeout = int(step.get("fix_check_timeout") or DEFAULT_FIX_CHECK_TIMEOUT_S)
+    sandboxed = step.get(FIX_CHECKS_SANDBOXED_KEY) is True
     for cmd in step.get("fix_checks") or []:
-        res = _step_shell(ctx, {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome"}, emit)
+        check = {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome", SANDBOXED_KEY: sandboxed}
+        res = _step_shell(ctx, check, emit)
         if not res.get("ok"):
             tail = "\n".join(str(res.get("output") or "").strip().splitlines()[-_CHECK_TAIL_LINES:])
             return failed(

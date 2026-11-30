@@ -1,4 +1,4 @@
-"""Secret masking for logs & run records (env + env files + spec env)."""
+"""Secret masking for logs & run records (env + env files + spec env, including passwords inside URL values)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import config
 from .i18n import t
@@ -22,10 +23,22 @@ _EXTRA_SECRET_FILES = [
 ]
 # Shorter values are not masked (otherwise the masking would hit arbitrary short words in the log).
 MIN_SECRET_LEN = 8
+# Credentials inside URL values (database, proxy), whatever the variable is called. The password runs up to the
+# last "@", so that unescaped "/", "#", "?" or "@" in it don't cut it short. A host with a port ("host:8080/a@b",
+# "[::1]:80") is not user and password.
+_URL_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/@:?#\[]*:(?!\d{1,5}(?:[/?#]|$))(.*)@[^@]*$")
+_URL_QUERY_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*?[?&](?:ssl)?password=([^&#]+)")
 _extra_secrets_cache: list[str] | None = None
 _env_lock = threading.Lock()
 _runtime_secrets: list[str] = []  # spec env values, registered per run
 _sources: list[Callable[[], list[str]]] = []  # weitere Secret-Quellen (z. B. UI-Connections)
+
+
+def register_secret(value: str) -> None:
+    """Mask a secret value that only becomes known at runtime (e.g. a freshly read role token)."""
+    with _env_lock:
+        if len(value) >= MIN_SECRET_LEN and value not in _runtime_secrets:
+            _runtime_secrets.append(value)
 
 
 def register_source(source: Callable[[], list[str]]) -> None:
@@ -34,9 +47,19 @@ def register_source(source: Callable[[], list[str]]) -> None:
         _sources.append(source)
 
 
+def _secret_values(name: str, value: str) -> list[str]:
+    """What to mask of the variable ``name=value``: the whole value if the name says it is a secret, and the
+    password of a URL value, as written and percent-decoded."""
+    found = [value] if _SECRET_NAME_RE.search(name) else []
+    for pattern in (_URL_PASSWORD_RE, _URL_QUERY_PASSWORD_RE):
+        if match := pattern.search(value):
+            found += [match.group(1), unquote(match.group(1))]
+    return [v for v in dict.fromkeys(found) if len(v) >= MIN_SECRET_LEN]
+
+
 def _scan_environ() -> list[str]:
     """Read secret values from os.environ (iterates the environment — call only at quiet moments)."""
-    return [v for k, v in os.environ.items() if v and len(v) >= MIN_SECRET_LEN and _SECRET_NAME_RE.search(k)]
+    return [secret for k, v in os.environ.items() for secret in _secret_values(k, v)]
 
 
 _env_secrets: list[str] = _scan_environ()  # Snapshot at import (process start, still single-threaded)
@@ -67,14 +90,17 @@ def _secrets() -> list[str]:
             try:
                 for line in f.read_text().splitlines():
                     m = re.match(r'^\s*([A-Z0-9_]+)=["\']?([^"\']+)', line)
-                    if m and _SECRET_NAME_RE.search(m.group(1)) and len(m.group(2).strip()) >= MIN_SECRET_LEN:
-                        _extra_secrets_cache.append(m.group(2).strip())
+                    if m:
+                        _extra_secrets_cache.extend(_secret_values(m.group(1), m.group(2).strip()))
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    vals.extend(_runtime_secrets)
+    registered = list(_runtime_secrets)
     for source in _sources:
-        vals.extend(source())
+        registered.extend(source())
+    vals.extend(registered)
+    # Spec env and runtime values are masked whole; a URL among them also hides its password on its own.
+    vals.extend(password for value in registered for password in _secret_values("", value))
     return vals
 
 
@@ -83,6 +109,25 @@ def _redact(s: str) -> str:
         if secret in s:
             s = s.replace(secret, "[REDACTED]")
     return s
+
+
+def _redact_fields(entry: object, keys: tuple[str, ...]) -> None:
+    """Mask the string values of ``keys`` in place (non-dicts and non-strings are left alone)."""
+    if isinstance(entry, dict):
+        for k in keys:
+            if isinstance(entry.get(k), str):
+                entry[k] = _redact(entry[k])
+
+
+def _redact_review(review: object) -> None:
+    """Mask the free texts of a step's ``review``: reviewers quote the diff they judge."""
+    if not isinstance(review, dict):
+        return
+    _redact_fields(review, ("summary",))
+    for finding in review.get("findings") or []:
+        _redact_fields(finding, ("text", "suggestion"))
+    for check in review.get("acceptance") or []:
+        _redact_fields(check, ("criterion", "evidence"))
 
 
 def _redact_record(record: dict) -> dict:
@@ -98,6 +143,7 @@ def _redact_record(record: dict) -> dict:
             for k in ("output", "summary"):
                 if v.get(k):
                     v[k] = _redact(v[k])
+        _redact_review(s.get("review"))
     for k in ("error", "note"):
         if record.get(k):
             record[k] = _redact(record[k])

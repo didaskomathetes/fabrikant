@@ -13,10 +13,11 @@ are additionally checked by the DB (``CHECK``/``NOT NULL``/``FOREIGN KEY``). Dev
 - ``None`` and missing fields are equivalent (``NULL``); when read, the field is missing. Exceptions:
   ``started`` (``""``), ``steps`` (``[]``) and ``started_by``/``approved_by``/``rejected_by`` (``None``)
   are always present.
+- ``review.findings`` is always present on read, an empty ``review.acceptance`` is dropped.
 - ``steps_output`` (legacy) is discarded. Review findings and verify checks keep only the
   model fields (``severity``/``text``/``suggestion`` or ``name``/``ok``/``output``) — they are
   foreign payloads (LLM).
-- ``review.pr`` as a numeric string becomes a number; empty lists (``verify``, ``permissions``) and
+- ``review.pr`` as a numeric string becomes a number; empty lists (``verify``, ``acceptance``, ``permissions``) and
   empty variable dicts are dropped.
 
 SQLite: WAL, ``busy_timeout`` and foreign keys are set per connection; ``lower()`` is
@@ -26,8 +27,9 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,7 @@ from sqlalchemy import (
     exists,
     func,
     insert,
+    inspect,
     literal,
     or_,
     select,
@@ -67,6 +70,7 @@ from .runschema import (
     VarType,
     approval_permissions,
     approvals,
+    review_acceptance,
     review_findings,
     review_results,
     run_artifacts,
@@ -163,6 +167,8 @@ _USAGE_FIELDS: Mapping[str, str] = {
 }
 _REVIEW_FIELDS: Mapping[str, str] = {"verdict": _TEXT, "model": _TEXT, "summary": _TEXT, "round": _INT}
 _FINDING_FIELDS = ("severity", "text", "suggestion")  # model fields of a finding (rest: foreign LLM fields)
+_ACCEPTANCE_FIELDS: Mapping[str, str] = {"criterion": _TEXT, "status": _TEXT, "evidence": _TEXT}
+_REVIEW_NESTED = ("pr", "findings", "acceptance")
 _APPROVAL_FIELDS: Mapping[str, str] = {
     "reason": _TEXT,
     "kind": _TEXT,
@@ -257,6 +263,23 @@ class RecordRows:
     children: dict[Table, list[dict[str, Any]]] = field(default_factory=lambda: {t: [] for t in RECORD_CHILD_TABLES})
 
 
+def _encode_review(rows: RecordRows, key: Mapping[str, Any], review: Mapping[str, Any], where: str) -> None:
+    """``review`` of a step → result row plus finding and acceptance rows."""
+    _reject_unknown(review, (*_REVIEW_FIELDS, *_REVIEW_NESTED), where)
+    cols = _scalar_columns(review, _REVIEW_FIELDS, where)
+    rows.children[review_results].append({**key, **cols, "pr": _pr_number(review.get("pr"), where)})
+    for seq, finding in enumerate(_as_list(review.get("findings"), f"{where}.findings")):
+        f = finding if isinstance(finding, Mapping) else {"text": finding}
+        rows.children[review_findings].append(
+            {**key, "seq": seq} | {k: None if f.get(k) is None else str(f[k]) for k in _FINDING_FIELDS}
+        )
+    for seq, entry in enumerate(_as_list(review.get("acceptance"), f"{where}.acceptance")):
+        at = f"{where}.acceptance[{seq}]"
+        check = _as_mapping(entry, at) or {}
+        _reject_unknown(check, tuple(_ACCEPTANCE_FIELDS), at)
+        rows.children[review_acceptance].append({**key, "seq": seq, **_scalar_columns(check, _ACCEPTANCE_FIELDS, at)})
+
+
 def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
     where = f"steps[{idx}]"
     data = _as_mapping(step, where)
@@ -271,14 +294,7 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
         rows.children[step_usage].append({**key, **_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage")})
     review = _as_mapping(data.get("review"), f"{where}.review")
     if review is not None:
-        _reject_unknown(review, (*_REVIEW_FIELDS, "pr", "findings"), f"{where}.review")
-        cols = _scalar_columns(review, _REVIEW_FIELDS, f"{where}.review")
-        rows.children[review_results].append({**key, **cols, "pr": _pr_number(review.get("pr"), f"{where}.review")})
-        for seq, finding in enumerate(_as_list(review.get("findings"), f"{where}.review.findings")):
-            f = finding if isinstance(finding, Mapping) else {"text": finding}
-            rows.children[review_findings].append(
-                {**key, "seq": seq} | {k: None if f.get(k) is None else str(f[k]) for k in _FINDING_FIELDS}
-            )
+        _encode_review(rows, key, review, f"{where}.review")
     for seq, check in enumerate(_as_list(data.get("verify"), f"{where}.verify")):
         c = _as_mapping(check, f"{where}.verify[{seq}]") or {}
         output = c.get("output")
@@ -344,6 +360,7 @@ class _Children:
     usage: dict[tuple[str, int], Mapping] = field(default_factory=dict)
     reviews: dict[tuple[str, int], Mapping] = field(default_factory=dict)
     findings: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
+    acceptance: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
     checks: dict[tuple[str, int], list[Mapping]] = field(default_factory=dict)
     approvals: dict[str, Mapping] = field(default_factory=dict)
     permissions: dict[str, list[str]] = field(default_factory=dict)
@@ -365,6 +382,8 @@ class _Children:
             c.reviews[r["run_id"], r["step_idx"]] = r
         for r in rows(review_findings, review_findings.c.seq):
             c.findings.setdefault((r["run_id"], r["step_idx"]), []).append(r)
+        for r in rows(review_acceptance, review_acceptance.c.seq):
+            c.acceptance.setdefault((r["run_id"], r["step_idx"]), []).append(r)
         for r in rows(verify_checks, verify_checks.c.seq):
             c.checks.setdefault((r["run_id"], r["step_idx"]), []).append(r)
         for r in rows(approvals):
@@ -385,6 +404,8 @@ class _Children:
             out["review"] = _present(review, (*_REVIEW_FIELDS, "pr")) | {
                 "findings": [_present(f, _FINDING_FIELDS) for f in self.findings.get(key, [])]
             }
+            if key in self.acceptance:
+                out["review"]["acceptance"] = [_present(a, tuple(_ACCEPTANCE_FIELDS)) for a in self.acceptance[key]]
         if key in self.checks:
             out["verify"] = [
                 {"name": c["name"], "ok": bool(c["ok"])} | _present(c, ("output",)) for c in self.checks[key]
@@ -728,6 +749,27 @@ class SqlSessionLog:
         return {"events": events, "checkpoints": checkpoints, "artifacts": artifacts}
 
 
+def peek_run_ids(url: str, statuses: Collection[str]) -> list[str]:
+    """Sorted ids of the runs with one of ``statuses``, read without creating or migrating the database
+    (for checks from outside while the service owns the schema, e.g. the auto-update).
+
+    No database or no ``runs`` table yet → empty. Unreadable database → :class:`RunStoreError`."""
+    parsed = make_url(url)
+    in_memory = parsed.database in (None, "", ":memory:")
+    if parsed.get_backend_name() == "sqlite" and not in_memory and not Path(str(parsed.database)).is_file():
+        return []
+    engine = make_engine(url)
+    try:
+        with _db_errors(), engine.connect() as conn:
+            if not inspect(conn).has_table(runs.name):
+                return []
+            return sorted(conn.execute(select(runs.c.id).where(runs.c.status.in_(statuses))).scalars())
+    except sqlite3.Error as e:  # raised unwrapped by the connection pragmas
+        raise RunStoreError(_t("runstore_sql.db_error", e=e)) from e
+    finally:
+        engine.dispose()
+
+
 _STORES: dict[str, SqlRunStore] = {}
 _STORES_GUARD = threading.Lock()
 
@@ -767,5 +809,6 @@ __all__ = [
     "encode_record",
     "make_engine",
     "migrate",
+    "peek_run_ids",
     "store_for_url",
 ]

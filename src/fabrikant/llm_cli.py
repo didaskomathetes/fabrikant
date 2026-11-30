@@ -8,16 +8,23 @@ mechanics (Popen, pipe drain, cancel) and output parsing. The chat variants
 here only override the argv: **no tools** (pure text answer, no
 shell/file access from chat), no repo instructions, neutral
 workdir. `temperature`/`max_tokens` are unknown to the CLIs — ignored.
+
+With the agent sandbox on (ADR 0054) the CLI runs in the agent container like any one-shot agent. The
+exchange needs a git worktree, so every call gets its own empty throwaway repository, removed afterwards;
+nothing in it reaches a run worktree. The container sees neither the host's CLI login nor host files:
+auth has to come from the environment, and the system prompt travels inside that repository.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 
-from . import config
+from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import CopilotBackend
@@ -26,7 +33,7 @@ from .i18n import t
 from .runmodel import FailureKind
 
 _POLL_INTERVAL_S = 0.2
-# Neutral workdir: the CLIs would otherwise load the checkout's CLAUDE.md/AGENTS.md.
+# Neutral workdir: the CLIs would otherwise load the checkout's CLAUDE.md/AGENTS.md (sandbox off).
 _WORKDIR = config.STATE_DIR / "llm-cli"
 
 
@@ -70,10 +77,35 @@ class _CopilotChat(CopilotBackend):
 CLIS = ("claude", "copilot")
 
 
-def _run(backend: OneShotCliBackend, prompt: str, timeout: int, cancel_event: threading.Event | None) -> dict:
+@contextlib.contextmanager
+def _workdir(sandboxed: bool) -> Iterator[str]:
+    """Directory of one call: the shared neutral one, or a throwaway repository for the sandbox."""
+    if not sandboxed:
+        _WORKDIR.mkdir(parents=True, exist_ok=True)
+        yield str(_WORKDIR)
+        return
+    with tempfile.TemporaryDirectory(prefix="fabrikant-llm-") as tmp:
+        sandbox.init_scratch_repo(tmp)
+        yield tmp
+
+
+@contextlib.contextmanager
+def _system_file(system: str, workdir: str, sandboxed: bool) -> Iterator[str]:
+    """The system prompt as a file; yields the path as the CLI sees it. In the sandbox the file sits in
+    the call's repository (the container gets a clone of it, with the clone's root as cwd)."""
+    fd, path = tempfile.mkstemp(prefix="fabrikant-sys-", suffix=".md", dir=workdir if sandboxed else None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(system)
+        yield os.path.basename(path) if sandboxed else path
+    finally:
+        os.unlink(path)
+
+
+def _run(
+    backend: OneShotCliBackend, prompt: str, workdir: str, timeout: int, cancel_event: threading.Event | None
+) -> dict:
     """Prompt to the one-shot adapter, poll until the end; cancel/timeout kills the CLI."""
-    _WORKDIR.mkdir(parents=True, exist_ok=True)
-    workdir = str(_WORKDIR)
     sid = backend.create_task(workdir, "chat")
     backend.send_prompt(sid, prompt, workdir)
     deadline = time.monotonic() + timeout
@@ -90,22 +122,27 @@ def _run(backend: OneShotCliBackend, prompt: str, timeout: int, cancel_event: th
         time.sleep(_POLL_INTERVAL_S)
 
 
+def _call(cli: str, model: str, system: str, user: str, timeout: int, cancel_event: threading.Event | None) -> dict:
+    """One call of a known CLI → the adapter's final poll result."""
+    sandboxed = sandbox.sandbox_enabled()
+    with _workdir(sandboxed) as workdir:
+        if cli == "claude":
+            with _system_file(system, workdir, sandboxed) as system_file:
+                return _run(_ClaudeChat(model, system_file), user, workdir, timeout, cancel_event)
+        prompt = f"{system}\n\n---\n\n{user}"  # copilot has no system prompt option
+        return _run(_CopilotChat(model=model), prompt, workdir, timeout, cancel_event)
+
+
 def complete(
     cli: str, model: str, system: str, user: str, timeout: int, cancel_event: threading.Event | None = None
 ) -> tuple[str, dict]:
     """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``."""
-    if cli == "claude":
-        fd, path = tempfile.mkstemp(prefix="fabrikant-sys-", suffix=".md")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(system)
-            res = _run(_ClaudeChat(model, path), user, timeout, cancel_event)
-        finally:
-            os.unlink(path)
-    elif cli == "copilot":
-        res = _run(_CopilotChat(model=model), f"{system}\n\n---\n\n{user}", timeout, cancel_event)
-    else:
+    if cli not in CLIS:
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)
+    try:
+        res = _call(cli, model, system, user, timeout, cancel_event)
+    except (sandbox.SandboxError, OSError) as e:  # container or CLI could not be started
+        raise LlmCliError(f"{cli}: {e}", FailureKind.ENVIRONMENT) from e
     if res["status"] != "done":
         text = str(res.get("text") or "")
         failure = classify_agent_output(text)

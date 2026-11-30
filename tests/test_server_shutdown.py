@@ -32,6 +32,7 @@ class _IdleScheduler:
         pass
 
 
+@pytest.mark.run_stores
 def test_serve_kills_process_groups_on_exit(monkeypatch):
     killed = []
     monkeypatch.setattr(server, "ThreadingHTTPServer", _InterruptedServer)

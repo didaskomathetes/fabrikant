@@ -8,11 +8,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -285,6 +286,11 @@ def _validate_approval_when(st: dict, where: str) -> list[str]:
     return errs
 
 
+# Pseudo step type in the `worktree: false` error: a plain shell step is fine without a worktree, a sandboxed
+# one is not. It is the spec's own wording (`sandboxed`, `shell`), so it is not translated.
+SANDBOXED_SHELL_TYPE = "sandboxed shell"
+
+
 def _worktree_types(steps: list) -> set[str]:
     """Step types that require a worktree, also in (nested) `verify.checks`."""
     found: set[str] = set()
@@ -293,6 +299,8 @@ def _worktree_types(steps: list) -> set[str]:
             continue
         if st.get("type") in step_registry.worktree_types():
             found.add(st["type"])
+        if st.get("type") == "shell" and st.get("sandboxed") is True:
+            found.add(SANDBOXED_SHELL_TYPE)
         checks = st.get("checks")
         if isinstance(checks, list):
             found |= _worktree_types(checks)
@@ -398,6 +406,71 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     return errs
 
 
+# Step types that honour `github_identity: dev|reviewer` (ADR 0010).
+IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
+
+
+log = logging.getLogger(__name__)
+_logged_identity_warnings: set[str] = set()
+
+
+def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
+    """``(location, step)`` for every step, including (nested) ``verify.checks``."""
+    if not isinstance(steps, list):
+        return
+    for i, st in enumerate(steps):
+        if isinstance(st, dict):
+            where = f"{prefix} {i}"
+            yield where, st
+            yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
+
+
+def identity_warnings(spec: dict) -> list[str]:
+    """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
+    ``sandboxed: true`` shell steps. A warning only, never a validation error."""
+    found: list[str] = []
+    for lname, ldef in (spec.get("loops") or {}).items():
+        steps = ldef.get("steps") if isinstance(ldef, dict) else None
+        for where, st in _walk_steps(steps, f"loop {lname} step"):
+            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+            if exposed and st.get("github_identity"):
+                found.append(_t("specs.github_identity_token_readable", where=where))
+    return found
+
+
+def _log_identity_warnings(projects: dict[str, dict]) -> None:
+    """Log :func:`identity_warnings` once per process: specs are reloaded on every tick and request.
+
+    Logged (stderr), not printed: stdout carries the protocol of ``fabrikant mcp``."""
+    for name, spec in projects.items():
+        for warning in identity_warnings(spec):
+            msg = f"{name}: {warning}"
+            if msg not in _logged_identity_warnings:
+                _logged_identity_warnings.add(msg)
+                log.warning("[fabrikant] %s", msg)
+
+
+def _validate_step_common(st: dict, where: str) -> list[str]:
+    """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
+
+    Checked for every step, so a key on a step type that ignores it fails validation instead of
+    being dropped silently at runtime."""
+    errs = []
+    if "sandboxed" in st and (st.get("type") != "shell" or not isinstance(st["sandboxed"], bool)):
+        errs.append(_t("specs.sandboxed_only_for_shell", where=where))
+    if "fix_checks_sandboxed" in st and (
+        st.get("type") != "pr_review" or not isinstance(st["fix_checks_sandboxed"], bool)
+    ):
+        errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    gid = st.get("github_identity")
+    if gid is not None:
+        if st.get("type") not in IDENTITY_STEP_TYPES:
+            errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
+        elif gid not in GH_TOKEN_ENV:
+            errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
+    return errs
+
+
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
     if not st.get("cmd"):
         return [_t("specs.shell_without_cmd", where=where)]
@@ -438,6 +511,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
         # extra_context also applies to checks (effective_step, ADR 0008): only for LLM step types.
         if isinstance(chk, dict) and extra_context.KEY in chk:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
+        if isinstance(chk, dict):
+            errs += _validate_step_common(chk, cwhere)
     return errs
 
 
@@ -458,9 +533,6 @@ def _validate_step_agent(st: dict, where: str, spec: dict) -> list[str]:
         elif val is not None and not csv_arg(val):
             # Empty would silently mean "no restriction" (no flag passed) — fail closed instead.
             errs.append(_t("specs.agent_tool_list_empty", where=where, key=key))
-    gid = st.get("github_identity")
-    if gid is not None and gid not in GH_TOKEN_ENV:
-        errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
     if st.get("workdir") is not None and not isinstance(st["workdir"], str):
         errs.append(_t("specs.agent_workdir_must_be_a", where=where))
     if st.get("timeout") is not None:
@@ -591,6 +663,10 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
             errs += _validate_worktree(lname, ldef, steps)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
+            group = ldef.get("exclusive_group")
+            # The schema checks the type (string); only the empty check here, so errors are not reported twice.
+            if isinstance(group, str) and not group.strip():
+                errs.append(_t("specs.loop_exclusive_group_must_be", lname=lname, group=group))
             errs += _validate_retry_cron(spec, lname, ldef)
             for i, st in enumerate(steps):
                 if isinstance(st, dict):
@@ -606,6 +682,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                         errs += _validate_done_marker(st, where)
                     stype = st.get("type")
                     errs += _validate_step_type(stype, where)
+                    errs += _validate_step_common(st, where)
                     validator = _STEP_VALIDATORS.get(stype) if isinstance(stype, str) else None
                     if validator is not None:
                         errs += validator(st, where, spec)
@@ -747,6 +824,7 @@ def load_project(name: str) -> dict | None:
         except Exception as e:
             spec = {"name": name, "_error": str(e)}
         spec.setdefault("_path", str(f))
+        _log_identity_warnings({name: spec})
         return branches.apply_overrides({name: spec})[name]
     return None
 
@@ -757,4 +835,6 @@ def load_projects() -> dict[str, dict]:
     Branch overrides (state/branch-overrides.json, ADR 0004) are laid over them
     at the end, so server/engine/CLI see the branch chosen at runtime.
     """
-    return branches.apply_overrides(collect_projects()[0])
+    projects = collect_projects()[0]
+    _log_identity_warnings(projects)
+    return branches.apply_overrides(projects)

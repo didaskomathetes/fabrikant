@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stand-in for the `claude` CLI in integration tests (tests/test_review_worktree_integration.py).
+# Reads the prompt from stdin and behaves by role. As reviewer it also does what a reviewer must
+# not get away with: it leaves a lock file behind, edits and deletes files and hides a file.
+# As LLM provider (`--system-prompt-file`) it answers with what it can see (tests/test_llm_cli_integration.py).
+system_file=
+previous=
+for arg in "$@"; do
+    [ "$previous" = "--system-prompt-file" ] && system_file=$arg
+    previous=$arg
+done
+if [ -n "$system_file" ]; then
+    system=$(cat "$system_file") || exit 1
+    prompt=$(cat)
+    echo "written during an LLM call" > leftover.txt
+    printf '{"type": "result", "subtype": "success", "is_error": false, "result": "system=%s user=%s cwd=%s"}\n' \
+        "$system" "$prompt" "$(pwd)"
+    exit 0
+fi
+prompt=$(cat)
+case "$prompt" in
+*"You are the developer"*)
+    echo "answer = 42" > app.py
+    result='fixed'
+    ;;
+*)
+    echo "left behind by the review session" > uv.lock
+    echo "# edited by the reviewer" >> app.py
+    rm -f README.md
+    echo "hidden.txt" >> .gitignore
+    echo "hidden by the reviewer" > hidden.txt
+    case "$prompt" in
+    *"+answer = 42"*)
+        result='{\"verdict\": \"approved\", \"findings\": [], \"summary\": \"ok\"}'
+        ;;
+    *)
+        result='{\"verdict\": \"changes_requested\", \"findings\": [{\"severity\": \"high\", \"text\": \"answer must be 42\"}], \"summary\": \"wrong answer\"}'
+        ;;
+    esac
+    ;;
+esac
+printf '{"type": "result", "subtype": "success", "is_error": false, "result": "%s"}\n' "$result"

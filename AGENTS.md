@@ -17,6 +17,12 @@
 ## Language
 - write docs (README, ADRs), issues, PR descriptions, commit messages, comments and docstrings in English.
 
+## Commits and pull request titles
+- use Conventional Commits (`type(scope): description`) for every commit subject and every PR title; the PR title becomes the squash commit on `main`, which automatic semantic versioning will read.
+- types: `feat`, `fix`, `perf`, `docs`, `test`, `refactor`, `build`, `ci`, `chore`, `style`, `revert`. pick the type by the effect on users, not by the files touched.
+- mark a breaking change with `!` before the colon and explain it in a `BREAKING CHANGE:` footer.
+- see CONTRIBUTING.md for the version bump each type asks for.
+
 ## ADRs, Critical descisions, and design docs
 - all critical decisions should be documented in ADRs (architecture decision records) or design docs.
 - docs are in docs/adr or docs/

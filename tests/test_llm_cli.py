@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 from pathlib import Path
 
 import pytest
 
-from fabrikant import llm, llm_cli
+from fabrikant import llm, llm_cli, sandbox
 from fabrikant.backends._oneshot import OneShotCliBackend
 
 
@@ -91,7 +92,7 @@ class _FakeBackend(OneShotCliBackend):
 def test_run_returns_terminal_result(clean_llm_env, monkeypatch):
     monkeypatch.setattr(llm_cli, "_POLL_INTERVAL_S", 0)
     be = _FakeBackend([{"status": "running"}, {"status": "done", "text": "hi"}])
-    assert llm_cli._run(be, "p", 5, None)["text"] == "hi"
+    assert llm_cli._run(be, "p", "wd", 5, None)["text"] == "hi"
     assert be.prompt == "p"
 
 
@@ -101,7 +102,7 @@ def test_run_cancel_kills_cli(clean_llm_env, monkeypatch):
     ev.set()
     be = _FakeBackend([{"status": "running"}])
     with pytest.raises(llm_cli.LlmCliError, match="abgebrochen"):
-        llm_cli._run(be, "p", 5, ev)
+        llm_cli._run(be, "p", "wd", 5, ev)
     assert be.cancelled
 
 
@@ -109,7 +110,7 @@ def test_run_timeout_kills_cli(clean_llm_env, monkeypatch):
     monkeypatch.setattr(llm_cli, "_POLL_INTERVAL_S", 0)
     be = _FakeBackend([{"status": "running"}])
     with pytest.raises(llm_cli.LlmCliError, match="Timeout"):
-        llm_cli._run(be, "p", 0, None)
+        llm_cli._run(be, "p", "wd", 0, None)
     assert be.cancelled
 
 
@@ -117,7 +118,7 @@ def test_run_timeout_kills_cli(clean_llm_env, monkeypatch):
 def test_complete_claude_uses_temp_system_file(clean_llm_env, monkeypatch):
     seen = {}
 
-    def fake_run(backend, prompt, timeout, cancel_event):
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
         seen["sys"] = Path(backend.system_file).read_text()
         seen["path"] = backend.system_file
         seen["prompt"] = prompt
@@ -133,7 +134,7 @@ def test_complete_claude_uses_temp_system_file(clean_llm_env, monkeypatch):
 def test_complete_copilot_prepends_system(clean_llm_env, monkeypatch):
     seen = {}
 
-    def fake_run(backend, prompt, timeout, cancel_event):
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
         seen["prompt"] = prompt
         return {"status": "done", "text": "ok"}
 
@@ -196,4 +197,42 @@ def test_complete_errors_carry_failure_kind(clean_llm_env, monkeypatch):
     assert exc.value.failure.kind.value == "transient"
     with pytest.raises(llm_cli.LlmCliError) as exc:
         llm_cli.complete("bash", "m", "s", "u", 10)
+    assert exc.value.failure.kind.value == "environment"
+
+
+# ---------------------------------------------------------------- sandbox on (#100)
+def test_sandboxed_call_gets_a_throwaway_repository(clean_llm_env, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    seen = {}
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        seen["workdir"] = Path(workdir)
+        seen["head"] = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel", "HEAD"], cwd=workdir, check=True, capture_output=True, text=True
+        ).stdout.split()
+        # Relative to the repository root, which is the cwd of the CLI in the container.
+        assert not os.path.isabs(backend.system_file)
+        seen["system"] = (Path(workdir) / backend.system_file).read_text()
+        return {"status": "done", "text": "ok"}
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+
+    assert llm_cli.complete("claude", "m", "SYSTEM", "USER", 10)[0] == "ok"
+
+    assert seen["workdir"] != llm_cli._WORKDIR
+    assert os.path.realpath(seen["head"][0]) == os.path.realpath(seen["workdir"])
+    assert seen["system"] == "SYSTEM"
+    assert not seen["workdir"].exists()
+
+
+@pytest.mark.parametrize("error", [sandbox.SandboxError("no image"), FileNotFoundError("docker")])
+def test_a_call_that_cannot_start_is_an_environment_failure(clean_llm_env, monkeypatch, error):
+    def fail(*_args):
+        raise error
+
+    monkeypatch.setattr(llm_cli, "_run", fail)
+
+    with pytest.raises(llm_cli.LlmCliError, match=f"copilot: {error}") as exc:
+        llm_cli.complete("copilot", "m", "s", "u", 10)
+
     assert exc.value.failure.kind.value == "environment"

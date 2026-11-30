@@ -157,9 +157,26 @@ class Finding:
     suggestion: str = ""
 
 
+class AcceptanceStatus(StrEnum):
+    """Result of the check of one acceptance criterion (ADR 0013 stage 2)."""
+
+    MET = "met"
+    UNMET = "unmet"
+    UNVERIFIABLE = "unverifiable"
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceCheck:
+    """One checked acceptance criterion of a review (ADR 0013); ``status``: :class:`AcceptanceStatus`."""
+
+    criterion: str
+    status: str
+    evidence: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class ReviewResult:
-    """Result of a ``pr_review`` step (``verdict``: ``approved`` | ``changes_requested``)."""
+    """Result of a ``review``/``pr_review`` step (``verdict``: ``approved`` | ``changes_requested``)."""
 
     verdict: str = ""
     model: str = ""
@@ -167,6 +184,7 @@ class ReviewResult:
     pr: int | None = None
     round: int = 1
     findings: tuple[Finding, ...] = ()
+    acceptance: tuple[AcceptanceCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

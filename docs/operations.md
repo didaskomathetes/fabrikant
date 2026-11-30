@@ -43,7 +43,7 @@ login you also need `loginctl enable-linger`.
 with `--ff-only` (only on branch `main`; with local commits/conflicts it aborts with exit 1, nothing is
 overwritten), runs `uv sync` if `pyproject.toml`/`uv.lock` changed and restarts `fabrikant.service` if anything
 in the checkout has changed since the start commit (`state/serve-commit`, written via `ExecStartPre`). Restarts
-happen only when idle — if `running`/`queued` runs exist, it is deferred to the next tick (a restart would orphan
+happen only when idle — if the run store has `running`/`queued` runs, it is deferred to the next tick (a restart would orphan
 them as `error`/`interrupted`; auto-retry kicks in if configured, ADR 0036). `needs_approval` runs don't block.
 
 GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
@@ -68,6 +68,18 @@ concurrent runs per project; specs without `repo:` run without isolation in `roo
 run runs per loop + issue/PR. `state/replied-comments.json` and `state/reviewed-prs.json` are merged under lock
 into `state/agent/<project>/`. Operation: exactly **one** fabrikant process per project (see ADR 0028). True
 parallelism needs `FABRIKANT_WORKERS` > 1.
+
+**`exclusive_group`** (loop option, e.g. on `review-pr` and `pr-reply`): loops with the same group never run at the
+same time for the same issue/PR.
+
+- A trigger run blocked this way is dropped like one over the limit (with `reconcile` it fires again on the next
+  poll); queued runs wait.
+- A run paused for approval holds its issue/PR for the whole group until it is decided; of two paused group-mates on
+  the same issue/PR, the older one resumes first. Waiting runs recheck the run store every five seconds, so decisions
+  made by another process release them too.
+- Slots, dedup and `exclusive_group` only hold within one fabrikant process: a standalone `fabrikant run`/`approve`
+  next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
+  start a group-mate for the same issue/PR. Don't start loops of a project by CLI while its server is running.
 
 ## One-off: label migration (`ready to develop` → `ready for development`)
 

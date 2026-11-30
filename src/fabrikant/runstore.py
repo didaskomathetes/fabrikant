@@ -28,7 +28,8 @@ Defaults for missing or wrongly typed fields:
   read-only (:class:`types.MappingProxyType`), because :class:`~fabrikant.runmodel.Run` is immutable.
 - ``steps``: ``[]``; non-objects in the list are skipped, a step without a valid status is
   a load error. ``name``/``type``/``summary``/``output``: ``""``; ``duration_s``: ``None``.
-- ``usage``: missing numbers ``0``, ``cost_usd`` ``None``. ``review``: ``round`` 1, ``pr`` ``None``.
+- ``usage``: missing numbers ``0``, ``cost_usd`` ``None``. ``review``: ``round`` 1, ``pr`` ``None``,
+  ``acceptance`` empty.
 - ``approval``: ``reason`` missing/unknown → ``tier`` if ``waiting_step == "tier-approval"``, otherwise ``step``.
   The :class:`ApprovalStatus` is not stored in the record and is derived: run ``rejected`` →
   ``rejected``; run ``needs_approval`` → ``queued`` (``approval_queued`` set) or ``pending``;
@@ -63,6 +64,7 @@ from .runmodel import (
     RUN_TRANSITIONS,
     TERMINAL_RUN_STATUSES,
     TIER_APPROVAL_STEP,
+    AcceptanceCheck,
     Approval,
     ApprovalReason,
     ApprovalStatus,
@@ -179,6 +181,10 @@ def _parse_review(d: Any) -> ReviewResult | None:
         findings=tuple(
             Finding(_text(f.get("severity")), _text(f.get("text")), _text(f.get("suggestion")))
             for f in _dicts(d.get("findings"))
+        ),
+        acceptance=tuple(
+            AcceptanceCheck(_text(a.get("criterion")), _text(a.get("status")), _text(a.get("evidence")))
+            for a in _dicts(d.get("acceptance"))
         ),
     )
 
@@ -542,7 +548,11 @@ class BaseRunStore(ABC):
         return self._modify(project, run_id, mutate)
 
     def reap(self, project: str, run_id: str, *, error: str) -> dict:
-        """Abort a running run from outside (reaper, dead-man's switch): status ``error`` + ``interrupted``.
+        """Abort a running run from outside (reaper, dead-man's switch): :meth:`abort` as ``interrupted``."""
+        return self.abort(project, run_id, error=error, failure=Failure(FailureKind.INTERRUPTED))
+
+    def abort(self, project: str, run_id: str, *, error: str, failure: Failure) -> dict:
+        """End a running run as ``error`` without writing its record as a whole.
 
         Read-modify-write: only the error fields are applied to the current stored state,
         an intermediate engine checkpoint is not lost. Only from
@@ -554,7 +564,7 @@ class BaseRunStore(ABC):
             _require_status(raw, run_id, RunStatus.RUNNING)
             raw["status"] = RunStatus.ERROR.value
             raw["error"] = error
-            raw.update(Failure(FailureKind.INTERRUPTED).fields())
+            raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
             return raw
 

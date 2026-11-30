@@ -4,10 +4,17 @@ import os
 import sys
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from fabrikant import config, connections, procs, sessionlog
+# Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
+os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
+
+from pg_support import TEST_DB_URL, SchemaPerTest
+from sqlite_support import SqliteFromTemplate, build_template
+
+from fabrikant import agentenv, config, connections, procs, sandbox, sessionlog
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -16,13 +23,53 @@ from fabrikant.server import FabrikantHandler
 # lokal aus fabrikant.env lädt — in CI gibt es sie nicht.
 EXTERNAL_BACKEND_ENV_PREFIXES = ("FABRIKANT_LLM_", "FABRIKANT_AGENT_")
 
+# Auth- und Sandbox-Variablen, die auch aus der Shell des Entwicklers kommen können.
+AMBIENT_ENV_VARS = (
+    *agentenv.CLAUDE_AUTH_VARS,
+    *agentenv.CODEX_AUTH_VARS,
+    *agentenv.COPILOT_AUTH_VARS,
+    agentenv.EXTRA_ALLOWLIST_VAR,
+    "FABRIKANT_SANDBOX",
+    "FABRIKANT_REVIEWER_LOGIN",
+)
+
 # serve_forever() prüft das Shutdown-Flag nur alle poll_interval Sekunden; der
 # Default (0.5 s) kostete jeden HTTP-Test eine halbe Sekunde im Teardown.
 SERVER_POLL_INTERVAL_S = 0.01
+# Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
+STUB_DIR = Path(__file__).parent / "sandbox_stub"
+SANDBOX_IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
+
+
+# Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
+# without arguments the test runs once per backend; ``run_stores("json")`` pins it to one (the marker
+# closest to the test wins over a module-level one). The fixture ``store_backend`` implies "all backends".
+RUN_STORES_MARKER = "run_stores"
+RUN_STORE_FIXTURE = "run_store_name"
+
+
+def pytest_generate_tests(metafunc):
+    """Parametrize the active run store backend (see ``RUN_STORES_MARKER``)."""
+    marker = metafunc.definition.get_closest_marker(RUN_STORES_MARKER)
+    if marker is None and "store_backend" not in metafunc.fixturenames:
+        return
+    backends = (marker.args if marker else ()) or config.RUN_STORE_BACKENDS
+    metafunc.parametrize(RUN_STORE_FIXTURE, backends, indirect=True)
+
+
+@pytest.fixture
+def run_store_name(request):
+    """Backend the current test runs on (see ``pytest_generate_tests``)."""
+    return getattr(request, "param", config.RUN_STORE_SQL)
+
+
+@pytest.fixture(scope="session")
+def _sqlite_template(tmp_path_factory):
+    return build_template(tmp_path_factory.mktemp("sqlite") / "template.db")
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch):
+def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_template):
     """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/, sessionlog.db)
     für jeden Test in ein tmp-Verzeichnis um. Ohne das schreiben Engine-Tests,
     die nur PROJECTS_DIR isolieren, Run-Records ins echte fabrikant/runs/ (sichtbar
@@ -36,10 +83,12 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORKTREES_DIR", home / "worktrees")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", home / "legacy-worktrees")
     monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(home / "sessionlog.db"))
-    # Viele Bestandstests legen Run-JSON direkt ab bzw. lesen sie: sie laufen explizit gegen das
-    # JSON-Backend. Die gemeinsame Store-Suite (Fixture `store`) und test_runstore_sql decken SQL ab.
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_JSON)
+    # The default DB (SQLite) lives in the isolated state dir; backend choice: see `run_store_name`.
+    monkeypatch.setenv(config.RUN_STORE_ENV, run_store_name)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
+    # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
+    default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
+    monkeypatch.setattr(config, "db_url", default_db)
     monkeypatch.setattr(sessionlog, "_conn", None)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
 
@@ -57,7 +106,8 @@ def _no_real_backends(monkeypatch):
     fabrikant.env geladen) entfernen, damit lokale Läufe wie CI ohne Backends laufen. Sonst
     passieren Tests lokal nur, weil ein echtes Modell/ein echter Server antwortet — und
     schlagen in CI fehl. Tests, die ein Backend brauchen, setzen es per monkeypatch.setenv."""
-    for key in [k for k in os.environ if k.startswith(EXTERNAL_BACKEND_ENV_PREFIXES)]:
+    ambient = [k for k in os.environ if k.startswith(EXTERNAL_BACKEND_ENV_PREFIXES) or k in AMBIENT_ENV_VARS]
+    for key in ambient:
         monkeypatch.delenv(key)
     llm_registry.reset_cache()
     yield
@@ -83,14 +133,10 @@ def _dispose_sql_stores():
         sql.dispose_stores()
 
 
-@pytest.fixture(params=config.RUN_STORE_BACKENDS)
-def store_backend(request, monkeypatch, runs_dir):
-    """Aktives Run-Store-Backend (``json`` | ``sql``) für die gemeinsame Store-Suite (ADR 0034).
-
-    Setzt ``FABRIKANT_RUN_STORE``; das SQL-Backend nutzt die Default-DB im (isolierten) State-Dir."""
-    monkeypatch.setenv(config.RUN_STORE_ENV, request.param)
-    monkeypatch.delenv(config.DB_URL_ENV, raising=False)
-    return request.param
+@pytest.fixture
+def store_backend(run_store_name, runs_dir):
+    """Active run store backend (``json`` | ``sql``) of a test that runs on every backend (ADR 0034)."""
+    return run_store_name
 
 
 @pytest.fixture
@@ -147,3 +193,24 @@ def _default_message_language(monkeypatch):
     Tests of the default language itself unset the variable explicitly (see test_backend_i18n.py).
     """
     monkeypatch.setenv("FABRIKANT_LANG", "de")
+
+
+@pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
+def agent_runtime(request, monkeypatch) -> str:
+    """Where the stand-in agent CLIs run: as host processes (``host``) or in a real agent container
+    (``docker``). The latter needs the image::
+
+        docker build -t fabrikant-sandbox-stub tests/sandbox_stub
+        FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+    """
+    # The agent backends want their CLI on the host PATH even when it runs in the container.
+    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
+    if request.param == "host":
+        return "host"
+    image = os.environ.get(SANDBOX_IMAGE_ENV)
+    if not image:
+        pytest.skip(f"{SANDBOX_IMAGE_ENV} is not set (see the agent_runtime fixture)")
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
+    return "docker"

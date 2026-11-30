@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 
 import pytest
+from helpers import not_none, put_run, stored_run
 
 from fabrikant import config, engine, runs
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture
@@ -226,10 +229,8 @@ def test_safe_run_skips_if_record_exists(runs_dir, monkeypatch, limit):
     bereits abgeschlossen und sein Record geschrieben wurde — die Poll-Zeit-
     Dedup reicht dann nicht (Doppel-Runs, Issue #226, Okt 2026)."""
     limit["n"] = 4
-    d = runs_dir / "dedupproj"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "dedupproj", "loop": "develop", "trigger": "on_issue:#1", "status": "pass"})
+    put_run(
+        "dedupproj", {"id": "r1", "project": "dedupproj", "loop": "develop", "trigger": "on_issue:#1", "status": "pass"}
     )
     ran: list[str] = []
 
@@ -259,9 +260,7 @@ def test_safe_run_runs_if_no_record(runs_dir, monkeypatch, limit):
 
 
 def _paused(project: str, loop: str, variables: dict, run_id: str = "r1", status: str = "needs_approval") -> None:
-    d = config.RUNS_DIR / project
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{run_id}.json").write_text(json.dumps({"id": run_id, "loop": loop, "status": status, "vars": variables}))
+    put_run(project, {"id": run_id, "loop": loop, "status": status, "vars": variables})
 
 
 def test_paused_run_blocks_second_claim(limit):
@@ -293,7 +292,7 @@ def test_paused_run_does_not_block_own_resume_claim(limit):
 
 
 def test_finished_or_unreferenced_records_do_not_block(limit):
-    _paused("pausep3", "approval", {"pr_number": 5}, status="done")
+    _paused("pausep3", "approval", {"pr_number": 5}, status="pass")
     _paused("pausep3", "cron-loop", {}, run_id="r2")
     for loop, v in (("approval", {"pr_number": 5}), ("cron-loop", None)):
         c = runs.claim_run("pausep3", loop, v)
@@ -426,12 +425,8 @@ def test_safe_run_calls_on_rejected_when_paused(monkeypatch, limit):
 
 def test_safe_run_skips_slack_trigger_with_record(runs_dir, monkeypatch, limit):
     """on_slack-Trigger identifiziert eine einzelne Nachricht: bestehender Record → verworfen."""
-    d = runs_dir / "slackproj"
-    d.mkdir(parents=True, exist_ok=True)
     trigger = "on_slack:C1:200.0"
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "slackproj", "loop": "triage", "trigger": trigger, "status": "pass"})
-    )
+    put_run("slackproj", {"id": "r1", "project": "slackproj", "loop": "triage", "trigger": trigger, "status": "pass"})
     events, cbs = _callbacks()
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("Doppel-Run"))
     engine._safe_run("slackproj", "triage", trigger, {}, **cbs)
@@ -441,11 +436,7 @@ def test_safe_run_skips_slack_trigger_with_record(runs_dir, monkeypatch, limit):
 @pytest.mark.parametrize("trigger", ["on_pr:#7@abc123", "on_pr:#7@u20261113T142820Z"])
 def test_safe_run_skips_pr_reconcile_trigger_with_record(runs_dir, monkeypatch, limit, trigger):
     """on_pr-Reconcile-Key (head/updated) mit bestehendem Record: wartende Kopie → verworfen."""
-    d = runs_dir / "prproj"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "prproj", "loop": "rev", "trigger": trigger, "status": "pass"})
-    )
+    put_run("prproj", {"id": "r1", "project": "prproj", "loop": "rev", "trigger": trigger, "status": "pass"})
     events, cbs = _callbacks()
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("Doppel-Run"))
     engine._safe_run("prproj", "rev", trigger, {}, **cbs)
@@ -454,11 +445,7 @@ def test_safe_run_skips_pr_reconcile_trigger_with_record(runs_dir, monkeypatch, 
 
 def test_safe_run_plain_pr_trigger_stays_repeatable(runs_dir, monkeypatch, limit):
     """Event-Modus `on_pr:#N` feuert bei Updates erneut: bestehender Record verwirft nicht."""
-    d = runs_dir / "prproj2"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "r1.json").write_text(
-        json.dumps({"id": "r1", "project": "prproj2", "loop": "rev", "trigger": "on_pr:#7", "status": "pass"})
-    )
+    put_run("prproj2", {"id": "r1", "project": "prproj2", "loop": "rev", "trigger": "on_pr:#7", "status": "pass"})
     ran = threading.Event()
     events, cbs = _callbacks()
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: ran.set())
@@ -474,14 +461,10 @@ def test_claim_trigger_run_rechecks_record_after_claim(runs_dir, monkeypatch, li
     """Lücke Prüfung → Claim: der frühere Run endet (Record geschrieben, Claim frei)
     genau zwischen beiden. Die One-off-Prüfung läuft mit gehaltenem Claim → verworfen,
     Claim freigegeben; `on_pr:#N` (Event-Modus) bleibt wiederholbar."""
-    d = runs_dir / project
     real_claim = engine.claim_run
 
     def claim_after_first_run_finished(*a, **k):
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "r1.json").write_text(
-            json.dumps({"id": "r1", "project": project, "loop": "rev", "trigger": trigger, "status": "pass"})
-        )
+        put_run(project, {"id": "r1", "project": project, "loop": "rev", "trigger": trigger, "status": "pass"})
         return real_claim(*a, **k)
 
     monkeypatch.setattr(engine, "claim_run", claim_after_first_run_finished)
@@ -532,3 +515,299 @@ def test_safe_run_callback_error_does_not_stop_run(monkeypatch, limit, capsys):
     assert done.wait(5)
     out = capsys.readouterr().out
     assert "RuntimeError" in out and "geheim" not in out
+
+
+def test_paused_run_blocks_exclusive_group_mates(limit, monkeypatch):
+    """An approval gate holds the issue/PR for the whole `exclusive_group`: a group-mate must not run on a
+    head the paused run will change once approved. Other PRs, loops outside the group and the resume
+    of the paused run itself still go through."""
+    from fabrikant import specs
+
+    spec = {
+        "repo": {"url": "x"},
+        "max_parallel": 5,
+        "loops": {"review": {"exclusive_group": "pr"}, "reply": {"exclusive_group": "pr"}, "other": {}},
+    }
+    monkeypatch.setattr(specs, "load_projects", lambda: {"pausegrp": spec})
+    limit["n"] = 5
+    _paused("pausegrp", "reply", {"pr_number": 5}, run_id="r1")
+    assert runs.claim_run("pausegrp", "review", {"pr_number": 5}) is None  # group-mate, same PR
+    claims = [
+        runs.claim_run("pausegrp", "review", {"pr_number": 6}),  # other PR
+        runs.claim_run("pausegrp", "other", {"pr_number": 5}),  # loop without a group
+        runs.claim_run("pausegrp", "reply", {"pr_number": 5}, exclude_run_id="r1"),  # its own resume
+    ]
+    assert all(claims)
+    for c in claims:
+        c.release()
+
+
+def test_paused_and_resumed_run_keep_original_claim_key(limit, monkeypatch):
+    _group_spec(monkeypatch, "originalkey")
+    _paused("originalkey", "reply", {"pr_number": 5, "issue_number": 12}, run_id="r1")
+    record = stored_run("r1", "originalkey")
+    record["vars"][runs.CLAIM_KEY_VAR] = "pr_number=5"
+    put_run("originalkey", record)
+    assert runs.claim_run("originalkey", "review", {"pr_number": 5}) is None
+    resumed = runs.claim_run("originalkey", "reply", record["vars"], exclude_run_id="r1")
+    assert resumed is not None
+    assert runs.claim_run("originalkey", "review", {"pr_number": 5}) is None
+    resumed.release()
+
+
+def test_priority_worker_queued_resume_excludes_own_record(limit, monkeypatch):
+    _group_spec(monkeypatch, "queuedresume")
+    limit["n"] = 1
+    _paused("queuedresume", "reply", {"pr_number": 5}, run_id="r1")
+    held = runs.claim_run("queuedresume", "other", {"pr_number": 9})
+    assert held is not None
+    started = threading.Event()
+    queued = engine.spawn_priority_worker(
+        "queuedresume", "reply", {"pr_number": 5}, exclude_run_id="r1", work=lambda claim: started.set()
+    )
+    assert queued and not started.is_set()
+    held.release()
+    assert started.wait(5)
+
+
+def test_pause_lookup_and_claim_are_atomic(limit, monkeypatch):
+    _group_spec(monkeypatch, "atomicgrp")
+    entered = threading.Event()
+    continue_read = threading.Event()
+    results = []
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert continue_read.wait(5)
+        return set()
+
+    monkeypatch.setattr(runs, "paused_dedupe_keys", paused)
+    first = threading.Thread(target=lambda: results.append(runs.claim_run("atomicgrp", "review", {"pr_number": 5})))
+    first.start()
+    assert entered.wait(5)
+    second = threading.Thread(target=lambda: results.append(runs.claim_run("atomicgrp", "reply", {"pr_number": 5})))
+    second.start()
+    continue_read.set()
+    first.join(5)
+    second.join(5)
+    assert len(results) == 2 and sum(c is not None for c in results) == 1
+    next(c for c in results if c is not None).release()
+
+
+def _group_spec(monkeypatch, project: str) -> None:
+    from fabrikant import specs
+
+    spec = {
+        "repo": {"url": "x"},
+        "max_parallel": 5,
+        "loops": {"review": {"exclusive_group": "pr"}, "reply": {"exclusive_group": "pr"}, "other": {}},
+    }
+    monkeypatch.setattr(specs, "load_projects", lambda: {project: spec})
+
+
+def _claim_between_rechecks(project: str, loop: str, variables: dict) -> runs.RunClaim:
+    """Non-blocking claim while a queued run waits on an approval. That waiter counts as a priority waiter
+    again for the moment it re-reads the store (every PAUSED_GROUP_RECHECK_SECONDS), so a single attempt can
+    hit that window — more likely with a DB query than a file read. A waiter that held back trigger runs for
+    the whole wait still fails here."""
+    deadline = time.monotonic() + 2
+    while (claim := runs.claim_run(project, loop, variables)) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not_none(claim)
+
+
+def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
+    """Review point PR #20: a queued (blocking) run waited for the running group-mate, but started as soon
+    as the mate released its claim to pause for approval. It must wait until the approval is decided."""
+    _group_spec(monkeypatch, "pausegrq")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.05)
+    limit["n"] = 5
+    review = runs.claim_run("pausegrq", "review", {"pr_number": 5})
+    assert review is not None
+    got: list = []
+    waiter = threading.Thread(
+        target=lambda: got.append(runs.claim_run("pausegrq", "reply", {"pr_number": 5}, blocking=True))
+    )
+    waiter.start()
+    waiter.join(0.2)
+    assert waiter.is_alive() and not got  # waits for the running review
+    _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1")  # review pauses for approval …
+    review.release()  # … and releases its claim
+    waiter.join(0.3)
+    assert waiter.is_alive() and not got  # the approval gate still holds the PR
+    # While it waits on the approval, it must not hold back trigger runs of the project (ADR 0015).
+    trigger = _claim_between_rechecks("pausegrq", "other", {"pr_number": 9})
+    trigger.release()
+    _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1", status="rejected")  # decided
+    waiter.join(5)
+    assert not waiter.is_alive() and got[0] is not None
+    got[0].release()
+
+
+def test_queued_resume_is_not_blocked_by_its_own_record(limit, monkeypatch):
+    """Blocking claim with `exclude_run_id`: the run being resumed does not hold up its own claim; a
+    different paused group-mate still would."""
+    _group_spec(monkeypatch, "pausegrr")
+    limit["n"] = 5
+    _paused("pausegrr", "review", {"pr_number": 5}, run_id="r1")
+    own = runs.claim_run("pausegrr", "reply", {"pr_number": 5}, blocking=True, exclude_run_id="r1")
+    assert own is not None
+    own.release()
+    # Same loop: a manual run is not held by its own loop's paused run (ADR 0043, unchanged).
+    same = runs.claim_run("pausegrr", "review", {"pr_number": 5}, blocking=True)
+    assert same is not None
+    same.release()
+
+
+def _waiter(project: str, loop: str, variables: dict, got: list, **kwargs) -> threading.Thread:
+    thread = threading.Thread(
+        target=lambda: got.append(runs.claim_run(project, loop, variables, blocking=True, **kwargs)), daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def test_two_paused_group_waiters_do_not_wake_each_other(limit, monkeypatch):
+    _group_spec(monkeypatch, "nospin")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.2)
+    limit["n"] = 5
+    reads = []
+    original = runs.paused_dedupe_keys
+    monkeypatch.setattr(runs, "paused_dedupe_keys", lambda *a, **k: reads.append(1) or original(*a, **k))
+    _paused("nospin", "review", {"pr_number": 5}, run_id="r1")
+    _paused("nospin", "review", {"pr_number": 6}, run_id="r2")
+    got: list = []
+    waiters = [_waiter("nospin", "reply", {"pr_number": n}, got) for n in (5, 6)]
+    waiters[0].join(0.5)
+    assert len(reads) < 12  # a few periodic rechecks, not a busy loop
+    _paused("nospin", "review", {"pr_number": 5}, run_id="r1", status="rejected")
+    _paused("nospin", "review", {"pr_number": 6}, run_id="r2", status="rejected")
+    for w in waiters:
+        w.join(5)
+    assert len(got) == 2
+    for claim in got:
+        claim.release()
+
+
+def test_two_paused_group_mates_resume_oldest_first(limit, monkeypatch):
+    _group_spec(monkeypatch, "twopaused")
+    limit["n"] = 5
+    _paused("twopaused", "review", {"pr_number": 5}, run_id="r1")
+    _paused("twopaused", "reply", {"pr_number": 5}, run_id="r2")
+    assert runs.claim_run("twopaused", "reply", {"pr_number": 5}, exclude_run_id="r2") is None
+    older = runs.claim_run("twopaused", "review", {"pr_number": 5}, exclude_run_id="r1")
+    assert older is not None
+    older.release()
+
+
+@pytest.mark.parametrize("failing", ["get_record", "load_records"])
+def test_blocking_claim_survives_store_errors(limit, monkeypatch, failing):
+    _group_spec(monkeypatch, "storeerr")
+    monkeypatch.setattr(config, "PAUSED_GROUP_RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.01)
+    store = runs.STORE
+    calls = []
+
+    class FlakyStore:
+        """Wraps the shared store; patching its attributes would leak into later tests."""
+
+        def __getattr__(self, name):
+            original = getattr(store, name)
+            if name != failing:
+                return original
+
+            def flaky(*args, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise OSError("store down")
+                return original(*args, **kwargs)
+
+            return flaky
+
+    monkeypatch.setattr(runs, "STORE", FlakyStore())
+    got: list = []
+    _waiter("storeerr", "reply", {"pr_number": 5}, got, exclude_run_id="r9").join(5)
+    assert len(calls) >= 2 and got and got[0] is not None
+    got[0].release()
+
+
+def test_reference_set_after_start_still_holds_the_pr(limit, monkeypatch):
+    _group_spec(monkeypatch, "latekey")
+    _paused("latekey", "reply", {runs.CLAIM_KEY_VAR: "", "pr_number": 5}, run_id="r1")
+    assert runs.claim_run("latekey", "review", {"pr_number": 5}) is None
+
+
+def test_queued_worker_gives_up_on_a_permanently_broken_store(limit, monkeypatch):
+    _group_spec(monkeypatch, "deadstore")
+    monkeypatch.setattr(config, "CLAIM_STORE_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(config, "CLAIM_STORE_MAX_ATTEMPTS", 3)
+    calls, gave_up = [], threading.Event()
+
+    def broken(*_args, **_kwargs):
+        calls.append(1)
+        raise OSError("store gone")
+
+    held = runs.claim_run("deadstore", "reply", {"pr_number": 5})
+    assert held is not None
+    monkeypatch.setattr(runs, "paused_dedupe_keys", broken)
+    got: list = []
+
+    def wait_for_claim() -> None:
+        try:
+            runs.claim_run("deadstore", "review", {"pr_number": 6}, blocking=True)
+        except OSError as e:
+            got.append(e)
+            gave_up.set()
+
+    threading.Thread(target=wait_for_claim, daemon=True).start()
+    assert gave_up.wait(5)
+    assert len(calls) == 3 and got and not runs.has_priority_waiter(runs.lock_key("deadstore", "review"))
+    held.release()
+
+
+def test_store_is_read_outside_the_claim_lock(limit, monkeypatch):
+    """A slow store must not stall releases and claims of other items."""
+    _group_spec(monkeypatch, "slowstore")
+    limit["n"] = 5
+    entered, finish = threading.Event(), threading.Event()
+
+    def slow(*_args, **_kwargs):
+        if not entered.is_set():  # only the first lookup hangs
+            entered.set()
+            assert finish.wait(5)
+        return set()
+
+    monkeypatch.setattr(runs, "paused_dedupe_keys", slow)
+    got: list = []
+    first = threading.Thread(target=lambda: got.append(runs.claim_run("slowstore", "review", {"pr_number": 5})))
+    first.start()
+    assert entered.wait(5)
+    other = runs.claim_run("slowstore", "other", {"pr_number": 9})  # granted while the first lookup still hangs
+    assert other is not None
+    other.release()
+    finish.set()
+    first.join(5)
+    assert got and got[0] is not None
+    got[0].release()
+
+
+def test_priority_worker_reports_a_claim_that_gave_up(limit, monkeypatch):
+    failed = threading.Event()
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)  # the worker re-raises
+    real = engine.claim_run
+
+    def claim(*args, **kwargs):
+        if kwargs.get("blocking"):
+            raise OSError("store gone")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "claim_run", claim)
+    limit["n"] = 1
+    held = real("gaveup", "other", {"pr_number": 9})
+    assert held is not None
+    assert engine.spawn_priority_worker(
+        "gaveup", "develop", {"pr_number": 5}, work=lambda _c: None, on_start_error=failed.set
+    )
+    assert failed.wait(5)
+    runs.mark_priority_waiter(runs.lock_key("gaveup", "develop"), -1)  # the stubbed claim never took it back
+    held.release()

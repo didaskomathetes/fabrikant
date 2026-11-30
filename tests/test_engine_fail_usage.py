@@ -10,8 +10,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from fabrikant import engine, sessionlog
 from fabrikant.engine import run_loop
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 USAGE = {"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5}
 
@@ -45,13 +50,12 @@ def test_failed_step_usage_lands_in_step_done_event(runs_dir, projects_dir, tmp_
     assert rec["steps"][0]["usage"] == USAGE
 
     # Das step_done-Event des fehlgeschlagenen Steps trägt das Usage.
-    db = sessionlog.connect()
-    rows = db.execute(
-        "SELECT data FROM events WHERE session_id=? AND kind='step_done' AND step_name='broken'",
-        (rec["id"],),
-    ).fetchall()
-    assert len(rows) == 1
-    assert json.loads(rows[0][0])["usage"] == USAGE
+    [event] = [
+        e
+        for e in sessionlog.session_log_dump(rec["id"])["events"]
+        if e["kind"] == "step_done" and e["step_name"] == "broken"
+    ]
+    assert json.loads(event["data"])["usage"] == USAGE
 
     # Session-Summen (aus step_done-Events) enthalten das Usage des Fehlschlags.
     assert sessionlog.session_totals(rec["id"]) == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}

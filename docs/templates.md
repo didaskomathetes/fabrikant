@@ -23,17 +23,150 @@ then `fabrikant validate`.
 
 ## The templates
 
-| Template | Use case | Required params | Merges automatically? |
-|---|---|---|---|
-| `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | yes (after `human_gate` for critical changes) |
-| `review-pr` | cross-model review of labeled PRs (ADR 0003) | `repo`, `prompt_file`, `reviewer_model` | n/a (no merge step) |
-| `docs` | documentation issues → PR | `repo`, `prompt_file`, `builder_model` | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after `human_gate`, always) |
-| `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
-| `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
+| Template | Use case | Merges automatically? |
+|---|---|---|
+| `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | yes (after `human_gate` for critical changes) |
+| `review-pr` | cross-model review of labeled PRs (ADR 0003) | n/a (no merge step) |
+| `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
+| `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
+| `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
+| `escalation` | `needs human` items → waiting gate run (ADR 0059) | n/a |
+
+`review-pr` ends with a deterministic escalation check on the host: it runs the packaged
+`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` (the server Docker image ships
+`gh`; pass `GH_TOKEN`). The step is non-gating, so look for it in the run log if PRs are never escalated.
 
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
+
+## Parameters
+
+For repositories that require [Conventional Commits](https://www.conventionalcommits.org/), set `title_prefix`
+of `develop` or `hotfix` to `"{issue_commit_type}"`. Each issue run then takes the type from the issue's labels:
+`enhancement` gives `feat`, `bug` or `hotfix` gives `fix`, `documentation` gives `docs`, anything else `chore`. With
+several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a breaking change by editing the title before the merge.
+
+Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
+
+<!-- [[[cog gen.template_parameters() ]]] -->
+
+### `develop`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issues, PR, review, merge |
+| `prompt_file` | **required** | builder prompt (relative to the spec, falls back to FABRIKANT_HOME) |
+| `lint_cmd` | **required** | lint command; also run before every fix push |
+| `test_cmd` | **required** | test command; also run before every fix push |
+| `builder_model` | **required** | builder model = configuration (ADR 0022) |
+| `builder_variant` | `""` | opencode: model variant (reasoning effort, e.g. medium); empty = model default |
+| `reviewer_model` | **required** | cross-model reviewer: ≠ builder (ADR 0001) |
+| `builder_backend` | `"claude_code"` | agent backend that writes the change |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/auto"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"fabrikant"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
+| `issue_label` | `"ready for development"` | issues with this label are picked up |
+| `pr_label` | `"fabrikant-develop"` | develop PRs; review-pr/pr-reply filter on `fabrikant` (manual/refactor PRs) — deliberately separate, otherwise double review + human-gate bypass |
+| `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
+| `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
+| `review_rounds` | `2` | fix rounds after the reviewer requests changes |
+| `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
+| `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
+| `poll` | `60` | seconds between two polls of the trigger |
+| `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |
+| `builder_context` | `[]` | extra_context of the builder step (changes) |
+| `review_context` | `[]` | extra_context of the review step (pr_review: review and fix prompt) |
+| `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
+
+### `docs`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue, PR |
+| `prompt_file` | **required** | docs prompt (relative to the spec, fallback FABRIKANT_HOME) |
+| `builder_model` | **required** | model choice is configuration (ADR 0022) |
+| `builder_variant` | `""` | opencode: reasoning effort; empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend that writes the change |
+| `verify_cmd` | `"true"` | optional docs check (lint, link check); "true" = no-op |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/docs"` | work branch is <prefix>/<issue number> |
+| `issue_label` | `"docs"` | issues this loop picks up |
+| `pr_label` | `"fabrikant-docs"` | label of the pull requests this loop opens |
+| `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
+| `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
+| `poll` | `60` | seconds between two polls of the trigger |
+
+### `dogfood`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue, PR |
+| `prompt_file` | **required** | builder prompt (relative to the spec, fallback FABRIKANT_HOME) |
+| `test_cmd` | **required** | test command; also run before every fix push |
+| `builder_model` | **required** | model choice is configuration (ADR 0022) |
+| `builder_variant` | `""` | opencode: reasoning effort; empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend that writes the change |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/dogfood"` | work branch is <prefix>/<issue number> |
+| `issue_label` | `"fabrikant"` | issues this loop picks up |
+| `pr_label` | `"fabrikant-dogfood"` | label of the pull requests this loop opens |
+| `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
+| `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
+| `poll` | `120` | seconds between two polls of the trigger |
+
+### `escalation`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | GitHub or GitLab repository, owner/name |
+| `item_label` | `"fabrikant"` | fabrikant PRs only (AND with human_label) |
+| `human_label` | `"needs human"` | items with this label wait for a human |
+| `poll` | `60` | seconds between two polls of the trigger |
+
+### `hotfix`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue, PR, review, merge |
+| `prompt_file` | **required** | fix prompt (relative to the spec, fallback FABRIKANT_HOME) |
+| `lint_cmd` | **required** | lint command; also run before every fix push |
+| `test_cmd` | **required** | test command; also run before every fix push |
+| `builder_model` | **required** | model choice is configuration (ADR 0022) |
+| `builder_variant` | `""` | opencode: reasoning effort; empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend that writes the change |
+| `reviewer_model` | **required** | cross-model reviewer ≠ builder (ADR 0001) |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `base` | **required** | release branch — hotfixes rarely target main |
+| `branch_prefix` | `"fabrikant/hotfix"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"hotfix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
+| `issue_label` | `"hotfix"` | issues this loop picks up |
+| `pr_label` | `"fabrikant-hotfix"` | label of the pull requests this loop opens |
+| `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
+| `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
+| `review_rounds` | `1` | fix rounds after the reviewer requests changes |
+| `fix_timeout` | `900` | timeout per fix round, in seconds |
+| `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
+| `poll` | `30` | seconds between two polls of the trigger |
+
+### `review-pr`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | GitHub or GitLab repository, owner/name |
+| `prompt_file` | **required** | review prompt (relative to the spec, falls back to FABRIKANT_HOME) |
+| `reviewer_model` | **required** | ≠ builder model (guiding principle 4) |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |
+| `poll` | `300` | seconds between two polls of the trigger |
+| `timeout` | `1800` | timeout of the review agent step, in seconds |
+| `review_context` | `[]` | extra_context of the review step |
+| `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
+| `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
+
+<!-- [[[end]]] -->
 
 ## Examples
 
@@ -102,6 +235,7 @@ see `projects/fabrikant.fabrikant.yaml`).
 
 1. `src/fabrikant/templates/<name>.loop.yaml` — ADR 0047 format (`params:` + `loop:`);
    `null` = required parameter, anything else is a default.
-2. Document it in the table above (required params, auto-merge behavior).
+2. Add it to the table above (use case, auto-merge behavior), give every parameter a comment and run
+   `uv run python scripts/docgen.py`.
 3. Add a sample `with:` mapping to `SAMPLE_PARAMS` in `tests/test_templates.py`
    so the expansion + schema validation is covered.

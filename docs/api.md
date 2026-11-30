@@ -13,6 +13,8 @@ Prometheus gauges, `/api/webhook/...`, `/api/alert/...` see [triggers.md](trigge
 | `/api/projects/<name>/spec` | GET | Full (expanded) spec + `_hash` (optimistic lock) |
 | `/api/projects/<name>/spec?raw=1` | GET | Raw, unexpanded spec (vars verbatim, `use:`/`insert:` un-inlined, all loop keys) + `_hash` — draft source for the UI graph editor |
 | `/api/projects/<name>/spec` | PUT `{"loops"?,"remove_loops"?,"description"?,"max_parallel"?,"base_hash"?}` | Spec edit (graph view): merge + delete loops per loop, set top-level fields; `base_hash` ≠ current hash → 409. Validation + atomic write, comments preserved |
+| `/api/projects/<name>/spec.yaml` | GET | The spec file as it is on disk (YAML) |
+| `/api/templates/<name>/params?project=` | GET | Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence |
 | `/api/projects/<name>/branches` | GET | Available branches + current branch (ADR 0004) |
 | `/api/projects/<name>/branch` | POST `{"branch"}` | Switch the target branch (override, ADR 0004) |
 | `/api/projects/<name>/state` | POST `{"state","loop"?,"until"?}` | Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019) |
@@ -31,6 +33,13 @@ Prometheus gauges, `/api/webhook/...`, `/api/alert/...` see [triggers.md](trigge
 | `/api/approve` / `/api/reject` | POST `{"project","run_id"}` | Approval gate; the response contains `resumed` (bool) |
 | `/api/llm` | GET | LLM providers (never the key) + active provider |
 | `/api/llm` | POST `{"provider"}` | Set the active LLM provider (persisted) |
+| `/api/retry-chains?project=&state=` | GET | Retry chains (ADR 0036), e.g. the shelved ones |
+| `/api/retry-chains/dismiss` / `/api/retry-chains/retry-now` | POST `{"project","loop","trigger_key"}` | Dismiss a retry chain, or start an exhausted one again with a full budget |
+| `/api/spec-proposals?project=&status=` | GET | Spec-change proposals made by MCP agents (metadata; default status `pending`) |
+| `/api/spec-proposals/<id>` | GET | One proposal with its diff |
+| `/api/spec-proposals/<id>/apply` / `/api/spec-proposals/<id>/reject` | POST | Decide a proposal, like `fabrikant proposals` ([MCP](mcp.md)) |
+| `/api/connections` | GET | Named connections without their secrets, plus the selectable drivers (ADR 0052) |
+| `/api/connections/<name>` | PUT / DELETE | Create, change or delete a connection (admin when login is on) |
 | `/api/health` | GET | Liveness |
 
 All `POST` routes check the origin (own host) and — if `FABRIKANT_TOKEN` is set — the bearer token; otherwise

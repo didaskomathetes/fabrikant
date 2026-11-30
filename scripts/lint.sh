@@ -2,7 +2,8 @@
 # Static checks of the factory — one source for CI (.github/workflows/fabrikant-ci.yml), the lint gate of
 # develop/refactor (`lint_cmd` in projects/fabrikant.fabrikant.yaml) and the Sonar reports (scripts/sonar-scan.sh).
 #
-#   bash scripts/lint.sh                 Gate: ruff check + ruff format --check + pyright + bandit (medium and up).
+#   bash scripts/lint.sh                 Gate: ruff check + ruff format --check + pyright + bandit (medium and up) +
+#                                        generated docs up to date.
 #                                        Runs all checks, exit 1 if any is red.
 #   bash scripts/lint.sh --reports DIR   Sonar reports to DIR (findings are not an error, exit 0):
 #                                          ruff.json           → sonar.python.ruff.reportPaths
@@ -60,6 +61,10 @@ check "pyright" uv run pyright
 check "bandit" "${BANDIT[@]}" --severity-level medium
 # The spec reference must match the schema (issue #131): scripts/generate-spec-reference.py --check
 check "spec-reference aktuell" uv run python scripts/generate-spec-reference.py --check
+# Generated tables in other pages (issue #105)
+check "generated docs up to date" uv run python scripts/docgen.py --check
+# List of public names, compared by CI for breaking changes (issue #134)
+check "public names up to date" uv run python scripts/contract.py --check
 if [ "${#failed[@]}" -gt 0 ]; then
   log "ROT: ${failed[*]}"
   exit "$EX_FINDINGS"

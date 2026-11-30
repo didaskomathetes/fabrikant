@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
 import pytest
+from helpers import stored_run
 
 from fabrikant import config, engine, runs
 from fabrikant.specs import _validate_spec
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture
@@ -222,7 +227,7 @@ def test_run_survives_failing_scratch_cleanup(runs_dir, projects_dir, scratch_di
     monkeypatch.setattr(engine.shutil, "rmtree", boom)
     rec = engine.run_loop("lf_clean", "triage")
     assert rec["status"] == "pass"
-    stored = (runs_dir / "lf_clean" / f"{rec['id']}.json").read_text()
+    stored = json.dumps(stored_run(rec["id"], "lf_clean"))
     assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
     log = (runs_dir / "lf_clean" / f"{rec['id']}.log").read_text()
     assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
@@ -243,7 +248,7 @@ def test_startup_cleanup_failure_is_nonfatal(runs_dir, projects_dir, scratch_dir
 
     assert rec["status"] == "pass"
     assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
-    stored = (runs_dir / "lf_startup_clean" / f"{run_id}.json").read_text()
+    stored = json.dumps(stored_run(run_id, "lf_startup_clean"))
     assert "Scratch-Cleanup fehlgeschlagen" in stored and "busy" in stored
     log = (runs_dir / "lf_startup_clean" / f"{run_id}.log").read_text()
     assert "Scratch-Cleanup fehlgeschlagen" in log and "busy" in log
@@ -279,7 +284,7 @@ def test_paused_run_records_scratch_cleanup_failure(runs_dir, projects_dir, scra
 
     assert rec["status"] == "needs_approval"
     assert "Scratch-Cleanup fehlgeschlagen" in rec["scratch_cleanup_error"]
-    stored = (runs_dir / "lf_paused_error" / f"{rec['id']}.json").read_text()
+    stored = json.dumps(stored_run(rec["id"], "lf_paused_error"))
     assert "Scratch-Cleanup fehlgeschlagen" in stored
 
 

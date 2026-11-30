@@ -159,6 +159,13 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   summary shows 0 tokens (like codex).
 - **Auth:** `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained PAT with "Copilot Requests") —
   belongs in the deployment environment, not the spec. `COPILOT_AUTO_UPDATE=false` is set per process.
+- **Sandbox (`FABRIKANT_SANDBOX=1`):** the default egress allowlist does not contain the Copilot API. Add the hosts
+  of your plan with `FABRIKANT_EGRESS_ALLOWLIST`, e.g. for an individual plan
+  `api.githubcopilot.com,api.individual.githubcopilot.com` ([GitHub's allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)),
+  and restart the proxy (`fabrikant egress start`). The sandbox image brings the CLI's package already unpacked;
+  rebuild an image built before this fix. The token enters the container: use a fine-grained token with only "Copilot
+  Requests", not the OAuth token of `copilot login` or `gh`, which can carry far broader access such as `repo`.
+  A successful model reply from sandboxed `copilot` is not verified yet.
 - **Staleness:** like codex — `stale_after` (default 900 s) is the backstop for hung processes.
 
 ## Security layers for agent processes
@@ -178,7 +185,11 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
-  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The image needs the agent CLI
+  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The other host content is
+  fabrikant's helper scripts (the packaged `{fabrikant_scripts}` and, in a checkout, `{fabrikant_home}/scripts`),
+  mounted read-only at the same path. All mount sources
+  are paths as fabrikant sees them, but the Docker daemon resolves them: run fabrikant on the daemon's host. From
+  inside a container against the host daemon (not supported) the mounts would be empty. The image needs the agent CLI
   and git; template with claude-code, codex, copilot, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with

@@ -8,16 +8,53 @@ uv sync                 # venv + dependencies (runtime + dev)
 uv run pytest           # unit/integration tests
 uv run pytest -m "not browser and not perf" -n auto   # parallel (pytest-xdist), much faster
 uv run ruff format .    # format
-bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), spec-reference up to date
+bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```
 
 `scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
 
+### Generated reference tables
+
+The command tables in [cli.md](cli.md), the tool table in [mcp.md](mcp.md), the parameter tables in
+[templates.md](templates.md) and the variable tables in [configuration.md](configuration.md) are generated from the
+argument parser, the MCP tool list, the templates' `params:` blocks (their comments are the descriptions) and
+`ENV_VARS` in `fabrikant/config.py`. A new `FABRIKANT_*` variable needs an entry there;
+`tests/test_env_registry.py` fails without one. After changing one of these, run
+`uv run python scripts/docgen.py` and commit the pages with the code; `scripts/lint.sh` fails otherwise.
+
+A generated block is a [cog](https://cog.readthedocs.io) marker with one call, `<!-- [[[cog gen.<name>() ]]] -->`
+up to `<!-- [[[end]]] -->`; edit only the text outside it. Cog runs the code between the markers, so
+`scripts/docgen.py` refuses anything but the functions in its `BLOCKS`. Always run it through that script, not with
+`cog` directly. A new block needs a function there and, for a new page, an entry in `PAGES`.
+
+### Run store backends in tests
+
+Tests use the SQL run store (SQLite), the production default. The marker `run_stores` (`tests/conftest.py`)
+changes that:
+
+- `pytestmark = pytest.mark.run_stores`: every test of the module runs once on the SQL and once on the JSON
+  backend. Use it whenever the code under test reads or writes runs.
+- `@pytest.mark.run_stores("json")`: only for behaviour of the JSON files themselves (broken files, atomic
+  rename, import source). A marker on the test wins over the module's.
+
+Seed and read runs with `helpers.put_run` / `helpers.stored_run`, not by writing `runs/<project>/<id>.json`:
+the SQL store never sees such a file, and it rejects fields and values the engine does not write. The default
+database of a test starts as a copy of one migrated SQLite template (`tests/sqlite_support.py`).
+
+To run the suite on PostgreSQL, point `FABRIKANT_TEST_DB_URL` at a throwaway database (one schema per test,
+not dropped afterwards):
+
+```bash
+docker run --rm -d -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17
+FABRIKANT_TEST_DB_URL=postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres uv run pytest -n auto \
+  -m "not browser and not perf"
+```
+
 **Browser tests (UI):** `tests/test_ui_browser.py` starts an isolated fabrikant server + Chromium (Playwright)
 and checks the interactive UI behavior (scrollbars, run modal, clickable loop specs, chat overlay). Once:
 `uv run playwright install chromium`. To skip: `uv run pytest -m "not browser"`.
 
-**CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test` and
-`browser`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
+**CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test`,
+`postgres` and `browser`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
 [sonarqube.md](sonarqube.md).

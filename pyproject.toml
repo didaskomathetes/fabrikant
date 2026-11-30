@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fabrikant"
-version = "0.1.0"
+version = "0.2.0"
 description = "fabrikant — a local software factory: agentic development loops as YAML specs"
 dynamic = ["readme"]
 requires-python = ">=3.11"
@@ -65,6 +65,10 @@ replacement = '](https://github.com/didaskomathetes/fabrikant/blob/main/\1)'
 [tool.hatch.build.targets.wheel]
 packages = ["src/fabrikant"]
 
+[tool.hatch.build.targets.sdist]
+# Allowlist: only what the wheel build needs. Docs, tests, CI and deploy files are not distributed.
+only-include = ["src/fabrikant", "README.md", "LICENSE"]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
@@ -78,6 +82,8 @@ dev = [
     "pyjwt[crypto]>=2.8",
     "pip-audit>=2.10.1",
     "pysonar>=1.9.0.5762",
+    "psycopg[binary]>=3.2",
+    "cogapp>=3.4",
 ]
 
 [tool.sonar]
@@ -85,7 +91,7 @@ dev = [
 # sources/test sind KOMMA-getrennte Strings (SonarQube-Scanner-Format), keine Listen.
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
-projectVersion = "0.1.0"
+projectVersion = "0.2.0"
 sources = "src"
 test = "tests"
 
@@ -140,6 +146,8 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
+    "run_stores(*backends): run the test on each run store backend (default without arguments: all); unmarked: sql",
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
+    "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",
     "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
 ]

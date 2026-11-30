@@ -11,6 +11,7 @@ import asyncio
 import json
 
 import pytest
+from helpers import put_run
 from mcp.client import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_support import call, list_tools, text
@@ -18,6 +19,9 @@ from mcp_support import call, list_tools, text
 from fabrikant import engine
 from fabrikant import mcp_server as mcp
 from fabrikant.secrets import MASKED_VALUE, redact_secret_keys
+
+# The run store matters here: every test runs on each backend (see conftest).
+pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -35,8 +39,6 @@ def _write_spec(projects_dir, name="p", root=None, loops=None):
 
 
 def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
-    d = runs_dir / project
-    d.mkdir(parents=True, exist_ok=True)
     rec = {
         "id": rid,
         "project": project,
@@ -48,7 +50,7 @@ def _write_run(runs_dir, project, rid, status="pass", loop="l", **extra):
         "steps": [],
     }
     rec.update(extra)
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
     return rec
 
 
@@ -310,6 +312,7 @@ def test_queue_status(monkeypatch, projects_dir, runs_dir):
 
 
 # -------------------------------------------------------- tool handlers: approvals
+@pytest.mark.run_stores("json")
 def test_list_approvals_redacts_note_and_approval(projects_dir, runs_dir):
     _write_spec(projects_dir, "p")
     _write_run(
@@ -324,6 +327,17 @@ def test_list_approvals_redacts_note_and_approval(projects_dir, runs_dir):
     dumped = json.dumps(res.model_dump())
     assert "abc123secret" not in dumped and "abcdefgh12345678" not in dumped
     assert res.approvals[0].approval["auth"] == MASKED_VALUE
+
+
+@pytest.mark.run_stores("sql")
+def test_list_approvals_redacts_typed_approval_fields(projects_dir, runs_dir):
+    """SQL counterpart of the free-form test above: only the typed approval fields exist there."""
+    _write_spec(projects_dir, "p")
+    approval = {"what": "curl -H 'Bearer abcdefgh12345678'", "why": "token=abc123secret"}
+    _write_run(runs_dir, "p", "r1", status="needs_approval", note="token=abc123secret", approval=approval)
+    dumped = json.dumps(mcp.list_approvals("p").model_dump())
+    assert "r1" in dumped
+    assert "abc123secret" not in dumped and "abcdefgh12345678" not in dumped
 
 
 def test_list_approvals(projects_dir, runs_dir):

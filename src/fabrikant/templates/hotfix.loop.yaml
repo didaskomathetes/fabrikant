@@ -7,24 +7,25 @@
 params:
   repo: null  # owner/name — issue, PR, review, merge
   prompt_file: null  # fix prompt (relative to the spec, fallback FABRIKANT_HOME)
-  lint_cmd: null
-  test_cmd: null
+  lint_cmd: null  # lint command; also run before every fix push
+  test_cmd: null  # test command; also run before every fix push
   builder_model: null  # model choice is configuration (ADR 0022)
   builder_variant: ""  # opencode: reasoning effort; empty = model default
-  builder_backend: claude_code
+  builder_backend: claude_code  # agent backend that writes the change
   reviewer_model: null  # cross-model reviewer ≠ builder (ADR 0001)
-  reviewer_backend: copilot
+  reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
   base: null  # release branch — hotfixes rarely target main
-  branch_prefix: fabrikant/hotfix
+  branch_prefix: fabrikant/hotfix  # work branch is <prefix>/<issue number>
+  title_prefix: hotfix  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
   issue_label: hotfix  # issues this loop picks up
-  pr_label: fabrikant-hotfix
+  pr_label: fabrikant-hotfix  # label of the pull requests this loop opens
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir may be a subpath
-  review_rounds: 1
-  fix_timeout: 900
-  builder_timeout: 1800
-  poll: 30
+  review_rounds: 1  # fix rounds after the reviewer requests changes
+  fix_timeout: 900  # timeout per fix round, in seconds
+  builder_timeout: 1800  # timeout of the builder agent step, in seconds
+  poll: 30  # seconds between two polls of the trigger
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
   tier: 2
@@ -50,18 +51,20 @@ loop:
     - name: lint
       type: shell
       cmd: "{lint_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 300
       failure_kind: outcome
     - name: test
       type: shell
       cmd: "{test_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
       timeout: 900
       failure_kind: outcome
     - name: ship
       type: git
       commit:
         add: "{commit_add}"
-        message: "hotfix: {issue_title} (Issue #{issue_number}, auto)"
+        message: "{title_prefix}: {issue_title} (Issue #{issue_number}, auto)"
       push: true
     - name: pr
       type: pr
@@ -69,7 +72,7 @@ loop:
       base: "{base}"
       head: "{branch_prefix}/{issue_number}"
       labels: ["{pr_label}"]
-      title: "hotfix: {issue_title} (auto)"
+      title: "{title_prefix}: {issue_title} (auto)"
       body: |
         Closes #{issue_number}
 
@@ -86,6 +89,7 @@ loop:
       fix_timeout: "{fix_timeout}"
       # Fix rounds commit after lint/test of `ship` — same checks before every fix push.
       fix_checks: ["{lint_cmd}", "{test_cmd}"]
+      fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
     - name: gate
       type: human_gate
       repo: "{repo}"
