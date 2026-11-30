@@ -104,3 +104,18 @@ def test_image_digest_wins_over_the_tag():
     objects = _render("--set", "image.digest=sha256:abc", "--set", "image.tag=x")
     pod = _by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"]
     assert pod["containers"][0]["image"] == "ghcr.io/didaskomathetes/fabrikant@sha256:abc"
+
+
+@needs_helm
+def test_the_proxy_cannot_reach_special_purpose_ranges_by_default():
+    """Private, loopback, link-local (metadata), benchmarking, multicast and reserved IPv4 ranges are excepted."""
+    policies = _by_name(_render(), "NetworkPolicy")
+    excepted = {
+        cidr
+        for policy in policies.values()
+        for rule in policy["spec"].get("egress") or []
+        for peer in rule.get("to") or []
+        for cidr in (peer.get("ipBlock") or {}).get("except") or []
+    }
+    expected = {"10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"}
+    assert expected | {"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"} <= excepted

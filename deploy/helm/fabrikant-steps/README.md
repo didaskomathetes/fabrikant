@@ -65,7 +65,7 @@ The server resolves the proxy's name itself and gives the pods its address: they
 | `egressProxy.allowlist` | `[]` | domains in addition to the built-in allowlist |
 | `egressProxy.image` | the pinned tinyproxy image of the Docker sandbox | |
 | `networkPolicy.dns` | `kube-system` / `k8s-app: kube-dns` | where the proxy resolves names |
-| `networkPolicy.blockedCidrs` | private, loopback, link-local ranges | what the proxy may not reach |
+| `networkPolicy.blockedCidrs` | private, loopback, link-local, benchmarking, multicast and reserved ranges | what the proxy may not reach |
 | `networkPolicy.proxyExtraEgress` | `[]` | further egress rules of the proxy (e.g. a model server in your network) |
 | `executor.serviceAccounts` | `[]` | accounts bound to the executor Role (`name`, `namespace`) |
 | `imagePullSecrets`, `runAsUser`, `runAsGroup` | | as usual |

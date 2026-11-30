@@ -32,7 +32,8 @@ networkPolicy:
   dns:
     namespaceSelector: {kubernetes.io/metadata.name: kube-system}
     podSelector: {k8s-app: kube-dns}
-  # The proxy may reach the internet on 80/443, except these ranges (private, link-local/metadata, ...).
+  # The proxy may reach the internet on 80/443, except these ranges (private, link-local/metadata, benchmarking,
+  # multicast, reserved).
   blockedCidrs:
     - 0.0.0.0/8
     - 10.0.0.0/8
@@ -41,6 +42,9 @@ networkPolicy:
     - 169.254.0.0/16
     - 172.16.0.0/12
     - 192.168.0.0/16
+    - 198.18.0.0/15
+    - 224.0.0.0/4
+    - 240.0.0.0/4
   # Further egress rules of the proxy (NetworkPolicyEgressRule), e.g. for a model server in your network.
   proxyExtraEgress: []
 

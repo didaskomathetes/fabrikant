@@ -6,6 +6,7 @@ lets pods run only where the step namespace's NetworkPolicies are in force.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -24,7 +25,7 @@ from fabrikant.k8s.settings import (  # noqa: E402
     proxy_address,
 )
 
-BASE = {"FABRIKANT_K8S_NAMESPACE": "ns"}
+BASE = {"FABRIKANT_K8S_NAMESPACE": "ns", "FABRIKANT_K8S_INSTALLATION": "inst"}
 ISOLATED = {**BASE, PROXY_URL_VAR: "http://10.0.0.5:8888", GATE_IMAGE_VAR: "python@sha256:1"}
 REQ = PodRequest(session_id="s", image="img", ref="r", cmd=("true",), env_keys=(), in_bundle="/b", out_dir="/o")
 
@@ -177,3 +178,18 @@ def test_proxy_config_logs_to_stdout_and_leaves_clients_to_the_policies(tmp_path
     assert f"Port {egress.PROXY_PORT_IN_CONTAINER}" in conf
     assert "example" in (tmp_path / "conf" / "filter.txt").read_text()
     assert proxyconfig.main([]) == 2
+
+
+def test_the_execution_env_cannot_turn_isolation_off(monkeypatch):
+    """A step's `env:` names the isolation setting: the client still reads the server's (review finding)."""
+    from fabrikant.k8s.runtime import KubernetesRuntime
+    from fabrikant.k8s.settings import ClientProcessEnv
+
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in ISOLATED.items():
+        monkeypatch.setenv(key, value)
+    step_env = {ISOLATION_VAR: "off", PROXY_URL_VAR: "", GATE_IMAGE_VAR: "", "FABRIKANT_K8S_INSTALLATION": "x"}
+    environ = KubernetesRuntime().process_env(step_env)
+    settings = K8sSettings.from_env(ClientProcessEnv.from_environ(environ).client)
+    assert settings.isolated and settings.proxy_url == ISOLATED[PROXY_URL_VAR] and settings.installation == "inst"
