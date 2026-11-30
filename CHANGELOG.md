@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
@@ -28,6 +30,8 @@ All notable changes to fabrikant are documented here. The format follows
 - Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
   the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
   accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.

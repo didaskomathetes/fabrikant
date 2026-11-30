@@ -17,16 +17,25 @@ from __future__ import annotations
 import argparse
 import contextlib
 import inspect
+import json
 import os
 import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
-PAGES = ("docs/cli.md", "docs/configuration.md", "docs/mcp.md", "docs/templates.md")
+PAGES = (
+    "docs/cli.md",
+    "docs/configuration.md",
+    "docs/mcp.md",
+    "docs/steps.md",
+    "docs/templates.md",
+    "docs/triggers.md",
+)
 TEMPLATES_DIR = REPO_ROOT / "src" / "fabrikant" / "templates"
 TEMPLATE_SUFFIX = ".loop.yaml"
 EMPTY = "—"
@@ -200,6 +209,75 @@ def render_templates() -> str:
     return "\n\n".join(parts)
 
 
+# --- Step and trigger keys --------------------------------------------------------------------------
+
+SCHEMA = REPO_ROOT / "src" / "fabrikant" / "fabrikant-spec.schema.json"
+#: Schema annotation: the step or trigger types that read a property, or ``ALL_TYPES``.
+TYPES_KEY = "x-types"
+ALL_TYPES = "all"
+
+
+@dataclass(frozen=True)
+class TypeKeys:
+    """The keys one step or trigger type reads, besides the common ones."""
+
+    required: tuple[str, ...]
+    optional: tuple[str, ...]
+
+
+def common_keys(definition: dict) -> tuple[str, ...]:
+    """Keys every step or trigger type takes."""
+    return tuple(name for name, prop in definition["properties"].items() if prop[TYPES_KEY] == ALL_TYPES)
+
+
+def type_keys(definition: dict, types: tuple[str, ...]) -> dict[str, TypeKeys]:
+    """Keys per type of the schema definition ``step`` or ``trigger``, from the ``x-types`` annotations.
+
+    Required means required by the schema's ``allOf`` rule for the type."""
+    required = {
+        rule["if"]["properties"]["type"]["const"]: tuple(rule["then"].get("required", ()))
+        for rule in definition.get("allOf", [])
+    }
+    result = {}
+    for type_name in types:
+        keys = [
+            n for n, p in definition["properties"].items() if p[TYPES_KEY] != ALL_TYPES and type_name in p[TYPES_KEY]
+        ]
+        needed = required.get(type_name, ())
+        result[type_name] = TypeKeys(needed, tuple(k for k in keys if k not in needed))
+    return result
+
+
+def schema_definition(name: str) -> dict:
+    """The ``$defs`` entry ``name`` of the spec schema."""
+    return json.loads(SCHEMA.read_text(encoding="utf-8"))["$defs"][name]
+
+
+def _keys_cell(keys: tuple[str, ...]) -> str:
+    return ", ".join(f"`{k}`" for k in keys) or EMPTY
+
+
+def _render_type_keys(name: str, types: tuple[str, ...], lead: str) -> str:
+    definition = schema_definition(name)
+    rows = [
+        (f"`{type_name}`", _keys_cell(keys.required), _keys_cell(keys.optional))
+        for type_name, keys in type_keys(definition, types).items()
+    ]
+    return f"{lead} {_keys_cell(common_keys(definition))}.\n\n{_table(('Type', 'Required', 'Optional'), rows)}"
+
+
+def render_step_keys() -> str:
+    from fabrikant import config
+
+    return _render_type_keys("step", config.STEP_TYPES, "Every step type takes")
+
+
+def render_trigger_keys() -> str:
+    from fabrikant import config
+
+    return _render_type_keys("trigger", config.TRIGGER_TYPES, "Every trigger type takes")
+
+
 # --- Environment variables -------------------------------------------------------------------------
 
 
@@ -248,8 +326,17 @@ def environment_variables() -> None:
     _emit(render_env_vars())
 
 
+def step_keys() -> None:
+    _emit(render_step_keys())
+
+
+def trigger_keys() -> None:
+    _emit(render_trigger_keys())
+
+
 BLOCKS: dict[str, Callable[[], None]] = {
-    f.__name__: f for f in (cli_commands, environment_variables, mcp_tools, template_parameters)
+    f.__name__: f
+    for f in (cli_commands, environment_variables, mcp_tools, step_keys, template_parameters, trigger_keys)
 }
 
 
