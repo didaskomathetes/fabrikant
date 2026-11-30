@@ -19,7 +19,7 @@ from ..i18n import t
 from ..sandbox import SandboxError
 from . import cluster, manifests
 from .request import PodRequest
-from .settings import K8sSettings, SettingsError, client_env
+from .settings import ClientProcessEnv, K8sSettings, SettingsError, client_env
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..execution.port import ExecutionRequest
@@ -27,6 +27,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 CLIENT_MODULE = "fabrikant.k8s.client"
+# `stop` looks once more after this delay: a client killed while creating its pod may have sent the request
+# that creates it just before the first look (the pod would otherwise wait for its claim timeout). 0: no retry.
+STOP_RETRY_S = 5.0
 _API_CACHE: dict[K8sSettings, Any] = {}
 _API_LOCK = threading.Lock()
 
@@ -85,10 +88,16 @@ class KubernetesRuntime:
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
-        return {**env, **client_env()}
+        """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
+        return ClientProcessEnv(client=client_env(), execution=env).to_environ()
 
     def stop(self, session_id: str) -> None:
-        self._delete(manifests.selector(self.settings, session_id))
+        selector = manifests.selector(self.settings, session_id)
+        self._delete(selector)
+        if STOP_RETRY_S:
+            retry = threading.Timer(STOP_RETRY_S, self._delete, (selector,))
+            retry.daemon = True
+            retry.start()
 
     def sweep(self) -> int:
         return self._delete(manifests.selector(self.settings))

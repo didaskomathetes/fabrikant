@@ -212,8 +212,12 @@ Can be enabled individually; see the ADRs.
   forwards while the command runs, and copies the result bundle back (sizes bounded while reading). The environment
   travels over the exec stream into a memory-backed volume and is deleted before the command starts: no credential
   in the argv, the pod spec, a Secret or on a disk. A pod that does not start within `FABRIKANT_K8S_STARTUP_TIMEOUT`
-  fails the step (class `environment`) independently of the step timeout; orphaned pods of the installation
-  (`FABRIKANT_K8S_INSTALLATION`) are removed at server start. Use a namespace of its own that holds no Secrets; the
+  fails the step (class `environment`) independently of the step timeout; an unreachable Kubernetes API fails it as
+  `transient`. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
+  namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
+  never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
+  `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
   Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
   64 MiB. Network isolation of the pods (egress proxy, NetworkPolicies) is not part of this runtime yet.

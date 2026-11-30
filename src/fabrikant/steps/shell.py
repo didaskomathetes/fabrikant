@@ -164,7 +164,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     except sandbox.SandboxError as e:
         msg = t("steps.shell.sandbox_failed", error=e)
         emit(f"  ERROR: {msg}")
-        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="sandbox")
+        kind = FailureKind.TRANSIENT if isinstance(e, sandbox.SandboxUnavailable) else FailureKind.ENVIRONMENT
+        return failed(msg, kind, exit_code=1, output="", reason="sandbox")
     # Secret redaction (defense in depth): stdout/stderr can contain secrets
     # (e.g. if the command echoes an env value). The step masks output/summary itself;
     # the engine additionally masks at record write (secrets._redact_record).

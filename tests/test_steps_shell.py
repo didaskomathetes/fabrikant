@@ -697,3 +697,21 @@ def test_sandboxed_fix_checks_reach_the_container_without_any_token(tmp_path, mo
     assert _run_fix_checks(_ctx(tmp_path), step, NOOP) is None
     assert [c["cmd"] for c in calls] == ["make lint", "make test"]
     assert all("host-token" not in c["env"].values() and c["env"]["EXTRA_OK"] == "yes" for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [("SandboxUnavailable", "transient"), ("SandboxError", "environment")],
+)
+def test_shell_sandbox_failure_kind(tmp_path, monkeypatch, error, kind):
+    """ADR 0075: an unreachable runtime (e.g. the Kubernetes API) is transient, other sandbox failures environment."""
+    from fabrikant import sandbox
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+
+    def fail(*a, **k):
+        raise getattr(sandbox, error)("no result")
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", fail)
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "sandboxed": True}, NOOP)
+    assert res["ok"] is False and res["failure_kind"] == kind

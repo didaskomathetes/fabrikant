@@ -1,6 +1,8 @@
 """The pod of one execution (a plain dict, no client types).
 
 One container, ``sandbox``, only waits: the client process drives the execution over the Kubernetes API.
+A pod that no client claims within :data:`CLAIM_TIMEOUT_S` of starting ends by itself (its client was
+killed while the pod was being created, after a ``stop`` had already looked for it).
 It streams the input in (bundle, stdin, helper files, then the environment into a memory-backed volume),
 runs :data:`RUN_SCRIPT` over an exec stream whose stdout and stderr it forwards while the command runs,
 copies the result bundle out and deletes the pod. The run script reads the environment and deletes it
@@ -31,6 +33,8 @@ CONTAINER = "sandbox"
 IN_DIR = os.path.dirname(sandbox.IN_BUNDLE)
 SECRETS_DIR = "/secrets"
 STDIN_FILE = f"{IN_DIR}/stdin"
+CLAIM_FILE = f"{IN_DIR}/.claimed"  # created by the client's first upload
+CLAIM_TIMEOUT_S = 120  # from the container's start; the client uploads as soon as it sees it running
 ENV_FILE = f"{SECRETS_DIR}/env"
 UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
@@ -38,16 +42,28 @@ IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES an
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
 RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
 
-# Keeps the pod alive until the client deletes it; ends at once on SIGTERM.
-HOLD_SCRIPT = 'trap "exit 0" TERM; while :; do sleep 1; done'
+# Keeps the pod alive until the client deletes it; ends at once on SIGTERM, and by itself when no client
+# claims it in time.
+HOLD_SCRIPT = (
+    'trap "exit 0" TERM; i=0; '
+    f"while [ ! -e {CLAIM_FILE} ]; do i=$((i+1)); [ $i -gt {CLAIM_TIMEOUT_S} ] && exit 0; sleep 1; done; "
+    "while :; do sleep 1; done"
+)
 # Exec'd by the client: $1 = sandbox entrypoint script, $2.. = its arguments (base ref, command). The
-# environment file is sourced and deleted before any untrusted code runs.
+# environment file is sourced and deleted before any untrusted code runs. When the entrypoint has ended,
+# every process it left behind is killed (`kill -1` spares PID 1 and this shell), as `docker run --init`
+# does when its main process exits: a background process would otherwise hold the exec stream open and
+# could still change the result while it is copied out.
+KILL_LEFTOVERS = "kill -9 -1 2>/dev/null"  # only inside the pod's own PID namespace
 RUN_SCRIPT = f"""\
 set -u
 entry="$1"; shift
 set -a; . {ENV_FILE} || exit {sandbox.EX_EXCHANGE}; set +a
 rm -f {ENV_FILE}
-exec sh -c "$entry" fabrikant-sandbox "$@" <{STDIN_FILE}
+sh -c "$entry" fabrikant-sandbox "$@" <{STDIN_FILE}
+code=$?
+{KILL_LEFTOVERS}
+exit $code
 """
 _DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])b?$", re.IGNORECASE)
 

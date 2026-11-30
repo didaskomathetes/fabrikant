@@ -216,6 +216,10 @@ class SandboxError(RuntimeError):
     """Exchange with the container failed or result rejected."""
 
 
+class SandboxUnavailable(SandboxError):
+    """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
+
+
 def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
