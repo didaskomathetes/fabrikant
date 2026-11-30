@@ -77,6 +77,28 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
 | `on_alert` | Sentry / CloudWatch | push | HMAC-SHA256 |
 | `on_slack` | Slack channels/DMs | polling | bot token (env) |
 
+## Keys per trigger type
+
+Generated from the spec schema; types and meanings are in the [spec reference](spec-reference.md#trigger). Required
+means required by the schema; `on_issue` and `on_pr` also need a `repo`, here or at project level.
+
+<!-- [[[cog gen.trigger_keys() ]]] -->
+
+Every trigger type takes `type`.
+
+| Type | Required | Optional |
+|---|---|---|
+| `manual` | — | — |
+| `cron` | — | `cron`, `on_start` |
+| `on_file` | — | `glob`, `debounce` |
+| `on_issue` | — | `repo`, `labels`, `priority_labels`, `exclude_labels`, `poll`, `reconcile`, `skip_blocked`, `max_per_poll` |
+| `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `states` |
+| `on_webhook` | `secret_env` | `map`, `replay_protection` |
+| `on_alert` | `source`, `secret_env` | — |
+| `on_slack` | `token_env`, `channels` | `poll`, `pattern`, `max_pages`, `max_alert_chars` |
+
+<!-- [[[end]]] -->
+
 ## Pause / Disable (ADR 0019)
 
 State per project and loop: `active` | `paused` (triggers don't fire, manual runs allowed) | `disabled`
@@ -114,7 +136,9 @@ loops:
           category: {type: string, enum: [bug, infra, noise, unknown], default: unknown}
       - {name: route, type: alert_route, routes: {bug: hotfix}}   # unknown/noise → no hotfix
   hotfix:                       # runs as its own run with alert_* + category
-    steps: [agent-fix, verify, pr]
+    steps:
+      - {name: fix, type: agent, prompt_file: prompts/hotfix.md}
+      - {name: test, type: shell, cmd: "make test"}
 ```
 
 Sources: **Sentry** — internal integration/webhook to the URL, client secret as `secret_env`. **CloudWatch** —
