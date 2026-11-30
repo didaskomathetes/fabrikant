@@ -1,156 +1,158 @@
-# ADR 0054: Per-Run-Agent-Sandbox — One-Shot-CLI-Agenten in einem Docker-Container
+# ADR 0054: Per-run agent sandbox — one-shot CLI agents in a Docker container
 
-**Status:** In Überarbeitung (2026-11-06) — Design der Mechanik steht und ist umgesetzt (opt-in);
-offen sind das Sandbox-Image und die Host-Ausführung von Repo-Code (s. „Offene Punkte“).
-Ursprünglich unter der Nummer 0052 vorgeschlagen; umnummeriert, weil die Nummer an „Benannte Verbindungen“ (PR #508) ging.
-Am 2026-11-06 überarbeitet: Austausch über git-Bundles statt Worktree-Mount.
+> Originally written partly in German; translated to English 2026-11-30 (wording only, content unchanged).
+
+**Status:** Under revision (2026-11-06) — the design of the mechanics is settled and implemented (opt-in);
+still open are the sandbox image and the host execution of repo code (see "Open points").
+Originally proposed under number 0052; renumbered because the number went to "Named connections" (PR #508).
+Revised 2026-11-06: exchange via git bundles instead of a worktree mount.
 Amendment 2026-11-25: shell steps that run repo code can run in the sandbox (`sandboxed: true`),
-which resolves the open point „Repo-Code läuft weiter auf dem Host“ (see the amendment below).
+which resolves the open point "Repo code still runs on the host" (see the amendment below).
 Amendment 2026-11-28: with `github_identity` the spec's helper wins over the worktree's copy; token exposure
 stated as a consequence.
 Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the container.
 Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed.
-**Betrifft:** Security (Code-Ausführung, OWASP ASI05), One-Shot-CLI-Backends, Deployment.
-**Issue:** #520 (ersetzt/verfeinert #20 „Worker Service + Per-Run Sandbox").
+**Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
+**Issue:** #520 (replaces/refines #20 "Worker Service + Per-Run Sandbox").
 
-## Kontext
+## Context
 
-Eine injizierte Anweisung lässt den Agent-Befehl **executieren** — auf dem Host.
-Der One-Shot-Subprozess (claude-code/codex/copilot/opencode) läuft mit den Rechten des
-fabrikant-Betreibers, sieht das gesamte Dateisystem und (ohne ADR 0051) das Internet.
-Prompt-Defense begrenzt die Wahrscheinlichkeit, nicht den Schaden. Die Kontrolle
-gehört in die Ausführungsebene: jeder Agent-Run ist ein isolierter Container.
+An injected instruction gets the agent command **executed** — on the host.
+The one-shot subprocess (claude-code/codex/copilot/opencode) runs with the rights of the
+fabrikant operator, sees the whole file system and (without ADR 0051) the internet.
+Prompt defense limits the probability, not the damage. The control
+belongs in the execution layer: every agent run is an isolated container.
 
-Der erste Entwurf mountete den Per-Run-Worktree schreibbar in den Container. Das hat zwei
-Fehler: Die `.git`-Datei eines Worktrees zeigt auf `<repo>/.git/worktrees/<id>` auf dem
-Host — im Container gibt es den Pfad nicht, git funktioniert dort nicht. Und der Agent kann
-`/work/.git` durch ein eigenes `.git`-Verzeichnis ersetzen (z. B. `core.fsmonitor=<Befehl>`);
-das nächste `git status` von fabrikant auf dem Host führt den Befehl dann mit fabrikants Rechten
-aus. Das Haupt-`.git` mit zu mounten, gäbe dem Agenten Hooks und Config des echten Repos.
+The first draft mounted the per-run worktree writable into the container. That has two
+flaws: a worktree's `.git` file points to `<repo>/.git/worktrees/<id>` on the
+host — the path does not exist in the container, so git does not work there. And the agent can
+replace `/work/.git` with its own `.git` directory (e.g. `core.fsmonitor=<command>`);
+the next `git status` by fabrikant on the host then runs the command with fabrikant's
+rights. Mounting the main `.git` as well would give the agent the hooks and config of the real repo.
 
-## Austausch-Ablauf
+## Overview
 
-Der Worktree wird als `base.bundle` in den Container kopiert, der Agent arbeitet in einem
-eigenen Klon und liefert ein `result.bundle` zurück, das Fabrikant prüft, bevor der
-auf dem Host berechnete Diff per `git apply` in den Worktree übernommen wird.
+The worktree is copied into the container as `base.bundle`, the agent works in its
+own clone and returns a `result.bundle`, which Fabrikant checks before the
+diff computed on the host is applied to the worktree via `git apply`.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as Worktree (Host)
-    participant F as Fabrikant (Host)
-    participant C as Sandbox-Container (per Run)
+    participant W as Worktree (host)
+    participant F as Fabrikant (host)
+    participant C as Sandbox container (per run)
 
-    F->>W: Worktree-Stand lesen (HEAD + uncommitted + untracked)
-    F->>C: base.bundle als /in (read-only) mounten
-    C->>C: Bundle nach /work/repo klonen
-    C->>C: Agent arbeitet (eigenes git)
-    C->>C: git add -A, Commit, result.bundle nach /out
+    F->>W: read worktree state (HEAD + uncommitted + untracked)
+    F->>C: mount base.bundle as /in (read-only)
+    C->>C: clone bundle to /work/repo
+    C->>C: agent works (own git)
+    C->>C: git add -A, commit, result.bundle to /out
     C-->>F: result.bundle
-    F->>F: Prüfung: reguläre Datei, fsck, Abstammung, keine .git/Symlinks/Gitlinks, Größenlimits
-    F->>C: Container beenden (docker rm -f)
-    F->>W: Diff (auf dem Host berechnet) per git apply anwenden
+    F->>F: check: regular file, fsck, ancestry, no .git/symlinks/gitlinks, size limits
+    F->>C: stop container (docker rm -f)
+    F->>W: apply diff (computed on the host) via git apply
 ```
 
-## Entscheidung
+## Decision
 
-Mit `FABRIKANT_SANDBOX=1` hüllt `OneShotCliBackend.send_prompt` den Agent-Befehl in
-`docker run` ein (`sandbox.py`):
+With `FABRIKANT_SANDBOX=1`, `OneShotCliBackend.send_prompt` wraps the agent command in
+`docker run` (`sandbox.py`):
 
-- **Isolation:** eigener Container pro Run (`fabrikant-agent-<sid>`, `--rm`, `--init`),
-  `--network fabrikant-sandbox` (ADR 0051: `internal` — kein direkter Internetzugang).
+- **Isolation:** own container per run (`fabrikant-agent-<sid>`, `--rm`, `--init`),
+  `--network fabrikant-sandbox` (ADR 0051: `internal` — no direct internet access).
 - **Hardening:** `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pull never`.
-  Ausführungs-User = host uid:gid; **läuft fabrikant als root, ein unprivilegierter User
-  (10001:10001)** — root im Container ist ohne userns-remap root-uid auf dem Host. Anderer User
-  über `FABRIKANT_SANDBOX_USER`.
-- **Resource-Caps:** `--memory 4g` (= `--memory-swap`, kein Swap), `--cpus 2`, `--pids-limit 512`, tmpfs `/tmp` und `/home/agent` je 256m
-  (Fork-Bombs / DoS gegen den Host sind damit begrenzt).
-- **Dateisystem:** read-only root fs; tmpfs für `/tmp`, `/home/agent` (HOME) und den
-  Arbeitsklon `/work` (`exec`, `FABRIKANT_SANDBOX_WORK_SIZE`, Default 2g — zählt gegen `--memory`).
-  **Kein Mount des Worktrees.**
-- **Austausch über git:**
-  0. *Voraussetzung:* `directory` muss die Wurzel eines Git-Worktrees sein (sonst enthielte das
-     Bundle ein übergeordnetes Repo und der Patch träfe falsche Pfade) — sonst scheitert der Step.
-  1. *Hinein:* fabrikant schreibt den Stand des Worktrees (HEAD + uncommittete + untracked
-     Änderungen, ohne ignorierte Dateien) als Commit über einen temporären Index — Index,
-     HEAD und Dateien des Worktrees bleiben unverändert — und als `git bundle` in ein
-     privates Temp-Verzeichnis. Das Bundle wird read-only als `/in/base.bundle` gemountet.
-  2. *Im Container:* Der Entrypoint (POSIX sh, braucht git im Image) klont das Bundle nach
-     `/work/repo`; der Agent arbeitet dort mit vollem eigenem git. Danach `git add -A`,
-     Commit, Bundle nach `/out/result.bundle` — `/out` ist ein leeres Austauschverzeichnis
-     und das einzige schreibbare Mount. git-Ausgaben gehen nach stderr, stdout gehört dem
-     Agenten (Prompt via stdin, Antwort via stdout wie ohne Sandbox).
-  3. *Zurück:* fabrikant übernimmt das Ergebnis nur nach Prüfung: `result.bundle` muss eine
-     reguläre Datei sein (kein Symlink), `git fetch` mit `fsckObjects`, das Ergebnis muss
-     vom Basis-Commit abstammen, kein Pfad darf eine `.git`-Komponente haben, keine Symlinks
-     (Modus 120000) und keine Gitlinks/Submodule, Bundle ≤ 512 MiB, Patch ≤ 128 MiB. Vor dem
-     Einlesen wird der Container beendet (`docker rm -f`). Dann wendet
-     fabrikant den **auf dem Host berechneten** Diff per `git apply` an (ohne externe
-     Diff-Treiber/textconv). Der Worktree sieht danach aus wie nach einem Agenten auf dem
-     Host, der nicht committet; die Pipeline danach (Scope-Guard, Lint, Tests, Commit/Push
-     durch fabrikant) bleibt unverändert. Auch bei Exit ≠ 0 wird übernommen (wie bisher bleiben
-     Änderungen eines gescheiterten Agenten liegen); ein abgewiesenes Ergebnis lässt den
-     Step scheitern.
-- **Push aus dem Container ist nicht vorgesehen, aber nicht verhindert:** Der Austausch braucht
-  weder Netz noch Token, und fabrikant pusht nach den Prüf-Steps. Hat der Step jedoch ein
-  `github_identity:`-Token und ist `github.com` erlaubt (ADR 0051), kann der Agent im Umfang
-  dieses Tokens selbst pushen. Die Grenze ist der Token-Umfang, nicht die Sandbox.
-- **Env:** nur die bereits gescrubte Allowlist-Env (ADR 0050) als explizite
-  `-e KEY`-Flags — ohne Wert im argv (sonst sichtbar in `ps`/`docker inspect`); der Wert kommt
-  aus der Env des docker-CLI-Prozesses, der zusätzlich `DOCKER_*`/`XDG_RUNTIME_DIR` zum Finden
-  des Daemons erhält (gelangen nicht in den Container) — Host-Pfad-Variablen (HOME, PATH, XDG_*, TMPDIR, …) werden
-  gestrippt, Container-Defaults (`HOME=/home/agent`, XDG_* darunter) gewinnen
-  (Docker: letztes `-e` gilt). Optional `HTTP(S)_PROXY` (ADR 0051) setzt
-  `fabrikant egress start` voraus; ohne laufenden Proxy scheitern Agent-HTTP-Calls
-  (fail-closed, kein Datenabfluss). Zusammen mit dem Proxy erhält der Container
-  `NO_PROXY` (`localhost,127.0.0.1,::1`) und die Kleinschreib-Varianten
-  `http_proxy`/`https_proxy`/`no_proxy` (curl/wget lesen nur die kleinen):
-  Loopback-Verkehr umgeht den Proxy bewusst — er bleibt container-lokal und
-  hat keinen Egress-Effekt.
-- **Cancel:** `cancel()` ruft zusätzlich `docker rm -f` auf — ein `killpg` auf die
-  docker-CLI-Prozessgruppe beendet das laufende Image nicht — und verwirft das Ergebnis.
+  Execution user = host uid:gid; **if fabrikant runs as root, an unprivileged user
+  (10001:10001)** — without userns-remap, root in the container is root uid on the host. A different user
+  via `FABRIKANT_SANDBOX_USER`.
+- **Resource caps:** `--memory 4g` (= `--memory-swap`, no swap), `--cpus 2`, `--pids-limit 512`, tmpfs `/tmp` and `/home/agent` 256m each
+  (this limits fork bombs / DoS against the host).
+- **File system:** read-only root fs; tmpfs for `/tmp`, `/home/agent` (HOME) and the
+  working clone `/work` (`exec`, `FABRIKANT_SANDBOX_WORK_SIZE`, default 2g — counts against `--memory`).
+  **No mount of the worktree.**
+- **Exchange via git:**
+  0. *Precondition:* `directory` must be the root of a git worktree (otherwise the
+     bundle would contain a parent repo and the patch would hit wrong paths) — otherwise the step fails.
+  1. *In:* fabrikant writes the state of the worktree (HEAD + uncommitted + untracked
+     changes, without ignored files) as a commit via a temporary index — index,
+     HEAD and files of the worktree stay unchanged — and as a `git bundle` into a
+     private temp directory. The bundle is mounted read-only as `/in/base.bundle`.
+  2. *In the container:* the entrypoint (POSIX sh, needs git in the image) clones the bundle to
+     `/work/repo`; the agent works there with its own full git. Then `git add -A`,
+     commit, bundle to `/out/result.bundle` — `/out` is an empty exchange directory
+     and the only writable mount. git output goes to stderr, stdout belongs to the
+     agent (prompt via stdin, answer via stdout as without the sandbox).
+  3. *Back:* fabrikant accepts the result only after a check: `result.bundle` must be a
+     regular file (no symlink), `git fetch` with `fsckObjects`, the result must
+     descend from the base commit, no path may have a `.git` component, no symlinks
+     (mode 120000) and no gitlinks/submodules, bundle ≤ 512 MiB, patch ≤ 128 MiB. Before
+     reading it, the container is stopped (`docker rm -f`). Then
+     fabrikant applies the diff **computed on the host** via `git apply` (without external
+     diff drivers/textconv). The worktree then looks as it would after an agent on the
+     host that does not commit; the pipeline afterwards (scope guard, lint, tests, commit/push
+     by fabrikant) stays unchanged. The result is also taken over on exit ≠ 0 (as before,
+     changes of a failed agent are left in place); a rejected result makes the
+     step fail.
+- **Pushing from the container is not intended, but not prevented:** the exchange needs
+  neither network nor token, and fabrikant pushes after the check steps. However, if the step has a
+  `github_identity:` token and `github.com` is allowed (ADR 0051), the agent can push itself
+  within the scope of that token. The boundary is the token scope, not the sandbox.
+- **Env:** only the already scrubbed allowlist env (ADR 0050) as explicit
+  `-e KEY` flags — without the value in argv (otherwise visible in `ps`/`docker inspect`); the value comes
+  from the env of the docker CLI process, which additionally receives `DOCKER_*`/`XDG_RUNTIME_DIR` to find
+  the daemon (they do not reach the container) — host path variables (HOME, PATH, XDG_*, TMPDIR, …) are
+  stripped, container defaults (`HOME=/home/agent`, XDG_* below it) win
+  (Docker: the last `-e` applies). Optional `HTTP(S)_PROXY` (ADR 0051) requires
+  `fabrikant egress start`; without a running proxy, agent HTTP calls fail
+  (fail-closed, no data exfiltration). Together with the proxy, the container receives
+  `NO_PROXY` (`localhost,127.0.0.1,::1`) and the lowercase variants
+  `http_proxy`/`https_proxy`/`no_proxy` (curl/wget only read the lowercase ones):
+  loopback traffic deliberately bypasses the proxy — it stays container-local and
+  has no egress effect.
+- **Cancel:** `cancel()` additionally calls `docker rm -f` — a `killpg` on the
+  docker CLI process group does not end the running image — and discards the result.
 
-## Konsequenzen
+## Consequences
 
-- Ein kompromittierter Agent kann weder Dateien des Hosts noch `.git` des Host-Repos
-  schreiben; was er liefert, ist ein geprüfter Diff im Worktree. Egress ist auf die
-  Allowlist beschränkt.
-- Eigene Commits des Agenten werden zu Worktree-Änderungen zusammengefasst (Commit-Messages
-  gehen verloren); committet wird wie bisher durch fabrikant.
-- Jeder Agent-Step klont den Stand neu: Abhängigkeits-Caches im Container sind kalt
-  (langsameres `uv sync` o. Ä.); bei großen Repos kostet das Bundle Zeit und Platz.
-- Steps mit `github_identity:` geben dem Container weiterhin das Token ihrer Rolle (bewusste
-  Übergabe, ADR 0050) — der Agent erreicht `github.com` über den Proxy.
-- Docker wird für den Agent-Betrieb erforderlich (bisher nur optional). Das
-  Sandbox-Image (`FABRIKANT_SANDBOX_IMAGE`, Default `fabrikant/agent-sandbox:latest`)
-  muss die Agent-CLI und git enthalten — Image-Build ist ein Deployment-Pflichtteil.
-- `FABRIKANT_SANDBOX` bleibt opt-in (Default aus).
+- A compromised agent can write neither host files nor the `.git` of the host repo;
+  what it delivers is a checked diff in the worktree. Egress is limited to the
+  allowlist.
+- The agent's own commits are collapsed into worktree changes (commit messages
+  are lost); committing is done by fabrikant as before.
+- Every agent step clones the state anew: dependency caches in the container are cold
+  (slower `uv sync` or similar); with large repos the bundle costs time and space.
+- Steps with `github_identity:` still give the container the token of their role (a deliberate
+  hand-over, ADR 0050) — the agent reaches `github.com` through the proxy.
+- Docker becomes required for agent operation (previously only optional). The
+  sandbox image (`FABRIKANT_SANDBOX_IMAGE`, default `fabrikant/agent-sandbox:latest`)
+  must contain the agent CLI and git — building the image is a mandatory part of deployment.
+- `FABRIKANT_SANDBOX` stays opt-in (default off).
 
-## Restrisiko
+## Residual risk
 
-- **Gemeinsamer Kernel:** Container-Isolation ohne userns-remap/gVisor; ein Kernel-Escape
-  bleibt möglich.
-- **Das Ergebnis ist der Einstieg in die Host-Ausführung:** Makefile, `conftest.py`, Hooks,
-  `.github/workflows/*` aus dem übernommenen Diff laufen später mit Host-Rechten bzw. in CI
-  (siehe „Offene Punkte“). Änderungen an solchen Dateien gehören in die menschliche Review.
-- **Laterale Erreichbarkeit (L2):** Parallele Runs teilen das Netz `fabrikant-sandbox` und können
-  einander seitlich erreichen; keine Isolation zwischen Runs desselben Users.
-- **Plattenbedarf auf dem Host:** `/out` ist ein Bind-Mount ohne Quota; die Größenprüfung greift
-  erst nach dem Lauf. Auf einem eigenen Dateisystem/Quota betreiben.
-- **Das Bundle enthält die gesamte Historie** (auch längst gelöschte Dateien/Secrets in alten
-  Commits). Für sensible Repos ein flaches Bundle als Follow-up.
+- **Shared kernel:** container isolation without userns-remap/gVisor; a kernel escape
+  remains possible.
+- **The result is the entry point into host execution:** Makefile, `conftest.py`, hooks,
+  `.github/workflows/*` from the accepted diff later run with host rights or in CI
+  (see "Open points"). Changes to such files belong in human review.
+- **Lateral reachability (L2):** parallel runs share the network `fabrikant-sandbox` and can
+  reach each other sideways; no isolation between runs of the same user.
+- **Disk usage on the host:** `/out` is a bind mount without a quota; the size check only applies
+  after the run. Operate it on its own file system/quota.
+- **The bundle contains the whole history** (including long deleted files/secrets in old
+  commits). For sensitive repos a shallow bundle as a follow-up.
 
-## Offene Punkte (Grund für „In Überarbeitung“)
+## Open points (reason for "Under revision")
 
-- **Sandbox-Image:** `Dockerfile` + `fabrikant sandbox build-image` fehlen noch; ohne Image ist
-  die Sandbox nicht nutzbar.
-- ~~**Repo-Code läuft weiter auf dem Host:** Lint- und Test-Steps nach dem Agenten führen Code
-  aus dem Repo auf dem Host aus (`make lint`, `conftest.py`, Build-Skripte) — auch das, was
-  der Agent geschrieben hat. Eine dichte Grenze braucht diese Steps ebenfalls in der Sandbox.~~
+- **Sandbox image:** `Dockerfile` + `fabrikant sandbox build-image` are still missing; without an image
+  the sandbox cannot be used.
+- ~~**Repo code still runs on the host:** lint and test steps after the agent execute code
+  from the repo on the host (`make lint`, `conftest.py`, build scripts) — including what
+  the agent wrote. A tight boundary needs these steps in the sandbox as well.~~
   Resolved by the amendment of 2026-11-25 (`sandboxed: true` on shell steps).
-- **Caches:** ein Cache-Volume pro Projekt (nicht das Host-Home) gegen kalte Caches.
-- **Mehrere Agent-Steps pro Run** (z. B. `pr-reply`): funktionieren (jeder Step klont den
-  aktuellen Worktree-Stand), kosten aber pro Step einen Austausch.
+- **Caches:** one cache volume per project (not the host home) against cold caches.
+- **Several agent steps per run** (e.g. `pr-reply`): they work (every step clones the
+  current worktree state), but cost one exchange per step.
 
 ## Amendment 2026-11-25: shell steps in the sandbox
 

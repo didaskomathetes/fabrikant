@@ -36,9 +36,9 @@ flowchart TD
     A["get_provider(repo, spec, role)"] --> B{"explicit hosting: spec field?"}
     B -- "yes" --> N["provider name (any registered provider)"]
     B -- "no" --> C{"repo-URL host inference"}
-    C -- "github.com" --> N
-    C -- "any other host" --> N
-    B -- "no" --> D["default: github"]
+    C -- "github.com: github" --> N
+    C -- "any other host: gitlab" --> N
+    C -- "no host (bare slug)" --> D["default: github"]
     D --> N
     N --> R["registry lookup: get_factory(name)"]
     R -- "unknown name" --> E["HostingConfigError"]

@@ -15,7 +15,7 @@ re-review triggering are handled by the engine.
 to develop itself. A production spec (CMS migration) serves as the template (triage →
 human gate → develop → checks → PR).
 
-## Decision
+## Overview
 
 The six loops chain through labels and triggers; gates pause runs before the
 label change, before the PR, or at the end of the run.
@@ -44,6 +44,8 @@ flowchart LR
     sweep -- "issues" --> refactor
     refactor --> gate2
 ```
+
+## Decision
 
 New project `projects/fabrikant.fabrikant.yaml` with six loops:
 

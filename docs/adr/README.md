@@ -54,28 +54,28 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0032](0032-adr-number-check.md) | ADR numbers — assignment, collision check, renumbering | Accepted |
 | [0034](0034-run-domain-model-relational-store.md) | Typed run model + relational storage (SQLite / Postgres) | Accepted |
 | [0035](0035-failure-classification.md) | Fehlerklassifikation gescheiterter Steps und Runs (`FailureKind`) | Akzeptiert; Amendment `max_wait`-Kappung (Draft); references fixed 2026-11-26 |
-| [0036](0036-run-retry.md) | Run-Retry mit Backoff und Ablage erschöpfter Aufträge | Akzeptiert (inkl. Amendment `max_wait`, Trigger-Schlüssel, Claim) |
-| [0037](0037-relay-tasks.md) | Relay-Tasks — langlaufende Aufgaben als Kette kurzer Agent-Sessions (Issue = Auftrag, Branch = Zustand, blindes Audit) | Draft |
-| [0038](0038-run-live-stream-sse.md) | Live-Log (SSE) und Agent-Transkript im Run-Modal | Vorgeschlagen |
-| [0039](0039-pr-review-convergence.md) | Konvergente PR-Review-Runden (Vorrunden-Kontext, Finding-Limit, Suggestions) und Fixes durch den Builder | Vorgeschlagen |
+| [0036](0036-run-retry.md) | Run retry with backoff and shelving of exhausted jobs | Accepted (incl. amendment `max_wait`, trigger keys, claim) |
+| [0037](0037-relay-tasks.md) | Relay tasks — long-running tasks as a chain of short agent sessions (issue = job, branch = state, blind audit) | Draft |
+| [0038](0038-run-live-stream-sse.md) | Live log (SSE) and agent transcript in the run modal | Proposed |
+| [0039](0039-pr-review-convergence.md) | Converging PR review rounds (previous-round context, finding limit, suggestions) and fixes by the builder | Proposed |
 | [0040](0040-on-slack-trigger.md) | `on_slack`-Trigger (Polling, Bot-Token, Whitelist) | Akzeptiert |
-| [0043](0043-reconcile-dedup-queue-and-paused.md) | Reconcile-Dedup — eingereihte Trigger und pausierte Runs | Vorgeschlagen |
+| [0043](0043-reconcile-dedup-queue-and-paused.md) | Reconcile dedup — queued triggers and paused runs | Proposed |
 | [0044](0044-acp-backend-observation.md) | ACP-Backend (OpenHands via SDK/ACP) — beobachten, nicht adoptieren | Akzeptiert (2026-11-13); references fixed 2026-11-26 |
-| [0045](0045-incident-roundtrip.md) | Incident-Roundtrip (Sentry/CloudWatch → Triage → Hotfix-PR) | Akzeptiert (2026-11-13); references fixed 2026-11-26 |
-| [0046](0046-oidc-login.md) | OIDC-Login (generischer Client, optionales Extra `fabrikant[oidc]`) | Akzeptiert (2026-11-13) |
+| [0045](0045-incident-roundtrip.md) | Incident roundtrip (Sentry/CloudWatch → triage → hotfix PR) | Accepted (2026-11-13); references fixed 2026-11-26 |
+| [0046](0046-oidc-login.md) | OIDC login (generic client, optional extra `fabrikant[oidc]`) | Accepted (2026-11-13) |
 | [0047](0047-spec-sources-vars-templates.md) | Spec-Quellen (`FABRIKANT_PROJECTS_PATH`, Zielrepo), spec-relative Pfade, `vars`, Loop-Templates | Akzeptiert, Nachtrag 2026-11-03 (Worktrees außerhalb des Checkouts) vorgeschlagen |
 | [0049](0049-ui-i18n.md) | UI-Sprache — Message-Kataloge de/en, Locale-Formatierung | Akzeptiert |
 | [0050](0050-agent-env-allowlist.md) | Agent-Env-Allowlist — Agent-Prozesse erben kein `os.environ` | Vorgeschlagen |
-| [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — Agent-Internetzugang nur über den Allowlist-Proxy | Akzeptiert |
-| [0052](0052-named-connections.md) | Benannte Verbindungen — LLM-Provider und Agent-Backends in der UI konfigurieren | Akzeptiert (2026-11-06) |
-| [0053](0053-sonar-pr-project-cleanup.md) | Sonar-PR-Projekte nach Merge/Close aufräumen (Python-Helfer, fail-safe, advisory im main-Scan) | Akzeptiert (2026-11-13) |
-| [0054](0054-per-run-agent-sandbox.md) | Per-Run-Agent-Sandbox — One-Shot-CLI-Agenten in einem Docker-Container | In Überarbeitung (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts, repo-code checks sandboxed) |
+| [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — agent internet access only through the allowlist proxy | Accepted |
+| [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06) |
+| [0053](0053-sonar-pr-project-cleanup.md) | Cleaning up Sonar PR projects after merge/close (Python helper, fail-safe, advisory in the main scan) | Accepted (2026-11-13) |
+| [0054](0054-per-run-agent-sandbox.md) | Per-run agent sandbox — one-shot CLI agents in a Docker container | Under revision (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts, repo-code checks sandboxed) |
 | [0055](0055-ui-delegated-event-handlers.md) | UI ohne Inline-Event-Handler (data-* + Delegation) | Akzeptiert (2026-11-13) |
 | [0056](0056-deployment-profile-adapter-registry.md) | Deployment-Profil (`homelab\|cloud`) mit Adapter-Registry am Composition Root | Akzeptiert (2026-11-13) |
-| [0057](0057-run-launcher-ports-adapters.md) | Run-Launcher — Port/Adapter für das Ausführungs-Substrat (`FABRIKANT_LAUNCHER`) | Akzeptiert (2026-11-18) |
-| [0058](0058-webhook-replay-protection.md) | Webhook-Replay-Schutz (opt-in `replay_protection`) | Akzeptiert (2026-11-18); references fixed 2026-11-26 |
+| [0057](0057-run-launcher-ports-adapters.md) | Run launcher — port/adapter for the execution substrate (`FABRIKANT_LAUNCHER`) | Accepted (2026-11-18) |
+| [0058](0058-webhook-replay-protection.md) | Webhook replay protection (opt-in `replay_protection`) | Accepted (2026-11-18); references fixed 2026-11-26 |
 | [0059](0059-needs-human-escalation.md) | `needs human` — Escalation to a Human on Blockage, Stagnation, and Scope Drift | Akzeptiert (2026-11-19); Nachtrag 2026-11-16: Eskalationsart `access` (ADR 0060) |
-| [0060](0060-research-fetcher-access-profiles.md) | Fetcher für offene Recherche (Herkunftsprüfung, Bereinigung/Injection-Scan), Zugriffsprofile pro Loop/Run, einmalige Freigaben | Akzeptiert (2026-11-19); Nachtrag 2026-11-22: In-Process-Detektor (Stufe C), Verdict gewährt nie Rechte, Redirect-Re-Freigabe |
+| [0060](0060-research-fetcher-access-profiles.md) | Fetcher for open research (provenance check, cleaning/injection scan), access profiles per loop/run, one-off grants | Accepted (2026-11-19); amendment 2026-11-22: in-process detector (stage C), verdict never grants capability, redirect re-approval |
 | [0061](0061-replay-deterministic-reexecution.md) | Replay — deterministische Neu-Ausführung eines abgeschlossenen Runs (`fabrikant replay`, `replay_of`, Diff-Report) | Accepted (2026-11-21); references fixed 2026-11-26 |
 | [0062](0062-hosting-provider.md) | Hosting Provider — Port/Adapter for Code Hosting (GitHub, GitLab) | Accepted (2026-11-21) |
 | [0063](0063-hosting-provider-registry.md) | Hosting Provider Registry — Extensible Adapters | Accepted (2026-11-21) |

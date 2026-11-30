@@ -1,232 +1,233 @@
-# ADR 0036: Run-Retry mit Backoff und Ablage erschöpfter Aufträge
+# ADR 0036: Run retry with backoff and shelving of exhausted jobs
 
-**Status:** Akzeptiert (2026-10-23; Draft 2026-10-21, überarbeitet 2026-10-22 nach Review in PR #291 und PR #295);
-Amendment 2026-10-26 (Akzeptiert 2026-10-28 mit PR #373): `max_wait`, kanonische Trigger-Schlüssel, Store-Vertrag für
-Eindeutigkeit und Claim — die Review-Punkte aus PR #309, die mit dem geschlossenen PR #295 nicht auf `main` kamen
-**Umsetzung:** #290 (blockiert durch #289, #258)
-**Baut auf:** ADR 0035 (Fehlerklassifikation).
-**Ergänzt:** ADR 0012 (Retry *innerhalb* eines Steps), ADR 0025 (Alert-Dedup), ADR 0034 (Run-Modell;
-neue Felder siehe Entscheidung 8).
-**Ersetzt teilweise:** ADR 0014, Abschnitt „Kein Auto-Retry“ (siehe Entscheidung 7).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review in PR #291 and PR #295);
+amendment 2026-10-26 (accepted 2026-10-28 with PR #373): `max_wait`, canonical trigger keys, store contract for
+uniqueness and claim — the review points from PR #309 that did not reach `main` with the closed PR #295
+**Implementation:** #290 (blocked by #289, #258)
+**Builds on:** ADR 0035 (failure classification).
+**Amends:** ADR 0012 (retry *within* a step), ADR 0025 (alert dedup), ADR 0034 (run model;
+for the new fields see decision 8).
+**Partially replaces:** ADR 0014, section "No auto-retry" (see decision 7).
 
-`reconcile` zählt jeden Run als erledigt, auch `fail`/`error`; Retry ist manuell (ADR 0014).
-Stand 2026-10-21 gab es **69 Issue-/PR-Trigger**, deren sämtliche Runs gescheitert waren und die nie
-wiederholt wurden, überwiegend `develop`. Ein Teil scheiterte nur an Neustarts, Netzfehlern oder
-hängenden Agent-Sessions (ADR 0035: `interrupted`, `transient`). Diese Aufträge fallen still aus
-dem Prozess.
+## Context
 
-*Datenbasis:* Run-Records unter `runs/*/*.json`, gruppiert nach `(project, loop, trigger)` für
-`on_issue:*`/`on_pr:*`; gezählt werden Gruppen, in denen jeder Run `fail` oder `error` ist. Die
-Zählung lief im Laufe des 2026-10-21 (1 230 Records → 69); dieselbe Abfrage auf dem Stand zum
-Tagesende ergibt 1 246 Records → 72 (40× `develop`).
+`reconcile` counts every run as done, including `fail`/`error`; retry is manual (ADR 0014).
+As of 2026-10-21 there were **69 issue/PR triggers** whose runs had all failed and that were never
+repeated, mostly `develop`. Some only failed because of restarts, network errors or
+hanging agent sessions (ADR 0035: `interrupted`, `transient`). These jobs silently drop out of
+the process.
 
-ADR 0014 lehnte Auto-Retry wegen der Gefahr einer Endlosschleife bei dauerhaft kaputten Issues ab.
-Mit der Fehlerklassifikation lässt sich diese Gefahr gezielt ausschließen.
+*Data basis:* run records under `runs/*/*.json`, grouped by `(project, loop, trigger)` for
+`on_issue:*`/`on_pr:*`; counted are groups in which every run is `fail` or `error`. The
+count ran in the course of 2026-10-21 (1,230 records → 69); the same query on the state at the
+end of that day yields 1,246 records → 72 (40× `develop`).
 
-## Übersicht
+ADR 0014 rejected auto-retry because of the danger of an endless loop with permanently broken issues.
+With failure classification this danger can be ruled out in a targeted way.
 
-Eine Kette hält den Wiederholungszustand eines Auftrags `(Projekt, Loop, Trigger)`;
-die Ereignisse aus der Entscheidung 4 treiben den Zustandsautomaten.
+## Overview
+
+A chain holds the retry state of a job `(project, loop, trigger)`;
+the events from decision 4 drive the state machine.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: Run 0 scheitert (Klasse in on, max > 0)
-    pending --> pending: Versuch n < max scheitert (Klasse in on)
-    pending --> exhausted: Versuch max scheitert / Klasse außerhalb von on
-    pending --> resolved: Run desselben Schlüssels endet pass
-    pending --> dismissed: Versuch am Approval-Gate rejected / Trigger nicht mehr gültig / UI verwerfen
-    exhausted --> pending: UI jetzt erneut (volles Budget)
-    exhausted --> resolved: Run desselben Schlüssels endet pass
-    exhausted --> dismissed: Trigger nicht mehr gültig / UI verwerfen
+    [*] --> pending: run 0 fails (class in on, max > 0)
+    pending --> pending: attempt n < max fails (class in on)
+    pending --> exhausted: attempt max fails / class outside on
+    pending --> resolved: run of the same key ends pass
+    pending --> dismissed: attempt rejected at the approval gate / trigger no longer valid / dismissed in the UI
+    exhausted --> pending: UI retry now (full budget)
+    exhausted --> resolved: run of the same key ends pass
+    exhausted --> dismissed: trigger no longer valid / dismissed in the UI
     resolved --> [*]
     dismissed --> [*]
 ```
 
-## Begriffe
+## Terms
 
-- **Run 0:** der reguläre Run eines Triggers (Poll, Webhook, Cron-Tick, manuell).
-- **Versuch *n*** (`attempt = n`, 1 ≤ *n* ≤ `max`): die *n*-te automatische Wiederholung.
-- **Kette:** der Wiederholungszustand eines Auftrags `(Projekt, Loop, Trigger)`. `Trigger` ist der
-  **stabile Schlüssel** der Auslösequelle, **nicht** die ID des einzelnen Ticks, Events oder
-  Webhook-Zustellung (Delivery-Id). Weitere Cron-Ticks tragen daher denselben Schlüssel.
-  Kanonische Form (Felder, die über die Lebensdauer des Auftrags unveränderlich sind):
+- **Run 0:** the regular run of a trigger (poll, webhook, cron tick, manual).
+- **Attempt *n*** (`attempt = n`, 1 ≤ *n* ≤ `max`): the *n*-th automatic repetition.
+- **Chain:** the retry state of a job `(project, loop, trigger)`. `Trigger` is the
+  **stable key** of the triggering source, **not** the ID of the individual tick, event or
+  webhook delivery (delivery id). Further cron ticks therefore carry the same key.
+  Canonical form (fields that are immutable over the lifetime of the job):
 
-  | Quelle | Schlüssel |
+  | Source | Key |
   |---|---|
-  | Cron | `cron:<schedule-id>` (Id des Schedules in der Spec, nicht der Tick) |
-  | Issue (Poll/Webhook) | `issue:<owner>/<repo>#<nummer>` |
-  | PR (Poll/Webhook) | `pr:<owner>/<repo>#<nummer>` |
-  | Event ohne Issue-/PR-/Schedule-Bezug | kein Schlüssel → **keine Kette**, Fehlschlag alarmiert wie bisher |
+  | Cron | `cron:<schedule-id>` (id of the schedule in the spec, not the tick) |
+  | Issue (poll/webhook) | `issue:<owner>/<repo>#<number>` |
+  | PR (poll/webhook) | `pr:<owner>/<repo>#<number>` |
+  | Event without issue/PR/schedule reference | no key → **no chain**, failure alerts as before |
 
-  Die Lebensdauer des Schlüssels endet mit der Kette (terminaler Zustand, Entscheidung 4); ein
-  späterer Fehlschlag desselben Objekts eröffnet eine neue Kette. Verschiedene Repositories oder
-  Nummern kollidieren nicht, Wiederholungen desselben Objekts finden dieselbe Kette.
+  The key's lifetime ends with the chain (terminal state, decision 4); a
+  later failure of the same object opens a new chain. Different repositories or
+  numbers do not collide, repetitions of the same object find the same chain.
 
-## Entscheidung
+## Decision
 
-1. **Retry-Policy pro Loop, Default aus.** Spec-Feld `retry` auf Projekt- oder Loop-Ebene. Ein
-   Loop-`retry` ersetzt den Projekt-Block vollständig (kein Feld-Merge); `max: 0` auf Loop-Ebene
-   schaltet eine Projekt-Policy für diesen Loop ab.
+1. **Retry policy per loop, off by default.** Spec field `retry` at project or loop level. A
+   loop `retry` replaces the project block completely (no field merge); `max: 0` at loop level
+   switches off a project policy for this loop.
 
    ```yaml
    retry:
-     max: 3                      # zusätzliche Versuche nach Run 0 → höchstens 4 Runs
-     backoff: [5m, 30m, 2h]      # Wartezeit vor Versuch 1, 2, 3 (letzter Wert wiederholt sich)
+     max: 3                      # additional attempts after run 0 → at most 4 runs
+     backoff: [5m, 30m, 2h]      # waiting time before attempt 1, 2, 3 (last value repeats)
      "on": [interrupted, transient]
-     max_wait: 24h               # Obergrenze für retry_after (siehe unten)
+     max_wait: 24h               # upper bound for retry_after (see below)
    ```
 
-   **Validierung** (Spec-Fehler, wenn nicht anders angegeben):
+   **Validation** (spec error unless stated otherwise):
 
-   | Feld | Regel | fehlt |
+   | Field | Rule | if missing |
    |---|---|---|
-   | `max` | ganze Zahl ≥ 0; `0` = kein Retry | `3` |
-   | `backoff` | nicht-leere Liste von Dauern > 0 (`45s`, `5m`, `2h`, `1d`). Weniger Einträge als `max`: der letzte gilt für alle weiteren. Mehr Einträge als `max`: **Warnung** (wirkungslos). | `[5m, 30m, 2h]` |
-   | `max_wait` | Dauer > 0 (Format wie `backoff`); Obergrenze für die Wartezeit aus `retry_after`, gemessen ab Ende des vorherigen Runs. Gilt für alle Versuche der Kette. | `24h` |
-   | `on` | nicht-leere Teilmenge von `interrupted`, `transient`; Duplikate sind wirkungslos. `environment`, `outcome`, `unknown` werden abgelehnt. | beide |
-   | sonst | unbekannte Schlüssel werden abgelehnt | |
+   | `max` | integer ≥ 0; `0` = no retry | `3` |
+   | `backoff` | non-empty list of durations > 0 (`45s`, `5m`, `2h`, `1d`). Fewer entries than `max`: the last one applies to all further ones. More entries than `max`: **warning** (no effect). | `[5m, 30m, 2h]` |
+   | `max_wait` | duration > 0 (format as `backoff`); upper bound for the waiting time from `retry_after`, measured from the end of the previous run. Applies to all attempts of the chain. | `24h` |
+   | `on` | non-empty subset of `interrupted`, `transient`; duplicates have no effect. `environment`, `outcome`, `unknown` are rejected. | both |
+   | other | unknown keys are rejected | |
 
-   Wartezeit vor Versuch *n*: `backoff[min(n, len(backoff)) − 1]`, gemessen ab Ende des
-   vorherigen Runs. Meldet der gescheiterte Run ein `retry_after` (ADR 0035, z. B. Reset-Zeit
-   eines LLM-Limits), gilt der spätere der beiden Zeitpunkte:
-   `next_attempt_at = max(Ende + Wartezeit n, min(retry_after, Ende + max_wait))`. Ohne
-   `retry`-Block (Run 0, noch keine Kette) gilt für die Kappung nach ADR 0035 der Default `24h`.
-   So verbrauchen Versuche innerhalb
-   eines bekannten Limits kein Budget, und Runs, die am selben Limit gescheitert sind, warten
-   gemeinsam auf den Reset (gleichzeitig starten sie dann nur im Rahmen des Worker-Pools).
+   Waiting time before attempt *n*: `backoff[min(n, len(backoff)) − 1]`, measured from the end of the
+   previous run. If the failed run reports a `retry_after` (ADR 0035, e.g. the reset time
+   of an LLM limit), the later of the two points in time applies:
+   `next_attempt_at = max(end + waiting time n, min(retry_after, end + max_wait))`. Without a
+   `retry` block (run 0, no chain yet) the default `24h` applies to the cap according to ADR 0035.
+   This way attempts within
+   a known limit consume no budget, and runs that failed on the same limit wait
+   together for the reset (they then start simultaneously only within the limits of the worker pool).
 
-   **YAML-Falle:** PyYAML (YAML 1.1) liest den unquotierten Schlüssel `on` als Boolean `True`. Der
-   Parser behandelt `True` als `on`, solange `on` nicht zusätzlich gesetzt ist; Beispiele und
-   Projekt-Specs quoten `"on"`. Parsing und Semantik liegen in genau einem Modul
-   (`src/fabrikant/retry.py`, `RetryPolicy`), das auch der Relay-Entwurf (PR #293) nutzt.
+   **YAML trap:** PyYAML (YAML 1.1) reads the unquoted key `on` as the boolean `True`. The
+   parser treats `True` as `on` as long as `on` is not additionally set; examples and
+   project specs quote `"on"`. Parsing and semantics live in exactly one module
+   (`src/fabrikant/retry.py`, `RetryPolicy`), which the relay design (PR #293) uses as well.
 
-2. **Cron-Loops werden wie alle anderen wiederholt.** Der Retry folgt dem Backoff, nicht dem
-   nächsten Tick; bei einem wöchentlichen Job ginge sonst eine Woche verloren. Damit Retry und Tick
-   nicht doppelt laufen:
+2. **Cron loops are retried like all others.** The retry follows the backoff, not the
+   next tick; otherwise a weekly job would lose a week. So that retry and tick
+   do not run twice:
 
-   - Solange für den Loop eine Kette `pending` ist, wird ein fälliger Cron-Tick **übersprungen**
-     (Log-Eintrag, kein Run); die Kette erledigt dieselbe Arbeit. Ein übersprungener Tick wird
-     nicht nachgeholt.
-   - Validierung gegen das Cron-Intervall (kürzester Abstand zweier Ticks):
-     ein wirksamer `backoff`-Wert ≥ Intervall ist ein **Fehler** (der Tick wäre früher als der
-     Retry); dauert die ganze Kette (Summe der ersten `max` Wartezeiten) länger als das Intervall,
-     ist das eine **Warnung** (Ticks werden übersprungen).
+   - As long as a chain is `pending` for the loop, a due cron tick is **skipped**
+     (log entry, no run); the chain does the same work. A skipped tick is
+     not made up.
+   - Validation against the cron interval (shortest gap between two ticks):
+     an effective `backoff` value ≥ interval is an **error** (the tick would come earlier than the
+     retry); if the whole chain (sum of the first `max` waiting times) takes longer than the interval,
+     that is a **warning** (ticks are skipped).
 
-3. **Retry-Ketten sind eigene Datensätze, keine neuen Run-Status.** Eine Kette hält
-   `(Projekt, Loop, Trigger)`, `state`, `next_attempt_at` und `last_run_id` (Run-Id des letzten
-   Runs der Kette). Mehr nicht: Versuchszahl und Historie stehen an den Runs (`attempt`,
-   `retry_of`, Entscheidung 8) und werden über `last_run_id` → `retry_of` → … abgeleitet. Je
-   Schlüssel gibt es höchstens eine Kette im Zustand `pending` und je Kette höchstens einen
-   laufenden Versuch; beides garantiert der Store (ADR 0034), nicht der Scheduler allein:
+3. **Retry chains are records of their own, not new run statuses.** A chain holds
+   `(project, loop, trigger)`, `state`, `next_attempt_at` and `last_run_id` (run id of the last
+   run of the chain). Nothing more: attempt number and history are stored on the runs (`attempt`,
+   `retry_of`, decision 8) and derived via `last_run_id` → `retry_of` → …. Per
+   key there is at most one chain in state `pending`, and per chain at most one
+   running attempt; both are guaranteed by the store (ADR 0034), not by the scheduler alone:
 
-   - **Eindeutigkeit:** Unique-Key `(project, loop, trigger_key)` auf Ketten mit `state =
-     'pending'` (SQL: partieller Unique-Index; JSON: Prüfung innerhalb derselben Sperre).
-   - **Claim:** Eine Kette trägt zusätzlich `claimed_run_id` (`NULL` = frei). Einen fälligen
-     Versuch startet nur, wer in einer einzigen Transaktion `claimed_run_id` von `NULL` auf die
-     neue Run-Id setzt, bedingt auf `state = 'pending'` und `next_attempt_at <= now` (SQL:
-     `UPDATE … WHERE … RETURNING`; genau eine betroffene Zeile gewinnt). Wer 0 Zeilen trifft,
-     startet nichts.
-   - **Freigabe:** Das Ende des Versuchs setzt `claimed_run_id` zurück und aktualisiert Zustand und
-     `next_attempt_at` in derselben Transaktion. Nach einem Neustart gibt der Reaper (ADR 0035)
-     den Claim eines nicht mehr laufenden Runs frei, bevor der Scheduler fällige Versuche startet.
-   - **JSON-Phase:** Lesen–Prüfen–Schreiben liegt vollständig unter der exklusiven Dateisperre auf
-     `state/retry-chains.json` (prozessübergreifend, `flock`); geschrieben wird atomar (temporäre
-     Datei + `rename`). Claim und Eindeutigkeit sind damit dieselben Operationen wie im SQL-Store
-     und werden von dort unverändert übernommen.
+   - **Uniqueness:** unique key `(project, loop, trigger_key)` on chains with `state =
+     'pending'` (SQL: partial unique index; JSON: check within the same lock).
+   - **Claim:** a chain additionally carries `claimed_run_id` (`NULL` = free). A due
+     attempt is started only by whoever, in a single transaction, sets `claimed_run_id` from `NULL` to the
+     new run id, conditional on `state = 'pending'` and `next_attempt_at <= now` (SQL:
+     `UPDATE … WHERE … RETURNING`; exactly one affected row wins). Whoever hits 0 rows
+     starts nothing.
+   - **Release:** the end of the attempt resets `claimed_run_id` and updates state and
+     `next_attempt_at` in the same transaction. After a restart the reaper (ADR 0035)
+     releases the claim of a run that is no longer running, before the scheduler starts due attempts.
+   - **JSON phase:** read–check–write lies completely under the exclusive file lock on
+     `state/retry-chains.json` (cross-process, `flock`); writing is atomic (temporary
+     file + `rename`). Claim and uniqueness are thus the same operations as in the SQL store
+     and are taken over from there unchanged.
 
-   Beendete Ketten bleiben als Historie, ein späterer Fehlschlag desselben Schlüssels (z. B. nächster Cron-Tick) eröffnet eine
-   neue. Der Zustandsautomat der Runs (ADR 0034) bleibt unverändert.
+   Finished chains remain as history; a later failure of the same key (e.g. the next cron tick) opens a
+   new one. The state machine of the runs (ADR 0034) stays unchanged.
 
-4. **Zustandsautomat der Kette** (`pending → exhausted | resolved | dismissed`, `exhausted →
+4. **State machine of the chain** (`pending → exhausted | resolved | dismissed`, `exhausted →
    pending | resolved | dismissed`):
 
-   | Ereignis | Wirkung |
+   | Event | Effect |
    |---|---|
-   | Run 0 scheitert mit Klasse in `on`, `max > 0` | neue Kette `pending`, `next_attempt_at` für Versuch 1 (Entscheidung 1) |
-   | Versuch *n* scheitert mit Klasse in `on`, *n* < `max` | bleibt `pending`, `next_attempt_at` für Versuch *n*+1 (Entscheidung 1) |
-   | Versuch `max` scheitert, **oder** ein Versuch scheitert mit Klasse außerhalb von `on` | `exhausted` |
-   | ein Run desselben Schlüssels endet `pass` (Versuch, Cron-Tick, manuell) | `resolved` |
-   | ein Versuch endet am Approval-Gate `rejected` | `dismissed` (menschliche Entscheidung) |
-   | Trigger gilt nicht mehr (Issue geschlossen, PR gemergt/geschlossen) | `dismissed` |
-   | UI *verwerfen* (aus `pending` oder `exhausted`) | `dismissed`, `next_attempt_at` gelöscht; ein laufender Versuch läuft zu Ende, plant aber nichts mehr |
-   | UI *jetzt erneut* (nur aus `exhausted`) | startet sofort einen Run mit `attempt = 0`, `retry_of = last_run_id`; Kette wieder `pending` mit vollem Budget |
+   | run 0 fails with a class in `on`, `max > 0` | new chain `pending`, `next_attempt_at` for attempt 1 (decision 1) |
+   | attempt *n* fails with a class in `on`, *n* < `max` | stays `pending`, `next_attempt_at` for attempt *n*+1 (decision 1) |
+   | attempt `max` fails, **or** an attempt fails with a class outside `on` | `exhausted` |
+   | a run of the same key ends `pass` (attempt, cron tick, manual) | `resolved` |
+   | an attempt ends `rejected` at the approval gate | `dismissed` (human decision) |
+   | trigger no longer valid (issue closed, PR merged/closed) | `dismissed` |
+   | UI *dismiss* (from `pending` or `exhausted`) | `dismissed`, `next_attempt_at` deleted; a running attempt runs to the end but schedules nothing anymore |
+   | UI *retry now* (only from `exhausted`) | immediately starts a run with `attempt = 0`, `retry_of = last_run_id`; chain `pending` again with full budget |
 
-   Ein Server-Neustart *während* eines Versuchs ist der Kernfall: Der Reaper beendet den Run als
-   `interrupted` (ADR 0035), das verbraucht den Versuch, und der nächste wird nach Backoff geplant.
-   Ein vom Menschen abgebrochener Run (offene Frage `canceled` in ADR 0035) setzt die Kette auf
-   `dismissed`, sobald es den Status gibt.
+   A server restart *during* an attempt is the core case: the reaper ends the run as
+   `interrupted` (ADR 0035), that consumes the attempt, and the next one is scheduled after backoff.
+   A run aborted by a human (open question `canceled` in ADR 0035) sets the chain to
+   `dismissed` as soon as that status exists.
 
-5. **Der Scheduler startet fällige Versuche**, auch nach einem Neustart (wie
-   `requeue_queued_runs`); überfällige Versuche starten sofort, je Kette genau einer (der Claim aus
-   Entscheidung 3 gelingt für genau einen Starter). Ein Versuch
-   durchläuft alle Gates neu (Approval, Blocker). Bei pausiertem oder deaktiviertem Loop wartet ein
-   fälliger Versuch bis zur Freigabe und verbraucht kein Budget.
+5. **The scheduler starts due attempts**, also after a restart (like
+   `requeue_queued_runs`); overdue attempts start immediately, exactly one per chain (the claim from
+   decision 3 succeeds for exactly one starter). An attempt
+   goes through all gates again (approval, blocker). With a paused or disabled loop, a
+   due attempt waits until it is released and consumes no budget.
 
-6. **Ablage und Alerts.**
-   - `pending`: kein `run_failed`-Alert für Runs der Kette. Sichtbar am Run (Liste, Modal:
-     „Versuch *n*/`max`, nächster um …“) mit Aktion *verwerfen*.
-   - `exhausted`: genau ein Event `run_exhausted` über die Alert-Kanäle (Dedup nach ADR 0025) mit
-     Klasse und Fehler des letzten Runs; `environment` wird hervorgehoben (ADR 0035). Eintrag in der
-     UI-Liste „Abgelegt“ (analog Freigaben) mit Klasse, letztem Fehler, Versuchszahl und den
-     Aktionen *jetzt erneut* und *verwerfen*.
-   - `dismissed` und `resolved`: kein Alert. *Verwerfen* ist eine bewusste Quittung in der UI, in
-     der der letzte Fehler sichtbar war; es geht also kein Alert still verloren.
-   - Fehlschläge ohne Kette (Loop ohne `retry`, Klasse nicht in `on` bei Run 0) alarmieren wie
-     bisher mit `run_failed`.
+6. **Shelf and alerts.**
+   - `pending`: no `run_failed` alert for runs of the chain. Visible on the run (list, modal:
+     "attempt *n*/`max`, next at …") with the action *dismiss*.
+   - `exhausted`: exactly one event `run_exhausted` via the alert channels (dedup per ADR 0025) with
+     class and error of the last run; `environment` is highlighted (ADR 0035). Entry in the
+     UI list "Shelved" (analogous to approvals) with class, last error, number of attempts and the
+     actions *retry now* and *dismiss*.
+   - `dismissed` and `resolved`: no alert. *Dismiss* is a deliberate acknowledgement in the UI, in
+     which the last error was visible; so no alert is lost silently.
+   - Failures without a chain (loop without `retry`, class not in `on` at run 0) alert as
+     before with `run_failed`.
 
-7. **ADR 0014 bleibt im Kern gültig:** `reconcile` startet keinen zweiten Run für einen Trigger,
-   der schon einen hatte. Wiederholt wird ausschließlich über die Retry-Policy, begrenzt durch
-   `max`. Es entfällt nur die Aussage „Retry bleibt manuell“.
+7. **ADR 0014 stays valid at its core:** `reconcile` starts no second run for a trigger
+   that already had one. Repetition happens exclusively through the retry policy, limited by
+   `max`. Only the statement "retry stays manual" no longer applies.
 
-8. **Persistenz und Reihenfolge.** #290 erweitert das Run-Modell (ADR 0034) um die optionalen
-   Felder `retry_of` (Run-Id des vorherigen Runs der Kette) und `attempt` (0 = Run 0 bzw.
-   *jetzt erneut*); Altbestand liest sich als `None`/`0`. Ketten liegen bis zum SQL-Store (#277)
-   als JSON unter `state/` (Dateisperre wie die übrigen `state/`-Dateien). Landet #277 zuerst,
-   kommen Felder und Ketten-Tabelle per Migration hinein, sonst gleich ins Schema; der Import
-   (ADR 0034, Schritt 4) übernimmt die JSON-Ketten.
+8. **Persistence and order.** #290 extends the run model (ADR 0034) with the optional
+   fields `retry_of` (run id of the previous run of the chain) and `attempt` (0 = run 0 or
+   *retry now*); existing data reads as `None`/`0`. Until the SQL store (#277), chains are stored
+   as JSON under `state/` (file lock like the other `state/` files). If #277 lands first,
+   fields and chain table are added by migration, otherwise directly into the schema; the import
+   (ADR 0034, step 4) takes over the JSON chains.
 
-9. **Voraussetzung:** #258 (Reconcile dedupliziert eingereihte und pausierte Runs). Retry reiht
-   Runs ein und würde die dort beschriebene Doppel-Run-Lücke sonst verschärfen.
+9. **Precondition:** #258 (reconcile deduplicates queued and paused runs). Retry queues
+   runs and would otherwise aggravate the double-run gap described there.
 
-## Begründung
+## Rationale
 
-- **Begrenzt und gezielt:** Nur Klassen, bei denen ein Wiederholen plausibel etwas ändert, und
-  höchstens `max` zusätzliche Runs je Kette. Ein Versuch mit anderer Klasse beendet die Kette
-  sofort. Die Endlosschleife aus ADR 0014 ist damit ausgeschlossen.
-- **Opt-in pro Loop:** Nicht jeder Loop ist idempotent. Ein abgebrochener `develop`-Run kann einen
-  Branch oder PR hinterlassen haben; der Loop muss das vertragen, bevor er `retry` bekommt.
-- **Ketten statt Run-Status:** Retry ist eine Eigenschaft des Auftrags, nicht eines Runs. Das hält
-  den Zustandsautomaten aus ADR 0034 klein. Die Kette speichert nur, was nicht aus den Runs
-  ableitbar ist.
-- **Cron ohne Sonderfall:** Ein Regelwerk für alle Trigger; die Intervall-Validierung fängt die
-  Fälle ab, in denen Retry und Tick kollidieren würden.
-- **Nichts fällt still heraus:** Was nicht heilt, landet sichtbar in einer Liste mit Aktion.
+- **Bounded and targeted:** only classes where repeating plausibly changes something, and
+  at most `max` additional runs per chain. An attempt with a different class ends the chain
+  immediately. The endless loop from ADR 0014 is thus ruled out.
+- **Opt-in per loop:** not every loop is idempotent. An aborted `develop` run may have
+  left behind a branch or PR; the loop has to tolerate that before it gets `retry`.
+- **Chains instead of run statuses:** retry is a property of the job, not of a run. That keeps
+  the state machine from ADR 0034 small. The chain stores only what cannot be derived from the
+  runs.
+- **Cron without a special case:** one set of rules for all triggers; the interval validation catches the
+  cases in which retry and tick would collide.
+- **Nothing drops out silently:** whatever does not heal ends up visibly in a list with an action.
 
-## Abgelehnte Alternativen
+## Rejected alternatives
 
-- **Retry ohne Klassifikation:** wiederholt deterministische Fehler n-mal und verzögert den Alert
-  um n × Backoff.
-- **Run-Status `retrying`/`exhausted`:** vermischt Auftrag und Ausführung, vergrößert den
-  Zustandsautomaten ohne Not.
-- **Retry über `reconcile`** (gescheiterte Runs nicht als erledigt zählen): kein Backoff, kein
-  Limit, keine Ablage; genau die Endlosschleife aus ADR 0014.
-- **Bei Cron ist der nächste Tick der Retry:** bei langen Intervallen (wöchentlich) geht ein
-  ganzer Lauf verloren, gerade bei `transient`-Fehlern, die nach Minuten heilen.
-- **Liste der Run-Ids in der Kette:** redundant zu `retry_of`/`attempt` an den Runs; zwei Quellen,
-  die auseinanderlaufen können.
-- **Auf #19 warten (Postgres-Queue mit DLQ):** Plattform-Umbau in Phase 2, der Verlust passiert
-  jetzt. Die Ketten lassen sich später in Store bzw. Queue übernehmen.
+- **Retry without classification:** repeats deterministic errors n times and delays the alert
+  by n × backoff.
+- **Run status `retrying`/`exhausted`:** mixes job and execution, enlarges the
+  state machine without need.
+- **Retry via `reconcile`** (do not count failed runs as done): no backoff, no
+  limit, no shelf; exactly the endless loop from ADR 0014.
+- **For cron, the next tick is the retry:** with long intervals (weekly) a
+  whole run is lost, especially with `transient` errors that heal after minutes.
+- **List of run ids in the chain:** redundant to `retry_of`/`attempt` on the runs; two sources
+  that can diverge.
+- **Wait for #19 (Postgres queue with DLQ):** platform rebuild in phase 2, while the loss happens
+  now. The chains can later be taken over into the store or queue.
 
-## Konsequenzen
+## Consequences
 
-- (+) Abgebrochene und transient gescheiterte Trigger heilen sich selbst, auch über Neustarts.
-- (+) Erschöpfte Aufträge sind sichtbar und mit einem Klick wieder anstoßbar.
-- (−) Loops mit `retry` müssen idempotent sein (Branch/PR schon vorhanden, Kommentar schon
-  gepostet). `develop` bekommt `retry` erst, wenn das geklärt ist.
-- (−) Loops mit Approval-Gate stellen je Versuch eine neue Freigabe-Anfrage (bis zu `max` + 1 für
-  denselben Trigger). Für solche Loops `max` klein halten.
-- (−) Cron-Ticks entfallen, solange eine Kette läuft.
-- (−) Ein weiterer persistenter Zustand (Ketten) neben den Runs; wandert mit #277 in den Run-Store.
-
+- (+) Aborted and transiently failed triggers heal themselves, also across restarts.
+- (+) Exhausted jobs are visible and can be kicked off again with one click.
+- (−) Loops with `retry` must be idempotent (branch/PR already exists, comment already
+  posted). `develop` only gets `retry` once that is clarified.
+- (−) Loops with an approval gate make a new approval request per attempt (up to `max` + 1 for
+  the same trigger). Keep `max` small for such loops.
+- (−) Cron ticks are dropped while a chain is running.
+- (−) One more persistent state (chains) besides the runs; moves into the run store with #277.

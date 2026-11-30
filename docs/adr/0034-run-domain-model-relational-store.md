@@ -31,7 +31,7 @@ stateDiagram-v2
         needs_approval --> rejected: rejected
         running --> pass
         running --> fail
-        running --> error
+        running --> error: reaper
         needs_approval --> error: reaper
     }
     state "Approval" as approval {

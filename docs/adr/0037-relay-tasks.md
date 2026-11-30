@@ -1,345 +1,346 @@
-# ADR 0037: Relay-Tasks — langlaufende Aufgaben als Kette kurzer Agent-Sessions
+# ADR 0037: Relay tasks — long-running tasks as a chain of short agent sessions
 
-**Status:** Draft (2026-10-21; überarbeitet 2026-10-27: Verweise auf ADR 0035/0036 umgestellt,
-`retry` um `max_wait`/`retry_after` ergänzt, Exit-Code-Klassen der Relay-Steps, Label-Pflicht bei der
-Autorisierung, `bot_login`-Prüfung, Audit schreibt nur den Report; 2026-11-03 Nachtrag: Archiv des
-Audit-Trails, Trail aus dem PR entfernen)
-**Umsetzung:** `src/fabrikant/relay/`, `prompts/relay/`
-**Baut auf:** ADR 0008 (untrusted Input in Shell-Steps), ADR 0010 (Dual-Identity), ADR 0020
-(worktree-freie Loops), ADR 0028 (Worktree pro Run).
-**Verwendet:** ADR 0035 (Fehlerklassifikation) und ADR 0036 (Run-Retry). Relay übernimmt deren
-Fehlerklassen und die `retry`-Semantik (`max`, `backoff`, `on`, `max_wait`); nur der Zustand der
-Wiederholung liegt am Task statt in einer eigenen Kette.
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Draft (2026-10-21; revised 2026-10-27: references switched to ADR 0035/0036,
+`retry` extended by `max_wait`/`retry_after`, exit code classes of the relay steps, label requirement for
+authorization, `bot_login` check, audit writes only the report; 2026-11-03 addendum: archive of the
+audit trail, removing the trail from the PR)
+**Implementation:** `src/fabrikant/relay/`, `prompts/relay/`
+**Builds on:** ADR 0008 (untrusted input in shell steps), ADR 0010 (dual identity), ADR 0020
+(worktree-free loops), ADR 0028 (worktree per run).
+**Uses:** ADR 0035 (failure classification) and ADR 0036 (run retry). Relay takes over their
+failure classes and the `retry` semantics (`max`, `backoff`, `on`, `max_wait`); only the retry
+state lives on the task instead of in a chain of its own.
 
-Manche Aufgaben passen nicht in einen Run: ein historischer Datenimport, eine Migration, eine
-Analyse über Stunden oder Tage. Ein Run dauert höchstens `FABRIKANT_STALE_HOURS` (lokal 1 h). Ein
-Server-Neustart bricht laufende Runs ab, und ein langer Run belegt den einzigen Worker. Solche
-Aufgaben sind außerdem selten Code mit PR: oft entstehen nur Ad-hoc-Skripte, SQL und Daten in einem
-Zielsystem. Ein klassisches Code-Review greift dann nicht.
+## Context
 
-Gebraucht wird ein **projektneutrales Werkzeug**: Eine Aufgabe wird beschrieben und läuft in vielen
-kurzen Sessions, die zu verschiedenen Zeiten starten. Der Fortschritt ist für das Team sichtbar, und
-der Erfolg wird unabhängig geprüft.
+Some tasks do not fit into one run: a historical data import, a migration, an
+analysis taking hours or days. A run lasts at most `FABRIKANT_STALE_HOURS` (locally 1 h). A
+server restart aborts running runs, and a long run occupies the only worker. Such
+tasks are also rarely code with a PR: often only ad-hoc scripts, SQL and data in a
+target system result. A classic code review then does not apply.
 
-## Übersicht
+What is needed is a **project-neutral tool**: a task is described and runs in many
+short sessions that start at different times. Progress is visible to the team, and
+success is checked independently.
 
-Der Dispatcher startet fällige Sessions deterministisch; jede Session läuft als
-kurzer Run (checkout → Agent → checkin → publish). Bei `done` prüft ein
-unabhängiges, blindes Audit den Erfolg.
+## Overview
+
+The dispatcher starts due sessions deterministically; every session runs as a
+short run (checkout → agent → checkin → publish). On `done` an
+independent, blind audit checks the success.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant D as Dispatcher (relay-dispatch, cron)
-    participant S as Session-Run (relay-session)
-    participant A as Agent (Builder-Identität)
+    participant S as Session run (relay-session)
+    participant A as Agent (builder identity)
     participant B as Branch fabrikant/relay/N
-    participant AU as Audit (relay-audit, Reviewer-Identität)
-    participant H as Mensch
+    participant AU as Audit (relay-audit, reviewer identity)
+    participant H as Human
 
-    D->>D: fälligen Task wählen (max. ein Relay-Run pro Projekt)
-    D->>S: Run starten (POST /api/runs)
-    S->>B: checkout: Freigabe prüfen, Handoff fortsetzen
-    S->>A: Agent arbeitet in kleinen Einheiten
-    A-->>S: Handoff nach jeder Einheit aktualisiert
-    S->>B: checkin: Verify, Stillstand-/Scope-Prüfung
-    S->>B: publish: Relay-Verzeichnis committen, pushen, Status-Kommentar
-    opt Task ist done
-        AU->>AU: Phase 1 blind: Invarianten mit eigenen Queries prüfen
-        AU->>B: Phase 2: Skripte/Logs gegen eigene Messungen prüfen
-        AU->>B: audit-publish: nur AUDIT.md + audit/
-        AU-->>H: Verdikt (beratend): pass → relay: audited, fail → blocked
-        H->>H: Mensch zeichnet ab
+    D->>D: pick due task (max. one relay run per project)
+    D->>S: start run (POST /api/runs)
+    S->>B: checkout: check authorization, continue handoff
+    S->>A: agent works in small units
+    A-->>S: handoff updated after every unit
+    S->>B: checkin: verify, stall/scope check
+    S->>B: publish: commit relay directory, push, status comment
+    opt task is done
+        AU->>AU: phase 1 blind: check invariants with own queries
+        AU->>B: phase 2: check scripts/logs against own measurements
+        AU->>B: audit-publish: only AUDIT.md + audit/
+        AU-->>H: verdict (advisory): pass → relay: audited, fail → blocked
+        H->>H: human signs off
     end
 ```
 
-## Entscheidung
+## Decision
 
-1. **Issue = Auftrag, Branch = Zustand.** Ein Issue mit Opt-in-Label (Default `fabrikant-relay`) ist
-   der *Brief*. Pflichtabschnitte sind `## Goal`, `## Session` (wie eine Session arbeitet) und
-   `## Verify` (Invarianten, optional mit ```` ```verify ````-Kommando). Optional:
-   `## Audit access` (read-only Zugang für den Prüfer) und `## Settings` (`max_sessions`,
-   `session_minutes`, `scope`). Der Zustand liegt auf dem Branch `fabrikant/relay/<N>` in
+1. **Issue = job, branch = state.** An issue with an opt-in label (default `fabrikant-relay`) is
+   the *brief*. Mandatory sections are `## Goal`, `## Session` (how a session works) and
+   `## Verify` (invariants, optionally with a ```` ```verify ```` command). Optional:
+   `## Audit access` (read-only access for the auditor) and `## Settings` (`max_sessions`,
+   `session_minutes`, `scope`). The state lives on the branch `fabrikant/relay/<N>` in
    `.fabrikant/relay/<N>/`:
-   - `HANDOFF.md`: YAML-Front-Matter (`status: active|blocked|done`, `session`, `progress`,
+   - `HANDOFF.md`: YAML front matter (`status: active|blocked|done`, `session`, `progress`,
      `not_before`, …) plus Markdown (`## State`, `## Next`, `## Audit facts`, `## Log`)
-   - `scripts/`: jedes ausgeführte Skript und SQL
-   - `sessions/s<k>.md`: was Session k ausgeführt hat
-   - `AUDIT.md`, `audit/`: Audit-Report und Blind-Queries
+   - `scripts/`: every executed script and SQL
+   - `sessions/s<k>.md`: what session k executed
+   - `AUDIT.md`, `audit/`: audit report and blind queries
 
-   Pushes gehen nur auf diesen Branch, nie auf geschützte Branches.
+   Pushes go only to this branch, never to protected branches.
 
-2. **Feature statt Projekt-Loops.** Ein Projekt schaltet Relay mit einem `relay:`-Block frei.
-   `specs.load_spec` erzeugt daraus die Loops `relay-dispatch`, `relay-session` und `relay-audit`
-   (Namen reserviert); die Prompts sind generisch. Projektwissen kommt aus Brief und Repo,
-   Projekt-Konfiguration aus dem Block:
+2. **A feature instead of project loops.** A project enables relay with a `relay:` block.
+   `specs.load_spec` generates the loops `relay-dispatch`, `relay-session` and `relay-audit` from it
+   (names reserved); the prompts are generic. Project knowledge comes from brief and repo,
+   project configuration from the block:
 
    ```yaml
    relay:
-     allowed: [alice]              # Pflicht: wer Briefs freigeben darf
-     forbid: [infrastructure/**]   # nie committen
-     builder: {model: …}           # Sessions (Identität dev)
-     reviewer: {model: …}          # Audit (Identität reviewer)
-     bot_login: my-builder-app     # Pflicht: Status-Kommentar nur von dieser Identität vertrauen; Commit-Autor
+     allowed: [alice]              # required: who may authorize briefs
+     forbid: [infrastructure/**]   # never commit
+     builder: {model: …}           # sessions (identity dev)
+     reviewer: {model: …}          # audit (identity reviewer)
+     bot_login: my-builder-app     # required: trust the status comment only from this identity; commit author
    ```
 
-3. **Dispatcher ohne Agent.** `relay-dispatch` (cron, worktree-frei) prüft alle offenen
-   Relay-Issues deterministisch und startet höchstens **einen** Run pro Projekt über
-   `POST /api/runs` (`vars.issue_number`, `note: relay #N sK`). Gewählt wird der fällige Task,
-   der am längsten wartet. Ist nichts fällig, entstehen keine Agent-Kosten. `not_before` im Handoff
-   verschiebt die nächste Session (Rate-Limits, abgelaufene Credentials, externe Jobs).
-   Die „ein Run pro Projekt“-Prüfung scannt die **komplette** Run-Historie des Projekts auf
-   aktive Relay-Runs (nicht nur die neuesten N — ein Fenster würde bei vielen Runs anderer
-   Loops einen laufenden Relay-Run übersehen und einen zweiten starten).
+3. **Dispatcher without an agent.** `relay-dispatch` (cron, worktree-free) checks all open
+   relay issues deterministically and starts at most **one** run per project via
+   `POST /api/runs` (`vars.issue_number`, `note: relay #N sK`). The due task that has been
+   waiting longest is chosen. If nothing is due, no agent costs arise. `not_before` in the handoff
+   postpones the next session (rate limits, expired credentials, external jobs).
+   The "one run per project" check scans the project's **complete** run history for
+   active relay runs (not just the newest N — a window would, with many runs of other
+   loops, miss a running relay run and start a second one).
 
-4. **Session = checkout → Agent → checkin → publish.**
-   - `checkout` prüft die Freigabe erneut, schreibt den Handoff fort und legt `.fabrikant-session/`
-     an (git-ignoriert): Brief, Deadlines, Scope.
-   - Der Agent (`gate: false`) arbeitet in kleinen Einheiten, protokolliert alles und aktualisiert
-     den Handoff nach jeder Einheit; ein Kill verliert höchstens eine Einheit.
-   - `checkin` repariert den Handoff, setzt Harness-Felder zurück, führt das Verify-Kommando aus
-     (bei ungültigem Handoff entfällt es — der Task ist ohnehin sofort `blocked`), erkennt
-     Stillstand (2 Sessions ohne Änderung der Evidenz → `blocked`) und Änderungen außerhalb
-     des Scopes; letztere werden **verworfen** (tracked → HEAD, untracked → gelöscht), damit
-     nach dem Entblocken nicht dieselben Pfade erneut blockieren.
-   - `publish` committet nur Relay-Verzeichnis und `scope` (Autor und Committer = Bot aus
-     `bot_login`), pusht als Builder, spiegelt den Status als Label
-     (`relay: blocked`, `relay: done`) und aktualisiert **den einen Status-Kommentar**. Bei `done`
-     zeigt er den `## Result`-Abschnitt des Handoffs, nach dem Audit dessen Zusammenfassung
-     (`## Audit`, nur von `audit-publish` geschrieben; der Check-in setzt Agent-Änderungen daran
-     zurück). Ein eigener Ergebnis-Kommentar entfällt.
+4. **Session = checkout → agent → checkin → publish.**
+   - `checkout` checks the authorization again, continues the handoff and creates `.fabrikant-session/`
+     (git-ignored): brief, deadlines, scope.
+   - The agent (`gate: false`) works in small units, logs everything and updates
+     the handoff after every unit; a kill loses at most one unit.
+   - `checkin` repairs the handoff, resets harness fields, runs the verify command
+     (it is skipped if the handoff is invalid — the task is `blocked` immediately anyway), detects
+     stalls (2 sessions without a change of the evidence → `blocked`) and changes outside
+     the scope; the latter are **discarded** (tracked → HEAD, untracked → deleted), so that
+     after unblocking the same paths do not block again.
+   - `publish` commits only the relay directory and `scope` (author and committer = bot from
+     `bot_login`), pushes as builder, mirrors the status as a label
+     (`relay: blocked`, `relay: done`) and updates **the one status comment**. On `done`
+     it shows the `## Result` section of the handoff, after the audit its summary
+     (`## Audit`, written only by `audit-publish`; checkin reverts agent changes to
+     it). A separate result comment is not needed.
 
-   Ein Mensch entblockt, indem er das Label entfernt; das ist auch die Freigabe von Checkpoints.
+   A human unblocks by removing the label; this is also the approval of checkpoints.
 
-   Legt `publish` den Status-Kommentar neu an, prüft es dessen Autor gegen `bot_login`. Weicht er
-   ab (falsch konfiguriert), wird der Kommentar gelöscht und der Step scheitert mit `environment`;
-   sonst fände der Dispatcher den Kommentar nie wieder, legte jeden Tick einen neuen an und verlöre
-   den Zustand (`failures_seen`, `verify_pending`).
+   If `publish` creates the status comment anew, it checks its author against `bot_login`. If it
+   differs (misconfigured), the comment is deleted and the step fails with `environment`;
+   otherwise the dispatcher would never find the comment again, would create a new one on every tick and would lose
+   the state (`failures_seen`, `verify_pending`).
 
-5. **Fixierte Invarianten.** Die erste Session pinnt den Hash von `## Verify`. Ändert sich der
-   Abschnitt, blockiert der Task. Entfernt ein Mensch danach das Label, wird die neue Fassung
-   übernommen. Weder Agent noch nachträgliche Edits verschieben so unbemerkt das Ziel.
+5. **Fixed invariants.** The first session pins the hash of `## Verify`. If the
+   section changes, the task blocks. If a human then removes the label, the new version is
+   adopted. Neither the agent nor later edits can thus move the goal unnoticed.
 
-6. **Unabhängiges Audit bei `done`.**
-   - `relay-audit` läuft mit der Reviewer-Identität und einem anderen Modell.
-   - **Phase 1, blind:** Alle Branch-Dateien sind ausgeblendet. Der Prüfer prüft jede Invariante
-     mit eigenen Queries (Counts, Anti-Joins, Chunk-Checksummen, selbst gezogene Stichprobe) und nur
-     mit dem read-only Zugang aus `## Audit access`.
-   - **Phase 2:** Die Skripte und Logs des Workers werden gegen die eigenen Messungen geprüft.
-   - Der Prüfer schreibt nur den Report: `audit-publish` setzt den Handoff auf den Stand aus
-     `audit-prepare` zurück und verwirft alle Änderungen außer `AUDIT.md` und `audit/`.
-   - Report `AUDIT.md` mit Verdikt-Marker. `pass` setzt `relay: audited`; `fail` oder ein fehlender
-     Report setzt den Task zurück auf `blocked`.
-   - Das Verdikt ist beratend; ein Mensch zeichnet ab, etwa per Stichprobe im Zielsystem oder als
-     PR, falls Code entstand.
+6. **Independent audit on `done`.**
+   - `relay-audit` runs with the reviewer identity and a different model.
+   - **Phase 1, blind:** all branch files are hidden. The auditor checks every invariant
+     with its own queries (counts, anti-joins, chunk checksums, a sample it draws itself) and only
+     with the read-only access from `## Audit access`.
+   - **Phase 2:** the worker's scripts and logs are checked against the auditor's own measurements.
+   - The auditor writes only the report: `audit-publish` resets the handoff to the state from
+     `audit-prepare` and discards all changes except `AUDIT.md` and `audit/`.
+   - Report `AUDIT.md` with a verdict marker. `pass` sets `relay: audited`; `fail` or a missing
+     report sets the task back to `blocked`.
+   - The verdict is advisory; a human signs off, for instance by spot check in the target system or as a
+     PR if code was produced.
 
-7. **Autorisierung des Briefs.** Ein Brief ist eine Anweisung an einen Agent mit Shell auf dem
-   Host. Dispatcher und `checkout` führen ihn nur aus, wenn **das Opt-in-Label gesetzt ist**, **von
-   einem `allowed`-Login gesetzt wurde** und die **aktuelle Body-Fassung von einem `allowed`-Login
-   stammt**. Ein entferntes Label hält den Task an, auch für einen von Hand gestarteten Run. Ein Edit durch andere gilt erst, wenn das Label danach erneut gesetzt wird. Den
-   Status-Kommentar liest der Dispatcher nur von der Builder-Identität.
+7. **Authorization of the brief.** A brief is an instruction to an agent with a shell on the
+   host. Dispatcher and `checkout` only execute it if **the opt-in label is set**, **was set by
+   an `allowed` login** and the **current body version comes from an `allowed` login**.
+   A removed label stops the task, also for a run started by hand. An edit by others only takes effect once the label is set again afterwards. The dispatcher
+   reads the status comment only from the builder identity.
 
-8. **Wiederholung nach dem Run-Retry (ADR 0036).** `relay.retry` hat dieselbe Form und
-   Bedeutung wie `retry` in ADR 0036 (geteiltes Modul `src/fabrikant/retry.py`), Default aus:
+8. **Repetition following run retry (ADR 0036).** `relay.retry` has the same form and
+   meaning as `retry` in ADR 0036 (shared module `src/fabrikant/retry.py`), off by default:
 
    ```yaml
    retry:
-     max: 3                    # zusätzliche Versuche nach dem gescheiterten Run (höchstens 4 Runs)
-     backoff: [5m, 30m, 2h]    # Wartezeit vor Versuch 1..n, der letzte Wert wiederholt sich
+     max: 3                    # additional attempts after the failed run (at most 4 runs)
+     backoff: [5m, 30m, 2h]    # waiting time before attempt 1..n, the last value repeats
      "on": [interrupted, transient]
-     max_wait: 24h             # Obergrenze für ein gemeldetes retry_after
+     max_wait: 24h             # upper bound for a reported retry_after
    ```
 
-   - **Fehlschlag** = ein Relay-Run, dessen `publish`/`audit-publish` nicht durchlief (nichts auf
-     dem Branch). Ein Agent-Timeout mit erfolgreichem `publish` ist normaler Betrieb; Stillstand
-     erkennt der Check-in.
-   - **Klasse** = `failure_kind` des Runs (ADR 0035). Nur Klassen aus `on` werden wiederholt.
-     `unknown`, `environment`, `outcome` und Runs ohne Klasse (Altbestand) blockieren sofort.
-     Das folgt ADR 0035: `unknown` heißt „nicht automatisch behandeln“.
-   - **Die Relay-Steps klassifizieren an der Quelle** über den Exit-Code (ADR 0035): 75
-     (`EX_TEMPFAIL`) = `transient` (Netz, GitHub-5xx, Rate-Limit), 78 (`EX_CONFIG`) = `environment`
-     (401/403, falsches `bot_login`), sonst 1 = `unknown`.
-   - **Backoff ist unabhängig vom Dispatcher-Takt.** Der Dispatcher prüft nur, ob
-     `next_attempt_at` erreicht ist: `Ende des letzten Fehlschlags + backoff[n]`, nach hinten
-     verschoben durch ein gemeldetes `retry_after` (höchstens `Ende + max_wait`, ADR 0036). Ohne
-     Endzeit blockiert der Task (fail closed). Der Takt bestimmt die Auflösung, nicht den Abstand.
-   - **Zustand ohne eigene Kette:** Die Versuche ergeben sich aus der Run-Historie (gescheiterte
-     Runs des Tasks seit dem letzten Erfolg). Der Status-Kommentar speichert nur die Run-Id des
-     letzten quittierten Fehlschlags.
-   - Nach `max` Wiederholungen: `blocked`. Das Entblocken quittiert alle bisherigen Fehlschläge,
-     die Zählung beginnt neu.
+   - **Failure** = a relay run whose `publish`/`audit-publish` did not complete (nothing on
+     the branch). An agent timeout with a successful `publish` is normal operation; stalls
+     are detected by checkin.
+   - **Class** = `failure_kind` of the run (ADR 0035). Only classes from `on` are repeated.
+     `unknown`, `environment`, `outcome` and runs without a class (existing data) block immediately.
+     This follows ADR 0035: `unknown` means "do not handle automatically".
+   - **The relay steps classify at the source** via the exit code (ADR 0035): 75
+     (`EX_TEMPFAIL`) = `transient` (network, GitHub 5xx, rate limit), 78 (`EX_CONFIG`) = `environment`
+     (401/403, wrong `bot_login`), otherwise 1 = `unknown`.
+   - **Backoff is independent of the dispatcher cadence.** The dispatcher only checks whether
+     `next_attempt_at` has been reached: `end of the last failure + backoff[n]`, moved
+     later by a reported `retry_after` (at most `end + max_wait`, ADR 0036). Without an
+     end time the task blocks (fail closed). The cadence determines the resolution, not the interval.
+   - **State without a chain of its own:** the attempts follow from the run history (failed
+     runs of the task since the last success). The status comment only stores the run id of the
+     last acknowledged failure.
+   - After `max` repetitions: `blocked`. Unblocking acknowledges all failures so far,
+     and counting starts anew.
 
-9. **Historie in drei Schichten, ohne Doppelung:**
+9. **History in three layers, without duplication:**
 
-   | Schicht | Inhalt |
+   | Layer | Content |
    |---|---|
-   | Status-Kommentar | aktueller Stand (in-place editiert) |
-   | Branch | dauerhafte Geschichte, für das Team sichtbar |
-   | Run-Historie | Betrieb: Dauer, Timeouts, Logs; durchsuchbar über `relay #N` in Notiz und Step-Summary |
+   | Status comment | current state (edited in place) |
+   | Branch | permanent history, visible to the team |
+   | Run history | operations: duration, timeouts, logs; searchable via `relay #N` in note and step summary |
 
-## Begründung
+## Rationale
 
-- **Kurze Sessions statt langer Runs:** passen zu Dead-Man's-Switch, Neustarts und einem
-  einzelnen Worker. Ein Abbruch kostet höchstens eine Einheit.
-- **Branch statt lokalem State:** für das Team sichtbar und überlebt den Rechner. Ein Mensch kann
-  den Branch auschecken, lokal (z. B. Claude Code) eine Session nach demselben Protokoll fahren und
-  zurückgeben.
-- **Deterministische Harness, Agent nur für die Arbeit:** Freigabe, Stillstand, Scope, Pins und
-  Fehlerbremse entscheidet Code, nicht das Modell. Der Agent liefert Behauptungen, die Harness
-  Evidenz.
-- **Blindes Audit:** Zwei unabhängig geschriebene Prüfungen, die übereinstimmen, sind Evidenz. Wer
-  zuerst den Worker-Code liest, übernimmt dessen Fehler.
+- **Short sessions instead of long runs:** they fit the dead man's switch, restarts and a
+  single worker. An abort costs at most one unit.
+- **Branch instead of local state:** visible to the team and survives the machine. A human can
+  check out the branch, run a session locally (e.g. with Claude Code) following the same protocol and
+  hand it back.
+- **Deterministic harness, agent only for the work:** code, not the model, decides about authorization, stalls, scope, pins and
+  the failure brake. The agent supplies claims, the harness
+  evidence.
+- **Blind audit:** two independently written checks that agree are evidence. Whoever
+  reads the worker's code first adopts its mistakes.
 
-## Abgelehnte Alternativen
+## Rejected alternatives
 
-- **Ein langer Run mit hohem Timeout:** scheitert an `FABRIKANT_STALE_HOURS` und Neustarts und
-  blockiert den Worker.
-- **Handoff lokal im fabrikant-State:** unsichtbar für das Team, verloren mit dem Rechner.
-- **Cron direkt auf `relay-session`:** startet jede Viertelstunde einen Agent, auch ohne fällige
-  Aufgabe; Agent-Steps lassen sich nicht bedingt überspringen.
-- **Ein Kommentar pro Session:** zu laut. Die Geschichte gehört auf den Branch, der Kommentar zeigt
-  den Stand.
-- **Audit durch Lesen der Worker-Skripte allein:** prüft Plausibilität, nicht das Ergebnis.
-- **Eigene Retry-Kette (Datensatz) wie in ADR 0036:** Der Auftrag ist der Task, nicht der Run.
-  Versuche lassen sich aus der Run-Historie ableiten; eine zweite Quelle wäre redundant. Die
-  Semantik (`max`, `backoff`, `on`) ist trotzdem dieselbe.
-- **Nächster Dispatcher-Tick als Retry:** wiederholt ohne Backoff und ohne Bezug zur
-  Fehlerklasse; widerspricht ADR 0035 (`unknown` nicht automatisch behandeln).
+- **One long run with a high timeout:** fails on `FABRIKANT_STALE_HOURS` and restarts and
+  blocks the worker.
+- **Handoff locally in the fabrikant state:** invisible to the team, lost with the machine.
+- **Cron directly on `relay-session`:** starts an agent every quarter hour, even without a due
+  task; agent steps cannot be skipped conditionally.
+- **One comment per session:** too noisy. The history belongs on the branch, the comment shows
+  the current state.
+- **Audit by reading the worker scripts alone:** checks plausibility, not the result.
+- **A retry chain of its own (record) as in ADR 0036:** the job is the task, not the run.
+  Attempts can be derived from the run history; a second source would be redundant. The
+  semantics (`max`, `backoff`, `on`) are the same nonetheless.
+- **The next dispatcher tick as retry:** repeats without backoff and without regard to the
+  failure class; contradicts ADR 0035 (do not handle `unknown` automatically).
 
-## Konsequenzen
+## Consequences
 
-- (+) Neues Werkzeug für jedes Projekt: ein `relay:`-Block genügt.
-- (+) Erfolg wird an fixierten Invarianten und unabhängig geprüft; Ad-hoc-Arbeit bleibt
-  nachvollziehbar.
-- (−) Sicherheit hängt an der Allowlist und an `bot_login`. Der Agent läuft weiterhin ohne Sandbox
-  als OS-User (ADR 0010 Vorbedingung); Harness-Prüfungen schützen vor Drift, nicht vor einem
-  böswilligen Agent.
-- (−) Read-only Zugang für den Prüfer muss das Projekt bereitstellen; fabrikant kann ihn nicht
-  erzwingen. Ohne ihn bricht das Audit ab und meldet das.
-- (−) Ein Relay-Run pro Projekt gleichzeitig; mehrere Tasks laufen reihum.
-- Session-Länge (`max_session_minutes`) plus Audit-Timeouts müssen unter `FABRIKANT_STALE_HOURS`
-  bleiben.
+- (+) A new tool for every project: a `relay:` block is enough.
+- (+) Success is checked against fixed invariants and independently; ad-hoc work stays
+  traceable.
+- (−) Security depends on the allowlist and on `bot_login`. The agent still runs without a sandbox
+  as the OS user (ADR 0010 precondition); harness checks protect against drift, not against a
+  malicious agent.
+- (−) The project has to provide read-only access for the auditor; fabrikant cannot
+  enforce it. Without it the audit aborts and reports that.
+- (−) One relay run per project at a time; several tasks take turns.
+- Session length (`max_session_minutes`) plus audit timeouts must stay below `FABRIKANT_STALE_HOURS`.
 
-## Offene Fragen
+## Open questions
 
-- Soll `done` optional einen PR öffnen, wenn `scope` Code enthält?
-- Wenn der Run-Retry (#290, ADR 0036) umgesetzt ist: dürfen Relay-Loops zusätzlich ein `retry`
-  haben? Nein. Die Wiederholung gehört dem Task, sonst entstehen Doppel-Runs. ADR 0036 erlaubt
-  `retry` auch auf Projekt-Ebene; die Umsetzung von #290 muss die generierten Relay-Loops davon
-  ausnehmen (bzw. ein Loop-`retry` auf ihnen ablehnen).
-- Run-Retention: Die Run-Historie wird heute nicht aufgeräumt. Mit dem Run-Store (ADR 0034) braucht
-  es eine Regel, die Relay-Runs lange genug behält.
+- Should `done` optionally open a PR if `scope` contains code?
+- Once run retry (#290, ADR 0036) is implemented: may relay loops additionally have a `retry`?
+  No. Repetition belongs to the task, otherwise double runs arise. ADR 0036 allows
+  `retry` at project level as well; the implementation of #290 must exempt the generated relay loops
+  from it (or reject a loop `retry` on them).
+- Run retention: the run history is not cleaned up today. With the run store (ADR 0034) a
+  rule is needed that keeps relay runs long enough.
 
-## Nachtrag 2026-11-03: Archiv des Audit-Trails, Trail aus dem PR entfernen
+## Addendum 2026-11-03: Archive of the audit trail, removing the trail from the PR
 
-**Kontext.** Der Trail (`.fabrikant/relay/<N>/`: Handoff, Skripte, Session-Logs, `AUDIT.md`,
-`audit/`) liegt nach Entscheidung 1 auf dem Branch `fabrikant/relay/<N>`. Entsteht dabei Code mit PR,
-landet der Trail im PR-Diff und mit dem Merge auf `main`. Bei den ersten produktiven Tasks
-(zwei Produktionsspecs, je Issue → PR)
-waren 42 bzw. 41 von 48 Dateien Trail. Die PR-Beschreibungen versprachen „wird vor dem Merge
-entfernt“, einen Mechanismus dafür gab es nicht; ein Squash-Merge übernimmt alle Dateien. Zugleich
-muss der Trail erhalten bleiben: Er ist die Evidenz, auf die sich das Audit-Verdikt bezieht, und ein
-erneutes Audit oder eine weitere Session braucht ihn. Bei Daten-Tasks kann er außerdem
-Abfrageergebnisse und Stichproben aus Produktivdaten enthalten, die nicht in ein Git-Repo gehören.
+**Context.** The trail (`.fabrikant/relay/<N>/`: handoff, scripts, session logs, `AUDIT.md`,
+`audit/`) lives on the branch `fabrikant/relay/<N>` according to decision 1. If code with a PR is produced,
+the trail ends up in the PR diff and, with the merge, on `main`. In the first productive tasks
+(two production specs, each issue → PR)
+42 and 41 of 48 files respectively were trail. The PR descriptions promised "will be removed before the
+merge", but there was no mechanism for it; a squash merge takes over all files. At the same time
+the trail has to be preserved: it is the evidence the audit verdict refers to, and a
+renewed audit or another session needs it. For data tasks it can also
+contain query results and samples from production data that do not belong in a git repo.
 
-**Entscheidung.**
+**Decision.**
 
-1. **Zwei getrennte Schritte: archivieren, dann entfernen.**
-   - *Archivieren* legt den Trail dauerhaft ab. Wie und wo, hängt vom Anbieter und von den Daten ab
-     und ist austauschbar.
-   - *Entfernen* ist ein normaler Lösch-Commit von `.fabrikant/relay/<N>/` auf dem Relay-Branch
-     (Weg wie jeder Relay-Push, also auch `commit_via: api`). Er ist für alle Anbieter gleich.
-   - **Entfernt wird nur nach erfolgreichem, verifiziertem Archiv.** Ohne Archiv bleibt der Trail auf
-     dem Branch; der Status-Kommentar warnt dann, dass der PR den Trail noch enthält.
+1. **Two separate steps: archive, then remove.**
+   - *Archiving* stores the trail permanently. How and where depends on the provider and on the data
+     and is exchangeable.
+   - *Removing* is a normal deletion commit of `.fabrikant/relay/<N>/` on the relay branch
+     (same path as every relay push, so also `commit_via: api`). It is the same for all providers.
+   - **Removal happens only after a successful, verified archive.** Without an archive the trail stays on
+     the branch; the status comment then warns that the PR still contains the trail.
 
-2. **Archiv-Methode ist ein Pflicht-Interface.** Jede Methode implementiert:
-   - `archive(issue, commit) → TrailRef` mit `uri` (wo der Trail liegt), `sha256` (Hash über den
-     Trail-Inhalt, kanonisch: sortierte Pfade + Dateihashes), `commit` (Stand des Branches) und
-     Zeitpunkt
-   - `restore(ref) → Dateien` (stellt `.fabrikant/relay/<N>/` wieder her)
+2. **The archive method is a mandatory interface.** Every method implements:
+   - `archive(issue, commit) → TrailRef` with `uri` (where the trail is), `sha256` (hash over the
+     trail content, canonical: sorted paths + file hashes), `commit` (state of the branch) and
+     timestamp
+   - `restore(ref) → files` (restores `.fabrikant/relay/<N>/`)
    - `exists(ref) → bool`
 
-   Eine Methode muss **unveränderliche** Ablage zusagen (kein Überschreiben eines vorhandenen
-   Archivs); jedes Audit erzeugt ein neues Archiv mit fortlaufender Nummer `audit-<k>`.
+   A method must guarantee **immutable** storage (no overwriting of an existing
+   archive); every audit creates a new archive with a sequential number `audit-<k>`.
 
-3. **Das Verdikt bindet an den Inhalts-Hash, nicht an den Ablageort.** `audit-publish` schreibt
-   `sha256` des geprüften Trails in den Status-Kommentar (Zustandsblock) und in `AUDIT.md`. Ein
-   wiederhergestellter Trail wird gegen diesen Hash geprüft; weicht er ab, scheitert der Step
-   (`environment`) statt mit verändertem Trail weiterzuarbeiten. Damit ist es für die Nachweisbarkeit
-   gleich, ob der Trail in einem Git-Ref, in S3 oder lokal liegt.
+3. **The verdict is bound to the content hash, not to the storage location.** `audit-publish` writes
+   the `sha256` of the audited trail into the status comment (state block) and into `AUDIT.md`. A
+   restored trail is checked against this hash; if it differs, the step fails
+   (`environment`) instead of continuing to work with a modified trail. For verifiability it
+   therefore does not matter whether the trail is in a git ref, in S3 or local.
 
-4. **Ablauf.**
-   - `audit-publish` mit Verdikt `pass` und konfigurierter Methode: Audit-Commit pushen →
-     `archive` → `exists` + Hash prüfen → Lösch-Commit pushen → Status-Kommentar mit Link
-     (`uri`), Hash und Archiv-Nummer.
-   - Ist ein Audit oder eine Session fällig und fehlt `HANDOFF.md` auf dem Branch, während der
-     Zustandsblock ein Archiv nennt: zuerst `restore` + Hash-Prüfung, als Commit auf den Branch,
-     dann wie bisher. Ohne lesbares Archiv blockiert der Task.
-   - `verdict=fail` archiviert und entfernt nichts; der Trail bleibt für die nächste Session auf dem
-     Branch.
+4. **Flow.**
+   - `audit-publish` with verdict `pass` and a configured method: push audit commit →
+     `archive` → check `exists` + hash → push deletion commit → status comment with link
+     (`uri`), hash and archive number.
+   - If an audit or a session is due and `HANDOFF.md` is missing on the branch while the
+     state block names an archive: first `restore` + hash check, as a commit on the branch,
+     then as before. Without a readable archive the task blocks.
+   - `verdict=fail` archives and removes nothing; the trail stays on the branch for the next
+     session.
 
-5. **Konfiguration** im `relay:`-Block, optional:
+5. **Configuration** in the `relay:` block, optional:
 
    ```yaml
    relay:
      trail_archive:
        type: git-ref        # git-ref | s3 | local
-       # s3: bucket, prefix, region (Credentials aus der Umgebung des Hosts)
+       # s3: bucket, prefix, region (credentials from the host's environment)
    ```
 
-   Fehlt der Block, wird nicht archiviert und nicht entfernt (Verhalten wie bisher, plus Warnung im
-   Status-Kommentar, wenn ein PR vom Branch existiert).
+   Without the block nothing is archived and nothing removed (behavior as before, plus a warning in the
+   status comment if a PR from the branch exists).
 
-6. **Methoden.**
-   - `git-ref` (erste Umsetzung, GitHub): versteckter Ref `refs/fabrikant/relay/<N>/audit-<k>` auf den
-     auditierten Commit, angelegt über `POST /git/refs`. Erscheint nicht in Tag- oder Branch-Listen,
-     wird von `git clone`/`git fetch` ohne expliziten Refspec nicht geholt, löst keine
-     Tag-Workflows aus und hält den Commit auch nach dem Löschen des Branches erreichbar. `uri` ist
-     der Commit-Link (`…/tree/<sha>`). Am 2026-11-03 per
-     API und `git push` getestet; in der Ziel-Organisation vor dem ersten Einsatz einmal zu prüfen.
-   - `local` (erste Umsetzung, Entwicklung/Tests): Archiv als Verzeichnis unter
-     `FABRIKANT_DATA/relay-archive/<projekt>/<N>/audit-<k>/`. Nicht für Teams geeignet: nur auf diesem
-     Rechner.
-   - `s3` (vorgesehen, Daten-Tasks): `s3://<bucket>/<prefix>/<projekt>/<N>/audit-<k>.tar.gz` mit
-     Manifest (Commit, Hash, Verdikt). Unveränderlichkeit über S3 Object Lock bzw. eine
-     Bucket-Policy ohne Überschreiben; Verschlüsselung und Aufbewahrung regelt der Bucket.
-   - Weitere Anbieter (GitLab, …) kommen als eigene Methode dazu. Ob sie versteckte Refs erlauben,
-     ist pro Anbieter zu prüfen; sonst bleibt `s3` oder `local`.
+6. **Methods.**
+   - `git-ref` (first implementation, GitHub): hidden ref `refs/fabrikant/relay/<N>/audit-<k>` on the
+     audited commit, created via `POST /git/refs`. It does not appear in tag or branch lists,
+     is not fetched by `git clone`/`git fetch` without an explicit refspec, triggers no
+     tag workflows and keeps the commit reachable even after the branch is deleted. `uri` is
+     the commit link (`…/tree/<sha>`). Tested on 2026-11-03 via
+     API and `git push`; to be checked once in the target organization before first use.
+   - `local` (first implementation, development/tests): archive as a directory under
+     `FABRIKANT_DATA/relay-archive/<project>/<N>/audit-<k>/`. Not suitable for teams: only on this
+     machine.
+   - `s3` (planned, data tasks): `s3://<bucket>/<prefix>/<project>/<N>/audit-<k>.tar.gz` with a
+     manifest (commit, hash, verdict). Immutability via S3 Object Lock or a
+     bucket policy without overwriting; the bucket governs encryption and retention.
+   - Further providers (GitLab, …) are added as methods of their own. Whether they allow hidden refs
+     has to be checked per provider; otherwise `s3` or `local` remain.
 
-**Begründung.**
-- Das Risiko ist der Trail im PR-Diff; dafür genügt ein Lösch-Commit. Was austauschbar sein muss,
-  ist allein der Ablageort, also wird nur dieser abstrahiert.
-- Archiv vor Entfernen und Hash-Bindung verhindern, dass Evidenz still verloren geht oder nach dem
-  Audit unbemerkt verändert wird.
-- Daten-Tasks brauchen einen Ablageort außerhalb von Git (Zugriffsrechte, Verschlüsselung,
-  Aufbewahrung); deshalb ist S3 keine Notlösung, sondern die vorgesehene Methode dafür.
+**Rationale.**
+- The risk is the trail in the PR diff; a deletion commit is enough for that. What has to be exchangeable
+  is only the storage location, so only that is abstracted.
+- Archiving before removal and hash binding prevent evidence from being lost silently or being changed
+  unnoticed after the audit.
+- Data tasks need a storage location outside git (access rights, encryption,
+  retention); S3 is therefore not a stopgap but the intended method for them.
 
-**Abgelehnte Alternativen.**
-- **Tags** (`fabrikant-relay/<N>/audit-<k>`): sichtbar in Tag- und Release-Listen, stören Werkzeuge,
-  die alle Tags sortieren, und lösen `on: push: tags`-Workflows im Zielrepo aus.
-- **Archiv-Branch**: veränderlich und erscheint in der Branch-Liste.
-- **GitHub Action im Zielrepo, die `.fabrikant/` vor dem Merge entfernt**: muss in jedes Team-Repo,
-  hängt vom Anbieter ab, und die Evidenz geht mit dem Merge verloren.
-- **Trail von Anfang an auf einem separaten Orphan-Branch**: sauberster PR, aber Umbau von
-  Entscheidung 1 (Handoff-Ort, Push, Checkout, Audit lesen aus zwei Branches). Bleibt eine Option
-  für später.
-- **Nur die Commit-Historie** (Trail ist Parent des Lösch-Commits, GitHub hält ihn über
-  `refs/pull/<PR>/head`): nur mit PR, nur bei GitHub, kein stabiler Name.
+**Rejected alternatives.**
+- **Tags** (`fabrikant-relay/<N>/audit-<k>`): visible in tag and release lists, disturb tools
+  that sort all tags, and trigger `on: push: tags` workflows in the target repo.
+- **Archive branch:** mutable and appears in the branch list.
+- **A GitHub Action in the target repo that removes `.fabrikant/` before the merge:** has to go into every team repo,
+  depends on the provider, and the evidence is lost with the merge.
+- **Trail on a separate orphan branch from the start:** cleanest PR, but a rework of
+  decision 1 (handoff location, push, checkout, audit read from two branches). Remains an option
+  for later.
+- **Only the commit history** (the trail is the parent of the deletion commit, GitHub keeps it via
+  `refs/pull/<PR>/head`): only with a PR, only on GitHub, no stable name.
 
-**Konsequenzen.**
-- (+) PR-Diff und Merge enthalten nur die eigentliche Änderung; die `ruff.toml` im Relay-Verzeichnis
-  wirkt nur noch bis zum Entfernen.
-- (+) Das Verdikt ist über den Hash an genau den geprüften Trail gebunden, unabhängig vom Ablageort.
-- (−) Ein Schritt mehr in `audit-publish` und ein Wiederherstellungs-Pfad in Dispatcher/Checkout.
-- (−) `s3` braucht Schreibrechte des Hosts auf einen Bucket; das verschärft das offene
-  Sandbox-Thema (Agent läuft als OS-User mit Zugriff auf Cloud-Credentials).
-- (−) Versteckte Refs sind in der GitHub-Oberfläche nur über den Link im Status-Kommentar, die API
-  oder `git ls-remote` zu finden.
+**Consequences.**
+- (+) PR diff and merge contain only the actual change; the `ruff.toml` in the relay directory
+  only has an effect until removal.
+- (+) The verdict is bound via the hash to exactly the audited trail, independent of the storage location.
+- (−) One more step in `audit-publish` and a restore path in dispatcher/checkout.
+- (−) `s3` needs write access of the host to a bucket; that aggravates the open
+  sandbox topic (the agent runs as the OS user with access to cloud credentials).
+- (−) In the GitHub UI, hidden refs can only be found via the link in the status comment, the API
+  or `git ls-remote`.
 
-**Offene Fragen.**
-- Aufbewahrung: Wie lange bleibt ein Archiv (Ref, S3-Objekt), und wer räumt auf?
-- Soll ein Projekt ohne `trail_archive` einen PR vom Relay-Branch überhaupt öffnen dürfen?
-- Verhalten weiterer Anbieter (GitLab: versteckte Refs vermutlich nur per `git push`, nicht per
-  API; ungeprüft).
+**Open questions.**
+- Retention: how long does an archive stay (ref, S3 object), and who cleans up?
+- Should a project without `trail_archive` be allowed to open a PR from the relay branch at all?
+- Behavior of other providers (GitLab: hidden refs presumably only via `git push`, not via
+  API; unverified).
