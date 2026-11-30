@@ -114,7 +114,7 @@ suite in `tests/` that every adapter must pass; adapters for Kubernetes run it a
 
 | Port | Today | Contract | Local adapter(s) | Kubernetes adapter | Stage |
 |---|---|---|---|---|---|
-| **Sandbox runtime** (`execution.port.SandboxRuntime`) | missing: the Docker calls are hard-wired in `sandbox.py` and `backends/_oneshot.py` | Given an exchange, the command, the environment and the step options, return the argv of a **client process** that behaves like `docker run -i`: stdin is the command's stdin, stdout/stderr and exit code are the command's, the result bundle is in the exchange's out directory when the process ends; stdout and stderr are forwarded while the command runs, and output produced before a timeout or `stop` is kept; `stop(session)` is idempotent and leaves nothing running; `sweep()` removes orphans of the installation; `diagnose()` says why the runtime cannot work. Secret values never appear in the argv. | Docker (today's code); a host-process test adapter for the contract suite | a client that creates one hardened pod, streams the input in, waits for the command and copies stdout, stderr and the result bundle back | 1 |
+| **Sandbox runtime** (`execution.port.SandboxRuntime`) | missing: the Docker calls are hard-wired in `sandbox.py` and `backends/_oneshot.py` | Run this command on this workspace with this environment and these step options (decision 12): return the argv of a **client process** that behaves like `docker run -i`: stdin is the command's stdin, stdout/stderr and exit code are the command's, and the command's changes are applied to the workspace (isolated adapters: through the ADR 0054 exchange); stdout and stderr are forwarded while the command runs, and output produced before a timeout or `stop` is kept; `stop(session)` is idempotent and leaves nothing running; `sweep()` removes orphans of the installation; `diagnose()` says why the runtime cannot work. Secret values never appear in the argv. | host (works directly in the worktree); Docker (today's code) | a client that creates one hardened pod, streams the input in, waits for the command and copies stdout, stderr and the result bundle back | 1 |
 | **Agent backend** (`backends.port`, exists) | bent: the sandbox decision sits inside `OneShotCliBackend` | unchanged; one-shot backends ask the runtime registry instead of calling Docker | as today | as today | 1 |
 | **Run store** (`runstore.RunStore`, ADR 0034, exists) | JSON and SQL backends; PostgreSQL works but is unsupported (#85) | transitions with preconditions; one source of truth | SQLite | PostgreSQL (in or next to the cluster) | 2 |
 | **State in the store** (no new port) | files under `state/`: pause states, branch overrides, retry chains, one-off schedules, users, agent state, Slack cursors, spec proposals (#86) | the same `RunStore` database, one table group per kind, transitions with preconditions | SQLite | PostgreSQL | 2 |
@@ -207,6 +207,10 @@ Each stage is useful alone and ends with both worlds verified.
 - Repository commands run by harness logic go through the runtime port; the relay harness becomes an
   orchestrator step type before the mandatory-isolation setting is offered.
 
+- Preconditions for the first merge: the `kind` job, the `develop` run with a stub agent in the three
+  modes and the import boundary test (decision 12).
+- The port covers host execution as well (decision 12, point 3).
+
 **Stage 2: state in the database.** #86 (state into the store), #85 (PostgreSQL supported), #70
 (durable queue), run log port, lease-based reaper (#51), a spec snapshot per run (the expanded spec and
 the files it references, ADR 0047), and an ADR for several processes on one database.
@@ -257,6 +261,30 @@ On Kubernetes (not released yet), and locally with mandatory isolation, these st
 For new code: no new feature may rely on files or processes of the server host, on in-process callbacks
 between server and run, or on host tools or credentials in a step. Stage 3 depends on the durable queue
 (#70).
+
+### 12. Keeping local and Kubernetes working
+
+One engine, one validation of untrusted results and one store implementation serve both. Contracts
+alone do not keep them working; these are part of the decision:
+
+1. **Kubernetes in CI.** A `kind` job with a policy-enforcing network plugin runs the Kubernetes
+   contract and integration tests. It must fail, not skip, when the cluster is missing. Making it a
+   required check is a repository setting the maintainer changes.
+2. **End to end in three modes.** The bundled `develop` loop runs with a stub agent on the host, with
+   the Docker sandbox and on Kubernetes. Contract tests do not catch differences in tools, network or
+   credentials.
+3. **The host is an adapter too.** Running without isolation goes through the same port, so the engine
+   has one path. The port is therefore defined as "run this command on this workspace": the host
+   adapter works directly in the worktree, without an exchange; the isolated adapters do the ADR 0054
+   exchange with the shared code. Host behaviour does not change. The contract suite checks what all
+   adapters share; the documented differences of isolation (what the exchange does not carry or
+   rejects) stay adapter specific.
+4. **The run request is serialized locally too.** The in-process launcher passes the request through
+   its serialized form, so what stage 3 needs is exercised by every local run.
+5. **The import boundary is a test.** It fails when the core imports an adapter package or the
+   Kubernetes library.
+
+Points 1, 2 (for the stage 1 scope) and 5 are preconditions for the first merge of stage 1 code.
 
 ## Alternatives (rejected)
 
