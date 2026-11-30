@@ -25,6 +25,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
+  the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
+  accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.

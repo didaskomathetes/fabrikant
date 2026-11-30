@@ -207,6 +207,9 @@ loops:
       base: release/1.0                          # required — release branch
 ```
 
+The work branch starts at `origin/<base>`, so the pull request carries only the fix, whatever branch the project
+runs on.
+
 Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
 a `human_gate` before the squash merge.
 
