@@ -1,51 +1,70 @@
-# ADR 0053: Sonar-PR-Projekte nach Merge/Close aufräumen
+# ADR 0053: Cleaning up Sonar PR projects after merge/close
 
-**Status:** Akzeptiert (2026-11-13)
-**Herkunft:** Follow-up zu PR #348 (Sonar-Quality-Report im PR-Review).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-13)
+**Origin:** follow-up to PR #348 (Sonar quality report in the PR review).
 
-Bis zur nativen PR-Analyse (Community-Branch-Plugin, PR #524) legte
-`scripts/sonar-scan.sh --pr <n>` pro PR ein eigenes SonarQube-Projekt
-`<org>:fabrikant:pr-<n>` an, weil die Community Edition damals keine
-PR-Analyse konnte. Nach Merge oder Close des PRs wurde das Projekt nie entfernt
-und sammelte sich in SonarQube an (ein Projekt pro historischer PR). Seit #524
-entstehen **keine** `:pr-<n>`-Projekte mehr — der Bestand an Legacy-Projekten
-ist statisch und wird nur noch abgebaut.
+## Context
 
-## Entscheidung
+Until native PR analysis (community branch plugin, PR #524),
+`scripts/sonar-scan.sh --pr <n>` created a separate SonarQube project
+`<org>:fabrikant:pr-<n>` per PR, because the Community Edition could not do
+PR analysis at the time. After merge or close of the PR the project was never removed
+and accumulated in SonarQube (one project per historical PR). Since #524,
+**no** more `:pr-<n>` projects are created — the set of legacy projects
+is static and is only being reduced.
 
-1. **Python-Helfer `scripts/sonar-pr-cleanup.py`** (Muster: `scripts/pr-status.py`),
-   nicht Shell: Paginierung, JSON-Parsing und Fail-safe-Logik sind in Python
-   robuster und testbar.
-   - Listet alle Sonar-Projekte per `api/projects/search` (paginiert, 500/Seite).
-   - Filtert Keys des Musters `<base>:pr-<n>` (exakt; main-Key und fremde Keys
-     bleiben unangetastet).
-   - PR-Status via `gh api repos/<repo>/pulls/<n>` (konsistent mit den anderen
-     Scripts); `state: open` → behalten, `closed` (gemergt oder nicht) → löschen
-     per `api/projects/delete`.
-   - `--dry-run` listet, was gelöscht würde.
-2. **Fail-safe:** Ist der PR-Status nicht ermittelbar (GitHub nicht erreichbar,
-   404, kaputtes JSON), wird das Projekt **nicht** gelöscht. Jeder Fehlschlag
-   (Sonar- oder GitHub-API, abgelehntes Löschen) ist nur eine Warnung; das
-   Script endet immer mit Exit 0.
-3. **Aufruf im täglichen main-Scan:** `sonar-scan.sh` ruft das Script nach
-   Quality-Gate-OK auf (Step 7) — nur im main-Scan (`SONAR_PR` leer), nicht bei
-   PR-Scans (Loop `sonar-pr`). Advisory: ein Fehlschlag bricht den Scan nicht
-   ab und ändert seinen Exit-Code nicht (zusätzlich `if !`-gewährte Warnung im
-   Shell-Skript). Der tägliche Aufruf bleibt als sich selbst beendende
-   Legacy-Aufräumung: solange keine `:pr-<n>`-Projekte mehr existieren, kostet
-   der Lauf nur eine paginierte Projektliste (keine GitHub-Calls, keine
-   Löschungen).
+## Overview
 
-## Konsequenzen
+The daily main scan lists the Sonar projects, filters the legacy PR projects and deletes only
+those whose PR is closed; undetermined statuses are kept (fail-safe).
 
-- Pro Tageslauf: 1 paginierte Sonar-Liste + 1 GitHub-Call pro verbleibendem
-  PR-Projekt (negligible Rate-Limit-Last; nach vollständiger Aufräumung nur
-  noch die Liste).
-- Sonar-Projekte offener PRs überleben den Lauf; ein PR, der nach dem Lauf
-  wieder geöffnet wird, hat sein Projekt noch (Fail-safe wirkt in beide
-  Richtungen: unbestimmt → behalten).
-- Das Script ist standalone lauffähig (`--dry-run` für manuelle Prüfung) und
-  damit auch als Einmal-Befehl einsetzbar, falls der tägliche Aufruf später
-  entfernt wird.
+```mermaid
+flowchart TD
+    A["daily main scan (after quality gate OK)"] --> B["list all Sonar projects (paginated)"]
+    B --> C{"key matches <base>:pr-<n>?"}
+    C -- "no" --> D["left untouched (main key, foreign keys)"]
+    C -- "yes" --> E["determine PR status (gh api)"]
+    E --> F{"status?"}
+    F -- "open" --> G["keep"]
+    F -- "closed (merged or not)" --> H["delete project"]
+    F -- "undetermined (404, API error, broken JSON)" --> G
+```
+
+## Decision
+
+1. **Python helper `scripts/sonar-pr-cleanup.py`** (pattern: `scripts/pr-status.py`),
+   not shell: pagination, JSON parsing and fail-safe logic are more
+   robust and testable in Python.
+   - Lists all Sonar projects via `api/projects/search` (paginated, 500/page).
+   - Filters keys of the pattern `<base>:pr-<n>` (exact; the main key and foreign keys
+     are left untouched).
+   - PR status via `gh api repos/<repo>/pulls/<n>` (consistent with the other
+     scripts); `state: open` → keep, `closed` (merged or not) → delete
+     via `api/projects/delete`.
+   - `--dry-run` lists what would be deleted.
+2. **Fail-safe:** if the PR status cannot be determined (GitHub unreachable,
+   404, broken JSON), the project is **not** deleted. Every failure
+   (Sonar or GitHub API, rejected deletion) is only a warning; the
+   script always ends with exit 0.
+3. **Call in the daily main scan:** `sonar-scan.sh` calls the script after
+   quality gate OK (step 7) — only in the main scan (`SONAR_PR` empty), not in
+   PR scans (loop `sonar-pr`). Advisory: a failure does not abort the scan
+   and does not change its exit code (additionally an `if !`-guarded warning in the
+   shell script). The daily call stays as a self-terminating
+   legacy cleanup: once no `:pr-<n>` projects exist anymore, the
+   run only costs a paginated project list (no GitHub calls, no
+   deletions).
+
+## Consequences
+
+- Per daily run: 1 paginated Sonar list + 1 GitHub call per remaining
+  PR project (negligible rate limit load; after the cleanup is complete only
+  the list).
+- Sonar projects of open PRs survive the run; a PR that is reopened after the
+  run still has its project (fail-safe works in both
+  directions: undetermined → keep).
+- The script runs standalone (`--dry-run` for manual checks) and
+  can therefore also be used as a one-off command if the daily call is removed
+  later.

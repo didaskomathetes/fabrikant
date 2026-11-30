@@ -16,6 +16,25 @@ project lock. A `develop` run (timeout 3600 s) thus blocked `review-pr`, `pr-rep
 `refine` and `sonar-scan` for up to an hour; cron and
 poll runs that did not get the lock were dropped.
 
+## Overview
+
+Each run gets its own worktree with a lease file; the lease is heartbeated while the
+run is alive and removed only after the agent state merge and the worktree cleanup.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Created: run start (worktree + lease)
+    Created --> Running: heartbeat (every 30 s)
+    Running --> Paused: needs_approval (worktree kept)
+    Paused --> Running: approval (resume, same worktree)
+    Running --> Merged: run end (pass / fail / error)
+    Paused --> Merged: reject
+    Merged --> Removed: agent state merge + worktree cleanup
+    Removed --> [*]
+    Running --> Orphaned: crash / kill
+    Orphaned --> Removed: server start (lease expired)
+```
+
 ## Decision
 
 - **Worktree per run:** `<WORKTREES_DIR>/<project>/<run_id>`, detached at

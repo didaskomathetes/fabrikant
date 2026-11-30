@@ -20,7 +20,10 @@ The command tables in [cli.md](cli.md), the tool table in [mcp.md](mcp.md), the 
 [templates.md](templates.md) and the variable tables in [configuration.md](configuration.md) are generated from the
 argument parser, the MCP tool list, the templates' `params:` blocks (their comments are the descriptions) and
 `ENV_VARS` in `fabrikant/config.py`. A new `FABRIKANT_*` variable needs an entry there;
-`tests/test_env_registry.py` fails without one. After changing one of these, run
+`tests/test_env_registry.py` fails without one. The per-type key tables of `docs/steps.md` and `docs/triggers.md`
+come from the `x-types` annotation of each step and trigger property in the spec schema: a new property needs one, and
+so does a step type that starts reading an existing key (`tests/test_spec_key_types.py`). The YAML examples in the docs
+must load as specs (`tests/test_doc_examples.py`). After changing one of these, run
 `uv run python scripts/docgen.py` and commit the pages with the code; `scripts/lint.sh` fails otherwise.
 
 A generated block is a [cog](https://cog.readthedocs.io) marker with one call, `<!-- [[[cog gen.<name>() ]]] -->`

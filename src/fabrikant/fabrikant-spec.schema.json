@@ -286,19 +286,23 @@
       "required": ["type"],
       "properties": {
         "type": {
+          "x-types": "all",
           "type": "string",
           "description": "Step kind: a built-in (shell, git, pr, agent, report, http, llm, notify, state, verify, review, pr_review, pr_merge, issue, human_gate, alert_route, escalation) or a plugin registered via the `fabrikant.steps` entry point (ADR 0069); membership is checked at load time."
         },
-        "name": { "type": "string", "description": "Step name (run log, insert anchors, reports)." },
+        "name": { "x-types": "all", "type": "string", "description": "Step name (run log, insert anchors, reports)." },
         "gate": {
+          "x-types": "all",
           "type": "boolean",
           "description": "false = a failure of this step does NOT stop the run (default true)."
         },
         "approval": {
+          "x-types": "all",
           "type": "boolean",
           "description": "true = pause the run for human approval before this step (ADR 0015)."
         },
         "approval_when": {
+          "x-types": "all",
           "type": "object",
           "description": "Conditional approval (ADR 0017): mapping variable -> value or list of values; pauses only when the variable matches. Not combinable with approval: true.",
           "additionalProperties": {
@@ -320,30 +324,35 @@
             ]
           }
         },
-        "approval_reason": { "type": "string", "description": "Template for the approval request text ({variables} allowed)." },
+        "approval_reason": { "x-types": "all", "type": "string", "description": "Template for the approval request text ({variables} allowed)." },
         "failure_kind": {
+          "x-types": ["shell"],
           "type": "string",
           "enum": ["transient", "environment", "outcome"],
           "description": "Failure class (ADR 0035) for non-zero exit codes; shell steps only."
         },
         "done_marker": {
+          "x-types": ["shell"],
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
         },
         "extra_context": {
+          "x-types": ["llm", "agent", "review", "pr_review", "human_gate"],
           "type": "array",
           "items": { "$ref": "#/$defs/context_source" },
           "description": "Step-level prompt context sources for LLM steps (ADR 0008); false disables the project-level context for this step."
         },
-        "cmd": { "type": "string", "description": "shell: command (sh -c in the workdir; {variables} substituted)." },
-        "timeout": { "$ref": "#/$defs/numeric", "description": "Step timeout in seconds (>= 0; shell, http, llm, agent)." },
+        "cmd": { "x-types": ["shell", "agent"], "type": "string", "description": "shell: command (sh -c in the workdir; {variables} substituted)." },
+        "timeout": { "x-types": ["shell", "http", "llm", "agent", "review", "pr_review", "human_gate"], "$ref": "#/$defs/numeric", "description": "Step timeout in seconds (>= 0; shell, http, llm, agent)." },
         "env": {
+          "x-types": ["shell"],
           "type": "object",
           "additionalProperties": { "type": "string" },
           "description": "shell: extra environment variables for the command."
         },
-        "branch": { "type": "string", "description": "git: branch to create/checkout (template allowed)." },
+        "branch": { "x-types": ["git"], "type": "string", "description": "git: branch to create/checkout (template allowed)." },
         "commit": {
+          "x-types": ["git"],
           "type": "object",
           "required": ["message"],
           "properties": {
@@ -352,67 +361,74 @@
           },
           "description": "git: commit the worktree changes (add = pathspecs, message = commit message)."
         },
-        "fetch": { "type": "boolean", "description": "git: fetch before checkout." },
-        "push": { "type": "boolean", "description": "git: push the branch after commit." },
-        "track": { "type": "boolean", "description": "git: track the branch." },
-        "protected": { "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
-        "repo": { "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
-        "title": { "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
-        "body": { "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },
-        "head": { "type": "string", "description": "pr: head branch (default: the run branch)." },
-        "base": { "type": "string", "description": "pr: base branch (default: project base branch)." },
+        "fetch": { "x-types": ["git"], "type": "boolean", "description": "git: fetch before checkout." },
+        "push": { "x-types": ["git"], "type": "boolean", "description": "git: push the branch after commit." },
+        "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
+        "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
+        "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
+        "title": { "x-types": ["pr", "issue"], "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
+        "body": { "x-types": ["pr", "http", "issue"], "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },
+        "head": { "x-types": ["pr"], "type": "string", "description": "pr: head branch (default: the run branch)." },
+        "base": { "x-types": ["git", "pr"], "type": "string", "description": "git: a new `branch` starts at origin/<base> (fetched), default the workdir HEAD. pr: base branch (default: project base branch)." },
         "labels": {
+          "x-types": ["pr", "issue"],
           "oneOf": [
             { "type": "string" },
             { "type": "array", "items": { "type": "string" } }
           ],
           "description": "pr/issue: labels to set (list or comma-separated string)."
         },
-        "prompt": { "type": "string", "description": "agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file." },
-        "prompt_file": { "type": "string", "description": "agent/review: prompt file path (relative to the project root)." },
-        "backend": { "type": "string", "description": "agent/review/pr_review: agent backend name (default: installation default; must be a known backend)." },
-        "model": { "type": "string", "description": "agent/llm/review/pr_review: model name. review/pr_review: required (must differ from the builder model, ADR 0003)." },
-        "endpoint": { "type": "string", "description": "agent: backend endpoint override." },
-        "connection": { "type": "string", "description": "agent: named connection (ADR 0052) providing the backend credentials; unknown names are a warning, not an error (host state)." },
-        "variant": { "type": "string", "description": "agent: backend variant." },
-        "sandbox": { "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write)." },
-        "username": { "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
-        "password": { "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD; prefer the env var or a connection over a password in the spec)." },
+        "prompt": { "x-types": ["agent", "llm"], "type": "string", "description": "agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file." },
+        "prompt_file": { "x-types": ["agent", "review"], "type": "string", "description": "agent/review: prompt file path (relative to the project root)." },
+        "backend": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent/review/pr_review: agent backend name (default: installation default; must be a known backend)." },
+        "model": { "x-types": ["agent", "llm", "review", "pr_review", "human_gate"], "type": "string", "description": "agent/llm/review/pr_review: model name. review/pr_review: required (must differ from the builder model, ADR 0003)." },
+        "endpoint": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend endpoint override." },
+        "connection": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: named connection (ADR 0052) providing the backend credentials; unknown names are a warning, not an error (host state)." },
+        "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
+        "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write)." },
+        "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
+        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD; prefer the env var or a connection over a password in the spec)." },
         "tools": {
+          "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "agent (claude_code, copilot): restrict the available tools. claude_code: hard limit on the built-ins that exist, passed to --tools (e.g. [Read, Grep, Edit]; MCP tools unaffected); copilot: --allow-tool value (default: all tools)."
         },
         "allowed_tools": {
+          "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "agent (claude_code): pre-approval rules passed to --allowedTools (e.g. Edit(/.fabrikant-session/review/review.json)); the CLI then runs in dontAsk mode and denies calls that would prompt. Not an allowlist: calls needing no approval (reads, read-only Bash) and approvals from settings.json files still run; use tools for a hard limit. Default: acceptEdits + Bash."
         },
-        "billing": { "type": "string", "enum": ["api", "subscription", "unknown"], "description": "llm/agent: billing kind (api = real cost, subscription = list-price equivalent only, unknown); overrides backend auto-detection." },
+        "billing": { "x-types": ["llm", "agent", "review", "pr_review"], "type": "string", "enum": ["api", "subscription", "unknown"], "description": "llm/agent: billing kind (api = real cost, subscription = list-price equivalent only, unknown); overrides backend auto-detection." },
         "github_identity": {
+          "x-types": ["agent", "shell"],
           "type": "string",
           "enum": ["dev", "reviewer"],
           "description": "agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps `fabrikant validate` and spec loading warn: the agent/step can read the token."
         },
-        "sandboxed": { "type": "boolean", "description": "shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host." },
-        "workdir": { "type": "string", "description": "agent: working directory inside the worktree." },
+        "sandboxed": { "x-types": ["shell"], "type": "boolean", "description": "shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host." },
+        "workdir": { "x-types": ["shell", "agent", "review", "pr_review"], "type": "string", "description": "agent: working directory inside the worktree." },
         "permissions": {
+          "x-types": ["agent", "review", "pr_review"],
           "type": "array",
           "items": { "type": "string" },
           "description": "agent: tool permissions for the session."
         },
-        "retries": { "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
-        "stale_after": { "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
-        "text": { "type": "string", "description": "report: report text (template allowed); logged, or written with write:." },
-        "write": { "type": "string", "description": "report: file path (inside the project root) to write the report to." },
-        "url": { "type": "string", "description": "http: request URL (template allowed). Required." },
-        "method": { "type": "string", "description": "http: HTTP method (default GET); pr_merge: squash | merge | rebase (default squash)." },
-        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "http: request headers." },
-        "body": { "type": "string", "description": "http: request body (template allowed)." },
+        "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
+        "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
+        "text": { "x-types": ["report"], "type": "string", "description": "report: report text (template allowed); logged, or written with write:." },
+        "write": { "x-types": ["report"], "type": "string", "description": "report: file path (inside the project root) to write the report to." },
+        "url": { "x-types": ["http"], "type": "string", "description": "http: request URL (template allowed). Required." },
+        "method": { "x-types": ["http", "pr_merge"], "type": "string", "description": "http: HTTP method (default GET); pr_merge: squash | merge | rebase (default squash)." },
+        "headers": { "x-types": ["http"], "type": "object", "additionalProperties": { "type": "string" }, "description": "http: request headers." },
+        "body": { "x-types": ["pr", "http", "issue"], "type": "string", "description": "http: request body (template allowed)." },
         "expect": {
+          "x-types": ["http"],
           "type": "object",
           "properties": { "status": { "type": "integer", "description": "Expected HTTP status (default 200)." } },
           "description": "http: expected response."
         },
         "emit": {
+          "x-types": ["http", "issue"],
           "oneOf": [
             { "type": "string" },
             {
@@ -422,18 +438,20 @@
           ],
           "description": "http: response parts to store as variables (variable -> body|status). issue: name of the variable to store the result in (create: issue number, list: issue lines; default issue_number / issues)."
         },
-        "system": { "type": "string", "description": "llm: system prompt." },
-        "temperature": { "$ref": "#/$defs/numeric", "description": "llm: sampling temperature (>= 0)." },
-        "max_tokens": { "$ref": "#/$defs/numeric", "description": "llm: max completion tokens (integer >= 1)." },
-        "provider": { "type": "string", "description": "llm: LLM provider (named connection, ADR 0052)." },
-        "schema": { "type": "object", "description": "llm: JSON schema the response must match." },
+        "system": { "x-types": ["llm"], "type": "string", "description": "llm: system prompt." },
+        "temperature": { "x-types": ["llm"], "$ref": "#/$defs/numeric", "description": "llm: sampling temperature (>= 0)." },
+        "max_tokens": { "x-types": ["llm", "human_gate"], "$ref": "#/$defs/numeric", "description": "llm: max completion tokens (integer >= 1)." },
+        "provider": { "x-types": ["llm", "human_gate"], "type": "string", "description": "llm: LLM provider (named connection, ADR 0052)." },
+        "schema": { "x-types": ["llm"], "type": "object", "description": "llm: JSON schema the response must match." },
         "untrusted": {
+          "x-types": ["llm"],
           "type": "array",
           "items": { "type": "string" },
           "description": "llm: variable names whose values are marked as untrusted data in the prompt (prompt-injection protection, Leitprinzip 7)."
         },
-        "message": { "type": "string", "description": "notify: message text (template allowed)." },
+        "message": { "x-types": ["notify"], "type": "string", "description": "notify: message text (template allowed)." },
         "slack": {
+          "x-types": ["notify"],
           "oneOf": [
             { "type": "string" },
             {
@@ -445,6 +463,7 @@
           "description": "notify: Slack webhook URL (string or {url: ...})."
         },
         "webhooks": {
+          "x-types": ["notify"],
           "type": "array",
           "items": {
             "type": "object",
@@ -457,44 +476,47 @@
           "description": "notify: generic webhook targets (Datadog, CloudWatch, ...)."
         },
         "action": {
+          "x-types": ["state", "issue"],
           "type": "string",
           "description": "state: get|set|add on the state file. issue: create|edit|label|close|list|block. (Other step types ignore the field; the per-type enum is enforced below.)"
         },
-        "key": { "type": "string", "description": "state: state key (required)." },
-        "value": { "description": "state: value to set/add (any JSON type)." },
-        "file": { "type": "string", "description": "state: state file path (default: project state dir)." },
+        "key": { "x-types": ["state"], "type": "string", "description": "state: state key (required)." },
+        "value": { "x-types": ["state"], "description": "state: value to set/add (any JSON type)." },
+        "file": { "x-types": ["state"], "type": "string", "description": "state: state file path (default: project state dir)." },
         "checks": {
+          "x-types": ["verify"],
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/step" },
           "description": "verify: check-list of steps that must all pass (issue #117)."
         },
-        "target": { "type": "string", "description": "review: review target (default: the worktree diff)." },
-        "max_rounds": { "$ref": "#/$defs/numeric", "description": "pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039)." },
-        "max_findings": { "$ref": "#/$defs/numeric", "description": "pr_review: max findings per round (integer >= 1, ADR 0039)." },
-        "fix_backend": { "type": "string", "description": "pr_review: backend for the fix rounds." },
-        "fix_model": { "type": "string", "description": "pr_review: model for the fix rounds." },
-        "fix_variant": { "type": "string", "description": "pr_review: backend variant for the fix rounds." },
-        "fix_timeout": { "$ref": "#/$defs/numeric", "description": "pr_review: fix agent timeout in seconds (integer >= 1)." },
-        "fix_check_timeout": { "$ref": "#/$defs/numeric", "description": "pr_review: fix check timeout in seconds (integer >= 1)." },
-        "fix_checks": { "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
-        "fix_checks_sandboxed": { "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
-        "fix_commit": { "type": "boolean", "description": "pr_review: commit fix rounds to the PR branch." },
-        "pr": { "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
-        "update_branch": { "type": "boolean", "description": "pr_merge: update the branch before merging." },
-        "number": { "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
-        "remove_labels": { "type": "array", "items": { "type": "string" }, "description": "issue: labels to remove." },
-        "inherit_labels": { "type": "array", "items": { "type": "string" }, "description": "issue (create): whitelist of labels inherited from the referenced issue (e.g. priority)." },
-        "limit": { "$ref": "#/$defs/numeric", "description": "issue: max items for list (integer >= 1, default 100)." },
-        "append": { "type": "boolean", "description": "issue (edit): true = append the body to the existing one instead of replacing it." },
-        "unless_contains": { "type": "string", "description": "issue (edit + append): skip when the current body already contains this marker (idempotency)." },
-        "state": { "type": "string", "enum": ["open", "closed"], "description": "issue (edit/list): issue state (list default: open)." },
-        "comment": { "type": "string", "description": "issue (close): comment posted before closing." },
-        "state_reason": { "type": "string", "description": "issue (close): close reason (completed | not_planned | duplicate; templates allowed, default: completed)." },
-        "duplicate_of": { "type": "string", "description": "issue (close): close as duplicate of #N and re-hang blocker relations onto #N (ADR 0031)." },
-        "blocked_by": { "type": "string", "description": "issue (block): issue references like '#12, #14' that block this issue (max 5, ADR 0031)." },
-        "prerequisite": { "type": "string", "description": "issue (block): newly created prerequisite issue reference, always added to the blockers." },
+        "target": { "x-types": ["review"], "type": "string", "description": "review: review target (default: the worktree diff)." },
+        "max_rounds": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039)." },
+        "max_findings": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: max findings per round (integer >= 1, ADR 0039)." },
+        "fix_backend": { "x-types": ["pr_review"], "type": "string", "description": "pr_review: backend for the fix rounds." },
+        "fix_model": { "x-types": ["pr_review"], "type": "string", "description": "pr_review: model for the fix rounds." },
+        "fix_variant": { "x-types": ["pr_review"], "type": "string", "description": "pr_review: backend variant for the fix rounds." },
+        "fix_timeout": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: fix agent timeout in seconds (integer >= 1)." },
+        "fix_check_timeout": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: fix check timeout in seconds (integer >= 1)." },
+        "fix_checks": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
+        "fix_checks_sandboxed": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
+        "fix_commit": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: commit fix rounds to the PR branch." },
+        "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
+        "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
+        "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
+        "remove_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue: labels to remove." },
+        "inherit_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue (create): whitelist of labels inherited from the referenced issue (e.g. priority)." },
+        "limit": { "x-types": ["issue"], "$ref": "#/$defs/numeric", "description": "issue: max items for list (integer >= 1, default 100)." },
+        "append": { "x-types": ["issue"], "type": "boolean", "description": "issue (edit): true = append the body to the existing one instead of replacing it." },
+        "unless_contains": { "x-types": ["issue"], "type": "string", "description": "issue (edit + append): skip when the current body already contains this marker (idempotency)." },
+        "state": { "x-types": ["issue"], "type": "string", "enum": ["open", "closed"], "description": "issue (edit/list): issue state (list default: open)." },
+        "comment": { "x-types": ["issue"], "type": "string", "description": "issue (close): comment posted before closing." },
+        "state_reason": { "x-types": ["issue"], "type": "string", "description": "issue (close): close reason (completed | not_planned | duplicate; templates allowed, default: completed)." },
+        "duplicate_of": { "x-types": ["issue"], "type": "string", "description": "issue (close): close as duplicate of #N and re-hang blocker relations onto #N (ADR 0031)." },
+        "blocked_by": { "x-types": ["issue"], "type": "string", "description": "issue (block): issue references like '#12, #14' that block this issue (max 5, ADR 0031)." },
+        "prerequisite": { "x-types": ["issue"], "type": "string", "description": "issue (block): newly created prerequisite issue reference, always added to the blockers." },
         "only_if": {
+          "x-types": ["issue"],
           "type": "object",
           "minProperties": 1,
           "additionalProperties": {
@@ -508,27 +530,29 @@
           "description": "issue: condition mapping variable -> value or list of values; the step is a no-op when any variable is missing or has none of the values (AND over variables, OR over values)."
         },
         "skip_if_empty": {
+          "x-types": ["issue"],
           "oneOf": [
             { "type": "string" },
             { "type": "array", "items": { "type": "string" } }
           ],
           "description": "issue: variable name(s); the step is a no-op when all of them are empty."
         },
-        "max_files": { "$ref": "#/$defs/numeric", "description": "human_gate: diff heuristic — more changed files makes the gate critical (integer >= 1, default 40)." },
-        "max_lines": { "$ref": "#/$defs/numeric", "description": "human_gate: diff heuristic — more +/- lines makes the gate critical (integer >= 1, default 1500)." },
-        "keywords": { "type": "array", "items": { "type": "string" }, "description": "human_gate: keywords that make the gate critical (default: GDPR/data-loss/migration terms)." },
-        "adr_paths": { "type": "array", "items": { "type": "string" }, "description": "human_gate: paths whose touch always makes the gate critical (default: docs/adr)." },
-        "llm": { "type": "boolean", "description": "human_gate: use an LLM critique in addition to the heuristics." },
+        "max_files": { "x-types": ["human_gate"], "$ref": "#/$defs/numeric", "description": "human_gate: diff heuristic — more changed files makes the gate critical (integer >= 1, default 40)." },
+        "max_lines": { "x-types": ["human_gate"], "$ref": "#/$defs/numeric", "description": "human_gate: diff heuristic — more +/- lines makes the gate critical (integer >= 1, default 1500)." },
+        "keywords": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: keywords that make the gate critical (default: GDPR/data-loss/migration terms)." },
+        "adr_paths": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: paths whose touch always makes the gate critical (default: docs/adr)." },
+        "llm": { "x-types": ["human_gate"], "type": "boolean", "description": "human_gate: use an LLM critique in addition to the heuristics." },
         "routes": {
+          "x-types": ["alert_route"],
           "type": "object",
           "minProperties": 1,
           "additionalProperties": { "type": "string" },
           "description": "alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic."
         },
-        "fallback": { "type": "string", "description": "alert_route: target loop for unknown categories." },
-        "item": { "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
-        "label": { "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
-        "grant_rounds": { "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted on approval (integer >= 0)." }
+        "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
+        "item": { "x-types": ["escalation"], "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
+        "label": { "x-types": ["escalation"], "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
+        "grant_rounds": { "x-types": ["escalation"], "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted on approval (integer >= 0)." }
       },
       "allOf": [
         {
@@ -592,67 +616,76 @@
       "required": ["type"],
       "properties": {
         "type": {
+          "x-types": "all",
           "type": "string",
           "enum": ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"],
           "description": "Trigger kind."
         },
-        "cron": { "type": "string", "description": "cron: 5-field cron expression (local time)." },
-        "on_start": { "type": "boolean", "description": "cron: fire once when the scheduler starts (default false)." },
-        "glob": { "type": "string", "description": "on_file: glob pattern relative to the project root (default *)." },
-        "debounce": { "$ref": "#/$defs/numeric", "description": "on_file: seconds the newest mtime must be stable before firing (>= 0, default 60)." },
-        "repo": { "type": "string", "description": "on_issue/on_pr: GitHub repo as owner/name (default: project-level github:; one of the two is required)." },
-        "labels": { "type": "array", "items": { "type": "string" }, "description": "on_issue: label filter (AND semantics)." },
-        "priority_labels": { "type": "array", "items": { "type": "string" }, "description": "on_issue: labels used to sort candidates (first match wins, ADR 0021)." },
-        "exclude_labels": { "type": "array", "items": { "type": "string" }, "description": "on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059)." },
-        "poll": { "$ref": "#/$defs/numeric", "description": "on_issue/on_pr/on_slack: poll interval in seconds (>= 0)." },
+        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time)." },
+        "on_start": { "x-types": ["cron"], "type": "boolean", "description": "cron: fire once when the scheduler starts (default false)." },
+        "glob": { "x-types": ["on_file"], "type": "string", "description": "on_file: glob pattern relative to the project root (default *)." },
+        "debounce": { "x-types": ["on_file"], "$ref": "#/$defs/numeric", "description": "on_file: seconds the newest mtime must be stable before firing (>= 0, default 60)." },
+        "repo": { "x-types": ["on_issue", "on_pr"], "type": "string", "description": "on_issue/on_pr: GitHub repo as owner/name (default: project-level github:; one of the two is required)." },
+        "labels": { "x-types": ["on_issue", "on_pr"], "type": "array", "items": { "type": "string" }, "description": "on_issue/on_pr: label filter (AND semantics)." },
+        "priority_labels": { "x-types": ["on_issue"], "type": "array", "items": { "type": "string" }, "description": "on_issue: labels used to sort candidates (first match wins, ADR 0021)." },
+        "exclude_labels": { "x-types": ["on_issue", "on_pr"], "type": "array", "items": { "type": "string" }, "description": "on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059)." },
+        "poll": { "x-types": ["on_issue", "on_pr", "on_slack"], "$ref": "#/$defs/numeric", "description": "on_issue/on_pr/on_slack: poll interval in seconds (>= 0)." },
         "reconcile": {
+          "x-types": ["on_issue", "on_pr"],
           "oneOf": [
             { "type": "boolean" },
             { "type": "string", "enum": ["head", "updated"] }
           ],
           "description": "on_issue: fire for every matching open issue without a run record (ADR 0014). on_pr: true/false, 'head' (per head SHA, ADR 0023) or 'updated' (per observed PR state: one run per `updated_at` seen at poll time; several changes between two polls give one run)."
         },
-        "skip_blocked": { "type": "boolean", "description": "on_issue with reconcile: true: skip issues with open 'blocked by' dependencies (ADR 0031)." },
-        "max_per_poll": { "$ref": "#/$defs/numeric", "description": "on_issue with reconcile: max runs started per poll (integer >= 1)." },
+        "skip_blocked": { "x-types": ["on_issue"], "type": "boolean", "description": "on_issue with reconcile: true: skip issues with open 'blocked by' dependencies (ADR 0031)." },
+        "max_per_poll": { "x-types": ["on_issue"], "$ref": "#/$defs/numeric", "description": "on_issue with reconcile: max runs started per poll (integer >= 1)." },
         "states": {
+          "x-types": ["on_pr"],
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "enum": ["open", "closed"] },
           "description": "on_pr: PR states to react to (default: open)."
         },
         "secret_env": {
+          "x-types": ["on_webhook", "on_alert"],
           "type": "string",
           "minLength": 1,
           "description": "on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required)."
         },
         "map": {
+          "x-types": ["on_webhook"],
           "type": "object",
           "additionalProperties": { "type": "string" },
           "description": "on_webhook: variable -> JSON path in the payload."
         },
         "replay_protection": {
+          "x-types": ["on_webhook"],
           "type": "boolean",
           "description": "on_webhook: require timestamp + nonce in the signature (replay protection, issue #60)."
         },
         "source": {
+          "x-types": ["on_alert"],
           "type": "string",
           "enum": ["sentry", "cloudwatch"],
           "description": "on_alert: alert source (required)."
         },
         "token_env": {
+          "x-types": ["on_slack"],
           "type": "string",
           "minLength": 1,
           "description": "on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec)."
         },
         "channels": {
+          "x-types": ["on_slack"],
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "pattern": "^C[0-9A-Z]+$" },
           "description": "on_slack: non-empty whitelist of channel IDs like C0123ABC (required)."
         },
-        "pattern": { "type": "string", "description": "on_slack: regex the alert text must match." },
-        "max_pages": { "$ref": "#/$defs/numeric", "description": "on_slack: history pages per channel and poll (integer >= 1, default 20)." },
-        "max_alert_chars": { "$ref": "#/$defs/numeric", "description": "on_slack: alert_text is truncated beyond this (integer >= 1, default 4000)." }
+        "pattern": { "x-types": ["on_slack"], "type": "string", "description": "on_slack: regex the alert text must match." },
+        "max_pages": { "x-types": ["on_slack"], "$ref": "#/$defs/numeric", "description": "on_slack: history pages per channel and poll (integer >= 1, default 20)." },
+        "max_alert_chars": { "x-types": ["on_slack"], "$ref": "#/$defs/numeric", "description": "on_slack: alert_text is truncated beyond this (integer >= 1, default 4000)." }
       },
       "allOf": [
         {

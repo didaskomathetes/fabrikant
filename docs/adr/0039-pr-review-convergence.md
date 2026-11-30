@@ -1,52 +1,72 @@
-# ADR 0039: Konvergente PR-Review-Runden und Fixes durch den Builder
+# ADR 0039: Converging PR review rounds and fixes by the builder
 
-**Status:** Vorgeschlagen (2026-10-23)
-**Ergänzt:** ADR 0010 (Dual-Identity-PR-Pipeline, Fix-Runden), ADR 0003 (Verdict-Vertrag).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Proposed (2026-10-23)
+**Amends:** ADR 0010 (dual-identity PR pipeline, fix rounds), ADR 0003 (verdict contract).
 
-Runs `20261023T000806Z-…` (PR #311) und `20261023T001958Z-…` (PR #313) scheiterten
-mit „nach 3 Runden immer noch changes_requested“, obwohl jede Fix-Runde die
-gemeldeten Findings behoben hatte. Ursachen:
+## Context
 
-- Jede Review-Runde ist ein frischer Reviewer ohne Kenntnis der Vorrunde. Er
-  sucht von vorn und findet auf einem großen Diff immer etwas Neues — kein
-  einziges Finding wurde zweimal gemeldet.
-- Die Fix-Runden liefen mit Backend/Modell des **Reviewers** (`step.backend`/
-  `step.model`), entgegen ADR 0010 („Developer-Agent fixt“). Der Cold Critic
-  korrigierte seine eigenen Findings, der nächste Cold Critic desselben Modells
-  bewertete das.
+Runs `20261023T000806Z-…` (PR #311) and `20261023T001958Z-…` (PR #313) failed
+with "still changes_requested after 3 rounds", although every fix round had
+resolved the reported findings. Causes:
 
-## Entscheidung
+- Every review round is a fresh reviewer without knowledge of the previous round. It
+  searches from scratch and always finds something new on a large diff — not a
+  single finding was reported twice.
+- The fix rounds ran with the backend/model of the **reviewer** (`step.backend`/
+  `step.model`), contrary to ADR 0010 ("the developer agent fixes"). The cold critic
+  corrected its own findings, and the next cold critic of the same model
+  judged the result.
 
-1. **Vorrunden-Kontext:** Ab Runde 2 enthält der Review-Prompt die Findings der
-   Vorrunde. Der Reviewer verifiziert sie zuerst; ein neues Finding meldet er
-   nur, wenn es `high` ist oder eine Regression der Fixes. Sind alle behoben und
-   gibt es kein solches neues Finding, ist das Verdict `approved`.
-2. **Finding-Limit:** `max_findings` (Default 5) — höchstens so viele Findings pro
-   Runde, schwerste zuerst, keine Nitpicks. Die Engine sortiert nach Severity und
-   kappt zusätzlich, falls der Reviewer das Limit ignoriert.
-3. **Suggestions:** Ein Finding darf ein optionales Feld `suggestion` (kurze,
-   konkrete Änderung) tragen. Es landet im GitHub-Review-Body und im Fix-Prompt
-   als Hinweis — der Reviewer schreibt selbst keinen Code.
-4. **Fixes durch den Builder:** Die Fix-Runde nutzt Backend/Modell des letzten
-   Agent-Steps (`ctx.last_agent_backend`/`last_agent_model`, von der Engine
-   getrackt), überschreibbar per `fix_backend`/`fix_model`. Ohne Builder-Step
-   greifen `FABRIKANT_AGENT_BACKEND`/`FABRIKANT_AGENT_MODEL`.
+## Overview
 
-## Konsequenzen
+From round 2 on, the reviewer first verifies the findings of the previous round; only new `high` findings or
+regressions block. Fix rounds run with the builder, not the reviewer.
 
-+ Review-Runden konvergieren: die Ziellinie bewegt sich nicht mehr pro Runde
-+ Fix-Runden in der Qualität des Builders; Cross-Model-Trennung bleibt intakt
-+ Kürzere, priorisierte Reviews (weniger Tokens, weniger Rauschen auf dem PR)
-- Ein in Runde 1 übersehenes Medium-Finding wird ab Runde 2 nicht mehr gemeldet
-  (bewusst: Runde 1 ist der volle Review; `high` bleibt immer blockierend)
-- Das Limit kann bei sehr großen Diffs echte Findings abschneiden — große
-  Änderungen gehören ohnehin in mehrere Issues (siehe Offene Punkte)
+```mermaid
+flowchart TD
+    A["review round (fresh reviewer)"] --> B{"round ≥ 2?"}
+    B -- "yes" --> C["previous round's findings in the prompt: verify them first"]
+    B -- "no" --> D["full review (round 1)"]
+    C --> E{"all previous findings fixed and no new high finding / no regression?"}
+    D --> E
+    E -- "yes" --> F["verdict: approved"]
+    E -- "no" --> G["findings (max. 5, most severe first, with optional suggestion)"]
+    G --> H["fix round by the builder (backend/model of the last agent step)"]
+    H --> A
+```
 
-## Offene Punkte (nicht Teil dieser Entscheidung)
+## Decision
 
-- **Severity-Gate** (`block_on: [high]`): Medium/Low in der letzten Runde →
-  Approve + Follow-up-Issue statt Run-Fail.
-- **Issue-Splitting im `refine`** bei großem Scope (Backend + Frontend + ADR)
-  über Sub-Issues mit Blocker-Abhängigkeiten (ADR 0031) statt gestackter PRs.
+1. **Previous-round context:** from round 2 on, the review prompt contains the findings of the
+   previous round. The reviewer verifies them first; it reports a new finding
+   only if it is `high` or a regression of the fixes. If all are fixed and
+   there is no such new finding, the verdict is `approved`.
+2. **Finding limit:** `max_findings` (default 5) — at most that many findings per
+   round, most severe first, no nitpicks. The engine sorts by severity and
+   also truncates in case the reviewer ignores the limit.
+3. **Suggestions:** a finding may carry an optional field `suggestion` (a short,
+   concrete change). It ends up in the GitHub review body and in the fix prompt
+   as a hint — the reviewer writes no code itself.
+4. **Fixes by the builder:** the fix round uses the backend/model of the last
+   agent step (`ctx.last_agent_backend`/`last_agent_model`, tracked by the
+   engine), overridable via `fix_backend`/`fix_model`. Without a builder step,
+   `FABRIKANT_AGENT_BACKEND`/`FABRIKANT_AGENT_MODEL` apply.
+
+## Consequences
+
++ Review rounds converge: the finish line no longer moves with every round
++ Fix rounds have the builder's quality; cross-model separation stays intact
++ Shorter, prioritized reviews (fewer tokens, less noise on the PR)
+- A medium finding overlooked in round 1 is no longer reported from round 2 on
+  (deliberate: round 1 is the full review; `high` always blocks)
+- The limit can cut off real findings on very large diffs — large
+  changes belong in several issues anyway (see open points)
+
+## Open points (not part of this decision)
+
+- **Severity gate** (`block_on: [high]`): medium/low in the last round →
+  approve + follow-up issue instead of failing the run.
+- **Issue splitting in `refine`** for a large scope (backend + frontend + ADR)
+  via sub-issues with blocker dependencies (ADR 0031) instead of stacked PRs.

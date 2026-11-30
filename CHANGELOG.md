@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
@@ -26,14 +28,21 @@ All notable changes to fabrikant are documented here. The format follows
 ### Fixed
 
 - Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
+- Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
+  the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
+  accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
 
+## [0.2.1] - 2026-11-30
+
 ### Security
 
 - The password inside a URL value such as `FABRIKANT_DB_URL` is masked in run logs, run records, exports and the API.
-  It was shown in clear text when a step printed the variable.
+  It was shown in clear text when a step printed the variable. Records written by 0.2.0 or earlier are not rewritten.
 
 ## [0.2.0] - 2026-11-29
 
@@ -177,6 +186,7 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.1
 [0.2.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.0
 [0.1.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.1.0

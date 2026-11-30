@@ -41,6 +41,10 @@ def python_references(source: str) -> tuple[set[str], set[str]]:
     return names, prefixes
 
 
+#: Heading in config.py where the registry starts.
+REGISTRY_MARKER = "# --- Registry of environment variables"
+
+
 def code_references() -> tuple[set[str], set[str]]:
     names: set[str] = set()
     prefixes: set[str] = set()
@@ -50,7 +54,8 @@ def code_references() -> tuple[set[str], set[str]]:
                 continue
             source = path.read_text(encoding="utf-8")
             if path == REPO / "src" / "fabrikant" / "config.py":
-                source = source.split("# --- Registry of environment variables")[0]
+                assert REGISTRY_MARKER in source, "the registry's own names would count as reads"
+                source = source.split(REGISTRY_MARKER)[0]
             found, starts = python_references(source)
             names |= found
             prefixes |= starts
@@ -85,7 +90,8 @@ def test_the_check_notices_an_unregistered_variable(source, expected):
 
 
 def test_no_entry_is_left_over():
-    """Every entry is still read somewhere (families and OIDC names are built from a prefix)."""
+    """Every entry is still read somewhere. Not checked for names under a prefix the code builds names from
+    (families, sandbox and OIDC settings): a removed one of those goes unnoticed."""
     names, prefixes = code_references()
     stale = [
         v.name

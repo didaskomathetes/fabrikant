@@ -1,41 +1,73 @@
-# ADR 0046: OIDC-Login (generischer Client, optionales Extra `fabrikant[oidc]`)
+# ADR 0046: OIDC login (generic client, optional extra `fabrikant[oidc]`)
 
-**Status:** Akzeptiert (2026-11-13)
-**Betrifft:** Auth-Modi aus ADR 0030 (dort als Folge-Issue #160 vorgesehen), Prinzip „Stdlib + PyYAML“ (Issue #160).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-13)
+**Affects:** auth modes from ADR 0030 (foreseen there as follow-up issue #160), principle "stdlib + PyYAML" (issue #160).
 
-In Firmen läuft die Anmeldung über einen zentralen IdP (Entra ID, Okta, Keycloak, AWS Cognito).
-Eigene Passwörter pro Tool sind dort meist nicht erlaubt. Alle genannten IdPs sprechen OpenID Connect.
+## Context
 
-## Entscheidung
+In companies, sign-in goes through a central IdP (Entra ID, Okta, Keycloak, AWS Cognito).
+Separate passwords per tool are usually not allowed there. All the IdPs named speak OpenID Connect.
 
-- **Ein generischer OIDC-Client** statt einzelner Integrationen (`FABRIKANT_AUTH=oidc`, Modul `oidc.py`).
-  Cognito & Co. werden nur als Konfigurationsbeispiele dokumentiert.
-- **Ablauf:** Authorization Code Flow mit PKCE (S256), `state` (einmalig, TTL 10 min, max. 1000 offene
-  Versuche) und `nonce`. Discovery über `<issuer>/.well-known/openid-configuration`; der `issuer` im
-  Dokument muss exakt zur Konfiguration passen. Token-Austausch per `client_secret_post`.
-  Issuer und IdP-Endpunkte müssen `https` sein (`http` nur für Loopback, z. B. lokaler Test-IdP).
-- **ID-Token-Prüfung:** Signatur per JWKS und `iss`, `aud`, `exp`, `iat`, `sub` Pflicht, `nonce`
-  gegen den gespeicherten Wert. Nur asymmetrische Algorithmen (RS/PS/ES); `none`/HS* sind ausgeschlossen.
-- **Rollen-Mapping:** `FABRIKANT_OIDC_ROLE_MAP="gruppe=rolle,…"` auf die Rollen aus ADR 0030, Claim per
-  `FABRIKANT_OIDC_GROUPS_CLAIM` (Default `groups`; Cognito: `cognito:groups`). Bei mehreren Treffern gewinnt
-  die höchste Rolle. **Ohne gemappte Rolle: kein Login** (403, keine Session). Das Mapping wird einmalig
-  beim Login ausgewertet; die Rolle ist in der Session fixiert (Änderungen am IdP wirken ab dem nächsten Login).
-- **Sessions:** Wie im Modus `local` (Cookie, CSRF, TTL). OIDC-Sessions tragen ihre Rolle selbst und
-  hängen nicht an `state/users.json`. Der Benutzername kommt aus `preferred_username`, `email` oder `sub`.
-  `FABRIKANT_TOKEN` bleibt unverändert als `admin`-API-Token. Kein Refresh-Token, kein Single Logout.
-- **Abhängigkeit (Abweichung von „Stdlib + PyYAML“):** Signaturprüfung braucht Krypto (RSA/ECDSA), die die
-  Stdlib nicht bietet; eine eigene Implementierung wäre ein Sicherheitsrisiko. Daher das **optionale Extra
-  `fabrikant[oidc]`** (`pyjwt[crypto]`). Ohne Extra bricht `fabrikant serve` im Modus `oidc` mit einer klaren
-  Meldung ab; alle anderen Modi bleiben abhängigkeitsfrei.
-- **Routes:** `GET /api/login/oidc` (Redirect zum IdP) und `GET /api/oidc/callback` sind öffentlich; die
-  UI leitet bei fehlender Session direkt zum IdP.
+## Overview
 
-## Konsequenzen
+The login follows the OIDC Authorization Code Flow with PKCE: Fabrikant generates `state`, `nonce`
+and the PKCE challenge, the IdP delivers the code, Fabrikant exchanges it for an ID token,
+verifies it via JWKS and derives the role from the groups claim.
 
-- ADR 0030 nennt `oidc` noch als abgelehnten Wert; dieser ADR löst das ein (ADR 0030 bleibt unverändert).
-- Der Session-Cookie ist `SameSite=Strict`; er wird nach dem IdP-Redirect gesetzt, API-Aufrufe der UI
-  sind same-site und enthalten ihn.
-- Der Rollenverlust am IdP wirkt erst nach Session-Ablauf (`FABRIKANT_SESSION_TTL`); kurze TTL wählen, wenn nötig.
-- Entra ID liefert Gruppen als Objekt-IDs (GUIDs) → diese im Mapping verwenden.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant F as Fabrikant
+    participant I as IdP (OIDC)
+
+    B->>F: GET /api/login/oidc (no session)
+    F->>F: generate state (single use, TTL 10 min), nonce, PKCE (S256)
+    F-->>B: redirect to the IdP (Authorization Code Flow)
+    B->>I: authorization (state, nonce, code_challenge)
+    I-->>B: redirect to /api/oidc/callback with code
+    B->>F: GET /api/oidc/callback
+    F->>I: token exchange (client_secret_post)
+    I-->>F: ID token
+    F->>F: verify JWKS signature + iss/aud/exp/iat/sub + nonce
+    F->>F: role mapping (groups claim → roles, highest wins)
+    alt mapped role
+        F-->>B: set session cookie (role fixed)
+    else no role
+        F-->>B: 403, no session
+    end
+```
+
+## Decision
+
+- **One generic OIDC client** instead of individual integrations (`FABRIKANT_AUTH=oidc`, module `oidc.py`).
+  Cognito and the like are only documented as configuration examples.
+- **Flow:** Authorization Code Flow with PKCE (S256), `state` (single use, TTL 10 min, max. 1000 open
+  attempts) and `nonce`. Discovery via `<issuer>/.well-known/openid-configuration`; the `issuer` in the
+  document must match the configuration exactly. Token exchange via `client_secret_post`.
+  Issuer and IdP endpoints must be `https` (`http` only for loopback, e.g. a local test IdP).
+- **ID token verification:** signature via JWKS, and `iss`, `aud`, `exp`, `iat`, `sub` required, `nonce`
+  checked against the stored value. Asymmetric algorithms only (RS/PS/ES); `none`/HS* are excluded.
+- **Role mapping:** `FABRIKANT_OIDC_ROLE_MAP="group=role,…"` onto the roles from ADR 0030, claim via
+  `FABRIKANT_OIDC_GROUPS_CLAIM` (default `groups`; Cognito: `cognito:groups`). With several matches the
+  highest role wins. **Without a mapped role: no login** (403, no session). The mapping is evaluated once
+  at login; the role is fixed in the session (changes at the IdP take effect from the next login).
+- **Sessions:** as in `local` mode (cookie, CSRF, TTL). OIDC sessions carry their role themselves and
+  do not depend on `state/users.json`. The user name comes from `preferred_username`, `email` or `sub`.
+  `FABRIKANT_TOKEN` stays unchanged as the `admin` API token. No refresh token, no single logout.
+- **Dependency (deviation from "stdlib + PyYAML"):** signature verification needs crypto (RSA/ECDSA), which the
+  stdlib does not offer; an own implementation would be a security risk. Hence the **optional extra
+  `fabrikant[oidc]`** (`pyjwt[crypto]`). Without the extra, `fabrikant serve` in `oidc` mode aborts with a clear
+  message; all other modes stay dependency-free.
+- **Routes:** `GET /api/login/oidc` (redirect to the IdP) and `GET /api/oidc/callback` are public; the
+  UI redirects directly to the IdP when there is no session.
+
+## Consequences
+
+- ADR 0030 still names `oidc` as a rejected value; this ADR delivers on it (ADR 0030 stays unchanged).
+- The session cookie is `SameSite=Strict`; it is set after the IdP redirect, and API calls of the UI
+  are same-site and include it.
+- Loss of a role at the IdP only takes effect after the session expires (`FABRIKANT_SESSION_TTL`); choose a short TTL if needed.
+- Entra ID delivers groups as object IDs (GUIDs) → use these in the mapping.

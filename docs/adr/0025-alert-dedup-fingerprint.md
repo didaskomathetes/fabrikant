@@ -11,6 +11,27 @@ error in the 5-minute `review-pr` cron (pipe bug,
 PR #124) produced 22 alert issues (#102–#123) for the same error — an
 alert flood that buried the actual signal and required manual cleanup.
 
+## Overview
+
+Every failed run is reduced to a stable fingerprint of the failure pattern;
+an open issue with the same fingerprint gets a comment instead of a new issue.
+
+```mermaid
+flowchart TD
+    fail["failed run"]
+    fp["fingerprint: project/loop + first failed step + normalized error text"]
+    lookup["lookup open alert issues (paginated)"]
+    found{"open issue with the same fingerprint?"}
+    comment["comment the existing issue"]
+    open["open a new issue with the fingerprint marker"]
+
+    fail --> fp --> lookup
+    lookup -- "lookup error (fail-safe)" --> open
+    lookup --> found
+    found -- yes --> comment
+    found -- "no (closed issues do not count)" --> open
+```
+
 ## Decision
 
 Alerts are deduplicated by a stable **fingerprint** of the failure pattern:
