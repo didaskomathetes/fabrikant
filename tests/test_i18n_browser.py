@@ -9,6 +9,7 @@ Lädt die UI mit deutscher bzw. englischer Browser-Sprache und prüft:
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 
 import pytest
@@ -142,3 +143,15 @@ def test_detail_view_renders_in_active_language(i18n_page):
         # Toggle-Button zeigt im Listen-Modus "Graph"; Run-Button ist übersetzt.
         assert pg.locator("#detail button:has-text('Graph')").count() >= 1
         assert pg.locator("#detail button:has-text('starten')").count() >= 1
+
+
+def test_llm_select_says_when_no_provider_is_configured(i18n_page, monkeypatch):
+    """No LLM provider → disabled dropdown with a translated hint that follows the language switch."""
+    for name in [n for n in os.environ if n.startswith("FABRIKANT_LLM")]:
+        monkeypatch.delenv(name)
+    option_text = "document.querySelector('#llmselect option')?.textContent === '{}'"
+    with i18n_page("de-DE") as pg:
+        pg.wait_for_function(option_text.format("kein Provider konfiguriert"))
+        assert pg.is_disabled("#llmselect")
+        pg.click("#langtoggle")
+        pg.wait_for_function(option_text.format("no provider configured"))
