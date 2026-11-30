@@ -343,6 +343,44 @@ def init_scratch_repo(path: str) -> None:
     _git(path, *commit, env=_GIT_IDENTITY)
 
 
+def _enclosing_worktree(directory: str) -> str | None:
+    """Root of the git worktree containing `directory` (a resolved path); None outside any."""
+    while True:
+        if os.path.lexists(os.path.join(directory, ".git")):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def _reject_escaping_symlinks(workdir: str) -> None:
+    """A symlink inside a git worktree must not lead the exchange out of it.
+
+    Repository content (committed or created by an agent) decides where such a link points, so
+    following it would bundle another host repository and apply the result there. Links outside
+    any worktree are the operator's own layout. The path is walked as the kernel resolves it.
+
+    Raises:
+        SandboxError: a component of `workdir` is a link that leaves its worktree."""
+    current = os.path.sep
+    for part in os.path.join(os.getcwd(), workdir).split(os.path.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        if not os.path.islink(step):
+            current = step
+            continue
+        target = os.path.realpath(step)
+        top = _enclosing_worktree(current)
+        if top is not None and os.path.commonpath((top, target)) != top:
+            raise SandboxError(t("sandbox.workdir_symlink_leaves_worktree", link=step, top=top))
+        current = target
+
+
 def _require_worktree_root(workdir: str) -> None:
     """`workdir` must be the root of a git worktree. In a subdirectory the
     bundle would contain the whole repo and the root-relative patch would be applied in the wrong place."""
@@ -387,6 +425,7 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
+        _reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
         base = _worktree_commit(workdir, tmpdir)
         _git(workdir, "update-ref", ref, base)
@@ -684,6 +723,7 @@ def run_shell(
         SandboxError: the exchange failed before or after the run (no result bundle, result rejected)."""
     from .procs import run_group  # local: procs registers atexit hooks
 
+    _reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
     top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
     rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
     # Read before the exchange: a config error must not leave refs/tmpdir behind.

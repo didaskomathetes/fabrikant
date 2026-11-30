@@ -750,3 +750,43 @@ def test_default_branch_refs(repo):
     _sh(repo, "git", "update-ref", "refs/remotes/origin/dev", "HEAD")
     _sh(repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
     assert sandbox.default_branch_refs(str(repo)) == ("refs/remotes/origin/dev",)  # target of origin/HEAD
+
+
+# ── Symlinked workdirs ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def other_repo(tmp_path: Path) -> Path:
+    """A second repository on the host that the exchange must never reach."""
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "private.txt").write_text("private")
+    return other
+
+
+@pytest.mark.parametrize("below", ["", "/deeper"])
+def test_workdir_link_out_of_the_worktree_is_rejected(repo: Path, other_repo: Path, below: str, monkeypatch):
+    (other_repo / "deeper").mkdir()
+    (repo / "sub").symlink_to(other_repo)
+    workdir = f"{repo}/sub{below}"
+    monkeypatch.setattr("fabrikant.procs.run_group", lambda *a, **k: pytest.fail("container started"))
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.prepare_exchange("s1", workdir)
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.run_shell("s2", "true", workdir, {}, 5)
+
+
+def test_workdir_link_chain_and_relative_target_are_rejected(repo: Path, other_repo: Path):
+    (repo / "hop").symlink_to("../other")
+    (repo / "sub").symlink_to("hop")
+    with pytest.raises(sandbox.SandboxError):
+        sandbox._reject_escaping_symlinks(f"{repo}/sub")
+
+
+def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Path, tmp_path: Path):
+    (repo / "pkg").mkdir()
+    (repo / "alias").symlink_to("pkg")
+    (tmp_path / "shortcut").symlink_to(repo)  # the operator's link, not part of any repository
+    for workdir in (f"{repo}/alias", f"{tmp_path}/shortcut", f"{tmp_path}/shortcut/alias", f"{repo}/pkg/.."):
+        sandbox._reject_escaping_symlinks(workdir)
