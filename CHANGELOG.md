@@ -37,6 +37,7 @@ All notable changes to fabrikant are documented here. The format follows
   and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
   Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
   the `kind` CI job tests it (#115, #140).
+- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
 
 ### Changed
 

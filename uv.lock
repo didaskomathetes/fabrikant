@@ -1158,6 +1158,9 @@ k8s = [
 oidc = [
     { name = "pyjwt", extra = ["crypto"] },
 ]
+postgres = [
+    { name = "psycopg", extra = ["binary"] },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -1185,12 +1188,13 @@ requires-dist = [
     { name = "kubernetes", marker = "extra == 'k8s'", specifier = ">=37" },
     { name = "llm-guard", marker = "extra == 'injection-llm-guard'", specifier = ">=0.3" },
     { name = "mcp", specifier = ">=2.3,<3" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'oidc'", specifier = ">=2.8" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
     { name = "sqlalchemy", specifier = ">=2.0" },
 ]
-provides-extras = ["oidc", "injection-llm-guard", "k8s"]
+provides-extras = ["oidc", "injection-llm-guard", "k8s", "postgres"]
 
 [package.metadata.requires-dev]
 dev = [

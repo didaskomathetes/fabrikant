@@ -23,7 +23,8 @@ RUN apt-get update \
     && useradd --uid 10001 --create-home fabrikant \
     && mkdir /data && chown fabrikant /data
 COPY --from=build /dist/*.whl /tmp/
-RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl
+# Extras of a server on Kubernetes: the Kubernetes sandbox runtime and the PostgreSQL driver (ADR 0075).
+RUN wheel="$(ls /tmp/*.whl)" && pip install --no-cache-dir "${wheel}[k8s,postgres]" && rm /tmp/*.whl
 USER fabrikant
 ENV FABRIKANT_HOME=/data \
     FABRIKANT_AUTH=local \
