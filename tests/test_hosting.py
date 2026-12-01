@@ -271,8 +271,8 @@ class TestGitLabBehaviour:
 
         def fake_request(self, method, path, payload=None, *, raw=False):
             calls.append(path)
-            # forward (base->head) count 2, reverse (head->base) count 1
-            return {"commit": {"count": 2 if "from=main" in path else 1}}
+            # GitLab's shape: the commits themselves. Two forward (base->head), one in reverse.
+            return {"commits": [{"id": "a"}, {"id": "b"}] if "from=main" in path else [{"id": "c"}]}
 
         monkeypatch.setattr(GitLabProvider, "_request", fake_request)
         res = GitLabProvider().compare("o/n", "main", "feat")
@@ -281,9 +281,10 @@ class TestGitLabBehaviour:
         assert any("from=feat&to=main" in c for c in calls)
 
     def test_compare_identical_refs_null_commit(self, monkeypatch):
-        # GitLab returns {"commit": null} for an empty/identical compare — must not crash.
+        # An empty/identical compare has no commits and ``commit: null`` — must not crash.
+        identical = {"commit": None, "commits": []}
         monkeypatch.setattr(
-            GitLabProvider, "_request", lambda self, method, path, payload=None, *, raw=False: {"commit": None}
+            GitLabProvider, "_request", lambda self, method, path, payload=None, *, raw=False: identical
         )
         res = GitLabProvider().compare("o/n", "main", "main")
         assert res == CompareResult(ahead_by=0, behind_by=0)
@@ -423,6 +424,7 @@ class TestGitLabApiSurface:
         assert [i.number for i in out] == [1, 2]
         query = rec.calls[0][1].split("?", 1)[1]
         assert "labels=a" in query and "order_by=created_at" in query and "sort=asc" in query
+        assert "state=opened" in query  # GitLab rejects GitHub's "open"
 
     def test_create_comment(self, monkeypatch):
         rec = _Recorder({"/notes": {"id": 9, "body": "hi", "author": {"username": "u"}}})

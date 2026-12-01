@@ -354,7 +354,7 @@ class GitLabProvider(Provider):
 
     def list_issues(self, ref, *, state="open", labels=None, sort="updated", direction="desc", page=1, per_page=100):
         query: dict[str, Any] = {
-            "state": state,
+            "state": _MR_STATE_MAP.get(state, state),
             "order_by": "updated_at" if sort == "updated" else "created_at",
             "sort": direction,
             "page": page,
@@ -452,12 +452,13 @@ class GitLabProvider(Provider):
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)
-        fwd = self._request("GET", f"/projects/{pid}/repository/compare?from={base}&to={head}")
-        # ``commit`` is ``null`` for an empty/identical compare — guard the nested access.
-        ahead = int(((fwd or {}).get("commit") or {}).get("count", 0) or 0)
-        rev = self._request("GET", f"/projects/{pid}/repository/compare?from={head}&to={base}")
-        behind = int(((rev or {}).get("commit") or {}).get("count", 0) or 0)
-        return CompareResult(ahead_by=ahead, behind_by=behind)
+
+        def commits_only_in(source: str, target: str) -> int:
+            query = urllib.parse.urlencode({"from": source, "to": target})
+            result = self._request("GET", f"/projects/{pid}/repository/compare?{query}")
+            return len((result or {}).get("commits") or [])  # GitLab lists the commits, it sends no count
+
+        return CompareResult(ahead_by=commits_only_in(base, head), behind_by=commits_only_in(head, base))
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):

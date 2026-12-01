@@ -77,7 +77,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 - GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
   GitHub. `skip_blocked` starts nothing there, since GitLab has no issue dependencies. Merge request diffs name
-  their files.
+  their files. Listing open issues and comparing branches work: the first was rejected by GitLab, the second always
+  reported no new commits, so the `pr` step created no merge request.
 - `on_pr` with GitLab: the trigger reads merge requests correctly. Before, it expected GitHub's payload and could
   not start runs.
 - The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
