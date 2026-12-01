@@ -155,6 +155,9 @@ jobs:
       - name: Kubernetes tests
         run: uv run pytest -m "k8s and not perf" -n 4
 
+  gitlab:
+    uses: ./.github/workflows/gitlab.yml
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest
