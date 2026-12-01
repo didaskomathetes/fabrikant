@@ -45,6 +45,11 @@ All notable changes to fabrikant are documented here. The format follows
   `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
   GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
   `Provider.authenticated_login` (default: not supported).
+- GitLab support for the bundled loops `develop`, `review-pr` and `escalation`: the `develop` loop runs end to end on
+  a real GitLab in CI with a stand-in agent. What is GitHub-only (relay, `commit_via: api`, native issue
+  dependencies, `update_branch`) is listed in [configuration](docs/configuration.md#gitlab). Template `develop`:
+  parameter `skip_blocked` (default `true`, unchanged); set it to `false` on GitLab, which has no issue dependencies.
+  Spec fields `gitlab_host` and `gitlab_base_url` are now in the schema and the spec reference.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 - Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
   agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;

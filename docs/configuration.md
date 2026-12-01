@@ -150,12 +150,59 @@ Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB
 identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
 credentials.
 
-Git over HTTP on GitLab: `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees)
-authenticate with the GitLab token when `origin` is an `http(s)` URL on the configured GitLab host: the spec's
-`gitlab_base_url` or `gitlab_host`, else `FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an
-HTTP header through git's environment configuration, not in the remote URL. Other hosts, SSH remotes and remotes
-with their own credentials use git's own setup. A personal access token with the `api` scope covers git; a
-project or group access token also needs `write_repository`.
+## GitLab
+
+fabrikant talks to GitHub or to a GitLab (gitlab.com or self-managed) through its hosting provider (ADR 0062). For
+GitLab, set in the spec:
+
+```yaml
+hosting: gitlab
+gitlab_host: gitlab.example.org  # or gitlab_base_url: http://gitlab.internal/api/v4
+loops:
+  develop:
+    use: develop
+    with:
+      repo: group/project
+      prompt_file: prompts/builder.md
+      lint_cmd: make lint
+      test_cmd: make test
+      builder_model: builder-model
+      reviewer_model: reviewer-model
+      skip_blocked: false  # GitLab has no issue dependencies
+```
+
+and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
+the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
+agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+`git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
+`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
+remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+
+**Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
+
+- triggers `on_issue` and `on_pr` (forks skipped unless `forks: true`; `states: [closed]` includes merged merge
+  requests), run retries;
+- steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
+  `human_gate`, `pr_merge`, `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
+- templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
+  `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and
+  `hotfix` use the same steps but are not run end to end in CI.
+
+**GitHub only:**
+
+- `relay` (GitLab support is planned for 0.3.1);
+- `commit_via: api` (GitHub signs the API commits);
+- native issue dependencies: the `on_issue` option `skip_blocked` and the `issue` actions `block` and `duplicate_of`.
+  With `skip_blocked: true` an `on_issue` poll on GitLab starts nothing: the `develop` template has the parameter
+  `skip_blocked` (default `true`), set it to `false` there;
+- `update_branch` of `pr_merge`: on GitLab the step merges without it, and GitLab refuses a merge that conflicts;
+- the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
+  `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
+  with the review marker for `escalation-check` to find it;
+- dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
+  account. A project whose approval rules forbid approval by the author refuses the reviewer's approval.
 
 ## Minimal spec
 
