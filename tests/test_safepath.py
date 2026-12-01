@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from fabrikant import config, gitops
@@ -6,6 +8,12 @@ from fabrikant.safepath import path_below
 
 def test_path_below_returns_the_joined_path(tmp_path):
     assert path_below(tmp_path, "project", "run.log") == tmp_path / "project" / "run.log"
+
+
+@pytest.mark.parametrize("root", [".", "relative", "./relative"])
+def test_path_below_accepts_a_relative_root(tmp_path, monkeypatch, root):
+    monkeypatch.chdir(tmp_path)
+    assert path_below(Path(root), "p", "r") == tmp_path / root / "p" / "r"
 
 
 @pytest.mark.parametrize("parts", [("..",), ("..", "x"), ("a", "..", ".."), ("/etc/passwd",), (".",), ("",)])
