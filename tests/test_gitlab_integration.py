@@ -268,3 +268,38 @@ def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo
     assert resumed["ok"]
     assert "needs human" not in provider.get_pr(repo, created.number).labels
     assert "needs human" in provider.get_issue(repo, bystander.number).labels
+
+
+def test_git_fetch_and_push_authenticate_with_the_gitlab_token(instance, provider, repo, tmp_path, monkeypatch):
+    """The project is private: git reaches it only with the token, which the remote URL does not carry."""
+    import subprocess
+
+    from fabrikant import gitops
+    from fabrikant.apicommit import push_branch
+    from fabrikant.hosting import spec_context
+
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")  # a refused login fails instead of asking
+    remote = f"{instance.api_url.removesuffix('/api/v4')}/{repo}.git"
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote], check=True)
+    branch = f"pushed-{uuid.uuid4().hex[:6]}"
+
+    with spec_context({"hosting": "gitlab", "gitlab_base_url": instance.api_url}):
+        gitops._git_fetch(root, "main")
+        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "checkout", "-q", "-b", branch, "origin/main"], check=True)
+        (root / "pushed.txt").write_text("pushed\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "pushed"], check=True)
+        push_branch(root, branch)
+
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    branches = instance.call("GET", f"/projects/{repo.replace('/', '%2F')}/repository/branches/{branch}")
+    assert branches["commit"]["id"] == head.strip()
+    assert (
+        "@"
+        not in subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True
+        ).stdout
+    )
