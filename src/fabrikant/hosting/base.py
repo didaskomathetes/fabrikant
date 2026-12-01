@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+
 # --------------------------------------------------------------------------- errors
 
 
@@ -75,9 +77,18 @@ class Issue:
     raw: dict = field(default_factory=dict, repr=False)
 
 
+def change_key(updated_at: str, head_sha: str) -> str:
+    """What tells two snapshots of a pull request apart (:attr:`PullRequest.change_key`)."""
+    return updated_at or head_sha
+
+
 @dataclass
 class PullRequest:
-    """A normalized pull request / merge request."""
+    """A normalized pull request / merge request.
+
+    Fields added after the first release default to "unknown", never to a value that grants trust, so
+    adapters written before them keep working. Read them through the properties.
+    """
 
     number: int
     title: str
@@ -90,6 +101,19 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # Whether the source branch lives in another repository; None: the provider does not say.
+    from_fork: bool | None = None
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+
+    @property
+    def same_repository(self) -> bool:
+        """True only if the source branch is known to be in this repository; unknown is not trusted."""
+        return self.from_fork is False
+
+    @property
+    def change_key(self) -> str:
+        """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
+        return change_key(self.updated_at, self.head_sha)
 
 
 @dataclass
@@ -148,10 +172,6 @@ class WebhookEvent:
     raw: dict = field(default_factory=dict, repr=False)
 
 
-#: The canonical GitHub host (used for host-based provider inference).
-GITHUB_HOST = "github.com"
-
-
 def repo_host(ref: str | None) -> str | None:
     """The host of a repo reference, or ``None`` for a bare ``owner/name`` slug.
 
@@ -178,8 +198,8 @@ class Provider(ABC):
     The ABC documents the contract and gives a single place to add operations. New
     adapters should subclass :class:`BaseProvider` (which defaults the optional
     operations to :class:`HostingNotSupported`) and register via
-    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063); duck-typing is also
-    accepted, like ``AgentBackend``/``RunLauncher``.
+    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063). Adapters that don't subclass
+    it are wrapped (:mod:`fabrikant.hosting.compat`), which is deprecated.
 
     All methods take ``ref`` — an ``owner/name`` slug or a full clone/API URL — and
     resolve it via :meth:`parse_repo`. Tokens are resolved per call by the adapter
@@ -189,11 +209,19 @@ class Provider(ABC):
     #: provider name (``github`` / ``gitlab``)
     name: str = "abstract"
 
+    @property
+    def adapter_name(self) -> str:
+        """Class name of the adapter, for messages to its owner."""
+        return type(self).__name__
+
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""
         return True
 
     # -- repo / urls ---------------------------------------------------------
+    # True where issue listings say how many blockers an issue has (GitHub): no summary then means none.
+    sends_dependency_summary: bool = False
+
     @abstractmethod
     def parse_repo(self, ref: str) -> RepoRef:
         """Parse ``ref`` (``owner/name`` or a URL) into a :class:`RepoRef`."""
@@ -236,6 +264,24 @@ class Provider(ABC):
 
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
+
+    # Pull/merge request variants of the issue calls. Default: the issue call, right where both share one number
+    # space (GitHub); a host with separate numbers must override them.
+    def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
+        """Label a pull/merge request."""
+        self.add_labels(ref, number, labels)
+
+    def remove_pr_label(self, ref: str, number: int, label: str) -> bool:
+        """Remove a label from a pull/merge request; ``False`` if it was already gone."""
+        return self.remove_label(ref, number, label)
+
+    def create_pr_comment(self, ref: str, number: int, body: str) -> Comment:
+        """Comment on a pull/merge request."""
+        return self.create_comment(ref, number, body)
+
+    def list_pr_comments(self, ref: str, number: int, *, page: int = 1, per_page: int = 100) -> list[Comment]:
+        """Comments of a pull/merge request, oldest first."""
+        return self.list_comments(ref, number, page=page, per_page=per_page)
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:

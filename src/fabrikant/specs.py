@@ -760,6 +760,9 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     on_start = trig.get("on_start")
     if on_start is not None and (ttype != "cron" or not isinstance(on_start, bool)):
         errs.append(_t("specs.loop_trigger_on_start_only", lname=lname, i=i, on_start=on_start))
+    forks = trig.get("forks")
+    if forks is not None and (ttype != "on_pr" or not isinstance(forks, bool)):
+        errs.append(_t("specs.loop_trigger_forks_only", lname=lname, i=i, forks=forks))
     if ttype == "on_pr":
         states = trig.get("states")
         if states is not None and (

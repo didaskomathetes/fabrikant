@@ -38,6 +38,7 @@ from . import config, cron, pause
 from .failures import parse_kind, parse_retry_after
 from .filelock import locked
 from .gitops import SPEC_ENV_FILE_KEY, project_github
+from .hosting import Issue, PullRequest, get_provider
 from .i18n import t as _t
 from .retry import RetryPolicy
 from .runmodel import FAILED_RUN_STATUSES, FailureKind, InvalidTransition, RunStatus, check_transition
@@ -470,6 +471,13 @@ def pr_accepts_closed(spec: dict, loop_name: str) -> bool:
     return bool(trigs) and "closed" in {str(s) for s in trigs[0].get("states") or []}
 
 
+def pr_accepts_forks(spec: dict, loop_name: str) -> bool:
+    """Does the (key-giving, first) ``on_pr`` trigger fire on PRs from forks (``forks: true``)?
+    Otherwise a retry of a fork PR's run starts nothing, as the trigger would not."""
+    trigs = _loop_triggers(spec, loop_name, "on_pr")
+    return bool(trigs) and trigs[0].get("forks") is True
+
+
 # ---------------------------------------------------------------- Cron-Intervall
 
 
@@ -765,12 +773,11 @@ def _trigger_for_key(trigger_key: str, initial_vars: dict | None = None, *, per_
         kind, _repo, num = m.groups()
         if kind == "pr":
             # lokal: scheduler importiert engine (Zyklus)
-            from .scheduler import _pr_trigger, _pr_update_trigger
+            from .scheduler import _pr_run_trigger
 
             v = initial_vars or {}
-            if per_update:
-                return _pr_update_trigger(int(num), str(v.get("pr_updated_at") or ""))
-            return _pr_trigger(int(num), str(v.get("pr_head_sha") or ""))
+            head_sha, updated_at = str(v.get("pr_head_sha") or ""), str(v.get("pr_updated_at") or "")
+            return _pr_run_trigger(int(num), head_sha, updated_at, per_head=True, per_update=per_update)
         return f"on_{kind}:#{num}"
     return "cron"
 
@@ -781,25 +788,34 @@ def _is_update_trigger(trigger: str) -> bool:
     return bool(_PR_UPDATE_TRIGGER_RE.match(trigger or ""))
 
 
-def _attempt_vars(trigger_key: str, *, accept_closed: bool = False) -> tuple[dict | None, bool]:
+def _attempt_vars(
+    trigger_key: str, spec: dict | None = None, *, accept_closed: bool = False, accept_forks: bool = False
+) -> tuple[dict | None, bool]:
     """Fresh trigger variables for an attempt (issue/PR content may have
     changed; an attempt passes through all gates again, ADR 0036 no. 5).
 
     Returns ``(vars, api_error)``: ``vars=None`` means the trigger no longer
     applies (issue/PR gone or closed) — except ``api_error=True``
     (transient, chain stays pending). ``accept_closed`` (:func:`pr_accepts_closed`):
-    a closed PR still counts. Cron triggers have no variables:
+    a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
+    (:func:`pr_accepts_forks`). Cron triggers have no variables:
     ``({}, False)``."""
-    from .scheduler import issue_vars, pr_vars  # lokal: scheduler importiert engine (Zyklus)
+    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # lokal: scheduler importiert engine (Zyklus)
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
         return {}, False
     kind, repo, num = m.groups()
-    data, api_error = _gh_get(repo, kind, num, accept_closed=accept_closed and kind == "pr")
-    if data is None:
+    item, api_error = _load_item(spec or {}, repo, kind, int(num), accept_closed=accept_closed and kind == "pr")
+    if item is None:
         return None, api_error
-    return (issue_vars(data) if kind == "issue" else pr_vars(data)), False
+    if isinstance(item, Issue):
+        return issue_vars(item), False
+    if not item.same_repository and not accept_forks:
+        if item.from_fork is None:
+            print(unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
+        return None, False
+    return pr_vars(item), False
 
 
 def _dedupe_vars(trigger_key: str) -> dict | None:
@@ -812,38 +828,35 @@ def _dedupe_vars(trigger_key: str) -> dict | None:
     return {f"{kind}_number": int(num)}
 
 
-_GH_ENDPOINTS = {"issue": "issues", "pr": "pulls"}
+def _load_item(
+    spec: dict, repo: str, kind: str, num: int, *, accept_closed: bool = False
+) -> tuple[Issue | PullRequest | None, bool]:
+    """Load the open issue or open PR ``num`` of ``repo`` from the project's code host.
 
+    Returns ``(item, api_error)``:
 
-def _gh_get(repo: str, kind: str, num: str, *, accept_closed: bool = False) -> tuple[dict | None, bool]:
-    """Load the open issue or open PR ``num`` from ``repo``.
-
-    Returns ``(data, api_error)``:
-
-    - ``(dict, False)``: present and open (or closed with ``accept_closed``);
+    - ``(item, False)``: present and open (or closed with ``accept_closed``);
     - ``(None, False)``: definitively gone (HTTP 404, closed, merged);
     - ``(None, True)``: API error or no token (transient — chain stays pending)."""
-    from .gitops import _gh_api, _gh_token_safe
-
     label = f"{repo} {kind} #{num}"
-    tok = _gh_token_safe()
-    if not tok:
-        return None, True
     try:
-        data = _gh_api("GET", f"https://api.github.com/repos/{repo}/{_GH_ENDPOINTS[kind]}/{num}", tok)
+        provider = get_provider(repo, spec=spec)
+        if not provider.has_credentials():
+            return None, True
+        item = (provider.get_issue if kind == "issue" else provider.get_pr)(repo, num)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None, False
         print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
+    except (AttributeError, KeyError, TypeError):  # the answer is not an issue/PR
+        return None, False
     except Exception as e:
         print(_t("retry_chains.fabrikant_retry_could_not_be", label=label, e=e))
         return None, True
-    if not isinstance(data, dict) or "number" not in data:
+    if item.number != num or (item.state != "open" and not accept_closed):
         return None, False
-    if data.get("state") == "closed" and not accept_closed:
-        return None, False
-    return data, False
+    return item, False
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,7 +870,7 @@ class _Attempt:
     slot (ADR 0015); pause does not block (only ``disabled``). If it cannot
     start, the chain is back to ``exhausted`` and under the already
     reported run id there is an ``error`` record with the reason.
-    ``accept_closed``: see :func:`pr_accepts_closed`. ``actor``:
+    ``accept_closed``/``accept_forks``: see :func:`pr_accepts_closed`/:func:`pr_accepts_forks`. ``actor``:
     triggering user → ``started_by`` (audit, ADR 0030). ``github_env_file``: token file
     of the project for reloading the trigger variables (``project_github``)."""
 
@@ -866,8 +879,10 @@ class _Attempt:
     attempt: int
     manual: bool = False
     accept_closed: bool = False
+    accept_forks: bool = False
     actor: str | None = None
     github_env_file: str | None = None
+    spec: dict | None = None  # for the code host (`hosting`, `gitlab_host`)
 
     def blocked_reason(self) -> str | None:
         c = self.chain
@@ -959,7 +974,9 @@ class _Attempt:
             self.abort(reason)
             return None
         with project_github({SPEC_ENV_FILE_KEY: self.github_env_file}):
-            initial_vars, api_error = _attempt_vars(c.trigger_key, accept_closed=self.accept_closed)
+            initial_vars, api_error = _attempt_vars(
+                c.trigger_key, self.spec, accept_closed=self.accept_closed, accept_forks=self.accept_forks
+            )
         if initial_vars is None:
             if api_error:
                 self.abort(_t("retry_chains.github_not_reachable"))
@@ -1119,7 +1136,9 @@ def start_due_attempts(projects: dict[str, dict] | None = None) -> list[str]:
                 run_id,
                 attempt,
                 accept_closed=pr_accepts_closed(spec, chain.loop),
+                accept_forks=pr_accepts_forks(spec, chain.loop),
                 github_env_file=spec.get(SPEC_ENV_FILE_KEY),
+                spec=spec,
             )
         )
     return started
@@ -1322,8 +1341,10 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
         0,
         manual=True,
         accept_closed=pr_accepts_closed(spec, loop),
+        accept_forks=pr_accepts_forks(spec, loop),
         actor=actor,
         github_env_file=spec.get(SPEC_ENV_FILE_KEY),
+        spec=spec,
     )
     try:
         _spawn_manual(attempt)

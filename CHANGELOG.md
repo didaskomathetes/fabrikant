@@ -6,8 +6,19 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Deprecated
+
+- Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
+  compatibility wrapper that logs a warning, and will be rejected by a later release.
+
 ### Security
 
+- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
+  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
+  credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
+  should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
+  sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
+  as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
 - HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
   return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
   reaches the server).
@@ -52,6 +63,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The `llm-guard` detector (extra `injection-llm-guard`) no longer uses the `llm-guard` library, which is no longer
+  maintained (archived upstream). It loads the same model through `transformers` 5.10 or newer. Detector and extra
+  keep their names; findings now show the model's injection probability. This drops the vulnerable versions of
+  `transformers` and `json-repair`. A GPU is not needed. As installed from 0.2.x, the old extra failed to import.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -70,6 +85,21 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
+  head SHA is refused if the source branch moved on.
+- GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
+  before, a merge right after the merge request was created failed with HTTP 405. The `escalation` step reads and
+  changes the merge request (comments, labels) instead of the issue with the same number.
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
+- GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
+  request for its branch again instead of failing to create a second one.
+- GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
+  GitHub. `skip_blocked` starts nothing there, since GitLab has no issue dependencies. Merge request diffs name
+  their files. Listing open issues and comparing branches work: the first was rejected by GitLab, the second always
+  reported no new commits, so the `pr` step created no merge request.
+- `on_pr` with GitLab: the trigger reads merge requests correctly. Before, it expected GitHub's payload and could
+  not start runs.
 - The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
   checkout error. It now reports git's own error.
 - `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it

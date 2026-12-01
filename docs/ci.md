@@ -1,13 +1,14 @@
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
-`sandbox`, `browser`, `package`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
+`sandbox`, `kubernetes`, `gitlab`, `browser`, `package`, `classifier`; tag releases use `release.yml` ([releasing.md](releasing.md)), which runs all of these jobs on the tagged commit before
+publishing. The workflow runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
 ## Jobs
 
-- `test`: `uv sync --frozen`, then JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
+- `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
   warnings don't) and a dependency audit (`pip-audit` against the locked environment), then `scripts/lint.sh`
   (ruff check + format, pyright, bandit from severity medium), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
@@ -18,6 +19,9 @@ Jobs run in the repository root (no `working-directory`).
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-backends-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
+- `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
+  (`pytest -m classifier`). torch comes from PyTorch's CPU index, the rest at the locked versions; the model (about
+  0.7 GB) is cached. Elsewhere the tests are skipped unless `FABRIKANT_TEST_CLASSIFIER` is set.
 - `sandbox`: integration tests with a real agent container (`pytest -m docker`). It builds the tiny image from
   `tests/sandbox_stub/` (git plus stand-in agent CLIs), so it needs no tokens, model or network at test time.
   Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image. Among them: the
@@ -40,6 +44,16 @@ Jobs run in the repository root (no `working-directory`).
     FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:latest FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
     FABRIKANT_TEST_K8S_PROXY_URL=<printed> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
   scripts/kind-cluster.sh down fabrikant-dev
+  ```
+- `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`) against a throwaway
+  GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`). It needs no external tokens: the script creates a short-lived token on the container. The job
+  sets `FABRIKANT_TEST_GITLAB_REQUIRED`, so a missing server fails the tests instead of skipping them; elsewhere they
+  are skipped without `FABRIKANT_TEST_GITLAB_URL`. Locally (Docker, about 4 GB of free memory, several minutes):
+
+  ```bash
+  eval "$(scripts/gitlab-test-server.sh up | sed 's/^/export /')"
+  uv run pytest -m gitlab
+  scripts/gitlab-test-server.sh down
   ```
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 

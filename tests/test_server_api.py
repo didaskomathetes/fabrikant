@@ -415,6 +415,20 @@ def test_get_static_missing(fabrikant_url):
     assert status == 404
 
 
+def test_get_static_serves_subdirectories_only_below_web_dir(fabrikant_home, fabrikant_url):
+    (fabrikant_home / "web" / "css").mkdir()
+    (fabrikant_home / "web" / "css" / "app.css").write_text("body{}")
+    (fabrikant_home / "marker.txt").write_text("outside-web-dir")
+    (fabrikant_home / "web" / "link.txt").symlink_to(fabrikant_home / "marker.txt")
+    assert _get(f"{fabrikant_url}/css/app.css")[:2] == (200, "body{}")
+    for path in ("/../marker.txt", "/css/../../marker.txt", "/link.txt", f"//{fabrikant_home}/marker.txt"):
+        conn = http.client.HTTPConnection(fabrikant_url.removeprefix("http://"), timeout=10)
+        conn.request("GET", path)  # http.client sends the path as written, without normalising ".."
+        response = conn.getresponse()
+        assert (response.status, response.read()) == (404, b""), path
+        conn.close()
+
+
 # ---------------------------------------------------------------- POST
 def test_post_runs_starts(fabrikant_url, monkeypatch):
 
