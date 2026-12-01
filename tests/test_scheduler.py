@@ -773,3 +773,49 @@ def test_forks_key_is_validated(ttype, forks, valid):
 
     errors = _validate_trigger("l", 0, {"type": ttype, "forks": forks}, {"github": "o/r"})
     assert (not any("forks" in e for e in errors)) is valid
+
+
+def _mr(iid, **extra):
+    """Merge request as the GitLab REST API returns it."""
+    return {
+        "iid": iid,
+        "title": "MR title",
+        "description": "MR body",
+        "state": "opened",
+        "labels": ["fabrikant"],
+        "web_url": f"https://gitlab.example/o/r/-/merge_requests/{iid}",
+        "source_branch": "feature/x",
+        "target_branch": "main",
+        "sha": "abc123",
+        "updated_at": "t1",
+        "source_project_id": 1,
+        "target_project_id": 1,
+        **extra,
+    }
+
+
+def test_on_pr_with_gitlab_merge_requests(monkeypatch):
+    """Labels, head SHA, variables and the fork filter work on GitLab payloads."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    mrs = [_mr(1), _mr(2, source_project_id=2), _mr(3, labels=["fabrikant", "needs human"]), _mr(4, labels=[])]
+    monkeypatch.setattr(GitLabProvider, "has_credentials", lambda self: True)
+    monkeypatch.setattr(GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: mrs)
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda repo, spec=None, role="dev": GitLabProvider())
+    fired = []
+    monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((t, kw["initial_vars"])))
+    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())
+    trig = {"repo": "o/r", "poll": 0, "labels": ["fabrikant"], "exclude_labels": ["needs human"], "reconcile": "head"}
+
+    fabrikant.Scheduler()._check_pr("p", "l", {}, trig)
+
+    assert [t for t, _ in fired] == ["on_pr:#1@abc123"]
+    assert fired[0][1] == {
+        "pr_number": 1,
+        "pr_title": "MR title",
+        "pr_url": "https://gitlab.example/o/r/-/merge_requests/1",
+        "pr_head_ref": "feature/x",
+        "pr_head_sha": "abc123",
+        "pr_updated_at": "t1",
+        "pr_body": "MR body",
+    }

@@ -73,6 +73,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `on_pr` with GitLab: the trigger reads merge requests correctly. Before, it expected GitHub's payload and could
+  not start runs.
 - The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
   checkout error. It now reports git's own error.
 - `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it

@@ -790,6 +790,7 @@ def _attempt_vars(trigger_key: str, *, accept_closed: bool = False) -> tuple[dic
     (transient, chain stays pending). ``accept_closed`` (:func:`pr_accepts_closed`):
     a closed PR still counts. Cron triggers have no variables:
     ``({}, False)``."""
+    from .hosting.github import _pr_from  # `_gh_get` returns GitHub payloads
     from .scheduler import issue_vars, pr_vars  # lokal: scheduler importiert engine (Zyklus)
 
     m = _GH_KEY_RE.match(trigger_key)
@@ -799,7 +800,7 @@ def _attempt_vars(trigger_key: str, *, accept_closed: bool = False) -> tuple[dic
     data, api_error = _gh_get(repo, kind, num, accept_closed=accept_closed and kind == "pr")
     if data is None:
         return None, api_error
-    return (issue_vars(data) if kind == "issue" else pr_vars(data)), False
+    return (issue_vars(data) if kind == "issue" else pr_vars(_pr_from(data))), False
 
 
 def _dedupe_vars(trigger_key: str) -> dict | None:

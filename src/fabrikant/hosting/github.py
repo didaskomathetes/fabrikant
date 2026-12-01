@@ -101,6 +101,7 @@ def _pr_from(raw: dict) -> PullRequest:
         mergeable=raw.get("mergeable"),
         raw=raw,
         from_fork=_is_from_fork(head, base),
+        updated_at=str(raw.get("updated_at") or ""),
     )
 
 

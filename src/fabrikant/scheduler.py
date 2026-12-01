@@ -127,17 +127,16 @@ def issue_vars(issue: dict) -> dict:
     }
 
 
-def pr_vars(pr: dict) -> dict:
-    """Trigger variables of an on_pr run from a GitHub PR (untrusted!)."""
-    head = pr.get("head") or {}
+def pr_vars(pr: PullRequest) -> dict:
+    """Trigger variables of an on_pr run from a pull/merge request (untrusted!)."""
     return {
-        "pr_number": pr["number"],
-        "pr_title": pr.get("title", ""),
-        "pr_url": pr.get("html_url", ""),
-        "pr_head_ref": head.get("ref", ""),
-        "pr_head_sha": head.get("sha", ""),
-        "pr_updated_at": pr.get("updated_at") or "",
-        "pr_body": pr.get("body") or "",
+        "pr_number": pr.number,
+        "pr_title": pr.title,
+        "pr_url": pr.url,
+        "pr_head_ref": pr.head_ref,
+        "pr_head_sha": pr.head_sha,
+        "pr_updated_at": pr.updated_at,
+        "pr_body": pr.body,
     }
 
 
@@ -708,18 +707,18 @@ class Scheduler(threading.Thread):
         if trig.get("forks") is not True:
             _log_skipped_forks(st, repo, [pr.number for pr in found if pr.from_fork])
             found = [pr for pr in found if not pr.from_fork]
-        prs = [pr.raw for pr in found]
         # AND semantics: the PR must have ALL required labels — the GitHub API
         # filters only OR. Without this e.g. 'needs approval' would also hit
         # non-fabrikant PRs (ADR 0011).
         if required_labels:
-            prs = [pr for pr in prs if set(required_labels) <= _label_names(pr)]
-        prs = _without_excluded(prs, [str(x) for x in (trig.get("exclude_labels") or [])])
+            found = [pr for pr in found if set(required_labels) <= set(pr.labels)]
+        excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
+        prs = [pr for pr in found if not excluded & set(pr.labels)]
         # Track state + updated_at per PR: a state change (e.g. open→closed)
         # is its own fire event, an update (same state, new
         # updated_at) likewise; unchanged → no fire (dedup).
 
-        cur = {pr["number"]: (pr.get("state", "open"), pr.get("updated_at", "")) for pr in prs}
+        cur = {pr.number: (pr.state or "open", pr.updated_at) for pr in prs}
         prev = st["seen"]
         # Merge (not replace): a PR that falls out of the paginated window and
         # returns unchanged must not fire again. Retention: limited to
@@ -735,14 +734,12 @@ class Scheduler(threading.Thread):
         st["floor"] = floor
         done = loop_run_triggers(name, lname) if reconcile else set()
         for pr in prs:
-            num = pr["number"]
-            state = pr.get("state", "open")
-            upd = pr.get("updated_at", "")
-            head_sha = (pr.get("head") or {}).get("sha", "")
+            num, upd, head_sha = pr.number, pr.updated_at, pr.head_sha
+            state = pr.state or "open"
             kind = _pr_fire_kind(prev, state, upd, num, floor, reconcile, per_head, head_sha, done, per_update)
             if kind is None:
                 continue
-            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.get('title', '')}")
+            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.title}")
             trigger = _pr_run_trigger(num, head_sha, upd, per_head=per_head, per_update=per_update)
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 

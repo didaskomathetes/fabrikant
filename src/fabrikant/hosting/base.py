@@ -93,6 +93,7 @@ class PullRequest:
     # Source branch lives in another repository. Defaults to True: a provider that cannot tell
     # must not have outside contributions treated as its own (`on_pr` skips them).
     from_fork: bool = True
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); `on_pr` dedup key
 
 
 @dataclass

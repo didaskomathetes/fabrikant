@@ -894,7 +894,9 @@ def test_trigger_vars_helpers():
         "issue_body": "",
         "issue_commit_type": "chore",
     }
-    v = pr_vars({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}})
+    from fabrikant.hosting.github import _pr_from
+
+    v = pr_vars(_pr_from({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}}))
     assert (v["pr_number"], v["pr_head_ref"], v["pr_head_sha"], v["pr_body"]) == (7, "b", "s", "")
 
 
