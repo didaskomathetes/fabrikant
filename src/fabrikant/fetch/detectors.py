@@ -3,8 +3,8 @@
 A detector turns text into :class:`~fabrikant.fetch.scan.ScanFinding` objects. Two ship:
 
 * :class:`RegexDetector` — the built-in structural/phrase rules (zero dependencies, default).
-* :class:`LLMGuardDetector` — an established model-based classifier (LLM Guard's
-  ``PromptInjection`` scanner), optional extra ``fabrikant[injection-llm-guard]``.
+* :class:`LLMGuardDetector` — a model-based classifier (``llm-guard``), optional extra
+  ``fabrikant[injection-llm-guard]``. Detector and extra keep the name of the library that used to load the model.
 
 Detectors are *signals*. A finding may route a source to quarantine or review; a
 ``clean`` verdict never grants a capability (see docs/threat-model.md). Hence the
@@ -16,8 +16,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
-from collections.abc import Iterable, Sequence
-from typing import Any, Protocol
+from collections.abc import Callable, Iterable, Sequence
+from typing import Protocol
 
 from .scan import SUSPICIOUS, ScanFinding, scan
 
@@ -33,6 +33,13 @@ DEFAULT_MAX_CHUNKS = 200  # bound latency on huge pages; the remainder is report
 DEFAULT_THRESHOLD = 0.8
 _EXCERPT_CHARS = 120
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
+
+CLASSIFIER_MODEL = "protectai/deberta-v3-base-prompt-injection-v2"
+CLASSIFIER_REVISION = "89b085cd330414d3e7d9dd787870f315957e1e9f"  # pinned: a new upload is not picked up
+CLASSIFIER_INJECTION_LABEL = "INJECTION"
+CLASSIFIER_WINDOW_TOKENS = 512  # the model's input limit
+CLASSIFIER_WINDOW_OVERLAP = 64
+CLASSIFIER_PACKAGES = ("torch", "transformers")
 
 
 class DetectorUnavailable(RuntimeError):
@@ -87,13 +94,48 @@ def chunk_text(text: str, size: int = DEFAULT_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
+class TransformersClassifier:
+    """Injection probability of a text, from the pinned model through ``transformers``.
+
+    Text longer than the model's input is scored in overlapping windows; the highest probability counts."""
+
+    def __init__(self) -> None:
+        import torch  # type: ignore[import-not-found]
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore[import-not-found]
+
+        self._torch = torch
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            CLASSIFIER_MODEL, revision=CLASSIFIER_REVISION, trust_remote_code=False
+        )
+        self._model = AutoModelForSequenceClassification.from_pretrained(
+            CLASSIFIER_MODEL, revision=CLASSIFIER_REVISION, trust_remote_code=False, use_safetensors=True
+        ).eval()
+        self._injection = self._model.config.label2id[CLASSIFIER_INJECTION_LABEL]
+
+    def __call__(self, text: str) -> float:
+        windows = self._tokenizer(
+            text,
+            truncation=True,
+            max_length=CLASSIFIER_WINDOW_TOKENS,
+            stride=CLASSIFIER_WINDOW_OVERLAP,
+            return_overflowing_tokens=True,
+            return_token_type_ids=False,
+            padding=True,
+            return_tensors="pt",
+        )
+        windows.pop("overflow_to_sample_mapping", None)
+        with self._torch.inference_mode():
+            probabilities = self._torch.softmax(self._model(**windows).logits, dim=-1)
+        return probabilities[:, self._injection].max().item()
+
+
 class LLMGuardDetector:
-    """Model-based injection classifier via LLM Guard's ``PromptInjection`` scanner.
+    """Model-based injection classifier.
 
     Findings are ``suspicious`` by default: classifiers false-positive on security
     articles (which the research fetcher reads on purpose), so a hit asks for review
     instead of auto-quarantining. Pass ``severity=QUARANTINE`` to be stricter.
-    ``scanner`` can inject any object with ``scan(text) -> (sanitized, is_valid, score)``.
+    ``classifier`` can inject any ``text -> injection probability`` callable.
     """
 
     name = "llm-guard"
@@ -106,37 +148,33 @@ class LLMGuardDetector:
         severity: str = SUSPICIOUS,
         chunk_chars: int = DEFAULT_CHUNK_CHARS,
         max_chunks: int = DEFAULT_MAX_CHUNKS,
-        scanner: Any = None,
+        classifier: Callable[[str], float] | None = None,
     ) -> None:
         self.threshold = threshold
         self.severity = severity
         self.chunk_chars = chunk_chars
         self.max_chunks = max_chunks
-        self._scanner = scanner
+        self._classifier = classifier
 
     def ensure_available(self) -> None:
-        if self._scanner is None and importlib.util.find_spec("llm_guard") is None:
+        if self._classifier is None and any(importlib.util.find_spec(p) is None for p in CLASSIFIER_PACKAGES):
             raise DetectorUnavailable(
                 "detector 'llm-guard' needs the optional extra: pip install 'fabrikant[injection-llm-guard]'"
             )
 
-    def _load(self) -> Any:
-        if self._scanner is None:
+    def _load(self) -> Callable[[str], float]:
+        if self._classifier is None:
             self.ensure_available()
-            from llm_guard.input_scanners import PromptInjection  # type: ignore[import-not-found]
-            from llm_guard.input_scanners.prompt_injection import MatchType  # type: ignore[import-not-found]
-
-            # Chunks are already model-sized, so FULL scores each chunk as a whole.
-            self._scanner = PromptInjection(threshold=self.threshold, match_type=MatchType.FULL)
-        return self._scanner
+            self._classifier = TransformersClassifier()
+        return self._classifier
 
     def scan(self, text: str) -> list[ScanFinding]:
-        scanner = self._load()
+        classify = self._load()
         chunks = chunk_text(text, self.chunk_chars)
         findings: list[ScanFinding] = []
         for chunk in chunks[: self.max_chunks]:
-            _sanitized, is_valid, score = scanner.scan(chunk)
-            if not is_valid:
+            score = classify(chunk)
+            if score > self.threshold:
                 excerpt = " ".join(chunk.split())[:_EXCERPT_CHARS]
                 findings.append(ScanFinding(RULE_CLASSIFIER, self.severity, f"score={score:.2f}: {excerpt}…"))
         if len(chunks) > self.max_chunks:
