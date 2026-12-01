@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fabrikant"
-version = "0.2.1"
+version = "0.2.2"
 description = "fabrikant — a local software factory: agentic development loops as YAML specs"
 dynamic = ["readme"]
 requires-python = ">=3.11"
@@ -39,8 +39,9 @@ Documentation = "https://github.com/didaskomathetes/fabrikant/tree/main/docs"
 [project.optional-dependencies]
 # OIDC-Login (ADR 0046): ID-Token-Signaturprüfung braucht Krypto außerhalb der Stdlib.
 oidc = ["pyjwt[crypto]>=2.8"]
-# Model-based injection detector for the research fetcher (ADR 0060 stage B): pulls in torch/transformers.
-injection-llm-guard = ["llm-guard>=0.3"]
+# Model-based injection detector for the research fetcher (ADR 0060 stage B). Runs on CPU; on Linux, PyPI's torch
+# brings the CUDA libraries unless torch is installed from PyTorch's CPU index first.
+injection-llm-guard = ["torch>=2.4", "transformers>=5.10,<6"]
 
 [project.scripts]
 fabrikant = "fabrikant.cli:main"
@@ -149,5 +150,6 @@ markers = [
     "run_stores(*backends): run the test on each run store backend (default without arguments: all); unmarked: sql",
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
     "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",
+    "classifier: integration tests with the real injection classifier; skipped without FABRIKANT_TEST_CLASSIFIER",
     "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
 ]
