@@ -80,6 +80,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
 - GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
   request for its branch again instead of failing to create a second one.
 - GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected

@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+
 # --------------------------------------------------------------------------- errors
 
 
@@ -168,10 +170,6 @@ class WebhookEvent:
     title: str = ""
     url: str = ""
     raw: dict = field(default_factory=dict, repr=False)
-
-
-#: The canonical GitHub host (used for host-based provider inference).
-GITHUB_HOST = "github.com"
 
 
 def repo_host(ref: str | None) -> str | None:
