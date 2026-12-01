@@ -8,7 +8,7 @@ Jobs run in the repository root (no `working-directory`).
 
 ## Jobs
 
-- `test`: `uv sync --frozen`, then JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
+- `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
   warnings don't) and a dependency audit (`pip-audit` against the locked environment), then `scripts/lint.sh`
   (ruff check + format, pyright, bandit from severity medium), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and

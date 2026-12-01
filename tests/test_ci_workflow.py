@@ -106,4 +106,5 @@ def test_quality_gates_present():
     assert any("--cov=fabrikant" in r and "not browser" in r for r in runs)
     assert any("biome" in r and "lint" in r for r in runs)
     assert any("pip-audit" in r for r in runs)
+    assert any("actionlint" in r and "command -v shellcheck" in r for r in runs)
     assert "fail_under" in (ROOT / "pyproject.toml").read_text()
