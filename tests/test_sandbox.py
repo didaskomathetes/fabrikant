@@ -781,7 +781,7 @@ def test_workdir_link_chain_and_relative_target_are_rejected(repo: Path, other_r
     (repo / "hop").symlink_to("../other")
     (repo / "sub").symlink_to("hop")
     with pytest.raises(sandbox.SandboxError):
-        sandbox._reject_escaping_symlinks(f"{repo}/sub")
+        sandbox.reject_escaping_symlinks(f"{repo}/sub")
 
 
 def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Path, tmp_path: Path):
@@ -789,4 +789,4 @@ def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Pat
     (repo / "alias").symlink_to("pkg")
     (tmp_path / "shortcut").symlink_to(repo)  # the operator's link, not part of any repository
     for workdir in (f"{repo}/alias", f"{tmp_path}/shortcut", f"{tmp_path}/shortcut/alias", f"{repo}/pkg/.."):
-        sandbox._reject_escaping_symlinks(workdir)
+        sandbox.reject_escaping_symlinks(workdir)

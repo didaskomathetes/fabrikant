@@ -325,6 +325,47 @@ def test_run_shell_uses_the_configured_runtime(isolated, repo):
     assert p.stdout == "hi\n" and create_runtime().name == isolated.name
 
 
+def _other_repo(tmp_path: Path) -> Path:
+    """A second repository on the host that the exchange must never bundle."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _sh(other, "git", "init", "-q", "-b", "main")
+    _sh(other, "git", "config", "user.name", "t")
+    _sh(other, "git", "config", "user.email", "t@t")
+    (other / "private.txt").write_text("private\n")
+    _sh(other, "git", "add", "-A")
+    _sh(other, "git", "commit", "-q", "-m", "init")
+    return other
+
+
+def test_agent_workdir_link_to_another_repo_root_is_rejected(isolated, repo, tmp_path):
+    """The agent variant: a session whose workdir is a link to another repository's root must not bundle
+    that repository. The guard runs on the request's workdir, before the worktree root is resolved."""
+    other = _other_repo(tmp_path)
+    (repo / "to-other").symlink_to(other)
+    req = ExecutionRequest(
+        session_id="contract-agent-link",
+        cmd=("sh", "-c", "true"),
+        workdir=str(repo / "to-other"),
+        env={"PATH": os.environ["PATH"]},
+        shell_step=False,
+    )
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        _runtime(isolated).start(req)
+    assert _no_exchange_left(repo)
+
+
+def test_shell_workdir_link_out_of_the_worktree_is_rejected_at_start(isolated, repo, tmp_path):
+    """The exchange entry point guards the request's workdir before `worktree_root` resolves a link to
+    another repository (whose root the exchange would otherwise bundle)."""
+    other = _other_repo(tmp_path)
+    (repo / "to-other").symlink_to(other)
+    req = _request("contract-shell-link", "true", repo / "to-other")
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        _runtime(isolated).start(req)
+    assert _no_exchange_left(repo)
+
+
 # ── registry ──
 
 

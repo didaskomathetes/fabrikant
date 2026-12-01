@@ -358,7 +358,7 @@ def _enclosing_worktree(directory: str) -> str | None:
         directory = parent
 
 
-def _reject_escaping_symlinks(workdir: str) -> None:
+def reject_escaping_symlinks(workdir: str) -> None:
     """A symlink inside a git worktree must not lead the exchange out of it.
 
     Repository content (committed or created by an agent) decides where such a link points, so
@@ -437,7 +437,7 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
-        _reject_escaping_symlinks(workdir)
+        reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
         base = _worktree_commit(workdir, tmpdir)
         _git(workdir, "update-ref", ref, base)
@@ -743,7 +743,7 @@ def run_shell(
     from .execution.port import ExecutionRequest  # local: the execution package imports this module
     from .execution.runner import run
 
-    _reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
+    reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
     runtime = _runtime()
     request = ExecutionRequest(
         session_id=session_id,

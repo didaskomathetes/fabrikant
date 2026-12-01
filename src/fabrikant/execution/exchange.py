@@ -77,6 +77,9 @@ def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
         SandboxError: the worktree state could not be bundled, or an agent session does not start in the
             worktree root (nothing is left behind).
         RuntimeError: invalid sandbox configuration (read before the exchange, so nothing is left behind)."""
+    # Before `worktree_root` resolves the path: a link in `request.workdir` must not lead the exchange
+    # out of its worktree (the resolved root would be the other repository's).
+    sandbox.reject_escaping_symlinks(request.workdir)
     cfg = sandbox.SandboxConfig.from_env()
     cmd = list(request.cmd)
     if request.shell_step:
