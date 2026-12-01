@@ -73,6 +73,48 @@ def test_git_fetch_failure_no_token(tmp_path, monkeypatch):
         gitops._git_fetch(repo)
 
 
+def _retried_urls(tmp_path, monkeypatch, remote_url: str) -> list[str]:
+    """What `_git_fetch` fetches from after the plain fetch of `remote_url` failed (no network)."""
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", remote_url], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    fetched: list[str] = []
+
+    def failing_fetch(cmd, **_kwargs):
+        fetched.append(cmd[4])
+        return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_fetch)
+    with pytest.raises(RuntimeError, match="git fetch"):
+        gitops._git_fetch(repo)
+    return fetched[1:]
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    ["https://github.com/o/r.git", "https://GitHub.com/o/r.git", "https://user@github.com/o/r.git"],
+)
+def test_git_fetch_retries_github_with_token(tmp_path, monkeypatch, remote_url):
+    [url] = _retried_urls(tmp_path, monkeypatch, remote_url)
+    assert url.lower() == "https://x-access-token:tok@github.com/o/r.git"
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    [
+        "https://codeberg.org/o/r.git",
+        "https://github.com.example.org/o/r.git",
+        "https://github.com@example.org/o/r.git",
+        "https://example.org/github.com/r.git",
+        "http://github.com/o/r.git",
+        "git@github.com:o/r.git",
+    ],
+)
+def test_git_fetch_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url):
+    assert _retried_urls(tmp_path, monkeypatch, remote_url) == []
+
+
 # ---------------------------------------------------------------- ensure_worktree
 def test_ensure_worktree_no_repo(tmp_path, monkeypatch):
     from fabrikant import config
