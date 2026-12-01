@@ -9,13 +9,14 @@ import re
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
-from .hosting import Provider, PullRequest, get_provider
+from .hosting import Issue, Provider, PullRequest, get_provider
 from .i18n import t as _t
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
@@ -35,17 +36,16 @@ START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
 
 
-def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]):
+def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
     """Open issues, oldest first, lazily over up to RECONCILE_MAX_PAGES pages.
 
-    Returns the raw provider payloads (``Issue.raw``) — the other helpers
-    (`issue_vars`, `_priority_rank`, …) work on the dictionaries. PRs that the
+    PRs that the
     issues API also returns are filtered out via ``is_pr`` (ADR 0062)."""
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         issues = provider.list_issues(
             repo, state="open", labels=labels, sort="created", direction="asc", page=page, per_page=GH_PER_PAGE
         )
-        yield from [it.raw for it in issues if not it.is_pr]
+        yield from [it for it in issues if not it.is_pr]
         if len(issues) < GH_PER_PAGE:
             return
 
@@ -117,13 +117,13 @@ def _issue_commit_type(labels: list | None) -> str:
     return next((kind for label, kind in _COMMIT_TYPE_BY_LABEL if label in names), _DEFAULT_COMMIT_TYPE)
 
 
-def issue_vars(issue: dict) -> dict:
-    """Trigger variables of an on_issue run from a GitHub issue (untrusted!)."""
+def issue_vars(issue: Issue) -> dict:
+    """Trigger variables of an on_issue run from an issue (untrusted!)."""
     return {
-        "issue_number": issue["number"],
-        "issue_title": issue.get("title", ""),
-        "issue_body": issue.get("body") or "",
-        "issue_commit_type": _issue_commit_type(issue.get("labels")),  # fixed set, safe in titles
+        "issue_number": issue.number,
+        "issue_title": issue.title,
+        "issue_body": issue.body,
+        "issue_commit_type": _issue_commit_type(issue.labels),  # fixed set, safe in titles
     }
 
 
@@ -144,9 +144,9 @@ def pr_vars(pr: PullRequest) -> dict:
 cron_matches = cron.matches
 
 
-def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
+def _new_issues(st: dict, issues: list[Issue]) -> list[Issue]:
     """Event mode: issues that are new since the last poll (first poll: none)."""
-    ids = {it["number"] for it in issues}
+    ids = {it.number for it in issues}
     if st["seen"] is None:
         st["seen"] = ids  # initialize, don't fire
         return []
@@ -155,49 +155,49 @@ def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
     # later reappears (re-label, window shift) must not fire
     # again. Issue numbers are small ints — the set grows bounded.
     st["seen"] = st["seen"] | ids
-    return [it for it in issues if it["number"] in new]
+    return [it for it in issues if it.number in new]
 
 
-def _priority_rank(issue: dict, priority_labels: list[str]) -> int:
+def _priority_rank(issue: Issue, priority_labels: list[str]) -> int:
     """Index of the first label from `priority_labels` that the issue carries.
 
     Without a hit `len(priority_labels)`: unprioritized issues come last.
     """
-    names = {str(lbl.get("name", "")) for lbl in issue.get("labels") or [] if isinstance(lbl, dict)}
-    return next((i for i, p in enumerate(priority_labels) if p in names), len(priority_labels))
+    return next((i for i, p in enumerate(priority_labels) if p in issue.labels), len(priority_labels))
 
 
-def _by_priority(issues: list[dict], priority_labels: list[str]) -> list[dict]:
+def _by_priority(issues: list[Issue], priority_labels: list[str]) -> list[Issue]:
     """Sorted by priority label (ADR 0021), within a level oldest
     (smallest issue number) first — independent of the input order,
     since event mode reads newest first."""
     if not priority_labels:
         return issues
-    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it["number"]))
+    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it.number))
 
 
 # Close reasons with which a blocker counts as done; None = legacy issues without a reason.
 RESOLVED_STATE_REASONS = (None, "completed")
 
 
-def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str]:
+def _unresolved_blockers(repo: str, provider: Provider, issue: Issue) -> list[str]:
     """Blockers of `issue` that are not done (native dependencies, ADR 0031):
     `["#9", "#12 (not_planned)"]`.
 
     Done = closed as `completed`. A blocker closed as `duplicate`/`not_planned`
     keeps blocking — the prerequisite work is still missing; a human
     (or the duplicate close with `duplicate_of`, which re-hangs the relation) must
-    decide. `issue_dependencies_summary` from the list response saves the call
-    for issues without blockers. API errors propagate (fail closed).
+    decide. GitHub's `issue_dependencies_summary` from the list response saves the call
+    for issues without blockers; a host that sends no such summary is asked, so that one without
+    dependencies raises instead of reporting "not blocked". API errors propagate (fail closed).
 
     Native dependencies are a GitHub feature; on GitLab the provider raises
     `HostingNotSupported` (documented gap, ADR 0062) — caught by the poll.
     """
-    summary = issue.get("issue_dependencies_summary") or {}
-    if not summary.get("total_blocked_by"):
+    summary = issue.raw.get("issue_dependencies_summary")
+    if not (summary or {}).get("total_blocked_by") and (summary is not None or provider.sends_dependency_summary):
         return []
     out = []
-    for b in provider.issue_dependencies(repo, issue["number"]):
+    for b in provider.issue_dependencies(repo, issue.number):
         if b.state == "open":
             out.append(f"#{b.number}")
         elif b.raw.get("state_reason") not in RESOLVED_STATE_REASONS:
@@ -205,16 +205,9 @@ def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str
     return out
 
 
-def _label_names(item: dict) -> set[str]:
-    """Label names of an issue/PR from the REST response."""
-    return {str(lbl.get("name", "")) for lbl in item.get("labels") or [] if isinstance(lbl, dict)}
-
-
-def _without_excluded(items: list[dict], exclude: list[str]) -> list[dict]:
-    """Items without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
-    if not exclude:
-        return items
-    return [it for it in items if not _label_names(it) & set(exclude)]
+def _without_excluded(issues: list[Issue], exclude: list[str]) -> list[Issue]:
+    """Issues without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
+    return [it for it in issues if not set(it.labels) & set(exclude)]
 
 
 def _unprocessed_issues(
@@ -226,7 +219,7 @@ def _unprocessed_issues(
     priority_labels: list[str] | None = None,
     blocked: dict[int, list[str]] | None = None,
     exclude: list[str] | None = None,
-) -> list[dict]:
+) -> list[Issue]:
     """Reconcile mode: up to `limit` open issues whose trigger is not in `done`
     (trigger strings of previous runs, see `loop_run_triggers`) — highest
     priority first, within a level oldest first.
@@ -242,14 +235,14 @@ def _unprocessed_issues(
     `exclude` (`exclude_labels`): issues with one of these labels are skipped without
     occupying quota; they fire as soon as the label is removed.
     """
-    todo: list[dict] = []
+    todo: list[Issue] = []
     for it in _iter_open_issues_oldest_first(repo, provider, labels):
-        if f"on_issue:#{it['number']}" in done or not _without_excluded([it], exclude or []):
+        if f"on_issue:#{it.number}" in done or not _without_excluded([it], exclude or []):
             continue
         if blocked is not None:
             blockers = _unresolved_blockers(repo, provider, it)
             if blockers:
-                blocked[it["number"]] = blockers
+                blocked[it.number] = blockers
                 continue
         todo.append(it)
         if not priority_labels and len(todo) >= limit:
@@ -578,16 +571,16 @@ class Scheduler(threading.Thread):
                 issues = provider.list_issues(
                     repo, state="open", labels=labels, sort="created", direction="desc", per_page=GH_PER_PAGE
                 )
-                new = _new_issues(st, [it.raw for it in issues if not it.is_pr])
+                new = _new_issues(st, [it for it in issues if not it.is_pr])
                 todo = _by_priority(_without_excluded(new, exclude), priority_labels)
         except Exception as e:
             print(f"[fabrikant] on_issue Poll {repo} fehlgeschlagen: {e}")
             return
         for it in todo:
-            print(f"[fabrikant] neues Issue {repo}#{it['number']}: {it['title']}")
+            print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
             # Issue content as variable (untrusted! — only marked in LLM prompts,
             # triage → deterministic mapping, no free LLM action)
-            _safe_run(name, lname, f"on_issue:#{it['number']}", initial_vars=issue_vars(it))
+            _safe_run(name, lname, f"on_issue:#{it.number}", initial_vars=issue_vars(it))
 
     def _check_slack(self, name: str, lname: str, trig: dict, client: slack.SlackClient | None = None):
         """Polls whitelist channels for alerts (ADR 0040); every new hit → exactly one run.

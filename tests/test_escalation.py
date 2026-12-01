@@ -15,7 +15,7 @@ from fabrikant import config, gitops
 from fabrikant.approval import ApprovalRequest
 from fabrikant.engine import run_loop
 from fabrikant.failures import ConfigError
-from fabrikant.hosting import get_provider
+from fabrikant.hosting import Issue, get_provider
 from fabrikant.specs import _validate_trigger
 from fabrikant.steps import escalation
 
@@ -205,12 +205,12 @@ def test_on_pr_exclude_labels(monkeypatch):
 
 
 def test_unprocessed_issues_skip_excluded_without_using_quota(monkeypatch):
-    issues = [{"number": 1, "labels": [LABEL]}, {"number": 2, "labels": []}]
+    issues = [Issue(1, "t", "", "open", [LABEL["name"]], ""), Issue(2, "t", "", "open", [], "")]
     monkeypatch.setattr(
         fabrikant.scheduler, "_iter_open_issues_oldest_first", lambda repo, provider, labels: iter(issues)
     )
     todo = fabrikant.scheduler._unprocessed_issues("o/r", get_provider("o/r"), [], set(), 1, exclude=["needs human"])
-    assert [it["number"] for it in todo] == [2]
+    assert [it.number for it in todo] == [2]
 
 
 @pytest.mark.parametrize(
