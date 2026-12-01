@@ -199,6 +199,8 @@ lock; scratch cleanup errors land in the run log.
 In `cmd`/`env`/`text`/`prompt`: `{project}`, `{root}`, `{workdir}`, `{branch}`, `{head}`, `{loop}`, `{trigger}`,
 `{run_id}`, `{fabrikant_home}` (installation home: runs, state, `fabrikant.env`), `{fabrikant_scripts}` (helper
 scripts shipped in the package, e.g. `python3 "{fabrikant_scripts}/pr-status.py"` from any project; also mounted
-read-only into the agent sandbox) + all `env:` variables of the spec. The older spelling
+read-only into the agent sandbox) + all `env:` variables of the spec. `{branch}` is the project's `repo.branch` (or its override) while the run
+worktree is detached, the checked-out branch if the worktree is on one when the run starts or resumes, and `-`
+without a worktree. It does not follow a later `git` step. The older spelling
 `{fabrikant_home}/scripts/pr-status.py` works only where the home is a source checkout. Trigger variables are listed
 in [triggers.md](triggers.md).

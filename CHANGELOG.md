@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
 - Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
   the host, in the worktree the agent session just changed.
   **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
@@ -82,6 +85,8 @@ All notable changes to fabrikant are documented here. The format follows
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
 - The run log, the server log and `alert test` (CLI and chat) reported alerts as sent when delivery failed. Delivered
   and failed channels are now listed separately, in the configured language.
+- The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
+  to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
 
 ## [0.2.1] - 2026-11-30
 

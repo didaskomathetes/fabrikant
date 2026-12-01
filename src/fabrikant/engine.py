@@ -482,7 +482,7 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if initial_vars:
         ctx.update({k: str(v) for k, v in initial_vars.items()})
     if spec.get("repo") and rn.worktree:
-        info = _worktree_sync_check(spec, base)
+        info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]
         ctx["head"] = info["head"]
         rn.emit(f"worktree: {base} @ {info['branch']} ({info['head'][:10]})")
