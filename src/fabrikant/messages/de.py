@@ -28,7 +28,6 @@ MESSAGES: dict[str, str] = {
     "chat.approval_saved": "⏳ Freigabe für {run_id} gespeichert — {project} ist ausgelastet, der Run setzt danach automatisch fort.{detail}",
     "chat.approval_resuming": "▶ Approval — {run_id} setzt fort (Step: {step}){detail}",
     "chat.alert_no_notify": "⚠ Kein Projekt mit `notify:`-Konfiguration gefunden. In der Spec: `notify: {slack: https://hooks.slack.com/...}` oder `webhooks: [{name: datadog, url: ...}]`.",
-    "chat.alert_sent": "⚠ Test-Alerts gesendet: {sent}",
     "chat.cancelled": "⊘ abgebrochen",
     "chat.llm_failed": "✖ LLM-Call fehlgeschlagen: {error}",
     "chat.llm_empty": "⚠ LLM hat eine leere Antwort geliefert (finish_reason: {reason}) — bitte erneut versuchen.",
