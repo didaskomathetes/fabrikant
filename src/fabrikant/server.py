@@ -428,10 +428,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         return RunStartResult(payload, 202 if queued else 200)
 
     def _static(self, rel: str):
-        f = config.WEB_DIR / (rel or "index.html")
+        # The request only picks one of the files found in WEB_DIR; it never builds a path.
+        files = {p.relative_to(config.WEB_DIR).as_posix(): p for p in config.WEB_DIR.rglob("*") if p.is_file()}
+        f = files.get(rel or "index.html")
         # is_relative_to: `parent !=` would also refuse subdirectories under WEB_DIR
         # (e.g. web/css/app.css).
-        if not f.is_file() or not f.resolve().is_relative_to(config.WEB_DIR.resolve()):
+        if f is None or not f.resolve().is_relative_to(config.WEB_DIR.resolve()):
             self.send_response(404)
             self.end_headers()
             return
@@ -557,7 +559,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             if name not in specs:
                 self._json({"error": t("api.unknown_project")}, 404)
                 return
-            p = spec_path(name, specs)
+            # The path comes from the loaded project, never from the request.
+            p = Path(specs[name]["_path"])
             if self._query_params().get("raw") == "1":
                 # Raw (non-expanded) spec as draft source for the
                 # UI graph editor: vars literal, use:/insert: un-inlined, all

@@ -18,6 +18,7 @@ from . import config, metrics, sessionlog
 from .i18n import t
 from .runmodel import Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
+from .safepath import path_below
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
@@ -609,11 +610,11 @@ def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
     if project:
         if not _valid_project(project):
             return None
-        f = config.RUNS_DIR / project / f"{run_id}.log"
+        f = path_below(config.RUNS_DIR, project, f"{run_id}.log")
         return f if f.is_file() else None
     if config.RUNS_DIR.is_dir():
         for d in config.RUNS_DIR.iterdir():
-            f = d / f"{run_id}.log"
+            f = path_below(d, f"{run_id}.log")
             if f.is_file():
                 return f
     return None
