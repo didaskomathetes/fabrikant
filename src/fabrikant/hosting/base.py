@@ -399,6 +399,14 @@ class Provider(ABC):
         created based on ``start_branch``; without it a new (orphan) branch results.
         """
 
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """HTTP headers that authenticate ``git fetch``/``git push`` against ``remote`` (an origin URL) on this host.
+
+        Empty (the default): git uses its own credential setup. An adapter returns headers only for remotes on the
+        host it is configured for, never for an arbitrary remote."""
+        return {}
+
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:
         """Parse an inbound webhook payload into a :class:`WebhookEvent`, or ``None``.

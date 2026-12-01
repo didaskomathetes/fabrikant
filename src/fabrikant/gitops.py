@@ -225,11 +225,15 @@ def _github_token_url(remote: str, token: str) -> str | None:
 
 
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin; if that fails and origin is on github.com, retry with the token in the URL.
+    """fetch origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is on github.com,
+    retry with the token in the URL.
     Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
     refs/remotes/origin/<ref> stays stale."""
+    from .gitauth import remote_env  # gitauth → hosting → gitops
+
     refspec = [tracking_refspec(ref)] if ref else []
-    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300)
+    env = remote_env(repo_root)  # a host's own git authentication (GitLab), None on GitHub
+    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300, env=env)
     if p.returncode == 0:
         return
     token = _gh_token_safe()

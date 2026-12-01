@@ -23,6 +23,7 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -75,6 +76,10 @@ _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's voca
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
 _DIFF_POLL_INTERVAL_S = 1.0
+
+# Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
+_GIT_USER = "oauth2"
+_GIT_SCHEMES = ("https", "http")
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -559,6 +564,23 @@ class GitLabProvider(Provider):
             payload["author_email"] = author.get("email", "")
         res = self._request("POST", f"/projects/{self._pid(ref)}/repository/commits", payload)
         return str(res["id"])
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """Basic auth with the GitLab token, for an http(s) remote on this provider's API host only.
+
+        A remote with its own credentials keeps them, and the token never goes over plain http to a host whose API
+        speaks https."""
+        url, api = urllib.parse.urlsplit(remote), urllib.parse.urlsplit(self._base)
+        same_host = url.netloc.lower() == api.netloc.lower() and url.scheme in _GIT_SCHEMES
+        if not same_host or url.username or (url.scheme == "http" and api.scheme != "http"):
+            return {}
+        try:
+            token = gitlab_token()
+        except HostingError:
+            return {}
+        credentials = base64.b64encode(f"{_GIT_USER}:{token}".encode()).decode()
+        return {"Authorization": f"Basic {credentials}"}
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:

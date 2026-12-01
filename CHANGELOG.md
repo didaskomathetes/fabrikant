@@ -90,6 +90,10 @@ All notable changes to fabrikant are documented here. The format follows
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
   before, a merge right after the merge request was created failed with HTTP 405. The `escalation` step reads and
   changes the merge request (comments, labels) instead of the issue with the same number.
+- GitLab: `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with
+  the GitLab token when `origin` is on the configured GitLab host (`gitlab_base_url`, `gitlab_host`,
+  `FABRIKANT_GITLAB_HOST`, default `gitlab.com`); before, they needed a git credential helper set up by hand.
+  The token is passed as an HTTP header in git's environment, never in the remote URL.
 - The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
   hosts use git's own credential setup.
 - GitLab: `on_pr` with `states: [closed]` also fires on merged merge requests, as it does on merged pull requests
