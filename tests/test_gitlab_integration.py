@@ -16,6 +16,7 @@ import uuid
 import pytest
 
 import fabrikant
+from fabrikant import retry_chains, scheduler
 from fabrikant.hosting.gitlab import GitLabProvider
 
 URL_ENV = "FABRIKANT_TEST_GITLAB_URL"
@@ -86,7 +87,7 @@ def repo(project: dict) -> str:
 def provider(instance: Instance, monkeypatch) -> GitLabProvider:
     monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
     gitlab = GitLabProvider(base_url=instance.api_url)
-    for module in (fabrikant.scheduler, fabrikant.retry_chains):
+    for module in (scheduler, retry_chains):
         monkeypatch.setattr(module, "get_provider", lambda repo, spec=None, role="dev": gitlab)
     return gitlab
 
@@ -115,10 +116,10 @@ def test_issue_trigger_and_retry(provider, repo, fired):
         "issue_commit_type": "fix",
     }
     key = f"issue:{repo}#{wanted.number}"
-    assert fabrikant.retry_chains._attempt_vars(key) == (fired[0][1], False)
+    assert retry_chains._attempt_vars(key) == (fired[0][1], False)
     provider.edit_issue(repo, wanted.number, state="closed")
-    assert fabrikant.retry_chains._attempt_vars(key) == (None, False)
-    assert fabrikant.retry_chains._attempt_vars(f"issue:{repo}#999999") == (None, False)
+    assert retry_chains._attempt_vars(key) == (None, False)
+    assert retry_chains._attempt_vars(f"issue:{repo}#999999") == (None, False)
 
 
 def test_issue_comments_and_labels(provider, repo):
@@ -160,7 +161,7 @@ def test_merge_request_trigger_skips_forks(instance, provider, project, repo, fi
     values = next(v for _, v in fired if v["pr_number"] == own.number)
     assert (values["pr_title"], values["pr_body"], values["pr_head_ref"]) == ("Own", "mine", "own")
     assert len(values["pr_head_sha"]) == 40 and values["pr_url"] and values["pr_updated_at"]
-    assert fabrikant.retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
+    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
 
 
 def test_merge_request_lifecycle(instance, provider, project, repo):
@@ -176,10 +177,10 @@ def test_merge_request_lifecycle(instance, provider, project, repo):
     provider.post_review(repo, created.number, event="APPROVE", body="fine")
 
     _eventually(
-        lambda: instance.call("GET", f"/projects/{project['id']}/merge_requests/{created.number}")[
-            "detailed_merge_status"
-        ]
-        == "mergeable"
+        lambda: (
+            instance.call("GET", f"/projects/{project['id']}/merge_requests/{created.number}")["detailed_merge_status"]
+            == "mergeable"
+        )
     )
     provider.merge_pr(repo, created.number)
 

@@ -6,7 +6,7 @@ import os
 import pytest
 
 import fabrikant
-from fabrikant import gitops
+from fabrikant import gitops, retry_chains
 
 
 # ---------------------------------------------------------------- debounce
@@ -829,7 +829,7 @@ def _gitlab(monkeypatch, responses):
     monkeypatch.setattr(GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: responses(path))
     provider = GitLabProvider()
     monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda repo, spec=None, role="dev": provider)
-    monkeypatch.setattr(fabrikant.retry_chains, "get_provider", lambda repo, spec=None, role="dev": provider)
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None, role="dev": provider)
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((t, kw["initial_vars"])))
     monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())
@@ -861,7 +861,9 @@ def test_on_issue_skip_blocked_on_gitlab_starts_nothing(monkeypatch, capsys):
     """GitLab has no native dependencies: better no run than a run for a blocked issue."""
     fired = _gitlab(monkeypatch, lambda path: [_gl_issue(1, [])])
 
-    fabrikant.Scheduler()._check_issue("p", "l", {}, {"repo": "o/r", "poll": 0, "reconcile": True, "skip_blocked": True})
+    fabrikant.Scheduler()._check_issue(
+        "p", "l", {}, {"repo": "o/r", "poll": 0, "reconcile": True, "skip_blocked": True}
+    )
 
     assert fired == []
     assert "issue" in capsys.readouterr().out
@@ -875,7 +877,7 @@ def test_retry_reloads_gitlab_merge_request(monkeypatch, state, accept_closed, e
     paths = []
     _gitlab(monkeypatch, lambda path: paths.append(path) or _mr(7, state=state))
 
-    values, api_error = fabrikant.retry_chains._attempt_vars("pr:o/r#7", accept_closed=accept_closed)
+    values, api_error = retry_chains._attempt_vars("pr:o/r#7", accept_closed=accept_closed)
 
     assert api_error is False
     assert (values is not None) is expected

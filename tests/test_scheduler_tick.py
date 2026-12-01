@@ -891,9 +891,8 @@ def test_cron_matches_zero_step_is_invalid():
 
 
 def test_trigger_vars_helpers():
-    from fabrikant.scheduler import issue_vars, pr_vars
-
     from fabrikant.hosting.github import _pr_from
+    from fabrikant.scheduler import issue_vars, pr_vars
 
     assert issue_vars(_issue_from({"number": 1, "title": "t", "body": None})) == {
         "issue_number": 1,
