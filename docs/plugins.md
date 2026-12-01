@@ -24,6 +24,7 @@ A step plugin is a function plus an entry point in a normal Python package:
 # my_steps.py
 from fabrikant.sdk import ok, failed, FailureKind
 
+
 def greet(ctx, step, emit):
     emit("greeting")
     return ok(f"hello {step.get('who', 'world')}")

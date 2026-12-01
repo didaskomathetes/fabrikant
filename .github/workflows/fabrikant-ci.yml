@@ -155,6 +155,39 @@ jobs:
       - name: Kubernetes tests
         run: uv run pytest -m "k8s and not perf" -n 4
 
+  classifier:
+    # The `llm-guard` detector with its extra installed and the real model (tests/test_classifier_model.py). torch comes
+    # from PyTorch's CPU index (PyPI's brings the CUDA libraries), everything else at the locked versions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies and the extra (CPU torch)
+        run: |
+          uv sync --frozen
+          uv export --frozen --extra injection-llm-guard --no-emit-project --no-hashes > "$RUNNER_TEMP/locked.txt"
+          torch=$(grep -m1 -oE '^torch==[^ ;]+' "$RUNNER_TEMP/locked.txt")
+          uv pip install "$torch" --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -e '.[injection-llm-guard]' -c "$RUNNER_TEMP/locked.txt"
+      - name: Cache the model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/huggingface
+          key: classifier-model-${{ hashFiles('src/fabrikant/fetch/detectors.py') }}
+          restore-keys: classifier-model-
+      - name: Classifier tests
+        run: uv run --no-sync pytest -m classifier
+        env:
+          FABRIKANT_TEST_CLASSIFIER: "1"
+
+  gitlab:
+    uses: ./.github/workflows/gitlab.yml
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest

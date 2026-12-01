@@ -63,6 +63,7 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+_STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
@@ -124,7 +125,7 @@ def _issue_from(raw: dict) -> Issue:
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(str(raw.get("state", "")), str(raw.get("state", ""))),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         is_pr=False,
@@ -133,11 +134,13 @@ def _issue_from(raw: dict) -> Issue:
 
 
 def _pr_from(raw: dict) -> PullRequest:
+    source, target = raw.get("source_project_id"), raw.get("target_project_id")
+    state = str(raw.get("state", ""))
     return PullRequest(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(state, state),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         head_ref=str(raw.get("source_branch", "")),
@@ -145,6 +148,8 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(raw.get("target_branch", "")),
         mergeable=None,
         raw=raw,
+        from_fork=source is None or source != target,
+        updated_at=str(raw.get("updated_at") or ""),
     )
 
 
@@ -158,6 +163,18 @@ def _comment_from(raw: dict) -> Comment:
         url=str(raw.get("web_url", "")),
         raw=raw,
     )
+
+
+def _unified_diff(change: dict) -> str:
+    """One changed file as a git diff: GitLab sends the hunks without the file headers."""
+    old, new = str(change.get("old_path", "")), str(change.get("new_path", ""))
+    old = old or new
+    source = "/dev/null" if change.get("new_file") else f"a/{old}"
+    target = "/dev/null" if change.get("deleted_file") else f"b/{new}"
+    hunks = str(change.get("diff", ""))
+    if hunks and not hunks.endswith("\n"):
+        hunks += "\n"
+    return f"diff --git a/{old} b/{new}\n--- {source}\n+++ {target}\n{hunks}"
 
 
 def _file_from(raw: dict) -> FileChange:
@@ -322,6 +339,13 @@ class GitLabProvider(Provider):
         # update's ``add_labels`` param is the supported, idempotent way to add.
         self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", {"add_labels": ",".join(labels)})
 
+    def add_pr_labels(self, ref, number, labels):
+        # Merge request numbers are their own sequence: the issue call would label an unrelated issue.
+        if labels:
+            self._request(
+                "PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", {"add_labels": ",".join(labels)}
+            )
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
@@ -337,7 +361,7 @@ class GitLabProvider(Provider):
 
     def list_issues(self, ref, *, state="open", labels=None, sort="updated", direction="desc", page=1, per_page=100):
         query: dict[str, Any] = {
-            "state": state,
+            "state": _MR_STATE_MAP.get(state, state),
             "order_by": "updated_at" if sort == "updated" else "created_at",
             "sort": direction,
             "page": page,
@@ -374,7 +398,8 @@ class GitLabProvider(Provider):
         if labels:
             query["labels"] = ",".join(labels)
         if head:
-            query["source_branch"] = head
+            # Callers pass GitHub's ``owner:branch``; a branch name cannot contain a colon.
+            query["source_branch"] = head.rsplit(":", 1)[-1]
         items = self._request("GET", f"/projects/{self._pid(ref)}/merge_requests?{urllib.parse.urlencode(query)}")
         return [_pr_from(it) for it in (items or [])]
 
@@ -425,7 +450,7 @@ class GitLabProvider(Provider):
         return [_file_from(c) for c in self._mr_changes(ref, number)]
 
     def pr_diff(self, ref, number):
-        return "\n".join(str(c.get("diff", "")) for c in self._mr_changes(ref, number))
+        return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
     def post_review(self, ref, number, *, event, body=""):
         if event == "APPROVE":
@@ -435,12 +460,13 @@ class GitLabProvider(Provider):
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)
-        fwd = self._request("GET", f"/projects/{pid}/repository/compare?from={base}&to={head}")
-        # ``commit`` is ``null`` for an empty/identical compare — guard the nested access.
-        ahead = int(((fwd or {}).get("commit") or {}).get("count", 0) or 0)
-        rev = self._request("GET", f"/projects/{pid}/repository/compare?from={head}&to={base}")
-        behind = int(((rev or {}).get("commit") or {}).get("count", 0) or 0)
-        return CompareResult(ahead_by=ahead, behind_by=behind)
+
+        def commits_only_in(source: str, target: str) -> int:
+            query = urllib.parse.urlencode({"from": source, "to": target})
+            result = self._request("GET", f"/projects/{pid}/repository/compare?{query}")
+            return len((result or {}).get("commits") or [])  # GitLab lists the commits, it sends no count
+
+        return CompareResult(ahead_by=commits_only_in(base, head), behind_by=commits_only_in(head, base))
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):

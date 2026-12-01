@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
+  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
+  credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
+  must set `PullRequest.from_fork` (and `updated_at`, the trigger's dedup key): left unset, their pull requests
+  count as forks. Earlier versions: restrict the trigger with a label only maintainers can set.
 - HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
   return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
   reaches the server).
@@ -52,6 +57,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The `llm-guard` detector (extra `injection-llm-guard`) no longer uses the `llm-guard` library, which is no longer
+  maintained (archived upstream). It loads the same model through `transformers` 5.10 or newer. Detector and extra
+  keep their names; findings now show the model's injection probability. This drops the vulnerable versions of
+  `transformers` and `json-repair`. A GPU is not needed. As installed from 0.2.x, the old extra failed to import.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -70,6 +79,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
+  request for its branch again instead of failing to create a second one.
+- GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
+  GitHub. `skip_blocked` starts nothing there, since GitLab has no issue dependencies. Merge request diffs name
+  their files. Listing open issues and comparing branches work: the first was rejected by GitLab, the second always
+  reported no new commits, so the `pr` step created no merge request.
+- `on_pr` with GitLab: the trigger reads merge requests correctly. Before, it expected GitHub's payload and could
+  not start runs.
 - The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
   checkout error. It now reports git's own error.
 - `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
@@ -83,6 +100,10 @@ All notable changes to fabrikant are documented here. The format follows
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
+- The run log, the server log and `alert test` (CLI and chat) reported alerts as sent when delivery failed. Delivered
+  and failed channels are now listed separately, in the configured language.
+- The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
+  to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
 
 ## [0.2.1] - 2026-11-30
 

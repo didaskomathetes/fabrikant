@@ -27,6 +27,7 @@ from . import config, httpsafe, netretry
 from .failures import GitError, SetupError
 from .filelock import locked
 from .i18n import t
+from .safepath import path_below
 from .secrets import _redact
 
 # Dual identity (ADR 0010): "dev" = builder app (creates/merges PRs),
@@ -50,6 +51,7 @@ SPEC_COMMIT_VIA_KEY = "commit_via"
 COMMIT_VIA_GIT = "git"
 COMMIT_VIA_API = "api"
 COMMIT_VIA_MODES = (COMMIT_VIA_GIT, COMMIT_VIA_API)
+DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
 
 
 @dataclass(frozen=True)
@@ -250,10 +252,10 @@ def run_worktree_path(project: str, run_id: str) -> Path:
     legacy folder (e.g. after a crashed `worktree add`) must not
     shadow the new root, otherwise `ensure_worktree` would continue in an empty directory."""
     for root in worktree_roots()[1:]:
-        legacy = root / project / run_id
+        legacy = path_below(root, project, run_id)
         if (legacy / ".git").exists():
             return legacy
-    return config.WORKTREES_DIR / project / run_id
+    return path_below(config.WORKTREES_DIR, project, run_id)
 
 
 def ensure_worktree(spec: dict, run_id: str) -> Path:
@@ -567,16 +569,19 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
                 path.unlink(missing_ok=True)
 
 
-def _worktree_sync_check(spec: dict, base: Path) -> dict:
+def _worktree_sync_check(base: Path, configured_branch: str) -> dict:
     """Branch/head info for logs & reports.
 
     Two separate calls: `--abbrev-ref` applies globally to all refs, so
     `rev-parse --abbrev-ref HEAD HEAD` would return the branch name for BOTH
-    (instead of branch + commit SHA)."""
+    (instead of branch + commit SHA). Run worktrees are detached (ADR 0028), so
+    `HEAD` is reported as `configured_branch` (the project's `repo.branch`)."""
     branch = subprocess.run(
         ["git", "-C", str(base), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
     head = subprocess.run(["git", "-C", str(base), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if branch == DETACHED_HEAD:
+        branch = configured_branch
     return {"branch": branch or "?", "head": head or "?"}
 
 

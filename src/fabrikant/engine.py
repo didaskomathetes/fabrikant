@@ -75,6 +75,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.extra_context import effective_step
+from .steps.notify import alert_summary
 
 
 def _trigger_link(spec: dict, trigger: str, kind: str, path: str) -> str:
@@ -481,7 +482,7 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if initial_vars:
         ctx.update({k: str(v) for k, v in initial_vars.items()})
     if spec.get("repo") and rn.worktree:
-        info = _worktree_sync_check(spec, base)
+        info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]
         ctx["head"] = info["head"]
         rn.emit(f"worktree: {base} @ {info['branch']} ({info['head'][:10]})")
@@ -979,7 +980,7 @@ def _run_loop(
     chain_info = retry_chains.on_run_finished_safe(spec, project_name, loop_name, record)
     sent = _notify(spec, record, retry_state=chain_info.get("state"))
     if sent:
-        emit("⚠ Alerts gesendet: " + ", ".join(sent))
+        emit(alert_summary(sent))
     emit(f"■ {record['status'].upper()} — {loop_name}")
     return record
 

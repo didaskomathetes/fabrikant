@@ -13,8 +13,10 @@ from helpers import put_run, stored_run
 from sqlalchemy.exc import SQLAlchemyError
 
 from fabrikant import config, gitops, retry_chains, runs, scheduler
+from fabrikant.hosting.github import _issue_from
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
+from fabrikant.steps.notify import ChannelResult, alert_summary
 
 # The run store matters here: every test runs on each backend (see conftest).
 pytestmark = pytest.mark.run_stores
@@ -700,6 +702,17 @@ def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, m
     assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
 
 
+def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects_dir, monkeypatch, capsys):
+    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    results = [ChannelResult("slack:200", ok=True), ChannelResult("dd:500", ok=False)]
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: results)
+
+    _FakeSched()._check_stale_runs()
+
+    assert f"[fabrikant] {alert_summary(results)}\n" in capsys.readouterr().out
+
+
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):
     from datetime import datetime
 
@@ -762,11 +775,15 @@ def _prio_issue(num, *labels):
 
 
 def test_priority_rank():
-    assert scheduler._priority_rank(_prio_issue(1, "fabrikant", "p2"), PRIO) == 2
-    assert scheduler._priority_rank(_prio_issue(1, "p3", "p1"), PRIO) == 1  # höchste Stufe gewinnt
-    assert scheduler._priority_rank(_prio_issue(1, "fabrikant"), PRIO) == len(PRIO)
-    assert scheduler._priority_rank({"number": 1, "labels": None}, PRIO) == len(PRIO)
-    assert scheduler._priority_rank({"number": 1, "labels": ["p0"]}, PRIO) == len(PRIO)  # kein Label-Objekt
+    def rank(*labels):
+        return scheduler._priority_rank(_issue_from(_prio_issue(1, *labels)), PRIO)
+
+    assert rank("fabrikant", "p2") == 2
+    assert rank("p3", "p1") == 1  # höchste Stufe gewinnt
+    assert rank("fabrikant") == len(PRIO)
+    for labels in (None, ["p0"]):  # fehlende bzw. keine Label-Objekte im GitHub-Payload
+        issue = _issue_from({"number": 1, "labels": labels})
+        assert scheduler._priority_rank(issue, PRIO) == len(PRIO)
 
 
 def test_check_issue_reconcile_priority_before_age(monkeypatch, tmp_path):
@@ -874,15 +891,16 @@ def test_cron_matches_zero_step_is_invalid():
 
 
 def test_trigger_vars_helpers():
+    from fabrikant.hosting.github import _pr_from
     from fabrikant.scheduler import issue_vars, pr_vars
 
-    assert issue_vars({"number": 1, "title": "t", "body": None}) == {
+    assert issue_vars(_issue_from({"number": 1, "title": "t", "body": None})) == {
         "issue_number": 1,
         "issue_title": "t",
         "issue_body": "",
         "issue_commit_type": "chore",
     }
-    v = pr_vars({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}})
+    v = pr_vars(_pr_from({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}}))
     assert (v["pr_number"], v["pr_head_ref"], v["pr_head_sha"], v["pr_body"]) == (7, "b", "s", "")
 
 

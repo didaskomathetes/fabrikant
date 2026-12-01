@@ -90,6 +90,10 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # Source branch lives in another repository. Defaults to True: a provider that cannot tell
+    # must not have outside contributions treated as its own (`on_pr` skips them).
+    from_fork: bool = True
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); `on_pr` dedup key
 
 
 @dataclass
@@ -194,6 +198,9 @@ class Provider(ABC):
         return True
 
     # -- repo / urls ---------------------------------------------------------
+    # True where issue listings say how many blockers an issue has (GitHub): no summary then means none.
+    sends_dependency_summary: bool = False
+
     @abstractmethod
     def parse_repo(self, ref: str) -> RepoRef:
         """Parse ``ref`` (``owner/name`` or a URL) into a :class:`RepoRef`."""
@@ -236,6 +243,11 @@ class Provider(ABC):
 
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
+
+    def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
+        """Label a pull/merge request. Default: the issue call, right where both share one number space
+        (GitHub); a host with separate numbers must override it."""
+        self.add_labels(ref, number, labels)
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:

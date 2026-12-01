@@ -16,7 +16,8 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   `priority_labels` (ADR 0021, e.g. `[p0, p1, p2, p3]`): issues with a higher priority label first, unlabeled
   last. `skip_blocked: true` (ADR 0031, only with `reconcile`): issues with unresolved GitHub "blocked by"
   dependencies don't start, but on the first poll after the last blocker was closed as `completed`
-  (`duplicate`/`not_planned` keep blocking). `exclude_labels` (also on **on_pr**, ADR 0059, e.g.
+  (`duplicate`/`not_planned` keep blocking). GitHub only: GitLab has no issue dependencies, so there the poll
+  fails and starts nothing. `exclude_labels` (also on **on_pr**, ADR 0059, e.g.
   `[needs human]`): items with one of these labels do not start; once the label is removed they fire again
 - **on_pr** — polls GitHub PRs (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
   seconds, `states: [open|closed]` (default `[open]`)), starts the loop for new/updated PRs (updated_at change)
@@ -36,6 +37,10 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   that already has a run record is discarded) and the key of retry attempts (the attempt carries the PR's
   current SHA/`updated_at`, so the next poll sees it as done). Additional variables: `{pr_head_sha}`,
   `{pr_updated_at}`
+  Pull requests from forks are skipped (logged once per PR): their title, body and diff are written by
+  outsiders. `forks: true` includes them; use it only for loops whose agents hold no credentials. A pull
+  request whose origin the host does not report counts as a fork. Retries follow the same rule: a retry of a
+  run on a fork's pull request starts nothing unless the trigger sets `forks: true`.
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
   header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Replay protection via
   `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
@@ -92,7 +97,7 @@ Every trigger type takes `type`.
 | `cron` | — | `cron`, `on_start` |
 | `on_file` | — | `glob`, `debounce` |
 | `on_issue` | — | `repo`, `labels`, `priority_labels`, `exclude_labels`, `poll`, `reconcile`, `skip_blocked`, `max_per_poll` |
-| `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `states` |
+| `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `forks`, `states` |
 | `on_webhook` | `secret_env` | `map`, `replay_protection` |
 | `on_alert` | `source`, `secret_env` | — |
 | `on_slack` | `token_env`, `channels` | `poll`, `pattern`, `max_pages`, `max_alert_chars` |

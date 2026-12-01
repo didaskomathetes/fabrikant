@@ -419,6 +419,7 @@
   "spec/$defs/trigger/debounce": {},
   "spec/$defs/trigger/exclude_labels": {"types": ["array"]},
   "spec/$defs/trigger/exclude_labels/[]": {"types": ["string"]},
+  "spec/$defs/trigger/forks": {"types": ["boolean"]},
   "spec/$defs/trigger/glob": {"types": ["string"]},
   "spec/$defs/trigger/labels": {"types": ["array"]},
   "spec/$defs/trigger/labels/[]": {"types": ["string"]},
