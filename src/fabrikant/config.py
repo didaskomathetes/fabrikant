@@ -578,6 +578,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
     EnvVar(
+        "FABRIKANT_HOSTING",
+        _H,
+        "The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_BASE_URL",
+        _H,
+        "The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_PROJECT_ENV_FILE",
         _H,
         "Marks the env file as project-specific for subprocesses of a run",

@@ -715,3 +715,16 @@ def test_shell_sandbox_failure_kind(tmp_path, monkeypatch, error, kind):
     monkeypatch.setattr("fabrikant.sandbox.run_shell", fail)
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "sandboxed": True}, NOOP)
     assert res["ok"] is False and res["failure_kind"] == kind
+
+
+def test_shell_on_the_host_sees_the_specs_provider_selection(tmp_path, monkeypatch):
+    """Helper scripts (pr-status.py) choose the same hosting provider as the run."""
+    from fabrikant.hosting import spec_context
+
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    step = {"type": "shell", "cmd": 'echo "$FABRIKANT_HOSTING $FABRIKANT_GITLAB_BASE_URL"'}
+
+    with spec_context({"hosting": "gitlab", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"}):
+        res = _step_shell(_ctx(tmp_path), step, NOOP)
+
+    assert res["ok"] and "gitlab http://127.0.0.1:8929/api/v4" in res["output"]

@@ -38,6 +38,7 @@ from .. import httpsafe, netretry
 from .base import (
     GITHUB_HOST,
     Comment,
+    Commit,
     CompareResult,
     FileChange,
     HostingConfigError,
@@ -80,6 +81,10 @@ _DIFF_POLL_INTERVAL_S = 1.0
 # Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
 _GIT_USER = "oauth2"
 _GIT_SCHEMES = ("https", "http")
+
+# Notes come newest first by default; the port promises the oldest first.
+_NOTES_ORDER = "order_by=created_at&sort=asc"
+_PAGE_SIZE = 100  # GitLab's maximum ``per_page``
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -192,6 +197,16 @@ def _edit_payload(title: str | None, body: str | None, state: str | None) -> dic
     if state is not None:
         payload["state_event"] = "close" if state == "closed" else "reopen"
     return payload
+
+
+def _commit_from(raw: dict) -> Commit:
+    return Commit(
+        sha=str(raw.get("id", "")),
+        message=str(raw.get("message") or raw.get("title") or ""),
+        parents=[str(p) for p in raw.get("parent_ids") or []],
+        committed_at=str(raw.get("committed_date") or raw.get("created_at") or ""),
+        raw=raw,
+    )
 
 
 def _unified_diff(change: dict) -> str:
@@ -387,12 +402,35 @@ class GitLabProvider(Provider):
         return _comment_from(self._request("POST", path, {"body": body}))
 
     def list_pr_comments(self, ref, number, *, page=1, per_page=100):
-        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?page={page}&per_page={per_page}"
+        path = (
+            f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
+        )
         return [_comment_from(it) for it in (self._request("GET", path) or [])]
 
     def edit_pr(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
         # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
         self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", _edit_payload(title, body, state))
+
+    def pr_commits(self, ref, number):
+        pid = self._pid(ref)
+        raws: list[dict] = []
+        page = 1
+        while True:
+            batch = self._request(
+                "GET", f"/projects/{pid}/merge_requests/{number}/commits?page={page}&per_page={_PAGE_SIZE}"
+            )
+            raws.extend(batch or [])
+            if len(batch or []) < _PAGE_SIZE:
+                break
+            page += 1
+        # GitLab lists the newest commit first; some versions leave out the parents, which the commit itself names.
+        return [_commit_from(raw if raw.get("parent_ids") else self._commit(pid, raw)) for raw in reversed(raws)]
+
+    def _commit(self, pid: str, raw: dict) -> dict:
+        return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
+
+    def authenticated_login(self):
+        return str((self._request("GET", "/user") or {}).get("username", ""))
 
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
@@ -425,7 +463,7 @@ class GitLabProvider(Provider):
 
     def list_comments(self, ref, number, *, page=1, per_page=100):
         items = self._request(
-            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?page={page}&per_page={per_page}"
+            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
         )
         return [_comment_from(it) for it in (items or [])]
 
