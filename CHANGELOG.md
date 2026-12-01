@@ -126,6 +126,30 @@ All notable changes to fabrikant are documented here. The format follows
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
 
+## [0.2.3] - 2026-12-02
+
+### Security
+
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
+## [0.2.2] - 2026-12-01
+
+### Security
+
+- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
+
+### Fixed
+
+- The `llm-guard` detector (extra `injection-llm-guard`) failed to import as installed. It no longer uses the
+  `llm-guard` library, which is no longer maintained (archived upstream), and loads the same model through
+  `transformers` 5.10 or newer. Detector and extra keep their names; findings now show the model's injection
+  probability. This drops the vulnerable versions of `transformers` and `json-repair`. A GPU is not needed.
+
 ## [0.2.1] - 2026-11-30
 
 ### Security
