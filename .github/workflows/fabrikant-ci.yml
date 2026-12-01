@@ -13,6 +13,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Pinned helm for the server chart rendering tests (tests/test_helm_chart.py); FABRIKANT_TEST_HELM_REQUIRED
+      # makes a missing binary fail those tests instead of skipping them.
+      HELM_VERSION: v4.3.2
+      HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 # helm-linux-amd64
+      FABRIKANT_TEST_HELM_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -22,6 +28,13 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Install dependencies
         run: uv sync --frozen
+      - name: Install helm (checksum verified)
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$HOME/.local/bin/helm"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Lint, Typecheck, SAST (ruff, pyright, bandit)
         run: bash scripts/lint.sh
       - name: JS lint (Biome, src/fabrikant/web/app.js; errors block, warnings do not)
@@ -99,6 +112,9 @@ jobs:
       FABRIKANT_TEST_K8S_GATE_IMAGE: fabrikant:ci
       FABRIKANT_TEST_K8S_CONTEXT: kind-fabrikant-ci
       FABRIKANT_TEST_K8S_REQUIRED: "1"
+      # Pinned helm for the step namespace chart (scripts/kind-cluster.sh isolate).
+      HELM_VERSION: v4.3.2
+      HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 # helm-linux-amd64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -114,6 +130,13 @@ jobs:
           curl -sSfLo "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
           install -m 0755 "$RUNNER_TEMP/kind" "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install helm (checksum verified)
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$HOME/.local/bin/helm"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build the stand-in sandbox image and the fabrikant image (proxy config, isolation gate)
         run: |

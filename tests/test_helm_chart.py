@@ -1,11 +1,11 @@
 """The server Helm chart (``deploy/helm/fabrikant``): version, security context and environment of the pod.
 
-The rendering tests need the ``helm`` binary and are skipped without it.
+The rendering tests need the ``helm`` binary (the ``needs_helm`` fixture in ``conftest.py``: skipped without it,
+or failed when ``FABRIKANT_TEST_HELM_REQUIRED`` is set, as in the CI jobs that install a pinned helm).
 """
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -15,7 +15,6 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "deploy" / "helm" / "fabrikant"
-needs_helm = pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
 
 
 def _helm(*args: str) -> subprocess.CompletedProcess[str]:
@@ -42,8 +41,7 @@ def test_app_version_matches_the_package():
     assert chart["appVersion"] == project["version"]
 
 
-@needs_helm
-def test_pod_meets_the_restricted_standard():
+def test_pod_meets_the_restricted_standard(needs_helm):
     pod, container, _ = _server(_render())
     assert pod["automountServiceAccountToken"] is False
     assert pod["securityContext"]["runAsNonRoot"] is True
@@ -57,8 +55,7 @@ def test_pod_meets_the_restricted_standard():
     assert {m["mountPath"] for m in container["volumeMounts"]} == {"/data", "/tmp"}
 
 
-@needs_helm
-def test_defaults_require_login_and_keep_data():
+def test_defaults_require_login_and_keep_data(needs_helm):
     objects = _render()
     pod, container, env = _server(objects)
     assert env == {
@@ -77,8 +74,7 @@ def test_defaults_require_login_and_keep_data():
     assert "Ingress" not in objects
 
 
-@needs_helm
-def test_optional_values():
+def test_optional_values(needs_helm):
     digest = "sha256:" + "a" * 64
     objects = _render(
         "--set",
@@ -99,7 +95,6 @@ def test_optional_values():
     assert objects["Ingress"]["spec"]["tls"] == [{"hosts": ["f.example"], "secretName": "tls"}]
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("setting", "message"),
     [
@@ -109,7 +104,7 @@ def test_optional_values():
         ("image.digest=latest", "image/digest"),
     ],
 )
-def test_unsafe_or_incomplete_values_are_rejected(setting: str, message: str):
+def test_unsafe_or_incomplete_values_are_rejected(needs_helm, setting: str, message: str):
     result = _helm("template", "fabrikant", str(CHART), "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
