@@ -14,6 +14,8 @@ All notable changes to fabrikant are documented here. The format follows
   image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
   unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
   block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
 
 ### Added
 

@@ -186,7 +186,9 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
-  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The other host content is
+  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
+  through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
+  another repository. The other host content is
   fabrikant's helper scripts (the packaged `{fabrikant_scripts}` and, in a checkout, `{fabrikant_home}/scripts`),
   mounted read-only at the same path. All mount sources
   are paths as fabrikant sees them, but the Docker daemon resolves them: run fabrikant on the daemon's host. From
