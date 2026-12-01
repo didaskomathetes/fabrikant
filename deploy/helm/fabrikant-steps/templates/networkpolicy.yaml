@@ -1,0 +1,81 @@
+{{- $installation := toString .Values.installation }}
+{{- $name := include "steps.fullname" . }}
+{{- $policy := .Values.networkPolicy }}
+# Default deny, in and out, for every pod of the namespace: it is the step namespace and nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-default-deny
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Execution and check pods may only talk to the egress proxy (no DNS, no API server, no LAN, no metadata).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-to-proxy
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation | quote }}
+    matchExpressions:
+      - {key: fabrikant.dev/component, operator: In, values: {{ include "steps.isolatedComponents" . }}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation | quote }}
+              fabrikant.dev/component: egress-proxy
+      ports:
+        - {protocol: TCP, port: 8888}
+---
+# The proxy accepts those pods, resolves names and reaches the internet on 80/443, but no private ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-proxy
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation | quote }}
+      fabrikant.dev/component: egress-proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation | quote }}
+            matchExpressions:
+              - {key: fabrikant.dev/component, operator: In, values: {{ include "steps.isolatedComponents" . }}}
+      ports:
+        - {protocol: TCP, port: 8888}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.namespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.podSelector | nindent 14 }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml $policy.blockedCidrs | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 80}
+    {{- with $policy.proxyExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}

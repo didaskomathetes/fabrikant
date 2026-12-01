@@ -46,9 +46,13 @@ from fabrikant.k8s.settings import (  # noqa: E402
     client_env,
 )
 
-SETTINGS = K8sSettings(namespace="ns", proxy_url="http://10.0.0.5:8888")
+SETTINGS = K8sSettings(namespace="ns", proxy_url="http://10.0.0.5:8888", gate_image="python@sha256:1")
 _OK_STATUS = b"status: Success\n"
-_BASE_ENV = {"FABRIKANT_K8S_NAMESPACE": "ns", "FABRIKANT_K8S_INSTALLATION": "inst"}
+_BASE_ENV = {
+    "FABRIKANT_K8S_NAMESPACE": "ns",
+    "FABRIKANT_K8S_INSTALLATION": "inst",
+    "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -121,7 +125,7 @@ _CLIENT_NAMES = {
 
 def test_the_execution_env_cannot_set_or_override_a_client_variable(monkeypatch):
     """Every key of the execution env travels under its own prefix: the client reads only the server's values."""
-    server = {"FABRIKANT_K8S_NAMESPACE": "ns", "FABRIKANT_K8S_INSTALLATION": "inst", "PATH": "/usr/bin", "HOME": "/h"}
+    server = {**_BASE_ENV, "PATH": "/usr/bin", "HOME": "/h"}
     for key in list(os.environ):
         monkeypatch.delenv(key)
     for key, value in server.items():
@@ -213,7 +217,7 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
 
 
 def test_without_proxy_the_pod_has_no_proxy_variables():
-    env = manifests.container_env(K8sSettings(namespace="ns"))
+    env = manifests.container_env(K8sSettings(namespace="ns", isolation="off"))
     assert not {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} & set(env)
 
 

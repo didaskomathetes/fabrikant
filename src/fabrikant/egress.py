@@ -224,25 +224,29 @@ def render_filter_file(cfg: EgressConfig) -> str:
     return "\n".join(_filter_pattern(h) for h in cfg.allowlist) + "\n"
 
 
-def render_proxy_config(cfg: EgressConfig) -> str:
+def render_proxy_config(
+    cfg: EgressConfig, *, log_file: str | None = LOG_PATH, client_subnets: tuple[str, ...] | None = None
+) -> str:
     """Tinyproxy config. Default deny = `FilterDefaultDeny Yes` + filter file
     (without both, Tinyproxy would allow EVERYTHING). `FilterExtended Yes` is mandatory:
     Tinyproxy's default is BRE, where `(`, `)` and `+` are literals — the patterns
     from `_filter_pattern` would match no host, everything would be blocked. `Allow`
-    restricts the *clients* to the pinned bridge subnets."""
+    restricts the *clients* to the pinned bridge subnets.
+
+    On Kubernetes (ADR 0075) there are no pinned subnets and the log goes to stdout:
+    ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there)."""
+    subnets = cfg.client_subnets if client_subnets is None else client_subnets
     lines = [
         f"Port {PROXY_PORT_IN_CONTAINER}",
         "Listen 0.0.0.0",
         "Timeout 600",
-        f'LogFile "{LOG_PATH}"',
+        *([f'LogFile "{log_file}"'] if log_file else []),
         "MaxClients 50",
         "ConnectPort 443",
         "ConnectPort 80",
-        "",
-        t("egress.clients_only_the_pinned_bridge"),
     ]
-    for subnet in cfg.client_subnets:
-        lines.append(f"Allow {subnet}")
+    if subnets:
+        lines += ["", t("egress.clients_only_the_pinned_bridge"), *(f"Allow {subnet}" for subnet in subnets)]
     lines += [
         "",
         t("egress.default_deny_only_domains_from"),

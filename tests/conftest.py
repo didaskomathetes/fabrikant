@@ -56,6 +56,11 @@ K8S_IMAGE_ENV = "FABRIKANT_TEST_K8S_IMAGE"
 K8S_CONTEXT_ENV = "FABRIKANT_TEST_K8S_CONTEXT"
 # Set in the kind CI job: a missing cluster or setting fails the Kubernetes tests instead of skipping them.
 K8S_REQUIRED_ENV = "FABRIKANT_TEST_K8S_REQUIRED"
+# Network isolation (the step namespace chart deploy/helm/fabrikant-steps installed in the namespace): the proxy as
+# http://<cluster IP>:<port> and an image with python3 for the gate. Without them the tests run with isolation off;
+# with K8S_REQUIRED_ENV they are required.
+K8S_PROXY_URL_ENV = "FABRIKANT_TEST_K8S_PROXY_URL"
+K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
 
 
 def use_kubernetes_runtime(monkeypatch) -> None:
@@ -70,6 +75,9 @@ def use_kubernetes_runtime(monkeypatch) -> None:
         problem = "the kubernetes library is not installed (extra fabrikant[k8s])"
     if not namespace or not image:
         problem = f"{K8S_NAMESPACE_ENV} and {K8S_IMAGE_ENV} are not set"
+    proxy_url, gate_image = os.environ.get(K8S_PROXY_URL_ENV, ""), os.environ.get(K8S_GATE_IMAGE_ENV, "")
+    if os.environ.get(K8S_REQUIRED_ENV) and not (proxy_url and gate_image):
+        problem = problem or f"{K8S_PROXY_URL_ENV} and {K8S_GATE_IMAGE_ENV} are not set (network isolation)"
     if problem:
         if os.environ.get(K8S_REQUIRED_ENV):
             pytest.fail(f"Kubernetes tests are required here: {problem}")
@@ -82,6 +90,10 @@ def use_kubernetes_runtime(monkeypatch) -> None:
     monkeypatch.setenv("FABRIKANT_K8S_INSTALLATION", "test")
     monkeypatch.setenv("FABRIKANT_K8S_PULL_POLICY", "IfNotPresent")
     monkeypatch.setenv("FABRIKANT_K8S_STARTUP_TIMEOUT", "120")
+    isolated = bool(proxy_url and gate_image)
+    monkeypatch.setenv("FABRIKANT_K8S_NETWORK_ISOLATION", "required" if isolated else "off")
+    monkeypatch.setenv("FABRIKANT_K8S_PROXY_URL", proxy_url if isolated else "")
+    monkeypatch.setenv("FABRIKANT_K8S_GATE_IMAGE", gate_image if isolated else "")
 
 
 # Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:

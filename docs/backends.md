@@ -220,7 +220,12 @@ Can be enabled individually; see the ADRs.
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
   Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
-  64 MiB. Network isolation of the pods (egress proxy, NetworkPolicies) is not part of this runtime yet.
+  64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
+  step namespace chart [`deploy/helm/fabrikant-steps`](../deploy/helm/fabrikant-steps/README.md) (egress proxy,
+  default-deny NetworkPolicies, the executor Role) and set `FABRIKANT_K8S_PROXY_URL` and `FABRIKANT_K8S_GATE_IMAGE`.
+  Every pod then starts with an isolation gate that fails it, before any untrusted code runs, unless the Kubernetes
+  API, cloud metadata, the internet and DNS are unreachable and the proxy is reachable. Only for clusters whose
+  network plugin does not enforce NetworkPolicies: `FABRIKANT_K8S_NETWORK_ISOLATION=off` (the server warns at start).
 
 ## opencode setup and behavior
 

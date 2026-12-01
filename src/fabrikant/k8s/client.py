@@ -117,6 +117,7 @@ def execute(
     """Run ``req`` in a pod, forwarding its output to ``sinks``; returns the command's exit code.
 
     The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens."""
+    settings = settings.with_proxy_ip()  # the pod has no DNS
     name, ns = pod_name(req.session_id), settings.namespace
     env = env_file(req.env_keys, environ, manifests.container_env(settings))
     if len(env) > manifests.SECRETS_VOLUME_BYTES:

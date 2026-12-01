@@ -514,7 +514,22 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_K8S_CONTEXT", _X, "Kubernetes runtime: kubeconfig context", "in-cluster, else the current context"
     ),
-    EnvVar("FABRIKANT_K8S_PROXY_URL", _X, "Kubernetes runtime: egress proxy URL for the execution pods", "none"),
+    EnvVar(
+        "FABRIKANT_K8S_PROXY_URL", _X, "Kubernetes runtime: egress proxy `http://host:port` (required with isolation)"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_NETWORK_ISOLATION",
+        _X,
+        "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
+        "`required`",
+    ),
+    EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
+    EnvVar(
+        "FABRIKANT_NETCHECK_PROXY",
+        _X,
+        "Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec",
+        internal=True,
+    ),
     EnvVar("FABRIKANT_K8S_STARTUP_TIMEOUT", _X, "Kubernetes runtime: seconds until an execution pod must run", "`300`"),
     EnvVar("FABRIKANT_K8S_MAX_SECONDS", _X, "Kubernetes runtime: upper bound of a pod's lifetime", "`21600`"),
     EnvVar(
