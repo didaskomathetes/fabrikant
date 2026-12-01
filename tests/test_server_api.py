@@ -975,3 +975,9 @@ def test_metrics_export_includes_kpis(fabrikant_url):
 def test_get_kpis_costs_bad_date(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/kpis/costs?from=nope")
     assert status == 400
+
+
+def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_home):
+    (fabrikant_home / "outside.fabrikant.yaml").write_text("name: outside\n")
+    assert _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")[0] == 200
+    assert _get(f"{fabrikant_url}/api/projects/../outside/spec.yaml")[0] == 404
