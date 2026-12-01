@@ -304,9 +304,9 @@ class TestGitLabBehaviour:
         assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/notes")]
         seen.clear()
         p.post_review("o/n", 4, event="APPROVE", body="looks good <!-- marker -->")
-        assert seen == [
-            ("POST", "/projects/o%2Fn/merge_requests/4/notes"),
+        assert seen == [  # approve first: a refused approval leaves no note behind
             ("POST", "/projects/o%2Fn/merge_requests/4/approve"),
+            ("POST", "/projects/o%2Fn/merge_requests/4/notes"),
         ]
 
     def test_edit_issue_state_maps_to_event(self, monkeypatch):
@@ -945,24 +945,42 @@ def test_gitlab_lists_merge_requests_by_branch_without_owner(monkeypatch):
     assert "source_branch=feature%2Fx" in paths[0]
 
 
-def test_gitlab_merge_waits_while_the_merge_status_is_computed(monkeypatch):
+def _merge_with_statuses(monkeypatch, statuses, *, sha=None, field="detailed_merge_status"):
+    """Merge with GET answers carrying ``statuses`` one by one (then ``mergeable``); the recorded calls."""
     from fabrikant.hosting import gitlab as gitlab_module
     from fabrikant.hosting.gitlab import GitLabProvider
 
-    statuses = iter(["checking", "unchecked"])
-    calls = []
+    pending = iter(statuses)
+    calls: list[tuple[str, str, dict | None]] = []
 
     def fake_request(self, method, path, payload=None, **kw):
-        calls.append((method, path.rsplit("/", 1)[-1]))
-        return {"detailed_merge_status": next(statuses, "mergeable"), "iid": 4, "state": "merged"}
+        calls.append((method, path.rsplit("/", 1)[-1], payload))
+        return {field: next(pending, "mergeable"), "iid": 4, "state": "merged"}
 
     monkeypatch.setattr(GitLabProvider, "_request", fake_request)
     monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
+    GitLabProvider().merge_pr("o/n", 4, sha=sha)
+    return calls
 
-    GitLabProvider().merge_pr("o/n", 4, sha="abc")
 
-    assert [m for m, _ in calls[:3]] == ["GET", "GET", "GET"]
-    assert ("PUT", "merge") in calls
+def test_gitlab_merge_waits_while_the_merge_status_is_computed(monkeypatch):
+    calls = _merge_with_statuses(monkeypatch, ["checking", "unchecked", "approvals_syncing"], sha="abc")
+
+    assert [m for m, *_ in calls[:4]] == ["GET"] * 4  # three pending answers, then mergeable
+    assert ("PUT", "merge", {"sha": "abc"}) in calls  # the head guard reaches the host
+
+
+def test_gitlab_merge_without_sha_sends_no_guard(monkeypatch):
+    calls = _merge_with_statuses(monkeypatch, [])
+
+    assert ("PUT", "merge", {}) in calls
+
+
+def test_gitlab_merge_reads_the_older_merge_status(monkeypatch):
+    """GitLab before 15.6 has no ``detailed_merge_status``: its ``merge_status`` says the same."""
+    calls = _merge_with_statuses(monkeypatch, ["checking"], field="merge_status")
+
+    assert [m for m, *_ in calls[:2]] == ["GET", "GET"]
 
 
 def test_gitlab_merge_does_not_wait_forever(monkeypatch):
@@ -970,12 +988,17 @@ def test_gitlab_merge_does_not_wait_forever(monkeypatch):
     from fabrikant.hosting.gitlab import GitLabProvider
 
     clock = iter(range(0, 1000, 20))
+    calls: list[str] = []
+
+    def always_checking(self, method, path, payload=None, **kw):
+        calls.append(method)
+        return {"detailed_merge_status": "checking", "iid": 4}
+
     monkeypatch.setattr(gitlab_module.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
-    monkeypatch.setattr(
-        GitLabProvider,
-        "_request",
-        lambda self, method, path, payload=None, **kw: {"detailed_merge_status": "checking", "iid": 4},
-    )
+    monkeypatch.setattr(GitLabProvider, "_request", always_checking)
 
-    GitLabProvider().merge_pr("o/n", 4)  # gives up waiting after the bound and lets the host answer
+    GitLabProvider().merge_pr("o/n", 4)
+
+    assert "PUT" in calls  # gives up waiting after the bound and lets the host answer
+    assert calls.count("GET") < 10
