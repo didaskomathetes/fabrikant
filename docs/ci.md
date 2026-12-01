@@ -23,6 +23,18 @@ Jobs run in the repository root (no `working-directory`).
   Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image. Among them: the
   sandbox runtime contract suite (`tests/test_sandbox_runtime_contract.py`) and the bundled `develop` loop end to end
   with a stand-in agent (`tests/test_develop_runtimes_e2e.py`); the `test` job runs both on the host (ADR 0075).
+- `kubernetes`: the same contract suite, the `develop` loop and the credential checks (`pytest -m k8s`) with the
+  Kubernetes sandbox runtime on a throwaway kind cluster (`scripts/kind-cluster.sh`): Calico enforces
+  NetworkPolicies, and the test namespace enforces the `restricted` Pod Security Standard. The job sets
+  `FABRIKANT_TEST_K8S_REQUIRED`, so a missing cluster fails the tests instead of skipping them (ADR 0075 decision
+  12.1). Making it a required check is a repository setting. Locally, against kind or any cluster:
+
+  ```bash
+  scripts/kind-cluster.sh up fabrikant-dev fabrikant-test fabrikant-sandbox-stub:latest
+  FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:latest \
+    FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
+  scripts/kind-cluster.sh down fabrikant-dev
+  ```
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 
 ## No leaks through artifacts

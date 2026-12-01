@@ -36,7 +36,8 @@ class Transport(Protocol):
         ...
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
-        """Environment of the client process: ``env`` plus what the client itself needs (never more)."""
+        """Environment of the client process: ``env`` (as the client reads it) plus what the client itself
+        needs (never more)."""
         ...
 
     def stop(self, session_id: str) -> None:

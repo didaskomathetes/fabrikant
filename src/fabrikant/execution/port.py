@@ -15,7 +15,8 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
 - After the client process ended, :meth:`Execution.finish` puts the command's changes into the
   workspace (isolated runtimes: through the exchange and its checks) and says whether a result came
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
-  result detect it by ``finish() is False``, never by the exit code alone.
+  result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
+  code :data:`EX_UNAVAILABLE` says the runtime could not be reached (the step is ``transient``).
 - :meth:`Execution.discard` (timeout, cancel, start failure) stops the execution and drops its result;
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
@@ -38,6 +39,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
+
+from ..failures import EX_TEMPFAIL
+
+#: Exit code of a client process that could not reach its runtime (sysexits ``EX_TEMPFAIL``).
+EX_UNAVAILABLE = EX_TEMPFAIL
 
 
 @dataclass(frozen=True)

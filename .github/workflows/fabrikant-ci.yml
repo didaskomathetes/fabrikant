@@ -81,6 +81,44 @@ jobs:
         env:
           FABRIKANT_TEST_SANDBOX_IMAGE: fabrikant-sandbox-stub
 
+  kubernetes:
+    # Kubernetes sandbox runtime on a throwaway kind cluster (ADR 0075 decision 12.1): Calico enforces
+    # NetworkPolicies, the test namespace enforces the restricted Pod Security Standard. Runs the runtime contract
+    # suite, the credential checks and the develop loop with a stand-in agent. FABRIKANT_TEST_K8S_REQUIRED makes a
+    # missing cluster or setting fail the tests instead of skipping them. No tokens, no LLM.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KIND_VERSION: v0.33.0
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d # kind-linux-amd64
+      KIND_CLUSTER: fabrikant-ci
+      FABRIKANT_TEST_K8S_NAMESPACE: fabrikant-test
+      FABRIKANT_TEST_K8S_IMAGE: fabrikant-sandbox-stub:ci
+      FABRIKANT_TEST_K8S_CONTEXT: kind-fabrikant-ci
+      FABRIKANT_TEST_K8S_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Install kind (checksum verified)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfLo "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum -c -
+          install -m 0755 "$RUNNER_TEMP/kind" "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build the stand-in sandbox image
+        run: docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub
+      - name: Create the cluster (Calico, restricted namespace, image loaded)
+        run: bash scripts/kind-cluster.sh up "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE" "$FABRIKANT_TEST_K8S_IMAGE"
+      - name: Kubernetes tests
+        run: uv run pytest -m "k8s and not perf" -n 4
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest

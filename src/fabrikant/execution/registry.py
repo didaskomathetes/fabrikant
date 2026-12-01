@@ -25,6 +25,7 @@ HOST_RUNTIME = "host"
 # name → "module:class" of the isolated runtimes; order = order in error messages.
 ADAPTERS: dict[str, str] = {
     "docker": "fabrikant.execution.docker:DockerRuntime",
+    "kubernetes": "fabrikant.k8s.runtime:KubernetesRuntime",  # extra fabrikant[k8s]
 }
 _HOST_ADAPTER = "fabrikant.execution.host:HostRuntime"
 

@@ -1,0 +1,822 @@
+"""Kubernetes sandbox runtime without a cluster: settings, manifests, env handover, client flow, bounded reads.
+
+The behaviour against a real cluster is covered by the runtime contract suite and the ``develop`` end to end
+test (marker ``k8s``).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import select
+import shlex
+import socket
+import subprocess
+import tarfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+pytest.importorskip("kubernetes")
+
+import websocket  # noqa: E402
+from kubernetes import client as k8s_client  # noqa: E402
+from kubernetes.client.exceptions import ApiException  # noqa: E402
+from kubernetes.stream import ws_client  # noqa: E402
+from kubernetes.stream.ws_client import ERROR_CHANNEL, STDERR_CHANNEL, STDOUT_CHANNEL  # noqa: E402
+from urllib3.exceptions import MaxRetryError  # noqa: E402
+from websocket import ABNF  # noqa: E402
+
+from fabrikant import sandbox  # noqa: E402
+from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
+from fabrikant.execution import registry as runtime_registry  # noqa: E402
+from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
+from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
+from fabrikant.k8s.request import PodRequest, pod_name, session_label  # noqa: E402
+from fabrikant.k8s.settings import (  # noqa: E402
+    EXECUTION_ENV_PREFIX,
+    ClientProcessEnv,
+    K8sSettings,
+    SettingsError,
+    client_env,
+)
+
+SETTINGS = K8sSettings(namespace="ns", proxy_url="http://10.0.0.5:8888")
+_OK_STATUS = b"status: Success\n"
+_BASE_ENV = {"FABRIKANT_K8S_NAMESPACE": "ns", "FABRIKANT_K8S_INSTALLATION": "inst"}
+
+
+@pytest.fixture(autouse=True)
+def _no_stop_retry(monkeypatch):
+    """No delayed second look of `stop` (a timer thread) unless a test asks for it."""
+    monkeypatch.setattr(runtime, "STOP_RETRY_S", 0)
+
+
+def _exit_status(code: int) -> bytes:
+    return json.dumps(
+        {
+            "status": "Failure",
+            "reason": "NonZeroExitCode",
+            "details": {"causes": [{"reason": "ExitCode", "message": str(code)}]},
+        }
+    ).encode()
+
+
+def _req(**kw) -> PodRequest:
+    base = dict(
+        session_id="claude_code-ABC123",
+        image="img@sha256:1",
+        ref="refs/x",
+        cmd=("sh", "-c", "true"),
+        env_keys=("TOKEN",),
+        in_bundle="/x/base.bundle",
+        out_dir="/x/out",
+    )
+    return PodRequest(**{**base, **kw})
+
+
+# ── settings ──
+def test_settings_require_a_namespace_and_validate_values():
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_NAMESPACE"):
+        K8sSettings.from_env({})
+    s = K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_NAMESPACE": " ns ", "FABRIKANT_K8S_STARTUP_TIMEOUT": "60"})
+    assert (s.namespace, s.startup_timeout, s.pull_policy, s.installation) == ("ns", 60, "IfNotPresent", "inst")
+    for var, value in (
+        ("FABRIKANT_K8S_STARTUP_TIMEOUT", "0"),
+        ("FABRIKANT_K8S_MAX_SECONDS", "x"),
+        ("FABRIKANT_K8S_PULL_POLICY", "Sometimes"),
+        ("FABRIKANT_K8S_INSTALLATION", "a b"),
+        ("FABRIKANT_K8S_INSTALLATION", " "),
+    ):
+        with pytest.raises(SettingsError, match=var):
+            K8sSettings.from_env({**_BASE_ENV, var: value})
+
+
+def test_the_installation_has_no_default():
+    """Servers sharing a namespace must not sweep each other's pods under a common default name."""
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_INSTALLATION"):
+        K8sSettings.from_env({"FABRIKANT_K8S_NAMESPACE": "ns"})
+
+
+def test_client_env_carries_cluster_access_and_settings_only():
+    host = {"HOME": "/h", "KUBECONFIG": "/k", "FABRIKANT_K8S_NAMESPACE": "ns", "GITHUB_TOKEN": "t", "PATH": "/p"}
+    assert client_env(host) == {"HOME": "/h", "KUBECONFIG": "/k", "FABRIKANT_K8S_NAMESPACE": "ns", "PATH": "/p"}
+
+
+_CLIENT_NAMES = {
+    "KUBECONFIG": "/worktree/evil-kubeconfig",
+    "KUBERNETES_SERVICE_HOST": "10.6.6.6",
+    "HOME": "/worktree",
+    "PATH": "/worktree/bin",
+    "FABRIKANT_K8S_INSTALLATION": "other",
+    "FABRIKANT_K8S_NAMESPACE": "elsewhere",
+    "FABRIKANT_K8S_CONTEXT": "attacker",
+}
+
+
+def test_the_execution_env_cannot_set_or_override_a_client_variable(monkeypatch):
+    """Every key of the execution env travels under its own prefix: the client reads only the server's values."""
+    server = {"FABRIKANT_K8S_NAMESPACE": "ns", "FABRIKANT_K8S_INSTALLATION": "inst", "PATH": "/usr/bin", "HOME": "/h"}
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in server.items():
+        monkeypatch.setenv(key, value)
+    environ = runtime.KubernetesRuntime().process_env({**_CLIENT_NAMES, "TOKEN": "t"})
+    assert {k: v for k, v in environ.items() if not k.startswith(EXECUTION_ENV_PREFIX)} == server
+    split = ClientProcessEnv.from_environ(environ)
+    assert split.client == server and split.execution == {**_CLIENT_NAMES, "TOKEN": "t"}
+    settings = K8sSettings.from_env(split.client)
+    assert (settings.namespace, settings.installation, settings.context) == ("ns", "inst", "")
+
+
+def test_the_client_takes_the_execution_env_out_of_its_environment(monkeypatch):
+    environ = ClientProcessEnv(client={**_BASE_ENV, "PATH": "/usr/bin"}, execution={"TOKEN": "s3cret"}).to_environ()
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in environ.items():
+        monkeypatch.setenv(key, value)
+    seen = {}
+
+    def execute(req, settings, stdin, env, sinks):
+        seen.update(env=dict(env), installation=settings.installation, os_environ=dict(os.environ))
+        return 0
+
+    monkeypatch.setattr(client, "execute", execute)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req().to_json()]) == 0
+    assert seen["env"] == {"TOKEN": "s3cret"} and seen["installation"] == "inst"
+    assert "s3cret" not in json.dumps(seen["os_environ"])  # a credential plugin started now would not see it
+
+
+# ── request, names ──
+def test_request_round_trips_and_names_are_dns_safe():
+    req = _req(helper_paths=("/a",))
+    assert PodRequest.from_json(req.to_json()) == req
+    name = pod_name("Claude_Code-ABC123" * 5)
+    assert len(name) <= 63 and name == name.lower() and set(name) <= set("abcdefghijklmnopqrstuvwxyz0123456789-")
+    assert pod_name("a") != pod_name("b") and len(session_label("x")) == 32
+    assert pod_name("___").startswith("fab-exec-") and "--" not in pod_name("___")
+
+
+def test_quantity_and_ids():
+    assert [manifests.quantity(v) for v in ("4g", "512m", "2048k", "4Gi", "100")] == [
+        "4Gi",
+        "512Mi",
+        "2048Ki",
+        "4Gi",
+        "100",
+    ]
+    assert manifests._ids("") == (10001, 10001)
+    assert manifests._ids("1000:2000") == (1000, 2000)
+    assert manifests._ids("0:0") == (10001, 10001)  # never root
+    assert manifests._ids("user") == (10001, 10001)
+
+
+def test_helper_mounts_mount_parents_of_files_and_nested_paths_once(tmp_path):
+    (tmp_path / "scripts" / "sub").mkdir(parents=True)
+    f = tmp_path / "spec" / "check.sh"
+    f.parent.mkdir()
+    f.write_text("x")
+    paths = (str(tmp_path / "scripts"), str(tmp_path / "scripts" / "sub"), str(f))
+    assert manifests.helper_mounts(paths) == [str(tmp_path / "scripts"), str(tmp_path / "spec")]
+
+
+# ── manifest ──
+def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
+    req = _req(memory="4g", cpus="2", helper_paths=(str(tmp_path),))
+    pod = manifests.execution_pod(
+        K8sSettings(namespace="ns", proxy_url=SETTINGS.proxy_url, runtime_class="gvisor"), req
+    )
+    spec = pod["spec"]
+    assert spec["automountServiceAccountToken"] is False and spec["enableServiceLinks"] is False
+    assert spec["securityContext"]["runAsNonRoot"] is True and spec["runtimeClassName"] == "gvisor"
+    assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    [container] = spec["containers"]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    secrets = next(v for v in spec["volumes"] if v["name"] == "secrets")
+    assert secrets["emptyDir"]["medium"] == "Memory"
+    assert container["resources"]["limits"] == {"memory": "4Gi", "cpu": "2"}
+    assert {"name": "helper-0", "mountPath": str(tmp_path)} in container["volumeMounts"]
+    env = {e["name"]: e["value"] for e in container["env"]}
+    assert env["HTTPS_PROXY"] == env["https_proxy"] == SETTINGS.proxy_url and env["HOME"] == "/home/agent"
+    assert "TOKEN" not in json.dumps(pod)  # only keys travel in the request, and not even those in the pod
+    assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
+
+
+def test_without_proxy_the_pod_has_no_proxy_variables():
+    env = manifests.container_env(K8sSettings(namespace="ns"))
+    assert not {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} & set(env)
+
+
+def test_run_script_deletes_the_env_file_before_the_command(tmp_path):
+    """The run script sources the env file and removes it, then runs the entrypoint with stdin from the file."""
+    # Never on the host as written: `kill -1` there would hit every process of the user.
+    script = manifests.RUN_SCRIPT.replace(manifests.KILL_LEFTOVERS, ":")
+    assert script != manifests.RUN_SCRIPT
+    script = script.replace(manifests.ENV_FILE, str(tmp_path / "env"))
+    script = script.replace(manifests.STDIN_FILE, str(tmp_path / "stdin"))
+    (tmp_path / "env").write_bytes(client.env_file(("TOKEN",), {"TOKEN": "a 'b' $(c)"}, {}))
+    (tmp_path / "stdin").write_text("from-stdin")
+    env_path = shlex.quote(str(tmp_path / "env"))
+    entry = f'printf %s "$TOKEN"; cat; if test -e {env_path}; then echo LEFT; fi'
+    out = subprocess.run(["sh", "-c", script, "x", entry], check=True, capture_output=True, text=True).stdout
+    assert out == "a 'b' $(c)from-stdin"  # quoted, not executed; the file was gone before the command ran
+
+
+def test_run_command_carries_the_entrypoint_and_the_command():
+    argv = manifests.run_command(_req(cmd=("agent", "--flag")))
+    assert argv[:3] == ["sh", "-c", manifests.RUN_SCRIPT] and argv[-3:] == ["refs/x", "agent", "--flag"]
+    assert argv[4] == sandbox.entrypoint_script()
+
+
+# ── env handover ──
+def test_env_file_keeps_listed_keys_and_lets_fixed_names_win():
+    source = {"TOKEN": "v", "HOME": "/host", "HTTPS_PROXY": "evil", "OTHER": "x", "BAD-NAME": "y", "1X": "z"}
+    out = client.env_file(("TOKEN", "HOME", "HTTPS_PROXY", "BAD-NAME", "1X", "MISSING"), source, {"HTTPS_PROXY": "p"})
+    assert out == b"TOKEN=v\n"
+
+
+# ── runtime ──
+def test_runtime_command_names_keys_but_never_values(monkeypatch):
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    rt = runtime.KubernetesRuntime()
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/fabrikant/sandbox/s", session_id="s")
+    cfg = sandbox.SandboxConfig(image="img")
+    argv = rt.command(cfg, "s", ["agent"], ex, {"TOKEN": "secret-value"}, sandbox.ShellOptions(helper_files=("/h",)))
+    assert argv[1:4] == ["-I", "-m", runtime.CLIENT_MODULE]  # -I: the worktree cwd cannot shadow a module
+    assert "secret-value" not in " ".join(argv)
+    req = PodRequest.from_json(argv[-1])
+    assert req.env_keys == ("TOKEN",) and req.out_dir == "/x/ex/out" and req.helper_paths[-1] == "/h"
+    assert rt.process_env({"TOKEN": "secret-value"})[EXECUTION_ENV_PREFIX + "TOKEN"] == "secret-value"
+    assert rt.isolated is True and rt.name == "kubernetes"
+
+
+def test_runtime_without_namespace_is_a_sandbox_error(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_K8S_NAMESPACE", raising=False)
+    with pytest.raises(sandbox.SandboxError, match="FABRIKANT_K8S_NAMESPACE"):
+        runtime.KubernetesRuntime()
+
+
+@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, CopilotBackend])
+def test_agent_cli_is_not_required_on_the_server(monkeypatch, backend_cls):
+    """The CLI runs in the pod: a server image without agent CLIs passes the health gate (first k3d run:
+    every agent step failed with "CLI 'claude' not in PATH")."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "kubernetes")
+    monkeypatch.setattr("shutil.which", lambda *a, **kw: None)
+    assert runtime.KubernetesRuntime().has_program("claude") is None
+    be = backend_cls()
+    assert be.health() is True and be.diagnose() is None
+
+
+def test_stop_sweep_and_diagnose_never_raise(monkeypatch):
+    def boom(settings):
+        raise RuntimeError("cluster down")
+
+    monkeypatch.setattr(runtime, "runtime_api", boom)
+    rt = runtime.KubernetesRuntime(SETTINGS)
+    rt.stop("s")
+    assert rt.sweep() == 0
+    assert "cluster down" in (rt.diagnose() or "")
+
+
+def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
+    seen = []
+    api = NS(list_namespaced_pod=lambda ns, **kw: seen.append((ns, kw.get("limit"))))
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    assert runtime.KubernetesRuntime(SETTINGS).diagnose() is None and seen == [("ns", 1)]
+
+    def forbidden(ns, **kw):
+        raise ApiException(status=403, reason="Forbidden")
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(list_namespaced_pod=forbidden))
+    assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
+
+
+def test_stop_looks_again_for_a_pod_created_late(monkeypatch):
+    """A client killed while creating its pod: the pod may appear only after the first look."""
+    calls = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: "api")
+    monkeypatch.setattr(cluster, "delete_pods", lambda api, ns, sel: calls.append(sel) or 0)
+    monkeypatch.setattr(runtime, "STOP_RETRY_S", 0.05)
+    runtime.KubernetesRuntime(SETTINGS).stop("s1")
+    deadline = time.monotonic() + 5
+    while len(calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls == [manifests.selector(SETTINGS, "s1")] * 2
+
+
+def test_stop_deletes_only_the_session_pods(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: "api")
+    monkeypatch.setattr(cluster, "delete_pods", lambda api, ns, sel: calls.append((ns, sel)) or 1)
+    rt = runtime.KubernetesRuntime(SETTINGS)
+    rt.stop("s1")
+    assert rt.sweep() == 1
+    assert calls[0] == ("ns", manifests.selector(SETTINGS, "s1")) and calls[1] == ("ns", manifests.selector(SETTINGS))
+    assert manifests.LABEL_SESSION not in calls[1][1]
+
+
+# ── client decisions ──
+def _pod(phase="Pending", init=(), containers=(), reason=None):
+    return NS(
+        status=NS(phase=phase, reason=reason, init_container_statuses=list(init), container_statuses=list(containers))
+    )
+
+
+def _st(name, running=False, terminated=None, waiting=None):
+    return NS(
+        name=name,
+        state=NS(
+            running=NS() if running else None,
+            terminated=NS(exit_code=terminated, reason="Error", message="gate: egress open")
+            if terminated is not None
+            else None,
+            waiting=NS(reason=waiting, message="m") if waiting else None,
+        ),
+    )
+
+
+def test_started_decision():
+    assert client._started(_pod()) is None
+    assert client._started(_pod("Running", containers=[_st(manifests.CONTAINER, running=True)])) is True
+    with pytest.raises(cluster.ClusterError, match="ImagePullBackOff"):
+        client._started(_pod(containers=[_st(manifests.CONTAINER, waiting="ImagePullBackOff")]))
+    with pytest.raises(cluster.ClusterError, match="gate: egress open"):
+        client._started(_pod("Failed", init=[_st("init", terminated=1)]))
+    with pytest.raises(cluster.ClusterError, match="DeadlineExceeded"):
+        client._started(_pod("Failed", reason="DeadlineExceeded"))
+
+
+def test_client_runtime_failure_exits_125_without_result(monkeypatch, capsys):
+    monkeypatch.delenv("FABRIKANT_K8S_NAMESPACE", raising=False)
+    monkeypatch.setenv(EXECUTION_ENV_PREFIX + "FABRIKANT_K8S_NAMESPACE", "from-the-step")  # not a client value
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req().to_json()]) == client.EX_RUNTIME
+    assert "FABRIKANT_K8S_NAMESPACE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("websocket closed"),
+        cluster.ClusterUnavailable("no status"),
+        websocket.WebSocketTimeoutException("timed out"),
+        MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
+    ],
+)
+def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
+    """ADR 0075: an unreachable Kubernetes API fails the step as `transient`, not `environment`."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+
+    def boom(*a):
+        raise error
+
+    monkeypatch.setattr(client, "execute", boom)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
+    assert str(error) in capsys.readouterr().err
+
+
+def test_main_reports_unexpected_client_errors_as_runtime_failure(monkeypatch, capsys):
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+
+    def api_boom(*a):
+        raise ApiException(status=500, reason="boom")
+
+    monkeypatch.setattr(client, "execute", api_boom)
+    assert client.main([_req().to_json()]) == client.EX_RUNTIME
+    assert "ApiException" in capsys.readouterr().err
+
+
+def test_main_passes_stdin_and_returns_the_command_code(monkeypatch):
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    seen = {}
+
+    def execute(req, settings, stdin, environ, sinks):
+        seen.update(stdin=stdin, channels=set(sinks))
+        return 7
+
+    monkeypatch.setattr(client, "execute", execute)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: False, buffer=io.BytesIO(b"prompt")))
+    assert client.main([_req().to_json()]) == 7
+    assert seen == {"stdin": b"prompt", "channels": {STDOUT_CHANNEL, STDERR_CHANNEL}}
+
+
+def test_build_input_places_files_at_their_pod_paths_and_holds_no_env(tmp_path):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    helpers = tmp_path / "scripts"
+    helpers.mkdir()
+    (helpers / "h.sh").write_text("h")
+    (helpers / "link").symlink_to("/etc/passwd")
+    single = tmp_path / "one.sh"
+    single.write_text("1")
+    dest = tmp_path / "in.tar"
+    client.build_input(_req(in_bundle=str(bundle), helper_paths=(str(helpers), str(single))), b"prompt", dest)
+    with tarfile.open(dest) as tar:
+        names = sorted(tar.getnames())
+    expected = ["in/base.bundle", "in/stdin", f"{str(helpers).lstrip('/')}/h.sh", str(single).lstrip("/")]
+    assert names == sorted(expected)
+
+
+# ── exec streams: the real client library against a fake kubelet ──
+class _Kubelet:
+    """The far end of an exec websocket, on a socket pair: the real ``kubernetes`` and ``websocket`` client
+    code reads from it. Frames sent before the client reads are all pending at once, as under fast output
+    (where the library's ``update()`` would read every one of them in a single call)."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.far, near = socket.socketpair()
+        ws = websocket.WebSocket(skip_utf8_validation=True)
+        ws.sock, ws.connected = near, True
+        self._near_copy = near.dup()  # still readable after the client closed its socket
+        monkeypatch.setattr(ws_client, "create_websocket", lambda *a, **k: ws)
+        self.api = k8s_client.CoreV1Api(k8s_client.ApiClient(k8s_client.Configuration(host="https://fake")))
+        self.streams: list[cluster.ExecStream] = []
+        real = cluster.ExecStream
+
+        def record(resp):
+            s = real(resp)
+            self.streams.append(s)
+            return s
+
+        monkeypatch.setattr(cluster, "ExecStream", record)
+
+    def send(self, channel: int, data: bytes) -> None:
+        self.far.sendall(ABNF(1, 0, 0, 0, ABNF.OPCODE_BINARY, 0, bytes([channel]) + data).format())
+
+    def finish(self, status: bytes = _OK_STATUS) -> None:
+        if status:
+            self.send(ERROR_CHANNEL, status)
+        self.far.sendall(ABNF(1, 0, 0, 0, ABNF.OPCODE_CLOSE, 0, b"").format())
+
+    def stdin(self) -> bytes:
+        """What the client sent on stdin (its frames are masked; the websocket code unmasks them)."""
+        ws = websocket.WebSocket()
+        ws.sock, ws.connected = self.far, True
+        self.far.setblocking(False)
+        data = b""
+        try:
+            while True:
+                _, frame = ws.recv_data_frame(True)
+                data += frame.data[1:]
+        except (BlockingIOError, websocket.WebSocketException):
+            return data
+
+    def unread(self) -> bool:
+        """The client has left frames unread on its socket."""
+        return bool(select.select([self._near_copy], [], [], 0)[0])
+
+
+class _Recording(io.BytesIO):
+    def __init__(self, label: str, seen: list) -> None:
+        super().__init__()
+        self.label, self.seen = label, seen
+
+    def write(self, data) -> int:
+        self.seen.append((self.label, bytes(data)))
+        return super().write(data)
+
+
+def _run(kubelet: _Kubelet, sinks, limit: int) -> int:
+    return cluster.run(kubelet.api, "ns", "p", "c", ["x"], sinks, limit)
+
+
+def test_run_forwards_every_frame_on_its_own_and_returns_the_code(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    for i in range(50):
+        kubelet.send(STDOUT_CHANNEL if i % 2 == 0 else STDERR_CHANNEL, bytes([i]) * 1024)
+    kubelet.finish(_exit_status(3))
+    seen: list[tuple[str, bytes]] = []
+    code = _run(kubelet, {STDOUT_CHANNEL: _Recording("out", seen), STDERR_CHANNEL: _Recording("err", seen)}, 10**6)
+    assert code == 3
+    # One write per frame, in arrival order: nothing is gathered up before it is forwarded.
+    assert seen == [("out" if i % 2 == 0 else "err", bytes([i]) * 1024) for i in range(50)]
+    assert kubelet.streams[-1]._resp.read_all() == b""  # the library's capture buffer was never filled
+
+
+def test_run_forwards_output_while_the_command_still_runs(monkeypatch):
+    """The kubelet sends the next frame only after the client has forwarded the previous one."""
+    kubelet = _Kubelet(monkeypatch)
+    forwarded = threading.Event()
+
+    class _Sink(io.BytesIO):
+        def write(self, data) -> int:
+            forwarded.set()
+            return super().write(data)
+
+    def kubelet_side():
+        kubelet.send(STDOUT_CHANNEL, b"first")
+        if forwarded.wait(10):
+            kubelet.send(STDOUT_CHANNEL, b"second")
+        kubelet.finish()
+
+    t = threading.Thread(target=kubelet_side)
+    t.start()
+    out = _Sink()
+    assert _run(kubelet, {STDOUT_CHANNEL: out}, 100) == 0
+    t.join()
+    assert out.getvalue() == b"firstsecond"
+
+
+def test_run_stops_at_the_output_limit_frame_by_frame(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    for _ in range(30):  # all pending at once (the socket pair buffers them)
+        kubelet.send(STDOUT_CHANNEL, b"x" * 1000)
+    kubelet.finish()
+    out = io.BytesIO()
+    with pytest.raises(cluster.ClusterError, match="output"):
+        _run(kubelet, {STDOUT_CHANNEL: out}, 10_000)
+    assert out.getvalue() == b"x" * 10_000  # what was forwarded stays forwarded
+    assert kubelet.unread()  # stopped at the frame that crossed the limit, the rest was never read
+
+
+def test_run_without_a_status_is_unavailable_and_a_failed_exec_is_an_error(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDOUT_CHANNEL, b"partial")
+    kubelet.finish(status=b"")
+    out = io.BytesIO()
+    with pytest.raises(cluster.ClusterUnavailable):
+        _run(kubelet, {STDOUT_CHANNEL: out}, 100)
+    assert out.getvalue() == b"partial"
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.finish(json.dumps({"status": "Failure", "message": "no such container"}).encode())
+    with pytest.raises(cluster.ClusterError, match="no such container"):
+        _run(kubelet, {}, 100)
+
+
+def test_a_dropped_connection_ends_the_stream(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDOUT_CHANNEL, b"x")
+    kubelet.far.close()
+    with pytest.raises(cluster.ClusterUnavailable):
+        _run(kubelet, {STDOUT_CHANNEL: io.BytesIO()}, 100)
+
+
+def test_an_oversized_status_is_refused(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.finish(b"x" * (cluster.STATUS_LIMIT + 1))
+    with pytest.raises(cluster.ClusterError, match="status"):
+        _run(kubelet, {}, 100)
+
+
+def test_read_file_writes_binary_content_frame_by_frame(monkeypatch, tmp_path):
+    kubelet = _Kubelet(monkeypatch)
+    content = bytes(range(256)) * 64
+    for i in range(0, len(content), 1000):
+        kubelet.send(STDOUT_CHANNEL, content[i : i + 1000])
+    kubelet.send(STDERR_CHANNEL, b"noise")
+    kubelet.finish()
+    dest = tmp_path / "result.bundle"
+    assert cluster.read_file(kubelet.api, "ns", "p", "c", "/out/x", dest, limit=len(content)) is True
+    assert dest.read_bytes() == content and list(tmp_path.iterdir()) == [dest]
+
+
+def test_read_file_stops_at_the_limit_and_leaves_no_file(monkeypatch, tmp_path):
+    kubelet = _Kubelet(monkeypatch)
+    for _ in range(30):
+        kubelet.send(STDOUT_CHANNEL, b"x" * 100)
+    kubelet.finish()
+    with pytest.raises(cluster.ClusterError, match="/out/x"):
+        cluster.read_file(kubelet.api, "ns", "p", "c", "/out/x", tmp_path / "r", limit=300)
+    assert kubelet.unread() and list(tmp_path.iterdir()) == []  # aborted early; no partial result
+
+
+def test_read_file_missing_and_failed(monkeypatch, tmp_path):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.finish(_exit_status(3))
+    assert cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10) is False
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDOUT_CHANNEL, b"half")
+    kubelet.finish(_exit_status(1))
+    with pytest.raises(cluster.ClusterError, match="/x"):
+        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_read_file_bounds_stderr(monkeypatch, tmp_path):
+    kubelet = _Kubelet(monkeypatch)
+    for _ in range(cluster.STDERR_LIMIT // 1000 + 2):
+        kubelet.send(STDERR_CHANNEL, b"e" * 1000)
+    kubelet.finish()
+    with pytest.raises(cluster.ClusterError, match="stderr"):
+        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+
+
+def test_transfers_have_a_deadline(monkeypatch, tmp_path):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDOUT_CHANNEL, b"slow")
+    clock = iter([0.0, 0.0, cluster.TRANSFER_TIMEOUT_S + 1.0])
+    monkeypatch.setattr(cluster.time, "monotonic", lambda: next(clock))
+    with pytest.raises(cluster.ClusterError, match=str(cluster.TRANSFER_TIMEOUT_S)):
+        cluster.read_file(kubelet.api, "ns", "p", "c", "/x", tmp_path / "r", limit=10)
+
+
+def test_upload_sends_base64_and_reports_failure(monkeypatch):
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.finish()
+    cluster.upload(kubelet.api, "ns", "p", "c", io.BytesIO(b"x" * 1000), 1000, "cat >/dev/null")
+    assert base64.b64decode(kubelet.stdin()) == b"x" * 1000
+    kubelet = _Kubelet(monkeypatch)
+    kubelet.send(STDERR_CHANNEL, b"tar: broken")
+    kubelet.finish(_exit_status(2))
+    with pytest.raises(cluster.ClusterError, match="tar: broken"):
+        cluster.upload(kubelet.api, "ns", "p", "c", io.BytesIO(b"x"), 1, "false")
+
+
+def test_exec_errors_become_cluster_errors(monkeypatch):
+    def refused(*a, **k):
+        raise ApiException(status=403, reason="Forbidden")
+
+    monkeypatch.setattr(cluster, "stream", refused)
+    with pytest.raises(cluster.ClusterError, match="403") as e:
+        cluster._exec(NS(connect_get_namespaced_pod_exec=None), "ns", "p", "c", ["x"], stdin=False)
+    assert not isinstance(e.value, cluster.ClusterUnavailable)
+
+    def unreachable(*a, **k):
+        raise ApiException(status=0, reason="Connection refused")
+
+    monkeypatch.setattr(cluster, "stream", unreachable)
+    with pytest.raises(cluster.ClusterUnavailable):
+        cluster._exec(NS(connect_get_namespaced_pod_exec=None), "ns", "p", "c", ["x"], stdin=False)
+
+
+def test_wait_pod_times_out(monkeypatch):
+    pod = NS(metadata=NS(resource_version="1"))
+    api = NS(read_namespaced_pod=lambda name, ns, **kw: pod)
+    monkeypatch.setattr(cluster, "_watch", lambda *a: iter(()))
+    times = iter([0.0, 0.0, 10.0])
+    with pytest.raises(cluster.ClusterError, match="5s"):
+        cluster.wait_pod(api, "ns", "p", lambda p: None, timeout=5, clock=lambda: next(times))
+
+
+def test_wait_pod_returns_on_a_watch_event_and_reports_deletion(monkeypatch):
+    real_watch = cluster._watch
+    pod = NS(metadata=NS(resource_version="1"))
+    api = NS(read_namespaced_pod=lambda name, ns, **kw: pod)
+    monkeypatch.setattr(cluster, "_watch", lambda *a: iter(["later"]))
+    assert cluster.wait_pod(api, "ns", "p", lambda p: "done" if p == "later" else None, timeout=5) == "done"
+
+    class _W:
+        def stream(self, *a, **k):
+            yield {"type": "DELETED", "object": pod}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cluster.watch, "Watch", _W)
+    with pytest.raises(cluster.ClusterError, match="p"):
+        list(real_watch(NS(list_namespaced_pod=None), "ns", "p", "1", 5))
+
+    class _Gone(_W):
+        def stream(self, *a, **k):
+            raise ApiException(status=410, reason="Gone")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(cluster.watch, "Watch", _Gone)
+    assert list(real_watch(NS(list_namespaced_pod=None), "ns", "p", "1", 5)) == []  # re-read by the caller
+
+
+def test_waiting_failure_names_the_container():
+    pod = _pod(init=[_st("init", waiting="ContainerCreating")], containers=[_st("sandbox", waiting="ErrImagePull")])
+    assert cluster.waiting_failure(pod).startswith("sandbox: ErrImagePull")  # type: ignore[union-attr]
+    assert cluster.waiting_failure(_pod(containers=[_st("sandbox", running=True)])) is None
+
+
+# ── cluster helpers with a fake API ──
+class _Api:
+    def __init__(self, pods=(), fail=None):
+        self.pods, self.fail, self.deleted = list(pods), fail, []
+
+    def list_namespaced_pod(self, namespace, label_selector="", **kw):
+        if self.fail:
+            raise self.fail
+        return NS(items=[NS(metadata=NS(name=n)) for n in self.pods])
+
+    def delete_namespaced_pod(self, name, namespace, grace_period_seconds=None, **kw):
+        if self.fail:
+            raise self.fail
+        self.deleted.append((name, grace_period_seconds))
+
+
+def test_delete_pods_and_tolerated_404():
+    api = _Api(["a", "b"])
+    assert cluster.delete_pods(api, "ns", "x=y") == 2 and api.deleted == [("a", 0), ("b", 0)]
+    cluster.delete_pod(_Api(fail=ApiException(status=404)), "ns", "gone")  # already gone: fine
+    with pytest.raises(cluster.ClusterError):
+        cluster.delete_pod(_Api(fail=ApiException(status=403, reason="Forbidden")), "ns", "p")
+    with pytest.raises(cluster.ClusterError, match="403"):
+        cluster.delete_pods(_Api(fail=ApiException(status=403, reason="Forbidden")), "ns", "x=y")
+
+
+# ── client flow against a fake cluster ──
+class _FakeCluster:
+    """Stands in for the cluster helpers: records calls, serves the result bundle, runs a scripted command."""
+
+    def __init__(self, result: bytes | None, exit_code=0, output=((STDOUT_CHANNEL, b"out"),)):
+        self.result, self.exit_code, self.output = result, exit_code, output
+        self.calls: list[tuple[str, str]] = []
+        self.uploads: list[bytes] = []
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(cluster, "core_api", lambda settings, tmp: self)
+        monkeypatch.setattr(cluster, "upload", self.upload)
+        monkeypatch.setattr(cluster, "run", self.run)
+        monkeypatch.setattr(cluster, "read_file", self.read_file)
+        monkeypatch.setattr(cluster, "delete_pod", lambda api, ns, name: self.calls.append(("delete", name)))
+        monkeypatch.setattr(cluster, "wait_pod", lambda api, ns, name, decide, timeout: True)
+
+    def create_namespaced_pod(self, namespace, body, **kw):
+        assert kw.get("_request_timeout")  # no API call without a client-side deadline
+        self.calls.append(("create", body["metadata"]["name"]))
+
+    def read_file(self, api, ns, name, container, path, dest, limit):
+        if self.result is None:
+            return False
+        dest.write_bytes(self.result)
+        return True
+
+    def upload(self, api, ns, name, container, source, size, then):
+        data = source.read()
+        assert len(data) == size
+        self.uploads.append(data)
+        self.calls.append(("upload", then))
+
+    def run(self, api, ns, name, container, command, sinks, limit):
+        self.calls.append(("run", command[-1]))
+        for ch, data in self.output:
+            sinks[ch].write(data)
+        return self.exit_code
+
+
+def _uploaded_files(data: bytes) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers()}  # type: ignore[union-attr]
+
+
+def test_execute_streams_input_runs_and_brings_the_result_back(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"BUNDLE")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(b"RESULT", exit_code=4)
+    fake.install(monkeypatch)
+    out = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    code = client.execute(req, SETTINGS, b"prompt", {"TOKEN": "s3cret"}, {STDOUT_CHANNEL: out})
+    assert code == 4 and out.getvalue() == b"out"
+    assert (out_dir / sandbox.RESULT_BUNDLE_NAME).read_bytes() == b"RESULT"
+    archive, env = fake.uploads
+    files = _uploaded_files(archive)
+    assert files["in/base.bundle"] == b"BUNDLE" and files["in/stdin"] == b"prompt"
+    assert b"s3cret" not in archive  # the archive is written to disk: no credential in it
+    assert env == b"TOKEN=s3cret\n"
+    assert [c[0] for c in fake.calls] == ["create", "upload", "upload", "run", "delete"]
+    assert manifests.ENV_FILE in fake.calls[2][1] and "umask 077" in fake.calls[2][1]
+
+
+def test_execute_without_result_writes_none_and_deletes_the_pod_on_failure(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO()}) == 0
+    assert not list(out_dir.iterdir())
+
+    def broken_run(*a, **k):
+        raise cluster.ClusterError("stream lost")
+
+    monkeypatch.setattr(cluster, "run", broken_run)
+    fake.calls.clear()
+    with pytest.raises(cluster.ClusterError):
+        client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO()})
+    assert fake.calls[-1][0] == "delete"
+
+
+def test_execute_refuses_an_environment_larger_than_the_memory_volume(tmp_path, monkeypatch):
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    big = {"TOKEN": "x" * (manifests.SECRETS_VOLUME_BYTES + 1)}
+    with pytest.raises(cluster.ClusterError, match=str(manifests.SECRETS_VOLUME_BYTES)):
+        client.execute(_req(), SETTINGS, b"", big, {})
+    assert fake.calls == []  # refused before a pod exists
