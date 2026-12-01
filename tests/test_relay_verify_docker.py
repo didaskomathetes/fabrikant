@@ -57,9 +57,11 @@ def test_verify_sees_neither_host_secrets_nor_host_files(worktree: Path, tmp_pat
 def test_verify_writes_do_not_reach_the_host_outside_the_worktree(worktree: Path):
     escape = Path("/var/tmp") / f"fabrikant-verify-{uuid.uuid4().hex}"
 
-    assert commands.run_verify(f"echo x > '{escape}'; echo done", worktree, 120) == "done"
-
-    assert not escape.exists()
+    try:
+        assert commands.run_verify(f"echo x > '{escape}'; echo done", worktree, 120) == "done"
+        assert not escape.exists()
+    finally:
+        escape.unlink(missing_ok=True)  # a regression must not leave the file on the host
 
 
 def test_verify_reports_a_failing_command(worktree: Path):
