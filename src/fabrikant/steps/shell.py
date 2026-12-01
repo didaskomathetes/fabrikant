@@ -72,7 +72,7 @@ def run_shell(cmd: str, workdir: str, env: dict, timeout: int) -> subprocess.Com
     return subprocess.run(["sh", "-c", cmd], cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout)
 
 
-def _container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]) -> dict[str, str]:
+def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]) -> dict[str, str]:
     """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`.
 
     GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
@@ -92,7 +92,7 @@ def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, s
     """Build the host or sandbox environment with the selected GitHub identity."""
     step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
     if sandboxed:
-        return _container_env(identity_env, step_vals)
+        return container_env(identity_env, step_vals)
     return {**process_env(), **(identity_env or {}), **step_vals}
 
 

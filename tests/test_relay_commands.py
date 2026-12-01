@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from helpers import http_error, not_none
 
-from fabrikant import runs
+from fabrikant import runs, sandbox
 from fabrikant.config import HARNESS_LOCAL_FILE
 from fabrikant.failures import EX_CONFIG, EX_TEMPFAIL, ConfigError
 from fabrikant.relay import __main__ as relay_main
@@ -1144,3 +1144,47 @@ def test_audit_publish_writes_audit_section_with_summary(repo):
     section = Workspace(repo, ISSUE).read_handoff().section("audit")
     assert section.startswith("**pass** · 2026-10-21T12:00:00Z") and "All five invariants hold." in section
     assert "#### Audit\n**pass**" in gh.comments[ISSUE]
+
+
+# ── Verify command and the sandbox (ADR 0054) ────────────────────────────────
+
+
+def test_verify_runs_on_the_host_without_the_sandbox(monkeypatch, tmp_path):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setattr(sandbox, "run_shell", lambda *a, **k: pytest.fail("sandbox used although off"))
+
+    assert commands.run_verify("echo 100/300", tmp_path, 30) == "100/300"
+
+
+def test_verify_runs_in_the_sandbox_without_host_secrets(monkeypatch, tmp_path):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("GH_TOKEN", "host-token")
+    monkeypatch.setenv("FABRIKANT_TOKEN", "server-token")
+    calls = []
+
+    def fake_run_shell(session_id, cmd, workdir, env, timeout, helper_files=()):
+        calls.append((cmd, workdir, env, timeout))
+        return subprocess.CompletedProcess(cmd, 0, "200/300\n", "")
+
+    monkeypatch.setattr(sandbox, "run_shell", fake_run_shell)
+
+    assert commands.run_verify("touch host-marker", tmp_path, 30) == "200/300"
+    [(cmd, workdir, env, timeout)] = calls
+    assert (cmd, workdir, timeout) == ("touch host-marker", str(tmp_path), 30)
+    assert not env.get("GH_TOKEN")
+    assert "FABRIKANT_TOKEN" not in env
+    assert not (tmp_path / "host-marker").exists()
+
+
+def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch, tmp_path):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+
+    def broken(*args, **kwargs):
+        raise sandbox.SandboxError("no docker")
+
+    monkeypatch.setattr(sandbox, "run_shell", broken)
+
+    result = commands.run_verify("touch host-marker", tmp_path, 30)
+
+    assert "no docker" in result
+    assert not (tmp_path / "host-marker").exists()
