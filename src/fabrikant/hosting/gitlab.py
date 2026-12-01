@@ -64,6 +64,8 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+# What GitHub's ``closed`` means for merge requests: closed without merging, or merged.
+_CLOSED_MR_STATES = ("closed", "merged")
 # ``detailed_merge_status`` values while GitLab still computes whether a merge request can be merged (also the
 # pending values of the older ``merge_status``, read where ``detailed_merge_status`` is missing).
 _MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approvals_syncing"})
@@ -178,6 +180,18 @@ def _comment_from(raw: dict) -> Comment:
         url=str(raw.get("web_url", "")),
         raw=raw,
     )
+
+
+def _edit_payload(title: str | None, body: str | None, state: str | None) -> dict[str, Any]:
+    """Update payload of an issue or merge request (GitLab: ``description``, ``state_event``)."""
+    payload: dict[str, Any] = {}
+    if title is not None:
+        payload["title"] = title
+    if body is not None:
+        payload["description"] = body
+    if state is not None:
+        payload["state_event"] = "close" if state == "closed" else "reopen"
+    return payload
 
 
 def _unified_diff(change: dict) -> str:
@@ -338,13 +352,7 @@ class GitLabProvider(Provider):
 
     def edit_issue(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
         # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
-        payload: dict[str, Any] = {}
-        if title is not None:
-            payload["title"] = title
-        if body is not None:
-            payload["description"] = body
-        if state is not None:
-            payload["state_event"] = "close" if state == "closed" else "reopen"
+        payload = _edit_payload(title, body, state)
         return _issue_from(self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", payload))
 
     def add_labels(self, ref, number, labels):
@@ -381,6 +389,10 @@ class GitLabProvider(Provider):
     def list_pr_comments(self, ref, number, *, page=1, per_page=100):
         path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?page={page}&per_page={per_page}"
         return [_comment_from(it) for it in (self._request("GET", path) or [])]
+
+    def edit_pr(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
+        # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", _edit_payload(title, body, state))
 
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
@@ -426,11 +438,20 @@ class GitLabProvider(Provider):
         return _pr_from(self._request("GET", f"/projects/{self._pid(ref)}/merge_requests/{number}"))
 
     def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
-        query: dict[str, Any] = {
-            "state": _MR_STATE_MAP.get(state, state),
-            "page": page,
-            "per_page": per_page,
-        }
+        if state == "closed":
+            # GitHub's closed pull requests include the merged ones; GitLab keeps ``merged`` apart. Both lists are paged
+            # alike, so a page is short only once both are exhausted (the caller's end-of-list test still holds).
+            return [
+                pr
+                for gitlab_state in _CLOSED_MR_STATES
+                for pr in self._list_mrs(ref, gitlab_state, labels=labels, head=head, page=page, per_page=per_page)
+            ]
+        return self._list_mrs(
+            ref, _MR_STATE_MAP.get(state, state), labels=labels, head=head, page=page, per_page=per_page
+        )
+
+    def _list_mrs(self, ref, state, *, labels, head, page, per_page):
+        query: dict[str, Any] = {"state": state, "page": page, "per_page": per_page}
         if labels:
             query["labels"] = ",".join(labels)
         if head:
