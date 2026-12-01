@@ -30,6 +30,7 @@ from .base import (
     PullRequest,
     RepoRef,
     WebhookEvent,
+    change_key,
     repo_host,
 )
 from .github import GitHubProvider
@@ -58,6 +59,7 @@ __all__ = [
     "PullRequest",
     "RepoRef",
     "WebhookEvent",
+    "change_key",
     "current_spec",
     "get_factory",
     "get_provider",

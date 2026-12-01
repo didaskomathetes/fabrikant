@@ -41,6 +41,32 @@ After `pip install` of the package (same environment as fabrikant), `type: greet
 schema or `needs_worktree`), `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
 step types, and a plugin that fails to import is logged and skipped.
 
+## Custom hosting providers
+
+A package adds a code host by subclassing `fabrikant.hosting.BaseProvider` and exposing a factory
+`(repo, spec, role) -> Provider` ([ADR 0063](adr/0063-hosting-provider-registry.md)):
+
+```toml
+[project.entry-points."fabrikant.hosting_provider"]
+codeberg = "fabrikant_codeberg:factory"
+```
+
+Subclassing is required: a provider that only has the same methods still works through a compatibility wrapper,
+logs a deprecation warning and will be rejected by a later release.
+
+Select it with `hosting: codeberg` in the spec. Set these `PullRequest` fields; both are optional to construct:
+
+| Field | If unset |
+|---|---|
+| `from_fork` | `on_pr` and retries skip the pull request unless the trigger sets `forks: true` |
+| `updated_at` | only new commits count as a change, not comments, labels or edits |
+
+`on_pr` also needs `list_prs`, which `BaseProvider` leaves unsupported. Without `updated_at`, `reconcile: updated`
+behaves like `reconcile: head`, and removing an `exclude_labels` label does not restart a pull request that already
+ran. `reconcile: true` runs once per pull request, new commits or not.
+
+These classes are not part of `fabrikant.sdk` yet, so they carry no semantic versioning promise.
+
 ## Docker
 
 The image runs `fabrikant serve` with `FABRIKANT_HOME=/data`. It contains the extras `k8s` (Kubernetes sandbox
