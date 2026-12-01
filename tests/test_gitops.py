@@ -261,7 +261,7 @@ def test_cleanup_orphaned_worktrees_empty(tmp_path, monkeypatch):
 
 def test_worktree_sync_check(tmp_path):
     repo = _make_repo(tmp_path)
-    info = gitops._worktree_sync_check({"root": str(repo)}, repo)
+    info = gitops._worktree_sync_check(repo, "develop")
     assert info["branch"] == "main"
     # head is the commit SHA (40 hex chars), not the branch name (bug fix)
     assert len(info["head"]) == 40
@@ -271,10 +271,7 @@ def test_worktree_sync_check(tmp_path):
 def test_worktree_sync_check_detached_uses_configured_branch(tmp_path):
     repo = _make_repo(tmp_path)
     subprocess.run(["git", "-C", str(repo), "checkout", "--detach"], check=True, capture_output=True)
-    info = gitops._worktree_sync_check({"repo": {"branch": "develop"}}, repo)
-    assert info["branch"] == "develop"
-    # without a configured repo the raw value stays
-    assert gitops._worktree_sync_check({}, repo)["branch"] == "HEAD"
+    assert gitops._worktree_sync_check(repo, "develop")["branch"] == "develop"
 
 
 # ---------------------------------------------------------------- _gh_api / _http_post
