@@ -125,7 +125,7 @@ def _issue_from(raw: dict) -> Issue:
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(str(raw.get("state", "")), str(raw.get("state", ""))),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         is_pr=False,
@@ -163,6 +163,18 @@ def _comment_from(raw: dict) -> Comment:
         url=str(raw.get("web_url", "")),
         raw=raw,
     )
+
+
+def _unified_diff(change: dict) -> str:
+    """One changed file as a git diff: GitLab sends the hunks without the file headers."""
+    old, new = str(change.get("old_path", "")), str(change.get("new_path", ""))
+    old = old or new
+    source = "/dev/null" if change.get("new_file") else f"a/{old}"
+    target = "/dev/null" if change.get("deleted_file") else f"b/{new}"
+    hunks = str(change.get("diff", ""))
+    if hunks and not hunks.endswith("\n"):
+        hunks += "\n"
+    return f"diff --git a/{old} b/{new}\n--- {source}\n+++ {target}\n{hunks}"
 
 
 def _file_from(raw: dict) -> FileChange:
@@ -430,7 +442,7 @@ class GitLabProvider(Provider):
         return [_file_from(c) for c in self._mr_changes(ref, number)]
 
     def pr_diff(self, ref, number):
-        return "\n".join(str(c.get("diff", "")) for c in self._mr_changes(ref, number))
+        return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
     def post_review(self, ref, number, *, event, body=""):
         if event == "APPROVE":

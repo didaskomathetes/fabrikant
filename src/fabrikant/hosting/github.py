@@ -131,6 +131,8 @@ def _file_from(raw: dict) -> FileChange:
 class GitHubProvider(Provider):
     """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers."""
 
+    sends_dependency_summary = True
+
     name = "github"
     HOST = "github.com"
     API = "https://api.github.com"

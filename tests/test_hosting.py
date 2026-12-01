@@ -890,3 +890,20 @@ def test_gitlab_merge_request_from_fork(source, target, from_fork):
 
     raw = {"iid": 1, "source_project_id": source, "target_project_id": target}
     assert _pr_from(raw).from_fork is from_fork
+
+
+def test_gitlab_diff_names_the_files(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    changes = [
+        {"old_path": "a.py", "new_path": "a.py", "diff": "@@ -1 +1 @@\n-x\n+y\n"},
+        {"old_path": "new.py", "new_path": "new.py", "new_file": True, "diff": "@@ -0,0 +1 @@\n+z"},
+        {"old_path": "old.py", "new_path": "old.py", "deleted_file": True, "diff": ""},
+    ]
+    monkeypatch.setattr(GitLabProvider, "_mr_changes", lambda self, ref, number: changes)
+
+    assert GitLabProvider().pr_diff("o/r", 1) == (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+z\n"
+        "diff --git a/old.py b/old.py\n--- a/old.py\n+++ /dev/null\n"
+    )

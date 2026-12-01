@@ -819,3 +819,64 @@ def test_on_pr_with_gitlab_merge_requests(monkeypatch):
         "pr_updated_at": "t1",
         "pr_body": "MR body",
     }
+
+
+def _gitlab(monkeypatch, responses):
+    """Real GitLab provider whose HTTP calls return ``responses(path)``."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    monkeypatch.setattr(GitLabProvider, "has_credentials", lambda self: True)
+    monkeypatch.setattr(GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: responses(path))
+    provider = GitLabProvider()
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda repo, spec=None, role="dev": provider)
+    monkeypatch.setattr(fabrikant.retry_chains, "get_provider", lambda repo, spec=None, role="dev": provider)
+    fired = []
+    monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((t, kw["initial_vars"])))
+    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())
+    return fired
+
+
+def _gl_issue(iid, labels, **extra):
+    """Issue as the GitLab REST API returns it."""
+    return {"iid": iid, "title": "Bug", "description": "broken", "state": "opened", "labels": labels, **extra}
+
+
+def test_on_issue_with_gitlab_issues(monkeypatch):
+    issues = [_gl_issue(1, ["fabrikant", "bug"]), _gl_issue(2, ["fabrikant", "needs human"]), _gl_issue(3, ["p0"])]
+    fired = _gitlab(monkeypatch, lambda path: issues)
+    trig = {"repo": "o/r", "poll": 0, "reconcile": True, "exclude_labels": ["needs human"], "priority_labels": ["p0"]}
+
+    fabrikant.Scheduler()._check_issue("p", "l", {}, trig)
+
+    assert [t for t, _ in fired] == ["on_issue:#3", "on_issue:#1"]
+    assert fired[1][1] == {
+        "issue_number": 1,
+        "issue_title": "Bug",
+        "issue_body": "broken",
+        "issue_commit_type": "fix",
+    }
+
+
+def test_on_issue_skip_blocked_on_gitlab_starts_nothing(monkeypatch, capsys):
+    """GitLab has no native dependencies: better no run than a run for a blocked issue."""
+    fired = _gitlab(monkeypatch, lambda path: [_gl_issue(1, [])])
+
+    fabrikant.Scheduler()._check_issue("p", "l", {}, {"repo": "o/r", "poll": 0, "reconcile": True, "skip_blocked": True})
+
+    assert fired == []
+    assert "issue" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("state", "accept_closed", "expected"),
+    [("opened", False, True), ("closed", False, False), ("merged", False, False), ("merged", True, True)],
+)
+def test_retry_reloads_gitlab_merge_request(monkeypatch, state, accept_closed, expected):
+    paths = []
+    _gitlab(monkeypatch, lambda path: paths.append(path) or _mr(7, state=state))
+
+    values, api_error = fabrikant.retry_chains._attempt_vars("pr:o/r#7", accept_closed=accept_closed)
+
+    assert api_error is False
+    assert (values is not None) is expected
+    assert paths == ["/projects/o%2Fr/merge_requests/7"]
