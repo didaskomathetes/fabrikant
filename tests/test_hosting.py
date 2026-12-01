@@ -475,7 +475,7 @@ class TestGitLabApiSurface:
         _install(monkeypatch, rec)
         out = GitLabProvider().merge_pr("o/n", 4, method="squash")
         assert out.number == 4
-        assert rec.calls[0][0] == "PUT"
+        assert any(method == "PUT" and path.endswith("/merge") for method, path, *_ in rec.calls)
 
     def test_pr_files_and_diff(self, monkeypatch):
         changes = [
@@ -943,3 +943,39 @@ def test_gitlab_lists_merge_requests_by_branch_without_owner(monkeypatch):
     GitLabProvider().list_prs("o/r", head="o:feature/x")
 
     assert "source_branch=feature%2Fx" in paths[0]
+
+
+def test_gitlab_merge_waits_while_the_merge_status_is_computed(monkeypatch):
+    from fabrikant.hosting import gitlab as gitlab_module
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    statuses = iter(["checking", "unchecked"])
+    calls = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        calls.append((method, path.rsplit("/", 1)[-1]))
+        return {"detailed_merge_status": next(statuses, "mergeable"), "iid": 4, "state": "merged"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+    monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
+
+    GitLabProvider().merge_pr("o/n", 4, sha="abc")
+
+    assert [m for m, _ in calls[:3]] == ["GET", "GET", "GET"]
+    assert ("PUT", "merge") in calls
+
+
+def test_gitlab_merge_does_not_wait_forever(monkeypatch):
+    from fabrikant.hosting import gitlab as gitlab_module
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    clock = iter(range(0, 1000, 20))
+    monkeypatch.setattr(gitlab_module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_request",
+        lambda self, method, path, payload=None, **kw: {"detailed_merge_status": "checking", "iid": 4},
+    )
+
+    GitLabProvider().merge_pr("o/n", 4)  # gives up waiting after the bound and lets the host answer

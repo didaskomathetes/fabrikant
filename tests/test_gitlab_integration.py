@@ -243,6 +243,6 @@ def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider,
     )
 
     assert result["ok"], result
-    assert "reviewed.txt" in prompts[0]  # the reviewer is shown which file changed
+    assert f"{created.head_ref}.txt" in prompts[0]  # the reviewer is shown which file changed
     notes = [c.body for c in provider.list_comments(repo, created.number)]
     assert any("fine" in note for note in notes), notes

@@ -63,6 +63,10 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+# ``detailed_merge_status`` values while GitLab still computes whether a merge request can be merged.
+_MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing"})
+_MERGE_STATUS_WAIT_S = 60.0
+_MERGE_STATUS_POLL_S = 2.0
 _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
@@ -407,8 +411,21 @@ class GitLabProvider(Provider):
         # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
         # the merge if the source branch moved on, like GitHub's ``sha``.
         payload = {"sha": sha} if sha else {}
+        self._wait_for_merge_status(ref, number)
         self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)
+
+    def _wait_for_merge_status(self, ref: str, number: int) -> None:
+        """GitLab answers a merge with 405 until it has computed the merge status of a new merge request.
+
+        Waits a bounded time while it is computing; any other status (approval missing, conflict, ...) is left to
+        the merge call, whose refusal the caller reports."""
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        deadline = time.monotonic() + _MERGE_STATUS_WAIT_S
+        while str((self._request("GET", path) or {}).get("detailed_merge_status", "")) in _MERGE_STATUS_PENDING:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(_MERGE_STATUS_POLL_S)
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         raise HostingNotSupported("gitlab: update_branch (no equivalent API; merge the target into the source via git)")
