@@ -51,6 +51,9 @@ A package adds a code host by subclassing `fabrikant.hosting.BaseProvider` and e
 codeberg = "fabrikant_codeberg:factory"
 ```
 
+Subclassing is required: a provider that only has the same methods still works through a compatibility wrapper,
+logs a deprecation warning and will be rejected by a later release.
+
 Select it with `hosting: codeberg` in the spec. Set these `PullRequest` fields; both are optional to construct:
 
 | Field | If unset |

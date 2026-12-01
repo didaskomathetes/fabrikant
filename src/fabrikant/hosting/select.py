@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from .base import GITHUB_HOST, Provider, repo_host
+from .compat import as_provider
 from .registry import get_factory
 
 HOSTING_KEY = "hosting"
@@ -75,4 +76,4 @@ def get_provider(repo: str | None = None, spec: dict | None = None, role: str = 
     spec = spec if spec is not None else current_spec()
     hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
     kind = hosting or _infer_kind(repo, spec)
-    return get_factory(kind)(repo, spec, role)  # unknown explicit name -> HostingConfigError
+    return as_provider(get_factory(kind)(repo, spec, role))  # unknown explicit name -> HostingConfigError

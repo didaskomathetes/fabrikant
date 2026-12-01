@@ -198,8 +198,8 @@ class Provider(ABC):
     The ABC documents the contract and gives a single place to add operations. New
     adapters should subclass :class:`BaseProvider` (which defaults the optional
     operations to :class:`HostingNotSupported`) and register via
-    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063); duck-typing is also
-    accepted, like ``AgentBackend``/``RunLauncher``.
+    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063). Adapters that don't subclass
+    it are wrapped (:mod:`fabrikant.hosting.compat`), which is deprecated.
 
     All methods take ``ref`` — an ``owner/name`` slug or a full clone/API URL — and
     resolve it via :meth:`parse_repo`. Tokens are resolved per call by the adapter
@@ -208,6 +208,15 @@ class Provider(ABC):
 
     #: provider name (``github`` / ``gitlab``)
     name: str = "abstract"
+
+    @property
+    def adapter_name(self) -> str:
+        """Class name of the adapter, for messages to its owner."""
+        return type(self).__name__
+
+    def not_supported(self, operation: str) -> HostingNotSupported:
+        """The error for an operation this adapter does not implement."""
+        return HostingNotSupported(f"{self.name}: {operation}")
 
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""
@@ -471,18 +480,3 @@ class BaseProvider(Provider):
     ) -> str:
         """No API commits on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: commit_files")
-
-
-# --------------------------------------------------------------------------- duck-typed adapters
-# Adapters need not inherit from Provider (ADR 0062), so members added to it after the first release
-# must be reached through these functions, which supply the default an adapter lacks.
-
-
-def label_pull_request(provider: Provider, ref: str, number: int, labels: list[str]) -> None:
-    """:meth:`Provider.add_pr_labels`, or its default (the issue call) for an adapter without it."""
-    getattr(provider, "add_pr_labels", provider.add_labels)(ref, number, labels)
-
-
-def sends_dependency_summary(provider: Provider) -> bool:
-    """:attr:`Provider.sends_dependency_summary`; False for an adapter that does not declare it."""
-    return bool(getattr(provider, "sends_dependency_summary", False))

@@ -34,7 +34,7 @@ from typing import Any
 
 from ..context import _substitute
 from ..failures import ConfigError
-from ..hosting import Provider, PullRequest, get_provider, label_pull_request
+from ..hosting import Provider, PullRequest, get_provider
 from ..i18n import t
 from ..validation import validate_branch_name
 from .git import _git
@@ -59,7 +59,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
         _export_pr(ctx, existing)
-        label_pull_request(provider, repo_cfg, existing.number, labels)
+        provider.add_pr_labels(repo_cfg, existing.number, labels)
         return {
             "ok": True,
             "summary": t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch),
@@ -74,7 +74,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     body = _substitute(step.get("body", t("steps.pr.created_by_fabrikant_loop_trigger")), ctx)
     pr = provider.create_pr(repo_cfg, title=title, head=head_branch, base=base_branch, body=body)
     _export_pr(ctx, pr)
-    label_pull_request(provider, repo_cfg, pr.number, labels)
+    provider.add_pr_labels(repo_cfg, pr.number, labels)
     return {"ok": True, "summary": f"PR #{pr.number} {pr.url}"}
 
 

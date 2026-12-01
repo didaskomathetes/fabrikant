@@ -13,7 +13,16 @@ import pytest
 
 import fabrikant.scheduler
 from fabrikant import retry_chains
-from fabrikant.hosting import BaseProvider, Issue, PullRequest, RepoRef, get_provider, spec_context
+from fabrikant.hosting import (
+    BaseProvider,
+    HostingNotSupported,
+    Issue,
+    Provider,
+    PullRequest,
+    RepoRef,
+    get_provider,
+    spec_context,
+)
 from fabrikant.hosting import registry as registry_mod
 from fabrikant.steps.issue import _step_issue
 from fabrikant.steps.pr import _step_pr
@@ -167,13 +176,21 @@ class DuckProvider:
         return [Issue(2, "blocker", "", "open", [], "")]
 
 
-def test_members_added_after_the_release_have_defaults_for_duck_typed_adapters(monkeypatch):
+def test_duck_typed_adapter_is_wrapped_and_deprecated(monkeypatch, caplog):
     monkeypatch.setattr(registry_mod, "_REGISTRY", dict(registry_mod._REGISTRY))
     duck = DuckProvider()
     registry_mod.register_provider(HOSTING, lambda repo, spec, role: duck)  # pyright: ignore[reportArgumentType]
-    with spec_context(SPEC):
+    with spec_context(SPEC), caplog.at_level("WARNING"):
+        provider = get_provider("o/r")
         result = _step_pr({}, {"repo": "o/r", "head": "work", "base": "main", "labels": ["bot"]})
     assert result["ok"], result
     assert duck.labelled == [(7, ["bot"])]
-    blocked = fabrikant.scheduler._unresolved_blockers("o/r", duck, Issue(1, "t", "", "open", [], ""))  # pyright: ignore[reportArgumentType]
+    blocked = fabrikant.scheduler._unresolved_blockers("o/r", provider, Issue(1, "t", "", "open", [], ""))
     assert blocked == ["#2"]
+
+    assert isinstance(provider, Provider) and provider.adapter_name == "DuckProvider"
+    assert provider.has_credentials()  # the port's default
+    assert getattr(provider, "labelled") is duck.labelled  # noqa: B009 - beyond the port: the adapter's own
+    with pytest.raises(HostingNotSupported, match="oldhost: get_pr"):
+        provider.get_pr("o/r", 7)
+    assert caplog.text.count("DuckProvider does not subclass") == 1

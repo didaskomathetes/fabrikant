@@ -22,7 +22,6 @@ from .hosting import (
     PullRequest,
     change_key,
     get_provider,
-    sends_dependency_summary,
 )
 from .i18n import t as _t
 from .runmodel import RunStatus
@@ -201,7 +200,7 @@ def _unresolved_blockers(repo: str, provider: Provider, issue: Issue) -> list[st
     `HostingNotSupported` (documented gap, ADR 0062) — caught by the poll.
     """
     summary = issue.raw.get("issue_dependencies_summary")
-    if not (summary or {}).get("total_blocked_by") and (summary is not None or sends_dependency_summary(provider)):
+    if not (summary or {}).get("total_blocked_by") and (summary is not None or provider.sends_dependency_summary):
         return []
     out = []
     for b in provider.issue_dependencies(repo, issue.number):
@@ -268,9 +267,9 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
     st["blocked"] = blocked
 
 
-def unknown_origin_message(provider: object, repo: str, num: int) -> str:
+def unknown_origin_message(provider: Provider, repo: str, num: int) -> str:
     """Why a PR is not processed although it may not be from a fork, and what to do about it."""
-    return _t("scheduler.pr_origin_unknown", provider=type(provider).__name__, repo=repo, num=num)
+    return _t("scheduler.pr_origin_unknown", provider=provider.adapter_name, repo=repo, num=num)
 
 
 def _log_skipped_prs(st: dict, repo: str, provider: Provider, skipped: list[PullRequest]) -> None:
@@ -290,7 +289,7 @@ def _log_missing_updated_at(st: dict, provider: Provider, found: list[PullReques
     """Say once per trigger that only new commits count as a change."""
     if not st.get("updated_at_logged") and any(not pr.updated_at for pr in found):
         st["updated_at_logged"] = True
-        print(_t("scheduler.pr_updated_at_missing", provider=type(provider).__name__))
+        print(_t("scheduler.pr_updated_at_missing", provider=provider.adapter_name))
 
 
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:

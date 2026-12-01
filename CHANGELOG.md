@@ -6,6 +6,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Deprecated
+
+- Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
+  compatibility wrapper that logs a warning, and will be rejected by a later release.
+
 ### Security
 
 - `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
