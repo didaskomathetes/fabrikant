@@ -81,6 +81,13 @@ double posts, wrong merges). This script encapsulates that via `gh`:
   resolve-thread <num> --repo R --comment-id <id>
       Mark the review thread containing this inline comment as resolved.
 
+Hosts other than GitHub (GitLab, ADR 0062): `escalation-check` and `escalate` — what the bundled templates
+`review-pr` and `escalation` need — go through fabrikant's hosting provider instead of `gh`, on the merge
+request `<num>`. The provider comes from `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+`FABRIKANT_GITLAB_BASE_URL` (a shell step sets them from the spec) or the host of a `--repo` URL; it needs the
+`fabrikant` package (the Python of the fabrikant installation). The other commands are GitHub-only and say so.
+On GitLab, verdicts are merge request notes with the review marker; the reviewer is the token's account.
+
 Reviewer account: `FABRIKANT_REVIEWER_LOGIN` (required for GitHub App tokens — they may not
 query `/user`), otherwise `gh api user`. Bot logins are normalized
 (`app/<name>` from gh JSON ≡ `<name>[bot]` from REST ≡ `<name>`).
@@ -1459,6 +1466,8 @@ def escalate(
     allowed = BUILDER_ESCALATION_KINDS if builder else ESCALATION_KINDS
     if kind not in allowed:
         raise ValueError(f"unbekannte Eskalationsart {kind!r} (erlaubt: {allowed})")
+    if (provider := hosting_provider(repo)) is not None:
+        return _escalate_merge_request(provider, repo, num, kind, why, human_label)
     item = _gh_json("api", f"repos/{repo}/issues/{num}")
     if has_label(item, human_label):
         return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
@@ -1479,6 +1488,10 @@ def escalation_check(
     repo: str, num: int, *, stall_rounds: int, max_rounds: int, apply: bool, human_label: str = HUMAN_LABEL
 ) -> dict:
     """`escalation-check`: decision from the PR state, escalate right away with `apply`."""
+    if (provider := hosting_provider(repo)) is not None:
+        return _escalation_check_merge_request(
+            provider, repo, num, stall_rounds=stall_rounds, max_rounds=max_rounds, apply=apply, human_label=human_label
+        )
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "headRefOid,reviews,labels")
     if human_label and has_label(pr, human_label):
         return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
@@ -1493,6 +1506,143 @@ def escalation_check(
     )
     if apply and result["action"] == ESCALATE:
         result |= escalate(repo, num, result["kind"], result["reason"], human_label)
+    return result
+
+
+# ── Hosts other than GitHub (ADR 0062) ──
+
+HOSTING_ENV = "FABRIKANT_HOSTING"
+GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
+GITLAB_BASE_URL_ENV = "FABRIKANT_GITLAB_BASE_URL"
+GITHUB = "github"
+GITHUB_HOST = "github.com"
+# Commands that work on every host fabrikant supports; the rest drive `gh` and are GitHub-only.
+PROVIDER_COMMANDS = ("escalation-check", "escalate")
+EX_USAGE = 2
+
+
+def hosting_kind(repo: str) -> str:
+    """Provider name for `repo`, chosen like fabrikant's `get_provider` (this script may run without the package):
+    `FABRIKANT_HOSTING`, else the host of a URL (`github.com` → GitHub, any other → GitLab), else GitHub."""
+    explicit = os.environ.get(HOSTING_ENV, "").strip().lower()
+    if explicit:
+        return explicit
+    ref = repo.strip()
+    if ref.startswith(("http://", "https://")):
+        host = ref.split("://", 1)[1].split("/", 1)[0].lower()
+    elif ref.startswith("git@"):
+        host = ref.split("@", 1)[1].split(":", 1)[0].lower()
+    else:
+        return GITHUB
+    return GITHUB if host == GITHUB_HOST else "gitlab"
+
+
+def _import_get_provider(kind: str):
+    """`fabrikant.hosting.get_provider`; the package is searched next to this script as well (installed wheel)."""
+    try:
+        from fabrikant.hosting import get_provider
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[2]))
+        try:
+            from fabrikant.hosting import get_provider
+        except ImportError as e:
+            raise SystemExit(
+                f"pr-status: {kind} needs the fabrikant package ({e}); run this script with the Python "
+                "of the fabrikant installation"
+            ) from e
+    return get_provider
+
+
+def hosting_provider(repo: str):
+    """fabrikant's hosting provider for `repo`, or None on GitHub (there the commands use `gh`)."""
+    kind = hosting_kind(repo)
+    if kind == GITHUB:
+        return None
+    spec = {
+        key: value
+        for key, value in (
+            ("hosting", kind),
+            ("gitlab_host", os.environ.get(GITLAB_HOST_ENV, "").strip()),
+            ("gitlab_base_url", os.environ.get(GITLAB_BASE_URL_ENV, "").strip()),
+        )
+        if value
+    }
+    return _import_get_provider(kind)(repo, spec=spec, role="reviewer")
+
+
+def _utc(stamp: str) -> str:
+    """ISO 8601 time in GitHub's form (`2026-12-01T10:00:00Z`): comparable as text across sources and zones."""
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return stamp
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _all_pr_comments(provider, repo: str, num: int) -> list[dict]:
+    """All notes of the merge request, oldest first, shaped like GitHub's issue comments / reviews."""
+    out: list[dict] = []
+    page = 1
+    while True:
+        batch = provider.list_pr_comments(repo, num, page=page, per_page=PAGE_SIZE)
+        out.extend(
+            {
+                "body": c.body,
+                "user": {"login": c.author},
+                "created_at": _utc(c.created_at),
+                "submitted_at": _utc(c.created_at),
+            }
+            for c in batch
+        )
+        if len(batch) < PAGE_SIZE:
+            return out
+        page += 1
+
+
+def _pr_commit_dicts(provider, repo: str, num: int) -> list[dict]:
+    """Commits of the merge request, oldest first, shaped like GitHub's `pulls/{n}/commits`."""
+    return [
+        {
+            "sha": c.sha,
+            "parents": [{"sha": parent} for parent in c.parents],
+            "commit": {"message": c.message, "committer": {"date": _utc(c.committed_at)}},
+        }
+        for c in provider.pr_commits(repo, num)
+    ]
+
+
+def _escalate_merge_request(provider, repo: str, num: int, kind: str, why: str, human_label: str) -> dict:
+    """`escalate` through the provider: note with marker + label on the merge request; idempotent via the label."""
+    pr = provider.get_pr(repo, num)
+    if human_label in pr.labels:
+        return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
+    comment = provider.create_pr_comment(repo, num, escalation_comment(kind, why))
+    provider.add_pr_labels(repo, num, [human_label])
+    return {"escalated": True, "kind": kind, "url": comment.url or pr.url}
+
+
+def _escalation_check_merge_request(
+    provider, repo: str, num: int, *, stall_rounds: int, max_rounds: int, apply: bool, human_label: str
+) -> dict:
+    """`escalation-check` through the provider: verdict markers from the reviewer account's notes."""
+    pr = provider.get_pr(repo, num)
+    if human_label and human_label in pr.labels:
+        return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
+    notes = _all_pr_comments(provider, repo, num)
+    reviewer = normalize_login(os.environ.get(REVIEWER_LOGIN_ENV, "").strip() or provider.authenticated_login())
+    result = escalation_decision(
+        notes,
+        _pr_commit_dicts(provider, repo, num),
+        reviewer=reviewer,
+        head=pr.head_sha,
+        stall_rounds=stall_rounds,
+        max_rounds=max_rounds,
+        since=budget_start(notes),
+    )
+    if apply and result["action"] == ESCALATE:
+        result |= _escalate_merge_request(provider, repo, num, result["kind"], result["reason"], human_label)
     return result
 
 
@@ -1560,6 +1710,13 @@ def main(argv: list[str] | None = None) -> int:
     cmds["issue-candidates"].add_argument("--excerpt", type=int, default=DEFAULT_EXCERPT_CHARS)
     args = p.parse_args(argv)
     repo, num = args.repo, args.num
+    if args.cmd not in PROVIDER_COMMANDS and (kind := hosting_kind(repo)) != GITHUB:
+        print(
+            f"pr-status: {args.cmd} works on GitHub only (repo {repo} is on {kind}); "
+            f"on {kind}: {', '.join(PROVIDER_COMMANDS)}",
+            file=sys.stderr,
+        )
+        return EX_USAGE
 
     result: object
     if args.cmd == "post-review":

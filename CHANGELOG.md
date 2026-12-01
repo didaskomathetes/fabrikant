@@ -39,6 +39,12 @@ All notable changes to fabrikant are documented here. The format follows
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- GitLab: `pr-status.py escalation-check` and `escalate` (what the templates `review-pr` and `escalation` run) work
+  on merge requests through fabrikant's hosting provider, without `gh`. Shell steps of a run get the spec's
+  `hosting`, `gitlab_host` and `gitlab_base_url` as `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+  `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
+  GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
+  `Provider.authenticated_login` (default: not supported).
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 - Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
   agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
@@ -100,6 +106,8 @@ All notable changes to fabrikant are documented here. The format follows
   on GitHub. The `issue` step with `number: "{pr_number}"` labels, comments, edits and closes the merge request
   instead of the issue with the same number. `pr_merge` with `update_branch: true` merges without the update
   (GitLab has none) instead of failing.
+- GitLab: comments are read oldest first, as the port promises; the `escalation` step showed the oldest
+  escalation reason of a merge request instead of the latest.
 - GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
   request for its branch again instead of failing to create a second one.
 - GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
