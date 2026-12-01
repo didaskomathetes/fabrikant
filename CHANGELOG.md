@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
 - Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
   the host, in the worktree the agent session just changed.
   **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
