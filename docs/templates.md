@@ -30,6 +30,7 @@ then `fabrikant validate`.
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
 | `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, a gate after every stage (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
@@ -55,6 +56,32 @@ several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a b
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
 <!-- [[[cog gen.template_parameters() ]]] -->
+
+### `bugfix-hitm`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue and pull request |
+| `test_pathspec` | **required** | git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages |
+| `lint_cmd` | **required** | lint command (check stage) |
+| `test_cmd` | **required** | test command; must fail after the intent stage and pass after the fix |
+| `builder_model` | **required** | model of the intent, root-cause and fix agents (ADR 0022) |
+| `builder_variant` | `""` | opencode: model variant (reasoning effort); empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend of the intent, root-cause and fix agents |
+| `reviewer_model` | **required** | cross-model reviewer: ≠ builder (ADR 0001) |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/bugfix"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"fix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
+| `issue_label` | `"bug"` | issues with this label are picked up |
+| `pr_label` | `"fabrikant-bugfix"` | label of the pull requests this loop opens |
+| `commit_add` | `[":/"]` | what the fix commit stages; the repo root by default — workdir can be a subpath |
+| `builder_context` | `[]` | extra_context of the agent steps (e.g. AGENTS.md) |
+| `review_context` | `[]` | extra_context of the review step |
+| `builder_timeout` | `3600` | timeout of each agent step, in seconds |
+| `poll` | `60` | seconds between two polls of the trigger |
+| `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |
+| `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
 
 ### `develop`
 
