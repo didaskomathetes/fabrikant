@@ -18,8 +18,8 @@ import pytest
 import fabrikant
 from fabrikant import retry_chains, scheduler
 from fabrikant.hosting.gitlab import GitLabProvider
+from fabrikant.steps import human_gate, issue, pr_merge, pr_review
 from fabrikant.steps import pr as pr_step
-from fabrikant.steps import pr_merge, pr_review
 
 URL_ENV = "FABRIKANT_TEST_GITLAB_URL"
 TOKEN_ENV = "FABRIKANT_TEST_GITLAB_TOKEN"
@@ -89,7 +89,7 @@ def repo(project: dict) -> str:
 def provider(instance: Instance, monkeypatch) -> GitLabProvider:
     monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
     gitlab = GitLabProvider(base_url=instance.api_url)
-    for module in (scheduler, retry_chains, pr_step, pr_merge, pr_review):
+    for module in (scheduler, retry_chains, pr_step, pr_merge, pr_review, issue, human_gate):
         monkeypatch.setattr(module, "get_provider", lambda repo, spec=None, role="dev": gitlab)
     return gitlab
 
@@ -268,3 +268,59 @@ def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo
     assert resumed["ok"]
     assert "needs human" not in provider.get_pr(repo, created.number).labels
     assert "needs human" in provider.get_issue(repo, bystander.number).labels
+
+
+def test_closed_trigger_fires_on_merged_merge_requests(instance, provider, project, repo, fired):
+    """`states: [closed]` covers merged merge requests, as GitHub's closed covers merged pull requests."""
+    label = f"done-{uuid.uuid4().hex[:6]}"
+    created = _new_merge_request(instance, provider, project, repo, "closing")
+    provider.add_pr_labels(repo, created.number, [label])
+    assert pr_merge._step_pr_merge({"pr_number": str(created.number)}, {"repo": repo})["ok"]
+    _eventually(lambda: provider.get_pr(repo, created.number).state == "merged")
+
+    trigger = {"repo": repo, "poll": 0, "labels": [label], "states": ["closed"], "reconcile": True}
+    fabrikant.Scheduler()._check_pr("p", "l", {}, trigger)
+
+    assert [v["pr_number"] for _, v in fired] == [created.number]
+
+
+def _issue_numbered(provider, repo: str, number: int):
+    """An issue with ``number`` (created as needed): merge requests and issues are numbered apart."""
+    while not any(i.number >= number for i in provider.list_issues(repo, state="all", per_page=100)):
+        provider.create_issue(repo, "Filler")
+    return provider.get_issue(repo, number)
+
+
+def test_issue_step_acts_on_the_merge_request(instance, provider, project, repo):
+    created = _new_merge_request(instance, provider, project, repo, "issue-step")
+    namesake = _issue_numbered(provider, repo, created.number)
+    ctx = {"pr_number": str(created.number), "issue_number": str(created.number)}
+    step = {"repo": repo, "number": "{pr_number}"}
+
+    labelled = issue._step_issue(ctx, step | {"action": "label", "labels": ["triaged"]})
+    closed = issue._step_issue(ctx, step | {"action": "close", "comment": "superseded"})
+
+    assert labelled["ok"] and closed["ok"], (labelled, closed)
+    mr = provider.get_pr(repo, created.number)
+    assert mr.state == "closed" and "triaged" in mr.labels
+    assert any(c.body == "superseded" for c in provider.list_pr_comments(repo, created.number))
+    untouched = provider.get_issue(repo, namesake.number)
+    assert untouched.state == namesake.state and untouched.labels == namesake.labels
+    assert not any(c.body == "superseded" for c in provider.list_comments(repo, namesake.number))
+
+
+def test_human_gate_reads_the_merge_request(instance, provider, project, repo, monkeypatch):
+    branch = f"gate-{uuid.uuid4().hex[:6]}"
+    action = {"action": "create", "file_path": "docs/adr/0001-choice.md", "content": "# Choice\n"}
+    instance.call(
+        "POST",
+        f"/projects/{project['id']}/repository/commits",
+        {"branch": branch, "start_branch": "main", "commit_message": branch, "actions": [action]},
+    )
+    created = provider.create_pr(repo, title="Gate", head=branch, base="main", body="")
+    monkeypatch.setattr(human_gate, "_step_llm", lambda ctx, step, emit: pytest.fail("ADR change needs no LLM"))
+
+    result = human_gate._step_human_gate({"pr_number": str(created.number)}, {"repo": repo}, lambda msg: None)
+
+    assert result["needs_approval"], result
+    assert "docs/adr/0001-choice.md" in result["approval"]["what"]

@@ -283,6 +283,28 @@ class Provider(ABC):
         """Comments of a pull/merge request, oldest first."""
         return self.list_comments(ref, number, page=page, per_page=per_page)
 
+    def edit_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        state_reason: str | None = None,
+        duplicate_issue_id: int | None = None,
+    ) -> None:
+        """Edit a pull/merge request (title, body, ``open``/``closed``); arguments as :meth:`edit_issue`."""
+        self.edit_issue(
+            ref,
+            number,
+            title=title,
+            body=body,
+            state=state,
+            state_reason=state_reason,
+            duplicate_issue_id=duplicate_issue_id,
+        )
+
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
         """Remove ``label``; return ``False`` if it was already gone (idempotent)."""
