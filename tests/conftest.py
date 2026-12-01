@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import os
+import shutil
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -61,6 +62,18 @@ K8S_REQUIRED_ENV = "FABRIKANT_TEST_K8S_REQUIRED"
 # with K8S_REQUIRED_ENV they are required.
 K8S_PROXY_URL_ENV = "FABRIKANT_TEST_K8S_PROXY_URL"
 K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
+# Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
+# skipping them.
+HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
+
+
+@pytest.fixture
+def needs_helm():
+    """The ``helm`` binary, or a skip (locally) / failure (``HELM_REQUIRED_ENV``) when it is missing."""
+    if shutil.which("helm") is None:
+        if os.environ.get(HELM_REQUIRED_ENV):
+            pytest.fail(f"helm is required here ({HELM_REQUIRED_ENV}) but not installed")
+        pytest.skip("helm not installed")
 
 
 def use_kubernetes_runtime(monkeypatch) -> None:

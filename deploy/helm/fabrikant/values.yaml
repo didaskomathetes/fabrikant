@@ -1,0 +1,148 @@
+# Defaults of the fabrikant chart. See README.md. No secrets belong in a values file: use `existingSecret`.
+
+image:
+  repository: ghcr.io/didaskomathetes/fabrikant
+  # Empty: the chart's appVersion.
+  tag: ""
+  # `sha256:...`; wins over `tag`.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+auth:
+  # FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode.
+  # `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables.
+  mode: local
+  # FABRIKANT_COOKIE_SECURE=1: the browser sends the session cookie over HTTPS only.
+  cookieSecure: true
+
+# Name of a Secret in the release namespace; each key becomes an environment variable of the server
+# (FABRIKANT_TOKEN, FABRIKANT_SECRET_KEY, GITHUB_TOKEN, ...). FABRIKANT_DB_URL comes from `postgresql` or
+# `database` below and wins over a key of the same name here.
+existingSecret: ""
+
+# The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one
+# PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm
+# uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra.
+postgresql:
+  enabled: true
+  # Official image, multi-arch index pinned by digest.
+  image: postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3
+  database: fabrikant
+  user: fabrikant
+  persistence:
+    size: 10Gi
+    # Empty: the cluster's default storage class.
+    storageClass: ""
+  # The server waits this long (init container) for the database before its pod restarts.
+  waitTimeoutSeconds: 300
+  # uid/gid of the image's `postgres` user.
+  runAsUser: 999
+  runAsGroup: 999
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+
+# With `postgresql.enabled: false`: an external PostgreSQL (self-hosted or managed; only PostgreSQL is supported).
+database:
+  # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://user:pw@host:5432/fabrikant.
+  existingSecret: ""
+  urlKey: url
+  tls:
+    # The server verifies the database's certificate and host name (PGSSLMODE=verify-full). Without a CA Secret the
+    # system's trusted CAs apply (managed databases); with one, its key `caKey`.
+    caSecret: ""
+    caKey: ca.crt
+
+# The server's ServiceAccount. Its token is mounted only when the Kubernetes sandbox runtime is on.
+serviceAccount:
+  create: true
+  # Empty: the release's full name.
+  name: ""
+  annotations: {}
+
+# Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR (0075)): agents and `sandboxed: true`
+# shell steps run in their own pods in a step namespace prepared with the chart deploy/helm/fabrikant-steps; bind this
+# server's ServiceAccount there with its `executor.serviceAccounts`. Needs an image with the `k8s` extra. Unmarked
+# shell steps still run in this pod.
+sandbox:
+  kubernetes:
+    enabled: false
+    # The step namespace (FABRIKANT_K8S_NAMESPACE). Required.
+    namespace: ""
+    # `installation` of the fabrikant-steps release (FABRIKANT_K8S_INSTALLATION).
+    installation: default
+    # Image of the execution pods (FABRIKANT_SANDBOX_IMAGE), see deploy/agent-sandbox/. Pin it by digest. Required.
+    image: ""
+    # FABRIKANT_K8S_PROXY_URL. Empty: the proxy Service of a fabrikant-steps release named `steps`.
+    proxyUrl: ""
+    # Image with python3 for the isolation gate (FABRIKANT_K8S_GATE_IMAGE). Empty: this chart's image.
+    gateImage: ""
+    # `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies.
+    networkIsolation: required
+    startupTimeoutSeconds: 300
+
+# Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
+env: {}
+
+# Port the server listens on inside the pod (FABRIKANT_PORT).
+containerPort: 8321
+
+service:
+  type: ClusterIP
+  port: 8321
+  annotations: {}
+
+ingress:
+  enabled: false
+  # Empty: the cluster's default ingress class.
+  className: ""
+  # Required when enabled.
+  host: ""
+  annotations: {}
+  tls:
+    # Adds a `tls` section for `host`; without `secretName` the controller's default certificate applies.
+    enabled: false
+    secretName: ""
+
+# FABRIKANT_HOME and HOME of the server: users, run store (SQLite), session log, keys, specs,
+# registered repositories and their worktrees.
+persistence:
+  mountPath: /data
+  size: 10Gi
+  # Empty: the cluster's default storage class.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # Use this claim instead of creating one.
+  existingClaim: ""
+  # Keep the created claim (and the data) on `helm uninstall`.
+  keep: true
+
+# Writable /tmp; the root filesystem is read-only.
+tmp:
+  sizeLimit: 1Gi
+
+# uid/gid of the image's `fabrikant` user.
+runAsUser: 10001
+runAsGroup: 10001
+
+# Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps):
+# size the limits for your loops, not just for the server.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+    ephemeral-storage: 256Mi
+  limits:
+    memory: 2Gi
+    ephemeral-storage: 2Gi
+
+terminationGracePeriodSeconds: 30
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

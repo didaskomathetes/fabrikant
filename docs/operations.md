@@ -49,6 +49,11 @@ them as `error`/`interrupted`; auto-retry kicks in if configured, ADR 0036). `ne
 GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 [configuration.md](configuration.md#github-identity-and-commits).
 
+## Kubernetes
+
+The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/README.md). Runs then execute inside
+the server pod, without the Docker sandbox.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
