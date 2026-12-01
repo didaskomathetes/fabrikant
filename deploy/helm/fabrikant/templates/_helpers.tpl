@@ -1,0 +1,80 @@
+{{/* Chart name, overridable. */}}
+{{- define "fabrikant.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* Base name of the release's objects. */}}
+{{- define "fabrikant.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else if contains (include "fabrikant.name" .) .Release.Name }}
+{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- printf "%s-%s" .Release.Name (include "fabrikant.name" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}
+
+{{- define "fabrikant.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "fabrikant.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "fabrikant.labels" -}}
+{{ include "fabrikant.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
+{{- end }}
+
+{{/* Image reference: digest wins over tag, the tag defaults to the appVersion. */}}
+{{- define "fabrikant.image" -}}
+{{- if .Values.image.digest }}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else }}
+{{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- end }}
+{{- end }}
+
+{{- define "fabrikant.claimName" -}}
+{{- default (printf "%s-data" (include "fabrikant.fullname" .)) .Values.persistence.existingClaim }}
+{{- end }}
+
+{{- define "fabrikant.serviceAccountName" -}}
+{{- default (include "fabrikant.fullname" .) .Values.serviceAccount.name }}
+{{- end }}
+
+{{- define "fabrikant.postgresqlName" -}}
+{{- printf "%s-postgresql" (include "fabrikant.fullname" . | trunc 52 | trimSuffix "-") }}
+{{- end }}
+
+{{/* Secret and key that hold FABRIKANT_DB_URL; empty when the server keeps SQLite on its volume. */}}
+{{- define "fabrikant.dbUrlSecret" -}}
+{{- if .Values.postgresql.enabled }}
+{{- include "fabrikant.postgresqlName" . }}
+{{- else }}
+{{- required "postgresql.enabled=false needs database.existingSecret (the external database's URL)" .Values.database.existingSecret }}
+{{- end }}
+{{- end }}
+
+{{- define "fabrikant.dbUrlKey" -}}
+{{- ternary "url" .Values.database.urlKey .Values.postgresql.enabled }}
+{{- end }}
+
+{{/* Settings of the Kubernetes sandbox runtime (empty dict when off). */}}
+{{- define "fabrikant.k8sEnv" -}}
+{{- $k := .Values.sandbox.kubernetes }}
+{{- if $k.enabled }}
+{{- $namespace := required "sandbox.kubernetes.namespace is required" $k.namespace }}
+FABRIKANT_SANDBOX: "1"
+FABRIKANT_SANDBOX_RUNTIME: kubernetes
+FABRIKANT_SANDBOX_IMAGE: {{ required "sandbox.kubernetes.image is required" $k.image | quote }}
+FABRIKANT_K8S_NAMESPACE: {{ $namespace | quote }}
+FABRIKANT_K8S_INSTALLATION: {{ $k.installation | quote }}
+FABRIKANT_K8S_NETWORK_ISOLATION: {{ $k.networkIsolation | quote }}
+FABRIKANT_K8S_STARTUP_TIMEOUT: {{ $k.startupTimeoutSeconds | toString | quote }}
+{{- if eq $k.networkIsolation "required" }}
+FABRIKANT_K8S_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-egress-proxy.%s.svc:8888" $namespace) $k.proxyUrl | quote }}
+FABRIKANT_K8S_GATE_IMAGE: {{ default (include "fabrikant.image" .) $k.gateImage | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -3,17 +3,16 @@
 The labels its NetworkPolicies select, the proxy port and the check pod's module must match
 :mod:`fabrikant.k8s.manifests`, :mod:`fabrikant.egress` and :mod:`fabrikant.k8s.netcheck`. Whether a cluster
 enforces the policies is tested in ``tests/test_k8s_isolation_cluster.py``. Rendering needs the ``helm``
-binary; those tests are skipped without it.
+binary (the ``needs_helm`` fixture in ``conftest.py``: skipped without it, or failed when
+``FABRIKANT_TEST_HELM_REQUIRED`` is set, as in the CI jobs that install a pinned helm).
 """
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tomllib
 from pathlib import Path
 
-import pytest
 import yaml
 
 from fabrikant import egress
@@ -22,7 +21,6 @@ from fabrikant.k8s.settings import K8sSettings
 
 REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "deploy" / "helm" / "fabrikant-steps"
-needs_helm = pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
 EXECUTOR = ["--set", "executor.serviceAccounts[0].name=fabrikant", "--set", "executor.serviceAccounts[0].namespace=srv"]
 
 
@@ -47,16 +45,14 @@ def test_app_version_matches_the_package():
     assert chart["appVersion"] == project["version"]
 
 
-@needs_helm
-def test_no_secret_and_default_deny_for_the_whole_namespace():
+def test_no_secret_and_default_deny_for_the_whole_namespace(needs_helm):
     objects = _render(*EXECUTOR)
     assert not [o for o in objects if o["kind"] == "Secret"]
     deny = _by_name(objects, "NetworkPolicy")["steps-fabrikant-steps-default-deny"]["spec"]
     assert deny == {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}
 
 
-@needs_helm
-def test_policies_select_the_execution_pods_of_the_installation():
+def test_policies_select_the_execution_pods_of_the_installation(needs_helm):
     policies = _by_name(_render(), "NetworkPolicy")
     to_proxy = policies["steps-fabrikant-steps-to-proxy"]["spec"]
     labels = manifests.labels(K8sSettings(namespace="steps", installation="inst"))
@@ -71,8 +67,7 @@ def test_policies_select_the_execution_pods_of_the_installation():
     assert "169.254.0.0/16" in blocked and "10.0.0.0/8" in blocked
 
 
-@needs_helm
-def test_proxy_and_check_pods_meet_the_restricted_standard():
+def test_proxy_and_check_pods_meet_the_restricted_standard(needs_helm):
     objects = _render()
     pods = [_by_name(objects, "Deployment")["steps-fabrikant-steps-egress-proxy"]["spec"]["template"]["spec"]]
     pods.append(_by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"])
@@ -88,8 +83,7 @@ def test_proxy_and_check_pods_meet_the_restricted_standard():
     assert pods[1]["containers"][0]["command"] == ["python", "-I", "-m", "fabrikant.k8s.netcheck"]
 
 
-@needs_helm
-def test_executor_role_is_limited_to_pods_and_exec():
+def test_executor_role_is_limited_to_pods_and_exec(needs_helm):
     assert not _by_name(_render(), "Role")  # no account named: no Role
     objects = _render(*EXECUTOR)
     [role] = _by_name(objects, "Role").values()
@@ -99,15 +93,13 @@ def test_executor_role_is_limited_to_pods_and_exec():
     assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "fabrikant", "namespace": "srv"}]
 
 
-@needs_helm
-def test_image_digest_wins_over_the_tag():
+def test_image_digest_wins_over_the_tag(needs_helm):
     objects = _render("--set", "image.digest=sha256:abc", "--set", "image.tag=x")
     pod = _by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"]
     assert pod["containers"][0]["image"] == "ghcr.io/didaskomathetes/fabrikant@sha256:abc"
 
 
-@needs_helm
-def test_the_proxy_cannot_reach_special_purpose_ranges_by_default():
+def test_the_proxy_cannot_reach_special_purpose_ranges_by_default(needs_helm):
     """Private, loopback, link-local (metadata), benchmarking, multicast and reserved IPv4 ranges are excepted."""
     policies = _by_name(_render(), "NetworkPolicy")
     excepted = {
