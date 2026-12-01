@@ -214,10 +214,6 @@ class Provider(ABC):
         """Class name of the adapter, for messages to its owner."""
         return type(self).__name__
 
-    def not_supported(self, operation: str) -> HostingNotSupported:
-        """The error for an operation this adapter does not implement."""
-        return HostingNotSupported(f"{self.name}: {operation}")
-
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""
         return True

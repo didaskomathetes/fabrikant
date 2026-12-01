@@ -8,15 +8,17 @@ later release drops the wrapper and rejects them.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, NoReturn
 
-from .base import BaseProvider, Issue, Provider, PullRequest, RepoRef
+from .base import BaseProvider, HostingNotSupported, Issue, Provider, PullRequest, RepoRef
 
 _log = logging.getLogger(__name__)
 
 # Every public member of the port; what the wrapped adapter has of these replaces the default.
-_PORT_MEMBERS = tuple(name for name in vars(Provider) if not name.startswith("_") and name != "adapter_name")
+_PORT_MEMBERS = frozenset(name for name in vars(Provider) if not name.startswith("_") and name != "adapter_name")
 _warned: set[type] = set()
+_warned_lock = threading.Lock()
 
 
 class CompatProvider(BaseProvider):
@@ -28,10 +30,16 @@ class CompatProvider(BaseProvider):
 
     def __init__(self, adapter: object):
         self._adapter = adapter
-        self.name = type(adapter).__name__
-        for member in _PORT_MEMBERS:
-            if hasattr(adapter, member):
-                setattr(self, member, getattr(adapter, member))
+
+    def __getattribute__(self, attribute: str) -> Any:
+        """Port members the adapter has are the adapter's, read on every access; the rest keep the default."""
+        if attribute in _PORT_MEMBERS:
+            adapter = object.__getattribute__(self, "_adapter")
+            if attribute == "name":
+                return getattr(adapter, "name", type(adapter).__name__)
+            if hasattr(adapter, attribute):
+                return getattr(adapter, attribute)
+        return object.__getattribute__(self, attribute)
 
     @property
     def adapter_name(self) -> str:
@@ -39,10 +47,14 @@ class CompatProvider(BaseProvider):
 
     def __getattr__(self, attribute: str) -> Any:
         """Anything beyond the port comes from the adapter."""
-        return getattr(self.__dict__["_adapter"], attribute)
+        try:
+            adapter = self.__dict__["_adapter"]
+        except KeyError:  # not initialised (copy, pickle): behave like a missing attribute
+            raise AttributeError(attribute) from None
+        return getattr(adapter, attribute)
 
     def _unsupported(self, operation: str) -> NoReturn:
-        raise self.not_supported(operation)
+        raise HostingNotSupported(f"{self.name}: {operation}")
 
     # The operations BaseProvider leaves to its subclasses.
     def parse_repo(self, ref: str) -> RepoRef:
@@ -71,8 +83,10 @@ def as_provider(adapter: object) -> Provider:
     """``adapter`` itself if it is a ``Provider``, else wrapped, with a deprecation warning per class."""
     if isinstance(adapter, Provider):
         return adapter
-    if type(adapter) not in _warned:
+    with _warned_lock:
+        first = type(adapter) not in _warned
         _warned.add(type(adapter))
+    if first:
         _log.warning(
             "hosting provider %s does not subclass fabrikant.hosting.BaseProvider. This is deprecated and will "
             "stop working in a later release.",

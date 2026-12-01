@@ -194,3 +194,27 @@ def test_duck_typed_adapter_is_wrapped_and_deprecated(monkeypatch, caplog):
     with pytest.raises(HostingNotSupported, match="oldhost: get_pr"):
         provider.get_pr("o/r", 7)
     assert caplog.text.count("DuckProvider does not subclass") == 1
+
+
+class PropertyProvider(DuckProvider):
+    """Port members need not be methods: a property is the adapter's own answer."""
+
+    @property
+    def has_credentials(self):
+        return False
+
+
+def test_wrapper_reads_the_adapter_on_every_access_and_survives_copying(monkeypatch):
+    import copy
+
+    from fabrikant.hosting.compat import CompatProvider, as_provider
+
+    adapter = DuckProvider()
+    wrapped = as_provider(adapter)
+    adapter.add_labels = lambda ref, number, labels: "patched"  # pyright: ignore[reportAttributeAccessIssue]
+    assert wrapped.add_labels("o/r", 1, []) == "patched"  # type: ignore[func-returns-value]
+    assert as_provider(PropertyProvider()).has_credentials is False
+    clone = copy.deepcopy(wrapped)
+    assert clone.adapter_name == "DuckProvider"
+    with pytest.raises(AttributeError):
+        CompatProvider.__new__(CompatProvider).anything  # noqa: B018
