@@ -29,6 +29,7 @@ params:
   builder_context: []  # extra_context of the builder step (changes)
   review_context: []  # extra_context of the review step (pr_review: review and fix prompt)
   human_label: needs human  # do not (re)pick up escalated issues (ADR 0059)
+  skip_blocked: true  # wait for unresolved "blocked by" dependencies (ADR 0031); GitLab has none: set false
 loop:
   description: "Issue development (dual-identity, ADR 0010): issue → PR → LLM review → merge (human only for critical changes)"
   tier: 2
@@ -41,8 +42,9 @@ loop:
       max_per_poll: 2
       priority_labels: "{priority_labels}"  # ADR 0021
       exclude_labels: ["{human_label}"]
-      # Never start with unresolved "blocked by" dependencies (ADR 0031).
-      skip_blocked: true
+      # Never start with unresolved "blocked by" dependencies (ADR 0031). GitHub only: on GitLab the poll
+      # starts nothing while this is on.
+      skip_blocked: "{skip_blocked}"
   steps:
     - name: prepare
       type: git

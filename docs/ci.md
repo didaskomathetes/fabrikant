@@ -45,7 +45,8 @@ Jobs run in the repository root (no `working-directory`).
     FABRIKANT_TEST_K8S_PROXY_URL=<printed> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
   scripts/kind-cluster.sh down fabrikant-dev
   ```
-- `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`) against a throwaway
+- `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`: triggers, steps,
+  `pr-status.py`, git push and the `develop` loop end to end with a stand-in agent) against a throwaway
   GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`). It needs no external tokens: the script creates a short-lived token on the container. The job
   sets `FABRIKANT_TEST_GITLAB_REQUIRED`, so a missing server fails the tests instead of skipping them; elsewhere they
   are skipped without `FABRIKANT_TEST_GITLAB_URL`. Locally (Docker, about 4 GB of free memory, several minutes):

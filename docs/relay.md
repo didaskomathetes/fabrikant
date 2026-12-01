@@ -3,6 +3,8 @@
 Decision and rationale: [ADR 0037](adr/0037-relay-tasks.md). This page covers writing a brief, the flow and how to
 intervene.
 
+Relay works on GitHub only; GitLab support is planned for 0.3.1 ([GitLab](configuration.md#gitlab)).
+
 ## Brief template (issue body)
 
 Title = task. `## Goal`, `## Session` and `## Verify` are required; the rest is optional. Sessions work in
