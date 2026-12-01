@@ -20,7 +20,27 @@ Jobs run in the repository root (no `working-directory`).
   `pytest -m browser`. Blocking (no `continue-on-error`).
 - `sandbox`: integration tests with a real agent container (`pytest -m docker`). It builds the tiny image from
   `tests/sandbox_stub/` (git plus stand-in agent CLIs), so it needs no tokens, model or network at test time.
-  Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image.
+  Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image. Among them: the
+  sandbox runtime contract suite (`tests/test_sandbox_runtime_contract.py`) and the bundled `develop` loop end to end
+  with a stand-in agent (`tests/test_develop_runtimes_e2e.py`); the `test` job runs both on the host (ADR 0075).
+- `kubernetes`: the same contract suite, the `develop` loop and the credential checks (`pytest -m k8s`) with the
+  Kubernetes sandbox runtime on a throwaway kind cluster (`scripts/kind-cluster.sh`): Calico enforces
+  NetworkPolicies, and the test namespaces enforce the `restricted` Pod Security Standard. The step namespace chart
+  (`deploy/helm/fabrikant-steps`) isolates the execution pods; `helm test` and `tests/test_k8s_isolation_cluster.py`
+  prove it from inside a pod, and a second namespace without the policies proves that the isolation gate refuses to
+  start a pod there. The job builds the fabrikant image for the proxy configuration and the gate. The job sets
+  `FABRIKANT_TEST_K8S_REQUIRED`, so a missing cluster fails the tests instead of skipping them (ADR 0075 decision
+  12.1). Making it a required check is a repository setting. Locally, against kind or any cluster:
+
+  ```bash
+  scripts/kind-cluster.sh up fabrikant-dev fabrikant-test fabrikant-sandbox-stub:latest fabrikant:dev
+  scripts/kind-cluster.sh isolate fabrikant-dev fabrikant-test fabrikant-test-open fabrikant:dev test
+  # prints FABRIKANT_TEST_K8S_PROXY_URL=...; without it and the gate image the tests run with isolation off
+  FABRIKANT_TEST_K8S_NAMESPACE=fabrikant-test FABRIKANT_TEST_K8S_OPEN_NAMESPACE=fabrikant-test-open \
+    FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:latest FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
+    FABRIKANT_TEST_K8S_PROXY_URL=<printed> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
+  scripts/kind-cluster.sh down fabrikant-dev
+  ```
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 
 ## No leaks through artifacts

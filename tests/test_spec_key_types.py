@@ -1,0 +1,181 @@
+"""The ``x-types`` annotations of the spec schema (issue #105) match what the code reads.
+
+They drive the per-type key tables of ``docs/steps.md`` and ``docs/triggers.md``. The tests read the source: a key
+read as ``step.get("k")``, ``step["k"]``, ``"k" in step`` or passed as ``f(step, "k")`` counts, constants included.
+"""
+
+import ast
+import importlib
+import re
+import sys
+
+import pytest
+
+from fabrikant import config
+
+sys.path.insert(0, str(config.PACKAGE_DIR.parents[1] / "scripts"))
+
+import docgen  # noqa: E402  # pyright: ignore[reportMissingImports]  # a script, not part of the package
+
+STEP = docgen.schema_definition("step")
+TRIGGER = docgen.schema_definition("trigger")
+
+#: Types that start an agent session and hand their step mapping to the backend.
+SESSION_TYPES = ("agent", "review", "pr_review")
+#: Step type → the module that implements it. ``report`` is inline in the engine's dispatch.
+STEP_MODULES = {t: f"steps.{t}" for t in config.STEP_TYPES if t != "report"}
+#: Module that reads step keys on behalf of several types → those types.
+SHARED_MODULES = {
+    "steps.agent": SESSION_TYPES,
+    "steps.shell": ("agent",),  # the legacy `cmd` agent runs through the shell step
+    "steps.llm": ("human_gate",),  # human_gate hands some keys on to the llm step
+    "steps.extra_context": ("llm", "agent", "review", "pr_review", "human_gate"),
+    "context": ("shell", *SESSION_TYPES),
+    "billing": ("llm", *SESSION_TYPES),
+    "connections": SESSION_TYPES,
+    "backends.claude_code": SESSION_TYPES,
+    "backends.codex": SESSION_TYPES,
+    "backends.copilot": SESSION_TYPES,
+    "backends.opencode": SESSION_TYPES,
+    "backends.opencode_cli": SESSION_TYPES,
+}
+#: Single keys a step type reads through another type's helper: (type, key) → where.
+BORROWED_KEYS = {("human_gate", "pr"): "steps.pr_review._resolve_pr_number"}
+TRIGGER_MODULES = ("alerts", "retry_chains", "scheduler", "server", "slack", "specs", "webhook")
+_STEP_NAMES = {"step"}
+_TRIGGER_NAMES = {"trig", "trigger", "t"}
+
+
+def keys_read(source: str, names: set[str], constants: dict | None = None) -> set[str]:
+    """Literal keys (or string constants) that ``source`` reads from a mapping called one of ``names``."""
+    constants = constants or {}
+
+    def literal(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        value = constants.get(node.id) if isinstance(node, ast.Name) else None
+        return value if isinstance(value, str) else None
+
+    def is_mapping(node: ast.expr) -> bool:
+        return isinstance(node, ast.Name) and node.id in names
+
+    found: set[str | None] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Subscript) and is_mapping(node.value):
+            found.add(literal(node.slice))
+        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
+            if is_mapping(node.comparators[0]):
+                found.add(literal(node.left))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in ("get", "pop") and is_mapping(func.value) and node.args:
+                found.add(literal(node.args[0]))
+            elif len(node.args) > 1 and is_mapping(node.args[0]):
+                found.add(literal(node.args[1]))
+    return {key for key in found if key is not None}
+
+
+def module_keys(module_name: str, names: set[str]) -> set[str]:
+    module = importlib.import_module(f"fabrikant.{module_name}")
+    source = (config.PACKAGE_DIR / f"{module_name.replace('.', '/')}.py").read_text(encoding="utf-8")
+    return keys_read(source, names, vars(module))
+
+
+def _inline_report_keys() -> set[str]:
+    source = (config.PACKAGE_DIR / "engine.py").read_text(encoding="utf-8")
+    dispatch = next(
+        n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch_step"
+    )
+    return keys_read(ast.unparse(dispatch), _STEP_NAMES) - {"type"}
+
+
+def step_keys_by_type() -> dict[str, set[str]]:
+    """Step type → schema keys the code reads for it."""
+    read = {t: set() for t in config.STEP_TYPES}
+    read["report"] = _inline_report_keys()
+    for step_type, module in STEP_MODULES.items():
+        read[step_type] |= module_keys(module, _STEP_NAMES)
+    for module, step_types in SHARED_MODULES.items():
+        keys = module_keys(module, _STEP_NAMES)
+        for step_type in step_types:
+            read[step_type] |= keys
+    return {t: keys & set(STEP["properties"]) for t, keys in read.items()}
+
+
+def _types_of(definition: dict, key: str, all_types: tuple[str, ...]) -> set[str]:
+    types = definition["properties"][key][docgen.TYPES_KEY]
+    return set(all_types) if types == docgen.ALL_TYPES else set(types)
+
+
+@pytest.mark.parametrize(("definition", "types"), [(STEP, config.STEP_TYPES), (TRIGGER, config.TRIGGER_TYPES)])
+def test_every_property_names_known_types(definition, types):
+    for key, prop in definition["properties"].items():
+        annotated = prop.get(docgen.TYPES_KEY)
+        assert annotated == docgen.ALL_TYPES or (annotated and set(annotated) <= set(types)), key
+
+
+@pytest.mark.parametrize(("definition", "types"), [(STEP, config.STEP_TYPES), (TRIGGER, config.TRIGGER_TYPES)])
+def test_required_keys_belong_to_their_type(definition, types):
+    for type_name, keys in docgen.type_keys(definition, types).items():
+        for key in keys.required:
+            assert type_name in _types_of(definition, key, types), (type_name, key)
+
+
+@pytest.mark.parametrize("step_type", config.STEP_TYPES)
+def test_every_key_a_step_module_reads_is_annotated_for_its_type(step_type):
+    """A step starting to read a key must list its type, or the docs table lacks it."""
+    module = STEP_MODULES.get(step_type)
+    read = module_keys(module, _STEP_NAMES) if module else _inline_report_keys()
+    for key in sorted(read & set(STEP["properties"])):
+        assert step_type in _types_of(STEP, key, config.STEP_TYPES), key
+
+
+def test_every_annotated_step_key_is_read_for_that_type():
+    """The other direction: the table must not promise a key the type ignores."""
+    read = step_keys_by_type()
+    unread = [
+        (step_type, key)
+        for key, prop in STEP["properties"].items()
+        if prop[docgen.TYPES_KEY] != docgen.ALL_TYPES
+        for step_type in prop[docgen.TYPES_KEY]
+        if key not in read[step_type] and (step_type, key) not in BORROWED_KEYS
+    ]
+    assert unread == []
+
+
+def test_every_trigger_key_is_read():
+    """Coarser than for steps: the scheduler and server read several trigger types in one module."""
+    read = set().union(*(module_keys(module, _TRIGGER_NAMES) for module in TRIGGER_MODULES))
+    assert set(TRIGGER["properties"]) - read == set()
+
+
+def test_key_reader_sees_the_forms_used_in_the_code():
+    source = "a = step['a']; step.get('b'); 'c' in step; _text(step, 'd', ctx); step.get(KEY); other.get('x')"
+
+    assert keys_read(source, {"step"}, {"KEY": "e"}) == {"a", "b", "c", "d", "e"}
+
+
+def _step_table_fields() -> list[tuple[str, str]]:
+    """``(type, key)`` of the "Fields" column of the hand-written table in docs/steps.md."""
+    page = (docgen.REPO_ROOT / "docs" / "steps.md").read_text(encoding="utf-8")
+    table = page[page.index("| Type ") : page.index("\n\n", page.index("| Type "))]
+    found = []
+    for row in table.splitlines()[2:]:
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", row)[1:-1]]
+        step_type, fields = cells[0].strip("`"), cells[1]
+        # Only the key itself: not `emit: {var: ...}` details, defaults in brackets or alternatives.
+        outside = re.sub(r"\([^()]*(\([^()]*\))?[^()]*\)", "", fields.split("legacy:")[0])
+        found += [(step_type, m) for m in re.findall(r"`([a-z_]+)(?=[`:/])", outside)]
+    return found
+
+
+def test_hand_written_step_table_names_only_keys_of_the_type():
+    fields = _step_table_fields()
+
+    assert len(fields) > 60
+    wrong = [
+        (step_type, key)
+        for step_type, key in fields
+        if key not in STEP["properties"] or step_type not in _types_of(STEP, key, config.STEP_TYPES)
+    ]
+    assert wrong == []

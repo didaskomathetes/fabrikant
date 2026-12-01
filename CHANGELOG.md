@@ -6,16 +6,58 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
 ### Added
 
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
+- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
+  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
+  output is forwarded while the command runs (frame by frame, bounded while reading), and credentials travel into a
+  memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
+  the runtime setting is an error, never a silent fallback to the host.
+  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
+- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
+  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
+  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
+  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
+  the `kind` CI job tests it (#115, #140).
+- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
+- A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
+  Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
+  Docker sandbox.
+- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
+  uninstall; the server waits for it, bounded by `postgresql.waitTimeoutSeconds`) or an external database from a
+  Secret with certificate verification; the server's ServiceAccount and the settings of the Kubernetes sandbox runtime
+  (`sandbox.kubernetes.*`, step namespace from `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in
+  #174, #115).
 
 ### Changed
 
+- Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
+  workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
+  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
+  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
+  it, and a CLI missing there fails the step as `environment` with a message naming it. A
+  contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
+  timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
+  stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
+  why the runtime cannot work (e.g. no `docker` CLI).
 - Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
 - A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
@@ -25,9 +67,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
+  checkout error. It now reports git's own error.
+- `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
+  loads: remove the setting (it applies to `on_webhook` only).
+- Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
 - Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
   the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
   accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.

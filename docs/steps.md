@@ -24,6 +24,37 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `human_gate` | `repo`, `pr` (default `{pr_number}`), `adr_paths`, `max_files` (default 40), `max_lines` (default 1500), `keywords`, `llm` (default `true`), `provider`, `model`, `max_tokens`, `timeout` | Criticality check on the PR diff (ADR 0010): heuristics (ADR paths, diff size, keywords) plus an LLM opinion, fail-closed. Critical → the run pauses (`needs_approval`), otherwise the loop continues autonomously. The pass is persisted, so a resume doesn't repeat the check |
 | `escalation` | `repo`, `item` (default `{pr_number}`, else `{issue_number}`), `label` (default `needs human`) | Escalation to a human (ADR 0059): if the item carries the label, the run pauses with a kind (`blocked`\|`stalled`\|`exhausted`\|`scope`\|`access`) and the reason from the last `fabrikant-escalate` comment. Approve = resume (label removed), reject = give up (label stays). The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`) |
 
+## Keys per step type
+
+Generated from the spec schema; types and meanings are in the [spec reference](spec-reference.md#step). Required
+means required by the schema; some types need more (see above).
+
+<!-- [[[cog gen.step_keys() ]]] -->
+
+Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `approval_reason`.
+
+| Type | Required | Optional |
+|---|---|---|
+| `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `sandboxed`, `workdir` |
+| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `protected`, `base` |
+| `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
+| `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `github_identity`, `workdir`, `permissions`, `retries`, `stale_after` |
+| `report` | — | `text`, `write` |
+| `http` | `url` | `timeout`, `body`, `method`, `headers`, `expect`, `emit` |
+| `llm` | `prompt` | `extra_context`, `timeout`, `model`, `billing`, `system`, `temperature`, `max_tokens`, `provider`, `schema`, `untrusted` |
+| `notify` | — | `message`, `slack`, `webhooks` |
+| `state` | `key` | `action`, `value`, `file` |
+| `verify` | `checks` | — |
+| `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
+| `pr_review` | `repo`, `model` | `extra_context`, `timeout`, `protected`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `fix_checks_sandboxed`, `fix_commit`, `pr` |
+| `pr_merge` | — | `repo`, `method`, `pr`, `update_branch` |
+| `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
+| `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
+| `alert_route` | `routes` | `fallback` |
+| `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
+
+<!-- [[[end]]] -->
+
 ## `issue` step
 
 Deterministic issue operations over the GitHub REST API (ADR 0018). All string fields are `{vars}`-substituted
@@ -96,6 +127,8 @@ loops:
     steps:
       - name: review
         type: pr_review
+        repo: owner/name
+        model: <review model>
         extra_context:               # step level, adds to agents_md
           - {name: quality, cmd: "bash scripts/sonar-scan.sh --pr {pr_number}", trusted: true}
           - {name: threads, cmd: "python3 scripts/pr-status.py threads {pr_number} --repo o/r"}

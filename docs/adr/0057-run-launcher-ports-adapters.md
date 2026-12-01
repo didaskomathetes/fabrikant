@@ -1,48 +1,81 @@
-# ADR 0057: Run-Launcher — Port/Adapter für das Ausführungs-Substrat
+# ADR 0057: Run launcher — port/adapter for the execution substrate
 
-**Status:** Akzeptiert (2026-11-18)
-**Betrifft:** ADR 0028 (Worktree pro Run), ADR 0043 (Reconcile-Dedup), P3 (ECS/GKE)
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-18)
+**Affects:** ADR 0028 (worktree per run), ADR 0043 (reconcile dedup), P3 (ECS/GKE)
 
-Die Engine (`engine.py`) führt Trigger-Runs in einem bounded Worker-Pool
-(`FABRIKANT_WORKERS`) und Vorrang-Runs in Daemon-Threads aus. Das
-Ausführungs-Substrat ist im Core hart verdrahtet: Scheduling-Policy (Claim,
-Dedup, Vorrang, `queued`-Records) und Substrat (Threads) sind vermischt. Das
-geplante P3 (ECS/GKE, siehe Modul-Layout in `fabrikant/__init__.py`) braucht
-Remote-Ausführung (k8s-Jobs, ECS-Tasks) — ohne Trennung würde das als
-`if substrate == …`-Zweige in der Engine landen.
+## Context
 
-## Entscheidung
+The engine (`engine.py`) executes trigger runs in a bounded worker pool
+(`FABRIKANT_WORKERS`) and priority runs in daemon threads. The
+execution substrate is hard-wired in the core: scheduling policy (claim,
+dedup, priority, `queued` records) and substrate (threads) are mixed. The
+planned P3 (ECS/GKE, see the module layout in `fabrikant/__init__.py`) needs
+remote execution (k8s jobs, ECS tasks) — without a separation this would end up as
+`if substrate == …` branches in the engine.
 
-1. **Port `RunLauncher` (`fabrikant/launcher/port.py`).** Der Core definiert den
-   Vertrag für das Ausführungs-Substrat: `submit` (Fire-and-forget Work),
-   `submit_priority` (isoliertes Kontext, darf auf Kapazität warten),
-   `status` (Substrat-Beobachtbarkeit als `LauncherStatus`:
-   `workers`/`busy`/`queue`) und `shutdown` (Drain). Strukturell
-   (Duck-Typing), wie `AgentBackend` — Adapter müssen nicht erben. Die
-   Scheduling-Policy bleibt im Core und ist substrat-unabhängig.
-2. **In-Prozess-Adapter (`InProcessLauncher`).** Das heutige Verhalten: dünner
-   Wrapper um den bestehenden Worker-Pool und Daemon-Threads. Der Pool wird
-   vom Core injiziert (`pool_factory`/`pool_or_none`), nicht vom Launcher
-   besessen — kein Import-Zyklus, bestehende Tests bleiben gültig.
-3. **Registry + `FABRIKANT_LAUNCHER`.** `fabrikant/launcher/registry.py` bildet
-   Substrat-Name → Adapter-Factory (analog `fabrikant/backends/registry.py`). Der
-   Core importiert nur `create_launcher` und den Port, nie konkrete Adapter.
-   Das Substrat wählt `FABRIKANT_LAUNCHER` (Default `inprocess`); unbekannte
-   Namen scheitern mit einer Meldung, die die verfügbaren Substrate nennt.
-4. **`shutdown()` ist ein vorgriffiger Vertrag.** Die Methode gehört zum Port,
-   ist aber noch nicht an das Server-Shutdown angeschlossen — es gibt aktuell
-   keinen Drain-Pfad. Sie darf nicht als funktionierende Abschaltroutine
-   verstanden werden.
+## Overview
 
-## Konsequenzen
+The core defines the port `RunLauncher` and imports only the registry; the registry maps
+the substrate name chosen via `FABRIKANT_LAUNCHER` to an adapter factory.
 
-- (+) Neue Substrate (k8s, ECS) werden registriert, ohne die Engine zu ändern.
-- (+) `engine.pool_status()` delegiert an den Launcher — die Schedule-View
-  meldet den Status des konfigurierten Substrats (eine Quelle, keine Kopie).
-- (−) Der Launcher ist ein Modul-Singleton in der Engine; Tests setzen ihn
-  über `engine._launcher` zurück.
-- (−) `submit_priority` muss Remote-Substrate „Warten auf Kapazität in
-  isoliertem Kontext" selbst implementieren — die In-Prozess-Semantik
-  (Daemon-Thread) überträgt sich nicht 1:1.
+```mermaid
+classDiagram
+    class RunLauncher {
+        <<port>>
+        +submit()
+        +submit_priority()
+        +status() LauncherStatus
+        +shutdown()
+    }
+    class InProcessLauncher {
+        +submit()
+        +submit_priority()
+        +status()
+        +shutdown()
+    }
+    class Registry {
+        +create_launcher()
+    }
+    class Engine {
+        +pool_status()
+    }
+    RunLauncher <|.. InProcessLauncher
+    Registry --> RunLauncher : substrate name → adapter factory
+    Engine --> RunLauncher : uses only the port and create_launcher
+```
+
+## Decision
+
+1. **Port `RunLauncher` (`fabrikant/launcher/port.py`).** The core defines the
+   contract for the execution substrate: `submit` (fire-and-forget work),
+   `submit_priority` (isolated context, may wait for capacity),
+   `status` (substrate observability as `LauncherStatus`:
+   `workers`/`busy`/`queue`) and `shutdown` (drain). Structural
+   (duck typing), like `AgentBackend` — adapters need not inherit. The
+   scheduling policy stays in the core and is substrate-independent.
+2. **In-process adapter (`InProcessLauncher`).** Today's behavior: a thin
+   wrapper around the existing worker pool and daemon threads. The pool is
+   injected by the core (`pool_factory`/`pool_or_none`), not owned by the
+   launcher — no import cycle, existing tests stay valid.
+3. **Registry + `FABRIKANT_LAUNCHER`.** `fabrikant/launcher/registry.py` maps
+   substrate name → adapter factory (analogous to `fabrikant/backends/registry.py`). The
+   core imports only `create_launcher` and the port, never concrete adapters.
+   `FABRIKANT_LAUNCHER` selects the substrate (default `inprocess`); unknown
+   names fail with a message that lists the available substrates.
+4. **`shutdown()` is an anticipatory contract.** The method belongs to the port
+   but is not yet connected to the server shutdown — there is currently
+   no drain path. It must not be understood as a working shutdown
+   routine.
+
+## Consequences
+
+- (+) New substrates (k8s, ECS) are registered without changing the engine.
+- (+) `engine.pool_status()` delegates to the launcher — the schedule view
+  reports the status of the configured substrate (one source, no copy).
+- (−) The launcher is a module singleton in the engine; tests reset it
+  via `engine._launcher`.
+- (−) For remote substrates, `submit_priority` has to implement "waiting for capacity in
+  an isolated context" itself — the in-process semantics
+  (daemon thread) do not carry over 1:1.

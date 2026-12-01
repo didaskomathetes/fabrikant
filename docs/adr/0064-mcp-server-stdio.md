@@ -21,6 +21,33 @@ exposing tools to agents. Giving fabrikant a first-class MCP server means an age
 list projects, read a spec, inspect runs, and approve/reject a pending run using the
 same primitives the UI uses — no HTTP, no auth handshake, no scraping.
 
+## Overview
+
+The stdio server is a thin, long-lived adapter over the existing fabrikant
+primitives; spec changes are proposed, stored persistently, and only applied
+by a human.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as MCP client (agent)
+    participant M as fabrikant mcp (stdio server)
+    participant P as fabrikant primitives (specs, runs, approvals)
+    participant S as persistent proposal store
+    participant H as Human (CLI)
+
+    C->>M: tools/list, tools/call (stdio, long-lived process)
+    M->>P: thin adapter (audited, actor `mcp`)
+    P-->>M: result
+    M-->>C: result / `isError`
+    C->>M: propose_spec_change (patch + base_hash)
+    M->>P: dry-run validation (no write)
+    M->>S: store proposal
+    M-->>C: proposal stored
+    H->>S: `fabrikant proposals list|show|apply|reject`
+    H->>P: apply via regular `save_spec` (atomic, `.bak`)
+```
+
 ## Decision
 
 ### Transport: the official MCP Python SDK over stdio

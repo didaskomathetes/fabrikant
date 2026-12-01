@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fabrikant"
-version = "0.2.0"
+version = "0.3.0"
 description = "fabrikant — a local software factory: agentic development loops as YAML specs"
 dynamic = ["readme"]
 requires-python = ">=3.11"
@@ -41,6 +41,10 @@ Documentation = "https://github.com/didaskomathetes/fabrikant/tree/main/docs"
 oidc = ["pyjwt[crypto]>=2.8"]
 # Model-based injection detector for the research fetcher (ADR 0060 stage B): pulls in torch/transformers.
 injection-llm-guard = ["llm-guard>=0.3"]
+# Kubernetes sandbox runtime (ADR 0075): FABRIKANT_SANDBOX_RUNTIME=kubernetes.
+k8s = ["kubernetes>=37"]
+# PostgreSQL driver of the SQL run store (FABRIKANT_DB_URL=postgresql+psycopg://...).
+postgres = ["psycopg[binary]>=3.2"]
 
 [project.scripts]
 fabrikant = "fabrikant.cli:main"
@@ -84,6 +88,7 @@ dev = [
     "pysonar>=1.9.0.5762",
     "psycopg[binary]>=3.2",
     "cogapp>=3.4",
+    "kubernetes>=37",
 ]
 
 [tool.sonar]
@@ -91,7 +96,7 @@ dev = [
 # sources/test sind KOMMA-getrennte Strings (SonarQube-Scanner-Format), keine Listen.
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
-projectVersion = "0.2.0"
+projectVersion = "0.3.0"
 sources = "src"
 test = "tests"
 
@@ -149,5 +154,6 @@ markers = [
     "run_stores(*backends): run the test on each run store backend (default without arguments: all); unmarked: sql",
     "browser: Playwright/Chromium-UI-Tests (brauchen installiertes Chromium)",
     "docker: integration tests with a real agent container; skipped without FABRIKANT_TEST_SANDBOX_IMAGE",
+    "k8s: integration tests against a real Kubernetes cluster; skipped without FABRIKANT_TEST_K8S_NAMESPACE (fail with FABRIKANT_TEST_K8S_REQUIRED)",
     "perf: Wall-Clock-Budget-Tests; seriell laufen lassen (nicht mit pytest-xdist -n)",
 ]

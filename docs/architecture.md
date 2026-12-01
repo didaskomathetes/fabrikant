@@ -45,7 +45,8 @@ piece sits behind a port, so deployments (local, server, cluster) differ only in
 | Run launcher (port) | executes run work; in-process worker pool today, k8s/ECS later | `launcher/` |
 | Runner | steps in an isolated git worktree | `steps/`, `gitops.py` |
 | Agent backend (port) | replaceable CLI/server agents | `backends/` |
-| Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`) | `sandbox.py` |
+| Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
+| Sandbox runtime port | where an execution runs: host, Docker (ADR 0075); the core imports no adapter | `execution/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
 | Run store | JSON or SQL backend, session logs | `runstore.py`, `runstore_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |

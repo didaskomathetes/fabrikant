@@ -1,33 +1,35 @@
-# ADR 0055: UI ohne Inline-Event-Handler (data-* + Delegation)
+# ADR 0055: UI without inline event handlers (data-* + delegation)
 
-**Status:** Akzeptiert (2026-11-13)
-**Baut auf:** ADR 0030 (Auth/Rollen), ADR 0038 (Run-Modal).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-13)
+**Builds on:** ADR 0030 (auth/roles), ADR 0038 (run modal).
 
-Die Web-UI (`web/app.js`) baute ~34 Inline-Event-Handler (`onclick="…"`,
-`onchange="…"`) in dynamisch gerenderte Markup-Strings ein. Inline-Handler sind
-ein bekannter XSS-Vektor: jeder Wert, der in den Handler-String interpoliert
-wird, muss manuell maskiert werden — ein vergessenes `esc()` ist sofort
-ausführbarer Code. Zusätzlich erzwingen Inline-Handler `unsafe-inline` in der
-CSP und sind schwerer zu auditieren. Projekt-/Loop-/Run-Namen mit
-Anführungszeichen oder `<` (z. B. aus Dateinamen) sind ein realistischer
-Auslöser.
+## Context
 
-## Entscheidung
+The web UI (`web/app.js`) built ~34 inline event handlers (`onclick="…"`,
+`onchange="…"`) into dynamically rendered markup strings. Inline handlers are
+a well-known XSS vector: every value interpolated into the handler string
+has to be escaped manually — a forgotten `esc()` is immediately
+executable code. In addition, inline handlers force `unsafe-inline` in the
+CSP and are harder to audit. Project/loop/run names with
+quotes or `<` (e.g. from file names) are a realistic
+trigger.
 
-1. **Kein Inline-JS mehr in `web/`.** Alle Handler werden per
-   `addEventListener`/Delegation gebunden; die Werte stehen in `data-*`-Attributen
-   (entity-maskiert via `esc()`). `data-*`-Attribute sind Daten, kein Code.
-2. **Delegation auf statischen Containern.** Die Container (`#projects`,
-   `#detail`, `#graphctx`, `#runactions`, `#schedpanel`) sind statisch in
-   `index.html`; je ein `click`/`keydown`-Listener reicht für alle dynamisch
-   gerenderten `[data-act]`-Elemente. Der jeweils **innerste** `[data-act]`-Eltern
-   des Klickziels gewinnt — das ersetzt die früheren
-   `event.stopPropagation()`-Aufrufe (Button in klickbarer Zeile).
-3. **`[data-stop]`** schluckt Klicks ohne Aktion (z. B. der gesperrte ▶ run in
-   der klickbaren Loop-Karte).
-4. **`data-act`-Vokabular** (stabile Strings, kein Code): `select-project`,
+## Decision
+
+1. **No more inline JS in `web/`.** All handlers are bound via
+   `addEventListener`/delegation; the values are in `data-*` attributes
+   (entity-escaped via `esc()`). `data-*` attributes are data, not code.
+2. **Delegation on static containers.** The containers (`#projects`,
+   `#detail`, `#graphctx`, `#runactions`, `#schedpanel`) are static in
+   `index.html`; one `click`/`keydown` listener each is enough for all dynamically
+   rendered `[data-act]` elements. The respective **innermost** `[data-act]` parent
+   of the click target wins — this replaces the earlier
+   `event.stopPropagation()` calls (button in a clickable row).
+3. **`[data-stop]`** swallows clicks without an action (e.g. the locked ▶ run in
+   the clickable loop card).
+4. **`data-act` vocabulary** (stable strings, not code): `select-project`,
    `toggle-approvals`, `open-run`, `toggle-shelved`, `shelved-retry`,
    `shelved-dismiss`, `set-state`, `toggle-spec`, `toggle-graph`,
    `toggle-loop-spec`, `start-run`, `graph-save`, `graph-discard`, `close-card`,
@@ -35,17 +37,17 @@ Auslöser.
    `card-remove-step`, `step-move`, `step-remove`, `trigger-remove`, `ctx-run`,
    `ctx-edit`, `run-approve`, `run-reject`, `sched-run-now`, `sched-ot-open`,
    `sched-ot-cancel`, `sched-ot-submit`, `sched-ot-close`.
-5. **Regressions-Schutz:** `tests/test_web_no_inline_handlers.py` scannt `web/`
-   (ohne `vendor/`) und scheitert bei jedem `on*`-Attribut mit String-Wert;
-   `tests/test_ui_browser.py` prüft, dass Namen mit `'`, `"`, `<` gerendert,
-   klickbar und code-frei sind.
+5. **Regression protection:** `tests/test_web_no_inline_handlers.py` scans `web/`
+   (without `vendor/`) and fails on any `on*` attribute with a string value;
+   `tests/test_ui_browser.py` checks that names with `'`, `"`, `<` are rendered,
+   clickable and free of code.
 
-## Konsequenzen
+## Consequences
 
-- Verhalten bleibt identisch (inkl. `stopPropagation`-Semantik für Buttons in
-  klickbaren Zeilen); die UI ist CSP-freundlicher (`unsafe-inline` entfällt).
-- Neue interaktive Elemente folgen dem Muster: `data-act` + `data-*`-Werte,
-  Handler in der Delegation — kein Inline-JS.
-- `stateButtons()` verliert das `{ before }`-Parameter; das Kontextmenü schließt
-  sich über `onGraphCtxClick` (vor `set-state`), `ctx-run`/`ctx-edit` schließen
-  sich selbst.
+- Behavior stays identical (incl. the `stopPropagation` semantics for buttons in
+  clickable rows); the UI is more CSP-friendly (`unsafe-inline` is no longer needed).
+- New interactive elements follow the pattern: `data-act` + `data-*` values,
+  handler in the delegation — no inline JS.
+- `stateButtons()` loses the `{ before }` parameter; the context menu closes
+  itself via `onGraphCtxClick` (before `set-state`), `ctx-run`/`ctx-edit` close
+  themselves.

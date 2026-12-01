@@ -18,6 +18,27 @@ fabrikant only runs from a source checkout:
 The goal is a framework whose users own only their specs, their custom nodes and a registration
 entry point; fabrikant itself is installed from PyPI or run from a Docker image.
 
+## Overview
+
+Step dispatch: built-ins stay dispatched by the engine and cannot be shadowed
+by a plugin; the engine falls back to the step registry for non-built-in
+types and fails unknown types. Read-only code ships inside the package;
+mutable data lives in `FABRIKANT_HOME`.
+
+```mermaid
+flowchart TD
+    A["engine dispatches a step by type"] --> B{"built-in type?"}
+    B -- "yes" --> C["built-in engine handler (cannot be shadowed by a plugin)"]
+    B -- "no" --> D["step registry fallback (third-party types)"]
+    D -- "registered" --> E["plugin handler (ctx, step, emit) → result dict"]
+    D -- "unknown type" --> F["failure with the list of known types"]
+
+    subgraph data["package vs. home"]
+        P["package: web, templates, prompts, examples (read-only, in the wheel)"]
+        H["FABRIKANT_HOME: runs, state, sessionlog, fabrikant.env (mutable)"]
+    end
+```
+
 ## Decision
 
 1. **Code vs. data.** Everything read-only that the program needs ships *inside* the package:

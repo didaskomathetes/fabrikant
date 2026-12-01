@@ -17,6 +17,27 @@ returned a reply string. The UI did not know whether a resume worker had actuall
 been started (e.g. it fails if the project lock is held) → it
 could not decide whether to keep following the run.
 
+## Overview
+
+The API returns a `run_id` before the worker starts, so the UI can poll the run directly by ID; approve/reject
+additionally return a machine-readable `resumed` flag that tells the UI whether to keep following the run.
+
+```mermaid
+sequenceDiagram
+    participant UI as Web UI
+    participant API as API
+
+    UI->>API: POST /api/runs
+    API-->>UI: run_id (generated before the worker starts)
+    loop until the run ends
+        UI->>API: GET /api/run/<id>
+        API-->>UI: run state
+    end
+    UI->>API: POST /api/approve or /api/reject
+    API-->>UI: reply + resumed (bool)
+    Note over UI: follow the run only if resumed is true
+```
+
 ## Decision
 
 Two **additive** API extensions (no breaking change):

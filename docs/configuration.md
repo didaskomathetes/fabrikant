@@ -96,6 +96,17 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Default | Meaning |
 |---|---|---|
 | `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`) |
+| `FABRIKANT_K8S_NAMESPACE` | — | Kubernetes runtime: namespace of the execution pods (required) |
+| `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
+| `FABRIKANT_K8S_PROXY_URL` | — | Kubernetes runtime: egress proxy `http://host:port` (required with isolation) |
+| `FABRIKANT_K8S_NETWORK_ISOLATION` | `required` | Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies) |
+| `FABRIKANT_K8S_GATE_IMAGE` | — | Kubernetes runtime: image with `python3` for the isolation gate |
+| `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
+| `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
+| `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
+| `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
@@ -126,6 +137,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
+| `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
@@ -150,7 +163,7 @@ github: acme/my-app                         # for on_issue + github_issue alerts
 notify:                                     # alert channels on (default: run_failed)
   slack: https://hooks.slack.com/services/…
   webhooks:                                 # generic: Datadog, CloudWatch, …
-    - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
+    - {name: datadog, url: "https://http-intake.logs.datadoghq.com/v1/input?api_key=…"}
   github_issue: true                        # on run_failed: open an issue in the repo
   issue_labels: [fabrikant]
   events: [run_failed]                      # also: [run_failed, run_passed]; run_failed includes run_exhausted
@@ -161,10 +174,11 @@ loops:
     triggers:
       - {type: on_issue, labels: [migration], poll: 300}   # new issue → loop
     steps:
-      - {type: git, name: prepare, action: prepare, message: "fabrikant: …"}
+      - {type: git, name: prepare, branch: "fabrikant/{issue_number}"}
       - {type: agent, name: changes, prompt_file: prompts/….md}
       - {type: shell, name: checks, cmd: "bash scripts/run_checks.sh"}
-      - {type: pr, name: pr, base: master, title: "…", approval: true}
+      - {type: git, name: ship, commit: {add: ["."], message: "fabrikant: …"}, push: true}
+      - {type: pr, name: pr, repo: acme/my-app, base: master, title: "…", approval: true}
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).

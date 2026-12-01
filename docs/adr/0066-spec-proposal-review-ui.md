@@ -10,6 +10,27 @@ them only on the CLI (`fabrikant proposals show|apply|reject`), where `show` pri
 operator already lives in the web UI and sees pending run approvals there; a proposal needs the same
 visibility, and a reviewer needs to see *what would change*, not the patch.
 
+## Overview
+
+The reviewer sees what would change, not the raw patch: the server runs the
+patch through a dry run and diffs the result against the spec on disk. A stale
+proposal (spec moved on) is shown but cannot be applied; a decided proposal
+answers `409`.
+
+```mermaid
+flowchart TD
+    A["MCP agent stores a spec-change proposal"] --> B["server-side dry-run diff<br/>(validated result vs. spec on disk, secrets masked)"]
+    B --> C{"stale? (spec hash ≠ proposal base_hash)"}
+    C -- "yes" --> D["diff still shown, apply refused"]
+    C -- "no" --> E{"reviewer decides"}
+    E -- "apply" --> F["apply (CLI code path: atomic write, .bak, lock check)"]
+    E -- "reject" --> G["reject"]
+    F -- "stale or already decided" --> H["409"]
+    G -- "stale or already decided" --> H
+    F -- "ok" --> I["proposal moved to decided/ (audit record)"]
+    G -- "ok" --> I
+```
+
 ## Decision
 
 - **Server-side diff.** `fabrikant.proposal_diff` runs the patch through the same dry run as the CLI
