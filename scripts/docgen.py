@@ -29,6 +29,7 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
 PAGES = (
+    "docs/api.md",
     "docs/cli.md",
     "docs/configuration.md",
     "docs/mcp.md",
@@ -152,6 +153,22 @@ def render_cli(parser: argparse.ArgumentParser | None = None) -> str:
         _table(("Command", "Argument", "Meaning"), details),
     ]
     return "\n\n".join(parts)
+
+
+# --- HTTP API --------------------------------------------------------------------------------------
+
+
+def render_api() -> str:
+    """The route table of the server; the role column is what ``auth.required_role`` enforces."""
+    from fabrikant import auth, server
+
+    rows = []
+    for route in server.ROUTES:
+        role = "signature" if route.signed else auth.required_role(route.method, route.path) or "public"
+        path = f"{route.path}?{route.query}" if route.query else route.path
+        body = f"`{_cell(route.body)}`" if route.body else EMPTY
+        rows.append((f"`{_cell(path)}`", route.method, body, role, _cell(route.summary)))
+    return _table(("Route", "Method", "JSON body", "Role", "Description"), rows)
 
 
 # --- MCP -------------------------------------------------------------------------------------------
@@ -310,6 +327,10 @@ def _emit(text: str) -> None:
     cog.outl(f"\n{text}\n")
 
 
+def api_routes() -> None:
+    _emit(render_api())
+
+
 def cli_commands() -> None:
     _emit(render_cli())
 
@@ -336,7 +357,7 @@ def trigger_keys() -> None:
 
 BLOCKS: dict[str, Callable[[], None]] = {
     f.__name__: f
-    for f in (cli_commands, environment_variables, mcp_tools, step_keys, template_parameters, trigger_keys)
+    for f in (api_routes, cli_commands, environment_variables, mcp_tools, step_keys, template_parameters, trigger_keys)
 }
 
 
