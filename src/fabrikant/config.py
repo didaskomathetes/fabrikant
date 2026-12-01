@@ -22,6 +22,9 @@ from pathlib import Path
 
 from .i18n import t
 
+# The canonical GitHub host (provider selection, git authentication).
+GITHUB_HOST = "github.com"
+
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
 # Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).

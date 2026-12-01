@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Iterator, Mapping
@@ -213,8 +214,18 @@ def repo_lock(path: Path) -> Iterator[None]:
         yield
 
 
+def _github_token_url(remote: str, token: str) -> str | None:
+    """`remote` with `token` as credentials, or None unless it is an https URL of github.com.
+
+    Compares the parsed host, not the URL text."""
+    url = urllib.parse.urlsplit(remote)
+    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
+        return None
+    return url._replace(netloc=f"x-access-token:{token}@{config.GITHUB_HOST}").geturl()
+
+
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin; on auth error (URL without token) retry via token URL.
+    """fetch origin; if that fails and origin is on github.com, retry with the token in the URL.
     Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
     refs/remotes/origin/<ref> stays stale."""
     refspec = [tracking_refspec(ref)] if ref else []
@@ -226,8 +237,8 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
         remote = subprocess.run(
             ["git", "-C", str(repo_root), "remote", "get-url", "origin"], capture_output=True, text=True
         ).stdout.strip()
-        if remote.startswith("https://"):
-            auth_url = remote.replace("https://", f"https://x-access-token:{token}@", 1)
+        auth_url = _github_token_url(remote, token)
+        if auth_url:
             p2 = netretry.run_git(["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300)
             if p2.returncode == 0:
                 return
