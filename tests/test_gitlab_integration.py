@@ -244,5 +244,27 @@ def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider,
 
     assert result["ok"], result
     assert f"{created.head_ref}.txt" in prompts[0]  # the reviewer is shown which file changed
-    notes = [c.body for c in provider.list_comments(repo, created.number)]
+    notes = [c.body for c in provider.list_pr_comments(repo, created.number)]
     assert any("fine" in note for note in notes), notes
+
+
+def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo, monkeypatch):
+    from fabrikant.steps import escalation
+
+    monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
+    created = _new_merge_request(instance, provider, project, repo, "escalated")
+    # An issue with the same number must stay out of it.
+    bystander = provider.create_issue(repo, "Bystander", labels=["needs human"])
+    provider.add_pr_labels(repo, created.number, ["needs human"])
+    provider.create_pr_comment(repo, created.number, "<!-- fabrikant-escalate kind=stalled -->\nstuck on a test")
+
+    waiting = escalation._step_escalation({"pr_number": str(created.number)}, {"repo": repo}, lambda msg: None)
+    resumed = escalation._step_escalation(
+        {"pr_number": str(created.number), escalation.RESUME_FLAG: "true"}, {"repo": repo}, lambda msg: None
+    )
+
+    assert waiting["needs_approval"] and waiting["approval"]["kind"] == "stalled"
+    assert "stuck on a test" in waiting["approval"]["why"]
+    assert resumed["ok"]
+    assert "needs human" not in provider.get_pr(repo, created.number).labels
+    assert "needs human" in provider.get_issue(repo, bystander.number).labels

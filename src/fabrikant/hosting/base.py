@@ -242,10 +242,23 @@ class Provider(ABC):
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
 
+    # Pull/merge request variants of the issue calls. Default: the issue call, right where both share one number
+    # space (GitHub); a host with separate numbers must override them.
     def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
-        """Label a pull/merge request. Default: the issue call, right where both share one number space
-        (GitHub); a host with separate numbers must override it."""
+        """Label a pull/merge request."""
         self.add_labels(ref, number, labels)
+
+    def remove_pr_label(self, ref: str, number: int, label: str) -> bool:
+        """Remove a label from a pull/merge request; ``False`` if it was already gone."""
+        return self.remove_label(ref, number, label)
+
+    def create_pr_comment(self, ref: str, number: int, body: str) -> Comment:
+        """Comment on a pull/merge request."""
+        return self.create_comment(ref, number, body)
+
+    def list_pr_comments(self, ref: str, number: int, *, page: int = 1, per_page: int = 100) -> list[Comment]:
+        """Comments of a pull/merge request, oldest first."""
+        return self.list_comments(ref, number, page=page, per_page=per_page)
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:

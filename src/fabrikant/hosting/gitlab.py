@@ -350,6 +350,27 @@ class GitLabProvider(Provider):
                 "PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", {"add_labels": ",".join(labels)}
             )
 
+    def remove_pr_label(self, ref, number, label):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        try:
+            current = _label_names(self._request("GET", path))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False  # merge request gone → label gone (idempotent)
+            raise
+        if label not in current:
+            return False
+        self._request("PUT", path, {"remove_labels": label})
+        return True
+
+    def create_pr_comment(self, ref, number, body):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        return _comment_from(self._request("POST", path, {"body": body}))
+
+    def list_pr_comments(self, ref, number, *, page=1, per_page=100):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?page={page}&per_page={per_page}"
+        return [_comment_from(it) for it in (self._request("GET", path) or [])]
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
