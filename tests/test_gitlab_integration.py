@@ -162,6 +162,7 @@ def test_merge_request_trigger_skips_forks(instance, provider, project, repo, fi
     assert (values["pr_title"], values["pr_body"], values["pr_head_ref"]) == ("Own", "mine", "own")
     assert len(values["pr_head_sha"]) == 40 and values["pr_url"] and values["pr_updated_at"]
     assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
+    assert retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}") == (None, False)  # retries skip forks too
 
 
 def test_merge_request_lifecycle(instance, provider, project, repo):
