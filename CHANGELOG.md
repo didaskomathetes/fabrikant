@@ -27,6 +27,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
+  checkout error. It now reports git's own error.
 - `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
   loads: remove the setting (it applies to `on_webhook` only).
 - Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
