@@ -57,6 +57,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The `llm-guard` detector (extra `injection-llm-guard`) no longer uses the `llm-guard` library, which is no longer
+  maintained (archived upstream). It loads the same model through `transformers` 5.10 or newer. Detector and extra
+  keep their names; findings now show the model's injection probability. This drops the vulnerable versions of
+  `transformers` and `json-repair`. A GPU is not needed. As installed from 0.2.x, the old extra failed to import.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
