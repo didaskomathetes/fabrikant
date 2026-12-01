@@ -298,9 +298,16 @@ class TestGitLabBehaviour:
         monkeypatch.setattr(GitLabProvider, "_request", fake_request)
         p = GitLabProvider()
         p.post_review("o/n", 4, event="APPROVE")
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/approve")]
+        seen.clear()
         p.post_review("o/n", 4, event="REQUEST_CHANGES", body="fix pls")
-        assert ("POST", "/projects/o%2Fn/merge_requests/4/approve") in seen
-        assert ("POST", "/projects/o%2Fn/merge_requests/4/notes") in seen
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/notes")]
+        seen.clear()
+        p.post_review("o/n", 4, event="APPROVE", body="looks good <!-- marker -->")
+        assert seen == [
+            ("POST", "/projects/o%2Fn/merge_requests/4/notes"),
+            ("POST", "/projects/o%2Fn/merge_requests/4/approve"),
+        ]
 
     def test_edit_issue_state_maps_to_event(self, monkeypatch):
         seen: list[dict] = []

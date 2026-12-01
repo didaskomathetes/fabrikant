@@ -404,8 +404,10 @@ class GitLabProvider(Provider):
         return [_pr_from(it) for it in (items or [])]
 
     def merge_pr(self, ref, number, *, method="squash", sha=None):
-        # GitLab: merge method is a branch setting, not a per-merge parameter (gap).
-        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", {})
+        # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
+        # the merge if the source branch moved on, like GitHub's ``sha``.
+        payload = {"sha": sha} if sha else {}
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
@@ -453,10 +455,11 @@ class GitLabProvider(Provider):
         return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
     def post_review(self, ref, number, *, event, body=""):
+        notes = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        if body:  # an approval carries no text on GitLab: keep the review text (and its marker) as a note
+            self._request("POST", notes, {"body": body})
         if event == "APPROVE":
             self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/approve", {})
-        else:  # REQUEST_CHANGES → a note (GitLab has no request-changes state)
-            self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/notes", {"body": body})
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)

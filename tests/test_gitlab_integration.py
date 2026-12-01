@@ -19,6 +19,7 @@ import fabrikant
 from fabrikant import retry_chains, scheduler
 from fabrikant.hosting.gitlab import GitLabProvider
 from fabrikant.steps import pr as pr_step
+from fabrikant.steps import pr_merge, pr_review
 
 URL_ENV = "FABRIKANT_TEST_GITLAB_URL"
 TOKEN_ENV = "FABRIKANT_TEST_GITLAB_TOKEN"
@@ -88,7 +89,7 @@ def repo(project: dict) -> str:
 def provider(instance: Instance, monkeypatch) -> GitLabProvider:
     monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
     gitlab = GitLabProvider(base_url=instance.api_url)
-    for module in (scheduler, retry_chains, pr_step):
+    for module in (scheduler, retry_chains, pr_step, pr_merge, pr_review):
         monkeypatch.setattr(module, "get_provider", lambda repo, spec=None, role="dev": gitlab)
     return gitlab
 
@@ -207,3 +208,41 @@ def test_pr_step_labels_the_merge_request_and_reuses_it(instance, provider, proj
     assert provider.get_pr(repo, number).labels == [label]
     # the issue that happens to have the same number stays untouched
     assert not provider.list_issues(repo, state="all", labels=[label])
+
+
+def _new_merge_request(instance: Instance, provider, project: dict, repo: str, title: str):
+    branch = f"{title}-{uuid.uuid4().hex[:6]}"
+    instance.commit(project["id"], branch)
+    return provider.create_pr(repo, title=title, head=branch, base="main", body="")
+
+
+def test_pr_merge_step_merges_a_fresh_merge_request(instance, provider, project, repo):
+    """No waiting between create and merge: GitLab computes mergeability in the background."""
+    created = _new_merge_request(instance, provider, project, repo, "fresh")
+
+    result = pr_merge._step_pr_merge({"pr_number": str(created.number)}, {"repo": repo})
+
+    assert result["ok"], result
+    assert _eventually(lambda: (pr := provider.get_pr(repo, created.number)).state == "merged" and pr)
+
+
+def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider, project, repo, monkeypatch):
+    created = _new_merge_request(instance, provider, project, repo, "reviewed")
+    verdict = json.dumps({"verdict": "approved", "findings": [], "summary": "fine"})
+    prompts: list[str] = []
+
+    def reviewer(ctx, step, emit, backend, prompt):
+        prompts.append(prompt)
+        return {"ok": True, "output": verdict, "usage": {"total_tokens": 1}}
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", reviewer)
+    ctx = {"project": "p", "loop": "l", "run_id": "r1", "workdir": "/tmp", "pr_number": str(created.number)}
+
+    result = pr_review._step_pr_review(
+        ctx, {"repo": repo, "model": "reviewer-model", "max_rounds": 0}, lambda msg: None
+    )
+
+    assert result["ok"], result
+    assert "reviewed.txt" in prompts[0]  # the reviewer is shown which file changed
+    notes = [c.body for c in provider.list_comments(repo, created.number)]
+    assert any("fine" in note for note in notes), notes
