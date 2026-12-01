@@ -41,7 +41,7 @@ def test_gh_token_raises_when_missing(monkeypatch):
 
 # ---------------------------------------------------------------- _git_fetch
 def _make_repo(tmp_path):
-    """Lokales Git-Repo mit origin (bare) + einem Commit."""
+    """Local git repo with a bare origin and one commit."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
     subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
@@ -263,7 +263,7 @@ def test_worktree_sync_check(tmp_path):
     repo = _make_repo(tmp_path)
     info = gitops._worktree_sync_check({"root": str(repo)}, repo)
     assert info["branch"] == "main"
-    # head ist die Commit-SHA (40 Hex), nicht das Branch-Name (Bug-Fix)
+    # head is the commit SHA (40 hex chars), not the branch name (bug fix)
     assert len(info["head"]) == 40
     assert all(c in "0123456789abcdef" for c in info["head"])
 

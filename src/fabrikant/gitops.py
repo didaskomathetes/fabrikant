@@ -50,6 +50,7 @@ SPEC_COMMIT_VIA_KEY = "commit_via"
 COMMIT_VIA_GIT = "git"
 COMMIT_VIA_API = "api"
 COMMIT_VIA_MODES = (COMMIT_VIA_GIT, COMMIT_VIA_API)
+DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
 
 
 @dataclass(frozen=True)
@@ -565,9 +566,6 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
         with lease_lock(wt):
             if not wt.exists() and not lease_held_by_other(wt):
                 path.unlink(missing_ok=True)
-
-
-DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
 
 
 def _worktree_sync_check(spec: dict, base: Path) -> dict:
