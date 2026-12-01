@@ -24,7 +24,7 @@ auth:
 # `database` below and wins over a key of the same name here.
 existingSecret: ""
 
-# The run store's database (Kubernetes execution ADR proposed in #174, decision 10). By default the chart deploys one
+# The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one
 # PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm
 # uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra.
 postgresql:
@@ -64,7 +64,7 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR proposed in #174): agents and `sandboxed: true`
+# Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR (0075)): agents and `sandboxed: true`
 # shell steps run in their own pods in a step namespace prepared with the chart deploy/helm/fabrikant-steps; bind this
 # server's ServiceAccount there with its `executor.serviceAccounts`. Needs an image with the `k8s` extra. Unmarked
 # shell steps still run in this pod.

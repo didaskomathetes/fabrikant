@@ -7,7 +7,7 @@ Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a per
 > secret key and the credentials you give the pod, and their network access is not restricted. Only run specs,
 > repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX` yourself: there is no Docker. With
 > `sandbox.kubernetes.enabled` (below), agents and `sandboxed: true` shell steps run in isolated pods; other shell
-> steps and checks still run in the server pod (stage 1 of the Kubernetes execution ADR proposed in #174).
+> steps and checks still run in the server pod (stage 1 of the Kubernetes execution ADR (0075)).
 
 ## What you get
 
@@ -15,7 +15,7 @@ Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a per
   ends running runs (they are marked as failed) and all login sessions.
 - A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, keys, specs, registered
   repositories, worktrees, and the git/CLI configuration.
-- A PostgreSQL database for the run store (Kubernetes execution ADR proposed in #174, decision 10), see
+- A PostgreSQL database for the run store (Kubernetes execution ADR (0075), decision 10), see
   [Database](#database).
 - A pod that passes the `restricted` Pod Security Standard: uid/gid 10001, read-only root filesystem (writable:
   `/data` and `/tmp`), no capabilities, `RuntimeDefault` seccomp, no service account token (unless the Kubernetes
@@ -111,7 +111,7 @@ Readiness and liveness use `/api/health`, which needs no login. Do not put the i
 
 The image contains Python, `git`, `gh`, `bash` and CA certificates. It does **not** contain agent CLIs (`claude`,
 `opencode`, `codex`, `copilot`), Node.js, `uv`, `make` or `ssh`. Images built with the stage 1 changes of the
-Kubernetes execution ADR (#174) contain the extras `k8s` and `postgres`; older images lack the PostgreSQL driver and
+Kubernetes execution ADR (0075) contain the extras `k8s` and `postgres`; older images lack the PostgreSQL driver and
 need `image.*` set to such a build. Shell-only loops run as is.
 For anything else, build your own image on top and set `image.repository`:
 
@@ -159,7 +159,7 @@ under `/data/state` stay on the volume until #86.
 ## Kubernetes sandbox runtime
 
 With `sandbox.kubernetes.enabled` the server creates one pod per agent session and per `sandboxed: true` shell step in
-a separate **step namespace** (stage 1 of the Kubernetes execution ADR proposed in #174): restricted Pod Security
+a separate **step namespace** (stage 1 of the Kubernetes execution ADR (0075)): restricted Pod Security
 Standard, no ServiceAccount token, the workspace through the checked git exchange, credentials only in a memory-backed
 volume, network only through the egress proxy, and an isolation gate that fails the pod before any untrusted code runs
 if the NetworkPolicies are not in force. Prepare the step namespace with the chart `deploy/helm/fabrikant-steps` and
