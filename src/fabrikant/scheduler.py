@@ -15,7 +15,7 @@ from pathlib import Path
 from . import config, cron, metrics, pause, retry_chains, schedule, slack
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
-from .hosting import Provider, get_provider
+from .hosting import Provider, PullRequest, get_provider
 from .i18n import t as _t
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
@@ -50,16 +50,16 @@ def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[s
             return
 
 
-def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[dict]:
+def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[PullRequest]:
     """PRs of a state, paginated up to RECONCILE_MAX_PAGES pages (≤ 500 PRs).
 
-    Returns the raw provider payloads (``PullRequest.raw``). The server-side label filter
+    The server-side label filter
     has OR semantics (payload reduction only); the AND semantics (PR has ALL
     labels) is enforced client-side in `_check_pr`."""
-    out: list[dict] = []
+    out: list[PullRequest] = []
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         prs = provider.list_prs(repo, state=state, labels=labels, page=page, per_page=GH_PER_PAGE)
-        out.extend(pr.raw for pr in prs)
+        out.extend(prs)
         if len(prs) < GH_PER_PAGE:
             break
     return out
@@ -267,6 +267,14 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
         if prev.get(num) != blockers:
             print(_t("scheduler.fabrikant_issue_waiting_for_blocker", repo=repo, num=num, v3=", ".join(blockers)))
     st["blocked"] = blocked
+
+
+def _log_skipped_forks(st: dict, repo: str, numbers: list[int]) -> None:
+    """Say once per PR that the trigger ignores it because it comes from a fork."""
+    logged: set[int] = st.setdefault("forks_logged", set())
+    for num in sorted(set(numbers) - logged):
+        print(_t("scheduler.fork_pr_skipped", repo=repo, num=num))
+    logged.update(numbers)
 
 
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
@@ -667,6 +675,9 @@ class Scheduler(threading.Thread):
 
         `exclude_labels` (ADR 0059, e.g. `[needs human]`): PRs with one of these labels do not
         fire; removing the label is itself a change and fires again afterwards.
+
+        PRs from forks do not fire unless the trigger sets `forks: true`: their title, body and
+        diff are written by outsiders and reach agents that may hold credentials.
         """
         repo = trig.get("repo") or spec.get("github")
         if not repo:
@@ -684,16 +695,20 @@ class Scheduler(threading.Thread):
         # Dedup (order kept): `states: [open, open]` would otherwise call the API
         # twice and add the same PRs twice to `prs` → duplicate runs.
         states = list(dict.fromkeys(str(s) for s in (trig.get("states") or ["open"])))
-        prs: list[dict] = []
+        found: list[PullRequest] = []
         try:
             provider = get_provider(repo, spec=spec)
             if not provider.has_credentials():
                 return
             for state in states:
-                prs.extend(_list_pulls(repo, provider, state, required_labels))
+                found.extend(_list_pulls(repo, provider, state, required_labels))
         except Exception as e:
             print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
             return
+        if trig.get("forks") is not True:
+            _log_skipped_forks(st, repo, [pr.number for pr in found if pr.from_fork])
+            found = [pr for pr in found if not pr.from_fork]
+        prs = [pr.raw for pr in found]
         # AND semantics: the PR must have ALL required labels — the GitHub API
         # filters only OR. Without this e.g. 'needs approval' would also hit
         # non-fabrikant PRs (ADR 0011).

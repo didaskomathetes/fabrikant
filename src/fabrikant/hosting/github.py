@@ -78,6 +78,13 @@ def _issue_from(raw: dict) -> Issue:
     )
 
 
+def _is_from_fork(head: dict, base: dict) -> bool:
+    """True unless head and base are known to be the same repository (a deleted fork has no head repo)."""
+    source = str((head.get("repo") or {}).get("full_name") or "")
+    target = str((base.get("repo") or {}).get("full_name") or "")
+    return not source or source.lower() != target.lower()
+
+
 def _pr_from(raw: dict) -> PullRequest:
     head = raw.get("head") or {}
     base = raw.get("base") or {}
@@ -93,6 +100,7 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(base.get("ref", "")),
         mergeable=raw.get("mergeable"),
         raw=raw,
+        from_fork=_is_from_fork(head, base),
     )
 
 

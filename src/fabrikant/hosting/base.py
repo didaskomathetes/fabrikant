@@ -90,6 +90,9 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # Source branch lives in another repository. Defaults to True: a provider that cannot tell
+    # must not have outside contributions treated as its own (`on_pr` skips them).
+    from_fork: bool = True
 
 
 @dataclass

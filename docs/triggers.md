@@ -36,6 +36,9 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   that already has a run record is discarded) and the key of retry attempts (the attempt carries the PR's
   current SHA/`updated_at`, so the next poll sees it as done). Additional variables: `{pr_head_sha}`,
   `{pr_updated_at}`
+  Pull requests from forks are skipped (logged once per PR): their title, body and diff are written by
+  outsiders. `forks: true` includes them; use it only for loops whose agents hold no credentials. A pull
+  request whose origin the host does not report counts as a fork.
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
   header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Replay protection via
   `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
@@ -92,7 +95,7 @@ Every trigger type takes `type`.
 | `cron` | — | `cron`, `on_start` |
 | `on_file` | — | `glob`, `debounce` |
 | `on_issue` | — | `repo`, `labels`, `priority_labels`, `exclude_labels`, `poll`, `reconcile`, `skip_blocked`, `max_per_poll` |
-| `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `states` |
+| `on_pr` | — | `repo`, `labels`, `exclude_labels`, `poll`, `reconcile`, `forks`, `states` |
 | `on_webhook` | `secret_env` | `map`, `replay_protection` |
 | `on_alert` | `source`, `secret_env` | — |
 | `on_slack` | `token_env`, `channels` | `poll`, `pattern`, `max_pages`, `max_alert_chars` |

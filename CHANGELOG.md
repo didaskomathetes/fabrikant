@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
+  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
+  credentials. Earlier versions: restrict the trigger with a label only maintainers can set.
 - HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
   return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
   reaches the server).

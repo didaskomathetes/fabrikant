@@ -253,7 +253,8 @@ def _pr(num, labels, sha="abc123"):
         "state": "open",
         "updated_at": "2026-01-01T00:00:00Z",
         "labels": [{"name": x} for x in labels],
-        "head": {"sha": sha, "ref": "fabrikant/auto/42"},
+        "head": {"sha": sha, "ref": "fabrikant/auto/42", "repo": {"full_name": "o/r"}},
+        "base": {"repo": {"full_name": "o/r"}},
         "html_url": f"https://github.com/o/r/pull/{num}",
     }
 

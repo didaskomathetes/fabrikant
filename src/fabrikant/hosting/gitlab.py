@@ -133,6 +133,7 @@ def _issue_from(raw: dict) -> Issue:
 
 
 def _pr_from(raw: dict) -> PullRequest:
+    source, target = raw.get("source_project_id"), raw.get("target_project_id")
     return PullRequest(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
@@ -145,6 +146,7 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(raw.get("target_branch", "")),
         mergeable=None,
         raw=raw,
+        from_fork=source is None or source != target,
     )
 
 
