@@ -16,7 +16,14 @@ from pathlib import Path
 from . import config, cron, metrics, pause, retry_chains, schedule, slack
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
-from .hosting import Issue, Provider, PullRequest, get_provider
+from .hosting import (
+    Issue,
+    Provider,
+    PullRequest,
+    change_key,
+    get_provider,
+    sends_dependency_summary,
+)
 from .i18n import t as _t
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
@@ -194,7 +201,7 @@ def _unresolved_blockers(repo: str, provider: Provider, issue: Issue) -> list[st
     `HostingNotSupported` (documented gap, ADR 0062) — caught by the poll.
     """
     summary = issue.raw.get("issue_dependencies_summary")
-    if not (summary or {}).get("total_blocked_by") and (summary is not None or provider.sends_dependency_summary):
+    if not (summary or {}).get("total_blocked_by") and (summary is not None or sends_dependency_summary(provider)):
         return []
     out = []
     for b in provider.issue_dependencies(repo, issue.number):
@@ -317,7 +324,7 @@ def _pr_fire_kind(
     ``None`` (do not fire). Pure function without I/O — the only place with
     the reconcile-vs-event logic (ADR 0011) and `reconcile: head` (ADR 0023).
 
-    `prev`: dedup history `{num: (state, updated_at)}` of the last poll;
+    `prev`: dedup history `{num: (state, change key)}` of the last poll;
     ``None`` = first poll. `floor`: watermark — PR numbers ≤ `floor` count as
     seen, even if they were displaced from `prev`. `done`: trigger strings
     of previous runs (relevant only in reconcile mode).
@@ -330,7 +337,7 @@ def _pr_fire_kind(
     - `per_update` (`reconcile: updated`): like `per_head`, keyed per observed `updated_at`
       (``on_pr:#N@u<stamp>``, one run per snapshot, not per change); kind ``"update <updated_at>"``.
     - Event mode: ``None`` on the first poll, for an unchanged PR (state +
-      `updated_at` equal) and for PRs displaced below `floor`. Otherwise
+      change key equal) and for PRs displaced below `floor`. Otherwise
       ``"neu"``, ``"state-wechsel <old>→<new>"`` or ``"aktualisiert"``.
     """
     if reconcile:
@@ -345,7 +352,7 @@ def _pr_fire_kind(
     if prev is None:
         return None  # first poll: initialize, don't fire
     old = prev.get(num)
-    if old == (state, updated_at or head_sha):  # PullRequest.change_key
+    if old == (state, change_key(updated_at, head_sha)):
         return None  # unchanged
     if old is None and num <= floor:
         return None  # displaced, already seen PR (watermark)
@@ -364,7 +371,7 @@ class Scheduler(threading.Thread):
         self._last_cron: dict[tuple, str] = {}  # (proj, loop) -> minute that last fired
         self._seen_files: dict[str, dict] = {}  # "proj:loop:glob" -> {mtime, stable_since, fired}
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
-        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: updated_at}}
+        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
         self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> letzter Poll
         self._slack_pending: set[tuple[str, str, str]] = set()
         self._first_tick = True

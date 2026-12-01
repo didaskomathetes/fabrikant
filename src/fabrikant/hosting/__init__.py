@@ -30,7 +30,10 @@ from .base import (
     PullRequest,
     RepoRef,
     WebhookEvent,
+    change_key,
+    label_pull_request,
     repo_host,
+    sends_dependency_summary,
 )
 from .github import GitHubProvider
 from .gitlab import GitLabProvider, gitlab_token
@@ -58,13 +61,16 @@ __all__ = [
     "PullRequest",
     "RepoRef",
     "WebhookEvent",
+    "change_key",
     "current_spec",
     "get_factory",
     "get_provider",
     "gitlab_token",
+    "label_pull_request",
     "load_entry_points",
     "register_provider",
     "registered_providers",
     "repo_host",
+    "sends_dependency_summary",
     "spec_context",
 ]

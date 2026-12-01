@@ -56,7 +56,11 @@ Select it with `hosting: codeberg` in the spec. Set these `PullRequest` fields; 
 | Field | If unset |
 |---|---|
 | `from_fork` | `on_pr` and retries skip the pull request unless the trigger sets `forks: true` |
-| `updated_at` | `on_pr` sees new commits as changes, but not comments, labels or edits |
+| `updated_at` | only new commits count as a change, not comments, labels or edits |
+
+`on_pr` also needs `list_prs`, which `BaseProvider` leaves unsupported. Without `updated_at`, `reconcile: updated`
+behaves like `reconcile: head`, and removing an `exclude_labels` label does not restart a pull request that already
+ran. `reconcile: true` runs once per pull request, new commits or not.
 
 These classes are not part of `fabrikant.sdk` yet, so they carry no semantic versioning promise.
 

@@ -1,4 +1,4 @@
-"""A third-party hosting provider written against the released API keeps working (ADR 0063).
+"""A third-party hosting provider written against the released API keeps working.
 
 ``OldProvider`` stands for a plugin that was written before ``PullRequest.from_fork`` and
 ``updated_at`` existed. Do **not** adapt it when the ports change: if it stops working, the core
@@ -16,6 +16,7 @@ from fabrikant import retry_chains
 from fabrikant.hosting import BaseProvider, Issue, PullRequest, RepoRef, get_provider, spec_context
 from fabrikant.hosting import registry as registry_mod
 from fabrikant.steps.issue import _step_issue
+from fabrikant.steps.pr import _step_pr
 
 HOSTING = "oldhost"
 SPEC = {"hosting": HOSTING}
@@ -146,3 +147,33 @@ def test_retry_with_forks_accepted_keys_on_the_head(provider):
     values, api_error = retry_chains._attempt_vars("pr:o/r#7", SPEC, accept_forks=True)
     assert values is not None and not api_error
     assert retry_chains._trigger_for_key("pr:o/r#7", values, per_update=True) == "on_pr:#7@abc123"
+
+
+class DuckProvider:
+    """The same released API without inheriting from anything (ADR 0062)."""
+
+    name = HOSTING
+
+    def __init__(self):
+        self.labelled: list[tuple[int, list[str]]] = []
+
+    def list_prs(self, ref, **kwargs):
+        return [PullRequest(7, "t", "", "open", [], "u", "work", "abc123", "main")]
+
+    def add_labels(self, ref, number, labels):
+        self.labelled.append((number, labels))
+
+    def issue_dependencies(self, ref, number, **kwargs):
+        return [Issue(2, "blocker", "", "open", [], "")]
+
+
+def test_members_added_after_the_release_have_defaults_for_duck_typed_adapters(monkeypatch):
+    monkeypatch.setattr(registry_mod, "_REGISTRY", dict(registry_mod._REGISTRY))
+    duck = DuckProvider()
+    registry_mod.register_provider(HOSTING, lambda repo, spec, role: duck)  # pyright: ignore[reportArgumentType]
+    with spec_context(SPEC):
+        result = _step_pr({}, {"repo": "o/r", "head": "work", "base": "main", "labels": ["bot"]})
+    assert result["ok"], result
+    assert duck.labelled == [(7, ["bot"])]
+    blocked = fabrikant.scheduler._unresolved_blockers("o/r", duck, Issue(1, "t", "", "open", [], ""))  # pyright: ignore[reportArgumentType]
+    assert blocked == ["#2"]

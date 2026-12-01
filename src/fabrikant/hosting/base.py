@@ -75,12 +75,17 @@ class Issue:
     raw: dict = field(default_factory=dict, repr=False)
 
 
+def change_key(updated_at: str, head_sha: str) -> str:
+    """What tells two snapshots of a pull request apart (:attr:`PullRequest.change_key`)."""
+    return updated_at or head_sha
+
+
 @dataclass
 class PullRequest:
     """A normalized pull request / merge request.
 
     Fields added after the first release default to "unknown", never to a value that grants trust, so
-    adapters written before them keep working (ADR 0063). Read them through the properties.
+    adapters written before them keep working. Read them through the properties.
     """
 
     number: int
@@ -106,7 +111,7 @@ class PullRequest:
     @property
     def change_key(self) -> str:
         """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
-        return self.updated_at or self.head_sha
+        return change_key(self.updated_at, self.head_sha)
 
 
 @dataclass
@@ -468,3 +473,18 @@ class BaseProvider(Provider):
     ) -> str:
         """No API commits on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: commit_files")
+
+
+# --------------------------------------------------------------------------- duck-typed adapters
+# Adapters need not inherit from Provider (ADR 0062), so members added to it after the first release
+# must be reached through these functions, which supply the default an adapter lacks.
+
+
+def label_pull_request(provider: Provider, ref: str, number: int, labels: list[str]) -> None:
+    """:meth:`Provider.add_pr_labels`, or its default (the issue call) for an adapter without it."""
+    getattr(provider, "add_pr_labels", provider.add_labels)(ref, number, labels)
+
+
+def sends_dependency_summary(provider: Provider) -> bool:
+    """:attr:`Provider.sends_dependency_summary`; False for an adapter that does not declare it."""
+    return bool(getattr(provider, "sends_dependency_summary", False))
