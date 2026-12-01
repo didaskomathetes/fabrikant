@@ -6,8 +6,21 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
 ### Added
 
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
@@ -16,6 +29,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
+  workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
+  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
+  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
+  it, and a CLI missing there fails the step as `environment` with a message naming it. A
+  contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
+  timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
+  stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
+  why the runtime cannot work (e.g. no `docker` CLI).
 - Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
 - A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
@@ -25,9 +47,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
+  checkout error. It now reports git's own error.
+- `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
+  loads: remove the setting (it applies to `on_webhook` only).
+- Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
 - Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
   the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
   accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.

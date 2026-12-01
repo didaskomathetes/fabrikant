@@ -173,7 +173,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `glob` | string | optional | on_file: glob pattern relative to the project root (default *). |
 | `debounce` | → `numeric` | optional | on_file: seconds the newest mtime must be stable before firing (>= 0, default 60). |
 | `repo` | string | optional | on_issue/on_pr: GitHub repo as owner/name (default: project-level github:; one of the two is required). |
-| `labels` | list of string | optional | on_issue: label filter (AND semantics). |
+| `labels` | list of string | optional | on_issue/on_pr: label filter (AND semantics). |
 | `priority_labels` | list of string | optional | on_issue: labels used to sort candidates (first match wins, ADR 0021). |
 | `exclude_labels` | list of string | optional | on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059). |
 | `poll` | → `numeric` | optional | on_issue/on_pr/on_slack: poll interval in seconds (>= 0). |

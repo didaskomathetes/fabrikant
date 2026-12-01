@@ -20,7 +20,9 @@ Jobs run in the repository root (no `working-directory`).
   `pytest -m browser`. Blocking (no `continue-on-error`).
 - `sandbox`: integration tests with a real agent container (`pytest -m docker`). It builds the tiny image from
   `tests/sandbox_stub/` (git plus stand-in agent CLIs), so it needs no tokens, model or network at test time.
-  Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image.
+  Elsewhere these tests are skipped unless `FABRIKANT_TEST_SANDBOX_IMAGE` names that image. Among them: the
+  sandbox runtime contract suite (`tests/test_sandbox_runtime_contract.py`) and the bundled `develop` loop end to end
+  with a stand-in agent (`tests/test_develop_runtimes_e2e.py`); the `test` job runs both on the host (ADR 0075).
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 
 ## No leaks through artifacts

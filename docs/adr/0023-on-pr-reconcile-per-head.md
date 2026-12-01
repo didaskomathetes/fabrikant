@@ -18,6 +18,33 @@ lose reviews in the process:
 `reconcile: true` (ADR 0011) is restart-safe, but deduplicates per PR
 (`on_pr:#N`): every PR would be reviewed exactly once, new pushes never.
 
+## Overview
+
+With `reconcile: head` the trigger key contains the head SHA, so a poll fires
+for every matching PR whose current head has no run record yet.
+
+```mermaid
+flowchart TD
+    poll["poll: scan PRs and the loop's run records"]
+    sha{"head SHA present in the API response?"}
+    key["trigger key on_pr:#N@<sha>"]
+    keyFallback["trigger key on_pr:#N (fallback)"]
+    hasRecord{"run record exists for the key?"}
+    hasAny{"any run record for the PR?"}
+    fire["fire: start a run"]
+    skip["skip: no run"]
+
+    poll --> sha
+    sha -- yes --> key
+    sha -- "no (theoretically)" --> keyFallback
+    key --> hasRecord
+    keyFallback --> hasAny
+    hasRecord -- "no: new push, or discarded trigger" --> fire
+    hasRecord -- "yes: comment/label without push" --> skip
+    hasAny -- no --> fire
+    hasAny -- yes --> skip
+```
+
 ## Decision
 
 `on_pr` accepts `reconcile: head`. Reconcile as in ADR 0011, but the trigger key

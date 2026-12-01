@@ -71,9 +71,9 @@ files), and the step fails as `outcome`.
 | Backend | Transport | Model | Notes |
 |---|---|---|---|
 | `opencode` | HTTP (`opencode serve`, 1.19+) | `FABRIKANT_AGENT_MODEL` (provider/id) | needs `FABRIKANT_AGENT_ENDPOINT`; session API, polling; containment via edit/bash permissions (relative to the workdir) |
-| `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on PATH; prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
-| `codex` | CLI (`codex exec`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on PATH; prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
-| `copilot` | CLI (`copilot -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on PATH; prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
+| `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
+| `codex` | CLI (`codex exec`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
+| `copilot` | CLI (`copilot -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
 
 ## opencode (P1)
 
@@ -120,6 +120,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   ```yaml
   - type: agent
     backend: claude_code
+    prompt_file: prompts/review.md
     tools: [Read, Grep, Glob, Edit, Write]
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
@@ -185,7 +186,9 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
-  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The other host content is
+  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
+  through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
+  another repository. The other host content is
   fabrikant's helper scripts (the packaged `{fabrikant_scripts}` and, in a checkout, `{fabrikant_home}/scripts`),
   mounted read-only at the same path. All mount sources
   are paths as fabrikant sees them, but the Docker daemon resolves them: run fabrikant on the daemon's host. From
@@ -194,6 +197,14 @@ Can be enabled individually; see the ADRs.
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
   `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
+- **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
+  sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
+  (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
+  (at server start and for every execution), never a silent fallback to the host. Every adapter passes the same contract suite
+  (`tests/test_sandbox_runtime_contract.py`).
+  The runtime also answers where an agent CLI has to exist: without the sandbox on the server's `PATH` (checked
+  before the session starts); with it in the sandbox image only, never on the server. A CLI missing from the image
+  fails the session with exit 127 as `environment`, naming the CLI and `FABRIKANT_SANDBOX_IMAGE`.
 
 ## opencode setup and behavior
 

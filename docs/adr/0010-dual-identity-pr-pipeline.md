@@ -23,6 +23,24 @@ REQUEST_CHANGES, merge approval): they must come from an identity that is
 separate from the authorizing identity. Fully automatic approval
 therefore necessarily needs **two different identities**.
 
+## Overview
+
+The pipeline runs fully automatic; a human is only involved when the `human_gate`
+classifies the PR as critical. Builder and reviewer are always two different identities.
+
+```mermaid
+flowchart TD
+    dev["develop (builder identity)"] --> push["push branch, open PR (builder)"]
+    push --> review{"pr_review (reviewer identity)"}
+    review -- "REQUEST_CHANGES" --> fix["bounded fix rounds (builder, max_rounds)"]
+    fix --> review
+    review -- "APPROVE" --> gate{"human_gate: critical?"}
+    review -- "still changes_requested after max rounds" --> fail["step fails"]
+    gate -- "critical" --> pause["run pauses (needs_approval)"]
+    pause -- "human approves (fabrikant approve)" --> merge["pr_merge: squash merge (builder)"]
+    gate -- "not critical" --> merge
+```
+
 ## Decision
 
 **Identity split: builder and reviewer are always two different

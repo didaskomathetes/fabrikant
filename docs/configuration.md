@@ -96,6 +96,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Default | Meaning |
 |---|---|---|
 | `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run (`docker`); another runtime needs `FABRIKANT_SANDBOX=1` |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
@@ -150,7 +151,7 @@ github: acme/my-app                         # for on_issue + github_issue alerts
 notify:                                     # alert channels on (default: run_failed)
   slack: https://hooks.slack.com/services/…
   webhooks:                                 # generic: Datadog, CloudWatch, …
-    - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
+    - {name: datadog, url: "https://http-intake.logs.datadoghq.com/v1/input?api_key=…"}
   github_issue: true                        # on run_failed: open an issue in the repo
   issue_labels: [fabrikant]
   events: [run_failed]                      # also: [run_failed, run_passed]; run_failed includes run_exhausted
@@ -161,10 +162,11 @@ loops:
     triggers:
       - {type: on_issue, labels: [migration], poll: 300}   # new issue → loop
     steps:
-      - {type: git, name: prepare, action: prepare, message: "fabrikant: …"}
+      - {type: git, name: prepare, branch: "fabrikant/{issue_number}"}
       - {type: agent, name: changes, prompt_file: prompts/….md}
       - {type: shell, name: checks, cmd: "bash scripts/run_checks.sh"}
-      - {type: pr, name: pr, base: master, title: "…", approval: true}
+      - {type: git, name: ship, commit: {add: ["."], message: "fabrikant: …"}, push: true}
+      - {type: pr, name: pr, repo: acme/my-app, base: master, title: "…", approval: true}
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
