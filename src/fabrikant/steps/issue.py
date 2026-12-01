@@ -12,6 +12,10 @@ GitHub-specific features (native issue dependencies, ADR 0031): `block` and
 `duplicate_of` use native "blocked by" relations, which GitLab does not have —
 there they raise `HostingNotSupported` (fail-closed).
 
+Pull/merge requests: `number: "{pr_number}"` makes `edit`, `label` and `close` act on the run's pull request.
+On GitHub that is the same call (pull requests are issues); on GitLab merge requests are numbered apart from
+issues, so the step addresses the merge request instead of the issue that happens to have the same number.
+
 Step def:
     type: issue
     action: create | edit | label | close | list | block
@@ -69,6 +73,7 @@ LIST_BODY_CHARS = 200  # list: body excerpt per issue
 # The prerequisite (`prerequisite`) is added separately and never falls under the limit.
 MAX_BLOCKERS = 5
 _REF_RE = re.compile(r"#?(\d+)")
+PR_NUMBER_REF = "{pr_number}"  # `number:` naming the run's pull request
 
 
 def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
@@ -133,6 +138,37 @@ def _step_issue(ctx: dict, step: dict) -> dict:
         return _fail(f"{action} failed (HTTP {e.code}): {detail}", classify_http(e.code, e.headers))
 
 
+def _targets_pull_request(step: dict) -> bool:
+    """Does `number` name the run's pull request (``{pr_number}``) rather than an issue?"""
+    return PR_NUMBER_REF in str(step.get("number") or "")
+
+
+class _Item:
+    """The issue or pull/merge request that `number` names, for `edit`, `label` and `close`.
+
+    The pull request calls default to the issue calls on hosts where both share one number space (GitHub)."""
+
+    def __init__(self, provider: Provider, step: dict):
+        self.provider = provider
+        self.pull_request = _targets_pull_request(step)
+
+    def body(self, repo: str, number: int) -> str:
+        p = self.provider
+        return p.get_pr(repo, number).body if self.pull_request else p.get_issue(repo, number).body
+
+    def edit(self, repo: str, number: int, **changes) -> None:
+        (self.provider.edit_pr if self.pull_request else self.provider.edit_issue)(repo, number, **changes)
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
+        (self.provider.add_pr_labels if self.pull_request else self.provider.add_labels)(repo, number, labels)
+
+    def remove_label(self, repo: str, number: int, label: str) -> bool:
+        return (self.provider.remove_pr_label if self.pull_request else self.provider.remove_label)(repo, number, label)
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        (self.provider.create_pr_comment if self.pull_request else self.provider.create_comment)(repo, number, body)
+
+
 def _text(step: dict, key: str, ctx: dict) -> str | None:
     val = step.get(key)
     return None if val is None else _substitute(str(val), ctx)
@@ -170,16 +206,17 @@ def _edit(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> 
         state = state.strip().lower()
         if state not in _STATES:
             return _fail(t("steps.issue.state_invalid_allowed", state=state, v2=", ".join(_STATES)))
+    item = _Item(provider, step)
     body = _text(step, "body", ctx)
     if body is not None and step.get("append"):
-        current = provider.get_issue(repo, int(number)).body
+        current = item.body(repo, int(number))
         marker = _text(step, "unless_contains", ctx)
         if marker and marker in current:
             return {"ok": True, "summary": t("steps.issue.issue_unchanged_marker_already_present", number=number)}
         body = f"{current}\n\n{body}" if current else body
     if title is None and body is None and state is None:
         return _fail(t("steps.issue.edit_nothing_to_change_title"))
-    provider.edit_issue(repo, int(number), title=title, body=body, state=state)
+    item.edit(repo, int(number), title=title, body=body, state=state)
     changed = [k for k, v in (("title", title), ("body", body), ("state", state)) if v is not None]
     return {"ok": True, "summary": t("steps.issue.issue_changed", number=number, v2=", ".join(changed))}
 
@@ -189,10 +226,11 @@ def _label(ctx: dict, step: dict, repo: str, number: str, provider: Provider) ->
     remove = _labels(step.get("remove_labels"), ctx)
     if not add and not remove:
         return _fail(t("steps.issue.label_labels_or_remove_labels"))
+    item = _Item(provider, step)
     if add:  # GitHub creates unknown labels automatically when adding them
-        provider.add_labels(repo, int(number), add)
+        item.add_labels(repo, int(number), add)
     for name in remove:
-        provider.remove_label(repo, int(number), name)  # 404 → idempotent (Provider)
+        item.remove_label(repo, int(number), name)  # 404 → idempotent (Provider)
     return {"ok": True, "summary": f"Issue #{number} Labels +{add} -{remove}"}
 
 
@@ -211,12 +249,13 @@ def _close(ctx: dict, step: dict, repo: str, number: str, provider: Provider) ->
         # Before closing: if re-hanging fails, the issue stays open.
         moved = _move_dependents(provider, repo, number, original)
         reason = "duplicate"
+    item = _Item(provider, step)
     comment = (_text(step, "comment", ctx) or "").strip()
     if comment:
-        provider.create_comment(repo, int(number), comment)
+        item.comment(repo, int(number), comment)
     # GitHub: `duplicate_issue_id` sets the native duplicate relation (ADR 0031);
     # GitLab ignores the field (no duplicate concept, ADR 0062).
-    provider.edit_issue(repo, int(number), state="closed", state_reason=reason or None, duplicate_issue_id=duplicate_id)
+    item.edit(repo, int(number), state="closed", state_reason=reason or None, duplicate_issue_id=duplicate_id)
     summary = f"Issue #{number} closed" + (f" ({reason})" if reason else "")
     if moved:
         summary += t("steps.issue.blockers_moved_to", v1=originals[0], v2=", ".join(moved))
