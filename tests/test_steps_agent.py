@@ -693,23 +693,23 @@ def test_agent_retry_accumulates_usage_of_discarded_attempts(monkeypatch):
 def test_session_failed_reports_exit_and_stderr_tail(monkeypatch):
     """Abgestürzte One-Shot-CLI: Exit-Code mit Signalname in der Summary, das stderr-Ende redigiert
     als `output` und im Run-Log — dort steht die Ursache, nicht im gekürzten `text`."""
-    secret = "super-secret-value-123"
-    monkeypatch.setattr(secrets, "_env_secrets", [secret])
+    planted = "super-secret-value-123"
+    monkeypatch.setattr(secrets, "_env_secrets", [planted])
     lines: list[str] = []
     last = {
         "status": "failed",
         "text": "=" * 60 + "\nBun v1.4.4",
         "exit_code": 134,
-        "stderr_tail": f"token {secret}\npanic(main thread): Segmentation fault at address 0x10",
+        "stderr_tail": f"token {planted}\npanic(main thread): Segmentation fault at address 0x10",
     }
     res = agent_step._session_failed(last, "claude_code-abc", {"model": "m"}, lines.append)
     assert res["ok"] is False
     assert "(exit 134 (SIGABRT))" in res["summary"]
     assert res["exit_code"] == 134
     assert res["output"].endswith("Segmentation fault at address 0x10")
-    assert secret not in res["output"] and "[REDACTED]" in res["output"]
+    assert planted not in res["output"] and "[REDACTED]" in res["output"]
     assert "    panic(main thread): Segmentation fault at address 0x10" in lines
-    assert not any(secret in line for line in lines)
+    assert not any(planted in line for line in lines)
 
 
 def test_session_failed_without_exit_info_keeps_old_shape():
