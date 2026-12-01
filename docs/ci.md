@@ -1,13 +1,14 @@
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
-`sandbox`, `kubernetes`, `gitlab`, `browser`, `package`, `classifier`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
+`sandbox`, `kubernetes`, `gitlab`, `browser`, `package`, `classifier`; tag releases use `release.yml` ([releasing.md](releasing.md)), which runs all of these jobs on the tagged commit before
+publishing. The workflow runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
 ## Jobs
 
-- `test`: `uv sync --frozen`, then JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
+- `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
   warnings don't) and a dependency audit (`pip-audit` against the locked environment), then `scripts/lint.sh`
   (ruff check + format, pyright, bandit from severity medium), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
@@ -45,8 +46,7 @@ Jobs run in the repository root (no `working-directory`).
   scripts/kind-cluster.sh down fabrikant-dev
   ```
 - `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`) against a throwaway
-  GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`; the release
-  workflow runs it too). It needs no external tokens: the script creates a short-lived token on the container. The job
+  GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`). It needs no external tokens: the script creates a short-lived token on the container. The job
   sets `FABRIKANT_TEST_GITLAB_REQUIRED`, so a missing server fails the tests instead of skipping them; elsewhere they
   are skipped without `FABRIKANT_TEST_GITLAB_URL`. Locally (Docker, about 4 GB of free memory, several minutes):
 
