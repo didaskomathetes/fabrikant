@@ -470,6 +470,13 @@ def pr_accepts_closed(spec: dict, loop_name: str) -> bool:
     return bool(trigs) and "closed" in {str(s) for s in trigs[0].get("states") or []}
 
 
+def pr_accepts_forks(spec: dict, loop_name: str) -> bool:
+    """Does the (key-giving, first) ``on_pr`` trigger fire on PRs from forks (``forks: true``)?
+    Otherwise a retry of a fork PR's run starts nothing, as the trigger would not."""
+    trigs = _loop_triggers(spec, loop_name, "on_pr")
+    return bool(trigs) and trigs[0].get("forks") is True
+
+
 # ---------------------------------------------------------------- Cron-Intervall
 
 
@@ -781,15 +788,19 @@ def _is_update_trigger(trigger: str) -> bool:
     return bool(_PR_UPDATE_TRIGGER_RE.match(trigger or ""))
 
 
-def _attempt_vars(trigger_key: str, *, accept_closed: bool = False) -> tuple[dict | None, bool]:
+def _attempt_vars(
+    trigger_key: str, *, accept_closed: bool = False, accept_forks: bool = False
+) -> tuple[dict | None, bool]:
     """Fresh trigger variables for an attempt (issue/PR content may have
     changed; an attempt passes through all gates again, ADR 0036 no. 5).
 
     Returns ``(vars, api_error)``: ``vars=None`` means the trigger no longer
     applies (issue/PR gone or closed) — except ``api_error=True``
     (transient, chain stays pending). ``accept_closed`` (:func:`pr_accepts_closed`):
-    a closed PR still counts. Cron triggers have no variables:
+    a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
+    (:func:`pr_accepts_forks`). Cron triggers have no variables:
     ``({}, False)``."""
+    from .hosting.github import _pr_from  # `_gh_get` returns GitHub payloads
     from .scheduler import issue_vars, pr_vars  # lokal: scheduler importiert engine (Zyklus)
 
     m = _GH_KEY_RE.match(trigger_key)
@@ -799,7 +810,12 @@ def _attempt_vars(trigger_key: str, *, accept_closed: bool = False) -> tuple[dic
     data, api_error = _gh_get(repo, kind, num, accept_closed=accept_closed and kind == "pr")
     if data is None:
         return None, api_error
-    return (issue_vars(data) if kind == "issue" else pr_vars(data)), False
+    if kind == "issue":
+        return issue_vars(data), False
+    pr = _pr_from(data)
+    if pr.from_fork and not accept_forks:
+        return None, False
+    return pr_vars(pr), False
 
 
 def _dedupe_vars(trigger_key: str) -> dict | None:
@@ -857,7 +873,7 @@ class _Attempt:
     slot (ADR 0015); pause does not block (only ``disabled``). If it cannot
     start, the chain is back to ``exhausted`` and under the already
     reported run id there is an ``error`` record with the reason.
-    ``accept_closed``: see :func:`pr_accepts_closed`. ``actor``:
+    ``accept_closed``/``accept_forks``: see :func:`pr_accepts_closed`/:func:`pr_accepts_forks`. ``actor``:
     triggering user → ``started_by`` (audit, ADR 0030). ``github_env_file``: token file
     of the project for reloading the trigger variables (``project_github``)."""
 
@@ -866,6 +882,7 @@ class _Attempt:
     attempt: int
     manual: bool = False
     accept_closed: bool = False
+    accept_forks: bool = False
     actor: str | None = None
     github_env_file: str | None = None
 
@@ -959,7 +976,9 @@ class _Attempt:
             self.abort(reason)
             return None
         with project_github({SPEC_ENV_FILE_KEY: self.github_env_file}):
-            initial_vars, api_error = _attempt_vars(c.trigger_key, accept_closed=self.accept_closed)
+            initial_vars, api_error = _attempt_vars(
+                c.trigger_key, accept_closed=self.accept_closed, accept_forks=self.accept_forks
+            )
         if initial_vars is None:
             if api_error:
                 self.abort(_t("retry_chains.github_not_reachable"))
@@ -1119,6 +1138,7 @@ def start_due_attempts(projects: dict[str, dict] | None = None) -> list[str]:
                 run_id,
                 attempt,
                 accept_closed=pr_accepts_closed(spec, chain.loop),
+                accept_forks=pr_accepts_forks(spec, chain.loop),
                 github_env_file=spec.get(SPEC_ENV_FILE_KEY),
             )
         )
@@ -1322,6 +1342,7 @@ def retry_now(project: str, loop: str, trigger_key: str, actor: str | None = Non
         0,
         manual=True,
         accept_closed=pr_accepts_closed(spec, loop),
+        accept_forks=pr_accepts_forks(spec, loop),
         actor=actor,
         github_env_file=spec.get(SPEC_ENV_FILE_KEY),
     )

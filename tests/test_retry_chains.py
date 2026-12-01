@@ -1085,16 +1085,39 @@ def test_attempt_vars_issue_api_error(monkeypatch):
     assert _attempt_vars(ISSUE_KEY) == (None, True)
 
 
+def _pr_payload(head_repo: str = "owner/repo") -> dict:
+    return {
+        "number": 7,
+        "title": "t",
+        "html_url": "u",
+        "head": {"ref": "b", "sha": "s", "repo": {"full_name": head_repo}},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+    }
+
+
 def test_attempt_vars_pr_found(monkeypatch):
-    monkeypatch.setattr(
-        retry_chains,
-        "_gh_get",
-        lambda r, k, n, **kw: ({"number": 7, "title": "t", "html_url": "u", "head": {"ref": "b", "sha": "s"}}, False),
-    )
+    monkeypatch.setattr(retry_chains, "_gh_get", lambda r, k, n, **kw: (_pr_payload(), False))
     vars, api_error = _attempt_vars(PR_KEY)
     assert api_error is False
     assert vars["pr_number"] == 7
     assert vars["pr_head_sha"] == "s"
+
+
+def test_attempt_vars_fork_pr_is_gone(monkeypatch):
+    """A retry must not hand a fork's text to the loop when its trigger skips forks."""
+    monkeypatch.setattr(retry_chains, "_gh_get", lambda r, k, n, **kw: (_pr_payload("outsider/repo"), False))
+    assert _attempt_vars(PR_KEY) == (None, False)
+    vars, api_error = _attempt_vars(PR_KEY, accept_forks=True)
+    assert (vars["pr_number"], api_error) == (7, False)
+
+
+@pytest.mark.parametrize(("forks", "expected"), [(None, False), (False, False), ("true", False), (True, True)])
+def test_pr_accepts_forks(forks, expected):
+    spec = _spec(trigger_type="on_pr")
+    if forks is not None:
+        spec["loops"]["l"]["triggers"][0]["forks"] = forks
+    assert retry_chains.pr_accepts_forks(spec, "l") is expected
+    assert retry_chains.pr_accepts_forks(_spec(trigger_type="cron"), "l") is False
 
 
 def test_attempt_vars_cron_is_empty():
