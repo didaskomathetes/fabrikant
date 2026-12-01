@@ -1,6 +1,6 @@
 # ADR 0072: Reference documentation is generated from the code
 
-**Status:** Accepted (2026-11-30)
+**Status:** Accepted (2026-11-30; updated 2026-12-01: step and trigger keys and the HTTP API table are generated too, nothing left open)
 **Affects:** ADR 0047 (spec sources, templates), ADR 0064 (MCP server). Issue #105.
 
 ## Context
@@ -47,6 +47,7 @@ environment variables were missing from the docs. The spec reference, generated 
 - **A documentation site generator.** More infrastructure than the problem needs.
 - **A hand-written marker replacer instead of cog.** Runs nothing from the pages, but is more code to maintain.
 
-## Open
+## Later phases
 
-Step and trigger keys per type, and the HTTP API routes, are later phases of #105.
+Step and trigger keys per type are tables generated from the spec schema (PR #167).
+The HTTP API table is generated from `fabrikant.server.ROUTES`; its role column from `auth.required_role`.
