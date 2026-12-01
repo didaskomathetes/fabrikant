@@ -16,7 +16,11 @@ from .base import BaseProvider, HostingNotSupported, Issue, Provider, PullReques
 _log = logging.getLogger(__name__)
 
 # Every public member of the port; what the wrapped adapter has of these replaces the default.
-_PORT_MEMBERS = frozenset(name for name in vars(Provider) if not name.startswith("_") and name != "adapter_name")
+# `has_credentials` and `sends_dependency_summary` are read through :meth:`CompatProvider._answer`.
+_ANSWERED = frozenset({"has_credentials", "sends_dependency_summary"})
+_PORT_MEMBERS = frozenset(
+    name for name in vars(Provider) if not name.startswith("_") and name != "adapter_name" and name not in _ANSWERED
+)
 _warned: set[type] = set()
 _warned_lock = threading.Lock()
 
@@ -44,6 +48,18 @@ class CompatProvider(BaseProvider):
     @property
     def adapter_name(self) -> str:
         return type(self._adapter).__name__
+
+    def _answer(self, member: str, default: bool) -> bool:
+        """What the adapter says for ``member``: its value, or the result of calling it (method or property alike)."""
+        value = getattr(self._adapter, member, default)
+        return bool(value() if callable(value) else value)
+
+    def has_credentials(self) -> bool:
+        return self._answer("has_credentials", True)
+
+    @property
+    def sends_dependency_summary(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self._answer("sends_dependency_summary", False)
 
     def __getattr__(self, attribute: str) -> Any:
         """Anything beyond the port comes from the adapter."""
