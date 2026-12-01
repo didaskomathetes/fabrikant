@@ -4,7 +4,7 @@ description: The fabrikant server (HTTP API, web UI, scheduler and in-process ru
 type: application
 version: 0.1.0
 # The fabrikant release the default image tag points to; matches `version` in pyproject.toml (tested).
-appVersion: "0.2.0"
+appVersion: "0.3.0"
 home: https://github.com/didaskomathetes/fabrikant
 sources:
   - https://github.com/didaskomathetes/fabrikant
