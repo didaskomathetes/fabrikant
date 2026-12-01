@@ -1,7 +1,7 @@
 # CI
 
 Workflow: `.github/workflows/fabrikant-ci.yml` (GitHub only reads workflows from there). Jobs: `test`, `postgres`,
-`sandbox`, `browser`, `package`, `classifier`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
+`sandbox`, `kubernetes`, `gitlab`, `browser`, `package`, `classifier`; tag releases use `release.yml` ([releasing.md](releasing.md)). It runs on pull requests and pushes to `main`
 with Python 3.12, a uv cache keyed on `uv.lock`, actions pinned by commit SHA and `contents: read` permissions.
 Jobs run in the repository root (no `working-directory`).
 
@@ -43,6 +43,17 @@ Jobs run in the repository root (no `working-directory`).
     FABRIKANT_TEST_K8S_IMAGE=fabrikant-sandbox-stub:latest FABRIKANT_TEST_K8S_GATE_IMAGE=fabrikant:dev \
     FABRIKANT_TEST_K8S_PROXY_URL=<printed> FABRIKANT_TEST_K8S_CONTEXT=kind-fabrikant-dev uv run pytest -m k8s
   scripts/kind-cluster.sh down fabrikant-dev
+  ```
+- `gitlab`: GitLab integration tests (`pytest -m gitlab`, `tests/test_gitlab_integration.py`) against a throwaway
+  GitLab CE started by `scripts/gitlab-test-server.sh` (reusable workflow `.github/workflows/gitlab.yml`; the release
+  workflow runs it too). It needs no external tokens: the script creates a short-lived token on the container. The job
+  sets `FABRIKANT_TEST_GITLAB_REQUIRED`, so a missing server fails the tests instead of skipping them; elsewhere they
+  are skipped without `FABRIKANT_TEST_GITLAB_URL`. Locally (Docker, about 4 GB of free memory, several minutes):
+
+  ```bash
+  eval "$(scripts/gitlab-test-server.sh up | sed 's/^/export /')"
+  uv run pytest -m gitlab
+  scripts/gitlab-test-server.sh down
   ```
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 

@@ -185,6 +185,9 @@ jobs:
         env:
           FABRIKANT_TEST_CLASSIFIER: "1"
 
+  gitlab:
+    uses: ./.github/workflows/gitlab.yml
+
   package:
     # The built wheel works from a clean virtualenv outside the checkout (ADR 0069).
     runs-on: ubuntu-latest

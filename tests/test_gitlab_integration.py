@@ -1,0 +1,189 @@
+"""Integration tests against a real GitLab (marker ``gitlab``; ``scripts/gitlab-test-server.sh up``).
+
+Fakes only repeat what their author believes GitLab sends. These tests drive the triggers, the retry reload and
+the provider operations the loops use against a real instance. The instance speaks plain http, so the tests give
+the provider its base URL; agent runs are replaced by a recorder.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.request
+import uuid
+
+import pytest
+
+import fabrikant
+from fabrikant import retry_chains, scheduler
+from fabrikant.hosting.gitlab import GitLabProvider
+
+URL_ENV = "FABRIKANT_TEST_GITLAB_URL"
+TOKEN_ENV = "FABRIKANT_TEST_GITLAB_TOKEN"
+REQUIRED_ENV = "FABRIKANT_TEST_GITLAB_REQUIRED"
+_ASYNC_TIMEOUT_S = 180  # forks, diffs and merge checks are computed in the background
+
+pytestmark = pytest.mark.gitlab
+
+
+def _eventually(check):
+    """The first truthy result of ``check`` (GitLab computes much of its state asynchronously)."""
+    end = time.monotonic() + _ASYNC_TIMEOUT_S
+    while True:
+        if result := check():
+            return result
+        assert time.monotonic() < end, "GitLab did not reach the expected state in time"
+        time.sleep(2)
+
+
+class Instance:
+    """The test server: raw API calls for the setup the provider does not offer."""
+
+    def __init__(self, url: str, token: str):
+        self.api_url = f"{url.rstrip('/')}/api/v4"
+        self.token = token
+
+    def call(self, method: str, path: str, payload: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            self.api_url + path,
+            method=method,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 - the configured test server
+            return json.loads(response.read() or "{}")
+
+    def commit(self, project_id: int, branch: str) -> None:
+        action = {"action": "create", "file_path": f"{branch}.txt", "content": f"{branch}\n"}
+        self.call(
+            "POST",
+            f"/projects/{project_id}/repository/commits",
+            {"branch": branch, "start_branch": "main", "commit_message": branch, "actions": [action]},
+        )
+
+
+@pytest.fixture(scope="module")
+def instance() -> Instance:
+    url, token = os.environ.get(URL_ENV), os.environ.get(TOKEN_ENV)
+    if not (url and token):
+        if os.environ.get(REQUIRED_ENV):
+            pytest.fail(f"{URL_ENV} and {TOKEN_ENV} are required here ({REQUIRED_ENV})")
+        pytest.skip(f"needs a GitLab: {URL_ENV}, {TOKEN_ENV}")
+    return Instance(url, token)
+
+
+@pytest.fixture(scope="module")
+def project(instance: Instance) -> dict:
+    return instance.call("POST", "/projects", {"name": f"it-{uuid.uuid4().hex[:8]}", "initialize_with_readme": True})
+
+
+@pytest.fixture
+def repo(project: dict) -> str:
+    return project["path_with_namespace"]
+
+
+@pytest.fixture
+def provider(instance: Instance, monkeypatch) -> GitLabProvider:
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
+    gitlab = GitLabProvider(base_url=instance.api_url)
+    for module in (scheduler, retry_chains):
+        monkeypatch.setattr(module, "get_provider", lambda repo, spec=None, role="dev": gitlab)
+    return gitlab
+
+
+@pytest.fixture
+def fired(monkeypatch) -> list[tuple[str, dict]]:
+    runs: list[tuple[str, dict]] = []
+    monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: runs.append((t, kw["initial_vars"])))
+    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())
+    return runs
+
+
+def test_issue_trigger_and_retry(provider, repo, fired):
+    label = f"ready-{uuid.uuid4().hex[:6]}"
+    wanted = provider.create_issue(repo, "Crash", body="it crashes", labels=[label, "bug"])
+    provider.create_issue(repo, "Held", labels=[label, "needs human"])
+    trigger = {"repo": repo, "poll": 0, "labels": [label], "exclude_labels": ["needs human"], "reconcile": True}
+
+    fabrikant.Scheduler()._check_issue("p", "l", {}, trigger)
+
+    assert [t for t, _ in fired] == [f"on_issue:#{wanted.number}"]
+    assert fired[0][1] == {
+        "issue_number": wanted.number,
+        "issue_title": "Crash",
+        "issue_body": "it crashes",
+        "issue_commit_type": "fix",
+    }
+    key = f"issue:{repo}#{wanted.number}"
+    assert retry_chains._attempt_vars(key) == (fired[0][1], False)
+    provider.edit_issue(repo, wanted.number, state="closed")
+    assert retry_chains._attempt_vars(key) == (None, False)
+    assert retry_chains._attempt_vars(f"issue:{repo}#999999") == (None, False)
+
+
+def test_issue_comments_and_labels(provider, repo):
+    issue = provider.create_issue(repo, "Talk", labels=["a"])
+    provider.create_comment(repo, issue.number, "hello")
+    provider.add_labels(repo, issue.number, ["b"])
+    provider.remove_label(repo, issue.number, "a")
+
+    assert [c.body for c in provider.list_comments(repo, issue.number) if c.body == "hello"] == ["hello"]
+    assert provider.get_issue(repo, issue.number).labels == ["b"]
+
+
+def test_merge_request_trigger_skips_forks(instance, provider, project, repo, fired):
+    label = f"review-{uuid.uuid4().hex[:6]}"
+    instance.commit(project["id"], "own")
+    own = provider.create_pr(repo, title="Own", head="own", base="main", body="mine")
+    group = f"outside-{uuid.uuid4().hex[:6]}"
+    instance.call("POST", "/groups", {"name": group, "path": group})
+    fork = instance.call("POST", f"/projects/{project['id']}/fork", {"namespace_path": group})
+    _eventually(lambda: instance.call("GET", f"/projects/{fork['id']}")["import_status"] == "finished")
+    instance.commit(fork["id"], "forked")
+    foreign = instance.call(
+        "POST",
+        f"/projects/{fork['id']}/merge_requests",
+        {"source_branch": "forked", "target_branch": "main", "target_project_id": project["id"], "title": "Foreign"},
+    )
+    for number in (own.number, foreign["iid"]):
+        # `add_labels` addresses issues; merge requests are labelled over the API.
+        instance.call("PUT", f"/projects/{project['id']}/merge_requests/{number}", {"labels": label})
+    trigger = {"repo": repo, "poll": 0, "labels": [label], "reconcile": "head"}
+
+    fabrikant.Scheduler()._check_pr("p", "l", {}, trigger)
+    skipping = [v["pr_number"] for _, v in fired]
+    fired.clear()
+    fabrikant.Scheduler()._check_pr("p", "l", {}, trigger | {"forks": True})
+
+    assert skipping == [own.number]
+    assert sorted(v["pr_number"] for _, v in fired) == sorted([own.number, foreign["iid"]])
+    values = next(v for _, v in fired if v["pr_number"] == own.number)
+    assert (values["pr_title"], values["pr_body"], values["pr_head_ref"]) == ("Own", "mine", "own")
+    assert len(values["pr_head_sha"]) == 40 and values["pr_url"] and values["pr_updated_at"]
+    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
+    assert retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}") == (None, False)  # retries skip forks too
+
+
+def test_merge_request_lifecycle(instance, provider, project, repo):
+    """What `pr`, `pr_review` and `pr_merge` need from the host."""
+    instance.commit(project["id"], "feature")
+    created = provider.create_pr(repo, title="Feature", head="feature", base="main", body="")
+
+    assert [pr.number for pr in provider.list_prs(repo, state="open", head="feature")] == [created.number]
+    assert "feature.txt" in _eventually(lambda: provider.pr_diff(repo, created.number))
+    assert [f.path for f in provider.pr_files(repo, created.number)] == ["feature.txt"]
+    assert provider.compare(repo, "main", "feature").ahead_by == 1
+    provider.post_review(repo, created.number, event="REQUEST_CHANGES", body="please fix")
+    provider.post_review(repo, created.number, event="APPROVE", body="fine")
+
+    _eventually(
+        lambda: (
+            instance.call("GET", f"/projects/{project['id']}/merge_requests/{created.number}")["detailed_merge_status"]
+            == "mergeable"
+        )
+    )
+    provider.merge_pr(repo, created.number)
+
+    merged = _eventually(lambda: (pr := provider.get_pr(repo, created.number)).state == "merged" and pr)
+    assert merged.state == "merged"

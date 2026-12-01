@@ -15,7 +15,10 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "fabrikant-ci.yml"
 
 def _steps(wf: dict[str, Any]) -> Iterator[dict[str, Any]]:
     for job in wf["jobs"].values():
-        yield from job["steps"]
+        if called := job.get("uses"):  # reusable workflow of this repository: its steps are CI steps too
+            yield from _steps(yaml.safe_load((REPO_ROOT / called).read_text()))
+        else:
+            yield from job["steps"]
 
 
 def _load() -> dict[str, Any]:

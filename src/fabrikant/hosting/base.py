@@ -198,6 +198,9 @@ class Provider(ABC):
         return True
 
     # -- repo / urls ---------------------------------------------------------
+    # True where issue listings say how many blockers an issue has (GitHub): no summary then means none.
+    sends_dependency_summary: bool = False
+
     @abstractmethod
     def parse_repo(self, ref: str) -> RepoRef:
         """Parse ``ref`` (``owner/name`` or a URL) into a :class:`RepoRef`."""

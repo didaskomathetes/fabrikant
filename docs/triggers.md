@@ -16,7 +16,8 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   `priority_labels` (ADR 0021, e.g. `[p0, p1, p2, p3]`): issues with a higher priority label first, unlabeled
   last. `skip_blocked: true` (ADR 0031, only with `reconcile`): issues with unresolved GitHub "blocked by"
   dependencies don't start, but on the first poll after the last blocker was closed as `completed`
-  (`duplicate`/`not_planned` keep blocking). `exclude_labels` (also on **on_pr**, ADR 0059, e.g.
+  (`duplicate`/`not_planned` keep blocking). GitHub only: GitLab has no issue dependencies, so there the poll
+  fails and starts nothing. `exclude_labels` (also on **on_pr**, ADR 0059, e.g.
   `[needs human]`): items with one of these labels do not start; once the label is removed they fire again
 - **on_pr** — polls GitHub PRs (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
   seconds, `states: [open|closed]` (default `[open]`)), starts the loop for new/updated PRs (updated_at change)
