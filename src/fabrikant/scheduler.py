@@ -22,6 +22,7 @@ from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
 from .steps import _notify
+from .steps.notify import alert_summary
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -756,4 +757,4 @@ class Scheduler(threading.Thread):
             chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
             sent = _notify(spec, r, retry_state=chain_info.get("state"))
             if sent:
-                print(f"[fabrikant] Alerts gesendet: {sent}")
+                print(f"[fabrikant] {alert_summary(sent)}")

@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from fabrikant import config, gitops, retry_chains, runs, scheduler
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
+from fabrikant.steps.notify import ChannelResult, alert_summary
 
 # The run store matters here: every test runs on each backend (see conftest).
 pytestmark = pytest.mark.run_stores
@@ -698,6 +699,17 @@ def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, m
     rec = stored_run("r1", "p")
     assert rec["status"] == "error"
     assert metrics.FABRIKANT_REAPED_RUNS_TOTAL.value(reason="stale") == before + 1
+
+
+def test_stale_runs_log_reports_delivered_and_failed_channels(runs_dir, projects_dir, monkeypatch, capsys):
+    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started})
+    results = [ChannelResult("slack:200", ok=True), ChannelResult("dd:500", ok=False)]
+    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: results)
+
+    _FakeSched()._check_stale_runs()
+
+    assert f"[fabrikant] {alert_summary(results)}\n" in capsys.readouterr().out
 
 
 def test_stale_runs_ignores_fresh(runs_dir, monkeypatch):

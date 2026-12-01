@@ -83,6 +83,8 @@ All notable changes to fabrikant are documented here. The format follows
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
+- The run log, the server log and `alert test` (CLI and chat) reported alerts as sent when delivery failed. Delivered
+  and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
 
