@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- HTTP API: `GET /api/projects/<name>/spec.yaml` no longer accepts a `<name>` containing `/`. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
+
 ## [0.2.1] - 2026-11-30
 
 ### Security

@@ -536,7 +536,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         elif path.startswith("/api/projects/") and path.endswith("/spec.yaml"):
             name = path[len("/api/projects/") : -len("/spec.yaml")]
             p = spec_path(name)
-            if p.is_file():
+            # A name with "/" could point outside the projects directory.
+            if "/" not in name and p.is_file():
                 body = p.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/yaml; charset=utf-8")
