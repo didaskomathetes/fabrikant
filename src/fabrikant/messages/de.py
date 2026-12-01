@@ -92,6 +92,8 @@ MESSAGES: dict[str, str] = {
     "review_worktree.discarded": "  ⚠ Die Review-Session hat Dateien geändert; verworfen: {paths}",
     "review_worktree.head_restored": "  ⚠ Die Review-Session hat HEAD verschoben; wiederhergestellt",
     "review_worktree.left_in_place": "  ⚠ Die Review-Session hat Dateien in einem nicht von fabrikant angelegten Checkout geändert; belassen: {paths}",
+    "scheduler.fork_pr_skipped": "[fabrikant] PR {repo}#{num} stammt aus einem Fork: übersprungen (mit `forks: true` am Trigger einbeziehen)",
+    "specs.loop_trigger_forks_only": "Loop {lname} Trigger {i}: forks nur für on_pr, true oder false (ist {forks!r})",
     "templates.project_name_invalid": "Projektname muss [A-Za-z0-9_-]+ sein (ist: {name})",
     "templates.file_exists_use_force": "{path} existiert bereits — zum Überschreiben --force nutzen",
     "templates.list_required": "    erforderlich: {items}",

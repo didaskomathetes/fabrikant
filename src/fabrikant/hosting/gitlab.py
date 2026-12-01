@@ -63,6 +63,7 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+_STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
@@ -133,11 +134,13 @@ def _issue_from(raw: dict) -> Issue:
 
 
 def _pr_from(raw: dict) -> PullRequest:
+    source, target = raw.get("source_project_id"), raw.get("target_project_id")
+    state = str(raw.get("state", ""))
     return PullRequest(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(state, state),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         head_ref=str(raw.get("source_branch", "")),
@@ -145,6 +148,8 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(raw.get("target_branch", "")),
         mergeable=None,
         raw=raw,
+        from_fork=source is None or source != target,
+        updated_at=str(raw.get("updated_at") or ""),
     )
 
 
