@@ -55,10 +55,12 @@ from .. import sandbox
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
+from ..execution.port import ExecutionRequest
+from ..execution.registry import runtime_for
+from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
 from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
-from ..procs import run_group
 from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths
@@ -97,10 +99,13 @@ def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, s
 
 
 def _execute(cmd: str, workdir: str, env: dict[str, str], timeout: int, sandboxed: bool, helpers: list[str]):
-    """Execute the command on the selected host, propagating sandbox errors and timeouts."""
+    """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
+    (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors and timeouts propagate."""
+    session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        return sandbox.run_shell(f"shell-{uuid.uuid4().hex[:12]}", cmd, workdir, env, timeout, tuple(helpers))
-    return run_group(["sh", "-c", cmd], cwd=workdir, env=env, timeout=timeout)
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
+    request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
+    return run_execution(runtime_for(isolated=False), request, timeout)
 
 
 def _step_shell(ctx: dict, step: dict, emit) -> dict:

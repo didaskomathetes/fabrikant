@@ -14,6 +14,8 @@ Module layout:
   runs      run records (runs/<project>/<id>.json)
   runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)
   backends/ agent backends (opencode)
+  sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering
+  execution/ sandbox runtime port + registry (where isolated executions run: docker, …)
   steps/    step implementations (shell, git, pr, agent, http, llm, notify)
   engine    run_loop, step dispatch, worker pool
   scheduler cron + on_file + on_issue + on_pr
