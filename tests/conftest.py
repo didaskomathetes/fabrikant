@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import os
+import shutil
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -30,6 +31,7 @@ AMBIENT_ENV_VARS = (
     *agentenv.COPILOT_AUTH_VARS,
     agentenv.EXTRA_ALLOWLIST_VAR,
     "FABRIKANT_SANDBOX",
+    "FABRIKANT_SANDBOX_RUNTIME",
     "FABRIKANT_REVIEWER_LOGIN",
 )
 
@@ -49,6 +51,62 @@ def path_without(programs: tuple[str, ...]) -> str:
 
 
 SANDBOX_IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
+# Kubernetes sandbox runtime tests (marker ``k8s``): a throwaway namespace and the stub image in the cluster.
+K8S_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_NAMESPACE"
+K8S_IMAGE_ENV = "FABRIKANT_TEST_K8S_IMAGE"
+K8S_CONTEXT_ENV = "FABRIKANT_TEST_K8S_CONTEXT"
+# Set in the kind CI job: a missing cluster or setting fails the Kubernetes tests instead of skipping them.
+K8S_REQUIRED_ENV = "FABRIKANT_TEST_K8S_REQUIRED"
+# Network isolation (the step namespace chart deploy/helm/fabrikant-steps installed in the namespace): the proxy as
+# http://<cluster IP>:<port> and an image with python3 for the gate. Without them the tests run with isolation off;
+# with K8S_REQUIRED_ENV they are required.
+K8S_PROXY_URL_ENV = "FABRIKANT_TEST_K8S_PROXY_URL"
+K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
+# Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
+# skipping them.
+HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
+
+
+@pytest.fixture
+def needs_helm():
+    """The ``helm`` binary, or a skip (locally) / failure (``HELM_REQUIRED_ENV``) when it is missing."""
+    if shutil.which("helm") is None:
+        if os.environ.get(HELM_REQUIRED_ENV):
+            pytest.fail(f"helm is required here ({HELM_REQUIRED_ENV}) but not installed")
+        pytest.skip("helm not installed")
+
+
+def use_kubernetes_runtime(monkeypatch) -> None:
+    """Point the sandbox at the Kubernetes runtime from the ``FABRIKANT_TEST_K8S_*`` variables.
+
+    Without them the test is skipped, or fails when ``K8S_REQUIRED_ENV`` is set (ADR 0075 decision 12.1)."""
+    namespace, image = os.environ.get(K8S_NAMESPACE_ENV), os.environ.get(K8S_IMAGE_ENV)
+    problem = None
+    try:
+        import kubernetes  # noqa: F401
+    except ImportError:
+        problem = "the kubernetes library is not installed (extra fabrikant[k8s])"
+    if not namespace or not image:
+        problem = f"{K8S_NAMESPACE_ENV} and {K8S_IMAGE_ENV} are not set"
+    proxy_url, gate_image = os.environ.get(K8S_PROXY_URL_ENV, ""), os.environ.get(K8S_GATE_IMAGE_ENV, "")
+    if os.environ.get(K8S_REQUIRED_ENV) and not (proxy_url and gate_image):
+        problem = problem or f"{K8S_PROXY_URL_ENV} and {K8S_GATE_IMAGE_ENV} are not set (network isolation)"
+    if problem:
+        if os.environ.get(K8S_REQUIRED_ENV):
+            pytest.fail(f"Kubernetes tests are required here: {problem}")
+        pytest.skip(problem)
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
+    monkeypatch.setenv("FABRIKANT_K8S_NAMESPACE", namespace)
+    monkeypatch.setenv("FABRIKANT_K8S_CONTEXT", os.environ.get(K8S_CONTEXT_ENV, ""))
+    monkeypatch.setenv("FABRIKANT_K8S_INSTALLATION", "test")
+    monkeypatch.setenv("FABRIKANT_K8S_PULL_POLICY", "IfNotPresent")
+    monkeypatch.setenv("FABRIKANT_K8S_STARTUP_TIMEOUT", "120")
+    isolated = bool(proxy_url and gate_image)
+    monkeypatch.setenv("FABRIKANT_K8S_NETWORK_ISOLATION", "required" if isolated else "off")
+    monkeypatch.setenv("FABRIKANT_K8S_PROXY_URL", proxy_url if isolated else "")
+    monkeypatch.setenv("FABRIKANT_K8S_GATE_IMAGE", gate_image if isolated else "")
 
 
 # Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
@@ -205,13 +263,18 @@ def _default_message_language(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "de")
 
 
-@pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
+@pytest.fixture(
+    params=["host", pytest.param("docker", marks=pytest.mark.docker), pytest.param("kubernetes", marks=pytest.mark.k8s)]
+)
 def agent_runtime(request, monkeypatch) -> str:
-    """Where the stand-in agent CLIs run: as host processes (``host``) or in a real agent container
-    (``docker``). The latter needs the image::
+    """Where the stand-in agent CLIs run: as host processes (``host``), in a real agent container
+    (``docker``) or in a pod (``kubernetes``). Docker needs the image::
 
         docker build -t fabrikant-sandbox-stub tests/sandbox_stub
         FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+
+    Kubernetes needs a namespace and the image in the cluster (see :func:`use_kubernetes_runtime`) and
+    runs with ``-m k8s``.
 
     Only the host gets the stand-ins on its PATH; an isolated runtime finds them in its image alone.
     """
@@ -220,6 +283,9 @@ def agent_runtime(request, monkeypatch) -> str:
         return "host"
     # An isolated CLI comes from the image: the server's PATH must not need it, so the host has none of them.
     monkeypatch.setenv("PATH", path_without(STUB_CLIS))
+    if request.param == "kubernetes":
+        use_kubernetes_runtime(monkeypatch)
+        return "kubernetes"
     image = os.environ.get(SANDBOX_IMAGE_ENV)
     if not image:
         pytest.skip(f"{SANDBOX_IMAGE_ENV} is not set (see the agent_runtime fixture)")

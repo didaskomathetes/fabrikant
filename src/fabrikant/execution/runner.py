@@ -10,7 +10,7 @@ from __future__ import annotations
 import subprocess
 
 from ..i18n import t
-from .port import ExecutionRequest, SandboxRuntime
+from .port import EX_UNAVAILABLE, ExecutionRequest, SandboxRuntime
 
 
 def run(
@@ -24,9 +24,10 @@ def run(
 
     Raises:
         subprocess.TimeoutExpired: the command ran longer than ``timeout``; the execution is discarded.
+        SandboxUnavailable: no result came back because the runtime could not be reached.
         SandboxError: no result came back, or it was rejected."""
     from ..procs import run_group  # local: procs registers atexit hooks
-    from ..sandbox import SandboxError
+    from ..sandbox import SandboxError, SandboxUnavailable
 
     execution = runtime.start(request)
     try:
@@ -35,5 +36,7 @@ def run(
         execution.discard()
         raise
     if not execution.finish():
+        if proc.returncode == EX_UNAVAILABLE:
+            raise SandboxUnavailable(t("sandbox.runtime_unavailable", code=proc.returncode))
         raise SandboxError(t("sandbox.shell_result_missing", code=proc.returncode))
     return proc

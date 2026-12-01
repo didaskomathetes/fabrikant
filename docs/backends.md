@@ -205,6 +205,27 @@ Can be enabled individually; see the ADRs.
   The runtime also answers where an agent CLI has to exist: without the sandbox on the server's `PATH` (checked
   before the session starts); with it in the sandbox image only, never on the server. A CLI missing from the image
   fails the session with exit 127 as `environment`, naming the CLI and `FABRIKANT_SANDBOX_IMAGE`.
+- **Kubernetes runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1):** each
+  execution runs in its own pod in `FABRIKANT_K8S_NAMESPACE`, with the same git exchange and result checks as Docker.
+  The pod meets the `restricted` Pod Security Standard and has no ServiceAccount token. The server streams the bundle,
+  stdin and helper files in over the Kubernetes API, runs the command over an exec stream whose stdout and stderr it
+  forwards while the command runs, and copies the result bundle back (sizes bounded while reading). The environment
+  travels over the exec stream into a memory-backed volume and is deleted before the command starts: no credential
+  in the argv, the pod spec, a Secret or on a disk. A pod that does not start within `FABRIKANT_K8S_STARTUP_TIMEOUT`
+  fails the step (class `environment`) independently of the step timeout; an unreachable Kubernetes API fails it as
+  `transient`. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
+  namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
+  never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
+  `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
+  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
+  Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
+  64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
+  step namespace chart [`deploy/helm/fabrikant-steps`](../deploy/helm/fabrikant-steps/README.md) (egress proxy,
+  default-deny NetworkPolicies, the executor Role) and set `FABRIKANT_K8S_PROXY_URL` and `FABRIKANT_K8S_GATE_IMAGE`.
+  Every pod then starts with an isolation gate that fails it, before any untrusted code runs, unless the Kubernetes
+  API, cloud metadata, the internet and DNS are unreachable and the proxy is reachable. Only for clusters whose
+  network plugin does not enforce NetworkPolicies: `FABRIKANT_K8S_NETWORK_ISOLATION=off` (the server warns at start).
 
 ## opencode setup and behavior
 

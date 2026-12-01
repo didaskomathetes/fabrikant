@@ -26,6 +26,26 @@ All notable changes to fabrikant are documented here. The format follows
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
+- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
+  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
+  output is forwarded while the command runs (frame by frame, bounded while reading), and credentials travel into a
+  memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
+  the runtime setting is an error, never a silent fallback to the host.
+  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
+- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
+  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
+  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
+  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
+  the `kind` CI job tests it (#115, #140).
+- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
+- A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
+  Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
+  Docker sandbox.
+- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
+  uninstall; the server waits for it, bounded by `postgresql.waitTimeoutSeconds`) or an external database from a
+  Secret with certificate verification; the server's ServiceAccount and the settings of the Kubernetes sandbox runtime
+  (`sandbox.kubernetes.*`, step namespace from `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in
+  #174, #115).
 
 ### Changed
 

@@ -507,9 +507,45 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
         _X,
-        "Where sandboxed executions run (`docker`); another runtime needs `FABRIKANT_SANDBOX=1`",
+        "Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`)",
         "`docker`",
     ),
+    EnvVar("FABRIKANT_K8S_NAMESPACE", _X, "Kubernetes runtime: namespace of the execution pods (required)"),
+    EnvVar(
+        "FABRIKANT_K8S_CONTEXT", _X, "Kubernetes runtime: kubeconfig context", "in-cluster, else the current context"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_PROXY_URL", _X, "Kubernetes runtime: egress proxy `http://host:port` (required with isolation)"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_NETWORK_ISOLATION",
+        _X,
+        "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
+        "`required`",
+    ),
+    EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
+    EnvVar(
+        "FABRIKANT_NETCHECK_PROXY",
+        _X,
+        "Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec",
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_STARTUP_TIMEOUT", _X, "Kubernetes runtime: seconds until an execution pod must run", "`300`"),
+    EnvVar("FABRIKANT_K8S_MAX_SECONDS", _X, "Kubernetes runtime: upper bound of a pod's lifetime", "`21600`"),
+    EnvVar(
+        "FABRIKANT_K8S_INSTALLATION",
+        _X,
+        "Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required)",
+    ),
+    EnvVar(
+        "FABRIKANT_EXECUTION_ENV_<NAME>",
+        _X,
+        "Kubernetes runtime: the execution environment in the client process, kept apart from its own settings",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
     EnvVar("FABRIKANT_SANDBOX_CPUS", _X, "CPU limit per container", "`2`"),

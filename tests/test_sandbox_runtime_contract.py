@@ -27,11 +27,13 @@ from fabrikant import procs, sandbox
 from fabrikant.backends import OneShotCliBackend
 from fabrikant.execution import ExecutionRequest, SandboxRuntime, create_runtime, runtime_for
 from fabrikant.execution import registry as runtime_registry
+from fabrikant.execution.port import EX_UNAVAILABLE
 from fabrikant.execution.runner import run
 from fabrikant.runmodel import FailureKind
 
 _POLL_DEADLINE_S = 120.0
 _SLEEP_LONG = "sleep 600"
+_STOP_SETTLE_S = 20.0  # the Kubernetes runtime's stop looks again after a few seconds
 
 
 @pytest.fixture(params=target_params())
@@ -85,9 +87,13 @@ def _no_exchange_left(repo: Path) -> bool:
 
 
 def _assert_stopped(target: Target, session_id: str) -> None:
+    """Nothing of the execution is left once its stop has settled (a stop may look again for a late pod)."""
     if target.name == HOST_EXCHANGE_RUNTIME:
         assert session_id in HostExchangeRuntime.stopped
-    assert target.leftovers(session_id) == []
+    deadline = time.monotonic() + _STOP_SETTLE_S
+    while (left := target.leftovers(session_id)) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert left == []
     _runtime(target).stop(session_id)  # idempotent
 
 
@@ -126,6 +132,12 @@ def test_env_values_reach_the_command_but_not_the_argv(target, repo):
         execution.discard()
     p = _run(target, "contract-env", 'printf %s "$CONTRACT_TOKEN"', repo, env={"CONTRACT_TOKEN": secret})
     assert p.stdout == secret
+
+
+def test_env_values_keep_quotes_newlines_and_unicode(target, repo):
+    value = "a 'single' \"double\" $(not run) `nor this` \\ back\nsecond line\tünïcödé €"
+    p = _run(target, "contract-env-values", 'printf %s "$CONTRACT_VALUE"', repo, env={"CONTRACT_VALUE": value})
+    assert p.stdout == value
 
 
 def test_subdirectory_and_helper_file(target, repo, tmp_path):
@@ -310,6 +322,13 @@ def isolated(target) -> Target:
 def test_missing_result_is_a_sandbox_error_not_an_outcome(isolated, repo):
     with pytest.raises(sandbox.SandboxError):
         sandbox.run_shell("contract-noresult", "rm -rf .git; exit 1", str(repo), {}, timeout=isolated.startup_s + 60)
+    assert _no_exchange_left(repo)
+
+
+def test_no_result_with_the_unavailable_code_is_transient(isolated, repo):
+    """Exit EX_UNAVAILABLE without a result: the runtime could not be reached, a retry may succeed."""
+    with pytest.raises(sandbox.SandboxUnavailable):
+        _run(isolated, "contract-unavailable", f"rm -rf .git; exit {EX_UNAVAILABLE}", repo)
     assert _no_exchange_left(repo)
 
 

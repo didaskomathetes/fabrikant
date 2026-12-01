@@ -1,0 +1,27 @@
+fabrikant {{ .Chart.AppVersion }} is deployed as {{ include "fabrikant.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+{{ if .Values.ingress.enabled -}}
+URL: https://{{ .Values.ingress.host }}/ (needs TLS at the ingress)
+{{- else -}}
+Reach it with: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fabrikant.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+{{- end }}
+{{ if eq .Values.auth.mode "local" }}
+Create the first admin (the password is read from stdin, at least 8 characters):
+
+  kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ include "fabrikant.fullname" . }} -- \
+    fabrikant user add admin admin --password-stdin < password-file
+{{ end }}
+{{- if .Values.postgresql.enabled }}
+Database: PostgreSQL {{ include "fabrikant.postgresqlName" . }} (one instance, no backups). Its Secret and volume are
+kept on `helm uninstall`; delete them yourself to drop the data.
+{{- else }}
+Database: the external PostgreSQL from Secret {{ .Values.database.existingSecret }} (certificate verified).
+{{- end }}
+{{ if .Values.sandbox.kubernetes.enabled }}
+Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step
+namespace chart there and bind this server's account:
+  --set 'executor.serviceAccounts[0].name={{ include "fabrikant.serviceAccountName" . }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
+Other shell steps and checks still run inside the server pod.
+{{- else }}
+WARNING: runs execute inside the server pod, without the Docker sandbox. Run trusted loops only.
+{{- end }}
