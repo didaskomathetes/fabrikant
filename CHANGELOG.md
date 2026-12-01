@@ -79,6 +79,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
+  request for its branch again instead of failing to create a second one.
 - GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
   GitHub. `skip_blocked` starts nothing there, since GitLab has no issue dependencies. Merge request diffs name
   their files. Listing open issues and comparing branches work: the first was rejected by GitLab, the second always

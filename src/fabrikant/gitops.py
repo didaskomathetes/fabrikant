@@ -27,6 +27,7 @@ from . import config, httpsafe, netretry
 from .failures import GitError, SetupError
 from .filelock import locked
 from .i18n import t
+from .safepath import path_below
 from .secrets import _redact
 
 # Dual identity (ADR 0010): "dev" = builder app (creates/merges PRs),
@@ -251,10 +252,10 @@ def run_worktree_path(project: str, run_id: str) -> Path:
     legacy folder (e.g. after a crashed `worktree add`) must not
     shadow the new root, otherwise `ensure_worktree` would continue in an empty directory."""
     for root in worktree_roots()[1:]:
-        legacy = root / project / run_id
+        legacy = path_below(root, project, run_id)
         if (legacy / ".git").exists():
             return legacy
-    return config.WORKTREES_DIR / project / run_id
+    return path_below(config.WORKTREES_DIR, project, run_id)
 
 
 def ensure_worktree(spec: dict, run_id: str) -> Path:

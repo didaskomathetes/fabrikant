@@ -10,7 +10,7 @@ this beforehand via the compare API and then ends the run successfully (`done`)
 instead of with an error — subsequent steps (review, merge) would have no PR.
 
 Labels: `POST /pulls` has no labels parameter (GitHub silently
-ignores it) — they are set afterwards via the issues endpoint, also
+ignores it) — they are set afterwards on the pull/merge request, also
 for reused PRs (additive, idempotent; heals PRs without labels).
 
 The step talks to the hosting provider (ADR 0062), not the GitHub API directly:
@@ -59,7 +59,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     existing = _find_open_pr(provider, repo_cfg, head_branch)
     if existing is not None:
         _export_pr(ctx, existing)
-        provider.add_labels(repo_cfg, existing.number, labels)
+        provider.add_pr_labels(repo_cfg, existing.number, labels)
         return {
             "ok": True,
             "summary": t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch),
@@ -74,7 +74,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     body = _substitute(step.get("body", t("steps.pr.created_by_fabrikant_loop_trigger")), ctx)
     pr = provider.create_pr(repo_cfg, title=title, head=head_branch, base=base_branch, body=body)
     _export_pr(ctx, pr)
-    provider.add_labels(repo_cfg, pr.number, labels)
+    provider.add_pr_labels(repo_cfg, pr.number, labels)
     return {"ok": True, "summary": f"PR #{pr.number} {pr.url}"}
 
 
