@@ -302,6 +302,8 @@ def test_review_pr_escalation_check_then_escalation_step(instance, provider, pro
     monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
     created = _new_merge_request(instance, provider, project, repo, "stalled")
     head = provider.get_pr(repo, created.number).head_sha
+    # GitLab lists the merge request's commits once it has computed its diff
+    assert [c.sha for c in _eventually(lambda: provider.pr_commits(repo, created.number))] == [head]
     for _ in range(2):  # two rounds of changes requested, no commit in between
         provider.create_pr_comment(
             repo, created.number, f"Fix it\n<!-- fabrikant-review verdict=changes_requested sha={head} -->"
