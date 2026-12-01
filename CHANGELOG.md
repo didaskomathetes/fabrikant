@@ -6,6 +6,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-02
+
+### Security
+
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
 ## [0.2.2] - 2026-12-01
 
 ### Security
