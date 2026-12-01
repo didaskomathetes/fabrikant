@@ -88,6 +88,14 @@ def get_provider(repo: str | None = None, spec: dict | None = None, role: str = 
     return as_provider(get_factory(kind)(repo, spec, role))  # unknown explicit name -> HostingConfigError
 
 
+def provider_for_remote(remote: str, spec: dict | None = None) -> Provider:
+    """The project's provider for a git remote: its kind from ``hosting:`` or the remote's host, its host from the
+    configuration alone (``repo`` is not passed), so that credentials go only to a host the project names."""
+    spec = spec if spec is not None else current_spec()
+    kind = str(spec.get(HOSTING_KEY) or "").strip().lower() or _infer_kind(remote, spec)
+    return as_provider(get_factory(kind)(None, spec, "dev"))
+
+
 def subprocess_env(spec: dict | None = None) -> dict[str, str]:
     """The spec's provider selection (``hosting``, ``gitlab_host``, ``gitlab_base_url``) as environment variables.
 

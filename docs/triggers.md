@@ -21,7 +21,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   `[needs human]`): items with one of these labels do not start; once the label is removed they fire again
 - **on_pr** — polls GitHub PRs (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
   seconds, `states: [open|closed]` (default `[open]`)), starts the loop for new/updated PRs (updated_at change)
-  and on state changes (e.g. open→closed if `closed` is in `states`). Dedup: a PR fires only on change — polling
+  and on state changes (e.g. open→closed if `closed` is in `states`; `closed` includes merged pull requests, on GitLab too). Dedup: a PR fires only on change — polling
   the same PR again doesn't trigger a second run. Variables: `{pr_number}`, `{pr_title}`, `{pr_head_ref}`,
   `{pr_body}`. `reconcile: true` (ADR 0011): also fires for existing PRs, but only if no previous `on_pr` run
   exists (status irrelevant; restart-proof; reconciling controller). `reconcile: head` (ADR 0023): like `true`,

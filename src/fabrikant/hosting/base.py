@@ -294,6 +294,28 @@ class Provider(ABC):
         """Comments of a pull/merge request, oldest first."""
         return self.list_comments(ref, number, page=page, per_page=per_page)
 
+    def edit_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        state_reason: str | None = None,
+        duplicate_issue_id: int | None = None,
+    ) -> None:
+        """Edit a pull/merge request (title, body, ``open``/``closed``); arguments as :meth:`edit_issue`."""
+        self.edit_issue(
+            ref,
+            number,
+            title=title,
+            body=body,
+            state=state,
+            state_reason=state_reason,
+            duplicate_issue_id=duplicate_issue_id,
+        )
+
     def pr_commits(self, ref: str, number: int) -> list[Commit]:
         """All commits of a pull/merge request, oldest first. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: pr_commits")
@@ -395,6 +417,14 @@ class Provider(ABC):
         If ``branch`` does not exist and ``start_branch`` is given, the new branch is
         created based on ``start_branch``; without it a new (orphan) branch results.
         """
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """HTTP headers that authenticate ``git fetch``/``git push`` against ``remote`` (an origin URL) on this host.
+
+        Empty (the default): git uses its own credential setup. An adapter returns headers only for remotes on the
+        host it is configured for, never for an arbitrary remote."""
+        return {}
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:

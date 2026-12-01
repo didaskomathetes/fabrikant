@@ -150,6 +150,13 @@ Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB
 identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
 credentials.
 
+Git over HTTP on GitLab: `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees)
+authenticate with the GitLab token when `origin` is an `http(s)` URL on the configured GitLab host: the spec's
+`gitlab_base_url` or `gitlab_host`, else `FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an
+HTTP header through git's environment configuration, not in the remote URL. Other hosts, SSH remotes and remotes
+with their own credentials use git's own setup. A personal access token with the `api` scope covers git; a
+project or group access token also needs `write_repository`.
+
 ## Minimal spec
 
 ```yaml

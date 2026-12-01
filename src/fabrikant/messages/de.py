@@ -684,6 +684,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.pr_merge_merge_rejected_http": "pr_merge: Merge abgelehnt (HTTP {v1}) — z. B. fehlende Approval, fehlende Checks oder Konflikt: {detail}",
     "steps.pr_merge.pr_merge_after_update_branch": "pr_merge: PR #{pr_number} meldet nach update-branch nicht innerhalb {v2}s einen neuen, mergebaren Head",
     "steps.pr_merge.not_mergeable_after_update_branch": "nach update-branch nicht mergebar",
+    "steps.pr_merge.no_update_branch": " (der Host kennt kein update-branch: ohne gemergt)",
     "steps.pr_review.pr_review_pr_number_cannot": "pr_review: PR-Number nicht auflösbar (pr: {raw!r}, branch: {branch!r})",
     "steps.pr_review.no_findings": "- (ohne Findings)",
     "steps.pr_review.no_valid_json_verdict_attempt": "  ⚠ kein gültiges JSON-Verdict (Versuch {v1}/{v2}) — Retry",

@@ -197,3 +197,31 @@ def test_update_branch_other_http_error_classified(monkeypatch):
     _patch_update(monkeypatch, pr_seq=[_pr(OLD)], update_exc=err)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and "HTTP 403" in res["summary"]
+
+
+def test_update_branch_unsupported_merges_without_it(monkeypatch):
+    """GitLab has no update-branch: the step merges as is and says so."""
+    from fabrikant.hosting import CompareResult, HostingNotSupported, PullRequest
+
+    merged: list[int] = []
+
+    class _Host:
+        def get_pr(self, repo, number):
+            return PullRequest(number, "t", "", "open", [], "https://gl/mr/4", "f", "abc", "main")
+
+        def compare(self, repo, base, head):
+            return CompareResult(ahead_by=1, behind_by=2)
+
+        def update_branch(self, repo, number, *, expected_head_sha=None):
+            raise HostingNotSupported("gitlab: update_branch")
+
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            merged.append(number)
+            return self.get_pr(repo, number)
+
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: _Host())
+
+    res = pr_merge._step_pr_merge({"pr_number": "4"}, STEP)
+
+    assert res["ok"] is True and merged == [4]
+    assert "update-branch" in res["summary"]

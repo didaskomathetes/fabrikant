@@ -1004,6 +1004,60 @@ def test_gitlab_merge_does_not_wait_forever(monkeypatch):
     assert calls.count("GET") < 10
 
 
+def test_gitlab_closed_merge_requests_include_the_merged_ones(monkeypatch):
+    """GitHub's `closed` covers merged pull requests; GitLab lists them under their own state."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    states: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        state = path.split("state=", 1)[1].split("&", 1)[0]
+        states.append(state)
+        return [{"iid": 1 if state == "closed" else 2, "state": state}]
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    prs = GitLabProvider().list_prs("o/r", state="closed")
+
+    assert states == ["closed", "merged"]
+    assert [(pr.number, pr.state) for pr in prs] == [(1, "closed"), (2, "merged")]
+
+
+def test_gitlab_edits_the_merge_request_not_the_issue(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    calls = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: calls.append((method, path, payload))
+    )
+
+    GitLabProvider().edit_pr("o/r", 7, body="b", state="closed", state_reason="completed")
+
+    assert calls == [("PUT", "/projects/o%2Fr/merge_requests/7", {"description": "b", "state_event": "close"})]
+
+
+def test_edit_pr_defaults_to_the_issue_call():
+    """GitHub numbers pull requests like issues: the default is the issue call with the same arguments."""
+    from fabrikant.hosting.github import GitHubProvider
+
+    seen = {}
+
+    class _Hub(GitHubProvider):
+        def edit_issue(self, ref, number, **changes):
+            seen.update(changes, number=number)
+
+    _Hub().edit_pr("o/r", 3, state="closed", state_reason="not_planned")
+
+    assert seen == {
+        "number": 3,
+        "title": None,
+        "body": None,
+        "state": "closed",
+        "state_reason": "not_planned",
+        "duplicate_issue_id": None,
+    }
+
+
 def test_gitlab_merge_request_commits_oldest_first_with_parents(monkeypatch):
     """GitLab lists the newest commit first and may leave out the parents; the commit itself names them."""
     from fabrikant.hosting.gitlab import GitLabProvider
