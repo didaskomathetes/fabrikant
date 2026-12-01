@@ -14,6 +14,7 @@ import urllib.parse
 from dataclasses import asdict
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -535,8 +536,10 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._proposals_get(path)
         elif path.startswith("/api/projects/") and path.endswith("/spec.yaml"):
             name = path[len("/api/projects/") : -len("/spec.yaml")]
-            p = spec_path(name)
-            if p.is_file():
+            # The path comes from the loaded project, never from the request.
+            spec = load_projects().get(name)
+            p = Path(spec["_path"]) if spec else None
+            if p and p.is_file():
                 body = p.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/yaml; charset=utf-8")
