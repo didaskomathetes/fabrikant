@@ -14,8 +14,8 @@ supported fallbacks.
 Differences from GitHub that are documented gaps (see ADR 0062):
 
 - ``update_branch`` has no GitLab equivalent → :class:`HostingNotSupported`.
-- ``post_review`` maps ``APPROVE`` to the approve endpoint and ``REQUEST_CHANGES``
-  to a note (GitLab has no "request changes" review state).
+- ``post_review`` maps ``APPROVE`` to the approve endpoint (its text follows as a note)
+  and ``REQUEST_CHANGES`` to a note (GitLab has no "request changes" review state).
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
@@ -63,6 +63,11 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+# ``detailed_merge_status`` values while GitLab still computes whether a merge request can be merged (also the
+# pending values of the older ``merge_status``, read where ``detailed_merge_status`` is missing).
+_MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approvals_syncing"})
+_MERGE_STATUS_WAIT_S = 60.0
+_MERGE_STATUS_POLL_S = 2.0
 _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
@@ -118,6 +123,11 @@ def _label_names(raw: dict) -> list[str]:
     if isinstance(labels, list):
         return [str(x) for x in labels]
     return [s.strip() for s in str(labels).split(",") if s.strip()]
+
+
+def _merge_status(raw: dict) -> str:
+    """Merge status of a merge request; ``merge_status`` where ``detailed_merge_status`` is missing (GitLab < 15.6)."""
+    return str(raw.get("detailed_merge_status") or raw.get("merge_status") or "")
 
 
 def _issue_from(raw: dict) -> Issue:
@@ -346,6 +356,27 @@ class GitLabProvider(Provider):
                 "PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", {"add_labels": ",".join(labels)}
             )
 
+    def remove_pr_label(self, ref, number, label):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        try:
+            current = _label_names(self._request("GET", path))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False  # merge request gone → label gone (idempotent)
+            raise
+        if label not in current:
+            return False
+        self._request("PUT", path, {"remove_labels": label})
+        return True
+
+    def create_pr_comment(self, ref, number, body):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        return _comment_from(self._request("POST", path, {"body": body}))
+
+    def list_pr_comments(self, ref, number, *, page=1, per_page=100):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?page={page}&per_page={per_page}"
+        return [_comment_from(it) for it in (self._request("GET", path) or [])]
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
@@ -404,9 +435,24 @@ class GitLabProvider(Provider):
         return [_pr_from(it) for it in (items or [])]
 
     def merge_pr(self, ref, number, *, method="squash", sha=None):
-        # GitLab: merge method is a branch setting, not a per-merge parameter (gap).
-        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", {})
+        # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
+        # the merge if the source branch moved on, like GitHub's ``sha``.
+        payload = {"sha": sha} if sha else {}
+        self._wait_for_merge_status(ref, number)
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)
+
+    def _wait_for_merge_status(self, ref: str, number: int) -> None:
+        """GitLab answers a merge with 405 until it has computed the merge status of a new merge request.
+
+        Waits a bounded time while it is computing; any other status (approval missing, conflict, ...) is left to
+        the merge call, whose refusal the caller reports."""
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        deadline = time.monotonic() + _MERGE_STATUS_WAIT_S
+        while _merge_status(self._request("GET", path) or {}) in _MERGE_STATUS_PENDING:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(_MERGE_STATUS_POLL_S)
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         raise HostingNotSupported("gitlab: update_branch (no equivalent API; merge the target into the source via git)")
@@ -453,10 +499,13 @@ class GitLabProvider(Provider):
         return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
     def post_review(self, ref, number, *, event, body=""):
+        mr = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        # Approve first: a refused approval (e.g. 401 for the author's own merge request) then leaves no note
+        # behind, like GitHub's review, which is posted with its text or not at all.
         if event == "APPROVE":
-            self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/approve", {})
-        else:  # REQUEST_CHANGES → a note (GitLab has no request-changes state)
-            self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/notes", {"body": body})
+            self._request("POST", f"{mr}/approve", {})
+        if body:  # an approval carries no text on GitLab: keep the review text (and its marker) as a note
+            self._request("POST", f"{mr}/notes", {"body": body})
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)

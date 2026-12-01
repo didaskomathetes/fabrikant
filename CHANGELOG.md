@@ -85,6 +85,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
+  head SHA is refused if the source branch moved on.
+- GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
+  before, a merge right after the merge request was created failed with HTTP 405. The `escalation` step reads and
+  changes the merge request (comments, labels) instead of the issue with the same number.
 - The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
   hosts use git's own credential setup.
 - GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
