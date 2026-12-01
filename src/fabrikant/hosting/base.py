@@ -77,7 +77,11 @@ class Issue:
 
 @dataclass
 class PullRequest:
-    """A normalized pull request / merge request."""
+    """A normalized pull request / merge request.
+
+    Fields added after the first release default to "unknown", never to a value that grants trust, so
+    adapters written before them keep working (ADR 0063). Read them through the properties.
+    """
 
     number: int
     title: str
@@ -90,10 +94,19 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
-    # Source branch lives in another repository. Defaults to True: a provider that cannot tell
-    # must not have outside contributions treated as its own (`on_pr` skips them).
-    from_fork: bool = True
-    updated_at: str = ""  # host timestamp of the last change (ISO 8601); `on_pr` dedup key
+    # Whether the source branch lives in another repository; None: the provider does not say.
+    from_fork: bool | None = None
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+
+    @property
+    def same_repository(self) -> bool:
+        """True only if the source branch is known to be in this repository; unknown is not trusted."""
+        return self.from_fork is False
+
+    @property
+    def change_key(self) -> str:
+        """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
+        return self.updated_at or self.head_sha
 
 
 @dataclass

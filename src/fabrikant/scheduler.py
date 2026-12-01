@@ -85,10 +85,10 @@ def _pr_trigger(num: int, head_sha: str = "") -> str:
 
 def _pr_run_trigger(num: int, head_sha: str, updated_at: str, *, per_head: bool, per_update: bool) -> str:
     """Trigger string of an on_pr run per reconcile mode: per change (`updated`), per head
-    (`head`, ADR 0023) or per PR."""
-    if per_update:
+    (`head`, ADR 0023) or per PR. `updated` without `updated_at` keys on the head."""
+    if per_update and updated_at:
         return _pr_update_trigger(num, updated_at)
-    return _pr_trigger(num, head_sha if per_head else "")
+    return _pr_trigger(num, head_sha if per_head or per_update else "")
 
 
 def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
@@ -261,12 +261,29 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
     st["blocked"] = blocked
 
 
-def _log_skipped_forks(st: dict, repo: str, numbers: list[int]) -> None:
-    """Say once per PR that the trigger ignores it because it comes from a fork."""
+def unknown_origin_message(provider: object, repo: str, num: int) -> str:
+    """Why a PR is not processed although it may not be from a fork, and what to do about it."""
+    return _t("scheduler.pr_origin_unknown", provider=type(provider).__name__, repo=repo, num=num)
+
+
+def _log_skipped_prs(st: dict, repo: str, provider: Provider, skipped: list[PullRequest]) -> None:
+    """Say once per PR why the trigger ignores it: it comes from a fork, or the provider does not say."""
     logged: set[int] = st.setdefault("forks_logged", set())
-    for num in sorted(set(numbers) - logged):
-        print(_t("scheduler.fork_pr_skipped", repo=repo, num=num))
-    logged.update(numbers)
+    for pr in sorted(skipped, key=lambda p: p.number):
+        if pr.number in logged:
+            continue
+        logged.add(pr.number)
+        if pr.from_fork is None:
+            print(unknown_origin_message(provider, repo, pr.number))
+        else:
+            print(_t("scheduler.fork_pr_skipped", repo=repo, num=pr.number))
+
+
+def _log_missing_updated_at(st: dict, provider: Provider, found: list[PullRequest]) -> None:
+    """Say once per trigger that only new commits count as a change."""
+    if not st.get("updated_at_logged") and any(not pr.updated_at for pr in found):
+        st["updated_at_logged"] = True
+        print(_t("scheduler.pr_updated_at_missing", provider=type(provider).__name__))
 
 
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
@@ -328,7 +345,7 @@ def _pr_fire_kind(
     if prev is None:
         return None  # first poll: initialize, don't fire
     old = prev.get(num)
-    if old == (state, updated_at):
+    if old == (state, updated_at or head_sha):  # PullRequest.change_key
         return None  # unchanged
     if old is None and num <= floor:
         return None  # displaced, already seen PR (watermark)
@@ -697,9 +714,10 @@ class Scheduler(threading.Thread):
         except Exception as e:
             print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
             return
+        _log_missing_updated_at(st, provider, found)
         if trig.get("forks") is not True:
-            _log_skipped_forks(st, repo, [pr.number for pr in found if pr.from_fork])
-            found = [pr for pr in found if not pr.from_fork]
+            _log_skipped_prs(st, repo, provider, [pr for pr in found if not pr.same_repository])
+            found = [pr for pr in found if pr.same_repository]
         # AND semantics: the PR must have ALL required labels — the GitHub API
         # filters only OR. Without this e.g. 'needs approval' would also hit
         # non-fabrikant PRs (ADR 0011).
@@ -707,11 +725,11 @@ class Scheduler(threading.Thread):
             found = [pr for pr in found if set(required_labels) <= set(pr.labels)]
         excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
         prs = [pr for pr in found if not excluded & set(pr.labels)]
-        # Track state + updated_at per PR: a state change (e.g. open→closed)
+        # Track state + change key per PR: a state change (e.g. open→closed)
         # is its own fire event, an update (same state, new
         # updated_at) likewise; unchanged → no fire (dedup).
 
-        cur = {pr.number: (pr.state or "open", pr.updated_at) for pr in prs}
+        cur = {pr.number: (pr.state or "open", pr.change_key) for pr in prs}
         prev = st["seen"]
         # Merge (not replace): a PR that falls out of the paginated window and
         # returns unchanged must not fire again. Retention: limited to

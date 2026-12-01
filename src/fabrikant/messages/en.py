@@ -93,6 +93,8 @@ MESSAGES: dict[str, str] = {
     "review_worktree.head_restored": "  ⚠ the review session moved HEAD; restored",
     "review_worktree.left_in_place": "  ⚠ the review session changed files in a checkout fabrikant didn't create; left in place: {paths}",
     "scheduler.fork_pr_skipped": "[fabrikant] PR {repo}#{num} comes from a fork: skipped (set `forks: true` on the trigger to include it)",
+    "scheduler.pr_origin_unknown": "[fabrikant] PR {repo}#{num} skipped: {provider} does not set PullRequest.from_fork, so it may come from a fork. Set it in the provider, or set `forks: true` on the trigger if outside contributions are acceptable",
+    "scheduler.pr_updated_at_missing": "[fabrikant] {provider} does not set PullRequest.updated_at: on_pr sees new commits as changes, but not comments, labels or edits. Set it in the provider",
     "specs.loop_trigger_forks_only": "loop {lname} trigger {i}: forks only for on_pr, true or false (is {forks!r})",
     "templates.project_name_invalid": "project name must match [A-Za-z0-9_-]+ (got: {name})",
     "templates.file_exists_use_force": "{path} already exists — use --force to overwrite",
