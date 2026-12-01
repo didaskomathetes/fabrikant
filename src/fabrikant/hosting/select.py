@@ -26,9 +26,18 @@ from contextvars import ContextVar
 
 from .base import GITHUB_HOST, Provider, repo_host
 from .compat import as_provider
+from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
 from .registry import get_factory
 
 HOSTING_KEY = "hosting"
+HOSTING_ENV = "FABRIKANT_HOSTING"
+GITLAB_BASE_URL_ENV = "FABRIKANT_GITLAB_BASE_URL"
+# Spec keys of the provider selection → the variables that hand them to subprocesses (`subprocess_env`).
+_SUBPROCESS_VARS = {
+    HOSTING_KEY: HOSTING_ENV,
+    GITLAB_HOST_KEY: GITLAB_HOST_ENV,
+    GITLAB_BASE_URL_KEY: GITLAB_BASE_URL_ENV,
+}
 
 # Active run spec, set by the engine for the duration of a run (like ``gitops.project_github``).
 # Steps resolve the provider from it without the spec being threaded through every call.
@@ -77,3 +86,12 @@ def get_provider(repo: str | None = None, spec: dict | None = None, role: str = 
     hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
     kind = hosting or _infer_kind(repo, spec)
     return as_provider(get_factory(kind)(repo, spec, role))  # unknown explicit name -> HostingConfigError
+
+
+def subprocess_env(spec: dict | None = None) -> dict[str, str]:
+    """The spec's provider selection (``hosting``, ``gitlab_host``, ``gitlab_base_url``) as environment variables.
+
+    For helper scripts a shell step runs (``pr-status.py``): they choose the same provider as the run. Empty for a
+    spec without these keys, so a GitHub project's subprocesses see no change."""
+    spec = spec if spec is not None else current_spec()
+    return {var: str(spec[key]).strip() for key, var in _SUBPROCESS_VARS.items() if str(spec.get(key) or "").strip()}

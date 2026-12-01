@@ -268,3 +268,66 @@ def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo
     assert resumed["ok"]
     assert "needs human" not in provider.get_pr(repo, created.number).labels
     assert "needs human" in provider.get_issue(repo, bystander.number).labels
+
+
+def _pr_status(instance: Instance, *args: str) -> dict:
+    """Run the packaged pr-status.py as the `review-pr` template does, with the env a shell step of a GitLab run gets."""
+    import subprocess
+    import sys
+
+    from fabrikant import config
+
+    env = {
+        **os.environ,
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_BASE_URL": instance.api_url,
+        "FABRIKANT_GITLAB_TOKEN": instance.token,
+    }
+    env.pop("FABRIKANT_REVIEWER_LOGIN", None)
+    done = subprocess.run(
+        [sys.executable, str(config.SCRIPTS_DIR / "pr-status.py"), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_review_pr_escalation_check_then_escalation_step(instance, provider, project, repo, monkeypatch):
+    """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop pauses and resumes."""
+    from fabrikant.steps import escalation
+
+    monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
+    created = _new_merge_request(instance, provider, project, repo, "stalled")
+    head = provider.get_pr(repo, created.number).head_sha
+    for _ in range(2):  # two rounds of changes requested, no commit in between
+        provider.create_pr_comment(
+            repo, created.number, f"Fix it\n<!-- fabrikant-review verdict=changes_requested sha={head} -->"
+        )
+    check = ["escalation-check", str(created.number), "--repo", repo, "--stall-rounds", "2", "--escalate"]
+
+    first = _pr_status(instance, *check)
+    again = _pr_status(instance, *check)
+
+    assert first["action"] == "escalate" and first["kind"] == "stalled" and first["escalated"] is True, first
+    assert again["action"] == "continue"
+    assert "needs human" in provider.get_pr(repo, created.number).labels
+    ctx = {"pr_number": str(created.number)}
+    waiting = escalation._step_escalation(ctx, {"repo": repo}, lambda msg: None)
+    assert waiting["needs_approval"] and waiting["approval"]["kind"] == "stalled"
+    resumed = escalation._step_escalation(ctx | {escalation.RESUME_FLAG: "true"}, {"repo": repo}, lambda msg: None)
+    assert resumed["ok"] and "needs human" not in provider.get_pr(repo, created.number).labels
+
+
+def test_pr_status_escalate_and_unsupported_commands(instance, provider, project, repo):
+    created = _new_merge_request(instance, provider, project, repo, "builder-escalates")
+    escalate = ["escalate", str(created.number), "--repo", repo, "--kind", "scope", "--why", "needs a decision"]
+
+    assert _pr_status(instance, *escalate, "--builder")["escalated"] is True
+    assert _pr_status(instance, *escalate)["escalated"] is False
+    notes = [c.body for c in provider.list_pr_comments(repo, created.number)]
+    assert sum("fabrikant-escalate kind=scope" in body for body in notes) == 1
+    with pytest.raises(AssertionError, match="works on GitHub only"):
+        _pr_status(instance, "merge-check", str(created.number), "--repo", repo)

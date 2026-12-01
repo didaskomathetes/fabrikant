@@ -1002,3 +1002,62 @@ def test_gitlab_merge_does_not_wait_forever(monkeypatch):
 
     assert "PUT" in calls  # gives up waiting after the bound and lets the host answer
     assert calls.count("GET") < 10
+
+
+def test_gitlab_merge_request_commits_oldest_first_with_parents(monkeypatch):
+    """GitLab lists the newest commit first and may leave out the parents; the commit itself names them."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        paths.append(path)
+        if "/merge_requests/4/commits" in path:
+            return [
+                {"id": "b", "message": "second", "committed_date": "2026-12-01T10:00:00Z", "parent_ids": ["a"]},
+                {"id": "a", "message": "first", "committed_date": "2026-12-01T09:00:00Z"},
+            ]
+        return {"id": "a", "message": "first", "parent_ids": ["root"], "committed_date": "2026-12-01T09:00:00Z"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    commits = GitLabProvider().pr_commits("o/r", 4)
+
+    assert [(c.sha, c.parents, c.message) for c in commits] == [("a", ["root"], "first"), ("b", ["a"], "second")]
+    assert paths[-1] == "/projects/o%2Fr/repository/commits/a"
+
+
+def test_gitlab_authenticated_login_and_note_order(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        paths.append(path)
+        return {"username": "root"} if path == "/user" else []
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+    gitlab = GitLabProvider()
+
+    assert gitlab.authenticated_login() == "root"
+    gitlab.list_pr_comments("o/r", 4)
+    gitlab.list_comments("o/r", 4)
+    assert all("order_by=created_at&sort=asc" in p for p in paths[1:])  # the port promises the oldest first
+
+
+def test_port_defaults_for_commits_and_login():
+    from fabrikant.hosting.github import GitHubProvider
+
+    with pytest.raises(HostingNotSupported):
+        GitHubProvider().pr_commits("o/r", 1)
+    with pytest.raises(HostingNotSupported):
+        GitHubProvider().authenticated_login()
+
+
+def test_subprocess_env_hands_the_provider_selection_on():
+    from fabrikant.hosting import subprocess_env
+
+    spec = {"hosting": "gitlab", "gitlab_host": "gl.example", "gitlab_base_url": " ", "github": "o/r"}
+
+    assert subprocess_env(spec) == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gl.example"}
+    assert subprocess_env({}) == {}
