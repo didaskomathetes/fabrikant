@@ -187,10 +187,12 @@ def test_approval_kind_round_trip_and_lines():
 
 
 def test_on_pr_exclude_labels(monkeypatch):
+    same_repo = {"repo": {"full_name": "o/r"}}
     prs = [
         {"number": 1, "updated_at": "t", "labels": [{"name": "fabrikant"}]},
         {"number": 2, "updated_at": "t", "labels": [{"name": "fabrikant"}, LABEL]},
     ]
+    prs = [{**pr, "head": same_repo, "base": same_repo} for pr in prs]
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")

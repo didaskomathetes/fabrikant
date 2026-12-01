@@ -879,3 +879,14 @@ class TestBaseProvider:
                 return "ok"
 
         assert _WithBranch().update_branch("o/n", 1) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "from_fork"),
+    [(1, 1, False), (2, 1, True), (None, 1, True), (None, None, True)],
+)
+def test_gitlab_merge_request_from_fork(source, target, from_fork):
+    from fabrikant.hosting.gitlab import _pr_from
+
+    raw = {"iid": 1, "source_project_id": source, "target_project_id": target}
+    assert _pr_from(raw).from_fork is from_fork

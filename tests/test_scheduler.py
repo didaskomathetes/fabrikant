@@ -113,8 +113,16 @@ class _FakePrScheduler(fabrikant.Scheduler):
     """Echter Scheduler, Thread nie gestartet: Tests rufen _check_pr direkt auf."""
 
 
+_REPO = {"full_name": "o/r"}
+_BASE = {"ref": "main", "repo": _REPO}  # same repository as the head: not a fork
+
+
+def _head(ref="feature/x", **extra):
+    return {"ref": ref, "repo": _REPO, **extra}
+
+
 def _pr(number, updated_at, title="t", head="feature/x"):
-    return {"number": number, "updated_at": updated_at, "title": title, "head": {"ref": head}}
+    return {"number": number, "updated_at": updated_at, "title": title, "head": _head(head), "base": _BASE}
 
 
 def _mk_pr_test(monkeypatch, prs):
@@ -138,7 +146,7 @@ def test_on_pr_first_poll_initializes_no_fire(monkeypatch):
 def test_on_pr_new_pr_fires(monkeypatch):
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
-    pr2 = {**_pr(2, "t2"), "head": {"ref": "feature/x", "sha": "abc"}}
+    pr2 = {**_pr(2, "t2"), "head": _head(sha="abc")}
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: [_pr(1, "t1"), pr2])
     sched._check_pr("p", "l", {"github": "o/r"}, trig)
     assert len(fired) == 1
@@ -156,7 +164,8 @@ def test_on_pr_vars_include_title_and_body(monkeypatch):
         "title": "Mein PR",
         "body": "PR-Body-Text",
         "html_url": "https://github.com/o/r/pull/7",
-        "head": {"ref": "feature/y", "sha": "abc123"},
+        "head": _head("feature/y", sha="abc123"),
+        "base": _BASE,
     }
     sched, fired, trig = _mk_pr_test(monkeypatch, [pr])
     trig["reconcile"] = True  # Erst-Poll feuert
@@ -410,7 +419,7 @@ def test_on_pr_reconcile_lifecycle_no_refire_after_finish(monkeypatch):
 
 
 def _pr_sha(number, updated_at, sha):
-    return {**_pr(number, updated_at), "head": {"ref": "feature/x", "sha": sha}}
+    return {**_pr(number, updated_at), "head": _head(sha=sha)}
 
 
 def test_on_pr_reconcile_head_fires_per_head_sha(monkeypatch):
@@ -723,3 +732,90 @@ def test_fire_kind_reconcile_updated():
 def test_pr_update_trigger_compacts_timestamp():
     assert fabrikant.scheduler._pr_update_trigger(7, "2026-11-13T14:28:20Z") == "on_pr:#7@u20261113T142820Z"
     assert fabrikant.scheduler._pr_update_trigger(7, "") == "on_pr:#7"
+
+
+def _fork_pr(number, updated_at, repo=None):
+    """PR whose head is another repository; ``repo=None`` is a deleted fork."""
+    head_repo = {"full_name": repo} if repo else None
+    return {**_pr(number, updated_at), "head": {"ref": "main", "repo": head_repo}}
+
+
+@pytest.mark.parametrize("source", ["someone/r", None])
+def test_on_pr_skips_forks_and_logs_each_once(monkeypatch, capsys, source):
+    sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1"), _fork_pr(2, "t2", source)])
+    trig["reconcile"] = True
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)
+    assert {t for t, _ in fired} == {"on_pr:#1"}
+    assert capsys.readouterr().out.count("o/r#2") == 1
+
+
+def test_on_pr_forks_opt_in_fires(monkeypatch):
+    sched, fired, trig = _mk_pr_test(monkeypatch, [_fork_pr(2, "t2", "someone/r")])
+    trig |= {"reconcile": True, "forks": True}
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)
+    assert [t for t, _ in fired] == ["on_pr:#2"]
+
+
+def test_on_pr_same_repository_ignores_case(monkeypatch):
+    pr = {**_pr(1, "t1"), "head": {"ref": "x", "repo": {"full_name": "O/R"}}}
+    sched, fired, trig = _mk_pr_test(monkeypatch, [pr])
+    trig["reconcile"] = True
+    sched._check_pr("p", "l", {"github": "o/r"}, trig)
+    assert len(fired) == 1
+
+
+@pytest.mark.parametrize(
+    ("ttype", "forks", "valid"), [("on_pr", True, True), ("on_pr", "yes", False), ("on_issue", True, False)]
+)
+def test_forks_key_is_validated(ttype, forks, valid):
+    from fabrikant.specs import _validate_trigger
+
+    errors = _validate_trigger("l", 0, {"type": ttype, "forks": forks}, {"github": "o/r"})
+    assert (not any("forks" in e for e in errors)) is valid
+
+
+def _mr(iid, **extra):
+    """Merge request as the GitLab REST API returns it."""
+    return {
+        "iid": iid,
+        "title": "MR title",
+        "description": "MR body",
+        "state": "opened",
+        "labels": ["fabrikant"],
+        "web_url": f"https://gitlab.example/o/r/-/merge_requests/{iid}",
+        "source_branch": "feature/x",
+        "target_branch": "main",
+        "sha": "abc123",
+        "updated_at": "t1",
+        "source_project_id": 1,
+        "target_project_id": 1,
+        **extra,
+    }
+
+
+def test_on_pr_with_gitlab_merge_requests(monkeypatch):
+    """Labels, head SHA, variables and the fork filter work on GitLab payloads."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    mrs = [_mr(1), _mr(2, source_project_id=2), _mr(3, labels=["fabrikant", "needs human"]), _mr(4, labels=[])]
+    monkeypatch.setattr(GitLabProvider, "has_credentials", lambda self: True)
+    monkeypatch.setattr(GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: mrs)
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda repo, spec=None, role="dev": GitLabProvider())
+    fired = []
+    monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append((t, kw["initial_vars"])))
+    monkeypatch.setattr(fabrikant.scheduler, "loop_run_triggers", lambda n, ln: set())
+    trig = {"repo": "o/r", "poll": 0, "labels": ["fabrikant"], "exclude_labels": ["needs human"], "reconcile": "head"}
+
+    fabrikant.Scheduler()._check_pr("p", "l", {}, trig)
+
+    assert [t for t, _ in fired] == ["on_pr:#1@abc123"]
+    assert fired[0][1] == {
+        "pr_number": 1,
+        "pr_title": "MR title",
+        "pr_url": "https://gitlab.example/o/r/-/merge_requests/1",
+        "pr_head_ref": "feature/x",
+        "pr_head_sha": "abc123",
+        "pr_updated_at": "t1",
+        "pr_body": "MR body",
+    }
