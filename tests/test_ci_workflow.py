@@ -25,6 +25,17 @@ def _load() -> dict[str, Any]:
     return yaml.safe_load(WORKFLOW.read_text())
 
 
+def test_release_publishes_only_after_the_whole_ci():
+    release = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
+    jobs = release["jobs"]
+    gate = next(name for name, job in jobs.items() if job.get("uses") == f"./{WORKFLOW.relative_to(REPO_ROOT)}")
+
+    # "on" is YAML 1.1 for true.
+    assert "workflow_call" in yaml.safe_load(WORKFLOW.read_text())[True]
+    assert gate in jobs["build"]["needs"]
+    assert all("build" in jobs[publish]["needs"] for publish in ("pypi", "image"))
+
+
 def test_state_not_uploaded_as_artifact():
     uploads = [s for s in _steps(_load()) if "upload-artifact" in s.get("uses", "")]
     for step in uploads:
