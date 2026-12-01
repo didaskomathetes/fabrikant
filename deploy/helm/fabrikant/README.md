@@ -2,19 +2,25 @@
 
 Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a persistent volume.
 
-> **Warning: runs execute inside the server pod, without the Docker sandbox** (ADR 0054), until a Kubernetes runner
-> exists. Agent and shell steps share the pod's filesystem and user with the server, so they can reach the user store,
-> the run store, the secret key and the credentials you give the pod, and their network access is not restricted.
-> Only run specs, repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX`: there is no Docker.
+> **Warning: without the Kubernetes sandbox runtime, runs execute inside the server pod** (ADR 0054). Agent and shell
+> steps then share the pod's filesystem and user with the server, so they can reach the user store, the database, the
+> secret key and the credentials you give the pod, and their network access is not restricted. Only run specs,
+> repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX` yourself: there is no Docker. With
+> `sandbox.kubernetes.enabled` (below), agents and `sandboxed: true` shell steps run in isolated pods; other shell
+> steps and checks still run in the server pod (stage 1 of the Kubernetes execution ADR (0075)).
 
 ## What you get
 
 - One replica with the `Recreate` strategy: fabrikant is a single process per installation. An upgrade or restart
   ends running runs (they are marked as failed) and all login sessions.
-- A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, SQLite run store, keys, specs,
-  registered repositories, worktrees, and the git/CLI configuration.
+- A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, keys, specs, registered
+  repositories, worktrees, and the git/CLI configuration.
+- A PostgreSQL database for the run store (Kubernetes execution ADR (0075), decision 10), see
+  [Database](#database).
 - A pod that passes the `restricted` Pod Security Standard: uid/gid 10001, read-only root filesystem (writable:
-  `/data` and `/tmp`), no capabilities, `RuntimeDefault` seccomp, no service account token.
+  `/data` and `/tmp`), no capabilities, `RuntimeDefault` seccomp, no service account token (unless the Kubernetes
+  sandbox runtime is on).
+- Kubernetes 1.30 or later.
 - Login required (`FABRIKANT_AUTH=local`) and a `Secure` session cookie. Serve it through TLS; browsers drop that
   cookie on plain HTTP (except on `localhost`).
 
@@ -82,13 +88,31 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 | `runAsUser` / `runAsGroup` | `10001` | Must match the image |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `terminationGracePeriodSeconds` | | Scheduling and metadata |
 
+| `postgresql.enabled` | `true` | Deploy PostgreSQL; `false` needs `database.existingSecret` |
+| `postgresql.image` | official `postgres:17`, by digest | Must be pinned by digest |
+| `postgresql.database` / `user` | `fabrikant` | |
+| `postgresql.persistence.size` / `storageClass` | `10Gi` / cluster default | The database volume (kept on uninstall) |
+| `postgresql.resources`, `runAsUser` / `runAsGroup` | 100m / 256Mi, limit 1Gi; `999` | |
+| `postgresql.waitTimeoutSeconds` | `300` | How long the server pod waits for the database (init container) before it restarts |
+| `database.existingSecret` / `urlKey` | none / `url` | External database: Secret with the SQLAlchemy URL |
+| `database.tls.caSecret` / `caKey` | none / `ca.crt` | CA of the external database; none: the system CAs |
+| `serviceAccount.create` / `name` / `annotations` | `true` / full name / none | The server's account |
+| `sandbox.kubernetes.enabled` | `false` | Kubernetes sandbox runtime, see below |
+| `sandbox.kubernetes.namespace`, `image` | none | Step namespace and execution image (both required when enabled) |
+| `sandbox.kubernetes.installation` | `default` | `installation` of the step namespace chart |
+| `sandbox.kubernetes.proxyUrl` / `gateImage` | proxy of a `steps` release / this chart's image | Isolation settings |
+| `sandbox.kubernetes.networkIsolation` | `required` | `off` only without a policy-enforcing network plugin |
+| `sandbox.kubernetes.startupTimeoutSeconds` | `300` | How long an execution pod may take to start |
+
 Readiness and liveness use `/api/health`, which needs no login. Do not put the ingress host into
 `FABRIKANT_WEBHOOK_ORIGIN`: that host would then serve the webhook and alert routes only.
 
 ## Projects and loops
 
 The image contains Python, `git`, `gh`, `bash` and CA certificates. It does **not** contain agent CLIs (`claude`,
-`opencode`, `codex`, `copilot`), Node.js, `uv`, `make`, `ssh` or a PostgreSQL driver. Shell-only loops run as is.
+`opencode`, `codex`, `copilot`), Node.js, `uv`, `make` or `ssh`. Images built with the stage 1 changes of the
+Kubernetes execution ADR (0075) contain the extras `k8s` and `postgres`; older images lack the PostgreSQL driver and
+need `image.*` set to such a build. Shell-only loops run as is.
 For anything else, build your own image on top and set `image.repository`:
 
 ```dockerfile
@@ -112,9 +136,47 @@ fabrikant project add /data/repos/<repo>
 
 ## Data
 
-`helm uninstall` keeps the claim (`persistence.keep`); delete it with `kubectl delete pvc` to discard the data. For a
-consistent backup of the SQLite store, stop the server first (`kubectl scale deploy/fabrikant --replicas=0`) and
-snapshot the volume.
+`helm uninstall` keeps the claim (`persistence.keep`); delete it with `kubectl delete pvc` to discard the data.
+
+## Database
+
+By default the chart runs **one PostgreSQL instance** from the official image (`postgresql.enabled: true`). Its
+password is generated on install and stored in the Secret `<release>-postgresql` (keys `password` and `url`); upgrades
+read it back, and the Secret and the volume `data-<release>-postgresql-0` survive `helm uninstall`, so a reinstall
+under the same release name finds its data. Delete both yourself to drop the database. There is **no high
+availability and no automated backup**: back it up with `pg_dump` (`kubectl exec <release>-postgresql-0 -- pg_dump
+-U fabrikant fabrikant`). Execution pods cannot reach it: the step namespace allows them nothing but the egress proxy.
+
+With `postgresql.enabled: false` the server uses an **external PostgreSQL** (self-hosted or managed; databases that
+are only wire-compatible are not supported): put its SQLAlchemy URL
+(`postgresql+psycopg://user:password@host:5432/fabrikant`) into a Secret and set `database.existingSecret`. The server
+always verifies the certificate and the host name (`PGSSLMODE=verify-full`), against `database.tls.caSecret` or the
+system's CAs. Do not weaken it with `sslmode` in the URL.
+
+The chart does not move run records of an installation that used SQLite on the volume before (#85); state files
+under `/data/state` stay on the volume until #86.
+
+## Kubernetes sandbox runtime
+
+With `sandbox.kubernetes.enabled` the server creates one pod per agent session and per `sandboxed: true` shell step in
+a separate **step namespace** (stage 1 of the Kubernetes execution ADR (0075)): restricted Pod Security
+Standard, no ServiceAccount token, the workspace through the checked git exchange, credentials only in a memory-backed
+volume, network only through the egress proxy, and an isolation gate that fails the pod before any untrusted code runs
+if the NetworkPolicies are not in force. Prepare the step namespace with the chart `deploy/helm/fabrikant-steps` and
+bind this server's account there (the notes print the values):
+
+```bash
+kubectl create namespace fabrikant-steps
+kubectl label namespace fabrikant-steps pod-security.kubernetes.io/enforce=restricted
+helm install steps deploy/helm/fabrikant-steps -n fabrikant-steps \
+  --set 'executor.serviceAccounts[0].name=fabrikant' --set 'executor.serviceAccounts[0].namespace=fabrikant'
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values \
+  --set sandbox.kubernetes.enabled=true --set sandbox.kubernetes.namespace=fabrikant-steps \
+  --set sandbox.kubernetes.image=<agent sandbox image>@sha256:<digest>
+```
+
+The server's account may then create, watch, exec into and delete pods in the step namespace, nothing else. Needs a
+network plugin that enforces NetworkPolicies and an image with the `k8s` extra.
 
 ## Local k3d cluster
 

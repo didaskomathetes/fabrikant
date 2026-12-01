@@ -5,6 +5,14 @@
   "FABRIKANT_PORT" (.Values.containerPort | toString)
   "FABRIKANT_AUTH" .Values.auth.mode
   "FABRIKANT_COOKIE_SECURE" (ternary "1" "0" .Values.auth.cookieSecure) -}}
+{{- $managed = merge $managed (include "fabrikant.k8sEnv" . | fromYaml) -}}
+{{- $dbSecret := include "fabrikant.dbUrlSecret" . -}}
+{{- $external := and (not .Values.postgresql.enabled) $dbSecret -}}
+{{- if $external }}
+{{- $_ := set $managed "PGSSLMODE" "verify-full" }}
+{{- $_ := set $managed "PGSSLROOTCERT" (ternary "/etc/fabrikant/db-ca/ca.crt" "system" (not (empty .Values.database.tls.caSecret))) }}
+{{- end }}
+{{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,7 +39,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: {{ include "fabrikant.serviceAccountName" . }}
+      # The token is needed only to create execution pods (Kubernetes sandbox runtime).
+      automountServiceAccountToken: {{ .Values.sandbox.kubernetes.enabled }}
       # Service links would inject e.g. FABRIKANT_PORT=tcp://... for a Service named `fabrikant`.
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -47,6 +57,39 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      {{- if .Values.postgresql.enabled }}
+      # On a fresh install the server would start before PostgreSQL answers and crash until it does. Its
+      # headless Service resolves once the database is ready; give up (pod restarts) after the bound.
+      initContainers:
+        - name: wait-for-database
+          image: {{ include "fabrikant.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -c
+            - |
+              import socket, sys, time
+              host, port, limit = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+              deadline = time.monotonic() + limit
+              while True:
+                  try:
+                      socket.create_connection((host, port), timeout=5).close()
+                      break
+                  except OSError as e:
+                      if time.monotonic() > deadline:
+                          sys.exit(f"PostgreSQL {host}:{port} not reachable after {limit:.0f}s: {e}")
+                      time.sleep(2)
+            - {{ include "fabrikant.postgresqlName" . | quote }}
+            - "5432"
+            - {{ .Values.postgresql.waitTimeoutSeconds | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- end }}
       containers:
         - name: server
           image: {{ include "fabrikant.image" . | quote }}
@@ -62,8 +105,13 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            {{- with $dbSecret }}
+            - name: FABRIKANT_DB_URL
+              valueFrom:
+                secretKeyRef: {name: {{ . }}, key: {{ include "fabrikant.dbUrlKey" $ }}}
+            {{- end }}
             {{- range $name, $value := .Values.env }}
-            {{- if hasKey $managed $name }}
+            {{- if or (hasKey $managed $name) (has $name $reserved) }}
             {{- fail (printf "env.%s is set by the chart; use the matching chart value instead" $name) }}
             {{- end }}
             - name: {{ $name }}
@@ -98,6 +146,11 @@ spec:
               mountPath: {{ .Values.persistence.mountPath }}
             - name: tmp
               mountPath: /tmp
+            {{- if and $external .Values.database.tls.caSecret }}
+            - name: db-ca
+              mountPath: /etc/fabrikant/db-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -105,6 +158,13 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.tmp.sizeLimit }}
+        {{- if and $external .Values.database.tls.caSecret }}
+        - name: db-ca
+          secret:
+            secretName: {{ .Values.database.tls.caSecret }}
+            items:
+              - {key: {{ .Values.database.tls.caKey }}, path: ca.crt}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

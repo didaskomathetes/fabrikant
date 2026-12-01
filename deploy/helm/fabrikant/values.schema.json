@@ -22,6 +22,51 @@
     "env": {"type": "object", "additionalProperties": {"type": "string"}},
     "containerPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
     "runAsUser": {"type": "integer", "minimum": 1},
-    "runAsGroup": {"type": "integer", "minimum": 1}
+    "runAsGroup": {"type": "integer", "minimum": 1},
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "pattern": "@sha256:[a-f0-9]{64}$"},
+        "database": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "user": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "waitTimeoutSeconds": {"type": "integer", "minimum": 1},
+        "runAsUser": {"type": "integer", "minimum": 1},
+        "runAsGroup": {"type": "integer", "minimum": 1}
+      }
+    },
+    "database": {
+      "type": "object",
+      "properties": {
+        "existingSecret": {"type": "string"},
+        "urlKey": {"type": "string", "minLength": 1},
+        "tls": {
+          "type": "object",
+          "properties": {"caSecret": {"type": "string"}, "caKey": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}, "annotations": {"type": "object"}}
+    },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "kubernetes": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "namespace": {"type": "string"},
+            "installation": {"type": "string", "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$"},
+            "image": {"type": "string"},
+            "proxyUrl": {"type": "string", "pattern": "^(http://[^/]+:[0-9]+)?$"},
+            "gateImage": {"type": "string"},
+            "networkIsolation": {"enum": ["required", "off"]},
+            "startupTimeoutSeconds": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    }
   }
 }
