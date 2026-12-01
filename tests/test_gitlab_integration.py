@@ -18,6 +18,7 @@ import pytest
 import fabrikant
 from fabrikant import retry_chains, scheduler
 from fabrikant.hosting.gitlab import GitLabProvider
+from fabrikant.steps import pr as pr_step
 
 URL_ENV = "FABRIKANT_TEST_GITLAB_URL"
 TOKEN_ENV = "FABRIKANT_TEST_GITLAB_TOKEN"
@@ -87,7 +88,7 @@ def repo(project: dict) -> str:
 def provider(instance: Instance, monkeypatch) -> GitLabProvider:
     monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
     gitlab = GitLabProvider(base_url=instance.api_url)
-    for module in (scheduler, retry_chains):
+    for module in (scheduler, retry_chains, pr_step):
         monkeypatch.setattr(module, "get_provider", lambda repo, spec=None, role="dev": gitlab)
     return gitlab
 
@@ -187,3 +188,22 @@ def test_merge_request_lifecycle(instance, provider, project, repo):
 
     merged = _eventually(lambda: (pr := provider.get_pr(repo, created.number)).state == "merged" and pr)
     assert merged.state == "merged"
+
+
+def test_pr_step_labels_the_merge_request_and_reuses_it(instance, provider, project, repo):
+    label = f"auto-{uuid.uuid4().hex[:6]}"
+    branch = f"step-{uuid.uuid4().hex[:6]}"
+    instance.commit(project["id"], branch)
+    step = {"repo": repo, "head": branch, "base": "main", "title": "Step", "body": "", "labels": [label]}
+
+    first_ctx: dict = {}
+    first = pr_step._step_pr(first_ctx, step)
+    again_ctx: dict = {}
+    again = pr_step._step_pr(again_ctx, step)
+
+    assert first["ok"] and again["ok"], (first, again)
+    assert again_ctx["pr_number"] == first_ctx["pr_number"]  # the open merge request is found again
+    number = int(first_ctx["pr_number"])
+    assert provider.get_pr(repo, number).labels == [label]
+    # the issue that happens to have the same number stays untouched
+    assert not provider.list_issues(repo, state="all", labels=[label])

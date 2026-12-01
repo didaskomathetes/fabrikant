@@ -909,3 +909,30 @@ def test_gitlab_diff_names_the_files(monkeypatch):
         "diff --git a/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+z\n"
         "diff --git a/old.py b/old.py\n--- a/old.py\n+++ /dev/null\n"
     )
+
+
+def test_gitlab_labels_the_merge_request_not_the_issue(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    calls = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: calls.append((method, path, payload))
+    )
+
+    GitLabProvider().add_pr_labels("o/r", 7, ["a", "b"])
+    GitLabProvider().add_pr_labels("o/r", 7, [])
+
+    assert calls == [("PUT", "/projects/o%2Fr/merge_requests/7", {"add_labels": "a,b"})]
+
+
+def test_gitlab_lists_merge_requests_by_branch_without_owner(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: paths.append(path) or []
+    )
+
+    GitLabProvider().list_prs("o/r", head="o:feature/x")
+
+    assert "source_branch=feature%2Fx" in paths[0]

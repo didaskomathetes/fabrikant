@@ -244,6 +244,11 @@ class Provider(ABC):
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
 
+    def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
+        """Label a pull/merge request. Default: the issue call, right where both share one number space
+        (GitHub); a host with separate numbers must override it."""
+        self.add_labels(ref, number, labels)
+
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
         """Remove ``label``; return ``False`` if it was already gone (idempotent)."""

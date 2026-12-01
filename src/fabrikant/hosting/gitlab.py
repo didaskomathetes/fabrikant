@@ -339,6 +339,13 @@ class GitLabProvider(Provider):
         # update's ``add_labels`` param is the supported, idempotent way to add.
         self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", {"add_labels": ",".join(labels)})
 
+    def add_pr_labels(self, ref, number, labels):
+        # Merge request numbers are their own sequence: the issue call would label an unrelated issue.
+        if labels:
+            self._request(
+                "PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", {"add_labels": ",".join(labels)}
+            )
+
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
         try:
@@ -391,7 +398,8 @@ class GitLabProvider(Provider):
         if labels:
             query["labels"] = ",".join(labels)
         if head:
-            query["source_branch"] = head
+            # Callers pass GitHub's ``owner:branch``; a branch name cannot contain a colon.
+            query["source_branch"] = head.rsplit(":", 1)[-1]
         items = self._request("GET", f"/projects/{self._pid(ref)}/merge_requests?{urllib.parse.urlencode(query)}")
         return [_pr_from(it) for it in (items or [])]
 
