@@ -70,10 +70,30 @@ part. Unknown means not authorized. An adapter that cannot prove it does not off
   open questions).
 - A host is documented as supporting a feature only when the contract suite covers that feature.
 
-### 6. Plugin providers (ADR 0063, ADR 0069)
+### 6. Plugin providers (ADR 0063, ADR 0069) keep working
 
-The registry registers a provider per port. A provider written against today's single `Provider` keeps loading
-through a shim that serves both ports from it; the shim does not offer relay.
+The registry registers a provider per port. The `fabrikant.hosting_provider` entry-point group, `register_provider`
+and the factory signature `(repo, spec, role)` keep working for a provider written against today's single
+`Provider`. A shim serves both ports from it:
+
+- Every spec that works with such a provider today keeps working. No caller starts to require an operation that
+  only the new ports have where it did not need one before.
+- A feature that needs an operation new to the ports is a missing capability and fails when the spec is loaded
+  (decision 3). An operation of today's `Provider` that the adapter does not implement still raises
+  `HostingNotSupported` when it is called, because the adapter declares nothing about it.
+- Comments and labels of a change request go to the same number through the issue operations, as today. An
+  adapter for a host with separate number spaces declares that; the shim then reports them as missing instead of
+  writing to the issue with that number.
+- The shim serves one repository. It never serves an issue host configured separately under `issues:`.
+- The shim does not offer relay.
+
+Fields added to normalized types have defaults, so adapters that construct them keep working.
+
+The ports, base classes and normalized types are exported from `fabrikant.sdk`, and thereby follow semantic
+versioning, once stage 2 has settled their shape.
+
+A test with a minimal third-party provider, written against today's `Provider` API only, covers these promises.
+It registers through both `register_provider` and the entry point, and it is not adapted when the ports change.
 
 ## Stages
 
@@ -81,7 +101,8 @@ through a shim that serves both ports from it; the shim does not offer relay.
    - authorship and time of description edits (label events have an API; description edits, as far as known,
      appear only as system notes);
    - whether refs outside `refs/heads` and `refs/tags` can be pushed (relay's `git-ref` archive).
-2. Ports and normalized types; move the existing callers; fix the shared-number-space calls.
+2. First the third-party provider test (decision 6), passing against today's code. Then ports and normalized
+   types; move the existing callers; fix the shared-number-space calls; export the plugin API.
 3. `pr-status.py` and escalation on the ports.
 4. Relay on the ports, GitHub behaviour unchanged.
 5. Relay on GitLab, only if stage 1 shows that the authorization gate can be proven.
@@ -99,13 +120,14 @@ through a shim that serves both ports from it; the shim does not offer relay.
 - (+) GitHub and GitLab behave the same where the contract says so, and the differences are visible at load time.
 - (+) Further issue trackers need only an `IssueHost`.
 - (−) A large refactoring of steps, triggers, relay and scripts.
+- (−) The shim is code to maintain, and the exported ports become a compatibility promise.
 - (−) CI starts a GitLab (about 4 GB, several minutes).
 - (−) If GitLab cannot prove who edited a description, relay stays unavailable there until another gate is decided.
 
 ## Follow-up amendments (need maintainer approval)
 
 ADR 0062 (split port, GitLab gaps), ADR 0063 (registry per port), ADR 0037 (host-neutral authorization, links and
-archive).
+archive), ADR 0069 (hosting ports in `fabrikant.sdk`).
 
 ## Open questions
 
