@@ -782,7 +782,7 @@ class TestRegistry:
         assert "myhost" in registry_mod.registered_providers()
 
     def test_get_provider_uses_registered_name(self, clean_registry):
-        sentinel = object()
+        sentinel = _MinimalProvider()  # a Provider: handed out as it is, not wrapped
         registry_mod.register_provider("customhost", lambda r, s, role: sentinel)  # pyright: ignore[reportArgumentType]
         assert get_provider("o/n", spec={"hosting": "customhost"}) is sentinel
 

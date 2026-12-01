@@ -77,9 +77,18 @@ class Issue:
     raw: dict = field(default_factory=dict, repr=False)
 
 
+def change_key(updated_at: str, head_sha: str) -> str:
+    """What tells two snapshots of a pull request apart (:attr:`PullRequest.change_key`)."""
+    return updated_at or head_sha
+
+
 @dataclass
 class PullRequest:
-    """A normalized pull request / merge request."""
+    """A normalized pull request / merge request.
+
+    Fields added after the first release default to "unknown", never to a value that grants trust, so
+    adapters written before them keep working. Read them through the properties.
+    """
 
     number: int
     title: str
@@ -92,10 +101,19 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
-    # Source branch lives in another repository. Defaults to True: a provider that cannot tell
-    # must not have outside contributions treated as its own (`on_pr` skips them).
-    from_fork: bool = True
-    updated_at: str = ""  # host timestamp of the last change (ISO 8601); `on_pr` dedup key
+    # Whether the source branch lives in another repository; None: the provider does not say.
+    from_fork: bool | None = None
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+
+    @property
+    def same_repository(self) -> bool:
+        """True only if the source branch is known to be in this repository; unknown is not trusted."""
+        return self.from_fork is False
+
+    @property
+    def change_key(self) -> str:
+        """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
+        return change_key(self.updated_at, self.head_sha)
 
 
 @dataclass
@@ -180,8 +198,8 @@ class Provider(ABC):
     The ABC documents the contract and gives a single place to add operations. New
     adapters should subclass :class:`BaseProvider` (which defaults the optional
     operations to :class:`HostingNotSupported`) and register via
-    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063); duck-typing is also
-    accepted, like ``AgentBackend``/``RunLauncher``.
+    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063). Adapters that don't subclass
+    it are wrapped (:mod:`fabrikant.hosting.compat`), which is deprecated.
 
     All methods take ``ref`` — an ``owner/name`` slug or a full clone/API URL — and
     resolve it via :meth:`parse_repo`. Tokens are resolved per call by the adapter
@@ -190,6 +208,11 @@ class Provider(ABC):
 
     #: provider name (``github`` / ``gitlab``)
     name: str = "abstract"
+
+    @property
+    def adapter_name(self) -> str:
+        """Class name of the adapter, for messages to its owner."""
+        return type(self).__name__
 
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""

@@ -773,12 +773,11 @@ def _trigger_for_key(trigger_key: str, initial_vars: dict | None = None, *, per_
         kind, _repo, num = m.groups()
         if kind == "pr":
             # lokal: scheduler importiert engine (Zyklus)
-            from .scheduler import _pr_trigger, _pr_update_trigger
+            from .scheduler import _pr_run_trigger
 
             v = initial_vars or {}
-            if per_update:
-                return _pr_update_trigger(int(num), str(v.get("pr_updated_at") or ""))
-            return _pr_trigger(int(num), str(v.get("pr_head_sha") or ""))
+            head_sha, updated_at = str(v.get("pr_head_sha") or ""), str(v.get("pr_updated_at") or "")
+            return _pr_run_trigger(int(num), head_sha, updated_at, per_head=True, per_update=per_update)
         return f"on_{kind}:#{num}"
     return "cron"
 
@@ -801,7 +800,7 @@ def _attempt_vars(
     a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
     (:func:`pr_accepts_forks`). Cron triggers have no variables:
     ``({}, False)``."""
-    from .scheduler import issue_vars, pr_vars  # lokal: scheduler importiert engine (Zyklus)
+    from .scheduler import issue_vars, pr_vars, unknown_origin_message  # lokal: scheduler importiert engine (Zyklus)
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
@@ -812,7 +811,9 @@ def _attempt_vars(
         return None, api_error
     if isinstance(item, Issue):
         return issue_vars(item), False
-    if item.from_fork and not accept_forks:
+    if not item.same_repository and not accept_forks:
+        if item.from_fork is None:
+            print(unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
         return None, False
     return pr_vars(item), False
 
