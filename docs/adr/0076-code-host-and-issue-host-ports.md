@@ -76,7 +76,7 @@ The registry registers a provider per port. The `fabrikant.hosting_provider` ent
 and the factory signature `(repo, spec, role)` keep working for a provider written against today's single
 `Provider`. A shim serves both ports from it:
 
-- Every spec that works with such a provider today keeps working. No caller starts to require an operation that
+- Every spec that works with such a provider today keeps working, within the rule on unknown fields below. No caller starts to require an operation that
   only the new ports have where it did not need one before.
 - A feature that needs an operation new to the ports is a missing capability and fails when the spec is loaded
   (decision 3). An operation of today's `Provider` that the adapter does not implement still raises
@@ -87,7 +87,11 @@ and the factory signature `(repo, spec, role)` keep working for a provider writt
 - The shim serves one repository. It never serves an issue host configured separately under `issues:`.
 - The shim does not offer relay.
 
-Fields added to normalized types have defaults, so adapters that construct them keep working.
+Fields added to normalized types have defaults, so adapters that construct them keep working. A new field that the
+core cannot derive defaults to *unknown*, never to a value that grants trust. Where a feature depends on it,
+fabrikant says which provider does not report which field and what to do. It never silently does less. This also
+applies to security fixes: `PullRequest.from_fork` left unknown is not processed unless the trigger accepts forks,
+and the log says so.
 
 The ports, base classes and normalized types are exported from `fabrikant.sdk`, and thereby follow semantic
 versioning, once stage 2 has settled their shape.
