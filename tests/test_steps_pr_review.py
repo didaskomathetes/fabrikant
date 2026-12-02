@@ -912,3 +912,76 @@ def test_bundled_review_prompt_has_target_placeholder():
     the engine fills it with the PR diff."""
     prompt = (Path(__file__).resolve().parent.parent / "prompts" / "fabrikant-review.prompt.md").read_text("utf-8")
     assert "{target}" in prompt
+
+
+# ---------------------------------------------------------------- Read-only review round
+def _spy_steps(monkeypatch):
+    """Capture the step defs `_step_agent_backend` gets called with (per prompt)."""
+    seen: list[tuple[dict, str]] = []
+    agent = pr_review._step_agent_backend
+
+    def _spy(ctx, step, emit, backend, prompt):
+        seen.append((step, prompt))
+        return agent(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _spy)
+    return seen
+
+
+def test_review_round_is_read_only_by_default(monkeypatch, tmp_path):
+    """The review round (untrusted PR text) denies shell/edit/web tools, whatever the
+    backend default is; the fix round keeps the builder defaults."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _spy_steps(monkeypatch)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    reviews = [s for s, p in seen if "You are the developer" not in p]
+    fixes = [s for s, p in seen if "You are the developer" in p]
+    assert len(reviews) == 2 and len(fixes) == 1
+    for s in reviews:
+        assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+        assert {"permission": "read", "pattern": "*", "action": "allow"} in s["permissions"]
+        assert "tools" not in s
+    for s in fixes:
+        assert "permissions" not in s and "tools" not in s
+
+
+def test_review_round_explicit_permissions_win(monkeypatch, tmp_path):
+    """A spec may widen the read-only default with `permissions` (e.g. to look at files)."""
+    _patch(monkeypatch, [APPROVED])
+    seen = _spy_steps(monkeypatch)
+    permissions = [{"permission": "edit", "pattern": "review.json", "action": "allow"}]
+    pr_review._step_pr_review(
+        _ctx(tmp_path), {"repo": "o/r", "model": "m2", "permissions": permissions}, lambda m: None
+    )
+    assert seen and seen[0][0]["permissions"] == permissions
+
+
+def test_review_round_claude_code_gets_read_only_tools(monkeypatch, tmp_path):
+    """claude_code: the review round limits the built-ins to read-only tools."""
+    _patch(monkeypatch, [APPROVED])
+    seen = _spy_steps(monkeypatch)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "backend": "claude_code"}, lambda m: None)
+    step, _p = seen[0]
+    assert step["tools"] == pr_review.REVIEWER_TOOLS_CLAUDE_CODE
+    assert step["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+
+
+def test_reviewer_step_defaults_and_opt_in():
+    """`_reviewer_step` per backend; the original step def is left untouched."""
+    base: dict = {}
+    s = pr_review._reviewer_step(base, "opencode")
+    assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+    assert "tools" not in s and base == {}
+    assert pr_review._reviewer_step({"tools": "Read"}, "claude_code")["tools"] == "Read"
+    assert "tools" not in pr_review._reviewer_step({}, "copilot")  # no read-only default (docs/backends.md)
+    assert pr_review._reviewer_step({"permissions": []}, "opencode")["permissions"] == []
+
+
+def test_reviewer_permissions_map_to_opencode_rules():
+    """The default review rules reach opencode as: read allowed, shell/edit/web denied."""
+    from fabrikant.backends.opencode_cli import permission_rules
+
+    rules = permission_rules(list(pr_review.REVIEWER_PERMISSIONS))
+    assert rules["read"] == {"*": "allow"}
+    for tool in pr_review.REVIEWER_DENIED_TOOLS:
+        assert rules[tool] == {"*": "deny"}
