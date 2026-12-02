@@ -19,12 +19,15 @@ All notable changes to fabrikant are documented here. The format follows
   should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
   sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
   as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
-- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
-  the host, in the worktree the agent session just changed.
-  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
-  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
-  unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
-  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
+  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
+  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
+  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
+  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
+  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
+  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
+  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
+  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
 
 ### Added
 
@@ -127,6 +130,17 @@ All notable changes to fabrikant are documented here. The format follows
   and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+## [0.2.4] - 2026-12-02
+
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. 0.2.3 and earlier: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
 
 ## [0.2.3] - 2026-12-02
 

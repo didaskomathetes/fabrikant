@@ -15,16 +15,19 @@ import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 
+from .gitenv import append_config, hardened_git_env
 from .hosting import HostingError
 from .hosting.select import provider_for_remote
-
-GIT_CONFIG_COUNT = "GIT_CONFIG_COUNT"
 
 
 def origin_url(repo_root: Path) -> str:
     """URL of the ``origin`` remote ("" without one)."""
     p = subprocess.run(
-        ["git", "-C", str(repo_root), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=30
+        ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=hardened_git_env(),
     )
     return p.stdout.strip() if p.returncode == 0 else ""
 
@@ -35,13 +38,7 @@ def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str
     Appends to config entries ``base`` already carries."""
     url = urllib.parse.urlsplit(remote)
     key = f"http.{url.scheme}://{url.netloc}/.extraHeader"
-    env = dict(base)
-    count = int(env.get(GIT_CONFIG_COUNT) or 0)
-    for index, (name, value) in enumerate(headers.items(), start=count):
-        env[f"GIT_CONFIG_KEY_{index}"] = key
-        env[f"GIT_CONFIG_VALUE_{index}"] = f"{name}: {value}"
-    env[GIT_CONFIG_COUNT] = str(count + len(headers))
-    return env
+    return append_config(base, ((key, f"{name}: {value}") for name, value in headers.items()))
 
 
 def remote_env(repo_root: Path) -> dict[str, str] | None:
