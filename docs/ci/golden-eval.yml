@@ -1,37 +1,34 @@
-# Opt-in Golden-Run-Eval (Roadmap #130).
+# Opt-in golden run eval (ADR 0065).
 #
-# WICHTIG — Staging-Pfad: Diese Datei liegt vorübergehend unter `docs/ci/`,
-# weil die GitHub-App die `workflows`-Write-Permission nicht hat und deshalb
-# nichts nach `.github/workflows/` pushen darf. Endstandort:
-# `.github/workflows/golden-eval.yml` (dorthin verschieben, sobald die
-# Permission vorliegt). Inhalt ist final — nur der Pfad wandert.
+# Staging path: this file lives in `docs/ci/` because the GitHub App lacked the `workflows` write
+# permission and could not push to `.github/workflows/`. Final location:
+# `.github/workflows/golden-eval.yml` (move it there once the permission is granted). The content is
+# final; only the path changes.
 #
-# VORAUSSETZUNGEN (sonst endet der Job mit Exit 2 = Fehler, nicht Regression):
-#  - Golden-Dateien speichern nur Run-IDs. Der Baseline-Run muss im Run-Store
-#    des Runners existieren (gleiches FABRIKANT_HOME / gleicher Run-Store wie beim
-#    `golden capture`) — ein frischer GitHub-hosted Runner hat ihn NICHT; nutze
-#    einen self-hosted Runner oder stelle den Run-Store vorher wieder her.
-#  - Backend-Secrets der Loop-Steps (z. B. API-Keys) und ein `gh`-Token
-#    (GH_TOKEN) müssen im Job-Environment verfügbar sein.
-#  - Exit 0 = keine Regression, 1 = Regression, 2 = Fehler/inkonklusiv.
+# PREREQUISITES (otherwise the job ends with exit 2 = error, not regression):
+#  - Golden files store only run IDs. The baseline run must exist in the runner's run store
+#    (same FABRIKANT_HOME / same run store as for `golden capture`). A fresh GitHub-hosted runner
+#    does NOT have it: use a self-hosted runner or restore the run store first.
+#  - Backend secrets of the loop steps (e.g. API keys) and a `gh` token (GH_TOKEN) must be
+#    available in the job environment.
+#  - Exit 0 = no regression, 1 = regression, 2 = error/inconclusive.
 #
-# Wird NUR manuell ausgelöst (Actions → „golden-eval" → Run workflow) — läuft
-# bewusst nicht auf jedem Push/PR. Zweck: "diese Pipeline-Änderung hat meine
-# Loops nicht regressioniert" als prüfbare Aussage. Der Job schlägt fehl
-# (Exit != 0), wenn der Replay einer gepinnten Golden-Baseline abweicht.
+# Triggered ONLY manually (Actions → "golden-eval" → Run workflow); deliberately does not run on
+# every push/PR. Purpose: "this pipeline change did not regress my loops" as a checkable statement.
+# The job fails (exit != 0) when the replay of a pinned golden baseline deviates.
 name: golden-eval
 
 on:
   workflow_dispatch:
     inputs:
       project:
-        description: "Fabrikant-Project (Name der *.fabrikant.yaml)"
+        description: "fabrikant project (name of the *.fabrikant.yaml)"
         required: true
       loop:
-        description: "Loop-Name"
+        description: "Loop name"
         required: true
       golden:
-        description: "Golden-Name (leer = Loop-Name)"
+        description: "Golden name (empty = loop name)"
         required: false
         default: ""
 
@@ -51,7 +48,7 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Install dependencies
         run: uv sync --frozen
-      - name: Golden eval (Exit 0 = keine Regression)
+      - name: Golden eval (exit 0 = no regression)
         env:
           PROJECT: ${{ github.event.inputs.project }}
           LOOP: ${{ github.event.inputs.loop }}
