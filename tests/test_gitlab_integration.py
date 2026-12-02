@@ -7,11 +7,14 @@ the provider its base URL; agent runs are replaced by a recorder.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import subprocess
 import time
 import urllib.request
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -328,8 +331,6 @@ def test_human_gate_reads_the_merge_request(instance, provider, project, repo, m
 
 def test_git_fetch_and_push_authenticate_with_the_gitlab_token(instance, provider, repo, tmp_path, monkeypatch):
     """The project is private: git reaches it only with the token, which the remote URL does not carry."""
-    import subprocess
-
     from fabrikant import gitops
     from fabrikant.apicommit import push_branch
     from fabrikant.hosting import spec_context
@@ -359,3 +360,177 @@ def test_git_fetch_and_push_authenticate_with_the_gitlab_token(instance, provide
             ["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True
         ).stdout
     )
+
+
+def _pr_status(instance: Instance, *args: str) -> dict:
+    """Run the packaged pr-status.py as the `review-pr` template does, with the env a shell step of a GitLab run gets."""
+    import sys
+
+    from fabrikant import config
+
+    env = {
+        **os.environ,
+        "FABRIKANT_HOSTING": "gitlab",
+        "FABRIKANT_GITLAB_BASE_URL": instance.api_url,
+        "FABRIKANT_GITLAB_TOKEN": instance.token,
+    }
+    env.pop("FABRIKANT_REVIEWER_LOGIN", None)
+    done = subprocess.run(
+        [sys.executable, str(config.SCRIPTS_DIR / "pr-status.py"), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_review_pr_escalation_check_then_escalation_step(instance, provider, project, repo, monkeypatch):
+    """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop pauses and resumes."""
+    from fabrikant.steps import escalation
+
+    monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
+    created = _new_merge_request(instance, provider, project, repo, "stalled")
+    head = provider.get_pr(repo, created.number).head_sha
+    # GitLab lists the merge request's commits once it has computed its diff
+    assert [c.sha for c in _eventually(lambda: provider.pr_commits(repo, created.number))] == [head]
+    for _ in range(2):  # two rounds of changes requested, no commit in between
+        provider.create_pr_comment(
+            repo, created.number, f"Fix it\n<!-- fabrikant-review verdict=changes_requested sha={head} -->"
+        )
+    check = ["escalation-check", str(created.number), "--repo", repo, "--stall-rounds", "2", "--escalate"]
+
+    first = _pr_status(instance, *check)
+    again = _pr_status(instance, *check)
+
+    assert first["action"] == "escalate" and first["kind"] == "stalled" and first["escalated"] is True, first
+    assert again["action"] == "continue"
+    assert "needs human" in provider.get_pr(repo, created.number).labels
+    ctx = {"pr_number": str(created.number)}
+    waiting = escalation._step_escalation(ctx, {"repo": repo}, lambda msg: None)
+    assert waiting["needs_approval"] and waiting["approval"]["kind"] == "stalled"
+    resumed = escalation._step_escalation(ctx | {escalation.RESUME_FLAG: "true"}, {"repo": repo}, lambda msg: None)
+    assert resumed["ok"] and "needs human" not in provider.get_pr(repo, created.number).labels
+
+
+def test_pr_status_escalate_and_unsupported_commands(instance, provider, project, repo):
+    created = _new_merge_request(instance, provider, project, repo, "builder-escalates")
+    escalate = ["escalate", str(created.number), "--repo", repo, "--kind", "scope", "--why", "needs a decision"]
+
+    assert _pr_status(instance, *escalate, "--builder")["escalated"] is True
+    assert _pr_status(instance, *escalate)["escalated"] is False
+    notes = [c.body for c in provider.list_pr_comments(repo, created.number)]
+    assert sum("fabrikant-escalate kind=scope" in body for body in notes) == 1
+    with pytest.raises(AssertionError, match="works on GitHub only"):
+        _pr_status(instance, "merge-check", str(created.number), "--repo", repo)
+
+
+# ── The bundled `develop` loop end to end on GitLab ──
+
+STUB_DIR = Path(__file__).parent / "sandbox_stub"  # stand-in `claude` (as in tests/test_develop_runtimes_e2e.py)
+ANSWER = "answer = 42"
+LINT_CMD = f"grep -q '{ANSWER}' app.py && echo lint-ok"
+TEST_CMD = 'test "$(cat app.py)" = "answer = 42" && echo test-ok'
+DEVELOP_STEPS = ["prepare", "changes", "lint", "test", "ship", "pr", "review", "gate", "merge", "tier-approval"]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def _develop_project(instance: Instance) -> dict:
+    project = instance.call(
+        "POST", "/projects", {"name": f"dev-{uuid.uuid4().hex[:8]}", "initialize_with_readme": True}
+    )
+    action = {"action": "create", "file_path": "app.py", "content": "answer = 0\n"}
+    instance.call(
+        "POST",
+        f"/projects/{project['id']}/repository/commits",
+        {"branch": "main", "commit_message": "app", "actions": [action]},
+    )
+    return project
+
+
+def _clone(instance: Instance, remote: str, root: Path) -> None:
+    """A checkout whose `origin` is the plain URL: fabrikant has to authenticate fetch and push itself."""
+    auth = base64.b64encode(f"oauth2:{instance.token}".encode()).decode()
+    subprocess.run(
+        ["git", "-c", f"http.extraHeader=Authorization: Basic {auth}", "clone", "-q", remote, str(root)],
+        check=True,
+        capture_output=True,
+    )
+    for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+        _git(root, "config", key, value)
+
+
+def test_develop_loop_runs_end_to_end_on_gitlab(instance, projects_dir, runs_dir, tmp_path, monkeypatch):
+    """Real engine, template, git remote, merge request, review and merge on GitLab. Stand-ins: the agent CLI and
+    the human gate's LLM opinion. Provider and git authentication come from the spec, nothing is patched in."""
+    from fabrikant import config, engine, specs
+
+    project = _develop_project(instance)
+    repo = project["path_with_namespace"]
+    gitlab = GitLabProvider(base_url=instance.api_url)
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", instance.token)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(pr_review, "_HEAD_SYNC_INTERVAL_S", 0)
+
+    def opinion(ctx, step, emit):  # the gate's LLM opinion: not critical
+        ctx.update(gate_critical=False, gate_reason="not critical")
+        return {"ok": True, "summary": "gate_critical=False"}
+
+    monkeypatch.setattr(human_gate, "_step_llm", opinion)
+    root = tmp_path / "checkout"
+    _clone(instance, f"{instance.api_url.removesuffix('/api/v4')}/{repo}.git", root)
+    (tmp_path / "builder.md").write_text("You are the developer. Make the answer right.\n")
+    develop = {
+        "use": "develop",
+        "with": {
+            "repo": repo,
+            "prompt_file": str(tmp_path / "builder.md"),
+            "lint_cmd": LINT_CMD,
+            "test_cmd": TEST_CMD,
+            "builder_backend": "claude_code",
+            "builder_model": "builder-model",
+            "reviewer_backend": "claude_code",
+            "reviewer_model": "reviewer-model",
+            "review_rounds": 1,
+            "skip_blocked": False,  # GitLab has no issue dependencies
+        },
+    }
+    spec = {
+        "name": "develop-gitlab",
+        "root": str(root),
+        "repo": {"branch": "main"},
+        "hosting": "gitlab",
+        "gitlab_base_url": instance.api_url,
+        "loops": {"develop": develop},
+    }
+    (projects_dir / "develop-gitlab.fabrikant.yaml").write_text(json.dumps(spec))  # JSON is valid YAML
+    issue_ = gitlab.create_issue(repo, "Fix the answer", labels=["ready for development"])
+    # The template's own trigger picks the issue up (the run itself starts below, in this thread).
+    loaded = specs.load_projects()["develop-gitlab"]
+    trigger = loaded["loops"]["develop"]["triggers"][0]
+    started: list[tuple[str, dict]] = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: started.append((t, kw["initial_vars"])))
+    monkeypatch.setattr(scheduler, "loop_run_triggers", lambda n, ln: set())
+    fabrikant.Scheduler()._check_issue("develop-gitlab", "develop", loaded, trigger)
+    assert [t for t, _ in started] == [f"on_issue:#{issue_.number}"]
+
+    rec = engine.run_loop("develop-gitlab", "develop", trigger=started[0][0], initial_vars=started[0][1])
+
+    log = (config.RUNS_DIR / "develop-gitlab" / f"{rec['id']}.log").read_text(encoding="utf-8")
+    assert rec["status"] == "needs_approval" and rec["waiting_step"] == "tier-approval", log
+    assert [s["name"] for s in rec["steps"]] == DEVELOP_STEPS
+    assert all(s["status"] == "pass" for s in rec["steps"][:-1]), log
+    branch = f"fabrikant/auto/{issue_.number}"
+    (mr,) = gitlab.list_prs(repo, state="all", head=branch)
+    assert mr.labels == ["fabrikant-develop"] and f"Closes #{issue_.number}" in mr.body
+    merged = _eventually(lambda: (pr := gitlab.get_pr(repo, mr.number)).state == "merged" and pr)
+    assert merged.state == "merged"
+    content = instance.call("GET", f"/projects/{project['id']}/repository/files/app.py?ref=main")["content"]
+    assert base64.b64decode(content).decode().strip() == ANSWER
+    # GitLab closes the issue from the merge request's `Closes #N` once it lands on the default branch
+    assert _eventually(lambda: gitlab.get_issue(repo, issue_.number).state == "closed")

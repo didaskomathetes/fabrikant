@@ -129,6 +129,17 @@ class Comment:
 
 
 @dataclass
+class Commit:
+    """A normalized commit of a pull/merge request."""
+
+    sha: str
+    message: str
+    parents: list[str]
+    committed_at: str  # committer time, ISO 8601 as the host sends it
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
 class FileChange:
     """One changed file of a PR/MR diff (enough for the human_gate heuristics)."""
 
@@ -304,6 +315,14 @@ class Provider(ABC):
             state_reason=state_reason,
             duplicate_issue_id=duplicate_issue_id,
         )
+
+    def pr_commits(self, ref: str, number: int) -> list[Commit]:
+        """All commits of a pull/merge request, oldest first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: pr_commits")
+
+    def authenticated_login(self) -> str:
+        """Login of the account the credentials belong to. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: authenticated_login")
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
