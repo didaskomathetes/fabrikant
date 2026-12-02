@@ -229,10 +229,11 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
     retry with the token in the URL.
     Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
     refs/remotes/origin/<ref> stays stale."""
-    from .gitauth import remote_env  # gitauth → hosting → gitops
+    from .gitauth import git_env, remote_env  # gitauth → hosting → gitops
 
     refspec = [tracking_refspec(ref)] if ref else []
-    env = remote_env(repo_root)  # a host's own git authentication (GitLab), None on GitHub
+    # git_env: a tracked core.hooksPath an agent edited must not run with fabrikant's rights.
+    env = git_env(remote_env(repo_root))  # a host's own git authentication (GitLab), hooks off
     p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300, env=env)
     if p.returncode == 0:
         return
@@ -243,7 +244,9 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
         ).stdout.strip()
         auth_url = _github_token_url(remote, token)
         if auth_url:
-            p2 = netretry.run_git(["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300)
+            p2 = netretry.run_git(
+                ["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300, env=git_env()
+            )
             if p2.returncode == 0:
                 return
             raise GitError(f"git fetch (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)

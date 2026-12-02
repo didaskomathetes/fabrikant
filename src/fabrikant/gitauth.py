@@ -44,6 +44,21 @@ def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str
     return env
 
 
+def git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``base`` (default: the process env) plus git config that disables the repository's hooks.
+
+    A tracked ``core.hooksPath`` (or the default ``.git/hooks``) that an agent edited would otherwise run with
+    fabrikant's rights on ``commit``/``push``. ``GIT_CONFIG_*`` has command-line precedence, so it overrides the
+    repo's own config. Pre-existing ``GIT_CONFIG_*`` entries are preserved (the key is appended, not clobbered).
+    """
+    env = dict(base if base is not None else os.environ)
+    count = int(env.get(GIT_CONFIG_COUNT) or 0)
+    env[f"GIT_CONFIG_KEY_{count}"] = "core.hooksPath"
+    env[f"GIT_CONFIG_VALUE_{count}"] = "/dev/null"
+    env[GIT_CONFIG_COUNT] = str(count + 1)
+    return env
+
+
 def remote_env(repo_root: Path) -> dict[str, str] | None:
     """Environment for a git network command on ``repo_root``'s origin that authenticates it.
 
