@@ -42,7 +42,8 @@ non-gating, so look for it in the run log if PRs are never escalated.
 The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
 marker, own PRs → `COMMENT`, inline findings). A posted `changes_requested` is a successful run; a review that
-could not be posted is a failure.
+could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
+the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses.
 
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
@@ -168,7 +169,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | Parameter | Default | Meaning |
 |---|---|---|
 | `repo` | **required** | GitHub or GitLab repository, owner/name |
-| `prompt_file` | **required** | review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one |
+| `prompt_file` | **required** | review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one — must contain {target} and the JSON verdict contract |
 | `reviewer_model` | **required** | ≠ builder model (guiding principle 4) |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |

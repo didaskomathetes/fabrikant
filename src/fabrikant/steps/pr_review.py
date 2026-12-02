@@ -147,9 +147,15 @@ _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
 # The marker format is shared with `pr-status.py` (`post-review`) — keep the two in sync.
 REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+# Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
+# fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
+# posting, so the only marker in a posted review is the engine's own (marker forgery).
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
 COMMENT_EVENT = "COMMENT"  # own PRs: the host only allows comment reviews on one's own PR
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
+MAX_REVIEW_BODY_CHARS = 60000  # below GitHub's 65536-character limit for review bodies
+_SHORTENED_NOTE = "_(shortened: the review text exceeded the length limit)_"
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _OVERFLOW_HEADING = "### Weitere Anmerkungen (nicht inline)"
 
@@ -233,6 +239,31 @@ def _review_marker(verdict: str, sha: str) -> str:
     return f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
 
 
+def _strip_markers(text: str) -> str:
+    """Remove every fabrikant marker from agent-controlled text (marker forgery): the only
+    marker in a posted review is the engine's own. Repeated until nothing changes, because removing
+    a marker nested inside another can leave a valid one behind."""
+    while (stripped := _ANY_FABRIKANT_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
+def _code_fence(text: str) -> str:
+    """A backtick fence longer than any backtick run in ``text`` (a suggestion with backticks
+    must not break out of its code block)."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _cap_review_body(body: str) -> str:
+    """Cut the review body at a line boundary below ``MAX_REVIEW_BODY_CHARS`` and say so."""
+    if len(body) <= MAX_REVIEW_BODY_CHARS:
+        return body
+    cut = body.rfind("\n", 0, MAX_REVIEW_BODY_CHARS)
+    cut = cut if cut != -1 else MAX_REVIEW_BODY_CHARS
+    return f"{body[:cut].rstrip()}\n\n{_SHORTENED_NOTE}"
+
+
 def _diff_hunks(diff: str) -> dict[str, list[set[int]]]:
     """Commentable lines (new state, RIGHT) from a unified diff: per file a set of lines per hunk
     (``+`` and context lines). Mirrors `pr-status.py` `diff_lines`."""
@@ -268,8 +299,9 @@ def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]
         if len(inline) < MAX_INLINE and isinstance(line, int) and path and _finding_in_hunk(path, line, hunks):
             body = str(f.get("text") or "").strip()
             if suggestion := str(f.get("suggestion") or "").strip():
-                body = f"{body}\n\nSuggestion:\n```\n{suggestion}\n```" if body else suggestion
-            inline.append({"path": path, "line": line, "side": "RIGHT", "body": body})
+                fence = _code_fence(suggestion)
+                body = f"{body}\n\nSuggestion:\n{fence}\n{suggestion}\n{fence}" if body else suggestion
+            inline.append({"path": path, "line": line, "side": "RIGHT", "body": _strip_markers(body)})
         else:
             overflow.append(f)
     return inline, overflow
@@ -327,7 +359,9 @@ def _post_verdict(
     reviewer = _reviewer_login(reviewer_provider)
     own_pr = bool(reviewer) and reviewer == pr.author
     inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff))
-    body = _review_body(verdict, overflow)
+    # Agent text (summary, findings, acceptance) is stripped of fabrikant markers (marker
+    # forgery) and capped below the host limit; the only marker is the engine's own.
+    body = _cap_review_body(_strip_markers(_review_body(verdict, overflow)))
     body = (
         f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
         if body

@@ -8,7 +8,7 @@
 # `changes_requested` is a successful run; a review that could not be posted is a failure.
 params:
   repo: null  # GitHub or GitLab repository, owner/name
-  prompt_file: null  # review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one
+  prompt_file: null  # review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one — must contain {target} and the JSON verdict contract
   reviewer_model: null  # ≠ builder model (guiding principle 4)
   reviewer_backend: copilot  # agent backend of the reviewer
   pr_label: fabrikant  # manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010)
