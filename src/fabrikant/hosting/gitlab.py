@@ -562,8 +562,14 @@ class GitLabProvider(Provider):
     def pr_diff(self, ref, number):
         return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
-    def post_review(self, ref, number, *, event, body=""):
+    def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
         mr = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        # GitLab notes have no per-line anchoring: fold inline comments into the note body.
+        if comments:
+            notes = "\n\n".join(
+                f"**`{c.get('path')}:{c.get('line')}`**\n{c.get('body', '')}" for c in comments
+            )
+            body = f"{body}\n\n{notes}".strip() if body else notes
         # Approve first: a refused approval (e.g. 401 for the author's own merge request) then leaves no note
         # behind, like GitHub's review, which is posted with its text or not at all.
         if event == "APPROVE":

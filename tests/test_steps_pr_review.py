@@ -27,7 +27,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     ``heads``: Sequenz der PR-Head-SHAs, die GitHub nacheinander meldet
     (letzter Wert bleibt stehen); Default: sofort der gepushte Commit."""
-    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "head_polls": 0, "diffs": 0}
+    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0}
     heads = list(heads or [PUSHED_SHA])
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
     monkeypatch.setattr(pr_review, "_HEAD_SYNC_INTERVAL_S", 0)
@@ -43,7 +43,9 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
             calls["reviews"].append((token, payload))
             return {}
         if method == "GET" and url.endswith("/pulls/7"):
-            calls["head_polls"] += 1
+            # Every get_pr: head binding (round start + the head-moved check in _post_verdict)
+            # and the _wait_for_head polls after a fix push.
+            calls["get_pr_calls"] += 1
             return {"head": {"sha": heads.pop(0) if len(heads) > 1 else heads[0]}}
         return {}
 
@@ -83,14 +85,17 @@ def test_rereview_waits_for_pushed_head(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [CHANGES, APPROVED], heads=["old", "old", PUSHED_SHA])
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
-    assert calls["head_polls"] == 3
+    # head-binding get_pr (round start + head-moved check) per round, plus the _wait_for_head polls
+    # after the fix push (the shared `heads` sequence is consumed by all of them).
+    assert calls["get_pr_calls"] == 5
     assert calls["diffs"] == 2
 
 
 def test_first_round_does_not_poll_head(monkeypatch, tmp_path):
+    """First round: no _wait_for_head loop (no pushed head) — only the head-binding get_pr calls."""
     calls = _patch(monkeypatch, [APPROVED])
     pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
-    assert calls["head_polls"] == 0
+    assert calls["get_pr_calls"] == 2  # round-start head binding + the head-moved check in _post_verdict
 
 
 def test_head_sync_timeout_fails_without_stale_review(monkeypatch, tmp_path):
@@ -227,6 +232,7 @@ def test_unparseable_verdict_exhausts_retries(monkeypatch, tmp_path):
 def test_backend_error_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_diff", lambda repo, n, tok: "diff")
+    monkeypatch.setattr(gitops, "_gh_api", lambda *a, **k: {"head": {"sha": PUSHED_SHA}})
     monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a, **k: {"ok": False, "summary": "backend down"})
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
@@ -355,8 +361,10 @@ def test_pr_number_from_api_lookup(monkeypatch, tmp_path):
     _patch(monkeypatch, [APPROVED])
 
     def _api(method, url, token, payload=None, accept=None):
+        if method == "GET" and url.endswith("/pulls/12"):
+            return {"head": {"sha": PUSHED_SHA}}  # head binding (get_pr)
         if method == "GET":
-            assert "head=o%3Adev" in url  # owner:branch, URL-encoded
+            assert "head=o%3Adev" in url  # owner:branch, URL-encoded (list_prs lookup)
             return [{"number": 12}]
         return {}
 
@@ -542,3 +550,211 @@ def test_no_fix_checks_runs_nothing(monkeypatch, tmp_path):
     ran = _fake_shell(monkeypatch, {})
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "critic"}, lambda m: None)
     assert res["ok"] is True and ran == []
+
+
+# ---------------------------------------------------------------- ADR 0071 s.2: the engine posts the review
+# The agent holds no token — the engine collects the verdict and posts the review with the
+# reviewer identity: head binding (commit_id), verdict marker (ADR 0024), idempotency,
+# own PRs → COMMENT, inline findings. A posted changes_requested (max_rounds 0) is a success.
+
+# A real diff with one hunk: commentable lines (RIGHT) are 1 (ctx), 2 (+), 3 (ctx).
+DIFF_WITH_HUNK = (
+    "diff --git a/f.py b/f.py\n"
+    "+++ b/f.py\n"
+    "@@ -1,3 +1,4 @@\n"
+    " line1\n"
+    "+new line\n"
+    " line3\n"
+)
+
+
+def _patch_diff(monkeypatch, diff):
+    monkeypatch.setattr(gitops, "_gh_diff", lambda repo, n, tok: diff)
+
+
+def test_review_body_carries_marker_and_commit_id(monkeypatch, tmp_path):
+    """The posted review binds the reviewed commit (commit_id) and carries the verdict marker."""
+    calls = _patch(monkeypatch, [APPROVED])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert len(calls["reviews"]) == 1
+    _token, payload = calls["reviews"][0]
+    assert payload["event"] == "APPROVE"
+    assert payload["commit_id"] == PUSHED_SHA  # head binding
+    assert f"verdict=approved sha={PUSHED_SHA}" in payload["body"]  # marker (ADR 0024)
+
+
+def test_idempotency_no_second_review_for_same_sha(monkeypatch, tmp_path):
+    """A review by the reviewer with a marker for this SHA already exists → nothing is posted."""
+    full_sha = "a" * 40  # the marker regex requires a full 40-hex SHA
+    calls = _patch(monkeypatch, [APPROVED], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [{"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} -->"}]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["reviews"] == []  # nothing posted (idempotency)
+
+
+def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
+    """The reviewer is the PR author → COMMENT instead of APPROVE/REQUEST_CHANGES."""
+    calls = _patch(monkeypatch, [APPROVED])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+            return {}
+        if url.endswith("/user"):
+            return {"login": "author"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": PUSHED_SHA}, "user": {"login": "author"}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert len(calls["reviews"]) == 1
+    assert calls["reviews"][0][1]["event"] == "COMMENT"
+
+
+def test_inline_comments_from_findings(monkeypatch, tmp_path):
+    """Findings with path+line in the diff → inline comments; the rest goes into the summary."""
+    calls = _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    # One finding in the hunk (f.py:2), one outside (g.py:99) → overflow.
+    verdict = json.dumps(
+        {
+            "verdict": "changes_requested",
+            "findings": [
+                {"severity": "high", "text": "bug in f.py", "path": "f.py", "line": 2, "suggestion": "fix it"},
+                {"severity": "medium", "text": "issue in g.py", "path": "g.py", "line": 99},
+            ],
+            "summary": "fix it",
+        }
+    )
+    monkeypatch.setattr(
+        pr_review, "_step_agent_backend", lambda *a, **k: {"ok": True, "output": verdict, "usage": {"total_tokens": 1}}
+    )
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True  # review-only: a posted changes_requested is a successful run
+    assert len(calls["reviews"]) == 1
+    payload = calls["reviews"][0][1]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert payload["commit_id"] == PUSHED_SHA
+    assert len(payload["comments"]) == 1  # only the in-hunk finding is inline
+    assert payload["comments"][0]["path"] == "f.py" and payload["comments"][0]["line"] == 2
+    assert payload["comments"][0]["side"] == "RIGHT"
+    assert "fix it" in payload["comments"][0]["body"]  # suggestion folded in
+    assert "issue in g.py" in payload["body"]  # the out-of-hunk finding is in the summary
+
+
+def test_head_moved_during_review_not_posted(monkeypatch, tmp_path):
+    """The head moved between the round start and the post → nothing is posted (transient)."""
+    calls = _patch(monkeypatch, [APPROVED], heads=[PUSHED_SHA, "moved"])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert calls["reviews"] == []  # nothing posted (stale)
+
+
+def test_review_only_changes_requested_is_success(monkeypatch, tmp_path):
+    """max_rounds 0 (review-only): a posted changes_requested is a successful run."""
+    calls = _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert "changes_requested" in res["summary"]
+    assert len(calls["reviews"]) == 1
+    assert calls["reviews"][0][1]["event"] == "REQUEST_CHANGES"
+    assert calls["fixes"] == 0  # no fix round (review-only)
+
+
+def test_prompt_file_replaces_builtin_template(monkeypatch, tmp_path):
+    """prompt_file (relative to the spec) replaces the built-in review template."""
+    _patch(monkeypatch, [APPROVED])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    prompts = []
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda ctx, step, emit, backend, prompt: prompts.append(prompt)
+        or {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}},
+    )
+    pf = tmp_path / "review.prompt.md"
+    pf.write_text("CUSTOM TEMPLATE {target}", encoding="utf-8")
+    ctx = _ctx(tmp_path)
+    ctx["spec_path"] = str(tmp_path / "app.fabrikant.yaml")
+    pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "prompt_file": "review.prompt.md"}, lambda m: None)
+    assert len(prompts) == 1
+    assert "CUSTOM TEMPLATE" in prompts[0]
+    assert "diff --git" in prompts[0]  # the {target} placeholder was filled with the diff
+
+
+def test_post_failure_is_transient(monkeypatch, tmp_path):
+    """A post error (not 422) → a clean transient failure (the run can be retried)."""
+    calls = _patch(monkeypatch, [APPROVED])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews") and method == "POST":
+            raise RuntimeError("500: server error")
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": PUSHED_SHA}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert "500" in res["summary"]
+
+
+def test_inline_422_fallback(monkeypatch, tmp_path):
+    """Inline comments rejected (422) → the review is posted without inline comments."""
+    calls = _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    verdict = json.dumps(
+        {
+            "verdict": "changes_requested",
+            "findings": [{"severity": "high", "text": "bug", "path": "f.py", "line": 2}],
+            "summary": "fix",
+        }
+    )
+    monkeypatch.setattr(
+        pr_review, "_step_agent_backend", lambda *a, **k: {"ok": True, "output": verdict, "usage": {"total_tokens": 1}}
+    )
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            calls["reviews"].append((token, payload))
+            if payload and payload.get("comments"):
+                raise RuntimeError("422: inline comments not allowed")
+            return {}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": PUSHED_SHA}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert len(calls["reviews"]) == 2  # first with inline (422), second without
+    assert calls["reviews"][0][1].get("comments")  # the rejected attempt carried inline comments
+    assert not calls["reviews"][1][1].get("comments")  # the fallback has none
