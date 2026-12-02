@@ -54,7 +54,7 @@ from .runs import (
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog, session_totals
-from .specs import load_projects
+from .specs import load_projects, with_default_repo
 from .steps import (
     _notify,
     _step_agent,
@@ -664,7 +664,7 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     step_record.update(name=sname, type=step["type"], status="running")
     t0 = time.time()
     try:
-        res = _dispatch_step(rn.ctx, effective_step(rn.spec, step), rn.emit)
+        res = _dispatch_step(rn.ctx, effective_step(rn.spec, with_default_repo(rn.spec, step)), rn.emit)
         dur = round(time.time() - t0, 2)
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).

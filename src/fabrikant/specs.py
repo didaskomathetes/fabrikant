@@ -553,13 +553,24 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+# Step types whose `repo` defaults to the project-level `github:`.
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+
+
+def with_default_repo(spec: dict, step: dict) -> dict:
+    """Step with `repo` filled from the project's `github:` when the step has none."""
+    if step.get("type") in REPO_STEP_TYPES and not step.get("repo") and spec.get("github"):
+        return {**step, "repo": spec["github"]}
+    return step
+
+
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs = []
-    if not st.get("repo"):
+    if not (st.get("repo") or spec.get("github")):
         errs.append(_t("specs.pr_review_without_repo_owner", where=where))
     if not st.get("model"):
         errs.append(_t("specs.pr_review_without_model_required", where=where))

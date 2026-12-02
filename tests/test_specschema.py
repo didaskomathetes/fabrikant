@@ -321,7 +321,6 @@ def test_schema_and_semantic_errors_are_not_duplicated(tmp_path):
         ({"type": "state", "action": "set"}, "key"),
         ({"type": "verify"}, "checks"),
         ({"type": "review"}, "model"),
-        ({"type": "pr_review", "model": "m"}, "repo"),
         ({"type": "alert_route"}, "routes"),
     ],
 )
@@ -507,3 +506,28 @@ def test_permissions_rule_objects_validate(step):
 def test_permissions_invalid_rules_rejected(step_type, permissions):
     step = {"type": step_type, "prompt": "x", "model": "m", "repo": "o/r", "permissions": permissions}
     assert validate_spec(_with_step(step)) != []
+
+
+def test_pr_review_repo_defaults_to_project_github():
+    spec = _with_step({"type": "pr_review", "model": "m"})
+    from fabrikant import specs
+
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)
+    spec["github"] = "o/r"
+    assert validate_spec(spec) == []
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(spec)
+    assert "pr_review" not in str(exc.value)
+
+
+def test_with_default_repo():
+    from fabrikant.specs import with_default_repo
+
+    spec = {"github": "o/r"}
+    for typ in ("pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"):
+        assert with_default_repo(spec, {"type": typ})["repo"] == "o/r"
+        assert with_default_repo(spec, {"type": typ, "repo": "a/b"})["repo"] == "a/b"
+    assert "repo" not in with_default_repo(spec, {"type": "shell"})
+    assert "repo" not in with_default_repo({}, {"type": "pr"})
