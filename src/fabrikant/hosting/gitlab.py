@@ -23,6 +23,7 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -37,6 +38,7 @@ from .. import httpsafe, netretry
 from .base import (
     GITHUB_HOST,
     Comment,
+    Commit,
     CompareResult,
     FileChange,
     HostingConfigError,
@@ -63,6 +65,8 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+# What GitHub's ``closed`` means for merge requests: closed without merging, or merged.
+_CLOSED_MR_STATES = ("closed", "merged")
 # ``detailed_merge_status`` values while GitLab still computes whether a merge request can be merged (also the
 # pending values of the older ``merge_status``, read where ``detailed_merge_status`` is missing).
 _MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approvals_syncing"})
@@ -73,6 +77,14 @@ _STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's voca
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
 _DIFF_POLL_INTERVAL_S = 1.0
+
+# Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
+_GIT_USER = "oauth2"
+_GIT_SCHEMES = ("https", "http")
+
+# Notes come newest first by default; the port promises the oldest first.
+_NOTES_ORDER = "order_by=created_at&sort=asc"
+_PAGE_SIZE = 100  # GitLab's maximum ``per_page``
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -171,6 +183,28 @@ def _comment_from(raw: dict) -> Comment:
         body=str(raw.get("body") or ""),
         created_at=str(raw.get("created_at", "")),
         url=str(raw.get("web_url", "")),
+        raw=raw,
+    )
+
+
+def _edit_payload(title: str | None, body: str | None, state: str | None) -> dict[str, Any]:
+    """Update payload of an issue or merge request (GitLab: ``description``, ``state_event``)."""
+    payload: dict[str, Any] = {}
+    if title is not None:
+        payload["title"] = title
+    if body is not None:
+        payload["description"] = body
+    if state is not None:
+        payload["state_event"] = "close" if state == "closed" else "reopen"
+    return payload
+
+
+def _commit_from(raw: dict) -> Commit:
+    return Commit(
+        sha=str(raw.get("id", "")),
+        message=str(raw.get("message") or raw.get("title") or ""),
+        parents=[str(p) for p in raw.get("parent_ids") or []],
+        committed_at=str(raw.get("committed_date") or raw.get("created_at") or ""),
         raw=raw,
     )
 
@@ -333,13 +367,7 @@ class GitLabProvider(Provider):
 
     def edit_issue(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
         # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
-        payload: dict[str, Any] = {}
-        if title is not None:
-            payload["title"] = title
-        if body is not None:
-            payload["description"] = body
-        if state is not None:
-            payload["state_event"] = "close" if state == "closed" else "reopen"
+        payload = _edit_payload(title, body, state)
         return _issue_from(self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", payload))
 
     def add_labels(self, ref, number, labels):
@@ -374,8 +402,35 @@ class GitLabProvider(Provider):
         return _comment_from(self._request("POST", path, {"body": body}))
 
     def list_pr_comments(self, ref, number, *, page=1, per_page=100):
-        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?page={page}&per_page={per_page}"
+        path = (
+            f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
+        )
         return [_comment_from(it) for it in (self._request("GET", path) or [])]
+
+    def edit_pr(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
+        # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", _edit_payload(title, body, state))
+
+    def pr_commits(self, ref, number):
+        pid = self._pid(ref)
+        raws: list[dict] = []
+        page = 1
+        while True:
+            batch = self._request(
+                "GET", f"/projects/{pid}/merge_requests/{number}/commits?page={page}&per_page={_PAGE_SIZE}"
+            )
+            raws.extend(batch or [])
+            if len(batch or []) < _PAGE_SIZE:
+                break
+            page += 1
+        # GitLab lists the newest commit first; some versions leave out the parents, which the commit itself names.
+        return [_commit_from(raw if raw.get("parent_ids") else self._commit(pid, raw)) for raw in reversed(raws)]
+
+    def _commit(self, pid: str, raw: dict) -> dict:
+        return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
+
+    def authenticated_login(self):
+        return str((self._request("GET", "/user") or {}).get("username", ""))
 
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
@@ -408,7 +463,7 @@ class GitLabProvider(Provider):
 
     def list_comments(self, ref, number, *, page=1, per_page=100):
         items = self._request(
-            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?page={page}&per_page={per_page}"
+            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
         )
         return [_comment_from(it) for it in (items or [])]
 
@@ -421,11 +476,20 @@ class GitLabProvider(Provider):
         return _pr_from(self._request("GET", f"/projects/{self._pid(ref)}/merge_requests/{number}"))
 
     def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
-        query: dict[str, Any] = {
-            "state": _MR_STATE_MAP.get(state, state),
-            "page": page,
-            "per_page": per_page,
-        }
+        if state == "closed":
+            # GitHub's closed pull requests include the merged ones; GitLab keeps ``merged`` apart. Both lists are paged
+            # alike, so a page is short only once both are exhausted (the caller's end-of-list test still holds).
+            return [
+                pr
+                for gitlab_state in _CLOSED_MR_STATES
+                for pr in self._list_mrs(ref, gitlab_state, labels=labels, head=head, page=page, per_page=per_page)
+            ]
+        return self._list_mrs(
+            ref, _MR_STATE_MAP.get(state, state), labels=labels, head=head, page=page, per_page=per_page
+        )
+
+    def _list_mrs(self, ref, state, *, labels, head, page, per_page):
+        query: dict[str, Any] = {"state": state, "page": page, "per_page": per_page}
         if labels:
             query["labels"] = ",".join(labels)
         if head:
@@ -538,6 +602,23 @@ class GitLabProvider(Provider):
             payload["author_email"] = author.get("email", "")
         res = self._request("POST", f"/projects/{self._pid(ref)}/repository/commits", payload)
         return str(res["id"])
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """Basic auth with the GitLab token, for an http(s) remote on this provider's API host only.
+
+        A remote with its own credentials keeps them, and the token never goes over plain http to a host whose API
+        speaks https."""
+        url, api = urllib.parse.urlsplit(remote), urllib.parse.urlsplit(self._base)
+        same_host = url.netloc.lower() == api.netloc.lower() and url.scheme in _GIT_SCHEMES
+        if not same_host or url.username or (url.scheme == "http" and api.scheme != "http"):
+            return {}
+        try:
+            token = gitlab_token()
+        except HostingError:
+            return {}
+        credentials = base64.b64encode(f"{_GIT_USER}:{token}".encode()).decode()
+        return {"Authorization": f"Basic {credentials}"}
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:

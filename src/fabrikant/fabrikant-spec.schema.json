@@ -35,6 +35,14 @@
       "type": "string",
       "description": "Code-hosting provider name, e.g. github, gitlab, or a registered third-party provider. Inferred from the repo host if omitted."
     },
+    "gitlab_host": {
+      "type": "string",
+      "description": "GitLab host for owner/name repos (default FABRIKANT_GITLAB_HOST, else gitlab.com). git fetch/push authenticate with the GitLab token on this host only."
+    },
+    "gitlab_base_url": {
+      "type": "string",
+      "description": "GitLab API base URL, e.g. http://gitlab.internal/api/v4 for an instance without https; overrides gitlab_host for API calls and git authentication."
+    },
     "repo": {
       "type": "object",
       "description": "Git repo of the project: every run gets a worktree detached on origin/<branch> (ADR 0028).",

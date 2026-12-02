@@ -33,8 +33,14 @@ then `fabrikant validate`.
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
-`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` (the server Docker image ships
-`gh`; pass `GH_TOKEN`). The step is non-gating, so look for it in the run log if PRs are never escalated.
+`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
+ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and token instead (the spec needs
+`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image); it reads the
+verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
+non-gating, so look for it in the run log if PRs are never escalated.
+
+On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
+the GitHub-only features: [GitLab](configuration.md#gitlab).
 
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
@@ -79,6 +85,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `builder_context` | `[]` | extra_context of the builder step (changes) |
 | `review_context` | `[]` | extra_context of the review step (pr_review: review and fix prompt) |
 | `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
+| `skip_blocked` | `true` | wait for unresolved "blocked by" dependencies (ADR 0031); GitLab has none: set false |
 
 ### `docs`
 

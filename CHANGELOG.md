@@ -19,17 +19,12 @@ All notable changes to fabrikant are documented here. The format follows
   should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
   sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
   as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
-- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
-  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
-  reaches the server).
 - Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
   the host, in the worktree the agent session just changed.
   **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
   image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
   unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
   block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
-- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
-  followed it and could bundle another repository on the host and write the result into it.
 
 ### Added
 
@@ -39,6 +34,17 @@ All notable changes to fabrikant are documented here. The format follows
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- GitLab: `pr-status.py escalation-check` and `escalate` (what the templates `review-pr` and `escalation` run) work
+  on merge requests through fabrikant's hosting provider, without `gh`. Shell steps of a run get the spec's
+  `hosting`, `gitlab_host` and `gitlab_base_url` as `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+  `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
+  GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
+  `Provider.authenticated_login` (default: not supported).
+- GitLab support for the bundled loops `develop`, `review-pr` and `escalation`: the `develop` loop runs end to end on
+  a real GitLab in CI with a stand-in agent. What is GitHub-only (relay, `commit_via: api`, native issue
+  dependencies, `update_branch`) is listed in [configuration](docs/configuration.md#gitlab). Template `develop`:
+  parameter `skip_blocked` (default `true`, unchanged); set it to `false` on GitLab, which has no issue dependencies.
+  Spec fields `gitlab_host` and `gitlab_base_url` are now in the schema and the spec reference.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
 - Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
   agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
@@ -63,10 +69,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- The `llm-guard` detector (extra `injection-llm-guard`) no longer uses the `llm-guard` library, which is no longer
-  maintained (archived upstream). It loads the same model through `transformers` 5.10 or newer. Detector and extra
-  keep their names; findings now show the model's injection probability. This drops the vulnerable versions of
-  `transformers` and `json-repair`. A GPU is not needed. As installed from 0.2.x, the old extra failed to import.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -90,8 +92,16 @@ All notable changes to fabrikant are documented here. The format follows
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
   before, a merge right after the merge request was created failed with HTTP 405. The `escalation` step reads and
   changes the merge request (comments, labels) instead of the issue with the same number.
-- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
-  hosts use git's own credential setup.
+- GitLab: `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with
+  the GitLab token when `origin` is on the configured GitLab host (`gitlab_base_url`, `gitlab_host`,
+  `FABRIKANT_GITLAB_HOST`, default `gitlab.com`); before, they needed a git credential helper set up by hand.
+  The token is passed as an HTTP header in git's environment, never in the remote URL.
+- GitLab: `on_pr` with `states: [closed]` also fires on merged merge requests, as it does on merged pull requests
+  on GitHub. The `issue` step with `number: "{pr_number}"` labels, comments, edits and closes the merge request
+  instead of the issue with the same number. `pr_merge` with `update_branch: true` merges without the update
+  (GitLab has none) instead of failing.
+- GitLab: comments are read oldest first, as the port promises; the `escalation` step showed the oldest
+  escalation reason of a merge request instead of the latest.
 - GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
   request for its branch again instead of failing to create a second one.
 - GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
@@ -117,6 +127,30 @@ All notable changes to fabrikant are documented here. The format follows
   and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+## [0.2.3] - 2026-12-02
+
+### Security
+
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
+## [0.2.2] - 2026-12-01
+
+### Security
+
+- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
+
+### Fixed
+
+- The `llm-guard` detector (extra `injection-llm-guard`) failed to import as installed. It no longer uses the
+  `llm-guard` library, which is no longer maintained (archived upstream), and loads the same model through
+  `transformers` 5.10 or newer. Detector and extra keep their names; findings now show the model's injection
+  probability. This drops the vulnerable versions of `transformers` and `json-repair`. A GPU is not needed.
 
 ## [0.2.1] - 2026-11-30
 
