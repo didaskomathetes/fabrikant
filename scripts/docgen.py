@@ -369,6 +369,13 @@ def _flatten(values: object, prefix: KeyPath = ()) -> list[tuple[KeyPath, object
     return [(prefix, values)]
 
 
+def _parents(values: object, prefix: KeyPath = ()) -> list[KeyPath]:
+    """Key paths of the non-empty mappings of a values tree, the root (``()``) first."""
+    if not (isinstance(values, dict) and values):
+        return []
+    return [prefix] + [p for k, v in values.items() for p in _parents(v, (*prefix, str(k)))]
+
+
 def helm_path(path: KeyPath) -> str:
     """The path as Helm ``--set`` takes it: dots inside a key are escaped (``a\\.b``)."""
     return ".".join(key.replace(".", "\\.") for key in path)
@@ -405,8 +412,10 @@ def schema_constraints(schema: dict, path: KeyPath, value_type: str = "") -> str
         if node is None:
             return ""
     parts = []
-    if "type" in node and _SCHEMA_TYPES.get(node["type"], node["type"]) != value_type:
-        parts.append(f"type `{json.dumps(node['type'])}`")
+    declared = node.get("type")
+    # A union type is a list (``["string", "null"]``); it never equals a single default type, so always show it.
+    if declared is not None and (isinstance(declared, list) or _SCHEMA_TYPES.get(declared, declared) != value_type):
+        parts.append(f"type `{json.dumps(declared)}`")
     if "enum" in node:
         parts.append("one of " + ", ".join(f"`{json.dumps(v)}`" for v in node["enum"]))
     parts += [f"{label} `{node[key]}`" for key, label in _SCHEMA_LIMITS if key in node]
@@ -426,8 +435,15 @@ def render_helm_values(chart: str) -> str:
     schema_file = chart_dir / "values.schema.json"
     schema = json.loads(schema_file.read_text(encoding="utf-8")) if schema_file.exists() else {}
     comments = values_comments(text)
+    data = yaml.safe_load(text)
     rows = []
-    for path, value in _flatten(yaml.safe_load(text)):
+    # Objects are not leaves, but their own schema constraints (``required``, ``additionalProperties``) must show.
+    for path in _parents(data):
+        constraints = schema_constraints(schema, path, "object")
+        if constraints:
+            label = f"`{helm_path(path)}`" if path else "*(root)*"
+            rows.append((label, "object", "", _cell(constraints), _cell(comments.get(path, ""))))
+    for path, value in _flatten(data):
         # A key without a comment of its own takes the nearest commented parent's.
         note = next((comments[path[:n]] for n in range(len(path), 0, -1) if path[:n] in comments), "")
         rows.append(

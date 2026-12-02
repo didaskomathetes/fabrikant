@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -205,3 +206,26 @@ def test_schema_constraints_cover_nested_keywords_and_type_mismatch():
     assert docgen.schema_constraints(schema, ("n",), "integer") == 'type `"string"`'
     schema["properties"]["env"]["additionalProperties"]["type"] = "integer"
     assert docgen.schema_constraints(schema, ("env",), "object") == 'additionalProperties `{"type": "integer"}`'
+
+
+def test_schema_constraints_accept_union_types():
+    schema = {"properties": {"s": {"type": ["string", "null"]}}}
+
+    assert docgen.schema_constraints(schema, ("s",), "string") == 'type `["string", "null"]`'
+
+
+def test_helm_values_table_shows_constraints_of_parent_objects_and_root(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("# Auth\nauth:\n  user: x\n", encoding="utf-8")
+    schema = {"required": ["auth"], "properties": {"auth": {"type": "object", "required": ["user"]}}}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+    assert '| *(root)* | object |  | required `["auth"]` |' in table
+    assert '| `auth` | object |  | required `["user"]` | Auth |' in table
+
+    schema["properties"]["auth"]["required"] = ["user", "pw"]
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert docgen.render_helm_values("c") != table
