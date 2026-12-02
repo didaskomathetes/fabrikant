@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -360,6 +361,51 @@ def test_git_fetch_and_push_authenticate_with_the_gitlab_token(instance, provide
             ["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True
         ).stdout
     )
+
+
+# ── ADR 0076, stage 1: verify the unknowns against a real GitLab, before designing around them ──
+
+
+def test_capability_description_edit_authorship(instance, provider, project, repo):
+    """The relay authorization gate (ADR 0037 d.7) must prove who wrote the current body.
+
+    GitLab has no ``userContentEdits`` equivalent; description edits are expected to appear only as notes.
+    This verifies that a note records the edit with an author and a time, so the gate can be proven. If GitLab
+    cannot prove it, relay stays unavailable here (ADR 0076 consequence)."""
+    issue = provider.create_issue(repo, "Brief", body="v1")
+    notes_path = f"/projects/{project['id']}/issues/{issue.number}/notes?per_page=100"
+    before = {n["id"] for n in instance.call("GET", notes_path)}
+    provider.edit_issue(repo, issue.number, body="v2")
+    new = [n for n in instance.call("GET", notes_path) if n["id"] not in before]
+    assert new, "editing the description created no note — the gate cannot prove the body's author"
+    note = max(new, key=lambda n: n.get("created_at") or "")
+    author = (note.get("author") or {}).get("username")
+    assert author, f"description-edit note names no author: {note}"
+    assert note.get("created_at"), f"description-edit note has no time: {note}"
+
+
+def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path):
+    """The relay ``git-ref`` archive stores the audit trail in a hidden ref ``refs/fabrikant/relay/<N>/audit-<k>``,
+    outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push (ADR 0076 stage 1)."""
+    from fabrikant import gitops
+    from fabrikant.hosting import spec_context
+
+    branch = f"capref-{uuid.uuid4().hex[:6]}"
+    instance.commit(project["id"], branch)
+    head = instance.call("GET", f"/projects/{project['id']}/repository/branches/{branch}")["commit"]["id"]
+    ref = f"refs/fabrikant/relay/1/audit-{uuid.uuid4().hex[:6]}"
+    remote = f"{instance.api_url.removesuffix('/api/v4')}/{repo}.git"
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote], check=True)
+    with spec_context({"hosting": "gitlab", "gitlab_base_url": instance.api_url}):
+        gitops._git_fetch(root, branch)
+        push = subprocess.run(
+            ["git", "-C", str(root), "push", "-q", "origin", f"{head}:{ref}"], capture_output=True, text=True
+        )
+    assert push.returncode == 0, f"GitLab refused the custom ref push: {push.stderr}"
+    got = instance.call("GET", f"/projects/{project['id']}/repository/refs/{urllib.parse.quote(ref)}")
+    assert got["name"] == ref and got["commit"]["id"] == head, got
 
 
 def _pr_status(instance: Instance, *args: str) -> dict:
