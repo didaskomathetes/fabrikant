@@ -13,6 +13,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
+  agent's text — an injected reviewer can no longer plant a verdict marker.
 - `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
   `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
   credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
@@ -72,6 +74,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
+  review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
+  must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
+  without `{target}` is a configuration error. Known gap: the review no longer reads the linked issue's acceptance
+  criteria or the `fabrikant-quality` report, because the agent holds no token to load them.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
