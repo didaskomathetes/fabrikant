@@ -226,7 +226,7 @@ stateDiagram-v2
 - (+) Aborted and transiently failed triggers heal themselves, also across restarts.
 - (+) Exhausted jobs are visible and can be kicked off again with one click.
 - (−) Loops with `retry` must be idempotent (branch/PR already exists, comment already
-  posted). `develop` only gets `retry` once that is clarified.
+  posted). `develop` only gets `retry` once that is clarified (idempotency keys: issue #267).
 - (−) Loops with an approval gate make a new approval request per attempt (up to `max` + 1 for
   the same trigger). Keep `max` small for such loops.
 - (−) Cron ticks are dropped while a chain is running.
