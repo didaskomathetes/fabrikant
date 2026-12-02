@@ -254,3 +254,18 @@ def test_schema_dialect_change_is_rendered():
     new = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
 
     assert docgen.schema_constraints(old, ()) != docgen.schema_constraints(new, ())
+
+
+def test_whitespace_in_a_default_is_kept_and_objects_without_constraints_get_rows(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    values = chart / "values.yaml"
+    values.write_text('obj:\n  s: "a  b"\n', encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+    assert "| `obj` | object |" in table
+    assert '`"a  b"`' in table
+
+    values.write_text('obj:\n  s: "a b"\n', encoding="utf-8")
+    assert docgen.render_helm_values("c") != table

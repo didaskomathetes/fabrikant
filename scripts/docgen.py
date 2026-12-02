@@ -391,7 +391,7 @@ def _value_type(value: object) -> str:
 
 def _shown(value: object) -> str:
     if isinstance(value, str):
-        return f'`"{value}"`' if value else '`""`'
+        return f"`{json.dumps(value, ensure_ascii=False)}`"
     return f"`{json.dumps(value)}`"
 
 
@@ -438,12 +438,10 @@ def render_helm_values(chart: str) -> str:
     comments = values_comments(text)
     data = yaml.safe_load(text)
     rows = []
-    # Objects are not leaves, but their own schema constraints (``required``, ``additionalProperties``) must show.
+    # Every object gets a row too: its own schema constraints (``required``, ``additionalProperties``) must show.
     for path in _parents(data):
-        constraints = schema_constraints(schema, path)
-        if constraints:
-            label = f"`{helm_path(path)}`" if path else "*(root)*"
-            rows.append((label, "object", "", _cell(constraints), _cell(comments.get(path, ""))))
+        label = f"`{helm_path(path)}`" if path else "*(root)*"
+        rows.append((label, "object", "", _cell(schema_constraints(schema, path)), _cell(comments.get(path, ""))))
     for path, value in _flatten(data):
         # A key without a comment of its own takes the nearest commented parent's.
         note = next((comments[path[:n]] for n in range(len(path), 0, -1) if path[:n] in comments), "")
@@ -451,7 +449,7 @@ def render_helm_values(chart: str) -> str:
             (
                 f"`{helm_path(path)}`",
                 _value_type(value),
-                _cell(_shown(value)),
+                _shown(value).replace("|", "\\|"),
                 _cell(schema_constraints(schema, path)),
                 _cell(note),
             )
