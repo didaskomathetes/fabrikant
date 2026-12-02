@@ -126,3 +126,50 @@ def test_argument_notation():
         "[--limit <LIMIT>]",
         "--need <ID>",
     ]
+
+
+VALUES = """\
+# header
+
+top: 1  # inline note
+# Block
+# note
+nested:
+  leaf: ""
+  other: [a]
+  empty: {}
+"""
+
+
+def test_values_comments_take_block_and_inline_notes():
+    assert docgen.values_comments(VALUES) == {"top": "inline note", "nested": "Block note"}
+
+
+def test_helm_values_table_inherits_parent_notes_and_types(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text(VALUES, encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+
+    assert "| `top` | integer | `1` | inline note |" in table
+    assert '| `nested.leaf` | string | `""` | Block note |' in table
+    assert '| `nested.other` | list | `["a"]` | Block note |' in table
+    assert "| `nested.empty` | object | `{}` | Block note |" in table
+
+
+def test_a_changed_chart_value_fails_the_check(tmp_path, monkeypatch):
+    chart = tmp_path / "fabrikant"
+    chart.mkdir()
+    values = chart / "values.yaml"
+    values.write_text("a: 1\n", encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    page = tmp_path / "p.md"
+    page.write_text("<!-- [[[cog gen.helm_values_server() ]]] -->\n<!-- [[[end]]] -->\n", encoding="utf-8")
+    assert docgen.main([], pages=[page]) == 0
+    assert docgen.main(["--check"], pages=[page]) == 0
+
+    values.write_text("a: 2\n", encoding="utf-8")
+
+    assert docgen.main(["--check"], pages=[page]) != 0

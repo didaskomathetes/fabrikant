@@ -6,6 +6,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
+  commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
+  value tables of the chart READMEs are gone.
+
 ### Fixed
 
 - Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and

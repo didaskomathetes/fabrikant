@@ -58,17 +58,7 @@ The server resolves the proxy's name itself and gives the pods its address: they
 
 ## Values
 
-| Value | Default | Meaning |
-|---|---|---|
-| `installation` | `default` | `FABRIKANT_K8S_INSTALLATION` of the server; the label the policies select |
-| `image.repository`, `image.tag`, `image.digest` | the fabrikant image of the chart's `appVersion` | renders the proxy rules and runs `helm test`; pin it by digest |
-| `egressProxy.allowlist` | `[]` | domains in addition to the built-in allowlist |
-| `egressProxy.image` | the pinned tinyproxy image of the Docker sandbox | |
-| `networkPolicy.dns` | `kube-system` / `k8s-app: kube-dns` | where the proxy resolves names |
-| `networkPolicy.blockedCidrs` | private, loopback, link-local, benchmarking, multicast and reserved ranges | what the proxy may not reach |
-| `networkPolicy.proxyExtraEgress` | `[]` | further egress rules of the proxy (e.g. a model server in your network) |
-| `executor.serviceAccounts` | `[]` | accounts bound to the executor Role (`name`, `namespace`) |
-| `imagePullSecrets`, `runAsUser`, `runAsGroup` | | as usual |
+Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
 
 ## Limits
 

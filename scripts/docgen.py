@@ -32,6 +32,7 @@ PAGES = (
     "docs/api.md",
     "docs/cli.md",
     "docs/configuration.md",
+    "docs/helm-values.md",
     "docs/mcp.md",
     "docs/steps.md",
     "docs/templates.md",
@@ -318,6 +319,84 @@ def render_env_vars() -> str:
     return "\n\n".join(parts)
 
 
+# --- Helm chart values -----------------------------------------------------------------------------
+
+HELM_DIR = REPO_ROOT / "deploy" / "helm"
+_VALUES_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_.\-]+):(?P<rest>.*)$")
+_INLINE_COMMENT = re.compile(r"\s#\s?(?P<text>.*)$")
+
+
+def _comment_text(line: str) -> str:
+    return line.strip().removeprefix("#").strip()
+
+
+def values_comments(text: str) -> dict[str, str]:
+    """Description per dotted key path of a commented ``values.yaml``.
+
+    A description is the comment block directly above a key (a blank line ends it) or the key's inline comment.
+    """
+    comments: dict[str, str] = {}
+    stack: list[tuple[int, str]] = []
+    pending: list[str] = []
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            pending.append(_comment_text(line))
+            continue
+        match = _VALUES_KEY.match(line)
+        if not match:
+            pending = []
+            continue
+        indent = len(match["indent"])
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stack.append((indent, match["key"]))
+        path = ".".join(key for _, key in stack)
+        inline = _INLINE_COMMENT.search(match["rest"])
+        note = " ".join(pending + ([inline["text"]] if inline else []))
+        if note:
+            comments.setdefault(path, note)
+        pending = []
+    return comments
+
+
+def _flatten(values: object, prefix: str = "") -> list[tuple[str, object]]:
+    """Leaves of a values tree as ``(dotted path, default)``; empty mappings and lists are leaves."""
+    if isinstance(values, dict) and values:
+        return [leaf for key, value in values.items() for leaf in _flatten(value, f"{prefix}{key}.")]
+    return [(prefix.rstrip("."), values)]
+
+
+def _value_type(value: object) -> str:
+    if value is None:
+        return "null"
+    return {bool: "boolean", int: "integer", float: "number", str: "string", list: "list", dict: "object"}.get(
+        type(value), type(value).__name__
+    )
+
+
+def _shown(value: object) -> str:
+    if isinstance(value, str):
+        return f'`"{value}"`' if value else '`""`'
+    return f"`{json.dumps(value)}`"
+
+
+def render_helm_values(chart: str) -> str:
+    """A table (path, type, default, description) of the values of ``deploy/helm/<chart>/values.yaml``."""
+    import yaml
+
+    text = (HELM_DIR / chart / "values.yaml").read_text(encoding="utf-8")
+    comments = values_comments(text)
+    rows = []
+    for path, value in _flatten(yaml.safe_load(text)):
+        parts = path.split(".")
+        # A key without a comment of its own takes the nearest commented parent's.
+        note = next(
+            (comments[".".join(parts[:n])] for n in range(len(parts), 0, -1) if ".".join(parts[:n]) in comments), ""
+        )
+        rows.append((f"`{path}`", _value_type(value), _cell(_shown(value)), _cell(note)))
+    return _table(("Value", "Type", "Default", "Description"), rows)
+
+
 # --- Blocks and pages ------------------------------------------------------------------------------
 
 
@@ -355,9 +434,27 @@ def trigger_keys() -> None:
     _emit(render_trigger_keys())
 
 
+def helm_values_server() -> None:
+    _emit(render_helm_values("fabrikant"))
+
+
+def helm_values_steps() -> None:
+    _emit(render_helm_values("fabrikant-steps"))
+
+
 BLOCKS: dict[str, Callable[[], None]] = {
     f.__name__: f
-    for f in (api_routes, cli_commands, environment_variables, mcp_tools, step_keys, template_parameters, trigger_keys)
+    for f in (
+        api_routes,
+        cli_commands,
+        environment_variables,
+        helm_values_server,
+        helm_values_steps,
+        mcp_tools,
+        step_keys,
+        template_parameters,
+        trigger_keys,
+    )
 }
 
 
