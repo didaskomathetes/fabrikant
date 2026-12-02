@@ -104,6 +104,7 @@ class PullRequest:
     # Whether the source branch lives in another repository; None: the provider does not say.
     from_fork: bool | None = None
     updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+    author: str = ""  # login of the author; "": not reported (unknown is not trusted as "not own")
 
     @property
     def same_repository(self) -> bool:
@@ -125,6 +126,21 @@ class Comment:
     body: str
     created_at: str
     url: str
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Review:
+    """A normalized pull/merge request review (the host's review object, not a comment).
+
+    ``state`` is the host review state (``APPROVED``/``CHANGES_REQUESTED``/``COMMENTED``/
+    ``DISMISSED``/``PENDING``); ``""`` when the host does not report one.
+    """
+
+    author: str
+    body: str
+    state: str = ""
+    submitted_at: str = ""
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -380,8 +396,27 @@ class Provider(ABC):
         """The PR/MR diff as unified-diff text."""
 
     @abstractmethod
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
-        """Post a review. ``event`` is ``APPROVE`` or ``REQUEST_CHANGES``."""
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
+        """Post a review. ``event`` is ``APPROVE``, ``REQUEST_CHANGES`` or ``COMMENT``.
+
+        ``commit_id`` binds the review to the reviewed commit (head binding): a host that supports it
+        ties the review to that commit, so a push during the review does not receive a verdict for code
+        nobody reviewed. Empty: the host posts without a binding. ``comments`` are inline review
+        comments (``{"path", "line", "side", "body"}``); a host without inline anchoring folds them
+        into the body."""
+
+    def list_reviews(self, ref: str, number: int) -> list[Review]:
+        """Reviews of a pull/merge request, oldest first. Default: none (no idempotency check)."""
+        return []
 
     @abstractmethod
     def compare(self, ref: str, base: str, head: str) -> CompareResult: ...
@@ -512,7 +547,16 @@ class BaseProvider(Provider):
         """No diff on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: pr_diff")
 
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
         """No reviews on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: post_review")
 

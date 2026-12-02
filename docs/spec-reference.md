@@ -86,7 +86,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `base` | string | optional | git: a new `branch` starts at origin/<base> (fetched), default the workdir HEAD. pr: base branch (default: project base branch). |
 | `labels` | string / list of string | optional | pr/issue: labels to set (list or comma-separated string). |
 | `prompt` | string | optional | agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file. |
-| `prompt_file` | string | optional | agent/review: prompt file path (relative to the project root). |
+| `prompt_file` | string | optional | agent/review/pr_review: prompt file path (relative to the project root). pr_review: replaces the built-in review template. |
 | `backend` | string | optional | agent/review/pr_review: agent backend name (default: installation default; must be a known backend). |
 | `model` | string | optional | agent/llm/review/pr_review: model name. review/pr_review: required (must differ from the builder model, ADR 0003). |
 | `endpoint` | string | optional | agent: backend endpoint override. |

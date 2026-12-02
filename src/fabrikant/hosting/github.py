@@ -30,6 +30,7 @@ from .base import (
     Provider,
     PullRequest,
     RepoRef,
+    Review,
 )
 from .registry import register_provider
 
@@ -102,6 +103,7 @@ def _pr_from(raw: dict) -> PullRequest:
         raw=raw,
         from_fork=_is_from_fork(head, base),
         updated_at=str(raw.get("updated_at") or ""),
+        author=str((raw.get("user") or {}).get("login", "")),
     )
 
 
@@ -124,6 +126,17 @@ def _file_from(raw: dict) -> FileChange:
         additions=int(raw.get("additions", 0) or 0),
         deletions=int(raw.get("deletions", 0) or 0),
         patch=str(raw.get("patch", "") or ""),
+        raw=raw,
+    )
+
+
+def _review_from(raw: dict) -> Review:
+    user = raw.get("user") or {}
+    return Review(
+        author=str(user.get("login", "")),
+        body=str(raw.get("body") or ""),
+        state=str(raw.get("state", "") or ""),
+        submitted_at=str(raw.get("submitted_at", "") or ""),
         raw=raw,
     )
 
@@ -253,8 +266,20 @@ class GitHubProvider(Provider):
     def pr_diff(self, ref, number):
         return gitops._gh_diff(ref, number, self._token())
 
-    def post_review(self, ref, number, *, event, body=""):
-        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", {"event": event, "body": body})
+    def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
+        payload: dict[str, Any] = {"event": event, "body": body}
+        if commit_id:  # head binding: tie the review to the reviewed commit
+            payload["commit_id"] = commit_id
+        if comments:
+            payload["comments"] = comments
+        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", payload)
+
+    def list_reviews(self, ref, number):
+        items = self._api("GET", f"/repos/{ref}/pulls/{number}/reviews")
+        return _parse_list(items, _review_from)
+
+    def authenticated_login(self) -> str:
+        return str(self._api("GET", "/user").get("login", ""))
 
     def compare(self, ref, base, head):
         res = self._api(
