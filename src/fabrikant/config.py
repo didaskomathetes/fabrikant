@@ -32,8 +32,25 @@ SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def user_home() -> Path:
+    """The user's home directory, or a clear error if there is none.
+
+    The default paths (env file, data, worktrees) are derived from it when the module is imported, so a
+    missing home (no `HOME`, no passwd entry — e.g. a container with an arbitrary UID) cannot be deferred:
+    set `HOME`, or set `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE` and `XDG_STATE_HOME` explicitly."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError) as exc:  # no HOME and no passwd entry
+        raise RuntimeError(
+            "fabrikant: cannot determine the home directory (HOME is unset and the user has no passwd entry); "
+            "set HOME, or FABRIKANT_HOME, FABRIKANT_ENV_FILE and XDG_STATE_HOME"
+        ) from exc
+
+
 # Default location of the operator's env file (tokens); overridable via FABRIKANT_ENV_FILE.
-DEFAULT_ENV_FILE = str(Path.home() / ".config" / "fabrikant" / ENV_FILE_NAME)
+DEFAULT_ENV_FILE = str(user_home() / ".config" / "fabrikant" / ENV_FILE_NAME)
 
 
 def is_source_checkout(root: Path) -> bool:
@@ -56,7 +73,7 @@ def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, c
     if is_source_checkout(checkout_root):
         return checkout_root
     data_home = env.get("XDG_DATA_HOME", "").strip()
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = Path(data_home).expanduser() if data_home else user_home() / ".local" / "share"
     return base / APP_DIR_NAME
 
 
@@ -125,9 +142,9 @@ def default_worktrees_dir(home: Path, env: Mapping[str, str]) -> Path:
     if state_home:
         base = Path(state_home).expanduser()
         if not base.is_absolute():  # XDG spec: absolute; relative → defensively anchored to $HOME
-            base = Path.home() / base
+            base = user_home() / base
     else:
-        base = Path.home() / XDG_STATE_DEFAULT
+        base = user_home() / XDG_STATE_DEFAULT
     return base / "fabrikant" / "worktrees" / install_id(home)
 
 

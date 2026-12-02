@@ -85,6 +85,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
 - **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
   review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
   must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
@@ -108,6 +110,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
+  (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
   head SHA is refused if the source branch moved on.
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
