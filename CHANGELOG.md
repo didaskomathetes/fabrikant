@@ -116,6 +116,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
+  `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
 - A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
   (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a

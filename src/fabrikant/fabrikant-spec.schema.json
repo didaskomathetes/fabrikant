@@ -517,7 +517,7 @@
         "fix_check_timeout": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: fix check timeout in seconds (integer >= 1)." },
         "fix_checks": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
         "fix_checks_sandboxed": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
-        "fix_commit": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: commit fix rounds to the PR branch." },
+        "fix_commit": { "x-types": ["pr_review"], "type": "string", "default": "fabrikant: review fixes ({run_id})", "description": "pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`." },
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },

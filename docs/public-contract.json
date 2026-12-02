@@ -406,7 +406,7 @@
   "spec/$defs/step/fix_checks": {"types": ["array"]},
   "spec/$defs/step/fix_checks/[]": {"types": ["string"]},
   "spec/$defs/step/fix_checks_sandboxed": {"types": ["boolean"]},
-  "spec/$defs/step/fix_commit": {"types": ["boolean"]},
+  "spec/$defs/step/fix_commit": {"types": ["string"]},
   "spec/$defs/step/fix_model": {"types": ["string"]},
   "spec/$defs/step/fix_timeout": {},
   "spec/$defs/step/fix_variant": {"types": ["string"]},
