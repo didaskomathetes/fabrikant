@@ -114,7 +114,7 @@ availability and no automated backup**: back it up with `pg_dump` (`kubectl exec
 
 With `postgresql.enabled: false` the server uses an **external PostgreSQL** (self-hosted or managed; databases that
 are only wire-compatible are not supported): put its SQLAlchemy URL
-(`postgresql+psycopg://user:password@host:5432/fabrikant`) into a Secret and set `database.existingSecret`. The server
+(`postgresql+psycopg://host:5432/fabrikant`, with user and password in the URL) into a Secret and set `database.existingSecret`. The server
 always verifies the certificate and the host name (`PGSSLMODE=verify-full`), against `database.tls.caSecret` or the
 system's CAs. Do not weaken it with `sslmode` in the URL.
 

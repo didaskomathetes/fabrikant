@@ -48,7 +48,7 @@ postgresql:
 
 # With `postgresql.enabled: false`: an external PostgreSQL (self-hosted or managed; only PostgreSQL is supported).
 database:
-  # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://user:pw@host:5432/fabrikant.
+  # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://host:5432/fabrikant (user and password in the URL).
   existingSecret: ""
   # Key of that Secret that holds the URL.
   urlKey: url
