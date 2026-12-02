@@ -63,7 +63,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
 
-    def _git(ctx, base, *args, check=True):
+    def _git(ctx, base, *args):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             return git_status

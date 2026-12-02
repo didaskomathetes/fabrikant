@@ -36,6 +36,7 @@ from .gitops import (
     run_worktree_path,
 )
 from .i18n import t as _t
+from .issue_context import fill_manual_issue_vars
 from .launcher import LauncherStatus, RunLauncher, create_launcher
 from .runmodel import FAILED_RUN_STATUSES, RunStatus, StepStatus
 from .runs import (
@@ -481,6 +482,8 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     ctx["root"] = str(spec["root"])
     if initial_vars:
         ctx.update({k: str(v) for k, v in initial_vars.items()})
+    if not resume:
+        fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
     if spec.get("repo") and rn.worktree:
         info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]

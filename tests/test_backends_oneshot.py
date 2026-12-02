@@ -376,3 +376,20 @@ def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
     """Only an isolated execution reads 127 as "CLI not started": on the host a missing CLI never starts."""
     r = _final(_Exit127Backend(), tmp_path)
     assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r
+
+
+# ---------------------------------------------------------------- cap_tool_arg
+def test_cap_tool_arg_cuts_only_strings_over_the_cap():
+    from fabrikant.backends._oneshot import TOOL_ARG_MAX, cap_tool_arg
+
+    at_cap = "x" * TOOL_ARG_MAX
+    assert cap_tool_arg(at_cap) == at_cap
+    assert cap_tool_arg(at_cap + "y") == at_cap + "…"
+    assert cap_tool_arg("") == ""
+
+
+@pytest.mark.parametrize("value", [42, 1.5, True, None, ["x" * 1000], {"k": "x" * 1000}])
+def test_cap_tool_arg_leaves_non_strings_untouched(value):
+    from fabrikant.backends._oneshot import cap_tool_arg
+
+    assert cap_tool_arg(value) is value

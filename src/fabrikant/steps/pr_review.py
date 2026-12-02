@@ -567,7 +567,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     if not res.get("ok"):
         return res
     base = ctx["workdir"]
-    status = _git(ctx, base, "status", "--porcelain", check=False)
+    status = _git(ctx, base, "status", "--porcelain")
     if not status.strip():
         return failed(t("steps.pr_review.pr_review_fix_round_without"), FailureKind.OUTCOME)
     if bad := _run_fix_checks(ctx, step, emit):
