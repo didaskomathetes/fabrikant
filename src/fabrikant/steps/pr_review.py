@@ -142,6 +142,19 @@ DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+# The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
+# injected instruction can make the model fetch an attacker URL with repo content in it).
+# Review rounds are read-only by default — these rules are what the step passes when the spec
+# sets no `permissions`. opencode/opencode_cli: deny rules (with step rules present, the
+# backend denies every built-in permission first, so unnamed tools are closed too).
+# claude_code: hard limit on the built-ins that exist (`--tools`). copilot has no read-only
+# default (no documented read-only tool list) — `docs/backends.md`.
+REVIEWER_DENIED_TOOLS = ("bash", "edit", "webfetch", "websearch")
+REVIEWER_PERMISSIONS: tuple[dict[str, str], ...] = (
+    {"permission": "read", "pattern": "*", "action": "allow"},  # read-only, not "no tools"
+    *({"permission": tool, "pattern": "*", "action": "deny"} for tool in REVIEWER_DENIED_TOOLS),
+)
+REVIEWER_TOOLS_CLAUDE_CODE = "Read,Grep,Glob"  # read-only built-ins (claude_code `--tools`)
 
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
@@ -468,6 +481,20 @@ def _review_base_template(step: dict, ctx: dict, emit) -> str:
     return _REVIEW_TEMPLATE
 
 
+def _reviewer_step(step: dict, backend: str) -> dict:
+    """Step def of the review round: read-only by default (see :data:`REVIEWER_PERMISSIONS`).
+
+    An explicit `permissions` (opencode) or `tools` (claude_code, copilot) in the spec wins —
+    a reviewer that has to look at files or run commands opts in, paying for it (docs/steps.md).
+    Fix rounds keep the builder defaults — they build, test and push."""
+    s = dict(step)
+    if "permissions" not in s:
+        s["permissions"] = [dict(r) for r in REVIEWER_PERMISSIONS]
+    if "tools" not in s and backend == "claude_code":
+        s["tools"] = REVIEWER_TOOLS_CLAUDE_CODE
+    return s
+
+
 def _review_diff(
     diff: str, ctx: dict, step: dict, emit, previous: list[dict] | None = None
 ) -> tuple[dict | None, dict]:
@@ -486,12 +513,13 @@ def _review_diff(
         + render_extra_context(ctx, step, emit)
     )
     backend = _resolve_backend(step)
+    review_step = _reviewer_step(step, backend)  # read-only by default
     res: dict = {}
     # An unparseable verdict (no/broken JSON) is retried a bounded number of times —
     # local models occasionally deliver this (#80). A backend error (ok: False)
     # is NOT retried (the agent step has its own retry logic, ADR 0012).
     for attempt in range(1 + VERDICT_RETRIES):
-        res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
+        res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, review_step, emit, backend, prompt))
         if not res.get("ok"):
             return None, res
         verdict = _parse_verdict(res.get("output", ""))

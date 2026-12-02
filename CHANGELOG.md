@@ -20,6 +20,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
+  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
+  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
+  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
+  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
+  has no read-only default (no documented read-only tool list).
 - `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
   agent's text — an injected reviewer can no longer plant a verdict marker.
 - `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need

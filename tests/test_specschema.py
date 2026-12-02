@@ -469,3 +469,41 @@ def test_schema_ships_inside_the_package():
 
     assert SCHEMA_PATH.is_file()
     assert SCHEMA_PATH.parent == Path(fabrikant.__file__).resolve().parent
+
+
+# ------------------------------------------------------------------ permissions rule objects
+_RULE = {"permission": "read", "pattern": "*", "action": "allow"}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"type": "agent", "prompt": "x", "permissions": [_RULE]},
+        {
+            "type": "review",
+            "prompt": "x",
+            "model": "m",
+            "permissions": [_RULE, {"permission": "bash", "action": "deny"}],
+        },
+        {"type": "pr_review", "repo": "o/r", "model": "m", "permissions": [_RULE]},
+        {"type": "pr_review", "repo": "o/r", "model": "m", "permissions": []},
+    ],
+)
+def test_permissions_rule_objects_validate(step):
+    assert validate_spec(_with_step(step)) == []
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        ["bash"],
+        [{"action": "allow"}],
+        [{"permission": "read"}],
+        [{"permission": "read", "action": "maybe"}],
+        [{"permission": "read", "action": "allow", "extra": 1}],
+    ],
+)
+@pytest.mark.parametrize("step_type", ["agent", "review", "pr_review"])
+def test_permissions_invalid_rules_rejected(step_type, permissions):
+    step = {"type": step_type, "prompt": "x", "model": "m", "repo": "o/r", "permissions": permissions}
+    assert validate_spec(_with_step(step)) != []
