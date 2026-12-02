@@ -97,6 +97,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
+  (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
   head SHA is refused if the source branch moved on.
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
