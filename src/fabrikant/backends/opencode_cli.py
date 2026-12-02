@@ -19,8 +19,8 @@ Claude Code import, no model-catalog download, no auto-update, no sharing.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from .. import connections, egress
@@ -208,19 +208,23 @@ def parse_tool_calls(out: str) -> list[dict]:
             event = json.loads(line)
         except ValueError:
             continue
-        part = event.get("part") if isinstance(event, dict) else None
-        if not isinstance(part, dict) or part.get("type") != "tool" or not part.get("tool"):
+        raw_part = event.get("part") if isinstance(event, dict) else None
+        part: dict = raw_part if isinstance(raw_part, dict) else {}
+        if part.get("type") != "tool" or not part.get("tool"):
             continue
-        state = part.get("state") if isinstance(part.get("state"), dict) else {}
-        args = state.get("input") if isinstance(state.get("input"), dict) else {}
+        raw_state = part.get("state")
+        state: dict = raw_state if isinstance(raw_state, dict) else {}
+        raw_args = state.get("input")
+        args: dict = raw_args if isinstance(raw_args, dict) else {}
+        raw_time = state.get("time")
+        started = raw_time.get("start") if isinstance(raw_time, dict) else None
         call: dict = {"tool": str(part["tool"]), "input": {str(k): _cap(v) for k, v in args.items()}}
         if state.get("status"):
             call["status"] = str(state["status"])
         if isinstance(state.get("output"), str):
             call["output_chars"] = len(state["output"])
-        start = (state.get("time") or {}).get("start") if isinstance(state.get("time"), dict) else None
-        if isinstance(start, (int, float)):
-            call["ts"] = datetime.fromtimestamp(start / 1000, tz=UTC).isoformat(timespec="seconds")
+        if isinstance(started, (int, float)):
+            call["ts"] = datetime.fromtimestamp(started / 1000, tz=UTC).isoformat(timespec="seconds")
         calls.append(call)
     return calls
 
