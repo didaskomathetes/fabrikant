@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-16); personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-16); personal name replaced by GitHub handle 2026-11-26; references fixed 2026-12-02
 **Decided by:** didaskomathetes
 **Amendment:** 2026-10-17 — model assignment decoupled: the invariant is
 reviewer ≠ builder; concrete models are deployment details (they change quickly).
@@ -11,7 +11,7 @@ the "Model" column and §3 paragraph 2.
 **Amendment:** 2026-10-19 — `review-pr` switched to the native `on_pr` trigger
 (§4): the cron + agent + state-file workaround is removed; dedup and
 re-review triggering are handled by the engine.
-**Context:** PR #10 (P0) and PR #11 (P1) are merged. The factory is production-ready enough
+**Context:** The P0 and P1 PRs are merged. The factory is production-ready enough
 to develop itself. A production spec (CMS migration) serves as the template (triage →
 human gate → develop → checks → PR).
 

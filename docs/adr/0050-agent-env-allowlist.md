@@ -2,9 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed
+**Status:** Proposed; references fixed 2026-12-02
 **Affects:** security (prompt injection exfiltration, OWASP ASI01/ASI03), one-shot CLI backends, `opencode serve` deployment.
-**Issue:** #350.
 
 ## Context
 
@@ -74,9 +73,9 @@ logs, not the process environment.
   `FABRIKANT_ENV_FILE`, …) and thus gets to the same tokens that were removed from the env.
 - **`/proc/<ppid>/environ`:** an agent as a host subprocess can read the env of the fabrikant parent process
   (incl. `GITHUB_TOKEN`); the allowlist scrubs only the child's env, not the parent's.
-  Reproduced empirically in the review (PR #521).
+  Reproduced empirically in the review of the implementation PR.
 - This ADR does **not** close either path; the boundary is only provided by the per-run sandbox
-  (issue #520, PR #523: no host `/proc` mount, no host `HOME`). Until then the allowlist is
+  (ADR 0054: no host `/proc` mount, no host `HOME`). Until then the allowlist is
   hardening against the naive `printenv` path, not isolation.
 - **Reach:** applies to the one-shot CLI backends. The default backend `opencode`
   (shared server) is only covered via `fabrikant agent-env` + a deployment change.

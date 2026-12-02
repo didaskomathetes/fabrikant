@@ -2,15 +2,15 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed (2026-10-23)
-**Decided by:** Fabrikant (dogfooding, issue #256 / #258)
+**Status:** Proposed (2026-10-23); references fixed 2026-12-02
+**Decided by:** Fabrikant (dogfooding)
 **Amends:** ADR 0028 (dedup), ADR 0011 (approval), ADR 0015 (priority claim)
-**Out of scope:** issue #327 (trigger runs survive a restart) — deliberately not part
+**Out of scope:** issue #70 (trigger runs survive a restart) — deliberately not part
 of this ADR, see "Rejected alternatives".
 
 ## Context
 
-Dogfooding E2E of #256 (`Workers: 1`): two `approval` runs for `on_pr:#256`.
+Dogfooding E2E of an ADR PR (`Workers: 1`): two `approval` runs for the same `on_pr` key.
 Causes: (1) the run record is only created once `work()` runs in the pool; the
 `reconcile` comparison (`loop_run_triggers`) does not see waiting jobs and queues the
 trigger again on the next poll. (2) A paused `needs_approval` run releases
@@ -80,7 +80,7 @@ flowchart TD
 - **In-memory dedup for waiting jobs:** the state "queued, no record
   yet" exists only in the process; an in-memory set has exactly the same
   lifetime as the pool queue it deduplicates. Persistence would only be
-  needed if the job had to survive restarts — that is issue #327.
+  needed if the job had to survive restarts — that is issue #70.
 - **Paused runs keep holding the reference:** a `needs_approval` run has already
   prepared its work (e.g. the PR branch); a second run for the same
   reference would do the same work twice and create two approval
@@ -94,8 +94,8 @@ flowchart TD
 ## Rejected alternatives
 
 - **Persist waiting triggers as `queued` records:** would also solve the
-  restart loss (issue #327), but needs the central start use case and
-  the start policy from #327 — too large for this fix. Until #327 the
+  restart loss (issue #70), but needs the central start use case and
+  the start policy from issue #70 — too large for this fix. Until then the
   entry stays process-local; after a restart the waiting job is lost
   (as today), and the next poll/cron tick queues it again.
 - **Resume via status change (`needs_approval` → `running`) before the claim:**

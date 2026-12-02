@@ -2,10 +2,10 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review in PR #291 and PR #295);
-amendment 2026-10-26 (accepted 2026-10-28 with PR #373): `max_wait`, canonical trigger keys, store contract for
-uniqueness and claim — the review points from PR #309 that did not reach `main` with the closed PR #295
-**Implementation:** #290 (blocked by #289, #258)
+**Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
+amendment 2026-10-26 (accepted 2026-10-28): `max_wait`, canonical trigger keys, store contract for
+uniqueness and claim — the review points that did not reach `main` with the closed amendment PR; references fixed 2026-12-02
+**Implementation:** shipped (`src/fabrikant/retry.py`; blocked by ADR 0035 and ADR 0043)
 **Builds on:** ADR 0035 (failure classification).
 **Amends:** ADR 0012 (retry *within* a step), ADR 0025 (alert dedup), ADR 0034 (run model;
 for the new fields see decision 8).
@@ -102,7 +102,7 @@ stateDiagram-v2
    **YAML trap:** PyYAML (YAML 1.1) reads the unquoted key `on` as the boolean `True`. The
    parser treats `True` as `on` as long as `on` is not additionally set; examples and
    project specs quote `"on"`. Parsing and semantics live in exactly one module
-   (`src/fabrikant/retry.py`, `RetryPolicy`), which the relay design (PR #293) uses as well.
+   (`src/fabrikant/retry.py`, `RetryPolicy`), which the relay design (ADR 0037) uses as well.
 
 2. **Cron loops are retried like all others.** The retry follows the backoff, not the
    next tick; otherwise a weekly job would lose a week. So that retry and tick
@@ -182,14 +182,14 @@ stateDiagram-v2
    that already had one. Repetition happens exclusively through the retry policy, limited by
    `max`. Only the statement "retry stays manual" no longer applies.
 
-8. **Persistence and order.** #290 extends the run model (ADR 0034) with the optional
+8. **Persistence and order.** The implementation extends the run model (ADR 0034) with the optional
    fields `retry_of` (run id of the previous run of the chain) and `attempt` (0 = run 0 or
-   *retry now*); existing data reads as `None`/`0`. Until the SQL store (#277), chains are stored
-   as JSON under `state/` (file lock like the other `state/` files). If #277 lands first,
+   *retry now*); existing data reads as `None`/`0`. Until the SQL store (ADR 0034), chains are stored
+   as JSON under `state/` (file lock like the other `state/` files). If the SQL store lands first,
    fields and chain table are added by migration, otherwise directly into the schema; the import
    (ADR 0034, step 4) takes over the JSON chains.
 
-9. **Precondition:** #258 (reconcile deduplicates queued and paused runs). Retry queues
+9. **Precondition:** ADR 0043 (reconcile deduplicates queued and paused runs). Retry queues
    runs and would otherwise aggravate the double-run gap described there.
 
 ## Rationale
@@ -218,7 +218,7 @@ stateDiagram-v2
   whole run is lost, especially with `transient` errors that heal after minutes.
 - **List of run ids in the chain:** redundant to `retry_of`/`attempt` on the runs; two sources
   that can diverge.
-- **Wait for #19 (Postgres queue with DLQ):** platform rebuild in phase 2, while the loss happens
+- **Wait for a Postgres queue with DLQ:** platform rebuild in phase 2, while the loss happens
   now. The chains can later be taken over into the store or queue.
 
 ## Consequences
@@ -230,4 +230,4 @@ stateDiagram-v2
 - (−) Loops with an approval gate make a new approval request per attempt (up to `max` + 1 for
   the same trigger). Keep `max` small for such loops.
 - (−) Cron ticks are dropped while a chain is running.
-- (−) One more persistent state (chains) besides the runs; moves into the run store with #277.
+- (−) One more persistent state (chains) besides the runs; moves into the run store with the SQL store (ADR 0034).
