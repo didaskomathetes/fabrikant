@@ -172,8 +172,11 @@ def result_bundle(workdir: Path, base: str, run_id: str, warn: Callable[[str], N
         result = sandbox.snapshot_worktree(str(top), Path(tmp))
         if result == base or not git("rev-list", f"{base}..{result}"):
             return None
-        # Every commit's patch and message, binary files as text.
-        history = git("log", "-p", "-m", "--text", "--format=%B", f"{base}..{result}")
+        # Every commit message and every line a patch adds (binary files as text). Deleted lines are not
+        # scanned: they are already in `base`, and a secret added and removed again is in an earlier patch.
+        messages = git("log", "--format=%B", f"{base}..{result}")
+        patches = git("log", "-p", "-m", "--text", "--format=", f"{base}..{result}")
+        history = messages + "\n" + "\n".join(line for line in patches.splitlines() if not line.startswith("-"))
         if scrub_text(history) != history:
             warn("⚠ code result not delivered: the commits contain a secret or something that looks like one")
             return None

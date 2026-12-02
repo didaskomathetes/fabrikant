@@ -75,6 +75,21 @@ def test_result_bundle_with_a_secret_in_any_commit_is_withheld(tmp_path, known_s
     assert "secret" in warnings[0]
 
 
+def test_result_bundle_ignores_secret_looking_lines_that_a_commit_removes(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "x").parent.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@example.com")
+    (repo / "README.md").write_text("example: postgresql://user:pw@host/db\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "README.md").write_text("generated\n")
+    warnings: list[str] = []
+    assert publisher.result_bundle(repo, base, "r1", warnings.append) is not None and not warnings
+
+
 def test_publisher_sends_only_what_changed_and_scrubs_files(tmp_path, runs_dir, known_secret):
     outbox = DirectoryDelivery(tmp_path / "out")
     pub = publisher.RunPublisher(outbox, "demo", "r1")
