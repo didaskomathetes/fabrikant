@@ -394,7 +394,7 @@ def _tool_use(tid, name, args):
     return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}}
 
 
-def _tool_result(tid, content="ok", **kw):
+def _tool_result(tid, content: object = "ok", **kw):
     block = {"type": "tool_result", "tool_use_id": tid, "content": content, **kw}
     return {"type": "user", "message": {"content": [block]}}
 
