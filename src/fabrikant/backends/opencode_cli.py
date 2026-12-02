@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 from .. import connections, egress
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend
+from ._oneshot import OneShotCliBackend, cap_tool_arg
 from .opencode import opencode_tokens
 
 CONFIG_CONTENT_VAR = "OPENCODE_CONFIG_CONTENT"
@@ -46,7 +46,6 @@ DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {"edit": {"*": "allow"}, "bash"
 # bypasses the restriction through the shell.
 BUILTIN_PERMISSIONS: tuple[str, ...] = ("edit", "bash", "read", "webfetch")
 _FAILURE_TEXT_MAX = 300
-TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 WILDCARD, DENY = "*", "deny"
 
 
@@ -190,13 +189,6 @@ def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str]:
     return "\n".join(texts).strip(), tokens.as_poll(), cost, tools, error
 
 
-def _cap(value: object) -> object:
-    """Cap long string values of a tool argument (the trace is for orientation, not for payloads)."""
-    if isinstance(value, str) and len(value) > TOOL_ARG_MAX:
-        return value[:TOOL_ARG_MAX] + "…"
-    return value
-
-
 def parse_tool_calls(out: str) -> list[dict]:
     """Tool parts of the JSONL → `{tool, status, input, output_chars, ts}` per call, in order.
 
@@ -218,7 +210,7 @@ def parse_tool_calls(out: str) -> list[dict]:
         args: dict = raw_args if isinstance(raw_args, dict) else {}
         raw_time = state.get("time")
         started = raw_time.get("start") if isinstance(raw_time, dict) else None
-        call: dict = {"tool": str(part["tool"]), "input": {str(k): _cap(v) for k, v in args.items()}}
+        call: dict = {"tool": str(part["tool"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
         if state.get("status"):
             call["status"] = str(state["status"])
         if isinstance(state.get("output"), str):

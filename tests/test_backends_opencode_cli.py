@@ -9,6 +9,7 @@ import pytest
 
 from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
+from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
@@ -216,7 +217,7 @@ def test_parse_tool_calls_keeps_arguments_capped():
     )
     calls = opencode_cli.parse_tool_calls(out)
     assert [c["tool"] for c in calls] == parse_events(out)[3] == ["bash", "read"]
-    assert calls[0]["input"]["command"] == "x" * opencode_cli.TOOL_ARG_MAX + "…"
+    assert calls[0]["input"]["command"] == "x" * TOOL_ARG_MAX + "…"
     assert calls[0]["status"] == "completed" and calls[0]["output_chars"] == 3
     assert calls[0]["ts"] == "1970-01-01T00:00:00+00:00"
     assert calls[1] == {"tool": "read", "input": {}}

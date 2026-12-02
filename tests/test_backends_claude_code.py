@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from fabrikant.backends import ClaudeCodeBackend
+from fabrikant.backends import ClaudeCodeBackend, claude_code
 from fabrikant.steps.agent import _step_agent_backend
 
 _FAKE_EXIT_TIMEOUT_S = 2.0
@@ -120,7 +120,7 @@ def test_send_prompt_spawns_process_with_flags_and_stdin(monkeypatch):
     cap = _spawn(monkeypatch, be, sid)
     cmd = cap["proc"].args
     assert "-p" in cmd
-    assert cmd[cmd.index("--output-format") + 1] == "json"
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json" and "--verbose" in cmd
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert cap["proc"].cwd == "/tmp/wd"
     assert cap["proc"].stdin_buf.data == b"hello prompt"
@@ -348,3 +348,41 @@ def test_unrestricted_step_keeps_generic_failure():
     r = _poll_with_stderr(ClaudeCodeBackend("", "m"), _MANAGED_MCP_ERR)
     assert r["status"] == "failed"
     assert "failure_kind" not in r
+
+
+def test_parse_stream_collects_tool_calls_and_result():
+    """stream-json: tool_use/tool_result pairs → calls with arguments; the `result` line is the outcome."""
+    events = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/w/LICENSE", "limit": 1}}
+                ]
+            },
+        },
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Apache"}]}},
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "x" * 1000}}]
+            },
+        },
+        {
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "no"}]},
+        },
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}},
+        SUCCESS_JSON,
+    ]
+    result, calls = claude_code.parse_stream("\n".join(json.dumps(e) for e in events))
+    assert result == SUCCESS_JSON
+    assert calls[0] == {
+        "tool": "Read",
+        "input": {"file_path": "/w/LICENSE", "limit": 1},
+        "status": "completed",
+        "output_chars": 6,
+    }
+    assert calls[1]["status"] == "error" and calls[1]["input"]["command"].endswith("…")
+    assert claude_code.parse_stream(json.dumps(SUCCESS_JSON)) == (SUCCESS_JSON, [])  # old single-object format
