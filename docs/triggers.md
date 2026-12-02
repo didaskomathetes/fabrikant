@@ -125,7 +125,7 @@ Chat: `pause|resume|disable <project> [loop]`; UI: buttons per project/loop; API
 ## Incident round trip
 
 Alert → triage → hotfix → verify → PR (ADR 0045). Further intake sources: `on_slack` shipped as ADR 0040;
-`on_datadog` is not implemented. The ACP backend status is in ADR 0044 (watching).
+`on_datadog` is not implemented (Datadog as an `on_alert` source: #266). The ACP backend status is in ADR 0044 (watching).
 
 ```yaml
 loops:

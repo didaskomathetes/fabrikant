@@ -100,13 +100,13 @@ its mechanics one by one, mostly on the homelab profile.
 | Concurrency coordination: reconcile dedup, queued triggers, paused runs | shipped | ADR 0043 |
 | Reaper (heartbeats, max job duration) | open | — |
 | Budget service (cost caps, circuit breaker) | open | issue #75 |
-| Admission control (per-repo/provider caps, 429-aware retry) | open | — |
-| Idempotency (`safe_to_rerun`, idempotency keys) | open | — |
+| Admission control (per-repo/provider caps, 429-aware retry) | open | issue #268 |
+| Idempotency (`safe_to_rerun`, idempotency keys) | open | issue #267 |
 | Sandbox per run (Docker) — the draft's "real jump" | partial | ADR 0054 (in revision); Docker and Kubernetes runtimes shipped, also for `sandboxed: true` shell steps (ADR 0075); isolation policy open: issue #139 |
 | `on_webhook` with auth | shipped early | ADR 0027; replay protection shipped (ADR 0058) |
 | `on_slack` trigger (beyond draft) | shipped | ADR 0040 |
-| `on_datadog` trigger (beyond draft) | open | — |
-| Approval service: async with SLA + escalation | partial: queued approvals and needs-human escalation shipped; full service open | ADR 0015; ADR 0059 |
+| `on_datadog` trigger (beyond draft) | open | issue #266 (Datadog as an `on_alert` source) |
+| Approval service: async with SLA + escalation | partial: queued approvals and needs-human escalation shipped; full service open | ADR 0015; ADR 0059; issue #269 |
 | Auth + roles, audit who started/approved what | shipped | ADR 0030; OIDC: ADR 0046 |
 | Relay tasks — long-running work as a chain of short audited sessions | shipped (beyond draft) | ADR 0037, [relay.md](relay.md) |
 | Alert dedup by fingerprint, `log_tail` redaction | shipped | ADR 0025, ADR 0026 |
@@ -127,7 +127,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Draft item | Status | Pointer |
 |---|---|---|
 | Cloud deployment profile (ECS/GKE, autoscale with hard cap, Vault, non-human identities, audit export) | partial: Helm chart, PostgreSQL and Kubernetes step execution shipped (ADR 0075); the rest open | epic #114 |
-| Multi-project / multi-team + cost dashboards | open (needs approval); cost rollup shipped (`/api/kpis/costs`) | — |
+| Multi-project / multi-team + cost dashboards | open (needs approval); cost rollup shipped (`/api/kpis/costs`) | issue #270 |
 | Incident round-trip (alert → triage → hotfix-PR) | shipped | ADR 0045 |
 | ACP backend (OpenHands via SDK/ACP) | deferred — observe, not adopt | ADR 0044 |
 | `hermes` backend for non-dev workflows | dropped | no demand; watch only (ADR 0044) |
@@ -144,9 +144,9 @@ Open items beyond the phase tables (numbers are issues in the
   deterministic loops with native issue/sonarqube steps, project and instance settings in the web UI (#127)
 - **UI:** graph view follow-ups (#93),
   chat sessions (#94), project export/import (#95)
-- **Language:** output language per project, UI i18n follow-ups
+- **Language:** output language per project (#271), UI i18n follow-ups
   (#120), full migration (#87)
-- **Self-optimization:** falsifiable improvement proposals
+- **Self-optimization:** falsifiable improvement proposals (#272)
 - **Engine:** loop dependencies (loop A must be green before loop B); direct spec editor in the UI beyond the
   graph view (the spec `PUT` API exists)
 - **Refactors:** typed `AgentPollResult` and typed run model
