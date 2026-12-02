@@ -40,6 +40,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
+  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
+  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
 - [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
   keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
