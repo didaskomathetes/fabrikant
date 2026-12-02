@@ -531,3 +531,14 @@ def test_with_default_repo():
         assert with_default_repo(spec, {"type": typ, "repo": "a/b"})["repo"] == "a/b"
     assert "repo" not in with_default_repo(spec, {"type": "shell"})
     assert "repo" not in with_default_repo({}, {"type": "pr"})
+
+
+def test_with_default_repo_recurses_into_verify_checks():
+    from fabrikant.specs import with_default_repo
+
+    step = {"type": "verify", "checks": [{"type": "pr"}, {"type": "shell"}, {"type": "pr", "repo": "a/b"}, "x"]}
+    out = with_default_repo({"github": "o/r"}, step)
+    assert out["checks"][0]["repo"] == "o/r"
+    assert "repo" not in out["checks"][1]
+    assert out["checks"][2]["repo"] == "a/b"
+    assert out["checks"][3] == "x"

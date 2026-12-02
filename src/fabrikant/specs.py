@@ -558,7 +558,12 @@ REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate
 
 
 def with_default_repo(spec: dict, step: dict) -> dict:
-    """Step with `repo` filled from the project's `github:` when the step has none."""
+    """Step with `repo` filled from the project's `github:` when the step has none.
+
+    Recurses into the checks of a `verify` step."""
+    if step.get("type") == "verify" and isinstance(step.get("checks"), list):
+        checks = [with_default_repo(spec, c) if isinstance(c, dict) else c for c in step["checks"]]
+        return {**step, "checks": checks}
     if step.get("type") in REPO_STEP_TYPES and not step.get("repo") and spec.get("github"):
         return {**step, "repo": spec["github"]}
     return step
