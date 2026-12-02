@@ -28,8 +28,12 @@ def test_list_covers_every_kind_of_name():
     assert "variable/issue_title" in names
     assert "spec/step-type/shell" in names and names["spec/step-type/shell/cmd"].constraint
     assert names["helm/fabrikant/image/repository"] == Entry(types=("string",))
-    assert names["helm/fabrikant/containerPort"] == Entry(types=("number",))
+    assert names["helm/fabrikant/containerPort"] == Entry(types=("integer",))  # the schema is stricter
+    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')  # from values.schema.json
     assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry(types=("array",))
+    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()  # read in a range
+    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/namespace"] == Entry()
+    assert "helm/fabrikant/resources/requests/cpu" not in names  # the chart passes the map through
 
 
 def test_render_and_load_round_trip(tmp_path):
@@ -148,19 +152,65 @@ def test_schema_fields_rules_and_alternatives():
     assert names["spec/step-type/shell/cmd"] == Entry(required=True, constraint=True)
 
 
-def test_helm_entries_follow_the_defaults_of_the_values():
-    names = contract.helm_entries(
-        {"chart": {"on": True, "port": 80, "name": "x", "tags": [], "meta": {"k": "v"}, "free": None}}
+def test_helm_entries_cover_what_the_templates_read():
+    values = {
+        "image": {"repository": "ghcr.io/x/y", "tag": ""},
+        "mode": "local",
+        "resources": {"requests": {"cpu": "100m"}, "limits": {"memory": "1Gi"}},
+        "env": {},
+        "accounts": [],
+    }
+    schema = {
+        "type": "object",
+        "properties": {"mode": {"enum": ["local", "oidc"]}, "image": {"type": "object"}, "other": {"type": "number"}},
+    }
+    reads = {"image/repository", "mode", "resources", "env", "accounts/[]/name", "accounts/[]/namespace"}
+
+    names = contract.helm_chart_entries("chart", values, schema, reads)
+
+    assert names["helm/chart"] == Entry(types=("object",))
+    assert "helm/chart/" not in names  # the schema's root type is not a key
+    assert names["helm/chart/image"] == Entry(types=("object",))  # a parent, for the tree
+    assert names["helm/chart/image/repository"] == Entry(types=("string",))
+    assert names["helm/chart/mode"] == Entry(types=("string",), values=('"local"', '"oidc"'))  # the schema wins
+    assert names["helm/chart/resources"] == Entry(types=("object",))  # passed through: its keys are the user's
+    assert "helm/chart/resources/requests/cpu" not in names
+    assert names["helm/chart/env"] == Entry(types=("object",))
+    assert names["helm/chart/accounts"] == Entry(types=("array",))
+    assert names["helm/chart/accounts/[]"] == Entry(types=("object",))
+    assert names["helm/chart/accounts/[]/name"] == Entry()
+    assert names["helm/chart/accounts/[]/namespace"] == Entry()
+    assert names["helm/chart/other"] == Entry(types=("number",))  # a schema constraint with no default is user-facing
+
+
+def test_helm_schema_only_keys():
+    names = contract.helm_chart_entries(
+        "chart", {}, {"properties": {"limit": {"type": "integer", "minimum": 1}}}, set()
     )
 
     assert names["helm/chart"] == Entry(types=("object",))
-    assert names["helm/chart/on"] == Entry(types=("boolean",))  # bool, not number
-    assert names["helm/chart/port"] == Entry(types=("number",))
-    assert names["helm/chart/name"] == Entry(types=("string",))
-    assert names["helm/chart/tags"] == Entry(types=("array",))
-    assert names["helm/chart/meta"] == Entry(types=("object",))
-    assert names["helm/chart/meta/k"] == Entry(types=("string",))
-    assert names["helm/chart/free"] == Entry()  # no default: no restriction
+    assert names["helm/chart/limit"] == Entry(types=("integer",))
+
+
+def test_template_scanner_follows_variables_and_ranges(tmp_path):
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "values.yaml").write_text("accounts: []\nenv: {}\nmode: local\n", encoding="utf-8")
+    (chart / "templates" / "main.yaml").write_text(
+        "{{- $a := .Values.accounts }}\n"
+        '{{- range .Values.accounts }}\n- {name: {{ required "x" .name }}, ns: {{ .namespace }}}\n{{- end }}\n'
+        "{{- range $name, $value := .Values.env }}{{ $name }}={{ $value }}\n{{- end }}\n"
+        '{{- if eq .Values.mode "local" }}{{- with $a }}{{- end }}{{- end }}\n',
+        encoding="utf-8",
+    )
+
+    assert contract._template_value_paths(chart) == {
+        "accounts",
+        "accounts/[]/name",
+        "accounts/[]/namespace",
+        "env",
+        "mode",
+    }
 
 
 def test_unknown_form_of_schema_rule_is_not_skipped():
