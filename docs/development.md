@@ -50,7 +50,8 @@ not dropped afterwards):
 
 ```bash
 docker run --rm -d -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17
-FABRIKANT_TEST_DB_URL=postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres uv run pytest -n auto \
+TEST_DB_URL="postgresql+psycopg://postgres@127.0.0.1:5432/postgres"  # trust auth: add -e POSTGRES_HOST_AUTH_METHOD=trust above
+FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
   -m "not browser and not perf"
 ```
 

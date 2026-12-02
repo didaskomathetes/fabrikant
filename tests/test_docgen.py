@@ -202,16 +202,16 @@ def test_schema_constraints_cover_nested_keywords_and_type_mismatch():
         "properties": {"env": {"type": "object", "additionalProperties": {"type": "string"}}, "n": {"type": "string"}}
     }
 
-    assert docgen.schema_constraints(schema, ("env",), "object") == 'additionalProperties `{"type": "string"}`'
-    assert docgen.schema_constraints(schema, ("n",), "integer") == 'type `"string"`'
+    assert docgen.schema_constraints(schema, ("env",)) == 'type `"object"`; additionalProperties `{"type": "string"}`'
+    assert docgen.schema_constraints(schema, ("n",)) == 'type `"string"`'
     schema["properties"]["env"]["additionalProperties"]["type"] = "integer"
-    assert docgen.schema_constraints(schema, ("env",), "object") == 'additionalProperties `{"type": "integer"}`'
+    assert docgen.schema_constraints(schema, ("env",)) == 'type `"object"`; additionalProperties `{"type": "integer"}`'
 
 
 def test_schema_constraints_accept_union_types():
     schema = {"properties": {"s": {"type": ["string", "null"]}}}
 
-    assert docgen.schema_constraints(schema, ("s",), "string") == 'type `["string", "null"]`'
+    assert docgen.schema_constraints(schema, ("s",)) == 'type `["string", "null"]`'
 
 
 def test_helm_values_table_shows_constraints_of_parent_objects_and_root(tmp_path, monkeypatch):
@@ -224,8 +224,26 @@ def test_helm_values_table_shows_constraints_of_parent_objects_and_root(tmp_path
 
     table = docgen.render_helm_values("c")
     assert '| *(root)* | object |  | required `["auth"]` |' in table
-    assert '| `auth` | object |  | required `["user"]` | Auth |' in table
+    assert '| `auth` | object |  | type `"object"`; required `["user"]` | Auth |' in table
 
     schema["properties"]["auth"]["required"] = ["user", "pw"]
     (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
     assert docgen.render_helm_values("c") != table
+
+
+def test_schema_type_removal_and_schema_only_properties_change_output(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("s: x\n", encoding="utf-8")
+    schema = {"properties": {"s": {"type": "string"}}}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    table = docgen.render_helm_values("c")
+
+    schema["properties"]["s"] = {}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert docgen.render_helm_values("c") != table
+
+    schema["properties"]["extra"] = {"type": "integer"}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert "`extra`" in docgen.render_helm_values("c")

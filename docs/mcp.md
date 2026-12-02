@@ -50,7 +50,7 @@ hashes and stores a proposal. A human reviews and applies it with `fabrikant pro
 `--read-only` affects only the MCP server; `fabrikant proposals` is the human side and is not gated by it.
 
 Anything returned to the agent (`get_run`, `list_runs`, `get_run_log`, `list_approvals`) is scrubbed: values of
-secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, `scheme://user:pw@host`)
+secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, URLs with embedded credentials)
 are redacted in strings. This is best-effort pattern matching, not a guarantee.
 
 The web UI shows pending proposals too (ADR 0066): a badge on the project row opens a diff modal (loops

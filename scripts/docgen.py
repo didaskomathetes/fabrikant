@@ -399,28 +399,29 @@ _SCHEMA_LIMITS = (("minimum", "min"), ("maximum", "max"), ("minLength", "min len
 
 
 _SCHEMA_SKIPPED = {"properties", "description", "title", "$schema", "default", "enum", "type", *dict(_SCHEMA_LIMITS)}
-_SCHEMA_TYPES = {"integer": "integer", "string": "string", "boolean": "boolean", "array": "list", "object": "object"}
 
 
-def schema_constraints(schema: dict, path: KeyPath, value_type: str = "") -> str:
-    """Constraints of ``values.schema.json`` for a key path: type (if it differs from the default's), allowed
-    values, bounds, pattern and any other keyword (e.g. ``additionalProperties``, ``items``), so no schema change goes
-    unnoticed."""
+def schema_constraints(schema: dict, path: KeyPath) -> str:
+    """Constraints of ``values.schema.json`` for a key path: declared type, allowed values, bounds, pattern and any
+    other keyword (e.g. ``additionalProperties``, ``items``), so no schema change goes unnoticed."""
     node = schema
     for key in path:
         node = node.get("properties", {}).get(key)
         if node is None:
             return ""
     parts = []
-    declared = node.get("type")
-    # A union type is a list (``["string", "null"]``); it never equals a single default type, so always show it.
-    if declared is not None and (isinstance(declared, list) or _SCHEMA_TYPES.get(declared, declared) != value_type):
-        parts.append(f"type `{json.dumps(declared)}`")
+    if "type" in node:
+        parts.append(f"type `{json.dumps(node['type'])}`")
     if "enum" in node:
         parts.append("one of " + ", ".join(f"`{json.dumps(v)}`" for v in node["enum"]))
     parts += [f"{label} `{node[key]}`" for key, label in _SCHEMA_LIMITS if key in node]
     parts += [f"{key} `{json.dumps(node[key], sort_keys=True)}`" for key in sorted(node) if key not in _SCHEMA_SKIPPED]
     return "; ".join(parts)
+
+
+def _schema_paths(schema: dict, prefix: KeyPath = ()) -> list[KeyPath]:
+    """Key paths of all schema properties, parents first."""
+    return [p for k, v in schema.get("properties", {}).items() for p in [(*prefix, k), *_schema_paths(v, (*prefix, k))]]
 
 
 def render_helm_values(chart: str) -> str:
@@ -439,7 +440,7 @@ def render_helm_values(chart: str) -> str:
     rows = []
     # Objects are not leaves, but their own schema constraints (``required``, ``additionalProperties``) must show.
     for path in _parents(data):
-        constraints = schema_constraints(schema, path, "object")
+        constraints = schema_constraints(schema, path)
         if constraints:
             label = f"`{helm_path(path)}`" if path else "*(root)*"
             rows.append((label, "object", "", _cell(constraints), _cell(comments.get(path, ""))))
@@ -451,10 +452,15 @@ def render_helm_values(chart: str) -> str:
                 f"`{helm_path(path)}`",
                 _value_type(value),
                 _cell(_shown(value)),
-                _cell(schema_constraints(schema, path, _value_type(value))),
+                _cell(schema_constraints(schema, path)),
                 _cell(note),
             )
         )
+    # Schema properties that values.yaml does not set: they would otherwise escape the check.
+    known = {path for path, _ in _flatten(data)} | set(_parents(data))
+    for path in _schema_paths(schema):
+        if path not in known:
+            rows.append((f"`{helm_path(path)}`", "", "", _cell(schema_constraints(schema, path)), "(schema only)"))
     return _table(("Value", "Type", "Default", "Constraints", "Description"), rows)
 
 
