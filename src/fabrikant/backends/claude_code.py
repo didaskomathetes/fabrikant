@@ -72,7 +72,7 @@ def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
         whole = json.loads(out)
     except ValueError:
         whole = None
-    if isinstance(whole, dict):
+    if isinstance(whole, dict) and whole.get("type") in (None, "result"):
         return whole, []
     result: dict | None = None
     calls: list[dict] = []

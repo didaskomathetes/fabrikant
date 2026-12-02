@@ -474,6 +474,5 @@ def test_parse_restricted_stream_still_detects_managed_mcp_conflict():
     assert r["status"] == "failed" and r["failure_kind"] == "environment" and r["tools"] == ["Read"]
 
 
-@pytest.mark.xfail(strict=True, reason="a one-line stream is mistaken for the old single-object result")
 def test_parse_stream_single_non_result_event_is_not_a_result():
     assert claude_code.parse_stream(_stream({"type": "system", "subtype": "init"}))[0] is None
