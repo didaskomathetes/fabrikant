@@ -1,6 +1,6 @@
 # ADR 0076: Code host and issue host are two ports; features work on GitHub and GitLab or declare the gap
 
-**Status:** Proposed (2026-12-01)
+**Status:** Accepted (2026-12-02)
 **Affects:** ADR 0062 (hosting provider), ADR 0063 (provider registry), ADR 0037 (relay tasks), ADR 0010 (dual
 identity), ADR 0059 (escalation), ADR 0069 (plugin contract). None of them is edited here; see "Follow-up
 amendments".
