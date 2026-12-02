@@ -180,16 +180,23 @@ def test_helm_entries_cover_what_the_templates_read():
     assert names["helm/chart/accounts/[]"] == Entry(types=("object",))
     assert names["helm/chart/accounts/[]/name"] == Entry()
     assert names["helm/chart/accounts/[]/namespace"] == Entry()
-    assert names["helm/chart/other"] == Entry(types=("number",))  # a schema constraint with no default is user-facing
+    assert "helm/chart/other" not in names  # a schema constraint the templates do not read is not a chart value
 
 
-def test_helm_schema_only_keys():
+def test_helm_schema_only_keys_are_not_chart_values():
     names = contract.helm_chart_entries(
         "chart", {}, {"properties": {"limit": {"type": "integer", "minimum": 1}}}, set()
     )
 
-    assert names["helm/chart"] == Entry(types=("object",))
-    assert names["helm/chart/limit"] == Entry(types=("integer",))
+    assert names == {"helm/chart": Entry(types=("object",))}
+
+
+def test_a_schema_constraint_does_not_keep_a_renamed_key():
+    schema = {"properties": {"auth": {"properties": {"mode": {"enum": ["local", "oidc"]}}}}}
+    old = contract.helm_chart_entries("chart", {"auth": {"mode": "local"}}, schema, {"auth/mode"})
+    new = contract.helm_chart_entries("chart", {"auth": {"mechanism": "local"}}, schema, {"auth/mechanism"})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/auth/mode: removed"]
 
 
 def test_template_scanner_follows_variables_and_ranges(tmp_path):

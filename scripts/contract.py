@@ -10,7 +10,8 @@ Covered: CLI commands and arguments, MCP tools and their arguments, parameters o
 ``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema, the
 signatures of ``fabrikant.sdk`` and the values the Helm charts' templates read (typed by their defaults and
 ``values.schema.json``). Not covered: changes in behaviour behind an unchanged name, values keys the
-templates only pass through, value patterns and limits in the schema, and the server's HTTP API.
+templates only pass through or do not read at all, value patterns and limits in the schema, and the
+server's HTTP API.
 """
 
 from __future__ import annotations
@@ -361,8 +362,9 @@ def _helm_defaults(
 
 def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[str]) -> Contract:
     """One chart's values as entries under ``helm/<chart>``: one per path its templates read, typed by the
-    default and, where the chart ships a values.schema.json, by that; the schema's constraints on keys with
-    no default are user-facing too."""
+    default and, where the chart ships a values.schema.json, by that. The schema only tightens the entries
+    of those paths: a constraint on a key the templates do not read is not a chart value, so it neither
+    lists the key nor keeps a renamed one alive."""
     root = f"helm/{chart}"
     constrained: dict[str, Entry] = {}
     if schema:
@@ -373,9 +375,6 @@ def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[
         if "/[]/" in read:
             out.setdefault(f"{root}/{read.rsplit('/[]/', 1)[0]}/[]", Entry(types=("object",)))
             out.setdefault(f"{root}/{read}", constrained.get(read, Entry()))
-    for path, entry in constrained.items():
-        if path:  # the root is already an entry
-            out.setdefault(f"{root}/{path}", entry)
     return out
 
 
