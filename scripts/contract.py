@@ -7,8 +7,8 @@ with that git ref (Griffe, run through ``uvx``). It exits 1 if something broke a
 ``PR_TITLE``) has no ``!``. Comparing needs only the standard library; generating needs the package.
 
 Covered: CLI commands and arguments, MCP tools and their arguments, parameters of the bundled templates,
-``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema and the
-signatures of ``fabrikant.sdk``. Not covered: changes in
+``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema, the
+signatures of ``fabrikant.sdk`` and the default values of the Helm charts. Not covered: changes in
 behaviour behind an unchanged name, value patterns and limits in the schema, and the server's HTTP API.
 """
 
@@ -28,6 +28,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = REPO_ROOT / "docs" / "public-contract.json"
 SCHEMA = REPO_ROOT / "src" / "fabrikant" / "fabrikant-spec.schema.json"
+HELM_CHARTS = REPO_ROOT / "deploy" / "helm"
 GRIFFE = "griffe@2.4.1"
 PLUGIN_API = "fabrikant.sdk"  # the only Python module that follows semantic versioning (ADR 0069)
 
@@ -223,6 +224,46 @@ def _template_entries() -> Contract:
     return out
 
 
+def _helm_type(value: Any) -> tuple[str, ...] | None:
+    """The JSON type a Helm value of this default must keep, or ``None`` (no default, no restriction)."""
+    if isinstance(value, bool):  # before int: bool is a subclass of it
+        return ("boolean",)
+    if isinstance(value, (int, float)):
+        return ("number",)
+    if isinstance(value, str):
+        return ("string",)
+    if isinstance(value, list):
+        return ("array",)
+    if isinstance(value, dict):
+        return ("object",)
+    return None
+
+
+def helm_entries(charts: dict[str, dict[str, Any]]) -> Contract:
+    """The default values of Helm charts as entries under ``helm/<chart>``: one per key, typed by its default."""
+    out: Contract = {}
+    for chart, values in charts.items():
+        _helm_values(f"helm/{chart}", values, out)
+    return out
+
+
+def _helm_values(key: str, node: Any, out: Contract) -> None:
+    out[key] = Entry(types=_helm_type(node))
+    if isinstance(node, dict):
+        for name, child in node.items():
+            _helm_values(f"{key}/{_segment(name)}", child, out)
+
+
+def _helm_entries() -> Contract:
+    import yaml  # type: ignore
+
+    charts = {
+        path.parent.name: yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for path in sorted(HELM_CHARTS.glob("*/values.yaml"))
+    }
+    return helm_entries(charts)
+
+
 def collect() -> Contract:
     """The contract of the code in this checkout."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -236,6 +277,7 @@ def collect() -> Contract:
     out.update(_cli_entries())
     out.update(_mcp_entries())
     out.update(_template_entries())
+    out.update(_helm_entries())
     return out
 
 

@@ -27,6 +27,9 @@ def test_list_covers_every_kind_of_name():
     assert "env/FABRIKANT_HOME" in names
     assert "variable/issue_title" in names
     assert "spec/step-type/shell" in names and names["spec/step-type/shell/cmd"].constraint
+    assert names["helm/fabrikant/image/repository"] == Entry(types=("string",))
+    assert names["helm/fabrikant/containerPort"] == Entry(types=("number",))
+    assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry(types=("array",))
 
 
 def test_render_and_load_round_trip(tmp_path):
@@ -45,6 +48,8 @@ BASE = {
     "spec/count": Entry(types=("integer",)),
     "spec/step-type/shell": Entry(),
     "spec/step-type/shell/cmd": Entry(required=True, constraint=True),
+    "helm/chart": Entry(types=("object",)),
+    "helm/chart/port": Entry(types=("number",)),
 }
 
 
@@ -70,6 +75,7 @@ def _changes(**edits) -> list[str]:
         {"spec__count": Entry(types=("number",))},  # number includes integer
         {"spec__step-type__shell__cmd": None},  # a rule dropped
         {"spec__step-type__new": Entry(), "spec__step-type__new__x": Entry(required=True, constraint=True)},
+        {"helm__chart__extra": Entry(types=("string",))},  # a new optional values key
     ],
 )
 def test_compatible_changes_pass(edits):
@@ -101,6 +107,8 @@ def test_compatible_changes_pass(edits):
             {"spec__step-type__shell__mode": Entry(constraint=True, values=('"a"',))},
             ["spec/step-type/shell/mode: new restriction"],
         ),
+        ({"helm__chart__port": None}, ["helm/chart/port: removed"]),
+        ({"helm__chart__port": Entry(types=("string",))}, ["helm/chart/port: no longer accepts type: number"]),
     ],
 )
 def test_breaking_changes_are_reported(edits, expected):
@@ -138,6 +146,21 @@ def test_schema_fields_rules_and_alternatives():
     assert names["spec/slack/url"].required
     assert "spec/^x-%2F" in names  # a "/" in a name must not look like nesting
     assert names["spec/step-type/shell/cmd"] == Entry(required=True, constraint=True)
+
+
+def test_helm_entries_follow_the_defaults_of_the_values():
+    names = contract.helm_entries(
+        {"chart": {"on": True, "port": 80, "name": "x", "tags": [], "meta": {"k": "v"}, "free": None}}
+    )
+
+    assert names["helm/chart"] == Entry(types=("object",))
+    assert names["helm/chart/on"] == Entry(types=("boolean",))  # bool, not number
+    assert names["helm/chart/port"] == Entry(types=("number",))
+    assert names["helm/chart/name"] == Entry(types=("string",))
+    assert names["helm/chart/tags"] == Entry(types=("array",))
+    assert names["helm/chart/meta"] == Entry(types=("object",))
+    assert names["helm/chart/meta/k"] == Entry(types=("string",))
+    assert names["helm/chart/free"] == Entry()  # no default: no restriction
 
 
 def test_unknown_form_of_schema_rule_is_not_skipped():
