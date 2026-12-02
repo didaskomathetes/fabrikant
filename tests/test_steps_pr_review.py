@@ -558,14 +558,7 @@ def test_no_fix_checks_runs_nothing(monkeypatch, tmp_path):
 # own PRs → COMMENT, inline findings. A posted changes_requested (max_rounds 0) is a success.
 
 # A real diff with one hunk: commentable lines (RIGHT) are 1 (ctx), 2 (+), 3 (ctx).
-DIFF_WITH_HUNK = (
-    "diff --git a/f.py b/f.py\n"
-    "+++ b/f.py\n"
-    "@@ -1,3 +1,4 @@\n"
-    " line1\n"
-    "+new line\n"
-    " line3\n"
-)
+DIFF_WITH_HUNK = "diff --git a/f.py b/f.py\n+++ b/f.py\n@@ -1,3 +1,4 @@\n line1\n+new line\n line3\n"
 
 
 def _patch_diff(monkeypatch, diff):
@@ -693,8 +686,9 @@ def test_prompt_file_replaces_builtin_template(monkeypatch, tmp_path):
     monkeypatch.setattr(
         pr_review,
         "_step_agent_backend",
-        lambda ctx, step, emit, backend, prompt: prompts.append(prompt)
-        or {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}},
+        lambda ctx, step, emit, backend, prompt: (
+            prompts.append(prompt) or {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}}
+        ),
     )
     pf = tmp_path / "review.prompt.md"
     pf.write_text("CUSTOM TEMPLATE {target}", encoding="utf-8")

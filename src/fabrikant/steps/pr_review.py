@@ -328,14 +328,22 @@ def _post_verdict(
     own_pr = bool(reviewer) and reviewer == pr.author
     inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff))
     body = _review_body(verdict, overflow)
-    body = f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}" if body else _review_marker(verdict["verdict"], head_sha)
+    body = (
+        f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
+        if body
+        else _review_marker(verdict["verdict"], head_sha)
+    )
     event = COMMENT_EVENT if own_pr else REVIEW_EVENTS[verdict["verdict"]]
 
     if _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
         return {"posted": False, "reason": f"Review für {head_sha[:7]} existiert bereits"}
     # Head binding: a push during the review invalidates the verdict (code nobody reviewed).
     if dev_provider.get_pr(repo, pr_number).head_sha != head_sha:
-        return {"posted": False, "stale": True, "reason": f"Head hat sich während der Review verändert ({head_sha[:7]})"}
+        return {
+            "posted": False,
+            "stale": True,
+            "reason": f"Head hat sich während der Review verändert ({head_sha[:7]})",
+        }
 
     try:
         reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha, comments=inline)
