@@ -55,11 +55,14 @@ def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> Gi
     return GitError(f"git {' '.join(args)}: {_redact(output)}", output)
 
 
-def _git(ctx: dict, base: Path, *args: str, check: bool = True) -> str:
+def _git(ctx: dict, base: Path, *args: str) -> str:
+    """Run git and return stripped stdout; a non-zero exit raises ``GitError``.
+
+    stderr is never returned: warnings on a successful command are not data (issue #156)."""
     p = _run_git(base, args)
-    if check and p.returncode != 0:
+    if p.returncode != 0:
         raise _git_error(args, p)
-    return (p.stdout or p.stderr).strip()
+    return p.stdout.strip()
 
 
 def _ref_exists(base: Path, ref: str) -> bool:
