@@ -339,6 +339,7 @@ MESSAGES: dict[str, str] = {
     "relay.commands.adopted_new_verify_version": "neue `## Verify`-Fassung übernommen",
     "relay.commands.handoff_invalid_after_the_session": "Handoff nach der Session ungültig ({error}) — Stand vor der Session wiederhergestellt",
     "relay.commands.handoff_invalid": "Handoff ungültig",
+    "relay.commands.verify_sandbox_failed": "Sandbox fehlgeschlagen: {error}",
     "relay.commands.harness_fields_reset": "Harness-Felder zurückgesetzt: {v1}",
     "relay.commands.audit_reset": "`## Audit` zurückgesetzt",
     "relay.commands.no_session_log": "kein Session-Log",

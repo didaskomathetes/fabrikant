@@ -6,6 +6,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-02
+
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. 0.2.3 and earlier: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+
 ## [0.2.3] - 2026-12-02
 
 ### Security
