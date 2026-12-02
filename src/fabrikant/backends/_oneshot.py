@@ -49,6 +49,14 @@ from ..tokens import TokenCounts
 # Tail of stderr carried by a `failed` result — large enough for a crash banner including
 # stack (Bun panic, Python traceback), small enough for run record and run log.
 STDERR_TAIL_CHARS = 4000
+TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
+
+
+def cap_tool_arg(value: object) -> object:
+    """Cap long string values of a tool argument (the trace is for orientation, not for payloads)."""
+    if isinstance(value, str) and len(value) > TOOL_ARG_MAX:
+        return value[:TOOL_ARG_MAX] + "…"
+    return value
 
 
 def csv_arg(value: object) -> str:

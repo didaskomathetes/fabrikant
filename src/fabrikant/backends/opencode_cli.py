@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from .. import connections, egress
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend
+from ._oneshot import OneShotCliBackend, cap_tool_arg
 from .opencode import opencode_tokens
 
 CONFIG_CONTENT_VAR = "OPENCODE_CONFIG_CONTENT"
@@ -188,6 +189,38 @@ def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str]:
     return "\n".join(texts).strip(), tokens.as_poll(), cost, tools, error
 
 
+def parse_tool_calls(out: str) -> list[dict]:
+    """Tool parts of the JSONL → `{tool, status, input, output_chars, ts}` per call, in order.
+
+    Parallel to the `tools` list of :func:`parse_events` (same length, same order); the arguments
+    are capped. `ts` is the call's start time (ISO, UTC) if opencode reports one."""
+    calls: list[dict] = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        raw_part = event.get("part") if isinstance(event, dict) else None
+        part: dict = raw_part if isinstance(raw_part, dict) else {}
+        if part.get("type") != "tool" or not part.get("tool"):
+            continue
+        raw_state = part.get("state")
+        state: dict = raw_state if isinstance(raw_state, dict) else {}
+        raw_args = state.get("input")
+        args: dict = raw_args if isinstance(raw_args, dict) else {}
+        raw_time = state.get("time")
+        started = raw_time.get("start") if isinstance(raw_time, dict) else None
+        call: dict = {"tool": str(part["tool"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+        if state.get("status"):
+            call["status"] = str(state["status"])
+        if isinstance(state.get("output"), str):
+            call["output_chars"] = len(state["output"])
+        if isinstance(started, (int, float)):
+            call["ts"] = datetime.fromtimestamp(started / 1000, tz=UTC).isoformat(timespec="seconds")
+        calls.append(call)
+    return calls
+
+
 class OpenCodeCliBackend(OneShotCliBackend):
     """Agent adapter: `opencode run --standalone` as a one-shot in the sandbox container."""
 
@@ -227,7 +260,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         text, tokens, cost, tools, error = parse_events(out)
-        base = {"tokens": tokens, "cost": cost, "tools": tools}
+        base = {"tokens": tokens, "cost": cost, "tools": tools, "tool_calls": parse_tool_calls(out)}
         if returncode == 0 and not error:
             return {**base, "status": "done", "text": text}
         reason = error or err.strip() or text or f"opencode: Exit {returncode}"

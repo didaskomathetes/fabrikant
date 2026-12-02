@@ -31,6 +31,15 @@ def _substitute(text: str, ctx: Mapping[str, object]) -> str:
     return _PLACEHOLDER_RE.sub(repl, text)
 
 
+# Variables the on_issue trigger sets; a manual run without them leaves the prompt placeholders unresolved.
+ISSUE_VAR_NAMES = frozenset({"issue_number", "issue_title", "issue_body", "issue_commit_type"})
+
+
+def unresolved_issue_vars(template: str, ctx: Mapping[str, object]) -> list[str]:
+    """Issue variables the template uses that ``ctx`` lacks (other unknown ``{names}`` stay literal text)."""
+    return [name for name in missing_vars(template, ctx) if name in ISSUE_VAR_NAMES]
+
+
 def missing_vars(text: str, ctx: Mapping[str, object]) -> list[str]:
     """Placeholders in `text` for which `ctx` has no value (sorted, without duplicates)."""
     return sorted({name for name in _PLACEHOLDER_RE.findall(text) if name not in ctx})
