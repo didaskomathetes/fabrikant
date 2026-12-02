@@ -405,6 +405,24 @@ def _template_value_paths(chart: Path) -> set[str]:
     return paths
 
 
+def _merged_properties(node: dict, parts: list[dict]) -> dict[str, dict]:
+    """The property schemas of an object node: its own AND its ``oneOf`` alternatives' (which are OR-ed).
+
+    A name every alternative declares gets ``oneOf`` over those schemas (so removing one alternative is
+    seen); a name some alternative leaves open is unconstrained by the alternatives.
+    """
+    alternatives = parts[1:]
+    names = {name for part in parts for name in part.get("properties", {})}
+    merged: dict[str, dict] = {}
+    for name in sorted(names):
+        base = dict(node.get("properties", {}).get(name, {}))
+        declared = [a["properties"][name] for a in alternatives if name in a.get("properties", {})]
+        if declared and len(declared) == len(alternatives) and "oneOf" not in base:
+            base["oneOf"] = declared
+        merged[name] = base
+    return merged
+
+
 def _helm_schema_paths(
     path: str, node: dict[str, Any], required: bool, out: dict[str, Entry], constraint: bool = False
 ) -> None:
@@ -420,16 +438,17 @@ def _helm_schema_paths(
     parts = _objects(node)  # the node and its ``oneOf`` object alternatives, as in the spec schema walker
     entry = Entry(
         required=required,
-        types=_types(node),
+        types=_types(node) or (("object",) if "properties" in node else None),
         values=_values(node),
         closed=any(p.get("additionalProperties") is False for p in parts),
         constraint=constraint,
     )
     out[path] = entry  # parents too, so a child added later is compared against an existing parent
+    needed_all = {name for part in parts for name in part.get("required", [])}
+    for name, child in _merged_properties(node, parts).items():
+        _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed_all, out)
     for part in parts:
         needed = set(part.get("required", []))
-        for name, child in part.get("properties", {}).items():
-            _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed, out)
         for name in sorted(needed):  # a required name with no property schema is a constraint too
             key = f"{path}/{_segment(name)}" if path else _segment(name)
             if key not in out:
@@ -447,7 +466,7 @@ def _helm_defaults(key: str, path: str, node: Any, constrained: dict[str, Entry]
         schema = constrained[path]
         entry = Entry(
             required=schema.required,
-            types=schema.types if schema.types is not None else entry.types,
+            types=schema.types,  # an unconstrained schema accepts any type, whatever the default is
             values=schema.values,
             closed=schema.closed,
         )
@@ -480,7 +499,7 @@ def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[
     if root_schema is not None:  # the schema's own constraints on the values object (e.g. closed)
         out[root] = Entry(
             required=root_schema.required,
-            types=root_schema.types if root_schema.types is not None else out[root].types,
+            types=root_schema.types,
             values=root_schema.values,
             closed=root_schema.closed,
         )
@@ -492,6 +511,11 @@ def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[
         if f"/{ARRAY}/" in read:
             out.setdefault(f"{root}/{read.rsplit(f'/{ARRAY}/', 1)[0]}/{ARRAY}", Entry(types=("object",)))
             out.setdefault(f"{root}/{read}", constrained.get(read, Entry()))
+    for read in sorted(reads):  # template reads and their ancestors, even where no default or schema lists them
+        parts = read.split("/")
+        for depth in range(1, len(parts) + 1):
+            ancestor = "/".join(parts[:depth])
+            out.setdefault(f"{root}/{ancestor}", constrained.get(ancestor, Entry()))
     return out
 
 

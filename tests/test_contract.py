@@ -173,7 +173,7 @@ def test_helm_entries_cover_what_the_templates_read():
     assert "helm/chart/" not in names  # the schema's root type is not a key
     assert names["helm/chart/image"] == Entry(types=("object",))  # a parent, for the tree
     assert names["helm/chart/image/repository"] == Entry(types=("string",))
-    assert names["helm/chart/mode"] == Entry(types=("string",), values=('"local"', '"oidc"'))  # the schema wins
+    assert names["helm/chart/mode"] == Entry(values=('"local"', '"oidc"'))  # the schema wins, and has no type
     assert names["helm/chart/resources"] == Entry(types=("object",))
     assert names["helm/chart/resources/requests/cpu"] == Entry(types=("string",))  # values.yaml is the source
     assert names["helm/chart/env"] == Entry(types=("object",))
@@ -512,3 +512,27 @@ def test_empty_schema_parent_and_one_of_alternatives_are_compared():
         }
     }
     assert contract.breaking_changes(_chart(mode), _chart(alt)) == ["helm/chart/auth/mode: now restricts the value"]
+
+
+def test_template_read_parent_without_default_or_schema_is_compared():
+    old = contract.helm_chart_entries("chart", {}, None, {"auth/mode"})
+    new = contract.helm_chart_entries("chart", {}, {"properties": {"auth": {"required": ["secret"]}}}, {"auth/mode"})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
+
+
+def test_removing_a_one_of_alternative_is_breaking():
+    def schema(*kinds):
+        return {"properties": {"auth": {"oneOf": [{"properties": {"n": {"type": k}}} for k in kinds]}}}
+
+    old = contract.helm_chart_entries("chart", {}, schema("number", "string"), set())
+    new = contract.helm_chart_entries("chart", {}, schema("string"), set())
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/auth/n: no longer accepts type: number"]
+
+
+def test_typing_an_unconstrained_value_with_a_default_is_breaking():
+    old = contract.helm_chart_entries("chart", {"name": "x"}, {"properties": {"name": {}}}, {"name"})
+    new = contract.helm_chart_entries("chart", {"name": "x"}, {"properties": {"name": {"type": "string"}}}, {"name"})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/name: now restricts the type"]
