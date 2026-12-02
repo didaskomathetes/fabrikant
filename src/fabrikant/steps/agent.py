@@ -373,8 +373,10 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     if lg is not None:
                         recorded_n = _record_agent_messages(lg, messages, recorded_n, sname)
                         tools = last.get("tools") or []
+                        # `tool_calls` (name + arguments, parallel to `tools`) where the backend has them.
+                        detailed = last.get("tool_calls") or tools
                         if not messages:
-                            for tool in tools[fallback_tool_n:]:
+                            for tool in detailed[fallback_tool_n:]:
                                 lg.event("tool_call", step_name=sname, step_type="agent", tool=tool)
                         # Also advance if the messages already carry the tools:
                         # otherwise a later empty transcript poll logs everything again.
