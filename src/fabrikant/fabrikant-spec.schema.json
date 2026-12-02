@@ -496,7 +496,7 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/step" },
-          "description": "verify: check-list of steps that must all pass (issue #117)."
+          "description": "verify: check-list of steps that must all pass."
         },
         "target": { "x-types": ["review"], "type": "string", "description": "review: review target (default: the worktree diff)." },
         "max_rounds": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039)." },
@@ -671,7 +671,7 @@
         "replay_protection": {
           "x-types": ["on_webhook"],
           "type": "boolean",
-          "description": "on_webhook: require timestamp + nonce in the signature (replay protection, issue #60)."
+          "description": "on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058)."
         },
         "source": {
           "x-types": ["on_alert"],
