@@ -33,6 +33,7 @@ def test_list_covers_every_kind_of_name():
     assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry(types=("array",))
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()  # read in a range
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/namespace"] == Entry()
+    assert names["helm/fabrikant/env/*"] == Entry(types=("string",))  # the schema's additionalProperties
     assert "helm/fabrikant/resources/requests/cpu" not in names  # the chart passes the map through
 
 
@@ -180,21 +181,34 @@ def test_helm_entries_cover_what_the_templates_read():
     assert names["helm/chart/accounts/[]"] == Entry(types=("object",))
     assert names["helm/chart/accounts/[]/name"] == Entry()
     assert names["helm/chart/accounts/[]/namespace"] == Entry()
-    assert "helm/chart/other" not in names  # a schema constraint the templates do not read is not a chart value
+    assert names["helm/chart/other"] == Entry(types=("number",))  # the schema lists it, though no template reads it
 
 
-def test_helm_schema_only_keys_are_not_chart_values():
+def test_schema_only_keys_are_chart_values():
     names = contract.helm_chart_entries(
         "chart", {}, {"properties": {"limit": {"type": "integer", "minimum": 1}}}, set()
     )
 
-    assert names == {"helm/chart": Entry(types=("object",))}
+    assert names == {"helm/chart": Entry(types=("object",)), "helm/chart/limit": Entry(types=("integer",))}
 
 
-def test_a_schema_constraint_does_not_keep_a_renamed_key():
+def test_a_newly_required_schema_value_is_breaking():
+    schema = {"properties": {"mode": {"type": "string"}}}
+    old = contract.helm_chart_entries("chart", {"mode": "local"}, schema, {"mode"})
+    new = contract.helm_chart_entries("chart", {"mode": "local"}, {**schema, "required": ["mode"]}, {"mode"})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/mode: is now required"]
+
+
+def test_a_renamed_value_is_reported_when_the_schema_follows():
     schema = {"properties": {"auth": {"properties": {"mode": {"enum": ["local", "oidc"]}}}}}
     old = contract.helm_chart_entries("chart", {"auth": {"mode": "local"}}, schema, {"auth/mode"})
-    new = contract.helm_chart_entries("chart", {"auth": {"mechanism": "local"}}, schema, {"auth/mechanism"})
+    new = contract.helm_chart_entries(
+        "chart",
+        {"auth": {"mechanism": "local"}},
+        {"properties": {"auth": {"properties": {"mechanism": {"enum": ["local", "oidc"]}}}}},
+        {"auth/mechanism"},
+    )
 
     assert contract.breaking_changes(old, new) == ["helm/chart/auth/mode: removed"]
 
@@ -241,6 +255,31 @@ def test_scanner_keeps_the_block_dot_after_a_nested_if(tmp_path):
     }
 
 
+def test_scanner_replaces_the_dot_at_else_with(tmp_path):
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "values.yaml").write_text("section: {}\nother: {}\n", encoding="utf-8")
+    (chart / "templates" / "main.yaml").write_text(
+        "{{- with .Values.section }}\n"
+        "{{- if .flag }}\nx: {{ .x }}\n"
+        "{{- else with .Values.other }}\ny: {{ .y }}\n{{- end }}\n"
+        "z: {{ .z }}\n"
+        "{{- end }}\ntop: {{ .Values.top }}\n",
+        encoding="utf-8",
+    )
+
+    # ``else with`` replaces the if's dot, so ``z`` stays in ``section`` and ``top`` is top-level again
+    assert contract._template_value_paths(chart) == {
+        "section",
+        "section/flag",
+        "section/x",
+        "other",
+        "other/y",
+        "section/z",
+        "top",
+    }
+
+
 def test_helm_entries_cover_the_shipped_charts():
     names = contract._helm_entries()
 
@@ -248,6 +287,7 @@ def test_helm_entries_cover_the_shipped_charts():
     assert any(key.startswith("helm/fabrikant-steps/") for key in names)
     assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()
+    assert names["helm/fabrikant/env/*"] == Entry(types=("string",))  # the schema's additionalProperties
 
 
 def test_unknown_form_of_schema_rule_is_not_skipped():
