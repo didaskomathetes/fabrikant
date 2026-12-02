@@ -29,7 +29,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0005](0005-opencode-dual-version.md) | opencode backend — dual support 1.x/2.x | Accepted |
 | [0006](0006-issue-refine-loop.md) | Issue refine loop (replaces triage) | Accepted; personal name replaced by GitHub handle 2026-11-26 |
 | [0008](0008-shell-untrusted-input-env.md) | Shell steps with untrusted input — `env:` instead of inline substitution | Accepted (amended 2026-11-03: trust default `extra_context`); references fixed 2026-12-02 |
-| [0009](0009-run-id-response.md) | `run_id` before worker start + `resumed` flag in the API | Draft; references fixed 2026-12-02 |
+| [0009](0009-run-id-response.md) | `run_id` before worker start + `resumed` flag in the API | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0010](0010-dual-identity-pr-pipeline.md) | Dual-identity PR pipeline (builder ≠ reviewer, human only when critical) | Accepted; amendment 2026-10-27: concrete identities = config; amendment 2026-11-03: per-project identities, signed API commits; references fixed 2026-12-02 |
 | [0011](0011-approval-request-protocol.md) | Approval request protocol (ADR PR stacked on the original PR) | Accepted; references fixed 2026-12-02 |
 | [0012](0012-agent-transient-backend-errors.md) | Agent step resilient to transient backend errors | Accepted |
@@ -54,17 +54,17 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0034](0034-run-domain-model-relational-store.md) | Typed run model + relational storage (SQLite / Postgres) | Accepted; references fixed 2026-12-02 |
 | [0035](0035-failure-classification.md) | Failure classification of failed steps and runs (`FailureKind`) | Accepted; amendment `max_wait` capping (draft); references fixed 2026-11-26 and 2026-12-02 |
 | [0036](0036-run-retry.md) | Run retry with backoff and shelving of exhausted jobs | Accepted (incl. amendment `max_wait`, trigger keys, claim); references fixed 2026-12-02 |
-| [0037](0037-relay-tasks.md) | Relay tasks — long-running tasks as a chain of short agent sessions (issue = job, branch = state, blind audit) | Draft; references fixed 2026-12-02 |
-| [0038](0038-run-live-stream-sse.md) | Live log (SSE) and agent transcript in the run modal | Proposed |
-| [0039](0039-pr-review-convergence.md) | Converging PR review rounds (previous-round context, finding limit, suggestions) and fixes by the builder | Proposed; references fixed 2026-12-02 |
+| [0037](0037-relay-tasks.md) | Relay tasks — long-running tasks as a chain of short agent sessions (issue = job, branch = state, blind audit) | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
+| [0038](0038-run-live-stream-sse.md) | Live log (SSE) and agent transcript in the run modal | Accepted (2026-12-02; implemented) |
+| [0039](0039-pr-review-convergence.md) | Converging PR review rounds (previous-round context, finding limit, suggestions) and fixes by the builder | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0040](0040-on-slack-trigger.md) | `on_slack` trigger (polling, bot token, whitelist) | Accepted; references fixed 2026-12-02 |
-| [0043](0043-reconcile-dedup-queue-and-paused.md) | Reconcile dedup — queued triggers and paused runs | Proposed; references fixed 2026-12-02 |
+| [0043](0043-reconcile-dedup-queue-and-paused.md) | Reconcile dedup — queued triggers and paused runs | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0044](0044-acp-backend-observation.md) | ACP backend (OpenHands via SDK/ACP) — observe, do not adopt | Accepted (2026-11-13); references fixed 2026-11-26 |
 | [0045](0045-incident-roundtrip.md) | Incident roundtrip (Sentry/CloudWatch → triage → hotfix PR) | Accepted (2026-11-13); references fixed 2026-11-26 and 2026-12-02 |
 | [0046](0046-oidc-login.md) | OIDC login (generic client, optional extra `fabrikant[oidc]`) | Accepted (2026-11-13); references fixed 2026-12-02 |
 | [0047](0047-spec-sources-vars-templates.md) | Spec sources (`FABRIKANT_PROJECTS_PATH`, target repo), spec-relative paths, `vars`, loop templates | Accepted, addendum 2026-11-03 (worktrees outside the checkout) proposed; references fixed 2026-12-02 |
 | [0049](0049-ui-i18n.md) | UI language — message catalogs de/en, locale formatting | Accepted; references fixed 2026-12-02 |
-| [0050](0050-agent-env-allowlist.md) | Agent env allowlist — agent processes do not inherit `os.environ` | Proposed; references fixed 2026-12-02 |
+| [0050](0050-agent-env-allowlist.md) | Agent env allowlist — agent processes do not inherit `os.environ` | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — agent internet access only through the allowlist proxy | Accepted; references fixed 2026-12-02 |
 | [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06) |
 | [0053](0053-sonar-pr-project-cleanup.md) | Cleaning up Sonar PR projects after merge/close (Python helper, fail-safe, advisory in the main scan) | Accepted (2026-11-13) |

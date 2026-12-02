@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed (2026-10-23); references fixed 2026-12-02
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/steps/pr_review.py`; proposed 2026-10-23); references fixed 2026-12-02
 **Amends:** ADR 0010 (dual-identity PR pipeline, fix rounds), ADR 0003 (verdict contract).
 
 ## Context

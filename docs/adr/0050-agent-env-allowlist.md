@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed; references fixed 2026-12-02
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/agentenv.py`, used by the one-shot CLI backends; proposed); references fixed 2026-12-02
 **Affects:** security (prompt injection exfiltration, OWASP ASI01/ASI03), one-shot CLI backends, `opencode serve` deployment.
 
 ## Context

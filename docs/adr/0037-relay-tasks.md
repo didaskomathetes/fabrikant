@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Draft (2026-10-21; revised 2026-10-27: references switched to ADR 0035/0036,
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/relay/`, see `docs/relay.md`; draft 2026-10-21; revised 2026-10-27: references switched to ADR 0035/0036,
 `retry` extended by `max_wait`/`retry_after`, exit code classes of the relay steps, label requirement for
 authorization, `bot_login` check, audit writes only the report; 2026-11-03 addendum: archive of the
 audit trail, removing the trail from the PR); references fixed 2026-12-02

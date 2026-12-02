@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed (2026-10-23); references fixed 2026-12-02
+**Status:** Accepted (2026-12-02: implemented — queued-trigger dedup in `src/fabrikant/engine.py`, paused-run dedup in `runs.claim_run`; proposed 2026-10-23); references fixed 2026-12-02
 **Decided by:** Fabrikant (dogfooding)
 **Amends:** ADR 0028 (dedup), ADR 0011 (approval), ADR 0015 (priority claim)
 **Out of scope:** issue #70 (trigger runs survive a restart) — deliberately not part
