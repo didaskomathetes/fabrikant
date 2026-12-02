@@ -76,6 +76,9 @@ fabrikant serve                         # engine + UI + scheduler on http://127.
 
 Next steps: [getting started](docs/getting-started.md).
 
+Code hosts: GitHub and GitLab; what works on GitLab and what is GitHub-only is listed under
+[GitLab](docs/configuration.md#gitlab).
+
 A spec is a few lines of YAML (the hello example, bundled with `fabrikant init`):
 
 ```yaml

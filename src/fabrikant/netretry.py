@@ -18,7 +18,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from . import config
 from .failures import FailureKind, classify_git_output
@@ -73,6 +73,7 @@ def run_git(
     timeout: float,
     text: bool = True,
     sleep: Callable[[float], None] = time.sleep,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     """`subprocess.run` for a git network command (fetch, push): retry on transient stderr
     (:func:`classify_git_output`). Returns the last result — the caller checks `returncode` as
@@ -80,7 +81,7 @@ def run_git(
     second time)."""
     waits = delays()
     for attempt in range(len(waits) + 1):
-        p = subprocess.run(cmd, capture_output=True, text=text, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=text, timeout=timeout, env=env)
         if p.returncode == 0 or attempt == len(waits):
             return p
         stderr = p.stderr if text else p.stderr.decode(errors="replace")
