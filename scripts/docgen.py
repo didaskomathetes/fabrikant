@@ -398,7 +398,7 @@ def _shown(value: object) -> str:
 _SCHEMA_LIMITS = (("minimum", "min"), ("maximum", "max"), ("minLength", "min length"), ("pattern", "pattern"))
 
 
-_SCHEMA_SKIPPED = {"properties", "description", "title", "$schema", "default", "enum", "type", *dict(_SCHEMA_LIMITS)}
+_SCHEMA_SKIPPED = {"properties", "description", "title", "default", "enum", "type", *dict(_SCHEMA_LIMITS)}
 
 
 def schema_constraints(schema: dict, path: KeyPath) -> str:

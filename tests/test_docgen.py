@@ -247,3 +247,10 @@ def test_schema_type_removal_and_schema_only_properties_change_output(tmp_path, 
     schema["properties"]["extra"] = {"type": "integer"}
     (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
     assert "`extra`" in docgen.render_helm_values("c")
+
+
+def test_schema_dialect_change_is_rendered():
+    old = {"$schema": "http://json-schema.org/draft-07/schema#"}
+    new = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+
+    assert docgen.schema_constraints(old, ()) != docgen.schema_constraints(new, ())

@@ -11,7 +11,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 
 | Value | Type | Default | Constraints | Description |
 |---|---|---|---|---|
-| *(root)* | object |  | type `"object"` | — |
+| *(root)* | object |  | type `"object"`; $schema `"https://json-schema.org/draft-07/schema#"` | — |
 | `image` | object |  | type `"object"` | — |
 | `auth` | object |  | type `"object"` | — |
 | `postgresql` | object |  | type `"object"` | The run store's database (Kubernetes execution ADR (0075), decision 10). By default the chart deploys one PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra. |
