@@ -391,17 +391,26 @@ def _shown(value: object) -> str:
 _SCHEMA_LIMITS = (("minimum", "min"), ("maximum", "max"), ("minLength", "min length"), ("pattern", "pattern"))
 
 
-def schema_constraints(schema: dict, path: KeyPath) -> str:
-    """Constraints of ``values.schema.json`` for a key path: allowed values, bounds, pattern."""
+_SCHEMA_SKIPPED = {"properties", "description", "title", "$schema", "default", "enum", "type", *dict(_SCHEMA_LIMITS)}
+_SCHEMA_TYPES = {"integer": "integer", "string": "string", "boolean": "boolean", "array": "list", "object": "object"}
+
+
+def schema_constraints(schema: dict, path: KeyPath, value_type: str = "") -> str:
+    """Constraints of ``values.schema.json`` for a key path: type (if it differs from the default's), allowed
+    values, bounds, pattern and any other keyword (e.g. ``additionalProperties``, ``items``), so no schema change goes
+    unnoticed."""
     node = schema
     for key in path:
         node = node.get("properties", {}).get(key)
         if node is None:
             return ""
     parts = []
+    if "type" in node and _SCHEMA_TYPES.get(node["type"], node["type"]) != value_type:
+        parts.append(f"type `{json.dumps(node['type'])}`")
     if "enum" in node:
         parts.append("one of " + ", ".join(f"`{json.dumps(v)}`" for v in node["enum"]))
     parts += [f"{label} `{node[key]}`" for key, label in _SCHEMA_LIMITS if key in node]
+    parts += [f"{key} `{json.dumps(node[key], sort_keys=True)}`" for key in sorted(node) if key not in _SCHEMA_SKIPPED]
     return "; ".join(parts)
 
 
@@ -426,7 +435,7 @@ def render_helm_values(chart: str) -> str:
                 f"`{helm_path(path)}`",
                 _value_type(value),
                 _cell(_shown(value)),
-                _cell(schema_constraints(schema, path)),
+                _cell(schema_constraints(schema, path, _value_type(value))),
                 _cell(note),
             )
         )

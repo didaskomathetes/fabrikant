@@ -194,3 +194,14 @@ def test_a_schema_only_change_fails_the_check(tmp_path, monkeypatch):
     schema.write_text('{"properties": {"mode": {"enum": ["local"]}}}', encoding="utf-8")
 
     assert docgen.main(["--check"], pages=[page]) != 0
+
+
+def test_schema_constraints_cover_nested_keywords_and_type_mismatch():
+    schema = {
+        "properties": {"env": {"type": "object", "additionalProperties": {"type": "string"}}, "n": {"type": "string"}}
+    }
+
+    assert docgen.schema_constraints(schema, ("env",), "object") == 'additionalProperties `{"type": "string"}`'
+    assert docgen.schema_constraints(schema, ("n",), "integer") == 'type `"string"`'
+    schema["properties"]["env"]["additionalProperties"]["type"] = "integer"
+    assert docgen.schema_constraints(schema, ("env",), "object") == 'additionalProperties `{"type": "integer"}`'

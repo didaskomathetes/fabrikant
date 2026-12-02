@@ -48,7 +48,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `sandbox.kubernetes.gateImage` | string | `""` | — | Image with python3 for the isolation gate (FABRIKANT_K8S_GATE_IMAGE). Empty: this chart's image. |
 | `sandbox.kubernetes.networkIsolation` | string | `"required"` | one of `"required"`, `"off"` | `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies. |
 | `sandbox.kubernetes.startupTimeoutSeconds` | integer | `300` | min `1` | How long an execution pod may take to start (seconds) before the step fails. |
-| `env` | object | `{}` | — | Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`. |
+| `env` | object | `{}` | additionalProperties `{"type": "string"}` | Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`. |
 | `containerPort` | integer | `8321` | min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | — |
 | `service.port` | integer | `8321` | — | — |
