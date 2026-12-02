@@ -109,6 +109,21 @@ def test_step_git_branch_and_commit(tmp_path):
     assert log == "msg r1"
 
 
+def test_step_git_commit_does_not_run_tracked_hooks(tmp_path):
+    """A hook in a ``core.hooksPath`` inside the worktree, which an agent can edit, must not run on the commit."""
+    repo = _make_repo(tmp_path)
+    hooks = repo / "hooks"
+    hooks.mkdir()
+    marker = repo / "hook_ran"
+    (hooks / "pre-commit").write_text(f"#!/bin/sh\ntouch {marker}\n")
+    (hooks / "pre-commit").chmod(0o755)
+    subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", "hooks"], check=True)
+    (repo / "new.txt").write_text("y")
+    res = git._step_git(_ctx(repo), {"commit": {"message": "m"}})
+    assert res["ok"] is True
+    assert not marker.exists(), "a tracked pre-commit hook ran with fabrikant's rights"
+
+
 def test_step_git_branch_substitutes_variables(tmp_path):
     # Regression (Issue #70): `branch: fabrikant/auto/{issue_number}` wurde wörtlich
     # als Branch-Name angelegt — Variablen müssen substituiert werden.
