@@ -4,16 +4,16 @@
 
 **Status:** Under revision (2026-11-06) — the design of the mechanics is settled and implemented (opt-in);
 still open are the sandbox image and the host execution of repo code (see "Open points").
-Originally proposed under number 0052; renumbered because the number went to "Named connections" (PR #508).
+Originally proposed under number 0052; renumbered because the number went to "Named connections" (ADR 0052).
 Revised 2026-11-06: exchange via git bundles instead of a worktree mount.
 Amendment 2026-11-25: shell steps that run repo code can run in the sandbox (`sandboxed: true`),
 which resolves the open point "Repo code still runs on the host" (see the amendment below).
 Amendment 2026-11-28: with `github_identity` the spec's helper wins over the worktree's copy; token exposure
 stated as a consequence.
 Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the container.
-Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed.
+Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed; references fixed 2026-12-02.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
-**Issue:** #520 (replaces/refines #20 "Worker Service + Per-Run Sandbox").
+**Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
 ## Context
 

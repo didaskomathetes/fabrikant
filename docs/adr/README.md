@@ -66,23 +66,23 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0049](0049-ui-i18n.md) | UI language — message catalogs de/en, locale formatting | Accepted; references fixed 2026-12-02 |
 | [0050](0050-agent-env-allowlist.md) | Agent env allowlist — agent processes do not inherit `os.environ` | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — agent internet access only through the allowlist proxy | Accepted; references fixed 2026-12-02 |
-| [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06) |
-| [0053](0053-sonar-pr-project-cleanup.md) | Cleaning up Sonar PR projects after merge/close (Python helper, fail-safe, advisory in the main scan) | Accepted (2026-11-13) |
-| [0054](0054-per-run-agent-sandbox.md) | Per-run agent sandbox — one-shot CLI agents in a Docker container | Under revision (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts, repo-code checks sandboxed) |
+| [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06); references fixed 2026-12-02 |
+| [0053](0053-sonar-pr-project-cleanup.md) | Cleaning up Sonar PR projects after merge/close (Python helper, fail-safe, advisory in the main scan) | Accepted (2026-11-13); references fixed 2026-12-02 |
+| [0054](0054-per-run-agent-sandbox.md) | Per-run agent sandbox — one-shot CLI agents in a Docker container | Under revision (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts, repo-code checks sandboxed); references fixed 2026-12-02 |
 | [0055](0055-ui-delegated-event-handlers.md) | UI without inline event handlers (data-* + delegation) | Accepted (2026-11-13) |
-| [0056](0056-deployment-profile-adapter-registry.md) | Deployment profile (`homelab\|cloud`) with an adapter registry at the composition root | Accepted (2026-11-13) |
+| [0056](0056-deployment-profile-adapter-registry.md) | Deployment profile (`homelab\|cloud`) with an adapter registry at the composition root | Accepted (2026-11-13); references fixed 2026-12-02 |
 | [0057](0057-run-launcher-ports-adapters.md) | Run launcher — port/adapter for the execution substrate (`FABRIKANT_LAUNCHER`) | Accepted (2026-11-18) |
 | [0058](0058-webhook-replay-protection.md) | Webhook replay protection (opt-in `replay_protection`) | Accepted (2026-11-18); references fixed 2026-11-26 |
 | [0059](0059-needs-human-escalation.md) | `needs human` — Escalation to a Human on Blockage, Stagnation, and Scope Drift | Accepted (2026-11-19); amendment 2026-11-16: escalation kind `access` (ADR 0060) |
-| [0060](0060-research-fetcher-access-profiles.md) | Fetcher for open research (provenance check, cleaning/injection scan), access profiles per loop/run, one-off grants | Accepted (2026-11-19); amendment 2026-11-22: in-process detector (stage C), verdict never grants capability, redirect re-approval |
-| [0061](0061-replay-deterministic-reexecution.md) | Replay — deterministic re-execution of a finished run (`fabrikant replay`, `replay_of`, diff report) | Accepted (2026-11-21); references fixed 2026-11-26 |
+| [0060](0060-research-fetcher-access-profiles.md) | Fetcher for open research (provenance check, cleaning/injection scan), access profiles per loop/run, one-off grants | Accepted (2026-11-19); amendment 2026-11-22: in-process detector (stage C), verdict never grants capability, redirect re-approval; references fixed 2026-12-02 |
+| [0061](0061-replay-deterministic-reexecution.md) | Replay — deterministic re-execution of a finished run (`fabrikant replay`, `replay_of`, diff report) | Accepted (2026-11-21); references fixed 2026-11-26 and 2026-12-02 |
 | [0062](0062-hosting-provider.md) | Hosting Provider — Port/Adapter for Code Hosting (GitHub, GitLab) | Accepted (2026-11-21) |
 | [0063](0063-hosting-provider-registry.md) | Hosting Provider Registry — Extensible Adapters | Accepted (2026-11-21) |
-| [0064](0064-mcp-server-stdio.md) | MCP server — fabrikant as a stdio endpoint for MCP-capable agents (runs, specs, approvals) | Accepted (2026-11-21); Amendment 2026-11-22: local profile, hardening, opt-in approvals; Amendment 2026-11-23: official MCP SDK, spec-write tools; re-landed 2026-11-25 |
-| [0065](0065-golden-runs-eval-harness.md) | Golden Runs — pinned baseline + eval harness (`fabrikant eval`, opt-in CI gate) | Accepted (2026-11-21); references fixed 2026-11-26 |
+| [0064](0064-mcp-server-stdio.md) | MCP server — fabrikant as a stdio endpoint for MCP-capable agents (runs, specs, approvals) | Accepted (2026-11-21); Amendment 2026-11-22: local profile, hardening, opt-in approvals; Amendment 2026-11-23: official MCP SDK, spec-write tools; re-landed 2026-11-25; references fixed 2026-12-02 |
+| [0065](0065-golden-runs-eval-harness.md) | Golden Runs — pinned baseline + eval harness (`fabrikant eval`, opt-in CI gate) | Accepted (2026-11-21); references fixed 2026-11-26 and 2026-12-02 |
 | [0066](0066-spec-proposal-review-ui.md) | Spec-Proposal Review in the Web UI — server-side diff, apply/reject with roles + CSRF | Accepted (2026-11-24) |
-| [0067](0067-template-library.md) | Template library — curated, documented loop templates + `fabrikant template` CLI | Accepted (2026-11-24) |
-| [0068](0068-golden-run-store-mark.md) | Golden Runs — run-store mark + `fabrikant eval --golden <run-id>` | Accepted (2026-11-24) |
+| [0067](0067-template-library.md) | Template library — curated, documented loop templates + `fabrikant template` CLI | Accepted (2026-11-24); references fixed 2026-12-02 |
+| [0068](0068-golden-run-store-mark.md) | Golden Runs — run-store mark + `fabrikant eval --golden <run-id>` | Accepted (2026-11-24); references fixed 2026-12-02 |
 | [0069](0069-distribution-and-plugin-contract.md) | Distribution and Plugin Contract — `pip install fabrikant`, Docker, step plugins | Accepted (2026-11-24) |
 | [0071](0071-agent-results-are-data.md) | Agent results are data; the engine performs side effects — `review-pr` via `pr_review`, `schema` for `agent` steps | Accepted (2026-11-30) |
 | [0072](0072-generated-reference-docs.md) | Reference documentation is generated from the code | Accepted (2026-11-30; updated 2026-12-01: step and trigger keys and the HTTP API table are generated too, nothing left open) |
