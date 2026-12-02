@@ -432,7 +432,19 @@ STUB_DIR = Path(__file__).parent / "sandbox_stub"  # stand-in `claude` (as in te
 ANSWER = "answer = 42"
 LINT_CMD = f"grep -q '{ANSWER}' app.py && echo lint-ok"
 TEST_CMD = 'test "$(cat app.py)" = "answer = 42" && echo test-ok'
-DEVELOP_STEPS = ["prepare", "changes", "autofix", "lint", "test", "ship", "pr", "review", "gate", "merge", "tier-approval"]
+DEVELOP_STEPS = [
+    "prepare",
+    "changes",
+    "autofix",
+    "lint",
+    "test",
+    "ship",
+    "pr",
+    "review",
+    "gate",
+    "merge",
+    "tier-approval",
+]
 
 
 def _git(cwd: Path, *args: str) -> str:
