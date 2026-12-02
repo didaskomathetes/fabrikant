@@ -6,6 +6,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
+  `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
+  logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
+  (e.g. `{issue_body}`) now logs a warning naming it (#257).
+
 ### Deprecated
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a

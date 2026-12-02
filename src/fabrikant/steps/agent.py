@@ -12,7 +12,7 @@ from ..backends import AgentBackend, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
-from ..context import _cap, _substitute, step_workdir
+from ..context import _cap, _substitute, step_workdir, unresolved_issue_vars
 from ..failures import (
     ConfigError,
     Failure,
@@ -48,6 +48,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         prompt = pf.read_text(encoding="utf-8").strip()
     if not prompt:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
+    if unresolved := unresolved_issue_vars(prompt, ctx):
+        emit(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)))
     prompt = _substitute(prompt, ctx) + render_extra_context(ctx, step, emit)
     backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
     if backend_name:
