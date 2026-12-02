@@ -251,7 +251,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `state` | `key` |
 | `verify` | `checks` |
 | `review` | `model` |
-| `pr_review` | `repo`, `model` |
+| `pr_review` | `model` |
 | `alert_route` | `routes` |
 
 ## Trigger types: required fields

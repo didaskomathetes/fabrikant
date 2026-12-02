@@ -576,7 +576,6 @@
   "spec/step-type/pr_merge/method": {"constraint": true, "values": ["\"merge\"", "\"rebase\"", "\"squash\""]},
   "spec/step-type/pr_review": {},
   "spec/step-type/pr_review/model": {"constraint": true, "required": true},
-  "spec/step-type/pr_review/repo": {"constraint": true, "required": true},
   "spec/step-type/report": {},
   "spec/step-type/review": {},
   "spec/step-type/review/model": {"constraint": true, "required": true},

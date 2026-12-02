@@ -54,7 +54,7 @@ from .runs import (
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog, session_totals
-from .specs import load_projects
+from .specs import load_projects, with_default_repo
 from .steps import (
     _notify,
     _step_agent,
@@ -664,13 +664,14 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
     step_record.update(name=sname, type=step["type"], status="running")
     t0 = time.time()
     try:
-        res = _dispatch_step(rn.ctx, effective_step(rn.spec, step), rn.emit)
+        eff = with_default_repo(rn.spec, step)
+        res = _dispatch_step(rn.ctx, effective_step(rn.spec, eff), rn.emit)
         dur = round(time.time() - t0, 2)
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
         if res.get("needs_approval"):
             step_record.update(status="waiting")
-            approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=step, run_ctx=rn.ctx)
+            approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
             _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
             return "waiting"
@@ -761,7 +762,12 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             # Gate: run pauses until someone approves (UI/chat/CLI)
             _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
             approval = _approval_context(
-                rn.spec, rn.trigger, reason="step", step=step, run_ctx=rn.ctx, condition=condition
+                rn.spec,
+                rn.trigger,
+                reason="step",
+                step=with_default_repo(rn.spec, step),
+                run_ctx=rn.ctx,
+                condition=condition,
             )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
         outcome = _execute_step(rn, step, i)
