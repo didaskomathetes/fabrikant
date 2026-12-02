@@ -220,6 +220,36 @@ def test_template_scanner_follows_variables_and_ranges(tmp_path):
     }
 
 
+def test_scanner_keeps_the_block_dot_after_a_nested_if(tmp_path):
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "values.yaml").write_text("accounts: []\n", encoding="utf-8")
+    (chart / "templates" / "main.yaml").write_text(
+        "{{- range .Values.accounts }}\n"
+        "{{- if .enabled }}\nflag: {{ .flag }}\n{{- end }}\n"
+        "name: {{ .name }}\n"
+        "{{- end }}\n",
+        encoding="utf-8",
+    )
+
+    # ``name`` is read after the nested if's ``end``: the range's dot must still be in effect
+    assert contract._template_value_paths(chart) == {
+        "accounts",
+        "accounts/[]/enabled",
+        "accounts/[]/flag",
+        "accounts/[]/name",
+    }
+
+
+def test_helm_entries_cover_the_shipped_charts():
+    names = contract._helm_entries()
+
+    assert any(key.startswith("helm/fabrikant/") for key in names)
+    assert any(key.startswith("helm/fabrikant-steps/") for key in names)
+    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
+    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()
+
+
 def test_unknown_form_of_schema_rule_is_not_skipped():
     schema = {"$defs": {"step": {"allOf": [{"if": {"required": ["x"]}, "then": {"required": ["y"]}}]}}}
 
@@ -239,6 +269,29 @@ def test_breaking_change_needs_the_mark_in_the_title(tmp_path, monkeypatch, caps
 
     assert contract.main(["--breaking", str(old)]) == code
     assert "env/FABRIKANT_GONE: removed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("title", "code"), [("fix: drop a chart value", 1), ("fix!: drop a chart value", 0)])
+def test_removed_helm_value_needs_the_mark(tmp_path, monkeypatch, capsys, title, code):
+    current = contract.load(contract.CONTRACT)
+    old = tmp_path / "old.json"
+    old.write_text(contract.render({**current, "helm/fabrikant/gone": Entry(types=("string",))}))
+    monkeypatch.setenv("PR_TITLE", title)
+
+    assert contract.main(["--breaking", str(old)]) == code
+    assert "helm/fabrikant/gone: removed" in capsys.readouterr().out
+
+
+def test_new_optional_helm_value_passes(tmp_path, monkeypatch, capsys):
+    names = contract.load(contract.CONTRACT)
+    old = tmp_path / "old.json"
+    old.write_text(contract.render(names))
+    committed = tmp_path / "new.json"
+    committed.write_text(contract.render({**names, "helm/fabrikant/newValue": Entry(types=("string",))}))
+    monkeypatch.setattr(contract, "CONTRACT", committed)
+
+    assert contract.main(["--breaking", str(old)]) == 0
+    assert "No breaking changes" in capsys.readouterr().out
 
 
 def test_no_change_passes_whatever_the_title(capsys):

@@ -57,6 +57,13 @@ Jobs run in the repository root (no `working-directory`).
   scripts/gitlab-test-server.sh down
   ```
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
+- `pr-title` (`pr-title.yml`, pull requests only): compares `docs/public-contract.json` with the base branch
+  (`scripts/contract.py --breaking`, run with the plain interpreter, so it needs only the standard library) and
+  the `fabrikant.sdk` signatures with `HEAD^1` (Griffe via `uvx`). Covered names: CLI commands and arguments, MCP
+  tools, template parameters, `FABRIKANT_*` environment variables, runtime variables, step and trigger types, the
+  spec schema, the plugin API and the values the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` read (`helm/<chart>/...` entries). It fails unless the PR title marks the change
+  with `!` (Conventional Commits).
 
 ## No leaks through artifacts
 
