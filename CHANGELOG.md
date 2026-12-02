@@ -6,6 +6,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
+  Before, a step that only installs a pytest plugin (`uv pip install pytest-cov==…`) matched first, and packages
+  that import a sibling failed at collection.
+- `scripts/sonar-scan.sh` runs on macOS: possibly empty arrays no longer fail under bash 3.2 with `set -u`, and
+  the coverage-age check uses the platform's `stat` flags.
+
 ### Deprecated
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
