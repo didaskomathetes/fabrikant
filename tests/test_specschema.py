@@ -542,3 +542,16 @@ def test_with_default_repo_recurses_into_verify_checks():
     assert "repo" not in out["checks"][1]
     assert out["checks"][2]["repo"] == "a/b"
     assert out["checks"][3] == "x"
+
+
+def test_nested_pr_review_in_verify_needs_repo_or_project_github():
+    from fabrikant import specs
+
+    spec = _with_step({"type": "verify", "checks": [{"type": "pr_review", "model": "m"}]})
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)
+    spec["github"] = "o/r"
+    with pytest.raises(ValueError) as exc:  # only the unrelated root error remains
+        specs._validate_spec(spec)
+    assert "pr_review" not in str(exc.value)

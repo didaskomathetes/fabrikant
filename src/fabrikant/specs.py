@@ -513,6 +513,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
         if isinstance(chk, dict):
             errs += _validate_step_common(chk, cwhere)
+            if t == "pr_review":  # nested pr_review needs repo or project github too
+                errs += _validate_step_pr_review(chk, cwhere, spec)
     return errs
 
 

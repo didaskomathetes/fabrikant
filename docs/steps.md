@@ -63,7 +63,7 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 | Field | Applies to | Meaning |
 |-------|------------|---------|
 | `action` | all | `create` \| `edit` \| `label` \| `close` \| `list` \| `block` |
-| `repo` | all | `owner/name` (required) |
+| `repo` | all | `owner/name`; default: project-level `github:` |
 | `number` | `edit`, `label`, `close`, `block` (`list`: omitted) | Issue number; default: variable `issue_number`. `"{pr_number}"` acts on the run's pull request with `edit`, `label` and `close` (on GitLab: the merge request, not the issue with the same number) |
 | `title` | `create` (required), `edit` | Title |
 | `body` | `create`, `edit` | Body; with `edit` + `append: true` appended to the existing body |
