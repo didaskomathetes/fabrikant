@@ -101,6 +101,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
+  `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
   head SHA is refused if the source branch moved on.
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
