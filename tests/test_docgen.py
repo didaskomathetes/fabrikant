@@ -142,7 +142,7 @@ nested:
 
 
 def test_values_comments_take_block_and_inline_notes():
-    assert docgen.values_comments(VALUES) == {"top": "inline note", "nested": "Block note"}
+    assert docgen.values_comments(VALUES) == {("top",): "inline note", ("nested",): "Block note"}
 
 
 def test_helm_values_table_inherits_parent_notes_and_types(tmp_path, monkeypatch):
@@ -153,10 +153,10 @@ def test_helm_values_table_inherits_parent_notes_and_types(tmp_path, monkeypatch
 
     table = docgen.render_helm_values("c")
 
-    assert "| `top` | integer | `1` | inline note |" in table
-    assert '| `nested.leaf` | string | `""` | Block note |' in table
-    assert '| `nested.other` | list | `["a"]` | Block note |' in table
-    assert "| `nested.empty` | object | `{}` | Block note |" in table
+    assert "| `top` | integer | `1` | — | inline note |" in table
+    assert '| `nested.leaf` | string | `""` | — | Block note |' in table
+    assert '| `nested.other` | list | `["a"]` | — | Block note |' in table
+    assert "| `nested.empty` | object | `{}` | — | Block note |" in table
 
 
 def test_a_changed_chart_value_fails_the_check(tmp_path, monkeypatch):
@@ -171,5 +171,26 @@ def test_a_changed_chart_value_fails_the_check(tmp_path, monkeypatch):
     assert docgen.main(["--check"], pages=[page]) == 0
 
     values.write_text("a: 2\n", encoding="utf-8")
+
+    assert docgen.main(["--check"], pages=[page]) != 0
+
+
+def test_helm_path_escapes_dots_in_keys():
+    assert docgen.helm_path(("a", "kubernetes.io/metadata.name")) == "a.kubernetes\\.io/metadata\\.name"
+
+
+def test_a_schema_only_change_fails_the_check(tmp_path, monkeypatch):
+    chart = tmp_path / "fabrikant"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("mode: local\n", encoding="utf-8")
+    schema = chart / "values.schema.json"
+    schema.write_text('{"properties": {"mode": {"enum": ["local", "oidc"]}}}', encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    page = tmp_path / "p.md"
+    page.write_text("<!-- [[[cog gen.helm_values_server() ]]] -->\n<!-- [[[end]]] -->\n", encoding="utf-8")
+    assert docgen.main([], pages=[page]) == 0
+    assert 'one of `"local"`, `"oidc"`' in page.read_text(encoding="utf-8")
+
+    schema.write_text('{"properties": {"mode": {"enum": ["local"]}}}', encoding="utf-8")
 
     assert docgen.main(["--check"], pages=[page]) != 0

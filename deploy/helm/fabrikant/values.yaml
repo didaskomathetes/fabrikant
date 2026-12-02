@@ -50,11 +50,13 @@ postgresql:
 database:
   # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://user:pw@host:5432/fabrikant.
   existingSecret: ""
+  # Key of that Secret that holds the URL.
   urlKey: url
   tls:
     # The server verifies the database's certificate and host name (PGSSLMODE=verify-full). Without a CA Secret the
     # system's trusted CAs apply (managed databases); with one, its key `caKey`.
     caSecret: ""
+    # Key of the CA Secret that holds the CA certificate (PEM).
     caKey: ca.crt
 
 # The server's ServiceAccount. Its token is mounted only when the Kubernetes sandbox runtime is on.
@@ -83,6 +85,7 @@ sandbox:
     gateImage: ""
     # `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies.
     networkIsolation: required
+    # How long an execution pod may take to start (seconds) before the step fails.
     startupTimeoutSeconds: 300
 
 # Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.

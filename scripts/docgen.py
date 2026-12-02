@@ -330,12 +330,12 @@ def _comment_text(line: str) -> str:
     return line.strip().removeprefix("#").strip()
 
 
-def values_comments(text: str) -> dict[str, str]:
-    """Description per dotted key path of a commented ``values.yaml``.
+def values_comments(text: str) -> dict[tuple[str, ...], str]:
+    """Description per key path (tuple of keys) of a commented ``values.yaml``.
 
     A description is the comment block directly above a key (a blank line ends it) or the key's inline comment.
     """
-    comments: dict[str, str] = {}
+    comments: dict[tuple[str, ...], str] = {}
     stack: list[tuple[int, str]] = []
     pending: list[str] = []
     for line in text.splitlines():
@@ -350,7 +350,7 @@ def values_comments(text: str) -> dict[str, str]:
         while stack and stack[-1][0] >= indent:
             stack.pop()
         stack.append((indent, match["key"]))
-        path = ".".join(key for _, key in stack)
+        path = tuple(key for _, key in stack)
         inline = _INLINE_COMMENT.search(match["rest"])
         note = " ".join(pending + ([inline["text"]] if inline else []))
         if note:
@@ -359,11 +359,19 @@ def values_comments(text: str) -> dict[str, str]:
     return comments
 
 
-def _flatten(values: object, prefix: str = "") -> list[tuple[str, object]]:
-    """Leaves of a values tree as ``(dotted path, default)``; empty mappings and lists are leaves."""
+KeyPath = tuple[str, ...]
+
+
+def _flatten(values: object, prefix: KeyPath = ()) -> list[tuple[KeyPath, object]]:
+    """Leaves of a values tree as ``(key path, default)``; empty mappings and lists are leaves."""
     if isinstance(values, dict) and values:
-        return [leaf for key, value in values.items() for leaf in _flatten(value, f"{prefix}{key}.")]
-    return [(prefix.rstrip("."), values)]
+        return [leaf for key, value in values.items() for leaf in _flatten(value, (*prefix, str(key)))]
+    return [(prefix, values)]
+
+
+def helm_path(path: KeyPath) -> str:
+    """The path as Helm ``--set`` takes it: dots inside a key are escaped (``a\\.b``)."""
+    return ".".join(key.replace(".", "\\.") for key in path)
 
 
 def _value_type(value: object) -> str:
@@ -380,21 +388,49 @@ def _shown(value: object) -> str:
     return f"`{json.dumps(value)}`"
 
 
+_SCHEMA_LIMITS = (("minimum", "min"), ("maximum", "max"), ("minLength", "min length"), ("pattern", "pattern"))
+
+
+def schema_constraints(schema: dict, path: KeyPath) -> str:
+    """Constraints of ``values.schema.json`` for a key path: allowed values, bounds, pattern."""
+    node = schema
+    for key in path:
+        node = node.get("properties", {}).get(key)
+        if node is None:
+            return ""
+    parts = []
+    if "enum" in node:
+        parts.append("one of " + ", ".join(f"`{json.dumps(v)}`" for v in node["enum"]))
+    parts += [f"{label} `{node[key]}`" for key, label in _SCHEMA_LIMITS if key in node]
+    return "; ".join(parts)
+
+
 def render_helm_values(chart: str) -> str:
-    """A table (path, type, default, description) of the values of ``deploy/helm/<chart>/values.yaml``."""
+    """A table (path, type, default, constraints, description) of ``deploy/helm/<chart>/values.yaml``.
+
+    Constraints come from the chart's ``values.schema.json``, if it has one.
+    """
     import yaml
 
-    text = (HELM_DIR / chart / "values.yaml").read_text(encoding="utf-8")
+    chart_dir = HELM_DIR / chart
+    text = (chart_dir / "values.yaml").read_text(encoding="utf-8")
+    schema_file = chart_dir / "values.schema.json"
+    schema = json.loads(schema_file.read_text(encoding="utf-8")) if schema_file.exists() else {}
     comments = values_comments(text)
     rows = []
     for path, value in _flatten(yaml.safe_load(text)):
-        parts = path.split(".")
         # A key without a comment of its own takes the nearest commented parent's.
-        note = next(
-            (comments[".".join(parts[:n])] for n in range(len(parts), 0, -1) if ".".join(parts[:n]) in comments), ""
+        note = next((comments[path[:n]] for n in range(len(path), 0, -1) if path[:n] in comments), "")
+        rows.append(
+            (
+                f"`{helm_path(path)}`",
+                _value_type(value),
+                _cell(_shown(value)),
+                _cell(schema_constraints(schema, path)),
+                _cell(note),
+            )
         )
-        rows.append((f"`{path}`", _value_type(value), _cell(_shown(value)), _cell(note)))
-    return _table(("Value", "Type", "Default", "Description"), rows)
+    return _table(("Value", "Type", "Default", "Constraints", "Description"), rows)
 
 
 # --- Blocks and pages ------------------------------------------------------------------------------
