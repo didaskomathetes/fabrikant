@@ -19,6 +19,8 @@ fabrikant template create hotfix --project myapi --out ~/specs --force
 parameters (`null` defaults) come out as `param: null  # TODO`. Fill them in,
 then `fabrikant validate`.
 
+Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
+
 ## The templates
 
 | Template | Use case | Required params | Merges automatically? |
@@ -77,6 +79,7 @@ loops:
     with:
       repo: owner/myapi
       prompt_file: prompts/hotfix.prompt.md
+      autofix_cmd: ruff check --fix . && ruff format .   # optional, runs before lint
       lint_cmd: ruff check .
       test_cmd: pytest -q
       builder_model: llama/my-model
