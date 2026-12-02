@@ -387,7 +387,7 @@ def test_capability_description_edit_authorship(instance, provider, project, rep
 def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path):
     """The relay ``git-ref`` archive stores the audit trail in a hidden ref ``refs/fabrikant/relay/<N>/audit-<k>``,
     outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push (ADR 0076 stage 1)."""
-    from fabrikant import gitops
+    from fabrikant import gitauth, gitops
     from fabrikant.hosting import spec_context
 
     branch = f"capref-{uuid.uuid4().hex[:6]}"
@@ -400,8 +400,13 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote], check=True)
     with spec_context({"hosting": "gitlab", "gitlab_base_url": instance.api_url}):
         gitops._git_fetch(root, branch)
+        # The remote URL carries no credentials; authenticate the push the way fabrikant does
+        # (Basic auth with the GitLab token via http.<url>.extraHeader).
         push = subprocess.run(
-            ["git", "-C", str(root), "push", "-q", "origin", f"{head}:{ref}"], capture_output=True, text=True
+            ["git", "-C", str(root), "push", "-q", "origin", f"{head}:{ref}"],
+            capture_output=True,
+            text=True,
+            env=gitauth.remote_env(root),
         )
     assert push.returncode == 0, f"GitLab refused the custom ref push: {push.stderr}"
     got = instance.call("GET", f"/projects/{project['id']}/repository/refs/{urllib.parse.quote(ref)}")
