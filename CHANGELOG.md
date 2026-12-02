@@ -14,6 +14,8 @@ All notable changes to fabrikant are documented here. The format follows
   text is stripped of the old form too.
 - `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
   `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+- `scripts/gh-upsert-comment.sh` no longer fails with a jq parse error under a GitHub App token: the 403 body
+  `gh api user` prints was taken as the login. It now falls back to matching any bot comment with the marker.
 
 ### Deprecated
 
