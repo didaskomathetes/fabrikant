@@ -275,15 +275,24 @@ def _resolve(token: str, variables: dict[str, str], dot: str | None) -> str | No
 
 
 @dataclass
+class _Block:
+    """One open block of a template: the dot it gives relative reads, and whether it is an ``if``, whose
+    ``else`` pops the blocks of its branch back to its dot."""
+
+    dot: str | None
+    is_if: bool = False
+
+
+@dataclass
 class ScanState:
     """What the scanner tracks through one template file: ``$var`` bindings and the dot of each open block."""
 
     variables: dict[str, str]
-    blocks: list[str | None]  # one entry per open block; the dot it gives relative reads, ``None`` when it has none
+    blocks: list[_Block]
 
     @property
     def dot(self) -> str | None:
-        return self.blocks[-1] if self.blocks else None
+        return self.blocks[-1].dot if self.blocks else None
 
 
 def _bind_variable(state: ScanState, body: str) -> None:
@@ -300,7 +309,7 @@ def _dotted(expression: str, variables: dict[str, str], dot: str | None) -> str 
 
 def _open_dotted_block(state: ScanState, expression: str) -> None:
     """A ``with``: the block's dot is the expression's path, or ``None`` if the scanner does not track it."""
-    state.blocks.append(_dotted(expression, state.variables, state.dot))
+    state.blocks.append(_Block(_dotted(expression, state.variables, state.dot)))
 
 
 def _open_range(state: ScanState, expression: str, values: Any) -> None:
@@ -314,9 +323,9 @@ def _open_range(state: ScanState, expression: str, values: Any) -> None:
         if item:
             state.variables[item[-1]] = f"{path}/{ARRAY}"
         else:
-            state.blocks.append(f"{path}/{ARRAY}")
+            state.blocks.append(_Block(f"{path}/{ARRAY}"))
             return
-    state.blocks.append(None)
+    state.blocks.append(_Block(None))
 
 
 def _scan_template(text: str, values: Any, state: ScanState, paths: set[str]) -> None:
@@ -334,27 +343,32 @@ def _scan_template(text: str, values: Any, state: ScanState, paths: set[str]) ->
         keyword = words[0] if words else ""
         if keyword in SCOPED_KEYS:
             state.variables = {}
-            state.blocks.append(None)
+            state.blocks.append(_Block(None))
         elif keyword == "end":
             if state.blocks:
                 state.blocks.pop()
-        elif keyword == "else":  # a plain else stays inside the if's block; ``else with`` replaces its dot
-            if len(words) > 1 and words[1] == "with":
-                expression = " ".join(words[2:]).strip()
-                dot = state.dot
-                for token in _read_tokens(expression):
-                    if (path := _resolve(token, state.variables, dot)) is not None:
-                        paths.add(path)
-                if state.blocks:
-                    state.blocks.pop()  # the if's branch ends; without this, its ``end`` pops one block short
-                state.blocks.append(_dotted(expression, state.variables, dot))
+        elif keyword == "else":
+            # The ``else`` belongs to the innermost open ``if``; the dot that encloses that ``if`` is what
+            # an ``else with`` resolves against, and a plain ``else`` keeps it.
+            if_index = next((i for i in range(len(state.blocks) - 1, -1, -1) if state.blocks[i].is_if), None)
+            if if_index is not None:
+                if len(words) > 1 and words[1] == "with":
+                    expression = " ".join(words[2:]).strip()
+                    enclosing = state.blocks[if_index - 1].dot if if_index > 0 else None
+                    for token in _read_tokens(expression):
+                        if (path := _resolve(token, state.variables, enclosing)) is not None:
+                            paths.add(path)
+                    del state.blocks[if_index:]  # the if's branch ends; the with replaces the if's block
+                    state.blocks.append(_Block(_dotted(expression, state.variables, enclosing)))
+                else:
+                    del state.blocks[if_index + 1 :]  # a plain else stays inside the if's block
         else:
             for token in _read_tokens(body):
                 if (path := _resolve(token, state.variables, state.dot)) is not None:
                     paths.add(path)
             _bind_variable(state, body)
             if keyword == "if":  # it inherits the enclosing dot
-                state.blocks.append(state.dot)
+                state.blocks.append(_Block(state.dot, is_if=True))
             elif keyword == "with":
                 _open_dotted_block(state, body[len(keyword) :].strip())
             elif keyword == "range":
@@ -394,22 +408,36 @@ def _template_value_paths(chart: Path) -> set[str]:
     return paths
 
 
-def _helm_schema_paths(path: str, node: dict[str, Any], required: bool, out: dict[str, Entry]) -> None:
+def _helm_schema_paths(
+    path: str, node: dict[str, Any], required: bool, out: dict[str, Entry], constraint: bool = False
+) -> None:
     """One chart's values.schema.json: path → the constraints ``helm install`` enforces on that key.
 
     Collected independently of the defaults and the templates' reads: a key the schema constrains is a
-    chart value even when no template reads it, and making one ``required`` shows up in the contract.
+    chart value even when no template reads it, and making one ``required`` shows up in the contract. A
+    required name with no (nonempty) property schema, a typed ``additionalProperties`` wildcard and
+    ``additionalProperties: false`` are constraints too, so they are recorded.
     """
     if not isinstance(node, dict) or not node:
         return
-    entry = Entry(required=required, types=_types(node), values=_values(node))
-    if entry.required or entry.types is not None or entry.values is not None:
+    entry = Entry(
+        required=required,
+        types=_types(node),
+        values=_values(node),
+        closed=node.get("additionalProperties") is False,
+        constraint=constraint,
+    )
+    if entry.required or entry.types is not None or entry.values is not None or entry.closed:
         out[path] = entry
     needed = set(node.get("required", []))
     for name, child in node.get("properties", {}).items():
         _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed, out)
+    for name in sorted(needed):  # a required name with no (nonempty) property schema is a constraint too
+        key = f"{path}/{_segment(name)}" if path else _segment(name)
+        if key not in out:
+            out[key] = Entry(required=True)
     if isinstance(node.get("additionalProperties"), dict):
-        _helm_schema_paths(f"{path}/*", node["additionalProperties"], False, out)
+        _helm_schema_paths(f"{path}/*", node["additionalProperties"], False, out, constraint=True)
     if isinstance(node.get("items"), dict):
         _helm_schema_paths(f"{path}/{ARRAY}", node["items"], False, out)
 
@@ -426,6 +454,7 @@ def _helm_defaults(
                 required=schema.required,
                 types=schema.types if schema.types is not None else entry.types,
                 values=schema.values,
+                closed=schema.closed,
             )
         out[key] = entry
     if isinstance(node, dict):
@@ -453,6 +482,14 @@ def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[
     if schema:
         _helm_schema_paths("", schema, False, constrained)
     out: Contract = {root: Entry(types=_helm_type(values))}
+    root_schema = constrained.get("")
+    if root_schema is not None:  # the schema's own constraints on the values object (e.g. closed)
+        out[root] = Entry(
+            required=root_schema.required,
+            types=root_schema.types if root_schema.types is not None else out[root].types,
+            values=root_schema.values,
+            closed=root_schema.closed,
+        )
     _helm_defaults(root, "", values, reads, constrained, out)
     for path, entry in constrained.items():
         if path and f"{root}/{path}" not in out:  # schema paths the defaults did not list; the root is set above

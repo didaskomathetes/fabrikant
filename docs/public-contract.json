@@ -233,7 +233,7 @@
   "helm/fabrikant/database/tls/caSecret": {"types": ["string"]},
   "helm/fabrikant/database/urlKey": {"types": ["string"]},
   "helm/fabrikant/env": {"types": ["object"]},
-  "helm/fabrikant/env/*": {"types": ["string"]},
+  "helm/fabrikant/env/*": {"constraint": true, "types": ["string"]},
   "helm/fabrikant/existingSecret": {"types": ["string"]},
   "helm/fabrikant/fullnameOverride": {"types": ["string"]},
   "helm/fabrikant/image": {"types": ["object"]},

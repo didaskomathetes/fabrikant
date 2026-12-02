@@ -33,7 +33,7 @@ def test_list_covers_every_kind_of_name():
     assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry(types=("array",))
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()  # read in a range
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/namespace"] == Entry()
-    assert names["helm/fabrikant/env/*"] == Entry(types=("string",))  # the schema's additionalProperties
+    assert names["helm/fabrikant/env/*"] == Entry(types=("string",), constraint=True)  # the schema's wildcard
     assert "helm/fabrikant/resources/requests/cpu" not in names  # the chart passes the map through
 
 
@@ -200,6 +200,42 @@ def test_a_newly_required_schema_value_is_breaking():
     assert contract.breaking_changes(old, new) == ["helm/chart/mode: is now required"]
 
 
+def test_a_required_name_without_a_property_schema_is_recorded():
+    empty = contract.helm_chart_entries("chart", {}, {"required": ["ingress"], "properties": {"ingress": {}}}, set())
+    absent = contract.helm_chart_entries("chart", {}, {"required": ["ingress"]}, set())
+
+    assert empty["helm/chart/ingress"].required
+    assert absent["helm/chart/ingress"].required
+
+
+def test_a_newly_required_name_without_a_property_schema_is_breaking():
+    old = contract.helm_chart_entries("chart", {"ingress": {}}, {}, {"ingress"})
+    new = contract.helm_chart_entries("chart", {"ingress": {}}, {"required": ["ingress"]}, {"ingress"})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/ingress: is now required"]
+
+
+def test_a_typed_wildcard_added_later_is_breaking():
+    old = contract.helm_chart_entries("chart", {"env": {}}, {}, {"env"})
+    new = contract.helm_chart_entries(
+        "chart",
+        {"env": {}},
+        {"properties": {"env": {"additionalProperties": {"type": "string"}}}},
+        {"env"},
+    )
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/env/*: new restriction"]
+
+
+def test_closing_an_object_is_breaking():
+    old = contract.helm_chart_entries("chart", {"section": {}}, {}, {"section"})
+    new = contract.helm_chart_entries(
+        "chart", {"section": {}}, {"properties": {"section": {"additionalProperties": False}}}, {"section"}
+    )
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/section: no longer accepts unknown fields"]
+
+
 def test_a_renamed_value_is_reported_when_the_schema_follows():
     schema = {"properties": {"auth": {"properties": {"mode": {"enum": ["local", "oidc"]}}}}}
     old = contract.helm_chart_entries("chart", {"auth": {"mode": "local"}}, schema, {"auth/mode"})
@@ -280,6 +316,57 @@ def test_scanner_replaces_the_dot_at_else_with(tmp_path):
     }
 
 
+def test_scanner_else_with_resolves_against_the_ifs_enclosing_dot(tmp_path):
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "values.yaml").write_text("section: {inner: {}}\n", encoding="utf-8")
+    (chart / "templates" / "main.yaml").write_text(
+        "{{- with .Values.section }}\n"
+        "{{- if .flag }}\n"
+        "{{- with .inner }}\na: {{ .a }}\n"
+        "{{- else with .other }}\nb: {{ .b }}\n{{- end }}\n"
+        "z: {{ .z }}\n"
+        "{{- end }}\n",
+        encoding="utf-8",
+    )
+
+    # ``else with`` resolves against the if's enclosing dot (``section``), not the inner with's (``section/inner``)
+    assert contract._template_value_paths(chart) == {
+        "section",
+        "section/flag",
+        "section/inner",
+        "section/inner/a",
+        "section/other",
+        "section/other/b",
+        "section/z",
+    }
+
+
+def test_scanner_plain_else_keeps_the_ifs_enclosing_dot(tmp_path):
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "values.yaml").write_text("section: {inner: {}}\n", encoding="utf-8")
+    (chart / "templates" / "main.yaml").write_text(
+        "{{- with .Values.section }}\n"
+        "{{- if .flag }}\n"
+        "{{- with .inner }}\na: {{ .a }}\n"
+        "{{- else }}\nb: {{ .b }}\n{{- end }}\n"
+        "z: {{ .z }}\n"
+        "{{- end }}\n",
+        encoding="utf-8",
+    )
+
+    # a plain ``else`` keeps the if's enclosing dot (``section``), not the inner with's (``section/inner``)
+    assert contract._template_value_paths(chart) == {
+        "section",
+        "section/flag",
+        "section/inner",
+        "section/inner/a",
+        "section/b",
+        "section/z",
+    }
+
+
 def test_helm_entries_cover_the_shipped_charts():
     names = contract._helm_entries()
 
@@ -287,7 +374,7 @@ def test_helm_entries_cover_the_shipped_charts():
     assert any(key.startswith("helm/fabrikant-steps/") for key in names)
     assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()
-    assert names["helm/fabrikant/env/*"] == Entry(types=("string",))  # the schema's additionalProperties
+    assert names["helm/fabrikant/env/*"] == Entry(types=("string",), constraint=True)  # the schema's wildcard
 
 
 def test_unknown_form_of_schema_rule_is_not_skipped():
