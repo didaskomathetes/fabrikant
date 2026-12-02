@@ -237,18 +237,29 @@ def _load_yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _helm_schema_entries(key: str, node: dict, required: bool, out: Contract) -> None:
-    """The ``properties`` of a values schema, recursively: path, ``type``, ``enum`` and ``required``."""
+def _helm_type(node: dict) -> tuple[str, ...] | None:
+    """The property's own ``type`` (``oneOf`` and the like are not read), sorted."""
+    kind = node.get("type")
+    if kind is None:
+        return None
+    return tuple(sorted([kind] if isinstance(kind, str) else kind))
+
+
+def _helm_schema_entries(key: str, node: dict | bool, required: bool, out: Contract) -> None:
+    """The ``properties`` of a values schema, recursively: path, ``type``, ``enum`` and ``required``.
+    A boolean schema (``true``) is an unrestricted entry."""
+    if not isinstance(node, dict):
+        out[key] = Entry(required=required)
+        return
     values = node.get("enum")
     out[key] = Entry(
         required=required,
-        types=_types(node),
-        values=tuple(sorted(json.dumps(v) for v in values)) if values else None,
+        types=_helm_type(node),
+        values=tuple(sorted(json.dumps(v, sort_keys=True) for v in values)) if values else None,
     )
     needed = set(node.get("required", []))
     for name, child in node.get("properties", {}).items():
-        if isinstance(child, dict):
-            _helm_schema_entries(f"{key}/{_segment(name)}", child, name in needed, out)
+        _helm_schema_entries(f"{key}/{_segment(name)}", child, name in needed, out)
 
 
 def _helm_key_entries(key: str, node: Any, out: Contract) -> None:

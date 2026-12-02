@@ -299,3 +299,17 @@ def test_a_renamed_helm_value_is_a_removal():
     new = contract.helm_chart_entries("chart", {}, {"properties": {"kind": {"type": "string"}}})
 
     assert contract.breaking_changes(old, new) == ["helm/chart/mode: removed"]
+
+
+def test_helm_schema_reads_the_direct_type_boolean_properties_and_sorts_enum_keys():
+    schema = {
+        "properties": {"n": {"type": "number", "oneOf": [{"minimum": 0}]}, "t": True, "e": {"enum": [{"b": 1, "a": 2}]}}
+    }
+
+    names = contract.helm_chart_entries("chart", {}, schema)
+
+    assert names["helm/chart/n"].types == ("number",)
+    assert names["helm/chart/t"] == Entry()
+    assert names["helm/chart/e"].values == ('{"a": 2, "b": 1}',)
+    new = contract.helm_chart_entries("chart", {}, {"required": ["t"], "properties": {"t": True}})
+    assert contract.breaking_changes(names, {**names, **new}) == ["helm/chart/t: is now required"]
