@@ -31,6 +31,14 @@ SAMPLE_PARAMS = {
         "base": "release/1.0",
     },
     "dogfood": {"repo": "o/r", "prompt_file": "p.md", "test_cmd": "true", "builder_model": "b"},
+    "bugfix-hitm": {
+        "repo": "o/r",
+        "test_pathspec": "tests",
+        "lint_cmd": "true",
+        "test_cmd": "true",
+        "builder_model": "b",
+        "reviewer_model": "r",
+    },
 }
 
 
@@ -59,7 +67,9 @@ def test_template_expands_and_validates(name):
 def test_template_defaults_cover_all_placeholders(name):
     """Every `{name}` in the template loop is resolvable from params/with (no stray literals)."""
     tpl = yaml.safe_load(templates.template_files()[name].read_text())
-    unresolved = placeholders(tpl["loop"]) - set(tpl.get("params") or {})
+    # Keys of an `llm` step's schema become run variables for the steps after it.
+    emitted = {key for step in tpl["loop"]["steps"] if step["type"] == "llm" for key in step.get("schema") or {}}
+    unresolved = placeholders(tpl["loop"]) - set(tpl.get("params") or {}) - emitted
     # Engine runtime variables are allowed to stay (they resolve at run time).
     assert unresolved <= {
         "issue_number",
@@ -283,20 +293,30 @@ def test_commit_add_param_default_and_override(name):
     assert ship_add({"commit_add": ["docs"]}) == ["docs"]
 
 
-# Shell steps that run trusted fabrikant helpers with a token, not repo code: they stay on the host.
-HOST_SHELL_STEPS = {("review-pr", "escalation-check")}
+# Shell steps that run no repo code — trusted fabrikant helpers with a token, or git plumbing and file
+# housekeeping on the run worktree (the pin ref must land in the host repository): they stay on the host.
+HOST_SHELL_STEPS = {
+    ("review-pr", "escalation-check"),
+    ("bugfix-hitm", "intent-scope"),
+    ("bugfix-hitm", "pin-ref"),
+    ("bugfix-hitm", "pin-intact"),
+    ("bugfix-hitm", "clean-notes"),
+    ("bugfix-hitm", "drop-pin"),
+}
 
 
 @pytest.mark.parametrize("path", sorted((config.PACKAGE_DIR / "templates").glob("*.loop.yaml")), ids=lambda p: p.stem)
 def test_bundled_templates_run_repo_code_sandboxed_without_identity(path):
     name = path.name.removesuffix(".loop.yaml")
-    for step in yaml.safe_load(path.read_text(encoding="utf-8"))["loop"]["steps"]:
+    steps = yaml.safe_load(path.read_text(encoding="utf-8"))["loop"]["steps"]
+    # A verify check is a step definition of its own and runs repo code just like a top-level step.
+    checks = [check for step in steps if step["type"] == "verify" for check in step["checks"]]
+    for step in steps + checks:
         if step["type"] == "shell" and (name, step["name"]) not in HOST_SHELL_STEPS:
             assert step.get("sandboxed") is True, step["name"]
             assert "github_identity" not in step, step["name"]
         if "fix_checks" in step:
             assert step.get("fix_checks_sandboxed") is True, step["name"]
-        assert step["type"] != "verify", "check the verify steps' checks for repo code, then extend this test"
 
 
 @pytest.mark.parametrize("template", ["develop", "docs", "dogfood", "hotfix"])

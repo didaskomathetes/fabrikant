@@ -22,6 +22,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
+  checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
+  The agreed test is pinned: the run fails if the fix changes it. It never merges.
 - [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
   keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
