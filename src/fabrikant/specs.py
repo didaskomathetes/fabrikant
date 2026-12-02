@@ -515,6 +515,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
             errs += _validate_step_common(chk, cwhere)
             if t == "pr_review":  # nested pr_review needs repo or project github too
                 errs += _validate_step_pr_review(chk, cwhere, spec)
+            elif t == "verify":  # nested verify: validate its checks recursively
+                errs += _validate_step_verify(chk, cwhere, spec)
     return errs
 
 

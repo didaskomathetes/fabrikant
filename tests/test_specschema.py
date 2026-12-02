@@ -555,3 +555,13 @@ def test_nested_pr_review_in_verify_needs_repo_or_project_github():
     with pytest.raises(ValueError) as exc:  # only the unrelated root error remains
         specs._validate_spec(spec)
     assert "pr_review" not in str(exc.value)
+
+
+def test_doubly_nested_pr_review_needs_repo_or_project_github():
+    from fabrikant import specs
+
+    inner = {"type": "verify", "checks": [{"type": "pr_review", "model": "m"}]}
+    spec = _with_step({"type": "verify", "checks": [inner]})
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)
