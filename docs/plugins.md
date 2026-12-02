@@ -54,6 +54,9 @@ codeberg = "fabrikant_codeberg:factory"
 Subclassing is required: a provider that only has the same methods still works through a compatibility wrapper,
 logs a deprecation warning and will be rejected by a later release.
 
+`on_pr` skips a provider silently while its `has_credentials()` is false (retry chains treat it as a transient
+failure and wait), so an unset token looks like "no pull requests".
+
 Select it with `hosting: codeberg` in the spec. Set these `PullRequest` fields; both are optional to construct:
 
 | Field | If unset |
