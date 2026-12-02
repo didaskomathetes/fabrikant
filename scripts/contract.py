@@ -415,51 +415,49 @@ def _helm_schema_paths(
     required name with no (nonempty) property schema, a typed ``additionalProperties`` wildcard and
     ``additionalProperties: false`` are constraints too, so they are recorded.
     """
-    if not isinstance(node, dict) or not node:
+    if not isinstance(node, dict):
         return
+    parts = _objects(node)  # the node and its ``oneOf`` object alternatives, as in the spec schema walker
     entry = Entry(
         required=required,
         types=_types(node),
         values=_values(node),
-        closed=node.get("additionalProperties") is False,
+        closed=any(p.get("additionalProperties") is False for p in parts),
         constraint=constraint,
     )
     out[path] = entry  # parents too, so a child added later is compared against an existing parent
-    needed = set(node.get("required", []))
-    for name, child in node.get("properties", {}).items():
-        _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed, out)
-    for name in sorted(needed):  # a required name with no (nonempty) property schema is a constraint too
-        key = f"{path}/{_segment(name)}" if path else _segment(name)
-        if key not in out:
-            out[key] = Entry(required=True)
-    if isinstance(node.get("additionalProperties"), dict):
-        _helm_schema_paths(f"{path}/*", node["additionalProperties"], False, out, constraint=True)
+    for part in parts:
+        needed = set(part.get("required", []))
+        for name, child in part.get("properties", {}).items():
+            _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed, out)
+        for name in sorted(needed):  # a required name with no property schema is a constraint too
+            key = f"{path}/{_segment(name)}" if path else _segment(name)
+            if key not in out:
+                out[key] = Entry(required=True)
+        if isinstance(part.get("additionalProperties"), dict):
+            _helm_schema_paths(f"{path}/*", part["additionalProperties"], False, out, constraint=True)
     if isinstance(node.get("items"), dict):
         _helm_schema_paths(f"{path}/{ARRAY}", node["items"], False, out)
 
 
-def _helm_defaults(
-    key: str, path: str, node: Any, reads: set[str], constrained: dict[str, Entry], out: Contract
-) -> None:
-    """The defaults of one chart: an entry per path the templates read, with their parents for the tree."""
-    if path in reads or any(read.startswith(f"{path}/") for read in reads):
-        entry = Entry(types=_helm_type(node))
-        if path in constrained:  # the schema is the stricter source: it wins over the default
-            schema = constrained[path]
-            entry = Entry(
-                required=schema.required,
-                types=schema.types if schema.types is not None else entry.types,
-                values=schema.values,
-                closed=schema.closed,
-            )
-        out[key] = entry
+def _helm_defaults(key: str, path: str, node: Any, constrained: dict[str, Entry], out: Contract) -> None:
+    """The defaults of one chart: an entry per key of its values.yaml (the source of truth)."""
+    entry = Entry(types=_helm_type(node))
+    if path in constrained:  # the schema is the stricter source: it wins over the default
+        schema = constrained[path]
+        entry = Entry(
+            required=schema.required,
+            types=schema.types if schema.types is not None else entry.types,
+            values=schema.values,
+            closed=schema.closed,
+        )
+    out[key] = entry
     if isinstance(node, dict):
         for name, child in node.items():
             _helm_defaults(
                 f"{key}/{_segment(name)}",
                 f"{path}/{_segment(name)}" if path else _segment(name),
                 child,
-                reads,
                 constrained,
                 out,
             )
@@ -486,7 +484,7 @@ def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[
             values=root_schema.values,
             closed=root_schema.closed,
         )
-    _helm_defaults(root, "", values, reads, constrained, out)
+    _helm_defaults(root, "", values, constrained, out)
     for path, entry in constrained.items():
         if path and f"{root}/{path}" not in out:  # schema paths the defaults did not list; the root is set above
             out[f"{root}/{path}"] = entry

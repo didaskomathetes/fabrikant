@@ -34,7 +34,7 @@ def test_list_covers_every_kind_of_name():
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()  # read in a range
     assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/namespace"] == Entry()
     assert names["helm/fabrikant/env/*"] == Entry(types=("string",), constraint=True)  # the schema's wildcard
-    assert "helm/fabrikant/resources/requests/cpu" not in names  # the chart passes the map through
+    assert "helm/fabrikant-steps/egressProxy/resources/requests/cpu" in names  # every values.yaml key is listed
 
 
 def test_render_and_load_round_trip(tmp_path):
@@ -174,8 +174,8 @@ def test_helm_entries_cover_what_the_templates_read():
     assert names["helm/chart/image"] == Entry(types=("object",))  # a parent, for the tree
     assert names["helm/chart/image/repository"] == Entry(types=("string",))
     assert names["helm/chart/mode"] == Entry(types=("string",), values=('"local"', '"oidc"'))  # the schema wins
-    assert names["helm/chart/resources"] == Entry(types=("object",))  # passed through: its keys are the user's
-    assert "helm/chart/resources/requests/cpu" not in names
+    assert names["helm/chart/resources"] == Entry(types=("object",))
+    assert names["helm/chart/resources/requests/cpu"] == Entry(types=("string",))  # values.yaml is the source
     assert names["helm/chart/env"] == Entry(types=("object",))
     assert names["helm/chart/accounts"] == Entry(types=("array",))
     assert names["helm/chart/accounts/[]"] == Entry(types=("object",))
@@ -496,3 +496,19 @@ def test_else_belongs_to_the_innermost_block():
     contract._scan_template(text, {}, contract.ScanState({}, []), paths)
 
     assert paths == {"a", "b", "b/x", "c", "d"}
+
+
+def test_empty_schema_parent_and_one_of_alternatives_are_compared():
+    old = _chart({"properties": {"auth": {}}})
+    new = _chart({"properties": {"auth": {"required": ["secret"]}}})
+    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
+    mode = {"properties": {"auth": {"properties": {"mode": {"type": "string"}}}}}
+    alt = {
+        "properties": {
+            "auth": {
+                "properties": {"mode": {"type": "string"}},
+                "oneOf": [{"properties": {"mode": {"enum": ["local", "oidc"]}}}],
+            }
+        }
+    }
+    assert contract.breaking_changes(_chart(mode), _chart(alt)) == ["helm/chart/auth/mode: now restricts the value"]
