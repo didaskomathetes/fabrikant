@@ -465,3 +465,34 @@ def test_missing_earlier_list_still_checks_the_plugin_api(monkeypatch, tmp_path,
 
     assert contract.main(["--breaking", str(tmp_path / "none.json"), "--api-against", "x", "--title", title]) == code
     assert "no earlier list" in capsys.readouterr().out
+
+
+def _chart(schema: dict) -> contract.Contract:
+    return contract.helm_chart_entries("chart", {}, schema, set())
+
+
+def test_a_required_child_under_an_unconstrained_parent_is_breaking():
+    old = _chart({"properties": {"auth": {"properties": {"mode": {"type": "string"}}}}})
+    new = _chart({"properties": {"auth": {"required": ["secret"], "properties": {"mode": {"type": "string"}}}}})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
+
+
+def test_a_newly_closed_or_typed_wildcard_object_is_breaking():
+    old = _chart({"properties": {"env": {"properties": {"A": {"type": "string"}}}}})
+    closed = _chart({"properties": {"env": {"additionalProperties": False, "properties": {"A": {"type": "string"}}}}})
+    typed = _chart(
+        {"properties": {"env": {"additionalProperties": {"type": "string"}, "properties": {"A": {"type": "string"}}}}}
+    )
+
+    assert contract.breaking_changes(old, closed) == ["helm/chart/env: no longer accepts unknown fields"]
+    assert contract.breaking_changes(old, typed) == ["helm/chart/env/*: new restriction"]
+
+
+def test_else_belongs_to_the_innermost_block():
+    text = "{{ if .Values.a }}{{ with .Values.b }}{{ .x }}{{ else }}{{ .Values.c }}{{ end }}{{ .Values.d }}{{ end }}"
+    paths: set[str] = set()
+
+    contract._scan_template(text, {}, contract.ScanState({}, []), paths)
+
+    assert paths == {"a", "b", "b/x", "c", "d"}

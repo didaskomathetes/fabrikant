@@ -276,11 +276,9 @@ def _resolve(token: str, variables: dict[str, str], dot: str | None) -> str | No
 
 @dataclass
 class _Block:
-    """One open block of a template: the dot it gives relative reads, and whether it is an ``if``, whose
-    ``else`` pops the blocks of its branch back to its dot."""
+    """One open block of a template: the dot it gives relative reads."""
 
     dot: str | None
-    is_if: bool = False
 
 
 @dataclass
@@ -348,27 +346,26 @@ def _scan_template(text: str, values: Any, state: ScanState, paths: set[str]) ->
             if state.blocks:
                 state.blocks.pop()
         elif keyword == "else":
-            # The ``else`` belongs to the innermost open ``if``; the dot that encloses that ``if`` is what
-            # an ``else with`` resolves against, and a plain ``else`` keeps it.
-            if_index = next((i for i in range(len(state.blocks) - 1, -1, -1) if state.blocks[i].is_if), None)
-            if if_index is not None:
+            # The ``else`` belongs to the innermost open block (``if``, ``with`` or ``range``). Its branch
+            # sees the dot that encloses the block, so an ``else with`` resolves against that dot.
+            if state.blocks:
+                index = len(state.blocks) - 1
+                enclosing = state.blocks[index - 1].dot if index > 0 else None
                 if len(words) > 1 and words[1] == "with":
                     expression = " ".join(words[2:]).strip()
-                    enclosing = state.blocks[if_index - 1].dot if if_index > 0 else None
                     for token in _read_tokens(expression):
                         if (path := _resolve(token, state.variables, enclosing)) is not None:
                             paths.add(path)
-                    del state.blocks[if_index:]  # the if's branch ends; the with replaces the if's block
-                    state.blocks.append(_Block(_dotted(expression, state.variables, enclosing)))
+                    state.blocks[index] = _Block(_dotted(expression, state.variables, enclosing))
                 else:
-                    del state.blocks[if_index + 1 :]  # a plain else stays inside the if's block
+                    state.blocks[index] = _Block(enclosing)
         else:
             for token in _read_tokens(body):
                 if (path := _resolve(token, state.variables, state.dot)) is not None:
                     paths.add(path)
             _bind_variable(state, body)
             if keyword == "if":  # it inherits the enclosing dot
-                state.blocks.append(_Block(state.dot, is_if=True))
+                state.blocks.append(_Block(state.dot))
             elif keyword == "with":
                 _open_dotted_block(state, body[len(keyword) :].strip())
             elif keyword == "range":
@@ -427,8 +424,7 @@ def _helm_schema_paths(
         closed=node.get("additionalProperties") is False,
         constraint=constraint,
     )
-    if entry.required or entry.types is not None or entry.values is not None or entry.closed:
-        out[path] = entry
+    out[path] = entry  # parents too, so a child added later is compared against an existing parent
     needed = set(node.get("required", []))
     for name, child in node.get("properties", {}).items():
         _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed, out)
