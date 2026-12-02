@@ -30,7 +30,8 @@ Pull requests are squash-merged, so the PR title becomes the commit on `main`.
 | `!` before the colon, or a `BREAKING CHANGE:` footer | incompatible change | major; minor while the version is 0.x |
 
 CI checks for some breaking changes (the `breaking-change` job). `docs/public-contract.json` lists the names users
-depend on: CLI commands and arguments, MCP tools, template parameters, environment and runtime variables and the spec format. After
+depend on: CLI commands and arguments, MCP tools, template parameters, environment and runtime variables, the spec
+format and the Helm charts' values. After
 changing one, run `uv run python scripts/contract.py`. A removed or newly required name, or a value no longer
 accepted, needs the `!`. So does an incompatible signature in the plugin API `fabrikant.sdk`, which the job compares
 with [Griffe](https://mkdocstrings.github.io/griffe/). The job does not see changes in behaviour behind an unchanged name: mark those yourself.
