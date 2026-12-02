@@ -400,10 +400,10 @@ def test_second_project_in_few_lines_uses_bundled_templates(tmp_path, monkeypatc
     spec = specs.load_spec(_write(tmp_path / "app.fabrikant.yaml", text))
     dev, rev = spec["loops"]["develop"], spec["loops"]["review-pr"]
     assert [s["name"] for s in dev["steps"]] == [
-        "prepare", "changes", "lint", "test", "ship", "pr", "review", "gate", "merge",
+        "prepare", "changes", "autofix", "lint", "test", "ship", "pr", "review", "gate", "merge",
     ]  # fmt: skip
     assert dev["triggers"][0]["repo"] == "acme/app" and dev["triggers"][0]["poll"] == 60
-    assert dev["steps"][2]["cmd"] == "make lint"
+    assert dev["steps"][3]["cmd"] == "make lint"
     assert dev["steps"][1]["model"] == "test-builder"
     assert "acme/app" not in rev["steps"][0]["prompt_file"]
     assert rev["triggers"][0] == {
@@ -428,7 +428,13 @@ def test_fabrikant_spec_expands_with_bundled_templates(monkeypatch):
     path = ROOT / "projects" / "fabrikant.fabrikant.yaml"
     raw = yaml.safe_load(path.read_text())
     spec = spec_expand.expand_spec(raw, path)
-    assert [s["name"] for s in spec["loops"]["develop"]["steps"]][:4] == ["prepare", "changes", "check-adr", "lint"]
+    assert [s["name"] for s in spec["loops"]["develop"]["steps"]][:5] == [
+        "prepare",
+        "changes",
+        "check-adr",
+        "autofix",
+        "lint",
+    ]
     assert spec["loops"]["develop"]["triggers"][0]["labels"] == ["ready for development"]
     assert spec["loops"]["review-pr"]["steps"][0]["model"] == raw["vars"]["reviewer_model"]
     assert spec["loops"]["pr-reply"]["steps"][0]["model"] == spec["loops"]["develop"]["steps"][1]["model"]
