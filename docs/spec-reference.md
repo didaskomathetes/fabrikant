@@ -101,7 +101,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `github_identity` | `dev` \| `reviewer` | optional | agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps `fabrikant validate` and spec loading warn: the agent/step can read the token. |
 | `sandboxed` | boolean | optional | shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host. |
 | `workdir` | string | optional | agent: working directory inside the worktree. |
-| `permissions` | list of string | optional | agent: tool permissions for the session. |
+| `permissions` | list of object | optional | agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied). |
 | `retries` | → `numeric` | optional | agent: number of session restarts after the first attempt (integer >= 0, default 2). |
 | `stale_after` | → `numeric` | optional | agent: seconds without progress before the session counts as stale (>= 0, default 900). |
 | `text` | string | optional | report: report text (template allowed); logged, or written with write:. |

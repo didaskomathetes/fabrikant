@@ -151,7 +151,9 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
 
 - **Permissions:** default `--allow-all-tools` (the agent edits files + shell). Override with `step.tools` /
   `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`. Real isolation (non-root/container/VM)
-  is a deployment prerequisite, not a config option.
+  is a deployment prerequisite, not a config option. Note: the read-only default of `pr_review` review rounds
+  cannot be expressed with copilot — the tool list has no documented read-only set, so a copilot review round
+  runs with the backend default (all tools) unless the step sets `tools` itself.
 - **Model:** `--model <name>` (e.g. `gpt-5.3-codex`, `claude-haiku-4.5`); optional — the CLI has a default model.
   An `anthropic/` prefix (opencode convention) is stripped.
 - **Output:** `--output-format json` → JSONL (one JSON line per event). The schema isn't fully documented, so

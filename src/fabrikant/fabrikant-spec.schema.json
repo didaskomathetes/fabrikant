@@ -418,8 +418,17 @@
         "permissions": {
           "x-types": ["agent", "review", "pr_review"],
           "type": "array",
-          "items": { "type": "string" },
-          "description": "agent: tool permissions for the session."
+          "items": {
+            "type": "object",
+            "required": ["permission", "action"],
+            "properties": {
+              "permission": { "type": "string", "description": "Tool name, e.g. bash, edit, read, webfetch." },
+              "pattern": { "type": "string", "description": "Pattern the rule applies to (default *)." },
+              "action": { "type": "string", "enum": ["allow", "deny", "ask"] }
+            },
+            "additionalProperties": false
+          },
+          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
