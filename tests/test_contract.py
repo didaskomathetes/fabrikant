@@ -27,14 +27,8 @@ def test_list_covers_every_kind_of_name():
     assert "env/FABRIKANT_HOME" in names
     assert "variable/issue_title" in names
     assert "spec/step-type/shell" in names and names["spec/step-type/shell/cmd"].constraint
-    assert names["helm/fabrikant/image/repository"] == Entry(types=("string",))
-    assert names["helm/fabrikant/containerPort"] == Entry(types=("integer",))  # the schema is stricter
     assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')  # from values.schema.json
-    assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry(types=("array",))
-    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()  # read in a range
-    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/namespace"] == Entry()
-    assert names["helm/fabrikant/env/*"] == Entry(types=("string",), constraint=True)  # the schema's wildcard
-    assert "helm/fabrikant-steps/egressProxy/resources/requests/cpu" in names  # every values.yaml key is listed
+    assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry()  # a key of values.yaml: path only
 
 
 def test_render_and_load_round_trip(tmp_path):
@@ -153,230 +147,6 @@ def test_schema_fields_rules_and_alternatives():
     assert names["spec/step-type/shell/cmd"] == Entry(required=True, constraint=True)
 
 
-def test_helm_entries_cover_what_the_templates_read():
-    values = {
-        "image": {"repository": "ghcr.io/x/y", "tag": ""},
-        "mode": "local",
-        "resources": {"requests": {"cpu": "100m"}, "limits": {"memory": "1Gi"}},
-        "env": {},
-        "accounts": [],
-    }
-    schema = {
-        "type": "object",
-        "properties": {"mode": {"enum": ["local", "oidc"]}, "image": {"type": "object"}, "other": {"type": "number"}},
-    }
-    reads = {"image/repository", "mode", "resources", "env", "accounts/[]/name", "accounts/[]/namespace"}
-
-    names = contract.helm_chart_entries("chart", values, schema, reads)
-
-    assert names["helm/chart"] == Entry(types=("object",))
-    assert "helm/chart/" not in names  # the schema's root type is not a key
-    assert names["helm/chart/image"] == Entry(types=("object",))  # a parent, for the tree
-    assert names["helm/chart/image/repository"] == Entry(types=("string",))
-    assert names["helm/chart/mode"] == Entry(values=('"local"', '"oidc"'))  # the schema wins, and has no type
-    assert names["helm/chart/resources"] == Entry(types=("object",))
-    assert names["helm/chart/resources/requests/cpu"] == Entry(types=("string",))  # values.yaml is the source
-    assert names["helm/chart/env"] == Entry(types=("object",))
-    assert names["helm/chart/accounts"] == Entry(types=("array",))
-    assert names["helm/chart/accounts/[]"] == Entry(types=("object",))
-    assert names["helm/chart/accounts/[]/name"] == Entry()
-    assert names["helm/chart/accounts/[]/namespace"] == Entry()
-    assert names["helm/chart/other"] == Entry(types=("number",))  # the schema lists it, though no template reads it
-
-
-def test_schema_only_keys_are_chart_values():
-    names = contract.helm_chart_entries(
-        "chart", {}, {"properties": {"limit": {"type": "integer", "minimum": 1}}}, set()
-    )
-
-    assert names == {"helm/chart": Entry(types=("object",)), "helm/chart/limit": Entry(types=("integer",))}
-
-
-def test_a_newly_required_schema_value_is_breaking():
-    schema = {"properties": {"mode": {"type": "string"}}}
-    old = contract.helm_chart_entries("chart", {"mode": "local"}, schema, {"mode"})
-    new = contract.helm_chart_entries("chart", {"mode": "local"}, {**schema, "required": ["mode"]}, {"mode"})
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/mode: is now required"]
-
-
-def test_a_required_name_without_a_property_schema_is_recorded():
-    empty = contract.helm_chart_entries("chart", {}, {"required": ["ingress"], "properties": {"ingress": {}}}, set())
-    absent = contract.helm_chart_entries("chart", {}, {"required": ["ingress"]}, set())
-
-    assert empty["helm/chart/ingress"].required
-    assert absent["helm/chart/ingress"].required
-
-
-def test_a_newly_required_name_without_a_property_schema_is_breaking():
-    old = contract.helm_chart_entries("chart", {"ingress": {}}, {}, {"ingress"})
-    new = contract.helm_chart_entries("chart", {"ingress": {}}, {"required": ["ingress"]}, {"ingress"})
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/ingress: is now required"]
-
-
-def test_a_typed_wildcard_added_later_is_breaking():
-    old = contract.helm_chart_entries("chart", {"env": {}}, {}, {"env"})
-    new = contract.helm_chart_entries(
-        "chart",
-        {"env": {}},
-        {"properties": {"env": {"additionalProperties": {"type": "string"}}}},
-        {"env"},
-    )
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/env/*: new restriction"]
-
-
-def test_closing_an_object_is_breaking():
-    old = contract.helm_chart_entries("chart", {"section": {}}, {}, {"section"})
-    new = contract.helm_chart_entries(
-        "chart", {"section": {}}, {"properties": {"section": {"additionalProperties": False}}}, {"section"}
-    )
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/section: no longer accepts unknown fields"]
-
-
-def test_a_renamed_value_is_reported_when_the_schema_follows():
-    schema = {"properties": {"auth": {"properties": {"mode": {"enum": ["local", "oidc"]}}}}}
-    old = contract.helm_chart_entries("chart", {"auth": {"mode": "local"}}, schema, {"auth/mode"})
-    new = contract.helm_chart_entries(
-        "chart",
-        {"auth": {"mechanism": "local"}},
-        {"properties": {"auth": {"properties": {"mechanism": {"enum": ["local", "oidc"]}}}}},
-        {"auth/mechanism"},
-    )
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/auth/mode: removed"]
-
-
-def test_template_scanner_follows_variables_and_ranges(tmp_path):
-    chart = tmp_path / "chart"
-    (chart / "templates").mkdir(parents=True)
-    (chart / "values.yaml").write_text("accounts: []\nenv: {}\nmode: local\n", encoding="utf-8")
-    (chart / "templates" / "main.yaml").write_text(
-        "{{- $a := .Values.accounts }}\n"
-        '{{- range .Values.accounts }}\n- {name: {{ required "x" .name }}, ns: {{ .namespace }}}\n{{- end }}\n'
-        "{{- range $name, $value := .Values.env }}{{ $name }}={{ $value }}\n{{- end }}\n"
-        '{{- if eq .Values.mode "local" }}{{- with $a }}{{- end }}{{- end }}\n',
-        encoding="utf-8",
-    )
-
-    assert contract._template_value_paths(chart) == {
-        "accounts",
-        "accounts/[]/name",
-        "accounts/[]/namespace",
-        "env",
-        "mode",
-    }
-
-
-def test_scanner_keeps_the_block_dot_after_a_nested_if(tmp_path):
-    chart = tmp_path / "chart"
-    (chart / "templates").mkdir(parents=True)
-    (chart / "values.yaml").write_text("accounts: []\n", encoding="utf-8")
-    (chart / "templates" / "main.yaml").write_text(
-        "{{- range .Values.accounts }}\n"
-        "{{- if .enabled }}\nflag: {{ .flag }}\n{{- end }}\n"
-        "name: {{ .name }}\n"
-        "{{- end }}\n",
-        encoding="utf-8",
-    )
-
-    # ``name`` is read after the nested if's ``end``: the range's dot must still be in effect
-    assert contract._template_value_paths(chart) == {
-        "accounts",
-        "accounts/[]/enabled",
-        "accounts/[]/flag",
-        "accounts/[]/name",
-    }
-
-
-def test_scanner_replaces_the_dot_at_else_with(tmp_path):
-    chart = tmp_path / "chart"
-    (chart / "templates").mkdir(parents=True)
-    (chart / "values.yaml").write_text("section: {}\nother: {}\n", encoding="utf-8")
-    (chart / "templates" / "main.yaml").write_text(
-        "{{- with .Values.section }}\n"
-        "{{- if .flag }}\nx: {{ .x }}\n"
-        "{{- else with .Values.other }}\ny: {{ .y }}\n{{- end }}\n"
-        "z: {{ .z }}\n"
-        "{{- end }}\ntop: {{ .Values.top }}\n",
-        encoding="utf-8",
-    )
-
-    # ``else with`` replaces the if's dot, so ``z`` stays in ``section`` and ``top`` is top-level again
-    assert contract._template_value_paths(chart) == {
-        "section",
-        "section/flag",
-        "section/x",
-        "other",
-        "other/y",
-        "section/z",
-        "top",
-    }
-
-
-def test_scanner_else_with_resolves_against_the_ifs_enclosing_dot(tmp_path):
-    chart = tmp_path / "chart"
-    (chart / "templates").mkdir(parents=True)
-    (chart / "values.yaml").write_text("section: {inner: {}}\n", encoding="utf-8")
-    (chart / "templates" / "main.yaml").write_text(
-        "{{- with .Values.section }}\n"
-        "{{- if .flag }}\n"
-        "{{- with .inner }}\na: {{ .a }}\n"
-        "{{- else with .other }}\nb: {{ .b }}\n{{- end }}\n"
-        "z: {{ .z }}\n"
-        "{{- end }}\n",
-        encoding="utf-8",
-    )
-
-    # ``else with`` resolves against the if's enclosing dot (``section``), not the inner with's (``section/inner``)
-    assert contract._template_value_paths(chart) == {
-        "section",
-        "section/flag",
-        "section/inner",
-        "section/inner/a",
-        "section/other",
-        "section/other/b",
-        "section/z",
-    }
-
-
-def test_scanner_plain_else_keeps_the_ifs_enclosing_dot(tmp_path):
-    chart = tmp_path / "chart"
-    (chart / "templates").mkdir(parents=True)
-    (chart / "values.yaml").write_text("section: {inner: {}}\n", encoding="utf-8")
-    (chart / "templates" / "main.yaml").write_text(
-        "{{- with .Values.section }}\n"
-        "{{- if .flag }}\n"
-        "{{- with .inner }}\na: {{ .a }}\n"
-        "{{- else }}\nb: {{ .b }}\n{{- end }}\n"
-        "z: {{ .z }}\n"
-        "{{- end }}\n",
-        encoding="utf-8",
-    )
-
-    # a plain ``else`` keeps the if's enclosing dot (``section``), not the inner with's (``section/inner``)
-    assert contract._template_value_paths(chart) == {
-        "section",
-        "section/flag",
-        "section/inner",
-        "section/inner/a",
-        "section/b",
-        "section/z",
-    }
-
-
-def test_helm_entries_cover_the_shipped_charts():
-    names = contract._helm_entries()
-
-    assert any(key.startswith("helm/fabrikant/") for key in names)
-    assert any(key.startswith("helm/fabrikant-steps/") for key in names)
-    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
-    assert names["helm/fabrikant-steps/executor/serviceAccounts/[]/name"] == Entry()
-    assert names["helm/fabrikant/env/*"] == Entry(types=("string",), constraint=True)  # the schema's wildcard
-
-
 def test_unknown_form_of_schema_rule_is_not_skipped():
     schema = {"$defs": {"step": {"allOf": [{"if": {"required": ["x"]}, "then": {"required": ["y"]}}]}}}
 
@@ -467,72 +237,65 @@ def test_missing_earlier_list_still_checks_the_plugin_api(monkeypatch, tmp_path,
     assert "no earlier list" in capsys.readouterr().out
 
 
-def _chart(schema: dict) -> contract.Contract:
-    return contract.helm_chart_entries("chart", {}, schema, set())
+def test_helm_schema_is_the_whole_contract_of_a_chart():
+    schema = {
+        "type": "object",
+        "required": ["image"],
+        "properties": {
+            "image": {"type": "object", "required": ["tag"], "properties": {"tag": {"type": "string"}}},
+            "mode": {"enum": ["local", "oidc"]},
+            "a/b": {"type": ["string", "null"]},
+        },
+    }
+
+    names = contract.helm_chart_entries("chart", {"unlisted": 1, "mode": "local"}, schema)
+
+    assert names == {
+        "helm/chart": Entry(types=("object",)),
+        "helm/chart/image": Entry(required=True, types=("object",)),
+        "helm/chart/image/tag": Entry(required=True, types=("string",)),
+        "helm/chart/mode": Entry(values=('"local"', '"oidc"')),
+        "helm/chart/a%2Fb": Entry(types=("null", "string")),
+    }  # a property the schema does not list (even if values.yaml has it) is not part of the contract
 
 
-def test_a_required_child_under_an_unconstrained_parent_is_breaking():
-    old = _chart({"properties": {"auth": {"properties": {"mode": {"type": "string"}}}}})
-    new = _chart({"properties": {"auth": {"required": ["secret"], "properties": {"mode": {"type": "string"}}}}})
+def test_helm_chart_without_schema_lists_the_keys_of_values_yaml():
+    names = contract.helm_chart_entries("chart", {"a": {"b": 1, "c/d": [1]}, "e": "x"}, None)
 
-    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
+    assert names == {
+        "helm/chart": Entry(),
+        "helm/chart/a": Entry(),
+        "helm/chart/a/b": Entry(),
+        "helm/chart/a/c%2Fd": Entry(),
+        "helm/chart/e": Entry(),
+    }
 
 
-def test_a_newly_closed_or_typed_wildcard_object_is_breaking():
-    old = _chart({"properties": {"env": {"properties": {"A": {"type": "string"}}}}})
-    closed = _chart({"properties": {"env": {"additionalProperties": False, "properties": {"A": {"type": "string"}}}}})
-    typed = _chart(
-        {"properties": {"env": {"additionalProperties": {"type": "string"}, "properties": {"A": {"type": "string"}}}}}
+def test_helm_schema_changes_are_breaking():
+    def chart(**props):
+        return contract.helm_chart_entries("chart", {}, {"properties": props})
+
+    old = chart(a={"type": "string"}, b={"type": "number"}, c={})
+    new = contract.helm_chart_entries(
+        "chart", {}, {"required": ["c"], "properties": {"b": {"type": "string"}, "c": {}, "d": {}}}
     )
 
-    assert contract.breaking_changes(old, closed) == ["helm/chart/env: no longer accepts unknown fields"]
-    assert contract.breaking_changes(old, typed) == ["helm/chart/env/*: new restriction"]
+    assert contract.breaking_changes(old, new) == [
+        "helm/chart/a: removed",
+        "helm/chart/b: no longer accepts type: number",
+        "helm/chart/c: is now required",
+    ]  # the new optional "d" is not breaking
 
 
-def test_else_belongs_to_the_innermost_block():
-    text = "{{ if .Values.a }}{{ with .Values.b }}{{ .x }}{{ else }}{{ .Values.c }}{{ end }}{{ .Values.d }}{{ end }}"
-    paths: set[str] = set()
+def test_helm_entries_cover_the_shipped_charts():
+    names = contract._helm_entries()
 
-    contract._scan_template(text, {}, contract.ScanState({}, []), paths)
-
-    assert paths == {"a", "b", "b/x", "c", "d"}
+    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
+    assert "helm/fabrikant-steps/egressProxy/resources/requests/cpu" in names
 
 
-def test_empty_schema_parent_and_one_of_alternatives_are_compared():
-    old = _chart({"properties": {"auth": {}}})
-    new = _chart({"properties": {"auth": {"required": ["secret"]}}})
-    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
-    mode = {"properties": {"auth": {"properties": {"mode": {"type": "string"}}}}}
-    alt = {
-        "properties": {
-            "auth": {
-                "properties": {"mode": {"type": "string"}},
-                "oneOf": [{"properties": {"mode": {"enum": ["local", "oidc"]}}}],
-            }
-        }
-    }
-    assert contract.breaking_changes(_chart(mode), _chart(alt)) == ["helm/chart/auth/mode: now restricts the value"]
+def test_a_renamed_helm_value_is_a_removal():
+    old = contract.helm_chart_entries("chart", {}, {"properties": {"mode": {"type": "string"}}})
+    new = contract.helm_chart_entries("chart", {}, {"properties": {"kind": {"type": "string"}}})
 
-
-def test_template_read_parent_without_default_or_schema_is_compared():
-    old = contract.helm_chart_entries("chart", {}, None, {"auth/mode"})
-    new = contract.helm_chart_entries("chart", {}, {"properties": {"auth": {"required": ["secret"]}}}, {"auth/mode"})
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/auth/secret: new and required"]
-
-
-def test_removing_a_one_of_alternative_is_breaking():
-    def schema(*kinds):
-        return {"properties": {"auth": {"oneOf": [{"properties": {"n": {"type": k}}} for k in kinds]}}}
-
-    old = contract.helm_chart_entries("chart", {}, schema("number", "string"), set())
-    new = contract.helm_chart_entries("chart", {}, schema("string"), set())
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/auth/n: no longer accepts type: number"]
-
-
-def test_typing_an_unconstrained_value_with_a_default_is_breaking():
-    old = contract.helm_chart_entries("chart", {"name": "x"}, {"properties": {"name": {}}}, {"name"})
-    new = contract.helm_chart_entries("chart", {"name": "x"}, {"properties": {"name": {"type": "string"}}}, {"name"})
-
-    assert contract.breaking_changes(old, new) == ["helm/chart/name: now restricts the type"]
+    assert contract.breaking_changes(old, new) == ["helm/chart/mode: removed"]

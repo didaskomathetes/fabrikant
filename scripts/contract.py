@@ -8,12 +8,11 @@ with that git ref (Griffe, run through ``uvx``). It exits 1 if something broke a
 
 Covered: CLI commands and arguments, MCP tools and their arguments, parameters of the bundled templates,
 ``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema, the
-signatures of ``fabrikant.sdk`` and the Helm charts' values: the paths their templates read (typed by their
-defaults) and the paths their ``values.schema.json`` constrains (typed and required by it). Not covered:
-changes in behaviour behind an unchanged name (including defaults that change), value keys a chart's templates
-do not read and its schema does not constrain, value patterns and limits in the schema, and the server's HTTP
-API. The chart templates are scanned statically (a heuristic, not a template parser; see
-:func:`_scan_template`), so reads it does not see are not listed.
+signatures of ``fabrikant.sdk`` and the Helm charts' values (``helm/<chart>/<path>``): the properties of a chart's
+``values.schema.json`` (path, ``type``, ``enum``, ``required``), or the keys of its ``values.yaml`` (path only) if
+it has no schema. Not covered: changes in behaviour behind an unchanged name (including defaults that change and
+what the templates do with a value), properties a schema does not list, other schema keywords, and the server's
+HTTP API.
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ import argparse
 import inspect
 import json
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -38,9 +36,6 @@ GRIFFE = "griffe@2.4.1"
 PLUGIN_API = "fabrikant.sdk"  # the only Python module that follows semantic versioning (ADR 0069)
 ARRAY = "[]"  # the path segment for items of a ranged list
 HELM_PREFIX = "helm/"  # the entries of one chart's values
-VALUES_KEY = "Values"  # the only root whose paths are chart values
-NOT_VALUES = ("Chart", "Release")  # roots that are not chart values
-SCOPED_KEYS = ("define", "block")  # their dot is an include's argument, not this file's
 
 
 @dataclass(frozen=True)
@@ -234,154 +229,6 @@ def _template_entries() -> Contract:
     return out
 
 
-def _helm_type(value: Any) -> tuple[str, ...] | None:
-    """The JSON type a Helm value of this default must keep, or ``None`` (no default, no restriction).
-
-    An int default is reported as ``number``; a chart's ``values.schema.json`` may tighten such a key to
-    ``integer``. That is intended, but similar keys can then carry different types (``integer`` where the
-    schema says so, ``number`` where it does not).
-    """
-    if isinstance(value, bool):  # before int: bool is a subclass of it
-        return ("boolean",)
-    if isinstance(value, (int, float)):
-        return ("number",)
-    if isinstance(value, str):
-        return ("string",)
-    if isinstance(value, list):
-        return ("array",)
-    if isinstance(value, dict):
-        return ("object",)
-    return None
-
-
-def _read_tokens(action: str) -> list[str]:
-    """The value reads in one template action: ``.Values.a.b``, a relative ``.b`` or a bound variable ``$v.c``."""
-    action = re.sub(r'"[^"]*"|`[^`]*`', "", action)  # string literals are not reads
-    return re.findall(r"(?:\$\w+|\.\w+)(?:\.\w+)*", action)
-
-
-def _resolve(token: str, variables: dict[str, str], dot: str | None) -> str | None:
-    """The values path of one read token, or ``None`` (a variable the scanner does not track, ``.Chart``, ...)."""
-    if token.startswith("$"):
-        name, _, rest = token.partition(".")
-        base = variables.get(name)
-        return f"{base}/{rest.replace('.', '/')}" if base is not None and rest else base
-    segments = token[1:].split(".")
-    if segments[0] == VALUES_KEY:
-        return "/".join(segments[1:]) or None
-    if segments[0] in NOT_VALUES or dot is None:
-        return None
-    return f"{dot}/{'/'.join(segments)}"
-
-
-@dataclass
-class _Block:
-    """One open block of a template: the dot it gives relative reads."""
-
-    dot: str | None
-
-
-@dataclass
-class ScanState:
-    """What the scanner tracks through one template file: ``$var`` bindings and the dot of each open block."""
-
-    variables: dict[str, str]
-    blocks: list[_Block]
-
-    @property
-    def dot(self) -> str | None:
-        return self.blocks[-1].dot if self.blocks else None
-
-
-def _bind_variable(state: ScanState, body: str) -> None:
-    """A ``$var := expression``: track the variable if the expression resolves to a values path."""
-    match = re.match(r"(\$[\w-]+)\s*(?::=|=)\s*(\S+)$", body)
-    if match and (path := _resolve(match.group(2), state.variables, state.dot)) is not None:
-        state.variables[match.group(1)] = path
-
-
-def _dotted(expression: str, variables: dict[str, str], dot: str | None) -> str | None:
-    """The values path a block's dot takes, or ``None`` (an expression the scanner does not track)."""
-    return _resolve(expression, variables, dot) if not re.search(r"\s", expression) else None
-
-
-def _open_dotted_block(state: ScanState, expression: str) -> None:
-    """A ``with``: the block's dot is the expression's path, or ``None`` if the scanner does not track it."""
-    state.blocks.append(_Block(_dotted(expression, state.variables, state.dot)))
-
-
-def _open_range(state: ScanState, expression: str, values: Any) -> None:
-    """A ``range``: a ranged list gives its items a ``[]`` segment; any range is one open block."""
-    item: list[str] = []
-    if ":=" in expression or " =" in expression:
-        split = re.split(r"\s*[:=]\s*", expression, maxsplit=1)
-        item, expression = [name for name in split[0].split(",") if name.startswith("$")], split[1].strip()
-    path = _resolve(expression, state.variables, state.dot) if not re.search(r"\s", expression) else None
-    if path is not None and isinstance(_at(values, path), list):
-        if item:
-            state.variables[item[-1]] = f"{path}/{ARRAY}"
-        else:
-            state.blocks.append(_Block(f"{path}/{ARRAY}"))
-            return
-    state.blocks.append(_Block(None))
-
-
-def _scan_template(text: str, values: Any, state: ScanState, paths: set[str]) -> None:
-    """One template file: the values paths its actions read, following ``$var`` bindings and block dots.
-
-    Heuristic, by design: it is a regex scan, not a template parser. Reads through ``include``/``tpl``,
-    ``index .Values "x"`` and variables bound outside the scanned scope are not seen, and a variable
-    assigned in a block stays visible after its ``end``.
-    """
-    for action in re.findall(r"\{\{.*?\}\}", text, re.DOTALL):
-        body = action[2:-2].strip(" \t\n\r-")
-        if body.startswith("/*"):  # a comment
-            continue
-        words = body.split()
-        keyword = words[0] if words else ""
-        if keyword in SCOPED_KEYS:
-            state.variables = {}
-            state.blocks.append(_Block(None))
-        elif keyword == "end":
-            if state.blocks:
-                state.blocks.pop()
-        elif keyword == "else":
-            # The ``else`` belongs to the innermost open block (``if``, ``with`` or ``range``). Its branch
-            # sees the dot that encloses the block, so an ``else with`` resolves against that dot.
-            if state.blocks:
-                index = len(state.blocks) - 1
-                enclosing = state.blocks[index - 1].dot if index > 0 else None
-                if len(words) > 1 and words[1] == "with":
-                    expression = " ".join(words[2:]).strip()
-                    for token in _read_tokens(expression):
-                        if (path := _resolve(token, state.variables, enclosing)) is not None:
-                            paths.add(path)
-                    state.blocks[index] = _Block(_dotted(expression, state.variables, enclosing))
-                else:
-                    state.blocks[index] = _Block(enclosing)
-        else:
-            for token in _read_tokens(body):
-                if (path := _resolve(token, state.variables, state.dot)) is not None:
-                    paths.add(path)
-            _bind_variable(state, body)
-            if keyword == "if":  # it inherits the enclosing dot
-                state.blocks.append(_Block(state.dot))
-            elif keyword == "with":
-                _open_dotted_block(state, body[len(keyword) :].strip())
-            elif keyword == "range":
-                _open_range(state, body[len(keyword) :].strip(), values)
-
-
-def _at(values: Any, path: str) -> Any:
-    """The default at a values path, or ``None`` (no default)."""
-    node = values
-    for segment in path.split("/"):
-        if not isinstance(node, dict) or segment not in node:
-            return None
-        node = node[segment]
-    return node
-
-
 def _load_yaml(path: Path) -> Any:
     """A YAML file; imported lazily so that ``--breaking`` (run with the plain interpreter in CI) stays
     on the standard library."""
@@ -390,132 +237,37 @@ def _load_yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _template_value_paths(chart: Path) -> set[str]:
-    """The values paths the chart's templates read; fields of ranged list items carry a ``[]`` segment.
-
-    A key the templates only pass through (e.g. ``toYaml .Values.resources``) is not listed here: its keys are
-    the user's, not chart options, unless the chart's schema constrains them (see
-    :func:`helm_chart_entries`).
-    """
-    values = _load_yaml(chart / "values.yaml")
-    paths: set[str] = set()
-    for template in sorted(chart.glob("templates/**/*")):
-        if template.is_file():
-            _scan_template(template.read_text(encoding="utf-8"), values, ScanState({}, []), paths)
-    return paths
-
-
-def _merged_properties(node: dict, parts: list[dict]) -> dict[str, dict]:
-    """The property schemas of an object node: its own AND its ``oneOf`` alternatives' (which are OR-ed).
-
-    A name every alternative declares gets ``oneOf`` over those schemas (so removing one alternative is
-    seen); a name some alternative leaves open is unconstrained by the alternatives.
-    """
-    alternatives = parts[1:]
-    names = {name for part in parts for name in part.get("properties", {})}
-    merged: dict[str, dict] = {}
-    for name in sorted(names):
-        base = dict(node.get("properties", {}).get(name, {}))
-        declared = [a["properties"][name] for a in alternatives if name in a.get("properties", {})]
-        if declared and len(declared) == len(alternatives) and "oneOf" not in base:
-            base["oneOf"] = declared
-        merged[name] = base
-    return merged
-
-
-def _helm_schema_paths(
-    path: str, node: dict[str, Any], required: bool, out: dict[str, Entry], constraint: bool = False
-) -> None:
-    """One chart's values.schema.json: path → the constraints ``helm install`` enforces on that key.
-
-    Collected independently of the defaults and the templates' reads: a key the schema constrains is a
-    chart value even when no template reads it, and making one ``required`` shows up in the contract. A
-    required name with no (nonempty) property schema, a typed ``additionalProperties`` wildcard and
-    ``additionalProperties: false`` are constraints too, so they are recorded.
-    """
-    if not isinstance(node, dict):
-        return
-    parts = _objects(node)  # the node and its ``oneOf`` object alternatives, as in the spec schema walker
-    entry = Entry(
+def _helm_schema_entries(key: str, node: dict, required: bool, out: Contract) -> None:
+    """The ``properties`` of a values schema, recursively: path, ``type``, ``enum`` and ``required``."""
+    values = node.get("enum")
+    out[key] = Entry(
         required=required,
-        types=_types(node) or (("object",) if "properties" in node else None),
-        values=_values(node),
-        closed=any(p.get("additionalProperties") is False for p in parts),
-        constraint=constraint,
+        types=_types(node),
+        values=tuple(sorted(json.dumps(v) for v in values)) if values else None,
     )
-    out[path] = entry  # parents too, so a child added later is compared against an existing parent
-    needed_all = {name for part in parts for name in part.get("required", [])}
-    for name, child in _merged_properties(node, parts).items():
-        _helm_schema_paths(f"{path}/{_segment(name)}" if path else _segment(name), child, name in needed_all, out)
-    for part in parts:
-        needed = set(part.get("required", []))
-        for name in sorted(needed):  # a required name with no property schema is a constraint too
-            key = f"{path}/{_segment(name)}" if path else _segment(name)
-            if key not in out:
-                out[key] = Entry(required=True)
-        if isinstance(part.get("additionalProperties"), dict):
-            _helm_schema_paths(f"{path}/*", part["additionalProperties"], False, out, constraint=True)
-    if isinstance(node.get("items"), dict):
-        _helm_schema_paths(f"{path}/{ARRAY}", node["items"], False, out)
+    needed = set(node.get("required", []))
+    for name, child in node.get("properties", {}).items():
+        if isinstance(child, dict):
+            _helm_schema_entries(f"{key}/{_segment(name)}", child, name in needed, out)
 
 
-def _helm_defaults(key: str, path: str, node: Any, constrained: dict[str, Entry], out: Contract) -> None:
-    """The defaults of one chart: an entry per key of its values.yaml (the source of truth)."""
-    entry = Entry(types=_helm_type(node))
-    if path in constrained:  # the schema is the stricter source: it wins over the default
-        schema = constrained[path]
-        entry = Entry(
-            required=schema.required,
-            types=schema.types,  # an unconstrained schema accepts any type, whatever the default is
-            values=schema.values,
-            closed=schema.closed,
-        )
-    out[key] = entry
+def _helm_key_entries(key: str, node: Any, out: Contract) -> None:
+    """The keys of a values.yaml, recursively; only the paths count, not the types."""
+    out[key] = Entry()
     if isinstance(node, dict):
         for name, child in node.items():
-            _helm_defaults(
-                f"{key}/{_segment(name)}",
-                f"{path}/{_segment(name)}" if path else _segment(name),
-                child,
-                constrained,
-                out,
-            )
+            _helm_key_entries(f"{key}/{_segment(str(name))}", child, out)
 
 
-def helm_chart_entries(chart: str, values: Any, schema: dict | None, reads: set[str]) -> Contract:
-    """One chart's values as entries under ``helm/<chart>``: one per path its templates read (typed by the
-    default) and one per path its values.schema.json constrains (typed and required by it), the schema
-    winning where both cover a path.
-
-    Fields of ranged list items get their type only from the schema: without one, the entry is untyped
-    (``{}``) and a type change there is not caught.
-    """
+def helm_chart_entries(chart: str, values: Any, schema: dict | None) -> Contract:
+    """One chart's values as entries under ``helm/<chart>``: the properties of its values.schema.json if it
+    has one (and nothing else), else the keys of its values.yaml."""
+    out: Contract = {}
     root = f"{HELM_PREFIX}{chart}"
-    constrained: dict[str, Entry] = {}
-    if schema:
-        _helm_schema_paths("", schema, False, constrained)
-    out: Contract = {root: Entry(types=_helm_type(values))}
-    root_schema = constrained.get("")
-    if root_schema is not None:  # the schema's own constraints on the values object (e.g. closed)
-        out[root] = Entry(
-            required=root_schema.required,
-            types=root_schema.types,
-            values=root_schema.values,
-            closed=root_schema.closed,
-        )
-    _helm_defaults(root, "", values, constrained, out)
-    for path, entry in constrained.items():
-        if path and f"{root}/{path}" not in out:  # schema paths the defaults did not list; the root is set above
-            out[f"{root}/{path}"] = entry
-    for read in reads:  # ranged list items: the object and the fields its templates read on it
-        if f"/{ARRAY}/" in read:
-            out.setdefault(f"{root}/{read.rsplit(f'/{ARRAY}/', 1)[0]}/{ARRAY}", Entry(types=("object",)))
-            out.setdefault(f"{root}/{read}", constrained.get(read, Entry()))
-    for read in sorted(reads):  # template reads and their ancestors, even where no default or schema lists them
-        parts = read.split("/")
-        for depth in range(1, len(parts) + 1):
-            ancestor = "/".join(parts[:depth])
-            out.setdefault(f"{root}/{ancestor}", constrained.get(ancestor, Entry()))
+    if schema is not None:
+        _helm_schema_entries(root, schema, False, out)
+    else:
+        _helm_key_entries(root, values, out)
     return out
 
 
@@ -524,10 +276,10 @@ def _helm_entries() -> Contract:
     out: Contract = {}
     for values_path in sorted(HELM_CHARTS.glob("*/values.yaml")):
         chart = values_path.parent
-        values = _load_yaml(values_path) or {}
         schema_path = chart / "values.schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.exists() else None
-        out.update(helm_chart_entries(chart.name, values, schema, _template_value_paths(chart)))
+        values = None if schema is not None else _load_yaml(values_path) or {}
+        out.update(helm_chart_entries(chart.name, values, schema))
     return out
 
 
