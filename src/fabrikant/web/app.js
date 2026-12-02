@@ -2733,6 +2733,16 @@ function fmtStepUsage(u) {
   return parts.join(" · ");
 }
 
+// One-line gist of a tool call for the trace summary: "bash: ls -la" (name + first argument).
+function traceToolLabel(tool) {
+  if (typeof tool === "string") return tool;
+  if (!tool || typeof tool !== "object") return "";
+  const name = tool.tool || tool.name || "";
+  const first = Object.values(tool.input || tool.call?.input || {}).find((v) => typeof v === "string");
+  const gist = first ? first.replace(/\s+/g, " ").slice(0, 80) : "";
+  return gist ? `${name}: ${gist}` : name;
+}
+
 function traceAgentEvent(e) {
   const icon = e.role === "prompt" ? "👤" : e.role === "tool_call" ? "🔧" : "💬";
   const body =
@@ -2740,7 +2750,7 @@ function traceAgentEvent(e) {
       ? `<pre class="trace-tool">${esc(typeof e.tool === "string" ? e.tool : JSON.stringify(e.tool, null, 2))}</pre>`
       : `<pre class="trace-text">${esc(e.text)}</pre>`;
   return `<details class="trace-event trace-event-${esc(e.role)}">
-    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))} · ${esc(e.ts || "")}</summary>
+    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))}${e.role === "tool_call" ? ` <code>${esc(traceToolLabel(e.tool))}</code>` : ""} · ${esc(e.ts || "")}</summary>
     ${body}
   </details>`;
 }

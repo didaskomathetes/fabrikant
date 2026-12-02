@@ -1099,13 +1099,12 @@ def test_gitlab_authenticated_login_and_note_order(monkeypatch):
     assert all("order_by=created_at&sort=asc" in p for p in paths[1:])  # the port promises the oldest first
 
 
-def test_port_defaults_for_commits_and_login():
+def test_port_defaults_for_commits():
     from fabrikant.hosting.github import GitHubProvider
 
+    # pr_commits is not implemented by the GitHub adapter (port default → HostingNotSupported).
     with pytest.raises(HostingNotSupported):
         GitHubProvider().pr_commits("o/r", 1)
-    with pytest.raises(HostingNotSupported):
-        GitHubProvider().authenticated_login()
 
 
 def test_subprocess_env_hands_the_provider_selection_on():

@@ -24,6 +24,7 @@ from .hosting import (
     get_provider,
 )
 from .i18n import t as _t
+from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
@@ -110,27 +111,6 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
         print(_t("scheduler.fabrikant_retry_chain_unreadable", project=project, loop=loop, e=e))
         return False
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
-
-
-# Conventional Commits type per issue label, the larger version bump first (it wins).
-_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("hotfix", "fix"), ("documentation", "docs"))
-_DEFAULT_COMMIT_TYPE = "chore"
-
-
-def _issue_commit_type(labels: list | None) -> str:
-    """Commit type for an issue's labels (names, or objects with ``name``); ``chore`` if none says."""
-    names = {str((lbl.get("name") if isinstance(lbl, dict) else lbl) or "").lower() for lbl in labels or []}
-    return next((kind for label, kind in _COMMIT_TYPE_BY_LABEL if label in names), _DEFAULT_COMMIT_TYPE)
-
-
-def issue_vars(issue: Issue) -> dict:
-    """Trigger variables of an on_issue run from an issue (untrusted!)."""
-    return {
-        "issue_number": issue.number,
-        "issue_title": issue.title,
-        "issue_body": issue.body,
-        "issue_commit_type": _issue_commit_type(issue.labels),  # fixed set, safe in titles
-    }
 
 
 def pr_vars(pr: PullRequest) -> dict:
