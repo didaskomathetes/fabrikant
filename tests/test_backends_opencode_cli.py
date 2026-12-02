@@ -197,3 +197,26 @@ def test_create_switches_to_cli_in_sandbox(monkeypatch):
     assert type(create_backend("codex", {}, "", "m", 900)).__name__ == "CodexBackend"  # ohne Variante: unverändert
     monkeypatch.setenv(sandbox.ENABLE_VAR, "0")
     assert isinstance(create_backend("opencode", {}, "http://x", "lan/qwen", 900), OpenCodeBackend)
+
+
+def test_parse_tool_calls_keeps_arguments_capped():
+    """Tool parts → name, capped arguments, status, result size, start time; parallel to `tools`."""
+    long = "x" * 1000
+    out = "\n".join(
+        [
+            _event(
+                "tool_use",
+                type="tool",
+                tool="bash",
+                state={"status": "completed", "input": {"command": long}, "output": "ok\n", "time": {"start": 0}},
+            ),
+            _event("tool_use", type="tool", tool="read"),
+            _event("text", type="text", text="x"),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert [c["tool"] for c in calls] == parse_events(out)[3] == ["bash", "read"]
+    assert calls[0]["input"]["command"] == "x" * opencode_cli.TOOL_ARG_MAX + "…"
+    assert calls[0]["status"] == "completed" and calls[0]["output_chars"] == 3
+    assert calls[0]["ts"] == "1970-01-01T00:00:00+00:00"
+    assert calls[1] == {"tool": "read", "input": {}}
