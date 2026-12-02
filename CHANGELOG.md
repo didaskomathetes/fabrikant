@@ -6,6 +6,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
+  `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
+  again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
+  text is stripped of the old form too.
+- `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
+  `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+
 ### Deprecated
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a

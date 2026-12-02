@@ -125,9 +125,11 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+# Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
+# on open PRs and issues); they are only ever written as `fabrikant-…`.
+REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
-REPLY_MARKER_RE = re.compile(r"<!-- fabrikant-reply(?: re=([\w,-]+))? -->")
+REPLY_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-reply(?: re=([\w,-]+))? -->")
 VERDICT_APPROVED = "approved"
 PAGE_SIZE = 100
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -155,7 +157,7 @@ APPROVAL_LABEL = "needs approval"
 HUMAN_LABEL = "needs human"
 ESCALATION_KINDS = ("blocked", "stalled", "exhausted", "scope", "access")
 BUILDER_ESCALATION_KINDS = ("blocked", "scope")  # only these may be set by the builder via draft
-ESCALATE_MARKER_RE = re.compile(r"<!-- fabrikant-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
+ESCALATE_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
 DEFAULT_STALL_ROUNDS = 2
 WAIT_STATES = {
     "BLOCKED": "Branch-Protection blockiert (Pflicht-Review/-Checks) — Mensch nötig",
@@ -795,7 +797,7 @@ FOLLOWUP_LABEL = "fabrikant-followup"
 MAX_FOLLOWUPS_PER_PR = 2
 MAX_FOLLOWUP_TITLE = 120
 MAX_FOLLOWUP_BODY = 4000
-FOLLOWUP_MARKER_RE = re.compile(r"<!-- fabrikant-followup pr=(\d+) re=([\w,-]+) -->")
+FOLLOWUP_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-followup pr=(\d+) re=([\w,-]+) -->")
 COMPLETED = "completed"
 _FREE_ISSUE_REF_RE = re.compile(r"(?<![\w/&`#])#(\d+)\b")
 _FENCE_RE = re.compile(r"(```.*?```)", re.S)
@@ -1040,7 +1042,7 @@ DEFAULT_MAX_REPLY_COMMENTS = 5
 DEFAULT_MAX_FIX_ROUNDS = 3
 COMMIT_PLACEHOLDER = "{commit}"
 MAX_REPLY_CHARS = 6000
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
 _COMMENT_FIELDS = ("key", "kind", "id", "author", "created", "body", "url", "path", "line", "in_reply_to")
 
 

@@ -42,8 +42,11 @@ $(cat "$body_file")"
 # pr-status.py: FABRIKANT_REVIEWER_LOGIN, otherwise `gh api user` (PAT); app tokens may not query
 # /user → then any bot (the app is the only bot that posts with the marker).
 own_login="${FABRIKANT_REVIEWER_LOGIN:-$(gh api user --jq .login 2>/dev/null || true)}"
+# Bot logins as in pr-status.py: `app/<name>`, `<name>[bot]` and `<name>` are the same account (REST shows `<name>[bot]`).
+own_login="${own_login#app/}"
+own_login="${own_login%\[bot\]}"
 if [ -n "$own_login" ]; then
-  author_filter=".user.login == \"$own_login\""
+  author_filter="(.user.login == \"$own_login\" or .user.login == \"$own_login[bot]\")"
 else
   author_filter='.user.type == "Bot"'
 fi

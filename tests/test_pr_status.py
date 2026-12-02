@@ -403,6 +403,22 @@ def test_new_comments_uses_reply_marker_keys_without_state(mod):
     assert [i["key"] for i in mod.new_comments(items, {"124-2": True})] == ["124-3"]  # old state counts too
 
 
+def test_new_comments_reads_pre_rename_reply_markers(mod):
+    """Replies posted before the fabrik → fabrikant rename (`fabrik-reply`) still count as answers."""
+    items = mod.collect_comments(
+        124,
+        [_rest(1, "Frage A", 1), _rest(2, "Frage B", 2), _rest(3, "Antwort\n<!-- fabrik-reply re=124-1 -->", 3)],
+        [],
+        [],
+    )
+    assert [i["key"] for i in mod.new_comments(items)] == ["124-2"]
+
+
+def test_review_verdict_reads_pre_rename_marker(mod):
+    old = _marker("approved").replace("fabrikant-review", "fabrik-review")
+    assert mod.review_verdict([_review(old)], REVIEWER) == (mod.VERDICT_APPROVED, HEAD)
+
+
 @pytest.mark.parametrize("content", [None, "kaputt{", "[1, 2]"])
 def test_load_replied_falls_back_to_empty(mod, tmp_path, content):
     p = tmp_path / "replied.json"
