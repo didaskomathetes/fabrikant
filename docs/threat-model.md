@@ -120,7 +120,7 @@ Ordered by how much damage they allow.
    mode, so an eval can comment on PRs or notify. Gated only by a confirmation prompt.
 5. **Goldens sit next to the spec.** A change to the pipeline can re-baseline its own
    evaluator in the same PR.
-6. **No budget enforcement yet** (issue #108). Re-executing features can multiply spend.
+6. **No budget enforcement yet** (issue [#75](https://github.com/didaskomathetes/fabrikant/issues/75)). Re-executing features can multiply spend.
 7. **Several security ADRs are still Proposed or Draft** although the features ship, so
    later ADRs rely on foundations whose status says otherwise.
 8. **Secret lineage is not tracked** — which run touched which credential is not
@@ -140,8 +140,8 @@ Ordered by how much damage they allow.
 ## 8. Open questions for the owner
 
 - ~~Single-user or shared MCP?~~ Decided: it depends on the profile — no auth locally,
-  authentication + identity + RBAC when hosted (rule 8). Open: do approve/reject ship
-  disabled by default in the local profile?
+  authentication + identity + RBAC when hosted (rule 8). Approve/reject ship disabled by
+  default in the local profile (opt-in `--allow-approvals`).
 - Should replay/eval default to recorded I/O with live re-execution as an explicit mode?
 - Where should the budget cap live (per run, per project, per day), and what happens at
   the cap (stop, queue, ask)?
