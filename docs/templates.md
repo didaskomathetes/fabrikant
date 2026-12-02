@@ -43,7 +43,7 @@ The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
 marker, own PRs → `COMMENT`, inline findings). A posted `changes_requested` is a successful run; a review that
 could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
-the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses.
+the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses. The agent has no token, so it cannot load the linked issue or the quality report; the review does not check acceptance criteria until the engine passes them in.
 
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).

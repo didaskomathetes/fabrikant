@@ -695,6 +695,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.pr_review_no_verdict_round": "pr_review: no verdict (round {v1}) — {v2}",
     "steps.pr_review.pr_review_still_changes_requested": "pr_review: still changes_requested after {v1} rounds: {v2}",
     "steps.pr_review.prompt_file_missing_fallback": "pr_review: prompt_file missing ({pf}) — using the built-in review template",
+    "steps.pr_review.prompt_file_without_target": "pr_review: prompt_file {pf} has no {{target}} placeholder — the review would not see the diff",
     "steps.pr_review.pr_review_head_moved": "pr_review: the head moved during the review ({sha}) — review not posted",
     "steps.pr_review.pr_review_post_failed": "pr_review: the review could not be posted: {reason}",
     "steps.pr_review.pr_review_review_only_changes": "pr_review: changes_requested posted (review-only, {n} findings)",

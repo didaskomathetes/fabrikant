@@ -155,6 +155,9 @@ REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
 COMMENT_EVENT = "COMMENT"  # own PRs: the host only allows comment reviews on one's own PR
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
 MAX_REVIEW_BODY_CHARS = 60000  # below GitHub's 65536-character limit for review bodies
+MAX_INLINE_BODY_CHARS = (
+    20000  # an inline comment above this goes to the summary: one rejected comment would drop all inline ones
+)
 _SHORTENED_NOTE = "_(shortened: the review text exceeded the length limit)_"
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _OVERFLOW_HEADING = "### Weitere Anmerkungen (nicht inline)"
@@ -195,7 +198,11 @@ def _format_findings(findings: list[dict]) -> str:
     for f in findings:
         lines.append(f"- {_finding_label(f)}")
         if suggestion := str(f.get("suggestion") or "").strip():
-            lines.append(f"  suggestion: {suggestion}")
+            if "`" in suggestion or "\n" in suggestion:  # code: keep it inside a fence that it cannot close
+                fence = _code_fence(suggestion)
+                lines.append(f"  suggestion:\n{fence}\n{suggestion}\n{fence}")
+            else:
+                lines.append(f"  suggestion: {suggestion}")
     return "\n".join(lines)
 
 
@@ -301,6 +308,9 @@ def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]
             if suggestion := str(f.get("suggestion") or "").strip():
                 fence = _code_fence(suggestion)
                 body = f"{body}\n\nSuggestion:\n{fence}\n{suggestion}\n{fence}" if body else suggestion
+            if len(body) > MAX_INLINE_BODY_CHARS:
+                overflow.append(f)
+                continue
             inline.append({"path": path, "line": line, "side": "RIGHT", "body": _strip_markers(body)})
         else:
             overflow.append(f)
@@ -450,7 +460,10 @@ def _review_base_template(step: dict, ctx: dict, emit) -> str:
     if step.get("prompt_file"):
         pf = resolve_relative(step["prompt_file"], ctx.get("spec_path"))
         if pf.is_file():
-            return pf.read_text(encoding="utf-8").strip()
+            text = pf.read_text(encoding="utf-8").strip()
+            if "{target}" not in text:
+                raise ConfigError(t("steps.pr_review.prompt_file_without_target", pf=pf))
+            return text
         emit(t("steps.pr_review.prompt_file_missing_fallback", pf=pf))
     return _REVIEW_TEMPLATE
 

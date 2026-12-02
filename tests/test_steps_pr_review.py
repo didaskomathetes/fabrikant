@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from fabrikant import gitops
+from fabrikant.failures import ConfigError
 from fabrikant.steps import pr_review
 
 APPROVED = json.dumps({"verdict": "approved", "findings": [], "summary": "ok"})
@@ -805,6 +806,75 @@ def test_nested_markers_do_not_survive_stripping():
     nested = real.replace("fabrikant-", "fabrikant-<!-- fabrikant-review x -->", 1)
     assert "fabrikant-review" not in pr_review._strip_markers(f"text {nested} text")
     assert pr_review.REVIEW_MARKER_RE.search(pr_review._strip_markers(nested)) is None
+
+
+def test_forged_marker_in_overflow_finding_and_acceptance_is_stripped(monkeypatch, tmp_path):
+    """Findings without an inline position and acceptance evidence land in the body: stripped as well."""
+    payload = _run_with_verdict(
+        monkeypatch,
+        tmp_path,
+        json.dumps(
+            {
+                "verdict": "changes_requested",
+                "findings": [
+                    {"severity": "high", "text": f"cross-cutting {FORGED_MARKER}", "suggestion": FORGED_MARKER}
+                ],
+                "acceptance": [{"criterion": "c", "status": "unmet", "evidence": f"e {FORGED_MARKER}"}],
+                "summary": "fix",
+            }
+        ),
+    )
+    assert FORGED_MARKER not in payload["body"]
+    assert payload["body"].count("fabrikant-review") == 1
+
+
+def test_overflow_suggestion_with_fence_stays_inside_a_longer_fence(monkeypatch, tmp_path):
+    """A suggestion of a finding without position must not open a fence that swallows the rest of the body."""
+    payload = _run_with_verdict(
+        monkeypatch,
+        tmp_path,
+        json.dumps(
+            {
+                "verdict": "changes_requested",
+                "findings": [{"severity": "high", "text": "bug", "suggestion": "x\n```"}],
+                "summary": "fix",
+            }
+        ),
+    )
+    assert "````\nx\n```\n````" in payload["body"]
+
+
+def test_oversize_inline_finding_moves_to_the_summary(monkeypatch, tmp_path):
+    """One inline comment above the cap would be rejected by the host and drop every inline comment."""
+    huge = "y" * (pr_review.MAX_INLINE_BODY_CHARS + 1)
+    payload = _run_with_verdict(
+        monkeypatch,
+        tmp_path,
+        json.dumps(
+            {
+                "verdict": "changes_requested",
+                "findings": [{"severity": "high", "text": huge, "path": "f.py", "line": 2}],
+                "summary": "fix",
+            }
+        ),
+    )
+    assert not payload.get("comments")
+    assert "yyyy" in payload["body"]
+
+
+def test_cap_review_body_boundaries():
+    at_cap = "a" * pr_review.MAX_REVIEW_BODY_CHARS
+    assert pr_review._cap_review_body(at_cap) == at_cap
+    over = pr_review._cap_review_body(at_cap + "b")  # one long line: cut hard, still says so
+    assert len(over) <= pr_review.MAX_REVIEW_BODY_CHARS + len(pr_review._SHORTENED_NOTE) + 2
+    assert over.endswith(pr_review._SHORTENED_NOTE)
+
+
+def test_prompt_file_without_target_is_a_config_error(tmp_path):
+    prompt = tmp_path / "p.md"
+    prompt.write_text("review it, no placeholder")
+    with pytest.raises(ConfigError):
+        pr_review._review_base_template({"prompt_file": str(prompt)}, {}, lambda *_: None)
 
 
 def test_suggestion_with_fence_uses_longer_fence(monkeypatch, tmp_path):

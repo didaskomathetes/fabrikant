@@ -695,6 +695,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.pr_review_no_verdict_round": "pr_review: kein Verdict (Runde {v1}) — {v2}",
     "steps.pr_review.pr_review_still_changes_requested": "pr_review: nach {v1} Runden immer noch changes_requested: {v2}",
     "steps.pr_review.prompt_file_missing_fallback": "pr_review: prompt_file fehlt ({pf}) — eingebautes Review-Template verwendet",
+    "steps.pr_review.prompt_file_without_target": "pr_review: prompt_file {pf} enthält keinen {{target}}-Platzhalter — die Review würde den Diff nicht sehen",
     "steps.pr_review.pr_review_head_moved": "pr_review: Head hat sich während der Review verändert ({sha}) — Review nicht gepostet",
     "steps.pr_review.pr_review_post_failed": "pr_review: Review konnte nicht gepostet werden: {reason}",
     "steps.pr_review.pr_review_review_only_changes": "pr_review: changes_requested gepostet (review-only, {n} Findings)",
