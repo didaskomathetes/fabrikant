@@ -112,19 +112,21 @@ print(json.dumps(sorted(sys.modules)))
 """
 
 
-def test_importing_the_whole_core_loads_no_adapter():
+def test_importing_the_whole_core_loads_no_adapter(tmp_path):
     """Transitive imports too: a fresh interpreter imports every core module, then no adapter is loaded."""
     # Not importable as modules: the CLI entry point runs on import, migrations and helper scripts are
     # loaded by alembic and run by path.
     skip = ("__main__", "migrations", "scripts")
     mods = [f"{PACKAGE}.{m}" if m else PACKAGE for m, _ in _core_files() if not set(m.split(".")) & set(skip)]
-    out = subprocess.run(
+    # The child starts with a bare environment (nothing inherited); HOME must exist because the core
+    # resolves its home on import (``fabrikant.config``).
+    proc = subprocess.run(
         [sys.executable, "-c", _IMPORT_ALL, json.dumps(mods)],
         capture_output=True,
         text=True,
-        check=True,
-        env={"FABRIKANT_NO_ENV_FILE": "1", "PATH": "/usr/bin:/bin"},
+        env={"FABRIKANT_NO_ENV_FILE": "1", "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
     )
-    loaded = json.loads(out.stdout.strip().splitlines()[-1])
+    assert proc.returncode == 0, f"import child failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+    loaded = json.loads(proc.stdout.strip().splitlines()[-1])
     adapters = [f"{PACKAGE}.{a}" for a in ADAPTERS] + list(ADAPTER_LIBRARIES)
     assert [m for m in loaded if _within(m, tuple(adapters))] == []
