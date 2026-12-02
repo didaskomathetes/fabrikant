@@ -19,17 +19,12 @@ All notable changes to fabrikant are documented here. The format follows
   should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
   sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
   as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
-- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
-  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
-  reaches the server).
 - Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
   the host, in the worktree the agent session just changed.
   **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
   image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
   unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
   block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
-- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
-  followed it and could bundle another repository on the host and write the result into it.
 
 ### Added
 
@@ -74,10 +69,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- The `llm-guard` detector (extra `injection-llm-guard`) no longer uses the `llm-guard` library, which is no longer
-  maintained (archived upstream). It loads the same model through `transformers` 5.10 or newer. Detector and extra
-  keep their names; findings now show the model's injection probability. This drops the vulnerable versions of
-  `transformers` and `json-repair`. A GPU is not needed. As installed from 0.2.x, the old extra failed to import.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -105,8 +96,6 @@ All notable changes to fabrikant are documented here. The format follows
   the GitLab token when `origin` is on the configured GitLab host (`gitlab_base_url`, `gitlab_host`,
   `FABRIKANT_GITLAB_HOST`, default `gitlab.com`); before, they needed a git credential helper set up by hand.
   The token is passed as an HTTP header in git's environment, never in the remote URL.
-- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
-  hosts use git's own credential setup.
 - GitLab: `on_pr` with `states: [closed]` also fires on merged merge requests, as it does on merged pull requests
   on GitHub. The `issue` step with `number: "{pr_number}"` labels, comments, edits and closes the merge request
   instead of the issue with the same number. `pr_merge` with `update_branch: true` merges without the update
