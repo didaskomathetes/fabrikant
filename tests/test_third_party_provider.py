@@ -213,8 +213,22 @@ def test_wrapper_reads_the_adapter_on_every_access_and_survives_copying(monkeypa
     wrapped = as_provider(adapter)
     adapter.add_labels = lambda ref, number, labels: "patched"  # pyright: ignore[reportAttributeAccessIssue]
     assert wrapped.add_labels("o/r", 1, []) == "patched"  # type: ignore[func-returns-value]
-    assert as_provider(PropertyProvider()).has_credentials is False
+    assert as_provider(PropertyProvider()).has_credentials() is False
     clone = copy.deepcopy(wrapped)
     assert clone.adapter_name == "DuckProvider"
     with pytest.raises(AttributeError):
         CompatProvider.__new__(CompatProvider).anything  # noqa: B018
+
+
+def test_retry_keeps_the_chain_when_credentials_are_a_property(monkeypatch):
+    """A property answer must not read as "the pull request is gone" (a TypeError there ended the chain)."""
+    monkeypatch.setattr(registry_mod, "_REGISTRY", dict(registry_mod._REGISTRY))
+    registry_mod.register_provider(HOSTING, lambda repo, spec, role: PropertyProvider())  # pyright: ignore[reportArgumentType]
+    assert retry_chains._load_item(SPEC, "o/r", "pr", 7) == (None, True)  # no credentials: transient
+
+
+def test_pr_step_without_labels_needs_no_label_operation(provider):
+    """A provider with only the core operations (and `list_prs`) can run the `pr` step."""
+    with spec_context(SPEC):
+        result = _step_pr({}, {"repo": "o/r", "head": "work", "base": "main"})
+    assert result["ok"], result
