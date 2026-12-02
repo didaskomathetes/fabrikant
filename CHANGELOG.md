@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
+  commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
+  value tables of the chart READMEs are gone.
 - `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
 
 ### Fixed

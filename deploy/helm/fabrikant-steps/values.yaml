@@ -9,20 +9,26 @@ installation: default
 image:
   repository: ghcr.io/didaskomathetes/fabrikant
   tag: ""  # default: the chart's appVersion
+  # `sha256:...`; wins over `tag`.
   digest: ""
+  # Kubernetes image pull policy of the check pods.
   pullPolicy: IfNotPresent
+# Secrets (`- name: ...`) for pulling the images from a private registry.
 imagePullSecrets: []
 
 # User and group of the proxy and check pods (non-root).
 runAsUser: 10001
+# Group of the proxy and check pods.
 runAsGroup: 10001
 
 egressProxy:
   # tinyproxy, the same pinned image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE).
   image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
+  # Port the proxy listens on.
   port: 8888
   # Domains in addition to the built-in allowlist (subdomains included).
   allowlist: []
+  # Requests and limits of the proxy pod.
   resources:
     requests: {cpu: 10m, memory: 32Mi}
     limits: {memory: 256Mi}
