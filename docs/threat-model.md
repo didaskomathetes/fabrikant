@@ -87,7 +87,7 @@ Boundaries that matter, in order of how much they carry:
 | Dual identity: builder ≠ reviewer | 2 | ADR 0010 | Accepted |
 | Pattern-based secret redaction in alert log tails | 1 | ADR 0026 | Accepted |
 | Local users, roles (`viewer`/`operator`/`admin`), CSRF, loopback bind, audit fields | 3 | ADR 0030 | Accepted; default mode `none` |
-| Agent env allowlist — agents do not inherit `os.environ` | 1 | ADR 0050 | ADR says Proposed; shipped (`agentenv.build_agent_env`, used by the one-shot backends) |
+| Agent env allowlist — agents do not inherit `os.environ` | 1 | ADR 0050 | shipped (`agentenv.build_agent_env`, used by the one-shot backends) |
 | Egress default-deny via allowlist proxy; internal sandbox network | 1 | ADR 0051 | Accepted, implemented |
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |

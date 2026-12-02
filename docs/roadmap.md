@@ -97,7 +97,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Remaining state (pause, users, agent state) into the run store | open | issue #86 |
 | Queue semantics: priority, max-retry, DLQ | partial: retry with backoff + storage of exhausted jobs; full queue/DLQ open | ADR 0036 |
 | Failure classification (`FailureKind`) | shipped | ADR 0035 |
-| Concurrency coordination: reconcile dedup, queued triggers, paused runs | shipped | ADR 0043 (ADR status still `Proposed`) |
+| Concurrency coordination: reconcile dedup, queued triggers, paused runs | shipped | ADR 0043 |
 | Reaper (heartbeats, max job duration) | open | — |
 | Budget service (cost caps, circuit breaker) | open | issue #75 |
 | Admission control (per-repo/provider caps, 429-aware retry) | open | — |
@@ -115,7 +115,7 @@ its mechanics one by one, mostly on the homelab profile.
 | Named connections (LLM providers, agent backends in the UI) | shipped | ADR 0052 |
 | Run launcher port/adapter (execution substrate, `FABRIKANT_LAUNCHER`) (beyond draft) | shipped | ADR 0057 |
 | Hosting provider port/adapter (GitHub, GitLab) + extensible registry (beyond draft) | shipped; GitLab tested against GitLab CE in CI ([GitLab](configuration.md#gitlab)) | ADR 0062, ADR 0063, ADR 0076 |
-| Research fetcher + access profiles per loop/run, one-time grants (beyond draft) | partial | ADR 0060; stages 1–2 shipped; stages 3–5 open: issue #79 |
+| Research fetcher + access profiles per loop/run, one-time grants (beyond draft) | partial | ADR 0060; stages 1–2 shipped; stages 3 and 5 open: issue #79, stage 4 (service stacks): issue #80 |
 | Threat model (beyond draft) | shipped (draft) | [threat-model.md](threat-model.md) |
 | Usage: cached-token split + billing mode (beyond draft) | shipped | [backends.md](backends.md) |
 | CI quality gates: coverage gate, Biome JS lint, `pip-audit` (beyond draft) | shipped | [ci.md](ci.md) |
@@ -141,8 +141,8 @@ Open items beyond the phase tables (numbers are issues in the
   default (isolation policy: #139); token/cost usage across all backends shipped
 - **Spec & tooling:** provider abstraction / IssueTracker + CodeHost ports
   (ADR 0076; the CodeHost side shipped as the hosting provider port), IssueTracker port and Jira adapter (#81),
-  deterministic loops with native issue/sonarqube steps, settings & connections UI (#127)
-- **UI:** graph view for loops (#93), visual loop editor,
+  deterministic loops with native issue/sonarqube steps, project and instance settings in the web UI (#127)
+- **UI:** graph view follow-ups (#93),
   chat sessions (#94), project export/import (#95)
 - **Language:** output language per project, UI i18n follow-ups
   (#120), full migration (#87)
