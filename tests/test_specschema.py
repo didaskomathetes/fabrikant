@@ -321,7 +321,6 @@ def test_schema_and_semantic_errors_are_not_duplicated(tmp_path):
         ({"type": "state", "action": "set"}, "key"),
         ({"type": "verify"}, "checks"),
         ({"type": "review"}, "model"),
-        ({"type": "pr_review", "model": "m"}, "repo"),
         ({"type": "alert_route"}, "routes"),
     ],
 )
@@ -507,3 +506,62 @@ def test_permissions_rule_objects_validate(step):
 def test_permissions_invalid_rules_rejected(step_type, permissions):
     step = {"type": step_type, "prompt": "x", "model": "m", "repo": "o/r", "permissions": permissions}
     assert validate_spec(_with_step(step)) != []
+
+
+def test_pr_review_repo_defaults_to_project_github():
+    spec = _with_step({"type": "pr_review", "model": "m"})
+    from fabrikant import specs
+
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)
+    spec["github"] = "o/r"
+    assert validate_spec(spec) == []
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(spec)
+    assert "pr_review" not in str(exc.value)
+
+
+def test_with_default_repo():
+    from fabrikant.specs import with_default_repo
+
+    spec = {"github": "o/r"}
+    for typ in ("pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"):
+        assert with_default_repo(spec, {"type": typ})["repo"] == "o/r"
+        assert with_default_repo(spec, {"type": typ, "repo": "a/b"})["repo"] == "a/b"
+    assert "repo" not in with_default_repo(spec, {"type": "shell"})
+    assert "repo" not in with_default_repo({}, {"type": "pr"})
+
+
+def test_with_default_repo_recurses_into_verify_checks():
+    from fabrikant.specs import with_default_repo
+
+    step = {"type": "verify", "checks": [{"type": "pr"}, {"type": "shell"}, {"type": "pr", "repo": "a/b"}, "x"]}
+    out = with_default_repo({"github": "o/r"}, step)
+    assert out["checks"][0]["repo"] == "o/r"
+    assert "repo" not in out["checks"][1]
+    assert out["checks"][2]["repo"] == "a/b"
+    assert out["checks"][3] == "x"
+
+
+def test_nested_pr_review_in_verify_needs_repo_or_project_github():
+    from fabrikant import specs
+
+    spec = _with_step({"type": "verify", "checks": [{"type": "pr_review", "model": "m"}]})
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)
+    spec["github"] = "o/r"
+    with pytest.raises(ValueError) as exc:  # only the unrelated root error remains
+        specs._validate_spec(spec)
+    assert "pr_review" not in str(exc.value)
+
+
+def test_doubly_nested_pr_review_needs_repo_or_project_github():
+    from fabrikant import specs
+
+    inner = {"type": "verify", "checks": [{"type": "pr_review", "model": "m"}]}
+    spec = _with_step({"type": "verify", "checks": [inner]})
+    spec.pop("github", None)
+    with pytest.raises(ValueError, match="repo"):
+        specs._validate_spec(spec)

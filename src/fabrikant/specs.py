@@ -513,6 +513,10 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
         if isinstance(chk, dict):
             errs += _validate_step_common(chk, cwhere)
+            if t == "pr_review":  # nested pr_review needs repo or project github too
+                errs += _validate_step_pr_review(chk, cwhere, spec)
+            elif t == "verify":  # nested verify: validate its checks recursively
+                errs += _validate_step_verify(chk, cwhere, spec)
     return errs
 
 
@@ -553,13 +557,29 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+# Step types whose `repo` defaults to the project-level `github:`.
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+
+
+def with_default_repo(spec: dict, step: dict) -> dict:
+    """Step with `repo` filled from the project's `github:` when the step has none.
+
+    Recurses into the checks of a `verify` step."""
+    if step.get("type") == "verify" and isinstance(step.get("checks"), list):
+        checks = [with_default_repo(spec, c) if isinstance(c, dict) else c for c in step["checks"]]
+        return {**step, "checks": checks}
+    if step.get("type") in REPO_STEP_TYPES and not step.get("repo") and spec.get("github"):
+        return {**step, "repo": spec["github"]}
+    return step
+
+
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs = []
-    if not st.get("repo"):
+    if not (st.get("repo") or spec.get("github")):
         errs.append(_t("specs.pr_review_without_repo_owner", where=where))
     if not st.get("model"):
         errs.append(_t("specs.pr_review_without_model_required", where=where))

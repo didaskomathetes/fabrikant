@@ -611,7 +611,7 @@
         },
         {
           "if": { "properties": { "type": { "const": "pr_review" } } },
-          "then": { "required": ["repo", "model"] }
+          "then": { "required": ["model"] }
         },
         {
           "if": { "properties": { "type": { "const": "alert_route" } } },

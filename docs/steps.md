@@ -46,7 +46,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `state` | `key` | `action`, `value`, `file` |
 | `verify` | `checks` | — |
 | `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
-| `pr_review` | `repo`, `model` | `extra_context`, `timeout`, `protected`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `fix_checks_sandboxed`, `fix_commit`, `pr` |
+| `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `fix_checks_sandboxed`, `fix_commit`, `pr` |
 | `pr_merge` | — | `repo`, `method`, `pr`, `update_branch` |
 | `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
@@ -63,7 +63,7 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 | Field | Applies to | Meaning |
 |-------|------------|---------|
 | `action` | all | `create` \| `edit` \| `label` \| `close` \| `list` \| `block` |
-| `repo` | all | `owner/name` (required) |
+| `repo` | all | `owner/name`; default: project-level `github:` |
 | `number` | `edit`, `label`, `close`, `block` (`list`: omitted) | Issue number; default: variable `issue_number`. `"{pr_number}"` acts on the run's pull request with `edit`, `label` and `close` (on GitLab: the merge request, not the issue with the same number) |
 | `title` | `create` (required), `edit` | Title |
 | `body` | `create`, `edit` | Body; with `edit` + `append: true` appended to the existing body |
