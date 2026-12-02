@@ -25,6 +25,15 @@ All notable changes to fabrikant are documented here. The format follows
   image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
   unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
   block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
+  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
+  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
+  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
+  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
+  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
+  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
+  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
+  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
 
 ### Added
 

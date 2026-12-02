@@ -12,6 +12,10 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 - Pushing to `main`/`master` is hard-refused (the spec's `protected:` list is legacy and informational only)
 - Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (`validate_branch_name`:
   allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
+- Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`
+  (`fabrikant.gitenv`): a hook the worktree's content can select would run with fabrikant's rights. Operator
+  hooks (`pre-commit`, `commit-msg`, git-lfs `pre-push`) therefore do not run either; run those checks as a
+  `sandboxed: true` shell step and LFS uploads with `git lfs push` in a shell step
 - No step can read outside `workdir`/`WEB_DIR` (path traversal check); `report.write` paths must stay inside the
   project root
 - LLM steps inject only schema keys into the ctx (no overwriting of trusted variables — untrusted input stays

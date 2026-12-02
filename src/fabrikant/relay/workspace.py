@@ -24,6 +24,7 @@ from pathlib import Path
 from .. import config, gitops
 from ..apicommit import ApiPusher
 from ..failures import GitError
+from ..gitenv import hardened_git_env
 from ..i18n import t
 from ..secrets import _redact
 from .model import Handoff, HandoffError
@@ -124,10 +125,18 @@ class Workspace:
         self.private = self.root / PRIVATE_DIR
 
     # ── Git ──────────────────────────────────────────────────────────────────
-    def git(self, *args: str, env: dict | None = None, check: bool = True) -> str:
-        p = subprocess.run(
-            ["git", "-C", str(self.root), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env
+    def _run_git(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+        """``git -C <root> <args>`` with repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            env=hardened_git_env(env),
         )
+
+    def git(self, *args: str, env: dict | None = None, check: bool = True) -> str:
+        p = self._run_git(*args, env=env)
         if check and p.returncode != 0:
             output = _redact((p.stderr or p.stdout).strip())
             raise GitError(f"git {args[0]}: {output}", output)  # Netz → transient, Auth → environment
@@ -170,8 +179,7 @@ class Workspace:
         return notes
 
     def _is_ancestor(self, rev: str, of: str) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "merge-base", "--is-ancestor", rev, of], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 0
+        return self._run_git("merge-base", "--is-ancestor", rev, of).returncode == 0
 
     def changed_paths(self) -> list[str]:
         """Paths changed + untracked by the session (repo-relative, without ignored).
@@ -233,8 +241,7 @@ class Workspace:
         return self.git("rev-parse", "--short", "HEAD").strip()
 
     def _staged(self) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "diff", "--cached", "--quiet"], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 1
+        return self._run_git("diff", "--cached", "--quiet").returncode == 1
 
     def push(self, repo: str, token: str) -> None:
         """HEAD → `fabrikant/relay/<N>` as builder app; any other branch is refused.
@@ -404,8 +411,7 @@ class Workspace:
         return self._in_tree("HEAD", rel)
 
     def _in_tree(self, rev: str, rel: str) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", f"{rev}:{rel}"], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 0
+        return self._run_git("cat-file", "-e", f"{rev}:{rel}").returncode == 0
 
     def publish_audit(self) -> str | None:
         """Copy the report + blind evidence (:func:`copy_evidence`) from `.fabrikant-session/audit/` into the relay directory."""

@@ -25,7 +25,8 @@ from .. import config, netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..failures import GitError, failed
-from ..gitauth import git_env, remote_env
+from ..gitauth import remote_env
+from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -45,9 +46,8 @@ _CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dan
 def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(base), *args]
     if args and args[0] in _NET_SUBCOMMANDS:
-        # git_env: a tracked core.hooksPath an agent edited must not run with fabrikant's rights.
-        return netretry.run_git(cmd, timeout=300, env=git_env(remote_env(base)))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=git_env(env))
+        return netretry.run_git(cmd, timeout=300, env=hardened_git_env(remote_env(base)))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=hardened_git_env(env))
 
 
 def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> GitError:
@@ -75,8 +75,7 @@ def _ref_exists(base: Path, ref: str) -> bool:
 
 def _nothing_staged(base: Path) -> bool:
     """True if the index has nothing to commit (exit code, locale-independent)."""
-    p = subprocess.run(["git", "-C", str(base), "diff", "--cached", "--quiet"], capture_output=True, timeout=300)
-    return p.returncode == 0
+    return _run_git(base, ("diff", "--cached", "--quiet")).returncode == 0
 
 
 def _unstaged_paths(ctx: dict, base: Path) -> list[str]:

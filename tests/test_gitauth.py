@@ -76,33 +76,6 @@ def test_with_http_headers_appends_to_existing_config():
     assert env["GIT_CONFIG_KEY_0"] == "a.b"
 
 
-def test_git_env_points_hooks_at_dev_null(monkeypatch):
-    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
-    env = gitauth.git_env()
-    assert env["GIT_CONFIG_COUNT"] == "1"
-    assert env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
-    assert env["GIT_CONFIG_VALUE_0"] == "/dev/null"
-
-
-def test_git_env_preserves_existing_config_entries(monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "fabrikant")
-    env = gitauth.git_env()
-    assert env["GIT_CONFIG_COUNT"] == "2"
-    assert env["GIT_CONFIG_KEY_0"] == "user.name"  # untouched
-    assert env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
-    assert env["GIT_CONFIG_VALUE_1"] == "/dev/null"
-
-
-def test_git_env_builds_on_a_given_base():
-    env = gitauth.git_env({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"})
-    assert env["GIT_CONFIG_COUNT"] == "2"
-    assert env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
-    assert env["GIT_CONFIG_VALUE_1"] == "/dev/null"
-    assert env["GIT_CONFIG_KEY_0"] == "a.b"
-
-
 def _repo(tmp_path, remote: str):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", remote], check=True)

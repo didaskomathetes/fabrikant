@@ -110,7 +110,7 @@ def test_step_git_branch_and_commit(tmp_path):
 
 
 def test_step_git_commit_does_not_run_tracked_hooks(tmp_path):
-    """A tracked ``core.hooksPath`` an agent edited must not run on fabrikant's commit (GHSA-6mrw d)."""
+    """A hook in a ``core.hooksPath`` inside the worktree, which an agent can edit, must not run on the commit."""
     repo = _make_repo(tmp_path)
     hooks = repo / "hooks"
     hooks.mkdir()

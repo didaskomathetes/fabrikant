@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .failures import failed
-from .gitauth import git_env
+from .gitenv import hardened_git_env
 from .gitops import run_worktree_path
 from .i18n import t
 from .runmodel import FailureKind
@@ -42,11 +42,11 @@ class _GitFailed(Exception):
 
 def _git(top: Path, *args: str, index: Path | None = None) -> str:
     """Output of a git command in ``top``; ``index`` replaces the worktree's index file."""
-    env = git_env({**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
+    env = hardened_git_env({**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     p = subprocess.run(
-        ["git", "-c", "core.fsmonitor=false", *args],
+        ["git", *args],
         cwd=top,
         env=env,
         capture_output=True,

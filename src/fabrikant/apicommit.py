@@ -44,7 +44,8 @@ from pathlib import Path
 
 from . import config, gitops, netretry
 from .failures import GitError, classify_exception, exit_code
-from .gitauth import git_env, remote_env
+from .gitauth import remote_env
+from .gitenv import hardened_git_env
 from .hosting import GITHUB_HOST, HostingNotSupported, current_spec, repo_host
 from .hosting.select import HOSTING_KEY
 from .i18n import t
@@ -108,9 +109,8 @@ def repo_from_remote(url: str) -> str:
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     cmd = ["git", "-C", str(root), *args]
     if args and args[0] == "push":  # network access: retry transient errors
-        # git_env: a tracked core.hooksPath an agent edited must not run with fabrikant's rights.
-        return netretry.run_git(cmd, timeout=GIT_TIMEOUT_S, text=False, env=git_env(remote_env(root)))
-    return subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S, env=git_env())
+        return netretry.run_git(cmd, timeout=GIT_TIMEOUT_S, text=False, env=hardened_git_env(remote_env(root)))
+    return subprocess.run(cmd, capture_output=True, timeout=GIT_TIMEOUT_S, env=hardened_git_env())
 
 
 def _git(root: Path, *args: str) -> str:

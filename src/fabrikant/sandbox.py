@@ -63,6 +63,7 @@ from typing import TYPE_CHECKING
 
 from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
+from .gitenv import hardened_git_env
 from .i18n import t
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -322,18 +323,25 @@ def container_name(session_id: str) -> str:
     return (_CONTAINER_PREFIX + _SLUG_RE.sub("-", session_id))[:63]
 
 
-def _git(
+def _run_git(
     workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    """git in the host worktree; error → SandboxError with stderr."""
-    p = subprocess.run(
+    """git in the host worktree, unchecked; repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+    return subprocess.run(
         ["git", *_GIT_QUIET_CONFIG, *args],
         cwd=workdir,
-        env={**os.environ, **(env or {})},
+        env=hardened_git_env({**os.environ, **(env or {})}),
         input=stdin,
         capture_output=True,
         check=False,
     )
+
+
+def _git(
+    workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """git in the host worktree; error → SandboxError with stderr."""
+    p = _run_git(workdir, *args, env=env, stdin=stdin)
     if p.returncode != 0:
         err = p.stderr.decode(errors="replace").strip()
         raise SandboxError(f"git {args[0]} fehlgeschlagen (exit {p.returncode}): {err}")
@@ -531,9 +539,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
 def discard_exchange(ex: Exchange, workdir: str) -> None:
     """Remove refs and temporary directory (best effort, idempotent)."""
     for ref in (ex.ref, ex.result_ref):
-        subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "update-ref", "-d", ref], cwd=workdir, capture_output=True, check=False
-        )
+        _run_git(workdir, "update-ref", "-d", ref)
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
@@ -702,22 +708,10 @@ def sweep_stale_containers() -> int:
 def default_branch_refs(workdir: str) -> tuple[str, ...]:
     """The worktree's remote default branch as a ref (`origin/HEAD`, else `origin/main|master`) — the
     usual diff base of lint/test scripts (`--base origin/main`). Empty when there is none."""
-    head = subprocess.run(
-        ["git", *_GIT_QUIET_CONFIG, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD"],
-        cwd=workdir,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    head = _run_git(workdir, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD").stdout.decode().strip()
     candidates = (head, f"{_REMOTE_REFS}origin/main", f"{_REMOTE_REFS}origin/master")
     for ref in filter(None, candidates):
-        verified = subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
-            cwd=workdir,
-            capture_output=True,
-            check=False,
-        )
-        if verified.returncode == 0:
+        if _run_git(workdir, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0:
             return (ref,)
     return ()
 
