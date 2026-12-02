@@ -74,6 +74,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time, and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
 - **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
   review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
   must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt

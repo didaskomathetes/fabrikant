@@ -19,6 +19,7 @@ Claude Code import, no model-catalog download, no auto-update, no sharing.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -45,6 +46,7 @@ DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {"edit": {"*": "allow"}, "bash"
 # bypasses the restriction through the shell.
 BUILTIN_PERMISSIONS: tuple[str, ...] = ("edit", "bash", "read", "webfetch")
 _FAILURE_TEXT_MAX = 300
+TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 WILDCARD, DENY = "*", "deny"
 
 
@@ -188,6 +190,41 @@ def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str]:
     return "\n".join(texts).strip(), tokens.as_poll(), cost, tools, error
 
 
+def _cap(value: object) -> object:
+    """Cap long string values of a tool argument (the trace is for orientation, not for payloads)."""
+    if isinstance(value, str) and len(value) > TOOL_ARG_MAX:
+        return value[:TOOL_ARG_MAX] + "…"
+    return value
+
+
+def parse_tool_calls(out: str) -> list[dict]:
+    """Tool parts of the JSONL → `{tool, status, input, output_chars, ts}` per call, in order.
+
+    Parallel to the `tools` list of :func:`parse_events` (same length, same order); the arguments
+    are capped. `ts` is the call's start time (ISO, UTC) if opencode reports one."""
+    calls: list[dict] = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        part = event.get("part") if isinstance(event, dict) else None
+        if not isinstance(part, dict) or part.get("type") != "tool" or not part.get("tool"):
+            continue
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        args = state.get("input") if isinstance(state.get("input"), dict) else {}
+        call: dict = {"tool": str(part["tool"]), "input": {str(k): _cap(v) for k, v in args.items()}}
+        if state.get("status"):
+            call["status"] = str(state["status"])
+        if isinstance(state.get("output"), str):
+            call["output_chars"] = len(state["output"])
+        start = (state.get("time") or {}).get("start") if isinstance(state.get("time"), dict) else None
+        if isinstance(start, (int, float)):
+            call["ts"] = datetime.fromtimestamp(start / 1000, tz=UTC).isoformat(timespec="seconds")
+        calls.append(call)
+    return calls
+
+
 class OpenCodeCliBackend(OneShotCliBackend):
     """Agent adapter: `opencode run --standalone` as a one-shot in the sandbox container."""
 
@@ -227,7 +264,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         text, tokens, cost, tools, error = parse_events(out)
-        base = {"tokens": tokens, "cost": cost, "tools": tools}
+        base = {"tokens": tokens, "cost": cost, "tools": tools, "tool_calls": parse_tool_calls(out)}
         if returncode == 0 and not error:
             return {**base, "status": "done", "text": text}
         reason = error or err.strip() or text or f"opencode: Exit {returncode}"
