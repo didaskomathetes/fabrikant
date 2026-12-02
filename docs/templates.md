@@ -68,6 +68,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 |---|---|---|
 | `repo` | **required** | owner/name — issues, PR, review, merge |
 | `prompt_file` | **required** | builder prompt (relative to the spec, falls back to FABRIKANT_HOME) |
+| `autofix_cmd` | `"true"` | command that fixes what a linter or generator can fix, run before the lint step and every fix push; "true" = no-op |
 | `lint_cmd` | **required** | lint command; also run before every fix push |
 | `test_cmd` | **required** | test command; also run before every fix push |
 | `builder_model` | **required** | builder model = configuration (ADR 0022) |
@@ -144,6 +145,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 |---|---|---|
 | `repo` | **required** | owner/name — issue, PR, review, merge |
 | `prompt_file` | **required** | fix prompt (relative to the spec, fallback FABRIKANT_HOME) |
+| `autofix_cmd` | `"true"` | command that fixes what a linter or generator can fix, run before the lint step and every fix push; "true" = no-op |
 | `lint_cmd` | **required** | lint command; also run before every fix push |
 | `test_cmd` | **required** | test command; also run before every fix push |
 | `builder_model` | **required** | model choice is configuration (ADR 0022) |
@@ -213,6 +215,7 @@ loops:
     with:
       repo: owner/myapi
       prompt_file: prompts/hotfix.prompt.md
+      autofix_cmd: ruff check --fix . && ruff format .   # optional, runs before lint
       lint_cmd: ruff check .
       test_cmd: pytest -q
       builder_model: llama/my-model

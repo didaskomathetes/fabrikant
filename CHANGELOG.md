@@ -6,6 +6,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
+
 ### Fixed
 
 - Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
