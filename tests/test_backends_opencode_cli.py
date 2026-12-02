@@ -224,3 +224,50 @@ def test_parse_tool_calls_keeps_arguments_capped():
     assert calls[0]["status"] == "completed" and calls[0]["output_chars"] == 3
     assert calls[0]["ts"] == "1970-01-01T00:00:00+00:00"
     assert calls[1] == {"tool": "read", "input": {}}
+
+
+def test_parse_tool_calls_skips_malformed_and_odd_input():
+    """Garbage lines, non-dict events/parts and nameless tools are skipped; odd field types are dropped."""
+    out = "\n".join(
+        [
+            "not json",
+            "",
+            json.dumps([1, 2]),
+            json.dumps("str"),
+            json.dumps({"type": "tool_use", "part": "oops"}),
+            _event("tool_use", type="tool"),  # no tool name
+            _event("tool_use", type="tool", tool="a", state="running"),
+            _event("tool_use", type="tool", tool="b", state={"input": ["x"], "time": 5, "output": 7}),
+            _event("tool_use", type="tool", tool="c", state={"time": {"start": "soon"}, "output": ""}),
+            _event("tool_use", type="tool", tool="d", state={"input": {"n": 3, "l": [1]}, "status": "error"}),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert calls == [
+        {"tool": "a", "input": {}},
+        {"tool": "b", "input": {}},
+        {"tool": "c", "input": {}, "output_chars": 0},
+        {"tool": "d", "input": {"n": 3, "l": [1]}, "status": "error"},
+    ]
+    assert [c["tool"] for c in calls] == parse_events(out)[3]
+
+
+def test_parse_tool_calls_preserves_order_and_matches_parse_events():
+    out = "\n".join(_event("tool_use", type="tool", tool=name) for name in ("b", "a", "b", "c"))
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == ["b", "a", "b", "c"]
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == parse_events(out)[3]
+    assert opencode_cli.parse_tool_calls("") == []
+
+
+def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    be = OpenCodeCliBackend(model="lan/qwen")
+    tool = _event("tool_use", type="tool", tool="bash", state={"input": {"command": "ls"}, "status": "completed"})
+    expected = [{"tool": "bash", "input": {"command": "ls"}, "status": "completed"}]
+    done = be._parse(tool + "\n" + _event("text", type="text", text="ok"), "", 0)
+    assert done["status"] == "done" and done["tools"] == ["bash"] and done["tool_calls"] == expected
+    crashed = be._parse(tool, "boom", 1)
+    assert crashed["status"] == "failed" and crashed["tool_calls"] == expected
+    err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
+    errored = be._parse(err, "", 0)
+    assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected

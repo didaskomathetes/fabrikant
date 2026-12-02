@@ -462,3 +462,34 @@ def test_agent_trace_records_tool_arguments(fresh_db, projects_dir, tmp_path, mo
     assert rec["status"] == "pass"
     tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
     assert tools == [{"tool": "bash", "input": {"command": "ls -la"}, "status": "completed"}]
+
+
+class _FlakyDetailedOpenCode(_FakeOpenCode):
+    """Backend with `tool_calls` but no transcript: the first poll still running, then done."""
+
+    def __init__(self, endpoint, model, stale_after=900):
+        super().__init__(endpoint, model, stale_after)
+        one = {"tool": "read", "input": {"filePath": "a"}}
+        two = {"tool": "bash", "input": {"command": "ls"}}
+        running = {"status": "running", "text": "", "tools": ["read"], "tool_calls": [one], "tokens": {}, "cost": 0.0}
+        done = {"status": "done", "text": "ok", "tools": ["read", "bash"], "tool_calls": [one, two]}
+        self._seq = iter([running, {**done, "tokens": {}, "cost": 0.0}])
+
+
+def test_agent_trace_tool_calls_not_duplicated_across_polls(fresh_db, projects_dir, tmp_path, monkeypatch):
+    import fabrikant.steps.agent as agent_mod
+    from fabrikant.backends import registry
+
+    monkeypatch.setitem(registry.ADAPTERS, "opencode", _FlakyDetailedOpenCode)
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        "agentproj5",
+        "- name: agent-step\n  type: agent\n  backend: opencode\n"
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Mach was\n",
+    )
+    rec = run_loop("agentproj5", "s", trigger="test")
+    assert rec["status"] == "pass"
+    tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
+    assert tools == [{"tool": "read", "input": {"filePath": "a"}}, {"tool": "bash", "input": {"command": "ls"}}]
