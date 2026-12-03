@@ -360,12 +360,25 @@ class Scheduler(threading.Thread):
         self._start_gates: dict[str, list[tuple[threading.Event, float]]] = {}
 
     def run(self):
+        self._log_paused_loops()  # once at start, so a skipped loop is not a mystery (ADR 0019)
         while True:
             try:
                 self.tick()
             except Exception:
                 traceback.print_exc()
             time.sleep(2)
+
+    def _log_paused_loops(self) -> None:
+        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019)."""
+        for name, spec in load_projects().items():
+            if spec.get("_error"):
+                continue
+            for lname in spec.get("loops", {}):
+                if not pause.trigger_blocked(name, lname):
+                    continue
+                det = pause.effective_state_detail(name, lname)
+                until = f" (until {det['until']})" if det.get("until") else ""
+                print(_t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until))
 
     def tick(self):
         self._tick_n += 1

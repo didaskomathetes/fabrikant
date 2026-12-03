@@ -129,6 +129,64 @@ def test_broken_state_file_is_empty(proj):
     assert pause._load() == {}
 
 
+def test_effective_state_detail(proj):
+    assert pause.effective_state_detail("p") == {"state": "active", "until": None}
+    until = _future()
+    pause.set_state("p", "l", "paused", until=until, actor="t")
+    assert pause.effective_state_detail("p", "l") == {"state": "paused", "until": until}
+    pause.set_state("p", None, "paused", actor="t")  # Projekt schlägt Loop
+    det = pause.effective_state_detail("p", "l")
+    assert det["state"] == "paused" and det["until"] is None
+
+
+def _write_q(projects_dir, tmp_path):
+    root = tmp_path / "qroot"
+    root.mkdir()
+    (projects_dir / "q.fabrikant.yaml").write_text(
+        f'name: q\nroot: {root}\nloops:\n  m:\n    triggers: []\n    steps:\n      - {{"type": "shell", "cmd": "true"}}\n'
+    )
+
+
+def test_list_shows_paused_project_and_loop(proj, projects_dir, tmp_path, capsys):
+    _write_q(projects_dir, tmp_path)
+    until = _future()
+    pause.set_state("q", None, "paused", actor="t")
+    pause.set_state("p", "l", "paused", until=until, actor="t")
+    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    cli.main(["list"])
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("● q") and "⏸ paused" in line for line in lines)  # pausiertes Projekt
+    assert any("⏸ paused (until " + until + ")" in line for line in lines)  # pausierte Loop mit Wiederaufnahme
+
+
+def test_list_json_carries_state(proj, projects_dir, tmp_path, capsys):
+    _write_q(projects_dir, tmp_path)
+    until = _future()
+    pause.set_state("q", None, "paused", actor="t")
+    pause.set_state("p", "l", "paused", until=until, actor="t")
+    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    cli.main(["list", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    by_name = {p["name"]: p for p in data["projects"]}
+    assert by_name["q"]["state"] == "paused"
+    assert by_name["q"]["loops"][0]["state"] == "paused"  # vom Projekt geerbt
+    assert by_name["p"]["state"] == "active"
+    loop = by_name["p"]["loops"][0]
+    assert loop["state"] == "paused" and loop["until"] == until
+
+
+def test_scheduler_start_logs_paused_loop(proj, capsys):
+    pause.set_state("p", "l", "paused", until=_future(), actor="t")
+    capsys.readouterr()  # Audit-Zeilen
+    Scheduler()._log_paused_loops()
+    out = capsys.readouterr().out
+    assert "p/l" in out and "paused" in out  # sprachenunabhängig (FABRIKANT_LANG)
+    pause.set_state("p", "l", "active", actor="t")
+    capsys.readouterr()
+    Scheduler()._log_paused_loops()
+    assert capsys.readouterr().out == ""  # aktive Loops werden nicht geloggt
+
+
 def test_scheduler_skips_paused(proj, monkeypatch):
     fired = []
     monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
