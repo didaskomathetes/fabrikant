@@ -13,8 +13,15 @@ from . import auth, config, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
-from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run, supports_resume
+from .engine import (
+    execute_run,
+    reject_run,
+    spawn_priority_worker,
+    start_priority_run,
+    supports_resume,
+)
 from .i18n import t
+from .launcher.request import RunRequest
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import _validate_spec, load_projects, load_spec, spec_path
@@ -163,7 +170,19 @@ def _start_resume_worker(project: str, run: dict) -> bool:
                 return
             current = get_run(run_id, project)
             if current and current["status"] == "needs_approval":
-                run_loop(project, run["loop"], trigger="approve", resume_id=run_id, held_scope=held.scope)
+                # The substrate executes the resume: in-process run_loop, or a new job whose
+                # input carries the parked run's worktree bundle (ADR 0073 §6, #302).
+                execute_run(
+                    RunRequest(
+                        project,
+                        run["loop"],
+                        trigger="approve",
+                        resume_id=run_id,
+                        run_id=run_id,
+                        resume_bundle=True,
+                        held_scope=held.scope,
+                    )
+                )
         except Exception as e:
             print(f"[fabrikant] Resume {run_id} fehlgeschlagen: {e}")
         finally:

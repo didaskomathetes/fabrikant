@@ -66,6 +66,10 @@ class FakeCluster:
         if name in self.jobs:
             raise AlreadyExists(name)
         base = self.root / name
+        # A real pod gets a fresh emptyDir volume per Job — the fake reuses the directory of
+        # a deleted Job with the same name (e.g. a resume of the same run): clear it first.
+        if base.exists():
+            shutil.rmtree(base)
         (base / "home").mkdir(parents=True)
         (base / "io").mkdir()
         container = manifest["spec"]["template"]["spec"]["containers"][0]

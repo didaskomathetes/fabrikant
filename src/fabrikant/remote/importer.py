@@ -40,6 +40,11 @@ _RESULT_FIELDS = (
     "scratch_cleanup_error",
     "state_merge_error",
     "worktree_cleanup_error",
+    # A parked run (ADR 0073 §6): the pod's human_gate delivers the pause state.
+    "waiting_step",
+    "approval",
+    # A resumed run (ADR 0073 §6): the pod's record carries the resume marker.
+    "resumed",
 )
 _FINAL_STATUSES = (RunStatus.PASS.value, RunStatus.FAIL.value, RunStatus.ERROR.value)
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
@@ -62,6 +67,12 @@ class RunImporter:
         self._status = ""
         self._files: set[str] = set()
         self._bytes = 0
+        # Resume dispatch (ADR 0073 §6): the stored record is `needs_approval` and the pod's
+        # first record part flips it to `running` — a compare-and-set, so a concurrent
+        # reject wins and exactly one resume starts.
+        self._expect = (
+            RunStatus.RUNNING if not (request.resume_id and request.resume_bundle) else RunStatus.NEEDS_APPROVAL
+        )
         self._log = sessionlog.SessionLog(request.run_id, request.project, request.loop, request.trigger, spec_hash)
 
     @property
@@ -72,7 +83,9 @@ class RunImporter:
         """The server's record of the run: kept if it is already running, otherwise created."""
         r = self.request
         stored = STORE.get_record(r.run_id, r.project)
-        if stored and stored.get("status") == RunStatus.RUNNING:
+        if stored and (stored.get("status") == RunStatus.RUNNING or self._expect is RunStatus.NEEDS_APPROVAL):
+            # Running: an import that continues. needs_approval (resume dispatch, ADR 0073 §6):
+            # the pod flips it to running with its first record part.
             self.record = stored
         elif stored and stored.get("status") != RunStatus.QUEUED:
             self.record, self.ended = stored, True
@@ -138,8 +151,9 @@ class RunImporter:
         return merged
 
     def _store(self, record: dict) -> None:
+        expect, self._expect = self._expect, None  # only the first write is a compare-and-set
         try:
-            STORE.write(self.request.project, self.request.run_id, record, expect=RunStatus.RUNNING)
+            STORE.write(self.request.project, self.request.run_id, record, expect=expect)
         except PreconditionError:  # ended from outside (stale reaper): that record applies
             self.ended = self.ended_externally = True
             self.record = STORE.get_record(self.request.run_id, self.request.project) or self.record
@@ -194,10 +208,22 @@ class RunImporter:
         if error:
             return self.fail(error, FailureKind.ENVIRONMENT)
         if self._status == RunStatus.NEEDS_APPROVAL:
-            return self.fail(t("remote.support.approval"), FailureKind.ENVIRONMENT)
+            return self._park()
         if self._status not in _FINAL_STATUSES:
             return self.fail(t("remote.importer.no_final_status"), FailureKind.UNKNOWN)
         return self._end(self._merged(self._status))
+
+    def _park(self) -> dict:
+        """The pod's human_gate parked the run (ADR 0073 §6): store it as `needs_approval`.
+
+        Not a final status: no `finished`, the session log stays open for the resume job.
+        The pause state (``waiting_step``, ``approval``, the ``human_gate_passed`` var) comes
+        from the pod's record."""
+        record = self._merged(RunStatus.NEEDS_APPROVAL.value)
+        self._store(record)
+        self._log.set_status(RunStatus.NEEDS_APPROVAL.value)
+        self.ended = True
+        return self.record
 
     def fail(self, error: str, kind: FailureKind) -> dict:
         """End the run as ``error`` with what has been imported so far."""
