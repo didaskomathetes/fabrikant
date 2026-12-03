@@ -111,7 +111,7 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[Ch
           - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
         github_issue: true                         # open an issue on run_failed/run_exhausted
         issue_labels: [fabrikant]
-      notify_events: [run_failed, run_exhausted]   # default; also [run_failed, run_passed]
+      notify_events: [run_failed, run_exhausted, trigger_degraded]  # default; also [run_failed, run_passed]
     """
     cfg = spec.get("notify") or {}
     if not cfg:

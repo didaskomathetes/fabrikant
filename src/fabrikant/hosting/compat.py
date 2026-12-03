@@ -19,9 +19,6 @@ from .base import BaseProvider, HostingNotSupported, HostingRefused, Issue, Prov
 
 _log = logging.getLogger(__name__)
 
-_warned: set[type] = set()
-_warned_lock = threading.Lock()
-
 
 def _with_auth_translation(method: Any) -> Any:
     """Wrap a plugin adapter's port call: a rejected credential (401/403) becomes the

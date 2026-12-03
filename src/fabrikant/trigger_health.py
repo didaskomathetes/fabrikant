@@ -61,11 +61,12 @@ def auth_status(error: BaseException | None) -> int | None:
     Hosting adapters (including the compatibility adapter for plugin providers)
     translate a 401/403 into :class:`HostingRefused` (ADR 0076), so the normalized
     port error is the only accepted form: this module never reads a raw HTTP error.
+    Only the top-level exception is classified — walking ``__cause__``/``__context__``
+    would misclassify a non-auth error that merely carries a :class:`HostingRefused`
+    in its context.
     """
-    while error is not None:
-        if isinstance(error, HostingRefused):
-            return error.status if error.status in AUTH_HTTP_STATUSES else None
-        error = error.__cause__ or error.__context__
+    if isinstance(error, HostingRefused):
+        return error.status if error.status in AUTH_HTTP_STATUSES else None
     return None
 
 
@@ -85,12 +86,16 @@ def _prune(data: dict[str, dict]) -> dict[str, dict]:
     not updated anymore and would otherwise stay degraded forever; the TTL also bounds
     the repo-alert memory. A project's removal ends its alerts after the TTL."""
     cutoff = (datetime.now(UTC) - ALERT_TTL).isoformat(timespec="seconds")
-    return {
-        k: v
-        for k, v in data.items()
-        if (k == REPO_ALERTS_KEY and isinstance(v, dict) and all(t > cutoff for t in v.values() if isinstance(t, str)))
-        or (k != REPO_ALERTS_KEY and str(v.get("since", "")) > cutoff)
-    }
+    out: dict[str, dict] = {}
+    for k, v in data.items():
+        if k == REPO_ALERTS_KEY:
+            # Per-repo TTL: drop only the stale repo-alerts, keep the fresh ones (a project's
+            # removal ends its alerts after the TTL, not the whole repo-alert memory).
+            if isinstance(v, dict):
+                out[k] = {repo: t for repo, t in v.items() if isinstance(t, str) and t > cutoff}
+        elif str(v.get("since", "")) > cutoff:
+            out[k] = v
+    return out
 
 
 def _save(data: dict[str, dict]) -> None:
@@ -197,6 +202,14 @@ def entries(project: str | None = None) -> list[DegradedTrigger]:
         if project is None or entry.project == project:
             out.append(entry)
     return sorted(out, key=lambda e: (e.project, e.loop, e.trigger))
+
+
+def entries_by_project() -> dict[str, list[DegradedTrigger]]:
+    """Current outages grouped by project (one read of the state, not one per project)."""
+    grouped: dict[str, list[DegradedTrigger]] = {}
+    for entry in entries():
+        grouped.setdefault(entry.project, []).append(entry)
+    return grouped
 
 
 def is_degraded(project: str) -> bool:

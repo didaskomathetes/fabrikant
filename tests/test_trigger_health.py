@@ -69,6 +69,19 @@ def test_auth_status_ignores_raw_http_errors():
     assert trigger_health.auth_status(raw) is None
 
 
+def test_auth_status_ignores_a_hosting_refused_in_the_context():
+    """Only the top-level exception is classified: a non-auth error that merely carries a
+    HostingRefused in its ``__context__`` is not a credential rejection (ADR 0077 decision 4)."""
+    try:
+        try:
+            raise _auth_error(401)
+        except HostingRefused as refused:
+            raise ValueError("cleanup failed") from refused
+    except ValueError as e:
+        assert isinstance(e.__context__, HostingRefused)  # the precondition (cause + context)
+        assert trigger_health.auth_status(e) is None
+
+
 def test_raw_http_401_from_a_plugin_provider_degrades(monkeypatch):
     """A plugin provider that leaks the raw HTTP error still degrades: the
     compatibility adapter translates a rejected credential into the port error
@@ -236,6 +249,49 @@ def test_stale_entries_are_pruned(monkeypatch, tmp_path):
     assert trigger_health.entries("p") == []  # pruned on load
     trigger_health.record_failure("p", "l", "on_issue", "o/r", 401)
     assert len(trigger_health.entries("p")) == 1  # the new outage alerted again
+
+
+def test_prune_keeps_fresh_repo_alerts_drops_only_stale(monkeypatch, tmp_path):
+    """A stale repo-alert is pruned per-repo; a fresh one survives, so an ongoing
+    outage on the fresh repo does not re-alert (ADR 0077: one alert per outage)."""
+    from datetime import UTC, datetime, timedelta
+
+    stale = (datetime.now(UTC) - timedelta(days=31)).isoformat(timespec="seconds")
+    fresh = (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({trigger_health.REPO_ALERTS_KEY: {"o/stale": stale, "o/fresh": fresh}}),
+        encoding="utf-8",
+    )
+    with trigger_health._lock:
+        alerts = trigger_health._load().get(trigger_health.REPO_ALERTS_KEY, {})
+    assert "o/fresh" in alerts and "o/stale" not in alerts  # per-repo prune, not all-or-nothing
+    # The fresh repo's alert memory is intact: a new outage there does NOT re-alert.
+    assert trigger_health.record_failure("p", "l1", "on_issue", "o/fresh", 401) is False
+    # The stale repo's memory is gone: a new outage there alerts again (distinct trigger key).
+    assert trigger_health.record_failure("p", "l2", "on_issue", "o/stale", 401) is True
+
+
+def test_record_failure_no_alert_when_trigger_entry_exists_but_repo_memory_absent(monkeypatch, tmp_path):
+    """A per-trigger entry without the repo-alert memory does not re-alert: the trigger is
+    already known degraded, and the alert is deduped per repo, not per trigger."""
+    from datetime import UTC, datetime, timedelta
+
+    now = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p", loop="l", trigger="on_issue", repo="o/r", status=401, since=now
+                ).to_dict()
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is False
 
 
 def test_list_entries_exposes_degraded_project(monkeypatch):

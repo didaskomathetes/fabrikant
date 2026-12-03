@@ -1147,9 +1147,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         pending_proposals: dict[str, list[spec_proposals.SpecProposal]] = {}
         for pr in spec_proposals.list_proposals(spec_proposals.ProposalStatus.PENDING):
             pending_proposals.setdefault(pr.project, []).append(pr)
-        degraded_by_project: dict[str, list[trigger_health.DegradedTrigger]] = {}
-        for outage in trigger_health.entries():  # one read, not one per project
-            degraded_by_project.setdefault(outage.project, []).append(outage)
+        degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
         for name, spec in load_projects().items():
             if spec.get("_error"):
                 projects.append({"name": name, "error": spec["_error"]})
