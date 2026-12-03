@@ -360,12 +360,39 @@ class Scheduler(threading.Thread):
         self._start_gates: dict[str, list[tuple[threading.Event, float]]] = {}
 
     def run(self):
+        self._log_paused_loops()  # once at start, so a skipped loop is not a mystery (ADR 0019)
         while True:
             try:
                 self.tick()
             except Exception:
                 traceback.print_exc()
             time.sleep(2)
+
+    def _log_paused_loops(self) -> None:
+        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019).
+
+        Best effort: a failure anywhere in the scan (spec loading, malformed state or a
+        broken spec entry) is reported, not raised, so the scheduler thread survives and
+        subsequent ticks keep running."""
+        try:
+            self._scan_paused_loops()
+        except Exception as e:
+            print(_t("scheduler.loop_trigger_scan_failed", e=e))
+
+    def _scan_paused_loops(self) -> None:
+        """Logs paused/disabled loops; a per-loop state error does not stop the scan."""
+        for name, spec in load_projects().items():
+            if spec.get("_error"):
+                continue
+            for lname in spec.get("loops") or {}:
+                try:
+                    if not pause.trigger_blocked(name, lname):
+                        continue
+                    det = pause.effective_state_detail(name, lname)
+                    until = f" (until {det['until']})" if det.get("until") else ""
+                    print(_t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until))
+                except Exception as e:
+                    print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     def tick(self):
         self._tick_n += 1

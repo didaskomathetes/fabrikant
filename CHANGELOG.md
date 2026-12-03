@@ -12,6 +12,7 @@ All notable changes to fabrikant are documented here. The format follows
   commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
   value tables of the chart READMEs are gone.
 - `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
+- `list`: paused/disabled projects and loops are marked (`⏸`, with the resume time of `pause --until`), and `list --json` carries the run state of each project and loop. The trigger poller logs once at server start which loops are paused/disabled and therefore skipped.
 
 ### Fixed
 

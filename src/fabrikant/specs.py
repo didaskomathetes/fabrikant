@@ -383,7 +383,8 @@ def _validate_retry_block(raw: object, where: str) -> list[str]:
     return errs
 
 
-_printed_retry_warnings: set[str] = set()
+log = logging.getLogger(__name__)
+_logged_retry_warnings: set[str] = set()
 
 
 def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
@@ -392,17 +393,18 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     Check the effective policy (loop ``retry`` replaces the project block) against the
     cron interval: backoff value ≥ interval → error; the whole chain
     longer than the interval → warning (no spec error). Specs are reloaded on
-    every scheduler tick and request — each warning is therefore printed only
-    once per process."""
+    every scheduler tick and request — each warning is therefore logged only
+    once per process. Logged (stderr), not printed: stdout carries the
+    protocol of ``fabrikant list --json`` and ``fabrikant mcp``."""
     from .retry_chains import policy_for, validate_retry_cron
 
     policy = policy_for(spec, lname)
     errs, warns = validate_retry_cron(spec, lname, ldef, policy)
     for w in warns:
         msg = f"{spec.get('name', '?')}: {w}"
-        if msg not in _printed_retry_warnings:
-            _printed_retry_warnings.add(msg)
-            print(f"[fabrikant] {msg}")
+        if msg not in _logged_retry_warnings:
+            _logged_retry_warnings.add(msg)
+            log.warning("[fabrikant] %s", msg)
     return errs
 
 
@@ -410,7 +412,6 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
 IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
-log = logging.getLogger(__name__)
 _logged_identity_warnings: set[str] = set()
 
 
