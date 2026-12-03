@@ -33,6 +33,8 @@ class _FakeExecution:
 
 
 class _FakeRuntime:
+    """Structurally satisfies the ``SandboxRuntime`` protocol (only ``start`` is exercised here)."""
+
     name = "fake"
     isolated = True
 
@@ -41,6 +43,18 @@ class _FakeRuntime:
 
     def start(self, request: ExecutionRequest) -> Any:
         return _FakeExecution(self._finish_result)
+
+    def stop(self, session_id: str) -> None:  # pragma: no cover - not exercised here
+        return None
+
+    def sweep(self) -> int:  # pragma: no cover - not exercised here
+        return 0
+
+    def diagnose(self) -> str | None:  # pragma: no cover - not exercised here
+        return None
+
+    def has_program(self, program: str) -> bool | None:  # pragma: no cover - not exercised here
+        return None
 
 
 def _completed(returncode: int, stderr: str = "", stdout: str = "") -> subprocess.CompletedProcess[str]:
