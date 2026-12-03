@@ -104,7 +104,7 @@ class OpenCodeConfig:
         """`<connection>/<model>` → config. If the model is missing, the connection's model applies.
         Raises :class:`connections.InvalidConnection` for an unknown/unsuitable connection."""
         name, _, model = model_ref.strip().partition("/")
-        conn = connections.get_connection(name, connections.ConnectionKind.LLM)
+        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
         if conn is None:
             raise connections.InvalidConnection(
                 f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>. "

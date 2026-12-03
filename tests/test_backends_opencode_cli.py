@@ -133,6 +133,20 @@ def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monk
     assert "FABRIKANT_LLM_PROVIDERS" in message and "FABRIKANT_LLM_<NAME>_URL" in message
 
 
+def test_unknown_connection_without_a_reachable_state_db_explains_the_cause(monkeypatch):
+    """Also when the state DB cannot even be opened, the lookup reports an unknown connection
+    with the worker hint instead of a database traceback."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
 def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     """Endpoint-Host ohne Egress-Allowlist-Eintrag → fail-closed mit Hinweis (ADR 0051)."""
     monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # nur Basis-Allowlist (github.com, …)

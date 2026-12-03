@@ -297,6 +297,21 @@ def default_connection(kind: ConnectionKind, *, with_secret: bool = True) -> Con
     return next((c for c in db_connections(kind, with_secret=with_secret) if c.is_default), None)
 
 
+def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Lookup for dispatch: an unreadable state DB counts as "not found" (``None``).
+
+    A Kubernetes worker pod has no server state DB (or an empty one), so a UI connection is
+    unknown there and the caller falls back to env/step fields or reports the reason. A raw
+    database error would hide that cause. ``name=None`` selects the default connection."""
+    try:
+        if name is None:
+            return default_connection(kind, with_secret=with_secret)
+        return get_connection(name, kind, with_secret=with_secret)
+    except Exception:
+        log.warning(_t("connections.state_db_unreadable"), exc_info=True)
+        return None
+
+
 def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:
     """Create/replace a connection (after validation). ``keep_secret``: keep the existing secret.
 
@@ -396,7 +411,7 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
         return step
     name = str(step.get("connection") or "").strip()
     if name:
-        conn = get_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None:
             raise InvalidConnection(
                 f"{_t('connections.agent_connection_unknown_2', name=name)} — "
@@ -407,7 +422,7 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
                 _t("connections.backend_does_not_match_connection", v1=step["backend"], name=name, v3=conn.driver)
             )
     else:
-        conn = default_connection(ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None or (step.get("backend") and step["backend"] != conn.driver):
             return step
     if conn.secret_unreadable:

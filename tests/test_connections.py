@@ -239,6 +239,22 @@ def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monk
     assert "worker" in message and "state database" in message and "FABRIKANT_AGENT" in message
 
 
+def test_worker_without_a_reachable_state_db_reports_the_cause_instead_of_a_db_error(monkeypatch):
+    """A worker whose state DB is missing/unreadable must not leak a database traceback:
+    the default falls back to env/step fields and an explicit name reports the cause."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    step = {"type": "agent", "prompt": "x"}
+    assert connections.apply_to_step(step) is step
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
 def test_apply_default_connection_only_when_backend_matches():
     connections.save_connection(_agent(is_default=True))
     assert connections.apply_to_step({"type": "agent"})["endpoint"] == "http://127.0.0.1:4096"
