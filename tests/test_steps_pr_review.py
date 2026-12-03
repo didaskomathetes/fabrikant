@@ -712,6 +712,69 @@ def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     assert calls["reviews"][0][1]["event"] == "COMMENT"
 
 
+def _gitlab_review_provider(monkeypatch, *, notes=None):
+    """A GitLab provider over a fake API: reviewer/user/author are the same account."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    state = {"posts": [], "notes": list(notes or [])}
+
+    def _request(self, method, path, payload=None, *, raw=False):
+        path_only = path.split("?", 1)[0]
+        if path_only.endswith("/user"):
+            return {"username": "author"}
+        if path_only.endswith("/merge_requests/7/notes"):
+            if method == "POST":
+                state["posts"].append((path_only, payload))
+                return {}
+            return state["notes"]
+        if path_only.endswith("/merge_requests/7"):
+            return {"iid": 7, "author": {"username": "author"}, "sha": "a" * 40}
+        state["posts"].append((path_only, payload))
+        return {}
+
+    monkeypatch.setattr(GitLabProvider, "_request", _request)
+    return GitLabProvider(), state
+
+
+def test_gitlab_own_mr_gets_a_note_not_an_approval(monkeypatch):
+    provider, state = _gitlab_review_provider(monkeypatch)
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "approved", "findings": [], "summary": "ok"},
+        "a" * 40,
+        "",
+        pr,
+    )
+    assert result == {"posted": True, "event": "COMMENT", "inline": 0}
+    assert [path.rsplit("/", 1)[-1] for path, _ in state["posts"]] == ["notes"]
+
+
+def test_gitlab_idempotency_skips_a_marked_note_for_the_same_sha(monkeypatch):
+    sha = "a" * 40
+    note = {
+        "body": f"<!-- fabrikant-review verdict=approved sha={sha} -->",
+        "author": {"username": "author"},
+    }
+    provider, state = _gitlab_review_provider(monkeypatch, notes=[note])
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "changes_requested", "findings": [], "summary": "problem"},
+        sha,
+        "",
+        pr,
+    )
+    assert result["posted"] is False and result["verdict"] == "approved"
+    assert state["posts"] == []
+
+
 def test_inline_comments_from_findings(monkeypatch, tmp_path):
     """Findings with path+line in the diff → inline comments; the rest goes into the summary."""
     calls = _patch(monkeypatch, [CHANGES])
