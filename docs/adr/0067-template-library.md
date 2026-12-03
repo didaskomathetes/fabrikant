@@ -1,11 +1,11 @@
 # ADR 0067: Template Library — Curated, Documented Loop Templates
 
-**Status:** Accepted (2026-11-24)
-**Relates to:** ADR 0047 (spec sources, vars & templates), `docs/roadmap.md` First win 3 (#133), `src/fabrikant/spec_expand.py`
+**Status:** Accepted (2026-11-24); references fixed 2026-12-02
+**Relates to:** ADR 0047 (spec sources, vars & templates), `docs/roadmap.md` First win 3, `src/fabrikant/spec_expand.py`
 
 ## Context
 
-The spec-as-standard story (First win 3, #131/#132/#133) needs an on-ramp: a new
+The spec-as-standard story (First win 3: spec JSON schema, MCP server, template library) needs an on-ramp: a new
 project (or a new user) should be able to start with a *known-good* loop shape
 instead of writing a spec from scratch. The ADR 0047 template mechanism
 (`use:`/`with:`) already exists and is used by fabrikant's own dogfooding specs, but

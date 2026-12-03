@@ -91,6 +91,14 @@ EX_SIGNAL_BASE=128
 # Unexpectedly failed command (set -e): otherwise exit 1 = "gate/tests red" (outcome) for a setup error.
 trap 'rc=$?; echo "[sonar-scan] FEHLER: unerwarteter Fehler (exit $rc, Zeile $LINENO)"; exit "$EX_CONFIG"' ERR
 
+# Platform: the userland differs between GNU/Linux and BSD/macOS (stat flags), and macOS ships bash 3.2,
+# where "${arr[@]}" of an empty array fails under `set -u` — so possibly empty arrays expand as
+# ${arr[@]+"${arr[@]}"} below.
+case "$(uname -s)" in
+  Darwin | *BSD) file_mtime() { stat -f %m "$1"; } ;;
+  *) file_mtime() { stat -c %Y "$1"; } ;;
+esac
+
 FABRIKANT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST_URL="${SONAR_HOST_URL:-http://127.0.0.1:9000}"
 ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
@@ -276,7 +284,7 @@ cd "$PROJECT_DIR"
 # PR mode (advisory): a fresh coverage report (younger than HEAD) is reused —
 # the expensive test run is skipped, the scan only runs for the report. `git log` only in
 # PR mode (condition): in foreign project dirs without a git repo it would otherwise fail.
-if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(stat -c %Y coverage.xml)" -ge "$(git log -1 --format=%ct)" ]; then
+if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(file_mtime coverage.xml)" -ge "$(git log -1 --format=%ct)" ]; then
   log "Nutze vorhandenen Coverage-Report (jünger als HEAD) — Tests übersprungen"
 else
   log "Tests + Coverage-Report ($TEST_CMD) …"
@@ -302,7 +310,7 @@ if [ -n "$COVERAGE_PATHS" ]; then
   COVERAGE_ARGS=("-Dsonar.python.coverage.reportPaths=$COVERAGE_PATHS")
   IFS=',' read -ra cov_patterns <<< "$COVERAGE_PATHS"
   cov_found=""
-  for pattern in "${cov_patterns[@]}"; do
+  for pattern in ${cov_patterns[@]+"${cov_patterns[@]}"}; do
     if compgen -G "$pattern" >/dev/null; then cov_found=1; fi
   done
   [ -n "$cov_found" ] || log "WARNUNG: kein Coverage-Report für '$COVERAGE_PATHS' in $PROJECT_DIR"
@@ -322,7 +330,7 @@ if [ -n "$LINT_CMD" ]; then
     if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
     exit "$EX_CONFIG"
   fi
-  for entry in "${LINT_REPORTS[@]}"; do
+  for entry in ${LINT_REPORTS[@]+"${LINT_REPORTS[@]}"}; do
     file="$LINT_DIR/${entry%%=*}"
     if [ -s "$file" ]; then LINT_ARGS+=("-D${entry#*=}=$file"); fi
   done
@@ -354,10 +362,12 @@ trap 'rm -f "$SCAN_LOG"' EXIT
 rc=0
 if [ -n "$CLI_PR" ]; then
   # PR mode: logs to stderr, stdout carries only the PR report (sonar-pr-report.py).
-  "${SCANNER_CMD[@]}" "${COVERAGE_ARGS[@]}" "${LINT_ARGS[@]}" "${EXTRA_SCANNER_ARGS[@]}" "${SCAN_ARGS[@]}" 2>&1 \
+  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+    ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" >&2 || rc=$?
 else
-  "${SCANNER_CMD[@]}" "${COVERAGE_ARGS[@]}" "${LINT_ARGS[@]}" "${EXTRA_SCANNER_ARGS[@]}" "${SCAN_ARGS[@]}" 2>&1 \
+  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+    ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" || rc=$?
 fi
 TASK_ID="$(grep -oE 'api/ce/task\?id=[a-f0-9-]+' "$SCAN_LOG" | tail -1 | cut -d= -f2 || true)"

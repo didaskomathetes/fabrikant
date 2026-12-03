@@ -83,6 +83,10 @@ def test_config_errors_exit_78_without_api_calls(tmp_path, env_file, args):
     ("user_login", "expected_filter"),
     [
         ("octocat", '.user.login == "octocat"'),  # PAT: nur eigene Kommentare, auch ohne Bot-Typ
+        # App login given as `<name>`, `<name>[bot]` or `app/<name>`: REST reports `<name>[bot]`.
+        ("fabrikant-reviewer", '.user.login == "fabrikant-reviewer[bot]"'),
+        ("fabrikant-reviewer[bot]", '.user.login == "fabrikant-reviewer[bot]"'),
+        ("app/fabrikant-reviewer", '.user.login == "fabrikant-reviewer[bot]"'),
         ("", '.user.type == "Bot"'),  # App-Token: /user verboten → Bot-Kommentare
     ],
 )

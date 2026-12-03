@@ -868,6 +868,31 @@ def test_session_failed_without_exit_info_keeps_old_shape():
     assert lines == []
 
 
+def test_session_failed_truncated_text_is_marked_and_starts_at_a_word():
+    """A text longer than the failure budget is cut with a leading ellipsis that
+    starts at a word boundary — the summary must not begin mid-word (observed:
+    '…rs, message keys, and a changelog entry')."""
+    text = "x" * 20 + " " + "word " * 100 + "final tail sentence"
+    res = agent_step._session_failed({"status": "failed", "text": text}, "s1", {}, lambda _lines: None)
+    assert res["summary"].startswith("agent session failed: …")
+    frag = res["summary"].split(": ", 1)[1].removesuffix(" (session s1)")
+    first_word = frag[1:].split(" ")[0]
+    assert first_word == "word"  # snapped to a word boundary, no mid-word fragment
+    assert frag.endswith("final tail sentence")
+    assert len(frag) <= agent_step._FAILURE_TEXT_CHARS
+
+
+def test_failure_tail_keeps_a_text_within_the_budget_whole():
+    text = "a" * agent_step._FAILURE_TEXT_CHARS
+    assert agent_step._failure_tail(text) == text  # no ellipsis, no lost character
+
+
+def test_failure_tail_without_a_nearby_space_cuts_mid_word():
+    """A word boundary that would drop most of the budget is ignored; the cut stays marked."""
+    tail = agent_step._failure_tail("x" * 500 + " end", budget=50)
+    assert tail.startswith("…x") and tail.endswith(" end") and len(tail) == 50
+
+
 def test_session_failed_context_exhausted_warns_as_outcome():
     """Context window full: warning in the log, class `outcome` (no retry)."""
     lines: list[str] = []

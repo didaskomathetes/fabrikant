@@ -52,7 +52,8 @@ GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 ## Kubernetes
 
 The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/README.md). Runs then execute inside
-the server pod, without the Docker sandbox.
+the server pod, without the Docker sandbox; with the chart's Kubernetes sandbox runtime, agents and `sandboxed: true`
+shell steps run in isolated pods ([backends](backends.md#security-layers-for-agent-processes)).
 
 ## Worker pool
 

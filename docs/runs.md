@@ -1,12 +1,12 @@
 # Runs
 
 A run is a record in the run store (status, steps, variables, approvals) plus a human-readable live log
-`runs/<project>/<id>.log`. Step output is capped at 200 KB. Status: `queued`, `running`, `needs_approval`, `pass`,
+`runs/<project>/<id>.log`. Step output is capped at 200,000 characters. Status: `queued`, `running`, `needs_approval`, `pass`,
 `fail`, `error`, `rejected` (`pass`, `fail`, `error`, `rejected` are terminal). The raw `.log` is served via
 `GET /api/run/<id>/log` and shown on demand in the run panel via the log button (toggle between the formatted
 record view and the raw log). The run panel also has a **Trace** tab: a chronological step timeline from the
 session log (`GET /api/run/<id>/events`) showing each step's status, duration and usage (tokens/cost), with agent
-events (prompt / tool call / message) as drill-down items and the run's artifacts listed at the end (issue #128).
+events (prompt / tool call / message) as drill-down items and the run's artifacts listed at the end.
 
 **Single node:** on start, `fabrikant serve` sets every `running` record to `error` (restart recovery,
 `needs_approval` stays). Two server processes sharing a `runs/` directory are therefore not supported.
@@ -86,8 +86,8 @@ retry:
 
 Short network blips (DNS, dropped connections) usually never reach the run retry: GitHub/GitLab API calls
 and `git fetch`/`push`/`pull` retry themselves first, with growing waits (5 s, 15 s, 30 s, 60 s; about 2 minutes
-in total, `config.NET_RETRY_DELAYS_S`). Only a network error that outlasts these waits fails the step as
-`transient`. API writes are replayed only when that is safe (`netretry.may_replay`): GET/HEAD/PUT/DELETE and
+in total). Only a network error that outlasts these waits fails the step as
+`transient`. API writes are replayed only when that is safe (`fabrikant.netretry`): GET/HEAD/PUT/DELETE and
 PATCH (fabrikant's PATCHes set absolute values) always, and so are POSTs without a repeatable side effect
 (GitHub git blobs/trees, which are content-addressed, and GraphQL queries). Any other POST (new issue, comment,
 GraphQL mutation) is replayed only if it never reached the server (name resolution failed, connection refused). A

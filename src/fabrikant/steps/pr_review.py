@@ -7,7 +7,8 @@ the review identity must differ from the PR author (GitHub app).
 Flow per round:
   1. Fetch the PR diff
   2. Cross-model LLM review (verdict contract from ADR 0003)
-  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES, COMMENT on own PRs)
+  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES; COMMENT on own PRs and with
+     ``comment_only: true``, so the loop never approves or blocks a PR)
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
@@ -65,7 +66,11 @@ Step def:
     model: <required, review model — cold critic, ≠ builder model>
     max_rounds: 2          # fix rounds after changes_requested (default 2; 0 = review-only, ADR 0071 s.2)
     max_findings: 5        # upper bound of findings per round (default 5)
+    comment_only: false    # optional; post COMMENT reviews instead of APPROVE / REQUEST_CHANGES
     prompt_file: …         # optional; replaces the built-in review template (ADR 0071 s.2)
+    allowed_mentions: [login, …] # optional; logins whose `@mentions` in agent text still notify
+                           # (default: none — the PR author is always allowed; other names get a
+                           # zero-width space, images are not rendered)
     fix_backend: …         # optional; default: backend of the builder agent step
     fix_model: …           # optional; default: model of the builder agent step
     fix_variant: …         # optional; default: `variant` of the builder agent step (opencode)
@@ -142,6 +147,7 @@ VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
+COMMENT_ONLY_KEY = "comment_only"  # step key (bool): post every verdict as a COMMENT review
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
@@ -161,13 +167,15 @@ REVIEWER_TOOLS_CLAUDE_CODE = "Read,Grep,Glob"  # read-only built-ins (claude_cod
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
 # The marker format is shared with `pr-status.py` (`post-review`) — keep the two in sync.
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+# Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
+# on open PRs and issues); they are only ever written as `fabrikant-…`.
+REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 # Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
 # fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
-COMMENT_EVENT = "COMMENT"  # own PRs: the host only allows comment reviews on one's own PR
+COMMENT_EVENT = "COMMENT"  # own PRs (the host allows only comment reviews there) and `comment_only`
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
 MAX_REVIEW_BODY_CHARS = 60000  # below GitHub's 65536-character limit for review bodies
 MAX_INLINE_BODY_CHARS = (
@@ -269,6 +277,44 @@ def _strip_markers(text: str) -> str:
     return text
 
 
+# Untrusted agent text (the review text comes from an agent that read the PR — issue pr_review):
+# `@login`/`@org/team` would notify users or teams under the reviewer identity, `![alt](url)` would
+# render an image (tracking pixels). Logins are case-insensitive; the lookbehind keeps mail
+# addresses (`name@host`) intact.
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
+_ZWSP = "\u200b"  # zero-width space: breaks the mention, the text stays readable
+_HTML_IMAGE_RE = re.compile(r"<\s*img\b[^>]*>", re.IGNORECASE)  # raw HTML renders like `![…](…)`
+
+
+def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
+    """`@login` and `@org/team` in agent text notify users or teams; allowed logins (case-folded)
+    keep their mention, every other gets a zero-width space after the ``@`` — the text stays
+    readable, the host does not notify. ``#123`` references and bare links are left as they are;
+    the lookbehind keeps mail addresses (`name@host`) intact."""
+
+    def neutralise(m: re.Match) -> str:
+        if m["name"].casefold() in allowed:
+            return m[0]
+        return f"@{_ZWSP}{m['name']}"
+
+    return _MENTION_RE.sub(neutralise, text)
+
+
+def _defuse_images(text: str) -> str:
+    """Images render (tracking pixels) under the reviewer identity; defuse every form: a markdown
+    image (``![alt](url)``, reference-style too) loses its ``!`` and stays a plain link, a raw
+    HTML ``<img>`` is shown as code instead of being rendered."""
+    text = text.replace("![", "[")
+    return _HTML_IMAGE_RE.sub(lambda m: f"`{m.group(0)}`", text)
+
+
+def _sanitize_agent_text(text: str, allowed_mentions: frozenset[str]) -> str:
+    """One rule for all agent-controlled review text (summary, findings, inline comments): no
+    fabrikant markers (marker forgery), no notifications (`@mention` neutralised except
+    ``allowed_mentions``), no rendered images. ``#123`` references and bare links are untouched."""
+    return _defuse_images(_neutralise_mentions(_strip_markers(text), allowed_mentions))
+
+
 def _code_fence(text: str) -> str:
     """A backtick fence longer than any backtick run in ``text`` (a suggestion with backticks
     must not break out of its code block)."""
@@ -308,7 +354,11 @@ def _finding_in_hunk(path: str, line: int, hunks: dict[str, list[set[int]]]) -> 
     return any(line in hunk for hunk in hunks.get(path, []))
 
 
-def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]]) -> tuple[list[dict], list[dict]]:
+def _split_findings_inline(
+    findings: list[dict],
+    hunks: dict[str, list[set[int]]],
+    allowed_mentions: frozenset[str],
+) -> tuple[list[dict], list[dict]]:
     """Split findings into inline comments (``path``+``line`` in the diff, at most ``MAX_INLINE``)
     and overflow (everything else → the summary). ADR 0071 s.2: lines outside the diff move to the
     summary."""
@@ -325,7 +375,9 @@ def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]
             if len(body) > MAX_INLINE_BODY_CHARS:
                 overflow.append(f)
                 continue
-            inline.append({"path": path, "line": line, "side": "RIGHT", "body": _strip_markers(body)})
+            inline.append(
+                {"path": path, "line": line, "side": "RIGHT", "body": _sanitize_agent_text(body, allowed_mentions)}
+            )
         else:
             overflow.append(f)
     return inline, overflow
@@ -376,6 +428,13 @@ def _http_status(error: Exception) -> int | None:
     return None
 
 
+def _verdict_label(verdict: str) -> str:
+    """The verdict in words (a comment review shows no approval state of its own)."""
+    if verdict == "approved":
+        return t("steps.pr_review.verdict_approved")
+    return t("steps.pr_review.verdict_changes_requested")
+
+
 def _post_verdict(
     reviewer_provider: Provider,
     dev_provider: Provider,
@@ -385,6 +444,9 @@ def _post_verdict(
     head_sha: str,
     diff: str,
     pr,
+    *,
+    allowed_mentions: frozenset[str] = frozenset(),
+    comment_only: bool = False,
 ) -> dict:
     """Post the verdict as a host review (ADR 0071 s.2). Returns ``{"posted": bool, ...}``.
 
@@ -393,23 +455,30 @@ def _post_verdict(
     - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
       Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR.
       Different loops that review the same PR belong in one `exclusive_group`.
-    - **Own PRs:** ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host forbids the latter
-      on one's own PR).
+    - **Own PRs and** ``comment_only``: ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host
+      forbids the latter on one's own PR; ``comment_only`` leaves the decision to a person). The body then
+      starts with a visible verdict line, since a comment review does not show one.
     - **Inline comments:** findings with ``path``+``line`` in the diff; the rest goes into the summary.
     A 422 (inline rejected) falls back to a review without inline comments.
     """
     reviewer = _reviewer_login(reviewer_provider)
     own_pr = bool(reviewer) and reviewer == pr.author
-    inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff))
-    # Agent text (summary, findings, acceptance) is stripped of fabrikant markers (marker
-    # forgery) and capped below the host limit; the only marker is the engine's own.
-    body = _cap_review_body(_strip_markers(_review_body(verdict, overflow)))
+    # Agent text (summary, findings, inline) is sanitized: no fabrikant markers (marker forgery),
+    # no `@mentions` except the PR author and the operator's `allowed_mentions`, no rendered
+    # images — and capped below the host limit; the only marker is the engine's own.
+    allowed = allowed_mentions | frozenset({key} if (key := _login_key(pr.author)) else ())
+    inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff), allowed)
+    as_comment = own_pr or comment_only
+    body = _cap_review_body(_sanitize_agent_text(_review_body(verdict, overflow), allowed))
+    if as_comment:
+        verdict_line = t("steps.pr_review.comment_verdict", verdict=_verdict_label(verdict["verdict"]))
+        body = f"{verdict_line}\n\n{body}" if body else verdict_line
     body = (
         f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
         if body
         else _review_marker(verdict["verdict"], head_sha)
     )
-    event = COMMENT_EVENT if own_pr else REVIEW_EVENTS[verdict["verdict"]]
+    event = COMMENT_EVENT if as_comment else REVIEW_EVENTS[verdict["verdict"]]
 
     if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
         return {
@@ -434,6 +503,22 @@ def _post_verdict(
             raise
         reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha)
         return {"posted": True, "event": event, "inline": 0, "fallback": t("steps.pr_review.inline_rejected")}
+
+
+def _login_key(value: object) -> str:
+    """Case-folded login for mention matching; accepts an operator's optional leading ``@`` and
+    surrounding whitespace. Empty for missing/invalid values (no accidental allow-all entry)."""
+    login = str(value or "").strip().lstrip("@").strip()
+    return login.casefold()
+
+
+def _allowed_mentions(step: dict) -> frozenset[str]:
+    """Operator's `allowed_mentions` logins (case-folded) — `@mentions` of these in agent text are
+    kept; the PR author is always allowed (added in `_post_verdict`). An entry may be written with
+    a leading ``@`` and is normalised, so ``["@operator"]`` and ``["operator"]`` are equivalent."""
+    raw = step.get("allowed_mentions") or []
+    names = [_login_key(x) for x in raw] if isinstance(raw, (list, tuple)) else []
+    return frozenset(name for name in names if name)
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
@@ -664,7 +749,18 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         # ADR 0071 s.2: the engine posts the review (head binding, marker, idempotency, own-PR→COMMENT, inline).
         # A review that could not be posted is a failure (transient — the run can be retried).
         try:
-            posted = _post_verdict(reviewer_provider, dev_provider, repo, pr_number, verdict, head_sha, diff, pr)
+            posted = _post_verdict(
+                reviewer_provider,
+                dev_provider,
+                repo,
+                pr_number,
+                verdict,
+                head_sha,
+                diff,
+                pr,
+                allowed_mentions=_allowed_mentions(step),
+                comment_only=step.get(COMMENT_ONLY_KEY) is True,
+            )
         except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
             return failed(
                 t("steps.pr_review.pr_review_post_failed", reason=str(e)),

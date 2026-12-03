@@ -2,10 +2,10 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Draft (2026-10-21; revised 2026-10-27: references switched to ADR 0035/0036,
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/relay/`, see `docs/relay.md`; draft 2026-10-21; revised 2026-10-27: references switched to ADR 0035/0036,
 `retry` extended by `max_wait`/`retry_after`, exit code classes of the relay steps, label requirement for
 authorization, `bot_login` check, audit writes only the report; 2026-11-03 addendum: archive of the
-audit trail, removing the trail from the PR)
+audit trail, removing the trail from the PR); references fixed 2026-12-02
 **Implementation:** `src/fabrikant/relay/`, `prompts/relay/`
 **Builds on:** ADR 0008 (untrusted input in shell steps), ADR 0010 (dual identity), ADR 0020
 (worktree-free loops), ADR 0028 (worktree per run).
@@ -226,9 +226,9 @@ sequenceDiagram
 ## Open questions
 
 - Should `done` optionally open a PR if `scope` contains code?
-- Once run retry (#290, ADR 0036) is implemented: may relay loops additionally have a `retry`?
+- Once run retry (ADR 0036) is implemented: may relay loops additionally have a `retry`?
   No. Repetition belongs to the task, otherwise double runs arise. ADR 0036 allows
-  `retry` at project level as well; the implementation of #290 must exempt the generated relay loops
+  `retry` at project level as well; the run retry implementation must exempt the generated relay loops
   from it (or reject a loop `retry` on them).
 - Run retention: the run history is not cleaned up today. With the run store (ADR 0034) a
   rule is needed that keeps relay runs long enough.

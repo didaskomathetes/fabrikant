@@ -1,8 +1,8 @@
 # ADR 0026: Redaction of the alert `log_tail`
 
-**Status:** Accepted (2026-10-20, merge #187; proposed 2026-10-20). Follow-up issue
-#132 to ADR 0025
-(there the current state "without redaction" remains as historical context).
+**Status:** Accepted (2026-10-20; proposed 2026-10-20). Follow-up
+to ADR 0025
+(there the current state "without redaction" remains as historical context); references fixed 2026-12-02.
 
 ## Decision
 

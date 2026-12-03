@@ -2,8 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-06) — with the merge of PR #508; together with a warning in `fabrikant validate`
-for an unknown `connection:` and a UI hint for secrets below the masking limit. Proposed 2026-11-04.
+**Status:** Accepted (2026-11-06) — with the merge of its implementation PR; together with a warning in `fabrikant validate`
+for an unknown `connection:` and a UI hint for secrets below the masking limit. Proposed 2026-11-04; references fixed 2026-12-02.
 **Builds on:** ADR 0030 (auth/roles), ADR 0034 (SQL run store), ADR 0049 (UI i18n). Implements the settings requirement from `features.md` (first stage).
 
 ## Context

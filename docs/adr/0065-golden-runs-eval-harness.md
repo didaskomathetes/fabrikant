@@ -1,7 +1,7 @@
 # ADR 0065: Golden Runs — Pinned Baseline + Eval Harness
 
-**Status:** Accepted (2026-11-21); proposed on the `feat/golden-runs` branch; references fixed 2026-11-26
-**Betrifft:** ADR 0061 (replay, `replay_of`), ADR 0034 (run store), `docs/roadmap.md` First win 2 (#130)
+**Status:** Accepted (2026-11-21); proposed on the `feat/golden-runs` branch; references fixed 2026-11-26 and 2026-12-02
+**Betrifft:** ADR 0061 (replay, `replay_of`), ADR 0034 (run store), `docs/roadmap.md` First win 2
 
 ## Context
 
@@ -11,7 +11,7 @@ us deterministic re-execution of a finished run (replay). What replay alone
 cannot answer is: *is this re-execution the same as the last time we trusted
 this loop?* That comparison needs a pinned, trusted baseline to compare against.
 
-The gap (#130): mark a known-good run's outcome as a baseline, then — after a
+The gap: mark a known-good run's outcome as a baseline, then — after a
 pipeline/spec change — re-run the loop and report whether the stable outcome
 drifted. The end goal is a CI gate that fails when a loop regresses.
 

@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `pr_review` `comment_only: true` posts every verdict as a COMMENT review that names the verdict, so a loop can
+  review without approving or blocking a PR (the decision stays with a person). A COMMENT review on one's own PR
+  now names the verdict too.
 - Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
   start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
   agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
@@ -28,6 +31,19 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
+  Before, a step that only installs a pytest plugin (`uv pip install pytest-cov==…`) matched first, and packages
+  that import a sibling failed at collection.
+- `scripts/sonar-scan.sh` runs on macOS: possibly empty arrays no longer fail under bash 3.2 with `set -u`, and
+  the coverage-age check uses the platform's `stat` flags.
+- Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
+  `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
+  again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
+  text is stripped of the old form too.
+- `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
+  `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+- `scripts/gh-upsert-comment.sh` no longer fails with a jq parse error under a GitHub App token: the 403 body
+  `gh api user` prints was taken as the login. It now falls back to matching any bot comment with the marker.
 - A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
   amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
   `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
@@ -40,7 +56,7 @@ All notable changes to fabrikant are documented here. The format follows
   outage; a successful poll clears the state. Persisted in `state/trigger-health.json` (#241, ADR 0077).
 - The failure text of a failed agent session is cut once, at the end: the step previously took the
   first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
-  mid-word.
+  mid-word. A cut text now starts at a word boundary and begins with an ellipsis.
 - Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
   `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
   logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder

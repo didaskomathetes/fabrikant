@@ -1,9 +1,9 @@
 # ADR 0034: Typed run model + relational storage (SQLite / Postgres)
 
-**Status:** Accepted (2026-10-21)
-**Implementation:** #274 (steps #275–#279, follow-ups #280, #281)
+**Status:** Accepted (2026-10-21); references fixed 2026-12-02
+**Implementation:** in five steps (SQL store, PostgreSQL: issue #85); follow-ups: multiple instances and the remaining state (issue #86)
 **Affects:** replaces ADR 0002 in the role "run JSON = source of truth, session log =
-projection". Touches ADR 0015, 0019, 0028, 0030 and PR #215 (run history).
+projection". Touches ADR 0015, 0019, 0028, 0030 and the run history PR.
 
 ## Context
 
@@ -98,7 +98,7 @@ and search; (4) import and switchover; (5) Postgres.
 - (−) Step 2 touches large parts of the engine; effort approx. 2–3 weeks.
 - (−) Records with an unknown status are not representable in the model and are therefore excluded from
   the search results (visible only via `load_report`); deliberate
-  behaviour change since step 1 — include in the PR text of #277 (SQL store).
+  behaviour change since step 1 — include in the PR text of the SQL store step.
 
 ## Open questions
 
