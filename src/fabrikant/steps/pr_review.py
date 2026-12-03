@@ -666,23 +666,33 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 review=review_field,
                 usage=res.get("usage"),
             )
-        if not posted.get("posted"):
-            if posted.get("stale"):
-                # A head that moved during the review is a transient condition (re-review the new head).
-                return failed(
-                    t("steps.pr_review.pr_review_head_moved", sha=head_sha[:7]),
-                    FailureKind.TRANSIENT,
-                    review=review_field,
-                    usage=res.get("usage"),
-                )
-            emit(f"  = {posted.get('reason', t('steps.pr_review.not_posted'))}")  # already reviewed (idempotency)
-        # Idempotency: report the verdict that is already posted for this head, not this run's.
-        effective_verdict = posted.get("verdict", verdict["verdict"])
-        if effective_verdict != verdict["verdict"]:
-            review_field["verdict"] = effective_verdict
-            review_field["findings"] = []
-            review_field["summary"] = ""
-        if effective_verdict == "approved":
+        if posted.get("skipped"):
+            # Idempotency (ADR 0024): a review for this head already exists. Report the posted
+            # verdict and stop — never run a fix round based on this run's findings.
+            existing = posted.get("verdict") or verdict["verdict"]
+            review_field = _review_field(
+                {"verdict": existing, "findings": []},
+                (step.get("model") or "").strip(),
+                pr=pr_number,
+                round=round_i + 1,
+            )
+            emit(f"  = {posted.get('reason', t('steps.pr_review.not_posted'))}")
+            reason = posted.get("reason") or ""
+            return {
+                "ok": True,
+                "summary": f"{existing} · {reason}".strip(" ·"),
+                "review": review_field,
+                "usage": res.get("usage"),
+            }
+        if posted.get("stale"):
+            # A head that moved during the review is a transient condition (re-review the new head).
+            return failed(
+                t("steps.pr_review.pr_review_head_moved", sha=head_sha[:7]),
+                FailureKind.TRANSIENT,
+                review=review_field,
+                usage=res.get("usage"),
+            )
+        if verdict["verdict"] == "approved":
             return {
                 "ok": True,
                 "summary": f"approved (round {round_i + 1}) · {review_field['summary']}".strip(" ·"),

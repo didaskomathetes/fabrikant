@@ -682,6 +682,38 @@ def test_idempotent_skip_reports_posted_changes_requested(monkeypatch, tmp_path)
     assert calls["reviews"] == [] and calls["fixes"] == 0
 
 
+def test_idempotent_skip_does_not_start_a_fix_round(monkeypatch, tmp_path):
+    """A posted changes_requested wins even with fix rounds configured — no fix round from this run's findings."""
+    full_sha = "a" * 40
+    calls = _patch(monkeypatch, [APPROVED], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [
+                {
+                    "user": {"login": "rev"},
+                    "body": f"<!-- fabrikant-review verdict=changes_requested sha={full_sha} -->",
+                }
+            ]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert res["review"]["verdict"] == "changes_requested"
+    assert res["review"]["findings"] == []  # not this run's (empty) findings
+    assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
 def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     """The reviewer is the PR author → COMMENT instead of APPROVE/REQUEST_CHANGES."""
     calls = _patch(monkeypatch, [APPROVED])
