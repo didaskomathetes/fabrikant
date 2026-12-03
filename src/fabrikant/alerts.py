@@ -262,4 +262,7 @@ def validate_trigger(trig: dict, where: str) -> list[str]:
         errs.append(t("alerts.on_alert_source_must_be", where=where, v2=list(SOURCES), v3=trig.get("source")))
     if not isinstance(trig.get("secret_env"), str) or not trig["secret_env"]:
         errs.append(t("alerts.on_alert_needs_secret_env", where=where))
+    # Alert senders sign the body only: with the flag, `webhook.authenticate` would reject every alert.
+    if trig.get(webhook.REPLAY_FLAG):
+        errs.append(t("alerts.on_alert_no_replay_protection", where=where, flag=webhook.REPLAY_FLAG))
     return errs

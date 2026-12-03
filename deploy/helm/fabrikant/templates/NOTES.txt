@@ -25,3 +25,9 @@ Runs execute as Jobs in namespace {{ include "fabrikant.runnerNamespace" . }}. C
 {{- else }}
 WARNING: runs execute inside the server pod, without the Docker sandbox. Run trusted loops only.
 {{- end }}
+{{- if .Values.postgresql.enabled }}
+Database: PostgreSQL {{ include "fabrikant.postgresqlName" . }} (one instance, no backups). Its Secret and volume are
+kept on `helm uninstall`; delete them yourself to drop the data.
+{{- else if .Values.database.existingSecret }}
+Database: the external PostgreSQL from Secret {{ .Values.database.existingSecret }} (certificate verified).
+{{- end }}

@@ -84,12 +84,18 @@ def _item_number(ctx: dict, step: dict) -> int:
     return int(raw)
 
 
-def _comments(provider: Provider, repo: str, number: int) -> list[dict]:
+def _is_pull_request(ctx: dict, number: int) -> bool:
+    """Is the item the run's pull/merge request? On GitLab its number belongs to a different sequence than issues."""
+    return str(ctx.get("pr_number") or "") == str(number)
+
+
+def _comments(provider: Provider, repo: str, number: int, *, pull_request: bool = False) -> list[dict]:
     """All issue/PR comments (chronological, paginated) as raw dicts."""
+    list_comments = provider.list_pr_comments if pull_request else provider.list_comments
     out: list[dict] = []
     page = 1
     while True:
-        batch = provider.list_comments(repo, number, page=page, per_page=COMMENTS_PER_PAGE)
+        batch = list_comments(repo, number, page=page, per_page=COMMENTS_PER_PAGE)
         if not batch:
             return out
         out.extend(c.raw for c in batch)
@@ -98,9 +104,10 @@ def _comments(provider: Provider, repo: str, number: int) -> list[dict]:
         page += 1
 
 
-def _remove_label(provider: Provider, repo: str, number: int, label: str) -> bool:
+def _remove_label(provider: Provider, repo: str, number: int, label: str, *, pull_request: bool = False) -> bool:
     """Remove the label; already gone (404) → False instead of an error (provider is idempotent)."""
-    return provider.remove_label(repo, number, label)
+    remove = provider.remove_pr_label if pull_request else provider.remove_label
+    return remove(repo, number, label)
 
 
 def _step_escalation(ctx: dict, step: dict, emit) -> dict:
@@ -109,6 +116,7 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
         raise ConfigError("escalation: 'repo: owner/name' is missing")
     label = str(step.get("label") or config.HUMAN_LABEL)
     number = _item_number(ctx, step)
+    pull_request = _is_pull_request(ctx, number)
     provider = get_provider(repo)
 
     if str(ctx.get(RESUME_FLAG, "")) == "true":
@@ -116,14 +124,14 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
         # `exhausted` path), not just a resume with the old budget.
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
         ctx[GRANT_ROUNDS_CTX] = granted
-        removed = _remove_label(provider, repo, number, label)
+        removed = _remove_label(provider, repo, number, label, pull_request=pull_request)
         state = "removed" if removed else "was already removed"
         return {
             "ok": True,
             "summary": f"escalation: #{number} resumed — label '{label}' {state}, +{granted} rounds",
         }
 
-    item = provider.get_issue(repo, number)
+    item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
     if label not in item.labels:
         return {
             "ok": True,
@@ -131,12 +139,12 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
             "summary": f"escalation: #{number} does not (or no longer) carry '{label}' — nothing to do",
         }
 
-    esc = Escalation.from_comments(_comments(provider, repo, number))
+    esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
     ctx[RESUME_FLAG] = "true"  # set before the pause: persisted with record["vars"]
     link = item.url
     approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
-    approval["pr" if item.is_pr else "issue"] = link
-    if item.is_pr:
+    approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = link
+    if pull_request or getattr(item, "is_pr", False):
         approval["pr_title"] = item.title
     emit(f"  ⚠ eskaliert ({esc.kind}): {esc.url or link}")
     return {

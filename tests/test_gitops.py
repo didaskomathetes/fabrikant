@@ -41,7 +41,7 @@ def test_gh_token_raises_when_missing(monkeypatch):
 
 # ---------------------------------------------------------------- _git_fetch
 def _make_repo(tmp_path):
-    """Lokales Git-Repo mit origin (bare) + einem Commit."""
+    """Local git repo with a bare origin and one commit."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
     subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
@@ -71,6 +71,48 @@ def test_git_fetch_failure_no_token(tmp_path, monkeypatch):
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "/nonexistent/origin.git"], check=True)
     with pytest.raises(RuntimeError, match="git fetch"):
         gitops._git_fetch(repo)
+
+
+def _retried_urls(tmp_path, monkeypatch, remote_url: str) -> list[str]:
+    """What `_git_fetch` fetches from after the plain fetch of `remote_url` failed (no network)."""
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", remote_url], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    fetched: list[str] = []
+
+    def failing_fetch(cmd, **_kwargs):
+        fetched.append(cmd[4])
+        return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_fetch)
+    with pytest.raises(RuntimeError, match="git fetch"):
+        gitops._git_fetch(repo)
+    return fetched[1:]
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    ["https://github.com/o/r.git", "https://GitHub.com/o/r.git", "https://user@github.com/o/r.git"],
+)
+def test_git_fetch_retries_github_with_token(tmp_path, monkeypatch, remote_url):
+    [url] = _retried_urls(tmp_path, monkeypatch, remote_url)
+    assert url.lower() == "https://x-access-token:tok@github.com/o/r.git"
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    [
+        "https://codeberg.org/o/r.git",
+        "https://github.com.example.org/o/r.git",
+        "https://github.com@example.org/o/r.git",
+        "https://example.org/github.com/r.git",
+        "http://github.com/o/r.git",
+        "git@github.com:o/r.git",
+    ],
+)
+def test_git_fetch_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url):
+    assert _retried_urls(tmp_path, monkeypatch, remote_url) == []
 
 
 # ---------------------------------------------------------------- ensure_worktree
@@ -261,11 +303,17 @@ def test_cleanup_orphaned_worktrees_empty(tmp_path, monkeypatch):
 
 def test_worktree_sync_check(tmp_path):
     repo = _make_repo(tmp_path)
-    info = gitops._worktree_sync_check({"root": str(repo)}, repo)
+    info = gitops._worktree_sync_check(repo, "develop")
     assert info["branch"] == "main"
-    # head ist die Commit-SHA (40 Hex), nicht das Branch-Name (Bug-Fix)
+    # head is the commit SHA (40 hex chars), not the branch name (bug fix)
     assert len(info["head"]) == 40
     assert all(c in "0123456789abcdef" for c in info["head"])
+
+
+def test_worktree_sync_check_detached_uses_configured_branch(tmp_path):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "checkout", "--detach"], check=True, capture_output=True)
+    assert gitops._worktree_sync_check(repo, "develop")["branch"] == "develop"
 
 
 # ---------------------------------------------------------------- _gh_api / _http_post

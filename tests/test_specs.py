@@ -706,3 +706,12 @@ def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
     check = {"type": "llm", "prompt": "x", "sandboxed": True}
     with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
+def test_pr_review_fix_commit_is_a_message(tmp_path):
+    """`fix_commit` is the commit message of fix rounds: a string validates, a boolean is rejected."""
+    s = _valid_spec(str(tmp_path))
+    step = {"type": "pr_review", "repo": "o/r", "model": "m", "fix_commit": "fix: review of #{issue_number} (auto)"}
+    specs._validate_spec(_step(s, step))  # no raise
+    with pytest.raises(ValueError, match="fix_commit.*is not of type 'string'"):
+        specs._validate_spec(_step(s, {**step, "fix_commit": True}))

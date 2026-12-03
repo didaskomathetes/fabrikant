@@ -38,6 +38,33 @@ that failed for two reasons:
    issue description; only *afterwards* does the agent create the ADR. The human never sees
    the concrete ADR before approving.
 
+## Overview
+
+The approval request is the stacked ADR PR itself; the protocol has three phases
+across the agent, the approval loop, the human and fabrikant.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent (pr-reply loop)
+    participant G as GitHub (original PR, stacked ADR PR)
+    participant L as approval loop (fabrikant)
+    participant H as Human
+
+    Note over A,G: 1. Request
+    A->>G: branch ADR off the original PR head, draft the ADR
+    A->>G: open stacked ADR PR (labels: fabrikant + needs approval)
+    A->>G: reply to the triggering comment with a pointer to the ADR PR
+    Note over L,G: 2. Pause
+    L->>G: on_pr trigger (labels AND, reconcile) picks up the ADR PR
+    L->>L: run pauses at the approval gate of pr_merge (needs_approval)
+    L-->>H: visible in the fabrikant UI (approve / reject)
+    Note over H,L: 3. Grant + merge
+    H->>L: fabrikant approve (UI / CLI)
+    L->>G: resume: pr_merge squash-merges the ADR PR (developer token)
+    G->>G: original PR can be re-reviewed / merged
+```
+
 ## Decision
 
 **The approval request IS the ADR PR:** the agent drafts the ADR and opens

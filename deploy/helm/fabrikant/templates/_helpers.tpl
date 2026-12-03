@@ -39,6 +39,27 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- default (printf "%s-data" (include "fabrikant.fullname" .)) .Values.persistence.existingClaim }}
 {{- end }}
 
+{{- define "fabrikant.serviceAccountName" -}}
+{{- default (include "fabrikant.fullname" .) .Values.serviceAccount.name }}
+{{- end }}
+
+{{- define "fabrikant.postgresqlName" -}}
+{{- printf "%s-postgresql" (include "fabrikant.fullname" . | trunc 52 | trimSuffix "-") }}
+{{- end }}
+
+{{/* Secret and key that hold FABRIKANT_DB_URL; empty when the server keeps SQLite on its volume. */}}
+{{- define "fabrikant.dbUrlSecret" -}}
+{{- if .Values.postgresql.enabled }}
+{{- include "fabrikant.postgresqlName" . }}
+{{- else }}
+{{- required "postgresql.enabled=false needs database.existingSecret (the external database's URL)" .Values.database.existingSecret }}
+{{- end }}
+{{- end }}
+
+{{- define "fabrikant.dbUrlKey" -}}
+{{- ternary "url" .Values.database.urlKey .Values.postgresql.enabled }}
+{{- end }}
+
 {{/* Namespace of run, sandbox and proxy pods. */}}
 {{- define "fabrikant.runnerNamespace" -}}
 {{- default .Release.Namespace .Values.runner.namespace }}

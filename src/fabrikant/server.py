@@ -11,9 +11,11 @@ import signal
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -54,9 +56,12 @@ from .engine import (
     requeue_queued_runs,
     start_priority_run,
 )
+from .execution import registry
+from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .i18n import t as _t
+from .routes import Route, find_route
 from .runmeta import run_meta
 from .runs import (
     LOCK_KEY_SEP,
@@ -239,31 +244,32 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return
         self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
 
-    def _proposals_get(self, path: str) -> None:
-        """GET /api/spec-proposals[?project=&status=] (metadata list) or /api/spec-proposals/<id> (with diff)."""
+    def _proposals_response(self, payload: Callable[[], dict[str, Any]]) -> None:
+        """Answer with ``payload()``; unknown proposal → 404, unreadable or invalid → 400."""
         try:
-            if path == PROPOSALS_PATH:
-                status = spec_proposals.ProposalStatus(
-                    self._query_param("status") or spec_proposals.ProposalStatus.PENDING
-                )
-                project = self._query_param("project") or ""
-                found = [p for p in spec_proposals.list_proposals(status) if not project or p.project == project]
-                self._json({"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]})
-            else:
-                proposal = spec_proposals.get_proposal(path[len(PROPOSALS_PATH) + 1 :])
-                self._json(proposal_diff.compute_diff(proposal).to_dict())
+            self._json(payload())
         except spec_proposals.ProposalNotFound as e:
             self._json({"error": str(e)}, 404)
         except ValueError as e:  # includes ProposalError (corrupt record, invalid id) and an unknown status
             self._json({"error": str(e)}, 400)
 
-    def _proposal_decide(self, path: str) -> None:
-        """POST /api/spec-proposals/<id>/apply|reject: same functions as the CLI, audited as ``ui:<user>``."""
-        proposal_id, _, action = path[len(PROPOSALS_PATH) + 1 :].partition("/")
-        decide = {"apply": spec_proposals.apply, "reject": spec_proposals.reject}.get(action)
-        if decide is None:
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
+    def _list_proposals(self) -> None:
+        """GET /api/spec-proposals[?project=&status=]: metadata list."""
+
+        def payload() -> dict[str, Any]:
+            status = spec_proposals.ProposalStatus(self._query_param("status") or spec_proposals.ProposalStatus.PENDING)
+            project = self._query_param("project") or ""
+            found = [p for p in spec_proposals.list_proposals(status) if not project or p.project == project]
+            return {"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]}
+
+        self._proposals_response(payload)
+
+    def _get_proposal(self, proposal_id: str) -> None:
+        """GET /api/spec-proposals/<id>: one proposal with its diff."""
+        self._proposals_response(lambda: proposal_diff.compute_diff(spec_proposals.get_proposal(proposal_id)).to_dict())
+
+    def _decide_proposal(self, decide: Callable[[str, str], spec_proposals.SpecProposal], proposal_id: str) -> None:
+        """Apply or reject a proposal: same functions as the CLI, audited as ``ui:<user>``."""
         try:
             decided = decide(proposal_id, f"{UI_ACTOR_PREFIX}{self._actor or self.client_address[0]}")
         except spec_proposals.ProposalNotFound as e:
@@ -273,6 +279,14 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 409)
             return
         self._json({"ok": True, "proposal": proposal_diff.proposal_meta(decided).to_dict()})
+
+    def _apply_proposal(self, proposal_id: str) -> None:
+        """POST /api/spec-proposals/<id>/apply"""
+        self._decide_proposal(spec_proposals.apply, proposal_id)
+
+    def _reject_proposal(self, proposal_id: str) -> None:
+        """POST /api/spec-proposals/<id>/reject"""
+        self._decide_proposal(spec_proposals.reject, proposal_id)
 
     def _auth_ok(self) -> bool:
         """Optional bearer token (FABRIKANT_TOKEN). If empty → origin check only."""
@@ -446,10 +460,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self._json({"ok": True, "run_id": record["id"], "project": record["project"]}, 202)
 
     def _static(self, rel: str):
-        f = config.WEB_DIR / (rel or "index.html")
+        # The request only picks one of the files found in WEB_DIR; it never builds a path.
+        files = {p.relative_to(config.WEB_DIR).as_posix(): p for p in config.WEB_DIR.rglob("*") if p.is_file()}
+        f = files.get(rel or "index.html")
         # is_relative_to: `parent !=` would also refuse subdirectories under WEB_DIR
         # (e.g. web/css/app.css).
-        if not f.is_file() or not f.resolve().is_relative_to(config.WEB_DIR.resolve()):
+        if f is None or not f.resolve().is_relative_to(config.WEB_DIR.resolve()):
             self.send_response(404)
             self.end_headers()
             return
@@ -468,458 +484,494 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?")[0]
-        if self._tunnel_blocked(path):
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
-        if not self._gate("GET", path):
-            return
-        if path == "/api/session":
-            self._json(self._session_payload())
-        elif path == oidc.LOGIN_PATH and auth.mode() == auth.MODE_OIDC:
-            self._oidc_login()
-        elif path == oidc.CALLBACK_PATH and auth.mode() == auth.MODE_OIDC:
-            self._oidc_callback()
-        elif path == "/api/projects":
-            self._json(self._projects_payload())
-        elif path == "/api/schedule":
-            self._json(self._schedule_payload())
-        elif path == "/api/runs":
-            self._runs_response()
-        elif path.startswith("/api/run/") and path.endswith("/stream"):
-            self._run_stream(path[len("/api/run/") : -len("/stream")])
-        elif path.startswith("/api/run/") and path.endswith("/transcript"):
-            self._run_transcript(path[len("/api/run/") : -len("/transcript")])
-        elif path.startswith("/api/run/") and path.endswith("/events"):
-            self._run_events(path[len("/api/run/") : -len("/events")])
-        elif path.startswith("/api/run/") and path.endswith("/log"):
-            # Raw run log (from runs/<project>/<id>.log) as plain text.
-            # Must be checked BEFORE the generic /api/run/<id> branch.
-            # Optional ?lines=N → only the last N lines (tail).
-            rid = path[len("/api/run/") : -len("/log")]
-            log = get_run_log(rid, self._query_param("project"))
-            if log is None:
-                self._json({"error": t("api.log_not_found")}, 404)
-                return
-            params = self._query_params()
-            if params.get("lines"):
-                with contextlib.suppress(ValueError):
-                    log = "\n".join(log.splitlines()[-max(1, int(params["lines"])) :])
-            body = log.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(body)
-        elif path.startswith("/api/run/"):
-            rid = path[len("/api/run/") :]
-            r = get_run(rid, self._query_param("project"))
-            if r:
-                retry = self._run_retry_info(r)
-                if retry:
-                    r = {**r, "retry": retry}
-                r = {**r, "meta": run_meta(load_projects().get(str(r.get("project") or "")), r)}
-                parsed = parse_runs([r], str(r.get("project") or ""))
-                if parsed:
-                    r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
-            self._json(r, 200 if r else 404)
-        elif path in ("/api/kpis", "/api/kpis/costs"):
-            report = costs.costs_report if path == "/api/kpis/costs" else kpis.kpis_report
-            try:
-                self._json(
-                    report(
-                        self._query_param("project"),
-                        date_from=self._query_param("from") or "",
-                        date_to=self._query_param("to") or "",
-                    )
-                )
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-        elif path == "/api/health":
-            self._json({"ok": True, "time": config.utcnow().isoformat()})
-        elif path == "/api/metrics":
-            # KPI export (Prometheus text format) for scrape tools.
-
-            body = (metrics.render() + kpis.prometheus_text() + "\n").encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(body)
-        elif path == "/api/llm":
-            self._json(self._llm_payload())
-        elif path == auth.CONNECTIONS_PREFIX:
-            self._json(self._connections_payload())
-        elif path == PROPOSALS_PATH or path.startswith(PROPOSALS_PATH + "/"):
-            self._proposals_get(path)
-        elif path.startswith("/api/projects/") and path.endswith("/spec.yaml"):
-            name = path[len("/api/projects/") : -len("/spec.yaml")]
-            p = spec_path(name)
-            if p.is_file():
-                body = p.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/yaml; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                    self.wfile.write(body)
-            else:
-                self._json({"error": t("api.unknown_project")}, 404)
-        elif path.startswith("/api/projects/") and path.endswith("/spec"):
-            name = path[len("/api/projects/") : -len("/spec")]
-            specs = load_projects()
-            if name not in specs:
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            p = spec_path(name, specs)
-            if self._query_params().get("raw") == "1":
-                # Raw (non-expanded) spec as draft source for the
-                # UI graph editor: vars literal, use:/insert: un-inlined, all
-                # loop keys preserved. + _hash for the optimistic lock.
-                if not p.is_file():
-                    self._json({"error": t("api.unknown_project")}, 404)
-                    return
-                raw = load_spec_raw(p)
-                raw["_hash"] = spec_hash(p)
-                self._json(raw)
-            else:
-                expanded = dict(specs[name])
-                expanded["_hash"] = spec_hash(p)
-                self._json(expanded)
-        elif path.startswith("/api/templates/") and path.endswith("/params"):
-            # Template parameters (params block) for the UI graph editor:
-            # shows which with: keys a template knows + their defaults.
-            # ?project=<name> → template resolution as in expansion
-            # (project-local <spec folder>/templates take precedence).
-            tname = path[len("/api/templates/") : -len("/params")]
-            q = self._query_params()
-            proj = q.get("project")
-            if proj and proj not in load_projects():
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            proj_path = spec_path(proj) if proj else None
-            try:
-                tpl = _load_template(tname, proj_path)
-            except (ValueError, OSError, yaml.YAMLError) as e:
-                self._json({"error": str(e)}, 404)
-                return
-            self._json({"name": tname, "params": tpl.get("params") or {}})
-        elif path.startswith("/api/projects/") and path.endswith("/branches"):
-            name = path[len("/api/projects/") : -len("/branches")]
-            spec = load_projects().get(name)
-            if not spec or spec.get("_error"):
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            repo = spec.get("repo") or {}
-            b = branches.list_branches(spec["root"]) if repo else []
-            self._json({"branches": b, "current": repo.get("branch", "-")})
-        elif path == "/api/retry-chains":
-            # Retry chains (ADR 0036) for the UI ("Filed away" list). Optional
-            # ?project=<name> filters; ?state=<state> filters the state.
-            params = self._query_params()
-            proj = params.get("project")
-            state = params.get("state")
-            if state is not None:
-                try:
-                    state = retry_chains.ChainState(state)
-                except ValueError:
-                    self._json({"error": t("api.unknown_state", state=repr(state))}, 400)
-                    return
-            chains = [
-                asdict(c)
-                for c in _chains_or_empty()
-                if (proj is None or c.project == proj) and (state is None or c.state is state)
-            ]
-            self._json({"chains": chains})
-        else:
-            self._static(path.lstrip("/"))
+        self._dispatch("GET")
 
     def do_POST(self):
-        path = self.path.split("?")[0]
-        if path.startswith(webhook.WEBHOOK_PATH_PREFIX):
-            # Own auth (HMAC) instead of origin/token — callers are servers, not browsers.
-            self._webhook(path)
-            return
-        if path.startswith(alerts.ALERT_PATH_PREFIX):
-            self._alert(path)  # own HMAC auth, like webhooks (ADR 0045)
-            return
-        if self._tunnel_blocked(path):
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
-        if not self._gate("POST", path):
-            return
-        if path == "/api/login":
-            self._login()
-        elif path == "/api/logout":
-            self._logout()
-        elif path == "/api/runs":
-            payload = self._read_json()
-            if payload is None:
-                return
-            name, lname = payload.get("project"), payload.get("loop")
-            if not name or not lname:
-                self._json({"error": t("api.project_loop_required")}, 400)
-                return
-            note = payload.get("note", "")
-            # Optional initial variables (K=V), e.g. issue_number for
-            # issue-driven loops — manual runs otherwise have no
-            # issue context (the on_issue trigger provides the variables).
-            # Validation BEFORE the claim: a 400 must never hold a run slot
-            # (the handler thread would otherwise die without release).
-            raw_vars = payload.get("vars")
-            if raw_vars is not None and not isinstance(raw_vars, dict):
-                self._json({"error": _t("server.vars_must_be_an_object")}, 400)
-                return
-            initial_vars = {str(k): str(v) for k, v in (raw_vars or {}).items()} or None
-
-            blocked = pause.manual_block_reason(name, lname)
-            if blocked:
-                self._json({"error": blocked}, 409)
-                return
-
-            self._json(*self._start_run(name, lname, note, initial_vars, "manual", actor=self._actor))
-        elif path == "/api/schedule/onetime":
-            payload = self._read_json()
-            if payload is None:
-                return
-            name, lname = payload.get("project"), payload.get("loop")
-            if not name or not lname:
-                self._json({"error": t("api.project_loop_required")}, 400)
-                return
-            try:
-                when = schedule.parse_when(payload.get("when", ""), datetime.now())
-                entry = schedule.add_onetime(name, lname, when, str(payload.get("note", "")))
-            except schedule.NotFoundError as e:
-                self._json({"error": str(e)}, 404)
-                return
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-                return
-            self._json({"ok": True, "onetime": entry})
-        elif path == "/api/chat":
-            payload = self._read_json()
-            if payload is None:
-                return
-            msg = str(payload.get("message", "")).strip()
-            if not msg:
-                self._json({"error": t("api.message_required")}, 400)
-                return
-            # The client may send its own req_id (so it can cancel immediately
-            # before the response is there); otherwise we generate one.
-            req_id = str(payload.get("req_id", "")).strip() or config.now_id()
-            project = str(payload.get("project", ""))
-            cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
-            reply: str | None = None
-            who = self._who
-            done = threading.Event()
-
-            def work():
-                nonlocal reply
-                try:
-                    reply = _chat(msg, project, req_id=req_id, who=who)
-                except Exception as e:
-                    reply = f"✖ {e}"
-                finally:
-                    done.set()
-                    _finish_chat(req_id)
-
-            threading.Thread(target=work, daemon=True).start()
-            # Wait for the worker, but exit immediately if the user cancels.
-            # (The LLM call runs to completion in the background — daemon thread, result discarded.)
-            while not done.wait(timeout=0.2):
-                if cancel_event.is_set():
-                    self._json({"reply": t("chat.cancelled"), "req_id": req_id})
-                    return
-            self._json({"reply": reply, "req_id": req_id})
-        elif path == "/api/chat/cancel":
-            payload = self._read_json()
-            if payload is None:
-                return
-            rid = str(payload.get("req_id", "")).strip()
-            if not rid:
-                self._json({"error": t("api.req_id_required")}, 400)
-                return
-            ok = _cancel_chat(rid)
-            self._json({"ok": ok, "cancelled": ok})
-        elif path.startswith(PROPOSALS_PATH + "/"):
-            self._proposal_decide(path)
-        elif path.startswith("/api/run/") and path.endswith("/cancel"):
-            self._cancel_run(path[len("/api/run/") : -len("/cancel")])
-        elif path in ("/api/approve", "/api/reject"):
-            payload = self._read_json()
-            if payload is None:
-                return
-            name, run_id = payload.get("project"), payload.get("run_id")
-            if not name or not run_id:
-                self._json({"error": t("api.project_run_required")}, 400)
-                return
-            try:
-                reply, resumed = _chat_resume(name, run_id, path == "/api/approve", actor=self._actor)
-            except Exception as e:
-                self._json({"error": str(e)}, 400)
-                return
-            # resumed: True only if the resume worker was started.
-            # The UI then polls the run (with needs_approval grace), because the
-            # worker writes "running" to disk only shortly after this response.
-            # Project at its limit (max_parallel) → approval is queued (ADR 0015), resumed
-            # stays True. False (thread start error) → the UI shows the reason.
-            self._json({"ok": True, "reply": reply, "resumed": resumed})
-        elif path == "/api/llm":
-            payload = self._read_json()
-            if payload is None:
-                return
-            name = str(payload.get("provider", "")).strip()
-            if not name:
-                self._json({"error": t("api.provider_required")}, 400)
-                return
-            try:
-                llm_registry.set_active(name)
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-                return
-            self._json(self._llm_payload())
-        elif path.startswith("/api/projects/") and path.endswith("/state"):
-            name = path[len("/api/projects/") : -len("/state")]
-            payload = self._read_json()
-            if payload is None:
-                return
-            loop = str(payload.get("loop") or "") or None
-            try:
-                res = pause.set_state(
-                    name,
-                    loop,
-                    str(payload.get("state", "")),
-                    until=payload.get("until"),
-                    actor=self._audit_actor,
-                )
-            except pause.UnknownTargetError as e:
-                self._json({"error": str(e)}, 404)
-                return
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-                return
-            self._json({"ok": True, **res})
-        elif path.startswith("/api/projects/") and path.endswith("/branch"):
-            name = path[len("/api/projects/") : -len("/branch")]
-            payload = self._read_json()
-            if payload is None:
-                return
-            branch = str(payload.get("branch", "")).strip()
-            spec = load_projects().get(name)
-            if not spec or spec.get("_error"):
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            if not spec.get("repo"):
-                self._json({"error": t("api.no_repo")}, 400)
-                return
-            if not branch:
-                self._json({"error": t("api.branch_required")}, 400)
-                return
-            available = branches.list_branches(spec["root"])
-            if available and branch not in available:
-                self._json({"error": t("api.branch_missing", branch=branch, available=", ".join(available))}, 400)
-                return
-            branches.save_override(name, branch)
-            self._json({"ok": True, "project": name, "branch": branch})
-        elif path in ("/api/retry-chains/dismiss", "/api/retry-chains/retry-now"):
-            # UI actions on a retry chain (ADR 0036, Entscheidung 4):
-            # *dismiss* (pending/exhausted → dismissed) or *retry now*
-            # (exhausted → sofortiger Run, volles Budget).
-            payload = self._read_json()
-            if payload is None:
-                return
-            name, lname, tkey = payload.get("project"), payload.get("loop"), payload.get("trigger_key")
-            if not name or not lname or not tkey:
-                self._json({"error": t("api.chain_key_required")}, 400)
-                return
-            if path.endswith("/dismiss"):
-                chain = retry_chains.dismiss_chain(name, lname, tkey, actor=self._audit_actor)
-                if chain is None:
-                    self._json({"error": t("api.chain_not_retryable")}, 404)
-                    return
-                self._json({"ok": True, "chain": asdict(chain)})
-            else:
-                try:
-                    # Bare name as with POST /api/runs: ends up in started_by (ADR 0030).
-                    run_id = retry_chains.retry_now(name, lname, tkey, actor=self._actor)
-                except retry_chains.RetryBlocked as e:
-                    self._json({"error": str(e)}, 409)
-                    return
-                if run_id is None:
-                    self._json({"error": t("api.chain_not_exhausted")}, 404)
-                    return
-                self._json({"ok": True, "run_id": run_id})
-        else:
-            self._json({"error": t("api.unknown_route")}, 404)
+        self._dispatch("POST")
 
     def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    def _dispatch(self, method: str) -> None:
+        """Serve a request by ``ROUTES``. Signed routes authenticate themselves; everything else passes the
+        tunnel and auth checks first, also unknown paths. An unknown GET is a UI file."""
         path = self.path.split("?")[0]
-        if self._tunnel_blocked(path):
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
-        if not self._gate("PUT", path):
-            return
-        if path.startswith("/api/projects/") and path.endswith("/spec"):
-            # Spec edit (graph view): merge loops per loop + delete +
-            # update top-level fields (description, max_parallel).
-            # Validation + atomic write + optimistic lock live in
-            # specs.save_spec (comments are preserved).
-            name = path[len("/api/projects/") : -len("/spec")]
-            payload = self._read_json()
-            if payload is None:
+        found = find_route(ROUTES, method, path)
+        if found is None or not found.route.signed:
+            if self._tunnel_blocked(path):
+                self._json({"error": t("api.unknown_route")}, 404)
                 return
-            base_hash = payload.get("base_hash")
-            if base_hash is not None and not isinstance(base_hash, str):
-                self._json({"error": _t("server.base_hash_must_be_a")}, 400)
+            if not self._gate(method, path):
                 return
-            try:
-                update = SpecUpdate.from_payload({k: v for k, v in payload.items() if k != "base_hash"})
-                saved = save_spec(name, update, base_hash=base_hash)
-            except KeyError:
-                self._json({"error": t("api.unknown_project")}, 404)
-                return
-            except SpecConflict as e:
-                self._json({"error": str(e)}, 409)
-                return
-            except ValueError as e:
-                self._json({"error": str(e)}, 400)
-                return
-            self._json({"ok": True, "project": name, "spec": saved})
-        elif path.startswith(auth.CONNECTIONS_PREFIX + "/"):
-            self._connection_put(path[len(auth.CONNECTIONS_PREFIX) + 1 :])
+        if found is not None:
+            found.route.handler(self, *found.args)
+        elif method == "GET":
+            self._static(path.lstrip("/"))
         else:
             self._json({"error": t("api.unknown_route")}, 404)
 
-    def do_DELETE(self):
-        path = self.path.split("?")[0]
-        if self._tunnel_blocked(path):
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
-        if not self._gate("DELETE", path):
-            return
-        if path == "/api/schedule/onetime":
-            payload = self._read_json()
-            if payload is None:
-                return
-            name, lname = payload.get("project"), payload.get("loop")
-            if not name or not lname:
-                self._json({"error": t("api.project_loop_required")}, 400)
-                return
-            entry = schedule.remove_onetime(name, lname)
-            if entry is None:
-                self._json({"error": t("api.no_onetime")}, 404)
-                return
-            self._json({"ok": True, "onetime": entry})
-        elif path.startswith(auth.CONNECTIONS_PREFIX + "/"):
-            name = path[len(auth.CONNECTIONS_PREFIX) + 1 :]
-            if connections.delete_connection(name):
-                self._json({"ok": True})
-            else:
-                self._json({"error": t("api.unknown_connection")}, 404)
+    def _get_session(self) -> None:
+        """GET /api/session"""
+        self._json(self._session_payload())
+
+    def _get_oidc_login(self) -> None:
+        """GET oidc.LOGIN_PATH; outside OIDC mode the path is an unknown static file."""
+        if auth.mode() == auth.MODE_OIDC:
+            self._oidc_login()
         else:
-            self._json({"error": t("api.unknown_route")}, 404)
+            self._static(oidc.LOGIN_PATH.lstrip("/"))
+
+    def _get_oidc_callback(self) -> None:
+        """GET oidc.CALLBACK_PATH; outside OIDC mode the path is an unknown static file."""
+        if auth.mode() == auth.MODE_OIDC:
+            self._oidc_callback()
+        else:
+            self._static(oidc.CALLBACK_PATH.lstrip("/"))
+
+    def _get_projects(self) -> None:
+        """GET /api/projects"""
+        self._json(self._projects_payload())
+
+    def _get_schedule(self) -> None:
+        """GET /api/schedule"""
+        self._json(self._schedule_payload())
+
+    def _run_log(self, rid: str) -> None:
+        """GET /api/run/<id>/log"""
+        # Raw run log (from runs/<project>/<id>.log) as plain text.
+        # Optional ?lines=N → only the last N lines (tail).
+        log = get_run_log(rid, self._query_param("project"))
+        if log is None:
+            self._json({"error": t("api.log_not_found")}, 404)
+            return
+        params = self._query_params()
+        if params.get("lines"):
+            with contextlib.suppress(ValueError):
+                log = "\n".join(log.splitlines()[-max(1, int(params["lines"])) :])
+        body = log.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(body)
+
+    def _get_run(self, rid: str) -> None:
+        """GET /api/run/<id>"""
+        r = get_run(rid, self._query_param("project"))
+        if r:
+            retry = self._run_retry_info(r)
+            if retry:
+                r = {**r, "retry": retry}
+            r = {**r, "meta": run_meta(load_projects().get(str(r.get("project") or "")), r)}
+            parsed = parse_runs([r], str(r.get("project") or ""))
+            if parsed:
+                r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
+        self._json(r, 200 if r else 404)
+
+    def _report_response(self, report: Callable[..., Any]) -> None:
+        """A KPI or cost report over `project`/`from`/`to`."""
+        try:
+            self._json(
+                report(
+                    self._query_param("project"),
+                    date_from=self._query_param("from") or "",
+                    date_to=self._query_param("to") or "",
+                )
+            )
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+
+    def _get_kpis(self) -> None:
+        """GET /api/kpis"""
+        self._report_response(kpis.kpis_report)
+
+    def _get_costs(self) -> None:
+        """GET /api/kpis/costs"""
+        self._report_response(costs.costs_report)
+
+    def _get_health(self) -> None:
+        """GET /api/health"""
+        self._json({"ok": True, "time": config.utcnow().isoformat()})
+
+    def _get_metrics(self) -> None:
+        """GET /api/metrics: KPI export (Prometheus text format) for scrape tools."""
+        body = (metrics.render() + kpis.prometheus_text() + "\n").encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(body)
+
+    def _get_llm(self) -> None:
+        """GET /api/llm"""
+        self._json(self._llm_payload())
+
+    def _get_connections(self) -> None:
+        """GET /api/connections"""
+        self._json(self._connections_payload())
+
+    def _get_spec_file(self, name: str) -> None:
+        """GET /api/projects/<name>/spec.yaml"""
+        # The path comes from the loaded project, never from the request.
+        spec = load_projects().get(name)
+        p = Path(spec["_path"]) if spec else None
+        if p and p.is_file():
+            body = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/yaml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+        else:
+            self._json({"error": t("api.unknown_project")}, 404)
+
+    def _get_spec(self, name: str) -> None:
+        """GET /api/projects/<name>/spec[?raw=1]"""
+        specs = load_projects()
+        if name not in specs:
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        # The path comes from the loaded project, never from the request.
+        p = Path(specs[name]["_path"])
+        if self._query_params().get("raw") == "1":
+            # Raw (non-expanded) spec as draft source for the
+            # UI graph editor: vars literal, use:/insert: un-inlined, all
+            # loop keys preserved. + _hash for the optimistic lock.
+            if not p.is_file():
+                self._json({"error": t("api.unknown_project")}, 404)
+                return
+            raw = load_spec_raw(p)
+            raw["_hash"] = spec_hash(p)
+            self._json(raw)
+        else:
+            expanded = dict(specs[name])
+            expanded["_hash"] = spec_hash(p)
+            self._json(expanded)
+
+    def _get_branches(self, name: str) -> None:
+        """GET /api/projects/<name>/branches"""
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        repo = spec.get("repo") or {}
+        b = branches.list_branches(spec["root"]) if repo else []
+        self._json({"branches": b, "current": repo.get("branch", "-")})
+
+    def _get_template_params(self, tname: str) -> None:
+        """GET /api/templates/<name>/params[?project=]"""
+        # Template parameters (params block) for the UI graph editor:
+        # shows which with: keys a template knows + their defaults.
+        # ?project=<name> → template resolution as in expansion
+        # (project-local <spec folder>/templates take precedence).
+        q = self._query_params()
+        proj = q.get("project")
+        if proj and proj not in load_projects():
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        proj_path = spec_path(proj) if proj else None
+        try:
+            tpl = _load_template(tname, proj_path)
+        except (ValueError, OSError, yaml.YAMLError) as e:
+            self._json({"error": str(e)}, 404)
+            return
+        self._json({"name": tname, "params": tpl.get("params") or {}})
+
+    def _get_retry_chains(self) -> None:
+        """GET /api/retry-chains[?project=&state=]"""
+        # Retry chains (ADR 0036) for the UI ("Filed away" list). Optional
+        # ?project=<name> filters; ?state=<state> filters the state.
+        params = self._query_params()
+        proj = params.get("project")
+        state = params.get("state")
+        if state is not None:
+            try:
+                state = retry_chains.ChainState(state)
+            except ValueError:
+                self._json({"error": t("api.unknown_state", state=repr(state))}, 400)
+                return
+        chains = [
+            asdict(c)
+            for c in _chains_or_empty()
+            if (proj is None or c.project == proj) and (state is None or c.state is state)
+        ]
+        self._json({"chains": chains})
+
+    def _post_run(self) -> None:
+        """POST /api/runs"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name, lname = payload.get("project"), payload.get("loop")
+        if not name or not lname:
+            self._json({"error": t("api.project_loop_required")}, 400)
+            return
+        note = payload.get("note", "")
+        # Optional initial variables (K=V), e.g. issue_number for
+        # issue-driven loops — manual runs otherwise have no
+        # issue context (the on_issue trigger provides the variables).
+        # Validation BEFORE the claim: a 400 must never hold a run slot
+        # (the handler thread would otherwise die without release).
+        raw_vars = payload.get("vars")
+        if raw_vars is not None and not isinstance(raw_vars, dict):
+            self._json({"error": _t("server.vars_must_be_an_object")}, 400)
+            return
+        initial_vars = {str(k): str(v) for k, v in (raw_vars or {}).items()} or None
+
+        blocked = pause.manual_block_reason(name, lname)
+        if blocked:
+            self._json({"error": blocked}, 409)
+            return
+
+        self._json(*self._start_run(name, lname, note, initial_vars, "manual", actor=self._actor))
+
+    def _post_onetime(self) -> None:
+        """POST /api/schedule/onetime"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name, lname = payload.get("project"), payload.get("loop")
+        if not name or not lname:
+            self._json({"error": t("api.project_loop_required")}, 400)
+            return
+        try:
+            when = schedule.parse_when(payload.get("when", ""), datetime.now())
+            entry = schedule.add_onetime(name, lname, when, str(payload.get("note", "")))
+        except schedule.NotFoundError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "onetime": entry})
+
+    def _post_chat(self) -> None:
+        """POST /api/chat"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        msg = str(payload.get("message", "")).strip()
+        if not msg:
+            self._json({"error": t("api.message_required")}, 400)
+            return
+        # The client may send its own req_id (so it can cancel immediately
+        # before the response is there); otherwise we generate one.
+        req_id = str(payload.get("req_id", "")).strip() or config.now_id()
+        project = str(payload.get("project", ""))
+        cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
+        reply: str | None = None
+        who = self._who
+        done = threading.Event()
+
+        def work():
+            nonlocal reply
+            try:
+                reply = _chat(msg, project, req_id=req_id, who=who)
+            except Exception as e:
+                reply = f"✖ {e}"
+            finally:
+                done.set()
+                _finish_chat(req_id)
+
+        threading.Thread(target=work, daemon=True).start()
+        # Wait for the worker, but exit immediately if the user cancels.
+        # (The LLM call runs to completion in the background — daemon thread, result discarded.)
+        while not done.wait(timeout=0.2):
+            if cancel_event.is_set():
+                self._json({"reply": t("chat.cancelled"), "req_id": req_id})
+                return
+        self._json({"reply": reply, "req_id": req_id})
+
+    def _post_chat_cancel(self) -> None:
+        """POST /api/chat/cancel"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        rid = str(payload.get("req_id", "")).strip()
+        if not rid:
+            self._json({"error": t("api.req_id_required")}, 400)
+            return
+        ok = _cancel_chat(rid)
+        self._json({"ok": ok, "cancelled": ok})
+
+    def _decide_approval(self, approved: bool) -> None:
+        """Approve or reject the approval gate of a run."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name, run_id = payload.get("project"), payload.get("run_id")
+        if not name or not run_id:
+            self._json({"error": t("api.project_run_required")}, 400)
+            return
+        try:
+            reply, resumed = _chat_resume(name, run_id, approved, actor=self._actor)
+        except Exception as e:
+            self._json({"error": str(e)}, 400)
+            return
+        # resumed: True only if the resume worker was started.
+        # The UI then polls the run (with needs_approval grace), because the
+        # worker writes "running" to disk only shortly after this response.
+        # Project at its limit (max_parallel) → approval is queued (ADR 0015), resumed
+        # stays True. False (thread start error) → the UI shows the reason.
+        self._json({"ok": True, "reply": reply, "resumed": resumed})
+
+    def _post_approve(self) -> None:
+        """POST /api/approve"""
+        self._decide_approval(True)
+
+    def _post_reject(self) -> None:
+        """POST /api/reject"""
+        self._decide_approval(False)
+
+    def _post_llm(self) -> None:
+        """POST /api/llm"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name = str(payload.get("provider", "")).strip()
+        if not name:
+            self._json({"error": t("api.provider_required")}, 400)
+            return
+        try:
+            llm_registry.set_active(name)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json(self._llm_payload())
+
+    def _post_state(self, name: str) -> None:
+        """POST /api/projects/<name>/state"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        loop = str(payload.get("loop") or "") or None
+        try:
+            res = pause.set_state(
+                name,
+                loop,
+                str(payload.get("state", "")),
+                until=payload.get("until"),
+                actor=self._audit_actor,
+            )
+        except pause.UnknownTargetError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, **res})
+
+    def _post_branch(self, name: str) -> None:
+        """POST /api/projects/<name>/branch"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        branch = str(payload.get("branch", "")).strip()
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        if not spec.get("repo"):
+            self._json({"error": t("api.no_repo")}, 400)
+            return
+        if not branch:
+            self._json({"error": t("api.branch_required")}, 400)
+            return
+        available = branches.list_branches(spec["root"])
+        if available and branch not in available:
+            self._json({"error": t("api.branch_missing", branch=branch, available=", ".join(available))}, 400)
+            return
+        branches.save_override(name, branch)
+        self._json({"ok": True, "project": name, "branch": branch})
+
+    def _act_on_chain(self, dismiss: bool) -> None:
+        """UI actions on a retry chain (ADR 0036, decision 4): *dismiss* (pending/exhausted → dismissed) or
+        *retry now* (exhausted → immediate run with the full budget)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name, lname, tkey = payload.get("project"), payload.get("loop"), payload.get("trigger_key")
+        if not name or not lname or not tkey:
+            self._json({"error": t("api.chain_key_required")}, 400)
+            return
+        if dismiss:
+            chain = retry_chains.dismiss_chain(name, lname, tkey, actor=self._audit_actor)
+            if chain is None:
+                self._json({"error": t("api.chain_not_retryable")}, 404)
+                return
+            self._json({"ok": True, "chain": asdict(chain)})
+        else:
+            try:
+                # Bare name as with POST /api/runs: ends up in started_by (ADR 0030).
+                run_id = retry_chains.retry_now(name, lname, tkey, actor=self._actor)
+            except retry_chains.RetryBlocked as e:
+                self._json({"error": str(e)}, 409)
+                return
+            if run_id is None:
+                self._json({"error": t("api.chain_not_exhausted")}, 404)
+                return
+            self._json({"ok": True, "run_id": run_id})
+
+    def _post_chain_dismiss(self) -> None:
+        """POST /api/retry-chains/dismiss"""
+        self._act_on_chain(dismiss=True)
+
+    def _post_chain_retry(self) -> None:
+        """POST /api/retry-chains/retry-now"""
+        self._act_on_chain(dismiss=False)
+
+    def _put_spec(self, name: str) -> None:
+        """PUT /api/projects/<name>/spec (graph view): merge loops per loop, delete loops, update top-level fields.
+
+        Validation, atomic write and optimistic lock live in specs.save_spec (comments are preserved)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        base_hash = payload.get("base_hash")
+        if base_hash is not None and not isinstance(base_hash, str):
+            self._json({"error": _t("server.base_hash_must_be_a")}, 400)
+            return
+        try:
+            update = SpecUpdate.from_payload({k: v for k, v in payload.items() if k != "base_hash"})
+            saved = save_spec(name, update, base_hash=base_hash)
+        except KeyError:
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        except SpecConflict as e:
+            self._json({"error": str(e)}, 409)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "project": name, "spec": saved})
+
+    def _delete_onetime(self) -> None:
+        """DELETE /api/schedule/onetime"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        name, lname = payload.get("project"), payload.get("loop")
+        if not name or not lname:
+            self._json({"error": t("api.project_loop_required")}, 400)
+            return
+        entry = schedule.remove_onetime(name, lname)
+        if entry is None:
+            self._json({"error": t("api.no_onetime")}, 404)
+            return
+        self._json({"ok": True, "onetime": entry})
+
+    def _delete_connection(self, name: str) -> None:
+        """DELETE /api/connections/<name>"""
+        if connections.delete_connection(name):
+            self._json({"ok": True})
+        else:
+            self._json({"error": t("api.unknown_connection")}, 404)
 
     def _connection_put(self, name: str) -> None:
         """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
@@ -1338,6 +1390,278 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         }
 
 
+_H = FabrikantHandler
+_PROJECT = "/api/projects/<name>"
+_PROPOSAL = PROPOSALS_PATH + "/<id>"
+_CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
+_ONETIME = "/api/schedule/onetime"
+
+#: Every route of the HTTP API; ``docs/api.md`` is generated from it (``scripts/docgen.py``).
+ROUTES: tuple[Route, ...] = (
+    # Login and liveness
+    Route("GET", "/api/health", _H._get_health, "Liveness"),
+    Route("GET", "/api/session", _H._get_session, "Auth mode and, when logged in, user, role and CSRF token"),
+    Route(
+        "POST",
+        "/api/login",
+        _H._login,
+        "Log in with a local user; sets the session cookie (`FABRIKANT_AUTH=local`)",
+        body='{"user","password"}',
+    ),
+    Route("POST", "/api/logout", _H._logout, "End the session"),
+    Route("GET", oidc.LOGIN_PATH, _H._get_oidc_login, "Redirect to the identity provider (`FABRIKANT_AUTH=oidc`)"),
+    Route(
+        "GET",
+        oidc.CALLBACK_PATH,
+        _H._get_oidc_callback,
+        "Return from the identity provider (`FABRIKANT_AUTH=oidc`)",
+        query="code=&state=",
+    ),
+    # Projects, specs, templates
+    Route("GET", "/api/projects", _H._get_projects, "Projects + loops + last run + github/notify"),
+    Route(
+        "GET",
+        f"{_PROJECT}/spec",
+        _H._get_spec,
+        "Full (expanded) spec + `_hash` (optimistic lock). With `raw=1` the unexpanded spec (vars verbatim, "
+        "`use:`/`insert:` un-inlined, all loop keys): the draft source for the UI graph editor",
+        query="raw=",
+    ),
+    Route(
+        "PUT",
+        f"{_PROJECT}/spec",
+        _H._put_spec,
+        "Spec edit (graph view): merge + delete loops per loop, set top-level fields; `base_hash` ≠ current hash "
+        "→ 409. Validation + atomic write, comments preserved",
+        body='{"loops"?,"remove_loops"?,"description"?,"max_parallel"?,"base_hash"?}',
+    ),
+    Route("GET", f"{_PROJECT}/spec.yaml", _H._get_spec_file, "The spec file as it is on disk (YAML)"),
+    Route(
+        "GET",
+        "/api/templates/<name>/params",
+        _H._get_template_params,
+        "Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence",
+        query="project=",
+    ),
+    Route("GET", f"{_PROJECT}/branches", _H._get_branches, "Available branches + current branch (ADR 0004)"),
+    Route(
+        "POST",
+        f"{_PROJECT}/branch",
+        _H._post_branch,
+        "Switch the target branch (override, ADR 0004)",
+        body='{"branch"}',
+    ),
+    Route(
+        "POST",
+        f"{_PROJECT}/state",
+        _H._post_state,
+        "Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019)",
+        body='{"state","loop"?,"until"?}',
+    ),
+    # Runs
+    Route(
+        "GET",
+        "/api/runs",
+        _H._runs_response,
+        "Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or "
+        "`cursor`, the history search: free text (run ID, loop, trigger, status, note, step summaries; not the "
+        "log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` "
+        "(ADR 0034, 0035)",
+        query="project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=",
+    ),
+    Route(
+        "POST",
+        "/api/runs",
+        _H._post_run,
+        "Start a run; if the project is running, it is queued (202, `queued: true`, record status `queued`) and "
+        "starts with priority over trigger runs (ADR 0015). The response contains `run_id`",
+        body='{"project","loop","note"?,"vars"?}',
+    ),
+    Route(
+        "GET",
+        "/api/run/<id>",
+        _H._get_run,
+        "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound)",
+        query="project=",
+    ),
+    Route(
+        "GET", "/api/run/<id>/log", _H._run_log, "Raw run log as plain text (tail via `lines`)", query="project=&lines="
+    ),
+    Route(
+        "POST",
+        "/api/run/<id>/cancel",
+        _H._cancel_run,
+        "Request the end of a running run (operator): remote runs are cancelled at the substrate, in-process ones "
+        "are rejected with 409 (`202` with the cancelled run)",
+        query="project=",
+    ),
+    Route(
+        "GET",
+        "/api/run/<id>/stream",
+        _H._run_stream,
+        "Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` "
+        "(byte offset); secrets redacted (ADR 0038)",
+        query="project=&offset=",
+    ),
+    Route(
+        "GET",
+        "/api/run/<id>/transcript",
+        _H._run_transcript,
+        "Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038)",
+        query="project=&after=&limit=",
+    ),
+    Route(
+        "GET",
+        "/api/run/<id>/events",
+        _H._run_events,
+        "Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON "
+        "string); works for legacy JSON and SQL runs. Backs the web UI trace view",
+        query="project=",
+    ),
+    # Schedule, approvals, retry chains
+    Route(
+        "GET",
+        "/api/schedule",
+        _H._get_schedule,
+        "Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; "
+        "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context)",
+    ),
+    Route(
+        "POST",
+        _ONETIME,
+        _H._post_onetime,
+        "Schedule a one-time run (`when`: `15:05` · `in 10 min` · ISO-8601); replaces an existing entry per "
+        "loop; the scheduler fires it (disabled → dropped, paused → runs)",
+        body='{"project","loop","when","note"?}',
+    ),
+    Route("DELETE", _ONETIME, _H._delete_onetime, "Remove a scheduled one-time run", body='{"project","loop"}'),
+    Route(
+        "POST",
+        "/api/approve",
+        _H._post_approve,
+        "Pass an approval gate; the response contains `resumed` (bool)",
+        body='{"project","run_id"}',
+    ),
+    Route(
+        "POST",
+        "/api/reject",
+        _H._post_reject,
+        "Reject an approval gate; the response contains `resumed` (bool)",
+        body='{"project","run_id"}',
+    ),
+    Route(
+        "GET",
+        "/api/retry-chains",
+        _H._get_retry_chains,
+        "Retry chains (ADR 0036), e.g. the shelved ones",
+        query="project=&state=",
+    ),
+    Route(
+        "POST",
+        "/api/retry-chains/dismiss",
+        _H._post_chain_dismiss,
+        "Dismiss a retry chain",
+        body='{"project","loop","trigger_key"}',
+    ),
+    Route(
+        "POST",
+        "/api/retry-chains/retry-now",
+        _H._post_chain_retry,
+        "Start an exhausted retry chain again with a full budget",
+        body='{"project","loop","trigger_key"}',
+    ),
+    # Chat and settings
+    Route(
+        "POST",
+        "/api/chat",
+        _H._post_chat,
+        "Chat (command or LLM); answers with `req_id`",
+        body='{"message","project"?,"req_id"?}',
+    ),
+    Route(
+        "POST", "/api/chat/cancel", _H._post_chat_cancel, "Cancel a running chat request (UI button)", body='{"req_id"}'
+    ),
+    Route("GET", "/api/llm", _H._get_llm, "LLM providers (never the key) + active provider"),
+    Route("POST", "/api/llm", _H._post_llm, "Set the active LLM provider (persisted)", body='{"provider"}'),
+    Route(
+        "GET",
+        auth.CONNECTIONS_PREFIX,
+        _H._get_connections,
+        "Named connections without their secrets, plus the selectable drivers (ADR 0052)",
+    ),
+    Route(
+        "PUT",
+        _CONNECTION,
+        _H._connection_put,
+        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it",
+        body='{"kind","secret"?,"clear_secret"?,...}',
+    ),
+    Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    # Spec proposals
+    Route(
+        "GET",
+        PROPOSALS_PATH,
+        _H._list_proposals,
+        "Spec-change proposals made by MCP agents (metadata; default status `pending`)",
+        query="project=&status=",
+    ),
+    Route("GET", _PROPOSAL, _H._get_proposal, "One proposal with its diff"),
+    Route(
+        "POST", f"{_PROPOSAL}/apply", _H._apply_proposal, "Apply a proposal, like `fabrikant proposals` ([MCP](mcp.md))"
+    ),
+    Route(
+        "POST",
+        f"{_PROPOSAL}/reject",
+        _H._reject_proposal,
+        "Reject a proposal, like `fabrikant proposals` ([MCP](mcp.md))",
+    ),
+    # KPIs
+    Route(
+        "GET",
+        "/api/kpis",
+        _H._get_kpis,
+        "Factory KPIs ([roadmap](roadmap.md#factory-kpis-draft-5-the-definitions-fabrikant-aims-to-compute)) per "
+        "project/loop + total: cycle time (start → accept, successful runs: avg/median/max), judge veto rate (runs "
+        "with a review and `changes_requested`), defect escape (proxy: an outcome failure after an earlier "
+        "successful run of the same loop = escaped; runs with a red `verify`/veto/outcome failure otherwise = "
+        "caught). Also per group: `failed` (status `fail`/`error`), `runtime_s` (count/sum/mean/max over all "
+        "finished runs) and `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`). Rates are "
+        "`null` without data",
+        query="project=&from=&to=",
+    ),
+    Route(
+        "GET",
+        "/api/kpis/costs",
+        _H._get_costs,
+        "Cost rollup per project (runs, tokens, `cost_usd`, per backend) over the period (`from`/`to` as in the "
+        "history, `to` as a date = the whole day) + total; the run list carries `cost` per row",
+        query="project=&from=&to=",
+    ),
+    Route(
+        "GET",
+        "/api/metrics",
+        _H._get_metrics,
+        "Prometheus text format: server metrics and the KPIs as `fabrikant_kpi_*{project,loop}` gauges",
+    ),
+    # Intake from other servers
+    Route(
+        "POST",
+        webhook.WEBHOOK_PATH_PREFIX + "<project>/<loop>",
+        _H._webhook,
+        "Start a run from an `on_webhook` trigger ([triggers](triggers.md))",
+        signed=True,
+    ),
+    Route(
+        "POST",
+        alerts.ALERT_PATH_PREFIX + "<project>/<loop>",
+        _H._alert,
+        "Start a triage run from an `on_alert` trigger ([triggers](triggers.md))",
+        signed=True,
+    ),
+)
+
+
 EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
@@ -1361,8 +1685,24 @@ def _take_over_remote_runs() -> None:
         print(t("runs.substrate_unknown", e=e))
 
 
+def _check_sandbox_runtime() -> None:
+    """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
+
+    Never fails the start: a runtime problem fails the sandboxed steps (class `environment`), not the server."""
+    try:
+        runtime = create_runtime()
+    except sandbox.SandboxError as e:
+        print(t("server.sandbox_runtime_problem", name=registry.configured_runtime(), problem=e))
+        return
+    if problem := runtime.diagnose():
+        print(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
+    if n := runtime.sweep():
+        print(f"[fabrikant] removed {n} orphaned sandbox executions")
+
+
 def serve(port: int | None = None, host: str | None = None):
-    """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030)."""
+    """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -1372,9 +1712,10 @@ def serve(port: int | None = None, host: str | None = None):
     check_launcher()  # a broken FABRIKANT_LAUNCHER setup stops here, not at the first run
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
+    registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
-    if sandbox.sandbox_enabled() and (n := sandbox.sweep_stale_containers()):
-        print(f"[fabrikant] removed {n} orphaned sandbox containers")
+    if sandbox.sandbox_enabled():
+        _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
     _take_over_remote_runs()
     for wt in cleanup_orphaned_worktrees():  # Reste gecrashter Runs (ADR 0028)

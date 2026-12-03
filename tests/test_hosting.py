@@ -271,8 +271,8 @@ class TestGitLabBehaviour:
 
         def fake_request(self, method, path, payload=None, *, raw=False):
             calls.append(path)
-            # forward (base->head) count 2, reverse (head->base) count 1
-            return {"commit": {"count": 2 if "from=main" in path else 1}}
+            # GitLab's shape: the commits themselves. Two forward (base->head), one in reverse.
+            return {"commits": [{"id": "a"}, {"id": "b"}] if "from=main" in path else [{"id": "c"}]}
 
         monkeypatch.setattr(GitLabProvider, "_request", fake_request)
         res = GitLabProvider().compare("o/n", "main", "feat")
@@ -281,25 +281,77 @@ class TestGitLabBehaviour:
         assert any("from=feat&to=main" in c for c in calls)
 
     def test_compare_identical_refs_null_commit(self, monkeypatch):
-        # GitLab returns {"commit": null} for an empty/identical compare — must not crash.
+        # An empty/identical compare has no commits and ``commit: null`` — must not crash.
+        identical = {"commit": None, "commits": []}
         monkeypatch.setattr(
-            GitLabProvider, "_request", lambda self, method, path, payload=None, *, raw=False: {"commit": None}
+            GitLabProvider, "_request", lambda self, method, path, payload=None, *, raw=False: identical
         )
         res = GitLabProvider().compare("o/n", "main", "main")
         assert res == CompareResult(ahead_by=0, behind_by=0)
 
     def test_post_review_approve_vs_request_changes(self, monkeypatch):
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[str, str, dict | None]] = []
 
         def fake_request(self, method, path, payload=None, *, raw=False):
-            seen.append((method, path))
+            seen.append((method, path, payload))
 
         monkeypatch.setattr(GitLabProvider, "_request", fake_request)
         p = GitLabProvider()
         p.post_review("o/n", 4, event="APPROVE")
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/approve", {})]
+        seen.clear()
         p.post_review("o/n", 4, event="REQUEST_CHANGES", body="fix pls")
-        assert ("POST", "/projects/o%2Fn/merge_requests/4/approve") in seen
-        assert ("POST", "/projects/o%2Fn/merge_requests/4/notes") in seen
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/notes", {"body": "fix pls"})]
+        seen.clear()
+        p.post_review("o/n", 4, event="APPROVE", body="looks good <!-- marker -->")
+        assert seen == [  # approve first: a refused approval leaves no note behind
+            ("POST", "/projects/o%2Fn/merge_requests/4/approve", {}),
+            ("POST", "/projects/o%2Fn/merge_requests/4/notes", {"body": "looks good <!-- marker -->"}),
+        ]
+
+    def test_post_review_binds_approval_to_the_head(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        GitLabProvider().post_review("o/n", 4, event="APPROVE", commit_id="a" * 40)
+        assert rec.calls == [("POST", "/projects/o%2Fn/merge_requests/4/approve", {"sha": "a" * 40})]
+
+    def test_post_review_folds_inline_comments_into_the_note(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        GitLabProvider().post_review(
+            "o/n",
+            4,
+            event="REQUEST_CHANGES",
+            body="summary",
+            comments=[{"path": "a.py", "line": 3, "body": "bug"}],
+        )
+        assert rec.calls == [
+            (
+                "POST",
+                "/projects/o%2Fn/merge_requests/4/notes",
+                {"body": "summary\n\n**`a.py:3`**\nbug"},
+            )
+        ]
+
+    def test_list_reviews_maps_marked_notes_and_skips_system_notes(self, monkeypatch):
+        marker = "<!-- fabrikant-review verdict=approved sha=" + "a" * 40 + " -->"
+        rec = _Recorder(
+            {
+                "/notes": [
+                    {"body": marker, "author": {"username": "reviewer"}, "created_at": "2026-01-01"},
+                    {"body": "approved this merge request", "author": {"username": "reviewer"}, "system": True},
+                ]
+            }
+        )
+        _install(monkeypatch, rec)
+        reviews = GitLabProvider().list_reviews("o/n", 4)
+        assert [(r.author, r.body) for r in reviews] == [("reviewer", marker)]
+        assert "order_by=created_at" in rec.calls[0][1] and "sort=asc" in rec.calls[0][1]
+
+    def test_get_pr_normalizes_author(self, monkeypatch):
+        rec = _Recorder({"/merge_requests/4": {"iid": 4, "author": {"username": "author"}}})
+        _install(monkeypatch, rec)
+        assert GitLabProvider().get_pr("o/n", 4).author == "author"
 
     def test_edit_issue_state_maps_to_event(self, monkeypatch):
         seen: list[dict] = []
@@ -423,6 +475,7 @@ class TestGitLabApiSurface:
         assert [i.number for i in out] == [1, 2]
         query = rec.calls[0][1].split("?", 1)[1]
         assert "labels=a" in query and "order_by=created_at" in query and "sort=asc" in query
+        assert "state=opened" in query  # GitLab rejects GitHub's "open"
 
     def test_create_comment(self, monkeypatch):
         rec = _Recorder({"/notes": {"id": 9, "body": "hi", "author": {"username": "u"}}})
@@ -466,7 +519,7 @@ class TestGitLabApiSurface:
         _install(monkeypatch, rec)
         out = GitLabProvider().merge_pr("o/n", 4, method="squash")
         assert out.number == 4
-        assert rec.calls[0][0] == "PUT"
+        assert any(method == "PUT" and path.endswith("/merge") for method, path, *_ in rec.calls)
 
     def test_pr_files_and_diff(self, monkeypatch):
         changes = [
@@ -773,7 +826,7 @@ class TestRegistry:
         assert "myhost" in registry_mod.registered_providers()
 
     def test_get_provider_uses_registered_name(self, clean_registry):
-        sentinel = object()
+        sentinel = _MinimalProvider()  # a Provider: handed out as it is, not wrapped
         registry_mod.register_provider("customhost", lambda r, s, role: sentinel)  # pyright: ignore[reportArgumentType]
         assert get_provider("o/n", spec={"hosting": "customhost"}) is sentinel
 
@@ -879,3 +932,229 @@ class TestBaseProvider:
                 return "ok"
 
         assert _WithBranch().update_branch("o/n", 1) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "from_fork"),
+    [(1, 1, False), (2, 1, True), (None, 1, True), (None, None, True)],
+)
+def test_gitlab_merge_request_from_fork(source, target, from_fork):
+    from fabrikant.hosting.gitlab import _pr_from
+
+    raw = {"iid": 1, "source_project_id": source, "target_project_id": target}
+    assert _pr_from(raw).from_fork is from_fork
+
+
+def test_gitlab_diff_names_the_files(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    changes = [
+        {"old_path": "a.py", "new_path": "a.py", "diff": "@@ -1 +1 @@\n-x\n+y\n"},
+        {"old_path": "new.py", "new_path": "new.py", "new_file": True, "diff": "@@ -0,0 +1 @@\n+z"},
+        {"old_path": "old.py", "new_path": "old.py", "deleted_file": True, "diff": ""},
+    ]
+    monkeypatch.setattr(GitLabProvider, "_mr_changes", lambda self, ref, number: changes)
+
+    assert GitLabProvider().pr_diff("o/r", 1) == (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+z\n"
+        "diff --git a/old.py b/old.py\n--- a/old.py\n+++ /dev/null\n"
+    )
+
+
+def test_gitlab_labels_the_merge_request_not_the_issue(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    calls = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: calls.append((method, path, payload))
+    )
+
+    GitLabProvider().add_pr_labels("o/r", 7, ["a", "b"])
+    GitLabProvider().add_pr_labels("o/r", 7, [])
+
+    assert calls == [("PUT", "/projects/o%2Fr/merge_requests/7", {"add_labels": "a,b"})]
+
+
+def test_gitlab_lists_merge_requests_by_branch_without_owner(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: paths.append(path) or []
+    )
+
+    GitLabProvider().list_prs("o/r", head="o:feature/x")
+
+    assert "source_branch=feature%2Fx" in paths[0]
+
+
+def _merge_with_statuses(monkeypatch, statuses, *, sha=None, field="detailed_merge_status"):
+    """Merge with GET answers carrying ``statuses`` one by one (then ``mergeable``); the recorded calls."""
+    from fabrikant.hosting import gitlab as gitlab_module
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    pending = iter(statuses)
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        calls.append((method, path.rsplit("/", 1)[-1], payload))
+        return {field: next(pending, "mergeable"), "iid": 4, "state": "merged"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+    monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
+    GitLabProvider().merge_pr("o/n", 4, sha=sha)
+    return calls
+
+
+def test_gitlab_merge_waits_while_the_merge_status_is_computed(monkeypatch):
+    calls = _merge_with_statuses(monkeypatch, ["checking", "unchecked", "approvals_syncing"], sha="abc")
+
+    assert [m for m, *_ in calls[:4]] == ["GET"] * 4  # three pending answers, then mergeable
+    assert ("PUT", "merge", {"sha": "abc"}) in calls  # the head guard reaches the host
+
+
+def test_gitlab_merge_without_sha_sends_no_guard(monkeypatch):
+    calls = _merge_with_statuses(monkeypatch, [])
+
+    assert ("PUT", "merge", {}) in calls
+
+
+def test_gitlab_merge_reads_the_older_merge_status(monkeypatch):
+    """GitLab before 15.6 has no ``detailed_merge_status``: its ``merge_status`` says the same."""
+    calls = _merge_with_statuses(monkeypatch, ["checking"], field="merge_status")
+
+    assert [m for m, *_ in calls[:2]] == ["GET", "GET"]
+
+
+def test_gitlab_merge_does_not_wait_forever(monkeypatch):
+    from fabrikant.hosting import gitlab as gitlab_module
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    clock = iter(range(0, 1000, 20))
+    calls: list[str] = []
+
+    def always_checking(self, method, path, payload=None, **kw):
+        calls.append(method)
+        return {"detailed_merge_status": "checking", "iid": 4}
+
+    monkeypatch.setattr(gitlab_module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(gitlab_module.time, "sleep", lambda s: None)
+    monkeypatch.setattr(GitLabProvider, "_request", always_checking)
+
+    GitLabProvider().merge_pr("o/n", 4)
+
+    assert "PUT" in calls  # gives up waiting after the bound and lets the host answer
+    assert calls.count("GET") < 10
+
+
+def test_gitlab_closed_merge_requests_include_the_merged_ones(monkeypatch):
+    """GitHub's `closed` covers merged pull requests; GitLab lists them under their own state."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    states: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        state = path.split("state=", 1)[1].split("&", 1)[0]
+        states.append(state)
+        return [{"iid": 1 if state == "closed" else 2, "state": state}]
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    prs = GitLabProvider().list_prs("o/r", state="closed")
+
+    assert states == ["closed", "merged"]
+    assert [(pr.number, pr.state) for pr in prs] == [(1, "closed"), (2, "merged")]
+
+
+def test_gitlab_edits_the_merge_request_not_the_issue(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    calls = []
+    monkeypatch.setattr(
+        GitLabProvider, "_request", lambda self, method, path, payload=None, **kw: calls.append((method, path, payload))
+    )
+
+    GitLabProvider().edit_pr("o/r", 7, body="b", state="closed", state_reason="completed")
+
+    assert calls == [("PUT", "/projects/o%2Fr/merge_requests/7", {"description": "b", "state_event": "close"})]
+
+
+def test_edit_pr_defaults_to_the_issue_call():
+    """GitHub numbers pull requests like issues: the default is the issue call with the same arguments."""
+    from fabrikant.hosting.github import GitHubProvider
+
+    seen = {}
+
+    class _Hub(GitHubProvider):
+        def edit_issue(self, ref, number, **changes):
+            seen.update(changes, number=number)
+
+    _Hub().edit_pr("o/r", 3, state="closed", state_reason="not_planned")
+
+    assert seen == {
+        "number": 3,
+        "title": None,
+        "body": None,
+        "state": "closed",
+        "state_reason": "not_planned",
+        "duplicate_issue_id": None,
+    }
+
+
+def test_gitlab_merge_request_commits_oldest_first_with_parents(monkeypatch):
+    """GitLab lists the newest commit first and may leave out the parents; the commit itself names them."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        paths.append(path)
+        if "/merge_requests/4/commits" in path:
+            return [
+                {"id": "b", "message": "second", "committed_date": "2026-12-01T10:00:00Z", "parent_ids": ["a"]},
+                {"id": "a", "message": "first", "committed_date": "2026-12-01T09:00:00Z"},
+            ]
+        return {"id": "a", "message": "first", "parent_ids": ["root"], "committed_date": "2026-12-01T09:00:00Z"}
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+
+    commits = GitLabProvider().pr_commits("o/r", 4)
+
+    assert [(c.sha, c.parents, c.message) for c in commits] == [("a", ["root"], "first"), ("b", ["a"], "second")]
+    assert paths[-1] == "/projects/o%2Fr/repository/commits/a"
+
+
+def test_gitlab_authenticated_login_and_note_order(monkeypatch):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    paths: list[str] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        paths.append(path)
+        return {"username": "root"} if path == "/user" else []
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+    gitlab = GitLabProvider()
+
+    assert gitlab.authenticated_login() == "root"
+    gitlab.list_pr_comments("o/r", 4)
+    gitlab.list_comments("o/r", 4)
+    assert all("order_by=created_at&sort=asc" in p for p in paths[1:])  # the port promises the oldest first
+
+
+def test_port_defaults_for_commits():
+    from fabrikant.hosting.github import GitHubProvider
+
+    # pr_commits is not implemented by the GitHub adapter (port default → HostingNotSupported).
+    with pytest.raises(HostingNotSupported):
+        GitHubProvider().pr_commits("o/r", 1)
+
+
+def test_subprocess_env_hands_the_provider_selection_on():
+    from fabrikant.hosting import subprocess_env
+
+    spec = {"hosting": "gitlab", "gitlab_host": "gl.example", "gitlab_base_url": " ", "github": "o/r"}
+
+    assert subprocess_env(spec) == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gl.example"}
+    assert subprocess_env({}) == {}

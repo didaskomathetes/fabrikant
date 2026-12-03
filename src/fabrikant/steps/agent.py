@@ -12,7 +12,7 @@ from ..backends import AgentBackend, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
-from ..context import _cap, _substitute, step_workdir
+from ..context import _cap, _substitute, step_workdir, unresolved_issue_vars
 from ..failures import (
     ConfigError,
     Failure,
@@ -52,6 +52,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         prompt = pf.read_text(encoding="utf-8").strip()
     if not prompt:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
+    if unresolved := unresolved_issue_vars(prompt, ctx):
+        emit(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)))
     prompt = _substitute(prompt, ctx) + render_extra_context(ctx, step, emit)
     backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
     if backend_name:
@@ -146,7 +148,8 @@ def _session_failure(last: dict) -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
-    ``outcome`` — the model produced no usable verdict, retrying the session does not heal it."""
+    ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
+    keeps the work), see :func:`_step_agent_backend`."""
     reported = from_result(last)
     if reported.kind is not FailureKind.UNKNOWN:
         return reported
@@ -155,6 +158,18 @@ def _session_failure(last: dict) -> Failure:
     if last.get("prose_failure"):
         return Failure(FailureKind.OUTCOME)
     return classify_agent_output(str(last.get("text") or ""))
+
+
+def _restart_reason(last: dict, failure: Failure) -> str | None:
+    """Why a failed session is worth restarting: ``"prose"`` (the model ended with prose instead
+    of a result), ``"transient"`` (retryable status or text-classified transient error, e.g. a
+    truncated stream), or ``None``. Context exhaustion is decided by the caller — it wins over
+    both reasons."""
+    if last.get("prose_failure"):
+        return "prose"
+    if last.get("retryable") or failure.kind is FailureKind.TRANSIENT:
+        return "transient"
+    return None
 
 
 def _context_exhausted(sid: str, emit) -> Failure:
@@ -192,7 +207,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
-    fragment = text[-(_FAILURE_TEXT_CHARS - 1):]
+    fragment = text[-(_FAILURE_TEXT_CHARS - 1) :]
     if len(text) > _FAILURE_TEXT_CHARS:
         # the cut can start mid-word; snap to the next word boundary and mark the gap
         # (the ellipsis is part of the budget, so the summary stays one cut, ≤ budget)
@@ -332,8 +347,10 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       raise, e.g. opencode serve down/restart) do NOT kill the run — the
       step keeps polling with backoff until the step timeout is reached. Only
       then is the persistent error reported.
-    - **Status errors** (`poll()` → `failed` + `retryable`) restart the session
-      (`step.retries`, default 2 → max. 3 attempts, backoff 5s, 15s, …).
+    - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
+      with prose instead of an error (`prose_failure`), and text-classified
+      transient errors restart the session (`step.retries`, default 2 → max. 3
+      attempts, backoff 5s, 15s, …).
     """
     stale_after = int(str(step.get("stale_after") or os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900)))
     if backend_name not in known_backends():
@@ -446,20 +463,30 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
                     if lg is not None:
                         _record_agent_messages(lg, messages, recorded_n, sname, flush=True)
-                    # Transient error + attempts left → restart.
+                    # Transient error / prose-only ending + attempts left → restart. The
+                    # builder keeps its worktree, so a fresh session (like pr_review's
+                    # verdict retry, #287) can continue after a session that "failed" only
+                    # because the model ended with prose. Text-classified transient errors
+                    # (e.g. a truncated stream) restart as well; context exhaustion does not.
                     exhausted = is_context_exhausted(str(last.get("text") or ""))
-                    if last.get("retryable") and not exhausted and attempt < max_retries:
+                    failure = _session_failure(last)
+                    reason = _restart_reason(last, failure)
+                    if reason and not exhausted and attempt < max_retries:
                         wait = 5 * (attempt + 1)
-                        emit(
-                            _t(
-                                "steps.agent.agent_transient_error_retry_in",
-                                backend_name=backend_name,
-                                v2=str(last.get("text", ""))[:80],
-                                wait=wait,
-                                v4=attempt + 2,
-                                v5=max_retries + 1,
-                            )
+                        # Note: the message key must be a literal inside `_t(...)` — the
+                        # i18n guard test (tests/test_backend_i18n.py) statically extracts
+                        # used keys only from direct calls.
+                        kw = dict(
+                            backend_name=backend_name,
+                            v2=str(last.get("text", ""))[:80],
+                            wait=wait,
+                            v4=attempt + 2,
+                            v5=max_retries + 1,
                         )
+                        if reason == "prose":
+                            emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
+                        else:
+                            emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
                         carry = _agent_usage(last, backend_name, model, carry, billing)
                         time.sleep(wait)
                         break  # → next for iteration (new session)

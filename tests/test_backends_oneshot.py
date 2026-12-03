@@ -1,9 +1,17 @@
 """OneShotCliBackend: Pipe-Mechanik gegen einen ECHTEN Subprozess (kein Fake)."""
 
+import shutil
 import sys
 import time
+import types
+from typing import cast
 
-from fabrikant.backends import OneShotCliBackend
+import pytest
+
+from fabrikant import sandbox
+from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
+from fabrikant.execution import registry as runtime_registry
+from fabrikant.runmodel import FailureKind
 
 # Deutlich größer als der Linux-Pipe-Puffer (64 KiB).
 _BIG_OUTPUT_BYTES = 1_000_000
@@ -160,7 +168,7 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    exchange = be._sessions[sid]["sandbox"]
+    exchange = be._sessions[sid]["execution"].exchange
     cmd = captured["cmd"]
     assert cmd[0] == "docker" and cmd[1] == "run"
     assert sandbox.container_name(sid) in cmd
@@ -174,17 +182,35 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
     assert "HOME=/home/agent" in cmd
     # Prozessende: kein Ergebnis-Bundle → nichts übernommen, Austausch aufgeräumt.
     assert be.poll(sid, str(tmp_path))["status"] == "done"
-    assert not exchange.tmpdir.exists() and "sandbox" not in be._sessions[sid]
+    assert not exchange.tmpdir.exists() and "execution" not in be._sessions[sid]
 
 
-def test_sandbox_result_rejection_fails_the_step(tmp_path, monkeypatch):
-    from fabrikant import sandbox
+class _RecordingExecution:
+    """Stand-in for an execution of the sandbox runtime port (``Execution``): records finish and discard."""
 
+    def __init__(self, error: Exception | str = "") -> None:
+        self.error = error
+        self.calls: list[str] = []
+
+    def finish(self) -> bool:
+        from fabrikant import sandbox
+
+        self.calls.append("finish")
+        if isinstance(self.error, Exception):
+            raise self.error
+        if self.error:
+            raise sandbox.SandboxError(self.error)
+        return True
+
+    def discard(self) -> None:
+        self.calls.append("discard")
+
+
+def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["sandbox"] = object()
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, wd: ("Ergebnis abgewiesen: Pfad '.git/x' berührt .git", False))
+    be._sessions[sid]["execution"] = _RecordingExecution("Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -203,10 +229,8 @@ def test_retryable_result_rejection_is_marked_retryable(tmp_path, monkeypatch):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["sandbox"] = object()
-    monkeypatch.setattr(
-        sandbox, "finish_exchange",
-        lambda ex, wd: ("Result rejected: does not descend from the base commit", True),
+    be._sessions[sid]["execution"] = _RecordingExecution(
+        sandbox.SandboxResultRejected("Result rejected: does not descend from the base commit", retryable=True)
     )
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
@@ -217,19 +241,15 @@ def test_retryable_result_rejection_is_marked_retryable(tmp_path, monkeypatch):
     assert r.get("retryable") is True
 
 
-def test_cancel_discards_sandbox_exchange(tmp_path, monkeypatch):
-    """Abgebrochener Run: Ergebnis wird nicht übernommen, Bundle-Verzeichnis und Refs verschwinden."""
-    from fabrikant import sandbox
-
-    discarded: list = []
-    monkeypatch.setattr(sandbox, "discard_exchange", lambda ex, wd: discarded.append(ex))
+def test_cancel_discards_sandbox_exchange(tmp_path):
+    """Abgebrochener Run: Ergebnis wird nicht übernommen, die Execution wird verworfen (nicht beendet)."""
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    marker = object()
-    be._sessions[sid]["sandbox"] = marker
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
     be.cancel(sid, str(tmp_path))
-    assert discarded == [marker] and "sandbox" not in be._sessions[sid]
+    assert execution.calls == ["discard"] and "execution" not in be._sessions[sid]
 
 
 def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
@@ -255,15 +275,21 @@ def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     time.sleep(0.3)  # Prozess ist alive
+    from fabrikant.execution.docker import DockerRuntime
+    from fabrikant.execution.exchange import ExchangeExecution
+
     stopped: list[str] = []
     discarded: list = []
     monkeypatch.setattr(sandbox, "stop_container", lambda session_id: stopped.append(session_id))
     monkeypatch.setattr(sandbox, "discard_exchange", lambda ex, wd: discarded.append(ex))
-    marker = object()
-    be._sessions[sid]["sandbox"] = marker  # Run lief in der Sandbox (Env-Flag ist hier aus)
+    marker = cast(sandbox.Exchange, types.SimpleNamespace(session_id=sid))
+    # Run lief in der Sandbox (Env-Flag ist hier aus): eine Docker-Execution mit Austausch.
+    be._sessions[sid]["execution"] = ExchangeExecution(
+        exchange=marker, top=str(tmp_path), transport=DockerRuntime(), argv=[], env={}, cwd=str(tmp_path)
+    )
     be.cancel(sid, str(tmp_path))
     assert stopped == [sid] and discarded == [marker]
-    assert "sandbox" not in be._sessions[sid]  # zuerst entfernt: poll() übernimmt nichts mehr
+    assert "execution" not in be._sessions[sid]  # zuerst entfernt: poll() übernimmt nichts mehr
     # SIGKILL-Wirkung: bis zur Reapung ein Tick
     deadline = time.monotonic() + 5.0
     r = be.poll(sid, str(tmp_path))
@@ -326,3 +352,68 @@ def test_tail_short_text_and_no_newline():
     assert _tail("kurz\n") == "kurz"
     assert _tail("x" * 50, limit=10) == "x" * 10
     assert _tail("a\nbb\nccc", limit=6) == "ccc"
+
+
+# ── where the CLI must exist: asked through the sandbox runtime port (ADR 0075) ──
+
+_ONE_SHOT_BACKENDS = [ClaudeCodeBackend, CodexBackend, CopilotBackend]
+
+
+@pytest.mark.parametrize("backend_cls", _ONE_SHOT_BACKENDS)
+@pytest.mark.parametrize("runtime", ["docker"])
+def test_isolated_cli_need_not_be_on_the_server_path(monkeypatch, backend_cls, runtime):
+    """Isolated, the CLI runs from the image: a server without it on its PATH is still healthy."""
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
+    be = backend_cls()
+    assert be.health() is True and be.diagnose() is None
+
+
+@pytest.mark.parametrize("backend_cls", _ONE_SHOT_BACKENDS)
+def test_host_cli_must_be_on_the_server_path(monkeypatch, backend_cls):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
+    be = backend_cls()
+    problem = be.diagnose()
+    assert be.health() is False and problem and be._cli() in problem
+    assert be.unhealthy_kind() is FailureKind.ENVIRONMENT
+
+
+def test_misconfigured_runtime_is_unhealthy_and_named(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, "no-such-runtime")
+    be = ClaudeCodeBackend()
+    problem = be.diagnose()
+    assert be.health() is False and problem and "no-such-runtime" in problem
+    assert be.unhealthy_kind() is FailureKind.ENVIRONMENT
+
+
+class _Exit127Backend(_EchoBackend):
+    """A CLI that itself exits 127 on the host."""
+
+    def _build_cmd(self) -> list[str]:
+        return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(127)"]
+
+
+def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
+    """Only an isolated execution reads 127 as "CLI not started": on the host a missing CLI never starts."""
+    r = _final(_Exit127Backend(), tmp_path)
+    assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r
+
+
+# ---------------------------------------------------------------- cap_tool_arg
+def test_cap_tool_arg_cuts_only_strings_over_the_cap():
+    from fabrikant.backends._oneshot import TOOL_ARG_MAX, cap_tool_arg
+
+    at_cap = "x" * TOOL_ARG_MAX
+    assert cap_tool_arg(at_cap) == at_cap
+    assert cap_tool_arg(at_cap + "y") == at_cap + "…"
+    assert cap_tool_arg("") == ""
+
+
+@pytest.mark.parametrize("value", [42, 1.5, True, None, ["x" * 1000], {"k": "x" * 1000}])
+def test_cap_tool_arg_leaves_non_strings_untouched(value):
+    from fabrikant.backends._oneshot import cap_tool_arg
+
+    assert cap_tool_arg(value) is value

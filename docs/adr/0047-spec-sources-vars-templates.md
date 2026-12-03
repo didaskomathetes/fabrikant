@@ -1,89 +1,91 @@
-# ADR 0047: Spec-Quellen, Pfadauflösung, `vars` und Loop-Templates
+# ADR 0047: Spec sources, path resolution, `vars` and loop templates
 
-**Status:** Akzeptiert (2026-10-26, Merge #329; vorgeschlagen 2026-10-23, 2026-10-25 Nummer 0041 → 0047 wegen Kollision mit offenem PR #332, Hinweis zum `scripts/`-Fallback; 2026-11-03 Nachtrag: Run-Worktrees außerhalb des Quell-Checkouts)
-**Herkunft:** Issue „Specs und Prompts außerhalb des Fabrikant-Repos“ (Portabilität). Verwandt: Datenverzeichnis-Entscheidung (Nr. 0016, noch nicht gemergt;
-`FABRIKANT_DATA` wird hier minimal als `config.DATA_DIR` eingeführt), ADR 0001 (Dogfooding).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-10-26, merge #329; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with open PR #332, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout)
+**Origin:** issue "Specs and prompts outside the Fabrikant repo" (portability). Related: data directory decision (no. 0016, not yet merged;
+`FABRIKANT_DATA` is introduced here minimally as `config.DATA_DIR`), ADR 0001 (dogfooding).
 
-Specs lagen fest in `FABRIKANT_HOME/projects`, `prompt_file` wurde relativ zu `FABRIKANT_HOME` aufgelöst, und
-`fabrikant.fabrikant.yaml` nannte den Repo-Namen 24-mal. Private Projekte mischten sich mit dem Tool-Code; ein
-Fork oder eine zweite Instanz musste Specs committen oder suchen-und-ersetzen.
+## Context
 
-## Entscheidung
+Specs were fixed in `FABRIKANT_HOME/projects`, `prompt_file` was resolved relative to `FABRIKANT_HOME`, and
+`fabrikant.fabrikant.yaml` named the repo 24 times. Private projects mixed with the tool code; a
+fork or a second instance had to commit specs or search and replace.
 
-1. **Spec-Quellen** (erster Treffer gewinnt):
-   1. `FABRIKANT_PROJECTS_PATH` — doppelpunkt-getrennt wie `PATH`; jeder Eintrag ist ein Ordner mit
-      `*.fabrikant.yaml|json` oder ein Repo mit `.fabrikant/fabrikant.yaml`;
-   2. `FABRIKANT_DATA/projects` (`config.PROJECTS_DIR`; ohne `FABRIKANT_DATA` = `FABRIKANT_HOME`, also wie bisher);
-   3. per `fabrikant project add <pfad>` registrierte Zielrepos (`state/registered-projects.json`), deren
-      `.fabrikant/fabrikant.yaml` automatisch gefunden wird;
-   4. mitgelieferte Beispiele `FABRIKANT_HOME/projects`.
+## Decision
 
-   Dieselbe `name:` in zwei Quellen ist ein Fehler: die höhere Quelle gewinnt zur Laufzeit,
-   `fabrikant validate` meldet jede verdeckte Spec und endet mit Exit 1. Spec im Zielrepo: ohne `name:` gilt der
-   Repo-Ordner, ohne `root:` das Repo selbst.
-2. **Pfade relativ zur Spec-Datei:** `prompt_file` (agent, review) und `scripts/…`-Referenzen in
-   Shell-Befehlen werden erst relativ zur Spec aufgelöst, dann relativ zu `FABRIKANT_HOME` (mitgelieferte
-   Prompts und Skripte, Rückwärtskompatibilität); absolute Pfade bleiben. Shell-Befehle behalten dabei
-   den Projekt-Worktree als `cwd`; nur vorhandene `scripts/…`-Pfade werden im Befehl absolut eingesetzt.
-3. **`vars:`** (Top-Level-Mapping): `{name}` wird beim Laden in allen Strings der Spec ersetzt. Besteht ein
-   String nur aus `{name}`, bleibt der Typ erhalten (Liste, Zahl). Nur Schlüssel aus `vars` werden ersetzt;
-   alle übrigen `{x}` bleiben Laufzeit-Variablen. Namen der Laufzeit-Variablen (`project`, `root`,
-   `issue_number`, …) sind als `vars`-Schlüssel verboten. `connection:`-Referenzen (#156) sind Folgearbeit.
-4. **Loop-Templates:** `templates/<name>.loop.yaml` (Suche: `<spec-ordner>/templates`, `FABRIKANT_DATA/templates`,
-   `FABRIKANT_HOME/templates`) mit `params:` (Defaults; `null` = Pflicht) und `loop:`. Ein Projekt bindet per
-   `use: <name>` und `with: {…}` ein. Rangfolge der Parameter: `with` > Spec-`vars` > Template-Default. Weitere
-   Loop-Schlüssel (`description`, `triggers`, `steps`, …) überschreiben die des Templates; `insert:
-   [{after: <step>, steps: […]}]` fügt Steps hinter benannte Template-Steps ein. Mitgeliefert: `develop`,
-   `review-pr`. Expansion läuft vor `vars`. Wir nutzen nur `use:` (kein zusätzliches `extends:`).
-5. **Prompts:** `prompts/fabrikant-*.prompt.md` bleiben projektspezifisch (Instanz-Parameter `prompt_file`);
-   generisch ist die Pipeline (Template), nicht der Prompt-Text.
+1. **Spec sources** (first hit wins):
+   1. `FABRIKANT_PROJECTS_PATH` — colon-separated like `PATH`; every entry is a folder with
+      `*.fabrikant.yaml|json` or a repo with `.fabrikant/fabrikant.yaml`;
+   2. `FABRIKANT_DATA/projects` (`config.PROJECTS_DIR`; without `FABRIKANT_DATA` = `FABRIKANT_HOME`, i.e. as before);
+   3. target repos registered via `fabrikant project add <path>` (`state/registered-projects.json`), whose
+      `.fabrikant/fabrikant.yaml` is found automatically;
+   4. bundled examples `FABRIKANT_HOME/projects`.
 
-## Konsequenzen
+   The same `name:` in two sources is an error: the higher source wins at runtime,
+   `fabrikant validate` reports every shadowed spec and ends with exit 1. Spec in the target repo: without `name:` the
+   repo folder applies, without `root:` the repo itself.
+2. **Paths relative to the spec file:** `prompt_file` (agent, review) and `scripts/…` references in
+   shell commands are resolved first relative to the spec, then relative to `FABRIKANT_HOME` (bundled
+   prompts and scripts, backward compatibility); absolute paths stay. Shell commands keep
+   the project worktree as `cwd`; only existing `scripts/…` paths are inserted into the command as absolute paths.
+3. **`vars:`** (top-level mapping): `{name}` is replaced in all strings of the spec at load time. If a
+   string consists only of `{name}`, the type is preserved (list, number). Only keys from `vars` are replaced;
+   all other `{x}` remain runtime variables. Names of the runtime variables (`project`, `root`,
+   `issue_number`, …) are forbidden as `vars` keys. `connection:` references (#156) are follow-up work.
+4. **Loop templates:** `templates/<name>.loop.yaml` (search: `<spec-folder>/templates`, `FABRIKANT_DATA/templates`,
+   `FABRIKANT_HOME/templates`) with `params:` (defaults; `null` = required) and `loop:`. A project includes one via
+   `use: <name>` and `with: {…}`. Precedence of the parameters: `with` > spec `vars` > template default. Further
+   loop keys (`description`, `triggers`, `steps`, …) override those of the template; `insert:
+   [{after: <step>, steps: […]}]` inserts steps after named template steps. Bundled: `develop`,
+   `review-pr`. Expansion runs before `vars`. We use only `use:` (no additional `extends:`).
+5. **Prompts:** `prompts/fabrikant-*.prompt.md` stay project-specific (instance parameter `prompt_file`);
+   what is generic is the pipeline (template), not the prompt text.
 
-- Zweites Projekt: 5–10 Zeilen Spec (siehe README). `fabrikant.fabrikant.yaml` ist eine Instanz der Templates.
-- Private Specs/Prompts liegen nicht
-  mehr im Repo; Migration im README.
-- Der Spec-Hash eines Runs deckt nur die Spec-Datei ab, nicht das Template.
-- Eine Spec aus `FABRIKANT_PROJECTS_PATH`/Zielrepo kann Shell-Steps enthalten: Quellen sind vertrauenswürdig
-  zu halten wie `FABRIKANT_HOME/projects`.
-- Der `FABRIKANT_HOME`-Fallback für `scripts/…` kann bei Namensgleichheit ein Fabrikant-Skript treffen, wo ein Zielrepo
-  sein eigenes Worktree-Skript meint (fehlt `scripts/x` neben der Spec, existiert aber in der Installation).
-  Skript-Namen zwischen Installation und Zielrepos eindeutig halten.
+## Consequences
 
-## Nachtrag 2026-11-03: Run-Worktrees außerhalb des Quell-Checkouts
+- A second project: 5–10 lines of spec (see README). `fabrikant.fabrikant.yaml` is an instance of the templates.
+- Private specs/prompts no longer
+  live in the repo; migration in the README.
+- The spec hash of a run covers only the spec file, not the template.
+- A spec from `FABRIKANT_PROJECTS_PATH`/a target repo can contain shell steps: sources must be kept as trustworthy
+  as `FABRIKANT_HOME/projects`.
+- On a name clash, the `FABRIKANT_HOME` fallback for `scripts/…` can hit a Fabrikant script where a target repo
+  means its own worktree script (`scripts/x` is missing next to the spec but exists in the installation).
+  Keep script names unique between the installation and target repos.
 
-**Kontext.** Die Worktrees pro Run (ADR 0028) lagen unter `<repo>/.fabrikant/worktrees` —
-außerhalb von `fabrikant/` (OpenCode lädt `AGENTS.md` vom Workdir aufwärts), aber im Repo.
-Eine IDE mit dem Repo als Projekt indiziert damit jeden Run-Checkout samt `.venv`. Am
-2026-11-02 lief dabei der IntelliJ-Heap über (`OutOfMemoryError`, 2 GB Heap-Dump), der
-Rechner swappte (29 GB RAM + 7,9 GB Swap) und musste neu gestartet werden. Dasselbe
-Prinzip wie oben für Specs gilt für Laufzeitdaten: sie gehören nicht in den Tool-Checkout.
+## Addendum 2026-11-03: Run worktrees outside the source checkout
 
-**Entscheidung.**
-1. `config.WORKTREES_DIR` = `FABRIKANT_WORKTREES`, sonst
-   `$XDG_STATE_HOME/fabrikant/worktrees/<install_id>` (ohne `XDG_STATE_HOME`:
-   `~/.local/state/…`). XDG-State statt Cache: Worktrees pausierter Runs müssen Neustarts
-   überleben.
-2. `<install_id>` = `<Ordnername von FABRIKANT_HOME>-<8 Hex sha256 des Pfads>`. Zwei Checkouts
-   mit gleich benannten Projekten teilen sich sonst eine Wurzel, und
-   `cleanup_orphaned_worktrees` des einen räumt die laufenden Runs des anderen ab.
-   `FABRIKANT_WORKTREES` wird unverändert genutzt (eine Installation pro Pfad bleibt Sache des
-   Betreibers).
-3. Übergang: `<repo>/.fabrikant/worktrees` bleibt als Legacy-Wurzel lesbar. Ein dort
-   vorhandener Run-Worktree gewinnt beim Resume; der Start-Cleanup durchsucht beide Wurzeln.
-   Neue Runs entstehen nur unter der neuen Wurzel; die alte läuft leer.
+**Context.** The per-run worktrees (ADR 0028) were under `<repo>/.fabrikant/worktrees` —
+outside `fabrikant/` (OpenCode loads `AGENTS.md` from the workdir upwards), but in the repo.
+An IDE with the repo as its project thus indexes every run checkout including `.venv`. On
+2026-11-02 the IntelliJ heap overflowed doing this (`OutOfMemoryError`, 2 GB heap dump), the
+machine swapped (29 GB RAM + 7.9 GB swap) and had to be restarted. The same
+principle as above for specs applies to runtime data: it does not belong in the tool checkout.
 
-**Konsequenzen.**
-- IDEs, Indexer und File-Watcher des Repos sehen keine Run-Checkouts mehr.
-- Welche Instruktionen Agents laden, ändert sich nicht: Instruktionsdateien kommen nur als
-  versionierte Dateien des Zielrepos in den Worktree; ungetrackte fehlen dort an beiden Orten.
-  Wie bisher liegt kein Verzeichnis des Fabrikant-Pakets (dessen `AGENTS.md`/`CLAUDE.md`) auf dem
-  Weg nach oben, so dass Agents keine Instruktionen des Haupt-Checkouts mitladen.
-- `CLAUDE.md` (`@AGENTS.md`) ist versioniert: Claude Code liest kein `AGENTS.md`, ohne
-  die Datei bekämen `claude_code`-Agents in Fabrikant-Runs die Regeln aus `AGENTS.md` nicht.
-- Container/systemd: `FABRIKANT_WORKTREES` auf ein persistentes Volume setzen, wenn `$HOME`
-  flüchtig ist.
-- Die Legacy-Wurzel samt Lookup kann entfallen, sobald keine Installation mehr pausierte
-  Runs von vor 2026-11 hat.
+**Decision.**
+1. `config.WORKTREES_DIR` = `FABRIKANT_WORKTREES`, otherwise
+   `$XDG_STATE_HOME/fabrikant/worktrees/<install_id>` (without `XDG_STATE_HOME`:
+   `~/.local/state/…`). XDG state instead of cache: worktrees of paused runs must survive
+   restarts.
+2. `<install_id>` = `<folder name of FABRIKANT_HOME>-<8 hex sha256 of the path>`. Two checkouts
+   with identically named projects would otherwise share a root, and
+   `cleanup_orphaned_worktrees` of one would clear away the running runs of the other.
+   `FABRIKANT_WORKTREES` is used unchanged (one installation per path remains the operator's
+   responsibility).
+3. Transition: `<repo>/.fabrikant/worktrees` stays readable as a legacy root. A run worktree
+   present there wins on resume; the startup cleanup searches both roots.
+   New runs are only created under the new root; the old one drains.
+
+**Consequences.**
+- IDEs, indexers and file watchers of the repo no longer see run checkouts.
+- Which instructions agents load does not change: instruction files reach the worktree only as
+  versioned files of the target repo; untracked ones are missing there in both locations.
+  As before, no directory of the Fabrikant package (its `AGENTS.md`/`CLAUDE.md`) lies on the
+  way up, so agents do not additionally load instructions of the main checkout.
+- `CLAUDE.md` (`@AGENTS.md`) is versioned: Claude Code does not read `AGENTS.md`; without
+  the file, `claude_code` agents in Fabrikant runs would not get the rules from `AGENTS.md`.
+- Containers/systemd: set `FABRIKANT_WORKTREES` to a persistent volume if `$HOME`
+  is ephemeral.
+- The legacy root including the lookup can be dropped once no installation has paused
+  runs from before 2026-11 anymore.

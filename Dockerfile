@@ -23,8 +23,9 @@ RUN apt-get update \
     && useradd --uid 10001 --create-home fabrikant \
     && mkdir /data && chown fabrikant /data
 COPY --from=build /dist/*.whl /tmp/
-# k8s: the client of the Kubernetes runner (FABRIKANT_LAUNCHER=k8s).
-RUN pip install --no-cache-dir "$(ls /tmp/*.whl)[k8s]" && rm /tmp/*.whl
+# Extras of a server on Kubernetes: the Kubernetes runner client (FABRIKANT_LAUNCHER=k8s, ADR 0073)
+# and the PostgreSQL driver for the run store.
+RUN wheel="$(ls /tmp/*.whl)" && pip install --no-cache-dir "${wheel}[k8s,postgres]" && rm /tmp/*.whl
 USER fabrikant
 ENV FABRIKANT_HOME=/data \
     FABRIKANT_AUTH=local \

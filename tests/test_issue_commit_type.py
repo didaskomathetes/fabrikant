@@ -2,12 +2,13 @@
 
 import pytest
 
-from fabrikant.scheduler import issue_vars
+from fabrikant.hosting import Issue
+from fabrikant.scheduler import _issue_commit_type, issue_vars
 from fabrikant.spec_expand import RESERVED_VARS
 
 
 def _commit_type(labels: list) -> str:
-    return issue_vars({"number": 1, "title": "t", "labels": labels})["issue_commit_type"]
+    return issue_vars(Issue(1, "t", "", "open", labels, ""))["issue_commit_type"]
 
 
 @pytest.mark.parametrize(
@@ -27,12 +28,12 @@ def _commit_type(labels: list) -> str:
 )
 def test_type_follows_the_labels(labels, expected):
     assert _commit_type(labels) == expected
-    assert _commit_type([{"name": label} for label in labels]) == expected  # GitHub payload shape
+    assert _issue_commit_type([{"name": label} for label in labels]) == expected  # label objects
 
 
 @pytest.mark.parametrize("labels", [None, [None], [{}], [{"name": None}]])
 def test_missing_or_malformed_labels_give_chore(labels):
-    assert _commit_type(labels) == "chore"
+    assert _issue_commit_type(labels) == "chore"
 
 
 def test_name_is_reserved():

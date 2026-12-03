@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import _validate_spec, load_projects, load_spec, spec_path
 from .steps import _notify
+from .steps.notify import ChannelResult, alert_summary
 
 _CHAT_MAX_TOKENS = 8000
 # Config hint for the copilot (details: docstring of `llm`). CLI providers
@@ -255,7 +257,7 @@ def requeue_approved_runs() -> list[str]:
 
 def _chat_alert_test(project: str | None) -> str:
     projects = load_projects()
-    sent_all = []
+    sent_all: list[ChannelResult] = []
     for name, spec in projects.items():
         if spec.get("_error"):
             continue
@@ -270,10 +272,10 @@ def _chat_alert_test(project: str | None) -> str:
             "id": f"test-{config.now_id()}",
             "trigger": "chat-test",
         }
-        sent_all += [f"{name}:{s}" for s in _notify(spec, rec)]
+        sent_all += [replace(r, label=f"{name}:{r.label}") for r in _notify(spec, rec)]
     if not sent_all:
         return t("chat.alert_no_notify")
-    return t("chat.alert_sent", sent=", ".join(sent_all))
+    return alert_summary(sent_all)
 
 
 def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id: str = "") -> str | None:

@@ -121,7 +121,7 @@ def _patch_externals(monkeypatch, verdicts, files):
         v = verdicts[min(review_n - 1, len(verdicts) - 1)]
         return {"ok": True, "output": v, "usage": {"total_tokens": 1}}
 
-    def _git(ctx, base, *args, check=True):
+    def _git(ctx, base, *args):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             return "M docs/adr/0010-dual-identity.md"
@@ -253,7 +253,8 @@ def _pr(num, labels, sha="abc123"):
         "state": "open",
         "updated_at": "2026-01-01T00:00:00Z",
         "labels": [{"name": x} for x in labels],
-        "head": {"sha": sha, "ref": "fabrikant/auto/42"},
+        "head": {"sha": sha, "ref": "fabrikant/auto/42", "repo": {"full_name": "o/r"}},
+        "base": {"repo": {"full_name": "o/r"}},
         "html_url": f"https://github.com/o/r/pull/{num}",
     }
 

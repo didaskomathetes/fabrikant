@@ -19,6 +19,32 @@ like my own answer") prevented the endless loop.
 Thirdly, the reviewer could only write a block of prose — concrete, line-precise
 remarks and applicable suggestions were not possible.
 
+## Overview
+
+One review per head SHA as a GitHub review object with a verdict marker,
+evaluated deterministically; `pr-reply` works through the inline threads, and
+the merge check gates on the marker and open threads.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Reviewer (review-pr)
+    participant G as GitHub
+    participant MC as merge-check
+    participant PR as pr-reply
+    participant H as Human
+
+    R->>G: post review: summary + verdict marker (head SHA), optional inline comments
+    MC->>G: evaluate: latest marker for the current head SHA
+    alt marker approved (or human APPROVED review)
+        PR->>G: answer inline comments in the thread
+        PR->>G: apply fitting suggestions, resolve thread if fully implemented
+        MC->>G: no open threads → merge
+    else changes requested, or threads stay open
+        H->>G: human decides
+    end
+```
+
 ## Decision
 
 **One review per head SHA as a GitHub review object**, posted and evaluated

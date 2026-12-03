@@ -85,8 +85,7 @@ def test_from_env_reads_port_image_allowlist(monkeypatch):
     cfg = egress.EgressConfig.from_env()
     assert cfg.port == 9911
     assert cfg.image == "my/proxy:1"
-    assert "example.org" in cfg.allowlist
-    assert "github.com" in cfg.allowlist  # Builtins bleiben
+    assert {"example.org", "github.com"} <= set(cfg.allowlist)  # Builtins bleiben
 
 
 def test_from_env_invalid_port_raises_cleanly(monkeypatch):

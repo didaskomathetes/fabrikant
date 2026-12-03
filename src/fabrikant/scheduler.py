@@ -9,19 +9,28 @@ import re
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
-from .hosting import Provider, get_provider
+from .hosting import (
+    Issue,
+    Provider,
+    PullRequest,
+    change_key,
+    get_provider,
+)
 from .i18n import t as _t
+from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
 from .steps import _notify
+from .steps.notify import alert_summary
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -34,31 +43,30 @@ START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
 
 
-def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]):
+def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
     """Open issues, oldest first, lazily over up to RECONCILE_MAX_PAGES pages.
 
-    Returns the raw provider payloads (``Issue.raw``) — the other helpers
-    (`issue_vars`, `_priority_rank`, …) work on the dictionaries. PRs that the
+    PRs that the
     issues API also returns are filtered out via ``is_pr`` (ADR 0062)."""
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         issues = provider.list_issues(
             repo, state="open", labels=labels, sort="created", direction="asc", page=page, per_page=GH_PER_PAGE
         )
-        yield from [it.raw for it in issues if not it.is_pr]
+        yield from [it for it in issues if not it.is_pr]
         if len(issues) < GH_PER_PAGE:
             return
 
 
-def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[dict]:
+def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[PullRequest]:
     """PRs of a state, paginated up to RECONCILE_MAX_PAGES pages (≤ 500 PRs).
 
-    Returns the raw provider payloads (``PullRequest.raw``). The server-side label filter
+    The server-side label filter
     has OR semantics (payload reduction only); the AND semantics (PR has ALL
     labels) is enforced client-side in `_check_pr`."""
-    out: list[dict] = []
+    out: list[PullRequest] = []
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         prs = provider.list_prs(repo, state=state, labels=labels, page=page, per_page=GH_PER_PAGE)
-        out.extend(pr.raw for pr in prs)
+        out.extend(prs)
         if len(prs) < GH_PER_PAGE:
             break
     return out
@@ -84,10 +92,10 @@ def _pr_trigger(num: int, head_sha: str = "") -> str:
 
 def _pr_run_trigger(num: int, head_sha: str, updated_at: str, *, per_head: bool, per_update: bool) -> str:
     """Trigger string of an on_pr run per reconcile mode: per change (`updated`), per head
-    (`head`, ADR 0023) or per PR."""
-    if per_update:
+    (`head`, ADR 0023) or per PR. `updated` without `updated_at` keys on the head."""
+    if per_update and updated_at:
         return _pr_update_trigger(num, updated_at)
-    return _pr_trigger(num, head_sha if per_head else "")
+    return _pr_trigger(num, head_sha if per_head or per_update else "")
 
 
 def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
@@ -105,38 +113,16 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
 
 
-# Conventional Commits type per issue label, the larger version bump first (it wins).
-_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("hotfix", "fix"), ("documentation", "docs"))
-_DEFAULT_COMMIT_TYPE = "chore"
-
-
-def _issue_commit_type(labels: list | None) -> str:
-    """Commit type for an issue's labels (names, or objects with ``name``); ``chore`` if none says."""
-    names = {str((lbl.get("name") if isinstance(lbl, dict) else lbl) or "").lower() for lbl in labels or []}
-    return next((kind for label, kind in _COMMIT_TYPE_BY_LABEL if label in names), _DEFAULT_COMMIT_TYPE)
-
-
-def issue_vars(issue: dict) -> dict:
-    """Trigger variables of an on_issue run from a GitHub issue (untrusted!)."""
+def pr_vars(pr: PullRequest) -> dict:
+    """Trigger variables of an on_pr run from a pull/merge request (untrusted!)."""
     return {
-        "issue_number": issue["number"],
-        "issue_title": issue.get("title", ""),
-        "issue_body": issue.get("body") or "",
-        "issue_commit_type": _issue_commit_type(issue.get("labels")),  # fixed set, safe in titles
-    }
-
-
-def pr_vars(pr: dict) -> dict:
-    """Trigger variables of an on_pr run from a GitHub PR (untrusted!)."""
-    head = pr.get("head") or {}
-    return {
-        "pr_number": pr["number"],
-        "pr_title": pr.get("title", ""),
-        "pr_url": pr.get("html_url", ""),
-        "pr_head_ref": head.get("ref", ""),
-        "pr_head_sha": head.get("sha", ""),
-        "pr_updated_at": pr.get("updated_at") or "",
-        "pr_body": pr.get("body") or "",
+        "pr_number": pr.number,
+        "pr_title": pr.title,
+        "pr_url": pr.url,
+        "pr_head_ref": pr.head_ref,
+        "pr_head_sha": pr.head_sha,
+        "pr_updated_at": pr.updated_at,
+        "pr_body": pr.body,
     }
 
 
@@ -144,9 +130,9 @@ def pr_vars(pr: dict) -> dict:
 cron_matches = cron.matches
 
 
-def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
+def _new_issues(st: dict, issues: list[Issue]) -> list[Issue]:
     """Event mode: issues that are new since the last poll (first poll: none)."""
-    ids = {it["number"] for it in issues}
+    ids = {it.number for it in issues}
     if st["seen"] is None:
         st["seen"] = ids  # initialize, don't fire
         return []
@@ -155,49 +141,49 @@ def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
     # later reappears (re-label, window shift) must not fire
     # again. Issue numbers are small ints — the set grows bounded.
     st["seen"] = st["seen"] | ids
-    return [it for it in issues if it["number"] in new]
+    return [it for it in issues if it.number in new]
 
 
-def _priority_rank(issue: dict, priority_labels: list[str]) -> int:
+def _priority_rank(issue: Issue, priority_labels: list[str]) -> int:
     """Index of the first label from `priority_labels` that the issue carries.
 
     Without a hit `len(priority_labels)`: unprioritized issues come last.
     """
-    names = {str(lbl.get("name", "")) for lbl in issue.get("labels") or [] if isinstance(lbl, dict)}
-    return next((i for i, p in enumerate(priority_labels) if p in names), len(priority_labels))
+    return next((i for i, p in enumerate(priority_labels) if p in issue.labels), len(priority_labels))
 
 
-def _by_priority(issues: list[dict], priority_labels: list[str]) -> list[dict]:
+def _by_priority(issues: list[Issue], priority_labels: list[str]) -> list[Issue]:
     """Sorted by priority label (ADR 0021), within a level oldest
     (smallest issue number) first — independent of the input order,
     since event mode reads newest first."""
     if not priority_labels:
         return issues
-    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it["number"]))
+    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it.number))
 
 
 # Close reasons with which a blocker counts as done; None = legacy issues without a reason.
 RESOLVED_STATE_REASONS = (None, "completed")
 
 
-def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str]:
+def _unresolved_blockers(repo: str, provider: Provider, issue: Issue) -> list[str]:
     """Blockers of `issue` that are not done (native dependencies, ADR 0031):
     `["#9", "#12 (not_planned)"]`.
 
     Done = closed as `completed`. A blocker closed as `duplicate`/`not_planned`
     keeps blocking — the prerequisite work is still missing; a human
     (or the duplicate close with `duplicate_of`, which re-hangs the relation) must
-    decide. `issue_dependencies_summary` from the list response saves the call
-    for issues without blockers. API errors propagate (fail closed).
+    decide. GitHub's `issue_dependencies_summary` from the list response saves the call
+    for issues without blockers; a host that sends no such summary is asked, so that one without
+    dependencies raises instead of reporting "not blocked". API errors propagate (fail closed).
 
     Native dependencies are a GitHub feature; on GitLab the provider raises
     `HostingNotSupported` (documented gap, ADR 0062) — caught by the poll.
     """
-    summary = issue.get("issue_dependencies_summary") or {}
-    if not summary.get("total_blocked_by"):
+    summary = issue.raw.get("issue_dependencies_summary")
+    if not (summary or {}).get("total_blocked_by") and (summary is not None or provider.sends_dependency_summary):
         return []
     out = []
-    for b in provider.issue_dependencies(repo, issue["number"]):
+    for b in provider.issue_dependencies(repo, issue.number):
         if b.state == "open":
             out.append(f"#{b.number}")
         elif b.raw.get("state_reason") not in RESOLVED_STATE_REASONS:
@@ -205,16 +191,9 @@ def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str
     return out
 
 
-def _label_names(item: dict) -> set[str]:
-    """Label names of an issue/PR from the REST response."""
-    return {str(lbl.get("name", "")) for lbl in item.get("labels") or [] if isinstance(lbl, dict)}
-
-
-def _without_excluded(items: list[dict], exclude: list[str]) -> list[dict]:
-    """Items without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
-    if not exclude:
-        return items
-    return [it for it in items if not _label_names(it) & set(exclude)]
+def _without_excluded(issues: list[Issue], exclude: list[str]) -> list[Issue]:
+    """Issues without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
+    return [it for it in issues if not set(it.labels) & set(exclude)]
 
 
 def _unprocessed_issues(
@@ -226,7 +205,7 @@ def _unprocessed_issues(
     priority_labels: list[str] | None = None,
     blocked: dict[int, list[str]] | None = None,
     exclude: list[str] | None = None,
-) -> list[dict]:
+) -> list[Issue]:
     """Reconcile mode: up to `limit` open issues whose trigger is not in `done`
     (trigger strings of previous runs, see `loop_run_triggers`) — highest
     priority first, within a level oldest first.
@@ -242,14 +221,14 @@ def _unprocessed_issues(
     `exclude` (`exclude_labels`): issues with one of these labels are skipped without
     occupying quota; they fire as soon as the label is removed.
     """
-    todo: list[dict] = []
+    todo: list[Issue] = []
     for it in _iter_open_issues_oldest_first(repo, provider, labels):
-        if f"on_issue:#{it['number']}" in done or not _without_excluded([it], exclude or []):
+        if f"on_issue:#{it.number}" in done or not _without_excluded([it], exclude or []):
             continue
         if blocked is not None:
             blockers = _unresolved_blockers(repo, provider, it)
             if blockers:
-                blocked[it["number"]] = blockers
+                blocked[it.number] = blockers
                 continue
         todo.append(it)
         if not priority_labels and len(todo) >= limit:
@@ -266,6 +245,31 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
         if prev.get(num) != blockers:
             print(_t("scheduler.fabrikant_issue_waiting_for_blocker", repo=repo, num=num, v3=", ".join(blockers)))
     st["blocked"] = blocked
+
+
+def unknown_origin_message(provider: Provider, repo: str, num: int) -> str:
+    """Why a PR is not processed although it may not be from a fork, and what to do about it."""
+    return _t("scheduler.pr_origin_unknown", provider=provider.adapter_name, repo=repo, num=num)
+
+
+def _log_skipped_prs(st: dict, repo: str, provider: Provider, skipped: list[PullRequest]) -> None:
+    """Say once per PR why the trigger ignores it: it comes from a fork, or the provider does not say."""
+    logged: set[int] = st.setdefault("forks_logged", set())
+    for pr in sorted(skipped, key=lambda p: p.number):
+        if pr.number in logged:
+            continue
+        logged.add(pr.number)
+        if pr.from_fork is None:
+            print(unknown_origin_message(provider, repo, pr.number))
+        else:
+            print(_t("scheduler.fork_pr_skipped", repo=repo, num=pr.number))
+
+
+def _log_missing_updated_at(st: dict, provider: Provider, found: list[PullRequest]) -> None:
+    """Say once per trigger that only new commits count as a change."""
+    if not st.get("updated_at_logged") and any(not pr.updated_at for pr in found):
+        st["updated_at_logged"] = True
+        print(_t("scheduler.pr_updated_at_missing", provider=provider.adapter_name))
 
 
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
@@ -299,7 +303,7 @@ def _pr_fire_kind(
     ``None`` (do not fire). Pure function without I/O — the only place with
     the reconcile-vs-event logic (ADR 0011) and `reconcile: head` (ADR 0023).
 
-    `prev`: dedup history `{num: (state, updated_at)}` of the last poll;
+    `prev`: dedup history `{num: (state, change key)}` of the last poll;
     ``None`` = first poll. `floor`: watermark — PR numbers ≤ `floor` count as
     seen, even if they were displaced from `prev`. `done`: trigger strings
     of previous runs (relevant only in reconcile mode).
@@ -312,7 +316,7 @@ def _pr_fire_kind(
     - `per_update` (`reconcile: updated`): like `per_head`, keyed per observed `updated_at`
       (``on_pr:#N@u<stamp>``, one run per snapshot, not per change); kind ``"update <updated_at>"``.
     - Event mode: ``None`` on the first poll, for an unchanged PR (state +
-      `updated_at` equal) and for PRs displaced below `floor`. Otherwise
+      change key equal) and for PRs displaced below `floor`. Otherwise
       ``"neu"``, ``"state-wechsel <old>→<new>"`` or ``"aktualisiert"``.
     """
     if reconcile:
@@ -327,7 +331,7 @@ def _pr_fire_kind(
     if prev is None:
         return None  # first poll: initialize, don't fire
     old = prev.get(num)
-    if old == (state, updated_at):
+    if old == (state, change_key(updated_at, head_sha)):
         return None  # unchanged
     if old is None and num <= floor:
         return None  # displaced, already seen PR (watermark)
@@ -346,7 +350,7 @@ class Scheduler(threading.Thread):
         self._last_cron: dict[tuple, str] = {}  # (proj, loop) -> minute that last fired
         self._seen_files: dict[str, dict] = {}  # "proj:loop:glob" -> {mtime, stable_since, fired}
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
-        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: updated_at}}
+        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
         self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> letzter Poll
         self._slack_pending: set[tuple[str, str, str]] = set()
         self._first_tick = True
@@ -597,16 +601,16 @@ class Scheduler(threading.Thread):
                 issues = provider.list_issues(
                     repo, state="open", labels=labels, sort="created", direction="desc", per_page=GH_PER_PAGE
                 )
-                new = _new_issues(st, [it.raw for it in issues if not it.is_pr])
+                new = _new_issues(st, [it for it in issues if not it.is_pr])
                 todo = _by_priority(_without_excluded(new, exclude), priority_labels)
         except Exception as e:
             print(f"[fabrikant] on_issue Poll {repo} fehlgeschlagen: {e}")
             return
         for it in todo:
-            print(f"[fabrikant] neues Issue {repo}#{it['number']}: {it['title']}")
+            print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
             # Issue content as variable (untrusted! — only marked in LLM prompts,
             # triage → deterministic mapping, no free LLM action)
-            _safe_run(name, lname, f"on_issue:#{it['number']}", initial_vars=issue_vars(it))
+            _safe_run(name, lname, f"on_issue:#{it.number}", initial_vars=issue_vars(it))
 
     def _check_slack(self, name: str, lname: str, trig: dict, client: slack.SlackClient | None = None):
         """Polls whitelist channels for alerts (ADR 0040); every new hit → exactly one run.
@@ -693,6 +697,9 @@ class Scheduler(threading.Thread):
 
         `exclude_labels` (ADR 0059, e.g. `[needs human]`): PRs with one of these labels do not
         fire; removing the label is itself a change and fires again afterwards.
+
+        PRs from forks do not fire unless the trigger sets `forks: true`: their title, body and
+        diff are written by outsiders and reach agents that may hold credentials.
         """
         repo = trig.get("repo") or spec.get("github")
         if not repo:
@@ -710,27 +717,32 @@ class Scheduler(threading.Thread):
         # Dedup (order kept): `states: [open, open]` would otherwise call the API
         # twice and add the same PRs twice to `prs` → duplicate runs.
         states = list(dict.fromkeys(str(s) for s in (trig.get("states") or ["open"])))
-        prs: list[dict] = []
+        found: list[PullRequest] = []
         try:
             provider = get_provider(repo, spec=spec)
             if not provider.has_credentials():
                 return
             for state in states:
-                prs.extend(_list_pulls(repo, provider, state, required_labels))
+                found.extend(_list_pulls(repo, provider, state, required_labels))
         except Exception as e:
             print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
             return
+        _log_missing_updated_at(st, provider, found)
+        if trig.get("forks") is not True:
+            _log_skipped_prs(st, repo, provider, [pr for pr in found if not pr.same_repository])
+            found = [pr for pr in found if pr.same_repository]
         # AND semantics: the PR must have ALL required labels — the GitHub API
         # filters only OR. Without this e.g. 'needs approval' would also hit
         # non-fabrikant PRs (ADR 0011).
         if required_labels:
-            prs = [pr for pr in prs if set(required_labels) <= _label_names(pr)]
-        prs = _without_excluded(prs, [str(x) for x in (trig.get("exclude_labels") or [])])
-        # Track state + updated_at per PR: a state change (e.g. open→closed)
+            found = [pr for pr in found if set(required_labels) <= set(pr.labels)]
+        excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
+        prs = [pr for pr in found if not excluded & set(pr.labels)]
+        # Track state + change key per PR: a state change (e.g. open→closed)
         # is its own fire event, an update (same state, new
         # updated_at) likewise; unchanged → no fire (dedup).
 
-        cur = {pr["number"]: (pr.get("state", "open"), pr.get("updated_at", "")) for pr in prs}
+        cur = {pr.number: (pr.state or "open", pr.change_key) for pr in prs}
         prev = st["seen"]
         # Merge (not replace): a PR that falls out of the paginated window and
         # returns unchanged must not fire again. Retention: limited to
@@ -746,14 +758,12 @@ class Scheduler(threading.Thread):
         st["floor"] = floor
         done = loop_run_triggers(name, lname) if reconcile else set()
         for pr in prs:
-            num = pr["number"]
-            state = pr.get("state", "open")
-            upd = pr.get("updated_at", "")
-            head_sha = (pr.get("head") or {}).get("sha", "")
+            num, upd, head_sha = pr.number, pr.updated_at, pr.head_sha
+            state = pr.state or "open"
             kind = _pr_fire_kind(prev, state, upd, num, floor, reconcile, per_head, head_sha, done, per_update)
             if kind is None:
                 continue
-            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.get('title', '')}")
+            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.title}")
             trigger = _pr_run_trigger(num, head_sha, upd, per_head=per_head, per_update=per_update)
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 
@@ -783,4 +793,4 @@ class Scheduler(threading.Thread):
             chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
             sent = _notify(spec, r, retry_state=chain_info.get("state"))
             if sent:
-                print(f"[fabrikant] Alerts gesendet: {sent}")
+                print(f"[fabrikant] {alert_summary(sent)}")

@@ -1,13 +1,15 @@
 """The server Helm chart (``deploy/helm/fabrikant``): version, security context and environment of the pod.
 
-The rendering tests need the ``helm`` binary and are skipped without it.
+The rendering tests need the ``helm`` binary (the ``needs_helm`` fixture in ``conftest.py``: skipped without it,
+or failed when ``FABRIKANT_TEST_HELM_REQUIRED`` is set, as in the CI jobs that install a pinned helm).
 """
 
 from __future__ import annotations
 
 import json
-import shutil
+import socket
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -19,7 +21,6 @@ from fabrikant.k8s.settings import RunnerSettings
 
 REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "deploy" / "helm" / "fabrikant"
-needs_helm = pytest.mark.skipif(shutil.which("helm") is None, reason="helm not installed")
 
 
 def _helm(*args: str) -> subprocess.CompletedProcess[str]:
@@ -33,11 +34,35 @@ def _render(*args: str) -> dict[str, dict]:
     return {doc["kind"]: doc for doc in yaml.safe_load_all(result.stdout) if doc}
 
 
-def _server(objects: dict[str, dict]) -> tuple[dict, dict, dict[str, str]]:
-    """Pod spec, server container and its environment."""
+def _render_all(*args: str) -> list[dict]:
+    """Every rendered object (several of a kind possible)."""
+    result = _helm("template", "fabrikant", str(CHART), *args)
+    assert result.returncode == 0, result.stderr
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+def _server(objects: dict[str, dict]) -> tuple[dict, dict, dict]:
+    """Pod spec, server container and its environment (``value``, or ``valueFrom`` for Secret references)."""
     pod = objects["Deployment"]["spec"]["template"]["spec"]
     container = pod["containers"][0]
-    return pod, container, {e["name"]: e["value"] for e in container["env"]}
+    return pod, container, {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+
+
+def _all(*args: str) -> list[dict]:
+    return _render_all(*args)
+
+
+def _named(docs: list[dict], kind: str, suffix: str = "") -> dict:
+    [found] = [d for d in docs if d["kind"] == kind and d["metadata"]["name"].endswith(suffix)]
+    return found
+
+
+def _of_kind(objects: list[dict], kind: str) -> dict[str, dict]:
+    return {o["metadata"]["name"]: o for o in objects if o["kind"] == kind}
+
+
+def container_image(objects: dict[str, dict]) -> str:
+    return _server(objects)[1]["image"]
 
 
 def test_app_version_matches_the_package():
@@ -46,8 +71,7 @@ def test_app_version_matches_the_package():
     assert chart["appVersion"] == project["version"]
 
 
-@needs_helm
-def test_pod_meets_the_restricted_standard():
+def test_pod_meets_the_restricted_standard(needs_helm):
     pod, container, _ = _server(_render())
     assert pod["automountServiceAccountToken"] is False
     assert pod["securityContext"]["runAsNonRoot"] is True
@@ -61,8 +85,7 @@ def test_pod_meets_the_restricted_standard():
     assert {m["mountPath"] for m in container["volumeMounts"]} == {"/data", "/tmp"}
 
 
-@needs_helm
-def test_defaults_require_login_and_keep_data():
+def test_defaults_require_login_and_keep_data(needs_helm):
     objects = _render()
     pod, container, env = _server(objects)
     assert env == {
@@ -71,6 +94,8 @@ def test_defaults_require_login_and_keep_data():
         "FABRIKANT_HOME": "/data",
         "FABRIKANT_PORT": "8321",
         "HOME": "/data",
+        # The chart's PostgreSQL by default (run store database).
+        "FABRIKANT_DB_URL": {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "url"}},
     }
     # A Service named `fabrikant` would otherwise inject FABRIKANT_PORT=tcp://...
     assert pod["enableServiceLinks"] is False
@@ -81,8 +106,7 @@ def test_defaults_require_login_and_keep_data():
     assert "Ingress" not in objects
 
 
-@needs_helm
-def test_optional_values():
+def test_optional_values(needs_helm):
     digest = "sha256:" + "a" * 64
     objects = _render(
         "--set",
@@ -103,7 +127,6 @@ def test_optional_values():
     assert objects["Ingress"]["spec"]["tls"] == [{"hosts": ["f.example"], "secretName": "tls"}]
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("setting", "message"),
     [
@@ -111,9 +134,12 @@ def test_optional_values():
         ("ingress.enabled=true", "ingress.host is required"),
         ("env.FABRIKANT_AUTH=none", "set by the chart"),
         ("image.digest=latest", "image/digest"),
+        ("env.FABRIKANT_DB_URL=x", "set by the chart"),
+        ("postgresql.enabled=false", "needs database.existingSecret"),
+        ("postgresql.image=postgres:17", "postgresql/image"),
     ],
 )
-def test_unsafe_or_incomplete_values_are_rejected(setting: str, message: str):
+def test_unsafe_or_incomplete_values_are_rejected(needs_helm, setting: str, message: str):
     result = _helm("template", "fabrikant", str(CHART), "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
@@ -122,25 +148,12 @@ def test_unsafe_or_incomplete_values_are_rejected(setting: str, message: str):
 RUNNER = "runner.enabled=true,runner.sandboxImage.repository=reg/sandbox,runner.sandboxImage.digest=sha256:" + "b" * 64
 
 
-def _all(*args: str) -> list[dict]:
-    result = _helm("template", "fabrikant", str(CHART), *args)
-    assert result.returncode == 0, result.stderr
-    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
-
-
-def _named(docs: list[dict], kind: str, suffix: str = "") -> dict:
-    [found] = [d for d in docs if d["kind"] == kind and d["metadata"]["name"].endswith(suffix)]
-    return found
-
-
-@needs_helm
-def test_runner_is_off_by_default():
+def test_runner_is_off_by_default(needs_helm):
     kinds = {d["kind"] for d in _all()}
-    assert kinds == {"Deployment", "Service", "PersistentVolumeClaim"}
+    assert kinds == {"Deployment", "Service", "PersistentVolumeClaim", "StatefulSet", "Secret", "ServiceAccount"}
 
 
-@needs_helm
-def test_runner_settings_are_what_the_runner_reads():
+def test_runner_settings_are_what_the_runner_reads(needs_helm):
     docs = _all("--set", f"{RUNNER},runner.namespace=runs,runner.existingSecret=env,runner.runtimeClassName=gvisor")
     raw = json.loads(_named(docs, "ConfigMap")["data"]["runner.json"])
     settings = RunnerSettings.from_mapping(raw)
@@ -151,11 +164,10 @@ def test_runner_settings_are_what_the_runner_reads():
     assert settings.service_account == _named(docs, "ServiceAccount", "-run")["metadata"]["name"]
 
 
-@needs_helm
-def test_server_with_runner_gets_a_limited_account():
+def test_server_with_runner_gets_a_limited_account(needs_helm):
     docs = _all("--set", f"{RUNNER},runner.namespace=runs")
     pod = _named(docs, "Deployment", "fabrikant")["spec"]["template"]["spec"]
-    env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
+    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in pod["containers"][0]["env"]}
     assert env["FABRIKANT_LAUNCHER"] == "k8s" and env["FABRIKANT_WORKERS"] == "4"
     assert pod["serviceAccountName"] == "fabrikant-launcher" and pod["automountServiceAccountToken"] is True
     role = _named(docs, "Role")
@@ -166,8 +178,7 @@ def test_server_with_runner_gets_a_limited_account():
     assert all(d["automountServiceAccountToken"] is False for d in docs if d["kind"] == "ServiceAccount")
 
 
-@needs_helm
-def test_server_can_be_left_out():
+def test_server_can_be_left_out(needs_helm):
     kinds = {d["kind"] for d in _all("--set", f"{RUNNER},server.enabled=false")}
     assert "PersistentVolumeClaim" not in kinds and "ConfigMap" in kinds
     assert [
@@ -175,8 +186,7 @@ def test_server_can_be_left_out():
     ] == ["fabrikant-egress-proxy"]
 
 
-@needs_helm
-def test_network_is_default_deny_and_the_proxy_is_the_only_way_out():
+def test_network_is_default_deny_and_the_proxy_is_the_only_way_out(needs_helm):
     docs = _all("--set", f"{RUNNER},runner.namespace=runs,runner.egressProxy.allowlist={{pypi.org}}")
     policies = {
         d["metadata"]["name"].removeprefix("fabrikant-"): d["spec"] for d in docs if d["kind"] == "NetworkPolicy"
@@ -196,14 +206,12 @@ def test_network_is_default_deny_and_the_proxy_is_the_only_way_out():
     assert check["metadata"]["labels"]["fabrikant.dev/component"] == "netcheck"
 
 
-@needs_helm
-def test_shared_namespace_denies_only_runner_pods():
+def test_shared_namespace_denies_only_runner_pods(needs_helm):
     docs = _all("--set", RUNNER)
     deny = _named(docs, "NetworkPolicy", "default-deny")["spec"]["podSelector"]
     assert deny == {"matchLabels": {"fabrikant.dev/installation": "fabrikant"}}
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("setting", "message"),
     [
@@ -213,7 +221,76 @@ def test_shared_namespace_denies_only_runner_pods():
         (f"{RUNNER},runner.env.FABRIKANT_X=1,runner.workers=0", "workers"),
     ],
 )
-def test_incomplete_runner_values_are_rejected(setting: str, message: str):
+def test_incomplete_runner_values_are_rejected(needs_helm, setting: str, message: str):
     result = _helm("template", "fabrikant", str(CHART), "--set", setting)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+# ── database (run store) ──
+def test_postgresql_by_default_keeps_password_and_volume(needs_helm):
+    objects = _render_all()
+    secret = _of_kind(objects, "Secret")["fabrikant-postgresql"]
+    assert secret["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}  # survives uninstall
+    password = secret["stringData"]["password"]
+    assert len(password) == 32 and password.isalnum()
+    url = "postgresql+psycopg://fabrikant:" + password + "@fabrikant-postgresql:5432/fabrikant"
+    assert secret["stringData"]["url"] == url
+    sts = _of_kind(objects, "StatefulSet")["fabrikant-postgresql"]["spec"]
+    assert sts["persistentVolumeClaimRetentionPolicy"] == {"whenDeleted": "Retain", "whenScaled": "Retain"}
+    pod = sts["template"]["spec"]
+    [container] = pod["containers"]
+    assert container["image"].startswith("postgres:") and "@sha256:" in container["image"]
+    assert pod["automountServiceAccountToken"] is False and pod["securityContext"]["runAsNonRoot"] is True
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    assert env["POSTGRES_PASSWORD"] == {"secretKeyRef": {"name": "fabrikant-postgresql", "key": "password"}}
+
+
+def test_database_pod_is_not_selected_by_the_server(needs_helm):
+    objects = _render_all()
+    server_selector = _of_kind(objects, "Deployment")["fabrikant"]["spec"]["selector"]["matchLabels"]
+    db_labels = _of_kind(objects, "StatefulSet")["fabrikant-postgresql"]["spec"]["template"]["metadata"]["labels"]
+    assert not server_selector.items() <= db_labels.items()
+    server_service = _of_kind(objects, "Service")["fabrikant"]["spec"]["selector"]
+    assert not server_service.items() <= db_labels.items()
+
+
+@pytest.mark.parametrize(("ca", "root"), [("", "system"), ("db-ca", "/etc/fabrikant/db-ca/ca.crt")])
+def test_external_database_is_verified(needs_helm, ca: str, root: str):
+    objects = _render("--set", f"postgresql.enabled=false,database.existingSecret=db,database.tls.caSecret={ca}")
+    assert "StatefulSet" not in objects
+    pod, container, env = _server(objects)
+    assert env["FABRIKANT_DB_URL"] == {"secretKeyRef": {"name": "db", "key": "url"}}
+    assert env["PGSSLMODE"] == "verify-full" and env["PGSSLROOTCERT"] == root
+    mounted = {m["name"] for m in container["volumeMounts"]}
+    assert ("db-ca" in mounted) is bool(ca)
+
+
+def test_server_waits_for_its_postgresql_only(needs_helm):
+    """A fresh install: the server starts once its database answers, instead of crashing until it does."""
+    pod, container, _ = _server(_render("--set", "postgresql.waitTimeoutSeconds=60"))
+    [wait] = pod["initContainers"]
+    assert wait["image"] == container["image"] and wait["securityContext"] == container["securityContext"]
+    assert wait["command"][:2] == ["python", "-c"] and wait["command"][3:] == ["fabrikant-postgresql", "5432", "60"]
+    pod, _, _ = _server(_render("--set", "postgresql.enabled=false,database.existingSecret=db"))
+    assert "initContainers" not in pod  # an external database is the operator's to provide
+
+
+def test_wait_script_returns_once_the_database_answers_and_gives_up_after_its_bound(needs_helm):
+    """The init container's script, run here: a listening port ends the wait, a refusing one fails after the bound."""
+    pod, _, _ = _server(_render())
+    script = pod["initContainers"][0]["command"][2]
+
+    def wait(port: int, limit: str) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, "-c", script, "127.0.0.1", str(port), limit]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        assert wait(server.getsockname()[1], "30").returncode == 0
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))  # bound, never listening: connections are refused
+        result = wait(unused.getsockname()[1], "0")
+    assert result.returncode == 1 and "not reachable after 0s" in result.stderr

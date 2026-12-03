@@ -9,7 +9,19 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import auth, config, pause, profiles, retry_chains, scaffold, spec_proposals, spec_sources, specschema, templates
+from . import (
+    auth,
+    config,
+    pause,
+    profiles,
+    retry_chains,
+    sandbox,
+    scaffold,
+    spec_proposals,
+    spec_sources,
+    specschema,
+    templates,
+)
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
 from .engine import CancelError, cancel_run, reject_run, run_loop
 from .failures import parse_kind
@@ -442,7 +454,7 @@ def cmd_runs(args):
 def cmd_serve(args):
     try:
         serve(args.port, args.host)
-    except (auth.AuthError, ValueError) as e:
+    except (auth.AuthError, sandbox.SandboxError, ValueError) as e:
         print(t("cli.error", error=e))
         sys.exit(1)
 

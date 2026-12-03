@@ -11,7 +11,9 @@ container image goes to GHCR. The maintainers configure both once; contributors 
 
 1. Bump `version` in `pyproject.toml` and `appVersion` in `deploy/helm/fabrikant/Chart.yaml` (a test compares them),
    merge to `main`.
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow checks tag == version, builds, runs
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow runs the whole CI on the tagged commit ([ci.md](ci.md):
+   tests on both databases, browser, sandbox, Kubernetes, GitLab, classifier, package) and publishes nothing unless every
+   job passes. It then checks tag == version, builds, runs
    `twine check` and the wheel smoke test (`scripts/smoke-wheel.sh`), publishes to PyPI and pushes
    `ghcr.io/didaskomathetes/fabrikant:{X.Y.Z,latest}`.
 3. Verify in a clean venv: `pip install fabrikant==X.Y.Z && fabrikant init demo`.

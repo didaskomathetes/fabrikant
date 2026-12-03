@@ -22,6 +22,9 @@ from pathlib import Path
 
 from .i18n import t
 
+# The canonical GitHub host (provider selection, git authentication).
+GITHUB_HOST = "github.com"
+
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
 # Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
@@ -494,7 +497,6 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_WORKER_RETENTION", _R, "Seconds a run pod waits to be fetched", "`3600`", internal=True),
     EnvVar("FABRIKANT_WORKER_PUBLISH_INTERVAL", _R, "Seconds between result publications", "`1`", internal=True),
     EnvVar("FABRIKANT_NETCHECK_PROXY", _R, "`host:port` of the proxy for the network check", internal=True),
-    EnvVar("FABRIKANT_SANDBOX_RUNTIME", _X, "`docker`, or `relay` inside a run pod", "`docker`", internal=True),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar("FABRIKANT_MCP_ALLOW_APPROVALS", _R, "Truthy: the MCP server offers approve and reject"),
@@ -528,6 +530,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_RUNTIME",
+        _X,
+        "Where sandboxed executions run: `docker` (default), or `relay` inside a run pod (ADR 0073)",
+        "`docker`",
+    ),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
     EnvVar("FABRIKANT_SANDBOX_CPUS", _X, "CPU limit per container", "`2`"),
@@ -556,6 +564,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
     EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
+    EnvVar(
+        "FABRIKANT_HOSTING",
+        _H,
+        "The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_BASE_URL",
+        _H,
+        "The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
     EnvVar(
         "FABRIKANT_PROJECT_ENV_FILE",
         _H,

@@ -76,10 +76,24 @@ double posts, wrong merges). This script encapsulates that via `gh`:
   issue-candidates <num> --repo R --out FILE [--closed-days N] [--excerpt N]
       Candidate list for agents (no GitHub access in the sandbox): open issues + issues closed in the
       last N days (no PRs) with title, state, labels, text excerpt → FILE. Untrusted data.
+  linked-issues <num> --repo R
+      Title + body (acceptance criteria) of the issues the PR closes (`Closes/Fixes #N`, resolved
+      by GitHub), JSON, untrusted — `cmd` extra_context of the review-pr loop (ADR 0071 s.2: the
+      review agent holds no token, the host loads the requirements). GitHub-only.
+  quality-report <num> --repo R
+      Latest `fabrikant-quality` comment on the PR (sonar-pr-report), JSON, untrusted —
+      same purpose. GitHub-only.
   threads <num> --repo R
       → open (unresolved) review threads
   resolve-thread <num> --repo R --comment-id <id>
       Mark the review thread containing this inline comment as resolved.
+
+Hosts other than GitHub (GitLab, ADR 0062): `escalation-check` and `escalate` — what the bundled templates
+`review-pr` and `escalation` need — go through fabrikant's hosting provider instead of `gh`, on the merge
+request `<num>`. The provider comes from `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+`FABRIKANT_GITLAB_BASE_URL` (a shell step sets them from the spec) or the host of a `--repo` URL; it needs the
+`fabrikant` package (the Python of the fabrikant installation). The other commands are GitHub-only and say so.
+On GitLab, verdicts are merge request notes with the review marker; the reviewer is the token's account.
 
 Reviewer account: `FABRIKANT_REVIEWER_LOGIN` (required for GitHub App tokens — they may not
 query `/user`), otherwise `gh api user`. Bot logins are normalized
@@ -121,6 +135,18 @@ from pathlib import Path
 REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
 REPLY_MARKER_RE = re.compile(r"<!-- fabrikant-reply(?: re=([\w,-]+))? -->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
+
+
+def _strip_markers(text: str) -> str:
+    """Remove every fabrikant marker from agent-controlled text (marker forgery): the only
+    marker in a posted comment is the host's own. Repeated until nothing changes, because removing
+    a marker nested inside another can leave a valid one behind."""
+    while (stripped := _ANY_FABRIKANT_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
 VERDICT_APPROVED = "approved"
 PAGE_SIZE = 100
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -496,7 +522,7 @@ def with_verdict_marker(payload: dict, sha: str) -> dict:
     if not _SHA_RE.fullmatch(sha or ""):
         raise ValueError("Review ohne Marker und ohne --sha: reviewter Commit unbekannt")
     marker = f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
-    return {**payload, "body": f"{_ANY_FABRIKANT_MARKER_RE.sub('', body).rstrip()}\n{marker}"}
+    return {**payload, "body": f"{_strip_markers(body).rstrip()}\n{marker}"}
 
 
 def _insert_before_marker(body: str, section: str) -> str:
@@ -822,7 +848,7 @@ class IssueRef:
             raise ValueError(f"{where}: relation {relation!r} nicht erlaubt ({sorted(REF_RELATIONS)})")
         if not isinstance(why, str) or len(why) > MAX_REF_WHY:
             raise ValueError(f"{where}: why muss Text mit höchstens {MAX_REF_WHY} Zeichen sein")
-        return cls(issue, relation, _ANY_FABRIKANT_MARKER_RE.sub("", why).strip())
+        return cls(issue, relation, _strip_markers(why).strip())
 
     @classmethod
     def parse_all(cls, raw: object, where: str) -> tuple[IssueRef, ...]:
@@ -862,7 +888,7 @@ class FollowUp:
             raise ValueError(f"{where}: follow_up.title fehlt oder ist länger als {MAX_FOLLOWUP_TITLE} Zeichen")
         if not isinstance(body, str) or not body.strip() or len(body) > MAX_FOLLOWUP_BODY:
             raise ValueError(f"{where}: follow_up.body fehlt oder ist länger als {MAX_FOLLOWUP_BODY} Zeichen")
-        clean = _ANY_FABRIKANT_MARKER_RE.sub("", body)
+        clean = _strip_markers(body)
         return cls(" ".join(title.split()), FOLLOWUP_MARKER_RE.sub("", clean).strip())
 
 
@@ -921,7 +947,7 @@ class RefContext:
 
 def _safe_title(title: str) -> str:
     """Issue title (untrusted) for a comment: single line, truncated, without markers/mentions/autolinks."""
-    t = " ".join(_ANY_FABRIKANT_MARKER_RE.sub("", title).split())[:MAX_TITLE_IN_REF]
+    t = " ".join(_strip_markers(title).split())[:MAX_TITLE_IN_REF]
     return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("@", "@​"))
 
 
@@ -964,6 +990,43 @@ def resolve_issues(repo: str, numbers: set[int]) -> dict[int, dict]:
         except subprocess.CalledProcessError:
             continue
     return found
+
+
+# ── Review context for the review-pr loop (ADR 0071 s.2) ──
+#
+# The engine posts the review and the review agent holds no host token: it cannot load the linked
+# issue's acceptance criteria or the quality report. These read-only commands do it on the host
+# (`cmd` extra_context entries; their output reaches the prompt as untrusted data). GitHub-only.
+
+QUALITY_MARKER_RE = re.compile(r"<!-- fabrikant-quality sha=[0-9a-f]{7,40} -->")
+MAX_LINKED_ISSUE_BODY_CHARS = 6000
+MAX_QUALITY_REPORT_CHARS = 6000
+
+
+def linked_issues(repo: str, num: int) -> dict:
+    """`linked-issues`: title + body of the issues the PR closes (GitHub's `Closes/Fixes #N`
+    resolution, see closing_issues), each body capped. Untrusted data."""
+    issues = resolve_issues(repo, set(closing_issues(repo, num)))
+    return {
+        "issues": [
+            {
+                "number": issue["number"],
+                "title": str(issue.get("title") or ""),
+                "body": str(issue.get("body") or "")[:MAX_LINKED_ISSUE_BODY_CHARS],
+            }
+            for issue in issues.values()
+        ]
+    }
+
+
+def quality_report(repo: str, num: int) -> dict:
+    """`quality-report`: the latest `fabrikant-quality` comment on the PR, capped; empty report
+    if there is none."""
+    comments = fetch_paged(f"repos/{repo}/issues/{num}/comments")
+    latest = next((c for c in reversed(comments) if QUALITY_MARKER_RE.search(c.get("body") or "")), None)
+    if latest is None:
+        return {"report": "", "reason": "no fabrikant-quality comment"}
+    return {"report": str(latest.get("body") or "")[:MAX_QUALITY_REPORT_CHARS]}
 
 
 def existing_followups(repo: str, num: int) -> dict[str, int]:
@@ -1033,7 +1096,6 @@ DEFAULT_MAX_REPLY_COMMENTS = 5
 DEFAULT_MAX_FIX_ROUNDS = 3
 COMMIT_PLACEHOLDER = "{commit}"
 MAX_REPLY_CHARS = 6000
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
 _COMMENT_FIELDS = ("key", "kind", "id", "author", "created", "body", "url", "path", "line", "in_reply_to")
 
 
@@ -1175,7 +1237,7 @@ class ReplyDraft:
         escalate = raw.get("escalate") or ""
         if escalate not in ("", *BUILDER_ESCALATION_KINDS):
             raise ValueError(f"Entwurf für {keys}: escalate {escalate!r} nicht erlaubt ({BUILDER_ESCALATION_KINDS})")
-        body = _ANY_FABRIKANT_MARKER_RE.sub("", body).strip()
+        body = _strip_markers(body).strip()
         where = f"Entwurf für {keys}"
         raw_refs = raw.get("refs")
         refs = IssueRef.parse_all(raw_refs, where)
@@ -1459,6 +1521,8 @@ def escalate(
     allowed = BUILDER_ESCALATION_KINDS if builder else ESCALATION_KINDS
     if kind not in allowed:
         raise ValueError(f"unbekannte Eskalationsart {kind!r} (erlaubt: {allowed})")
+    if (provider := hosting_provider(repo)) is not None:
+        return _escalate_merge_request(provider, repo, num, kind, why, human_label)
     item = _gh_json("api", f"repos/{repo}/issues/{num}")
     if has_label(item, human_label):
         return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
@@ -1479,6 +1543,10 @@ def escalation_check(
     repo: str, num: int, *, stall_rounds: int, max_rounds: int, apply: bool, human_label: str = HUMAN_LABEL
 ) -> dict:
     """`escalation-check`: decision from the PR state, escalate right away with `apply`."""
+    if (provider := hosting_provider(repo)) is not None:
+        return _escalation_check_merge_request(
+            provider, repo, num, stall_rounds=stall_rounds, max_rounds=max_rounds, apply=apply, human_label=human_label
+        )
     pr = _gh_json("pr", "view", str(num), "--repo", repo, "--json", "headRefOid,reviews,labels")
     if human_label and has_label(pr, human_label):
         return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
@@ -1493,6 +1561,143 @@ def escalation_check(
     )
     if apply and result["action"] == ESCALATE:
         result |= escalate(repo, num, result["kind"], result["reason"], human_label)
+    return result
+
+
+# ── Hosts other than GitHub (ADR 0062) ──
+
+HOSTING_ENV = "FABRIKANT_HOSTING"
+GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
+GITLAB_BASE_URL_ENV = "FABRIKANT_GITLAB_BASE_URL"
+GITHUB = "github"
+GITHUB_HOST = "github.com"
+# Commands that work on every host fabrikant supports; the rest drive `gh` and are GitHub-only.
+PROVIDER_COMMANDS = ("escalation-check", "escalate")
+EX_USAGE = 2
+
+
+def hosting_kind(repo: str) -> str:
+    """Provider name for `repo`, chosen like fabrikant's `get_provider` (this script may run without the package):
+    `FABRIKANT_HOSTING`, else the host of a URL (`github.com` → GitHub, any other → GitLab), else GitHub."""
+    explicit = os.environ.get(HOSTING_ENV, "").strip().lower()
+    if explicit:
+        return explicit
+    ref = repo.strip()
+    if ref.startswith(("http://", "https://")):
+        host = ref.split("://", 1)[1].split("/", 1)[0].lower()
+    elif ref.startswith("git@"):
+        host = ref.split("@", 1)[1].split(":", 1)[0].lower()
+    else:
+        return GITHUB
+    return GITHUB if host == GITHUB_HOST else "gitlab"
+
+
+def _import_get_provider(kind: str):
+    """`fabrikant.hosting.get_provider`; the package is searched next to this script as well (installed wheel)."""
+    try:
+        from fabrikant.hosting import get_provider
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[2]))
+        try:
+            from fabrikant.hosting import get_provider
+        except ImportError as e:
+            raise SystemExit(
+                f"pr-status: {kind} needs the fabrikant package ({e}); run this script with the Python "
+                "of the fabrikant installation"
+            ) from e
+    return get_provider
+
+
+def hosting_provider(repo: str):
+    """fabrikant's hosting provider for `repo`, or None on GitHub (there the commands use `gh`)."""
+    kind = hosting_kind(repo)
+    if kind == GITHUB:
+        return None
+    spec = {
+        key: value
+        for key, value in (
+            ("hosting", kind),
+            ("gitlab_host", os.environ.get(GITLAB_HOST_ENV, "").strip()),
+            ("gitlab_base_url", os.environ.get(GITLAB_BASE_URL_ENV, "").strip()),
+        )
+        if value
+    }
+    return _import_get_provider(kind)(repo, spec=spec, role="reviewer")
+
+
+def _utc(stamp: str) -> str:
+    """ISO 8601 time in GitHub's form (`2026-12-01T10:00:00Z`): comparable as text across sources and zones."""
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return stamp
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _all_pr_comments(provider, repo: str, num: int) -> list[dict]:
+    """All notes of the merge request, oldest first, shaped like GitHub's issue comments / reviews."""
+    out: list[dict] = []
+    page = 1
+    while True:
+        batch = provider.list_pr_comments(repo, num, page=page, per_page=PAGE_SIZE)
+        out.extend(
+            {
+                "body": c.body,
+                "user": {"login": c.author},
+                "created_at": _utc(c.created_at),
+                "submitted_at": _utc(c.created_at),
+            }
+            for c in batch
+        )
+        if len(batch) < PAGE_SIZE:
+            return out
+        page += 1
+
+
+def _pr_commit_dicts(provider, repo: str, num: int) -> list[dict]:
+    """Commits of the merge request, oldest first, shaped like GitHub's `pulls/{n}/commits`."""
+    return [
+        {
+            "sha": c.sha,
+            "parents": [{"sha": parent} for parent in c.parents],
+            "commit": {"message": c.message, "committer": {"date": _utc(c.committed_at)}},
+        }
+        for c in provider.pr_commits(repo, num)
+    ]
+
+
+def _escalate_merge_request(provider, repo: str, num: int, kind: str, why: str, human_label: str) -> dict:
+    """`escalate` through the provider: note with marker + label on the merge request; idempotent via the label."""
+    pr = provider.get_pr(repo, num)
+    if human_label in pr.labels:
+        return {"escalated": False, "reason": f"Label '{human_label}' schon gesetzt"}
+    comment = provider.create_pr_comment(repo, num, escalation_comment(kind, why))
+    provider.add_pr_labels(repo, num, [human_label])
+    return {"escalated": True, "kind": kind, "url": comment.url or pr.url}
+
+
+def _escalation_check_merge_request(
+    provider, repo: str, num: int, *, stall_rounds: int, max_rounds: int, apply: bool, human_label: str
+) -> dict:
+    """`escalation-check` through the provider: verdict markers from the reviewer account's notes."""
+    pr = provider.get_pr(repo, num)
+    if human_label and human_label in pr.labels:
+        return {"action": CONTINUE, "reason": f"Label '{human_label}' schon gesetzt"}
+    notes = _all_pr_comments(provider, repo, num)
+    reviewer = normalize_login(os.environ.get(REVIEWER_LOGIN_ENV, "").strip() or provider.authenticated_login())
+    result = escalation_decision(
+        notes,
+        _pr_commit_dicts(provider, repo, num),
+        reviewer=reviewer,
+        head=pr.head_sha,
+        stall_rounds=stall_rounds,
+        max_rounds=max_rounds,
+        since=budget_start(notes),
+    )
+    if apply and result["action"] == ESCALATE:
+        result |= _escalate_merge_request(provider, repo, num, result["kind"], result["reason"], human_label)
     return result
 
 
@@ -1517,6 +1722,8 @@ def main(argv: list[str] | None = None) -> int:
             "escalation-check",
             "escalate",
             "issue-candidates",
+            "linked-issues",
+            "quality-report",
         )
     }
     for sp in cmds.values():
@@ -1560,6 +1767,13 @@ def main(argv: list[str] | None = None) -> int:
     cmds["issue-candidates"].add_argument("--excerpt", type=int, default=DEFAULT_EXCERPT_CHARS)
     args = p.parse_args(argv)
     repo, num = args.repo, args.num
+    if args.cmd not in PROVIDER_COMMANDS and (kind := hosting_kind(repo)) != GITHUB:
+        print(
+            f"pr-status: {args.cmd} works on GitHub only (repo {repo} is on {kind}); "
+            f"on {kind}: {', '.join(PROVIDER_COMMANDS)}",
+            file=sys.stderr,
+        )
+        return EX_USAGE
 
     result: object
     if args.cmd == "post-review":
@@ -1622,6 +1836,10 @@ def main(argv: list[str] | None = None) -> int:
         result = escalate(repo, num, args.kind, args.why, args.human_label, builder=args.builder)
     elif args.cmd == "issue-candidates":
         result = write_issue_candidates(repo, args.out, closed_days=args.closed_days, excerpt=args.excerpt)
+    elif args.cmd == "linked-issues":
+        result = linked_issues(repo, num)
+    elif args.cmd == "quality-report":
+        result = quality_report(repo, num)
     elif args.cmd == "threads":
         result = open_threads(fetch_threads(repo, num))
     else:

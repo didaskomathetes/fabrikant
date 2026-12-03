@@ -17,6 +17,7 @@ silently discarding them (issue #83 / PR #201).
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from .. import config, netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..failures import GitError, failed
+from ..gitauth import remote_env
+from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -36,24 +39,46 @@ STAGE_ALL = ":/"
 
 # git subcommands with network access: retry on transient errors (netretry).
 _NET_SUBCOMMANDS = frozenset({"fetch", "push", "pull"})
+# What git (in the C locale) says about a corrupt ref it skips. Other "ignoring …" warnings are about config.
+_CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dangling symref ")
 
 
-def _git(ctx: dict, base: Path, *args: str, check: bool = True) -> str:
+def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(base), *args]
     if args and args[0] in _NET_SUBCOMMANDS:
-        p = netretry.run_git(cmd, timeout=300)
-    else:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if check and p.returncode != 0:
-        output = p.stderr.strip() or p.stdout.strip()
-        raise GitError(f"git {' '.join(args)}: {_redact(output)}", output)
-    return (p.stdout or p.stderr).strip()
+        return netretry.run_git(cmd, timeout=300, env=hardened_git_env(remote_env(base)))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=hardened_git_env(env))
+
+
+def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> GitError:
+    output = p.stderr.strip() or p.stdout.strip()
+    return GitError(f"git {' '.join(args)}: {_redact(output)}", output)
+
+
+def _git(ctx: dict, base: Path, *args: str) -> str:
+    """Run git and return stripped stdout; a non-zero exit raises ``GitError``.
+
+    stderr is never returned: warnings on a successful command are not data (issue #156)."""
+    p = _run_git(base, args)
+    if p.returncode != 0:
+        raise _git_error(args, p)
+    return p.stdout.strip()
+
+
+def _ref_exists(base: Path, ref: str) -> bool:
+    """Whether ``ref`` exists, by exit code: 1 = missing, anything else but 0 is a git failure (issue #156).
+
+    A corrupt ref also exits 1, with a warning: that is a failure too, or a new branch would silently replace it."""
+    args = ("rev-parse", "--verify", "--quiet", ref)
+    p = _run_git(base, args, env={**os.environ, "LC_ALL": "C"})  # the warning is matched by its text
+    if p.returncode not in (0, 1) or (p.returncode == 1 and any(w in p.stderr for w in _CORRUPT_REF_WARNINGS)):
+        raise _git_error(args, p)
+    return p.returncode == 0
 
 
 def _nothing_staged(base: Path) -> bool:
     """True if the index has nothing to commit (exit code, locale-independent)."""
-    p = subprocess.run(["git", "-C", str(base), "diff", "--cached", "--quiet"], capture_output=True, timeout=300)
-    return p.returncode == 0
+    return _run_git(base, ("diff", "--cached", "--quiet")).returncode == 0
 
 
 def _unstaged_paths(ctx: dict, base: Path) -> list[str]:
@@ -87,13 +112,10 @@ def _step_git(ctx: dict, step: dict) -> dict:
         validate_branch_name(branch)
         # Start point priority: origin/<branch> (track, remote ref exists)
         # → local branch (exists) → NEW branch: origin/<base> if given (issue #144), else HEAD.
-        # check=False: a missing ref is exit 1 — normal case, no gate.
         start_point = "HEAD"
-        if _git(ctx, base, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
+        if _ref_exists(base, f"refs/heads/{branch}"):
             start_point = branch
-        if step.get("track", True) and _git(
-            ctx, base, "rev-parse", "--verify", "--quiet", f"origin/{branch}", check=False
-        ):
+        if step.get("track", True) and _ref_exists(base, f"origin/{branch}"):
             start_point = f"origin/{branch}"
         options: list[str] = []
         if start_point == "HEAD" and step.get("base"):

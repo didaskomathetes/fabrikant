@@ -20,6 +20,33 @@
     },
     "existingSecret": {"type": "string"},
     "server": {"type": "object", "properties": {"enabled": {"type": "boolean"}}},
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "pattern": "@sha256:[a-f0-9]{64}$"},
+        "database": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "user": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "waitTimeoutSeconds": {"type": "integer", "minimum": 1},
+        "runAsUser": {"type": "integer", "minimum": 1},
+        "runAsGroup": {"type": "integer", "minimum": 1}
+      }
+    },
+    "database": {
+      "type": "object",
+      "properties": {
+        "existingSecret": {"type": "string"},
+        "urlKey": {"type": "string", "minLength": 1},
+        "tls": {
+          "type": "object",
+          "properties": {"caSecret": {"type": "string"}, "caKey": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}, "annotations": {"type": "object"}}
+    },
     "runner": {
       "type": "object",
       "properties": {

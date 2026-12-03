@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import os
+import shutil
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -30,6 +31,7 @@ AMBIENT_ENV_VARS = (
     *agentenv.COPILOT_AUTH_VARS,
     agentenv.EXTRA_ALLOWLIST_VAR,
     "FABRIKANT_SANDBOX",
+    "FABRIKANT_SANDBOX_RUNTIME",
     "FABRIKANT_REVIEWER_LOGIN",
 )
 
@@ -38,7 +40,29 @@ AMBIENT_ENV_VARS = (
 SERVER_POLL_INTERVAL_S = 0.01
 # Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
+# The stand-in agent CLIs in STUB_DIR (also in the stub image).
+STUB_CLIS = ("claude", "copilot")
+
+
+def path_without(programs: tuple[str, ...]) -> str:
+    """The host's PATH without the directories that hold one of ``programs`` (e.g. a real ``claude``)."""
+    dirs = os.environ["PATH"].split(os.pathsep)
+    return os.pathsep.join(d for d in dirs if not any(os.path.exists(os.path.join(d, p)) for p in programs))
+
+
 SANDBOX_IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
+# Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
+# skipping them.
+HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
+
+
+@pytest.fixture
+def needs_helm():
+    """The ``helm`` binary, or a skip (locally) / failure (``HELM_REQUIRED_ENV``) when it is missing."""
+    if shutil.which("helm") is None:
+        if os.environ.get(HELM_REQUIRED_ENV):
+            pytest.fail(f"helm is required here ({HELM_REQUIRED_ENV}) but not installed")
+        pytest.skip("helm not installed")
 
 
 # Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
@@ -197,16 +221,19 @@ def _default_message_language(monkeypatch):
 
 @pytest.fixture(params=["host", pytest.param("docker", marks=pytest.mark.docker)])
 def agent_runtime(request, monkeypatch) -> str:
-    """Where the stand-in agent CLIs run: as host processes (``host``) or in a real agent container
-    (``docker``). The latter needs the image::
+    """Where the stand-in agent CLIs run: as host processes (``host``), in a real agent container
+    (``docker``). Docker needs the image::
 
         docker build -t fabrikant-sandbox-stub tests/sandbox_stub
         FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+
+    Only the host gets the stand-ins on its PATH; an isolated runtime finds them in its image alone.
     """
-    # The agent backends want their CLI on the host PATH even when it runs in the container.
-    monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
     if request.param == "host":
+        monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
         return "host"
+    # An isolated CLI comes from the image: the server's PATH must not need it, so the host has none of them.
+    monkeypatch.setenv("PATH", path_without(STUB_CLIS))
     image = os.environ.get(SANDBOX_IMAGE_ENV)
     if not image:
         pytest.skip(f"{SANDBOX_IMAGE_ENV} is not set (see the agent_runtime fixture)")

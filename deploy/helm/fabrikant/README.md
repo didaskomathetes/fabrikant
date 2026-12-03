@@ -1,20 +1,23 @@
 # fabrikant Helm chart
 
-Deploys the fabrikant server (HTTP API, web UI, scheduler) as one pod with a persistent volume, and optionally the
+Deploys the fabrikant server (HTTP API, web UI, scheduler and in-process runs) as one pod with a persistent volume, and optionally the
 [Kubernetes runner](#runner).
 
-> **Warning: without `runner.enabled`, runs execute inside the server pod, without the Docker sandbox** (ADR 0054). Agent and shell steps share the pod's filesystem and user with the server, so they can reach the user store,
-> the run store, the secret key and the credentials you give the pod, and their network access is not restricted.
-> Only run specs, repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX`: there is no Docker.
+> **Warning: without `runner.enabled`, runs execute inside the server pod, without the Docker sandbox** (ADR 0054). Agent and shell
+> steps then share the pod's filesystem and user with the server, so they can reach the user store, the database, the
+> secret key and the credentials you give the pod, and their network access is not restricted. Only run specs,
+> repositories and issue content you trust. Do not set `FABRIKANT_SANDBOX`: there is no Docker.
 
 ## What you get
 
 - One replica with the `Recreate` strategy: fabrikant is a single process per installation. An upgrade or restart
   ends running runs (they are marked as failed) and all login sessions.
-- A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, SQLite run store, keys, specs,
+- A volume mounted at `/data`, which is both `FABRIKANT_HOME` and `HOME`: users, run store, keys, specs,
   registered repositories, worktrees, and the git/CLI configuration.
+- A PostgreSQL database for the run store, see [Database](#database).
 - A pod that passes the `restricted` Pod Security Standard: uid/gid 10001, read-only root filesystem (writable:
   `/data` and `/tmp`), no capabilities, `RuntimeDefault` seccomp, no service account token.
+- Kubernetes 1.30 or later.
 - Login required (`FABRIKANT_AUTH=local`) and a `Secure` session cookie. Serve it through TLS; browsers drop that
   cookie on plain HTTP (except on `localhost`).
 
@@ -82,13 +85,17 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 | `runAsUser` / `runAsGroup` | `10001` | Must match the image |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `terminationGracePeriodSeconds` | | Scheduling and metadata |
 
+Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
+
 Readiness and liveness use `/api/health`, which needs no login. Do not put the ingress host into
 `FABRIKANT_WEBHOOK_ORIGIN`: that host would then serve the webhook and alert routes only.
 
 ## Projects and loops
 
 The image contains Python, `git`, `gh`, `bash` and CA certificates. It does **not** contain agent CLIs (`claude`,
-`opencode`, `codex`, `copilot`), Node.js, `uv`, `make`, `ssh` or a PostgreSQL driver. Shell-only loops run as is.
+`opencode`, `codex`, `copilot`), Node.js, `uv`, `make`, `ssh` or a PostgreSQL driver. Images built from the
+repository's `Dockerfile` contain the extras `k8s` (Kubernetes runner) and `postgres` (run store database); older
+images lack the PostgreSQL driver and need `image.*` set to such a build. Shell-only loops run as is.
 For anything else, build your own image on top and set `image.repository`:
 
 ```dockerfile
@@ -174,8 +181,26 @@ The account may only manage Jobs and pods in the runner namespace. Its token exp
 ## Data
 
 `helm uninstall` keeps the claim (`persistence.keep`); delete it with `kubectl delete pvc` to discard the data. For a
-consistent backup of the SQLite store, stop the server first (`kubectl scale deploy/fabrikant --replicas=0`) and
+consistent backup of the run store, stop the server first (`kubectl scale deploy/fabrikant --replicas=0`) and
 snapshot the volume.
+
+## Database
+
+By default the chart runs **one PostgreSQL instance** from the official image (`postgresql.enabled: true`). Its
+password is generated on install and stored in the Secret `<release>-postgresql` (keys `password` and `url`); upgrades
+read it back, and the Secret and the volume `data-<release>-postgresql-0` survive `helm uninstall`, so a reinstall
+under the same release name finds its data. Delete both yourself to drop the database. There is **no high
+availability and no automated backup**: back it up with `pg_dump` (`kubectl exec <release>-postgresql-0 -- pg_dump
+-U fabrikant fabrikant`). Runner pods cannot reach it: the runner namespace allows them nothing but the egress proxy.
+
+With `postgresql.enabled: false` the server uses an **external PostgreSQL** (self-hosted or managed; databases that
+are only wire-compatible are not supported): put its SQLAlchemy URL
+(`postgresql+psycopg://host:5432/fabrikant`, with user and password in the URL) into a Secret and set
+`database.existingSecret`. The server always verifies the certificate and the host name (`PGSSLMODE=verify-full`),
+against `database.tls.caSecret` or the system's CAs. Do not weaken it with `sslmode` in the URL.
+
+The chart does not move run records of an installation that used SQLite on the volume before (#85); state files
+under `/data/state` stay on the volume until #86.
 
 ## Local k3d cluster
 

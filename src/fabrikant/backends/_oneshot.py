@@ -6,7 +6,7 @@ session registry, `Popen` (prompt via stdin, own process group), the
 only define the differences:
 
   - `name`            class attribute (backend identifier)
-  - `_cli()`          binary name for `health()`
+  - `_cli()`          binary name for `health()` (looked up where the session runs)
   - `_build_cmd()`    argv WITHOUT prompt (prompt goes via stdin)
   - `_parse(out, err, rc)` → {status, text, tokens, cost, tools}
 
@@ -31,7 +31,6 @@ writing and discard the rest on shutdown (copilot:
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import threading
 import time
@@ -40,6 +39,9 @@ import uuid
 from .. import procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
+from ..execution.port import Execution, ExecutionRequest
+from ..execution.registry import runtime_for
+from ..failures import ENVIRONMENT_EXIT_CODES
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -139,19 +141,29 @@ class OneShotCliBackend:
         return self.stale_after
 
     # ------------------------------------------------------------- Mechanik
-    def _cli_available(self) -> bool:
-        # In a remote run pod the CLI is part of the sandbox pod's image, not of this one (ADR 0073).
-        return sandbox.relay_active() or shutil.which(self._cli()) is not None
-
     def health(self) -> bool:
-        return self._cli_available()
+        return self._cli_problem() is None
 
     def diagnose(self) -> str | None:
-        cli = self._cli()
-        return None if self._cli_available() else t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return self._cli_problem()
 
     def unhealthy_kind(self) -> FailureKind:
-        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI not in PATH
+        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI missing, or the sandbox runtime misconfigured
+
+    def _cli_problem(self) -> str | None:
+        """Why the CLI cannot be started where the session will run, or None.
+
+        Asked through the sandbox runtime port (ADR 0075): on the host the server's PATH decides; an
+        isolated runtime takes the CLI from its image, which it cannot look into before the session runs
+        (no requirement on the server's PATH; a CLI missing there fails the session in `poll`)."""
+        cli = self._cli()
+        try:
+            runtime = runtime_for(sandbox.sandbox_enabled())
+        except sandbox.SandboxError as e:
+            return f"{self.name}: {e}"
+        if runtime.has_program(cli) is False:
+            return t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return None
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         sid = f"{self._sid_prefix()}{uuid.uuid4().hex[:12]}"
@@ -163,26 +175,26 @@ class OneShotCliBackend:
         if s["proc"] is not None:
             raise RuntimeError(t("backends._oneshot.one_shot_backend_exactly_one", v1=self.name))
         kwargs: dict = dict(
-            cwd=directory,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group — cancel() can kill the group
         )
         env = build_agent_env({**(self._env() or {}), **self.extra_env})
-        cmd = self._build_cmd()
-        if sandbox.sandbox_enabled():
-            # ADR 0054: agent command in the hardened container; worktree state goes in via git bundle,
-            # result comes back in poll() (no mount of the worktree).
-            cfg = sandbox.SandboxConfig.from_env()
-            s["sandbox"] = sandbox.prepare_exchange(session_id, directory)
-            cmd = sandbox.render_sandbox_cmd(cfg, session_id, cmd, s["sandbox"], env)
-        kwargs["env"] = sandbox.docker_cli_env(env) if sandbox.sandbox_enabled() else env
+        # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
+        # hardened container or pod; the worktree state goes in via git bundle and the result comes back
+        # in poll() (no mount of the worktree).
+        runtime = runtime_for(sandbox.sandbox_enabled())
+        request = ExecutionRequest(session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env)
+        execution = runtime.start(request)
+        kwargs.update(cwd=execution.cwd, env=execution.env)
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(execution.argv, **kwargs)
         except OSError:
-            self._discard_sandbox(s, directory)
+            execution.discard()
             raise
+        s["execution"] = execution  # poll() finishes it, cancel() discards it
+        s["isolated"] = runtime.isolated
         procs.track(proc)  # Server end terminates the group too (own session: no Ctrl+C)
         if proc.stdin is None:  # pragma: no cover — stdin=PIPE, type safety only
             raise RuntimeError(t("backends._oneshot.popen_without_stdin", v1=self.name))
@@ -212,7 +224,7 @@ class OneShotCliBackend:
             if stale is not None:
                 age = time.time() - s["started"]
                 if age > stale:
-                    if "sandbox" in s:  # stop the container, discard the exchange
+                    if s.get("isolated"):  # stop the container or pod, discard the exchange
                         self.cancel(session_id, directory)
                     # `retryable`: a hanging CLI is transient — a fresh
                     # session heals it (agent step retry, ADR 0035).
@@ -228,19 +240,27 @@ class OneShotCliBackend:
         out_b, err_b = drain.result()
         out = out_b.decode(errors="replace") if isinstance(out_b, bytes) else (out_b or "")
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            # Take over the container's result into the worktree — also on exit ≠ 0
-            # (like an agent on the host whose changes remain after an error).
-            error = sandbox.finish_exchange(exchange, directory)
-            if error:
-                text, retryable = error
-                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {text}"}
+        execution: Execution | None = s.pop("execution", None)
+        if execution is not None:
+            # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
+            # host whose changes remain after an error). As before the port, a missing result is not an
+            # error of its own here: the agent's exit code and output decide.
+            try:
+                execution.finish()
+            except sandbox.SandboxResultRejected as e:
+                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}
                 # A rejected result the validation deems retryable (e.g. a history
                 # rewrite) heals with a fresh session from the same base (ADR 0035).
-                if retryable:
+                if e.retryable:
                     res["retryable"] = True
                 return self._with_exit(res, rc, err)
+            except sandbox.SandboxError as e:
+                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}, rc, err)
+        if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
+            # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
+            text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
+            failure = {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
+            return self._with_exit(failure, rc, err)
         return self._with_exit(self._parse(out, err, rc), rc, err)
 
     @staticmethod
@@ -263,18 +283,12 @@ class OneShotCliBackend:
         if not s:
             return
         # First: poll() must no longer take over the result of a cancelled run.
-        exchange = s.pop("sandbox", None)
+        execution: Execution | None = s.pop("execution", None)
         proc = s["proc"]
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)
             procs.untrack(proc)
-        if exchange is not None:
-            # killpg only terminates the docker CLI — the container keeps running.
-            sandbox.stop_container(session_id)
-            sandbox.discard_exchange(exchange, directory)
-
-    @staticmethod
-    def _discard_sandbox(s: dict, directory: str) -> None:
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            sandbox.discard_exchange(exchange, directory)
+        if execution is not None:
+            # killpg only terminates the runtime's client process — the container or pod keeps running
+            # until the execution is discarded through its own runtime.
+            execution.discard()

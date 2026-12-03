@@ -232,12 +232,6 @@ class OpenCodeCliBackend(OneShotCliBackend):
     def _cli(self) -> str:
         return "opencode"
 
-    def health(self) -> bool:
-        return True  # the binary lives in the sandbox image, not on the host
-
-    def diagnose(self) -> str | None:
-        return None
-
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout
 

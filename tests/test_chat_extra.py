@@ -10,6 +10,8 @@ import pytest
 from helpers import not_none, put_run, stored_run
 
 from fabrikant import chat, config, engine, llm, runs
+from fabrikant.i18n import t
+from fabrikant.steps.notify import ChannelResult, alert_summary
 
 # The run store matters here: every test runs on each backend (see conftest).
 pytestmark = pytest.mark.run_stores
@@ -475,9 +477,17 @@ def test_chat_alert_test_sends(projects_dir, tmp_path, monkeypatch):
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    monkeypatch.setattr(chat, "_notify", lambda spec, rec: ["slack:200"])
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:200", ok=True)])
     out = chat._chat_alert_test(None)
-    assert "Test-Alerts gesendet" in out
+    assert out == t("steps.notify.alerts_delivered", channels="p:slack:200")
+
+
+def test_chat_alert_test_reports_failed_delivery(projects_dir, tmp_path, monkeypatch):
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f'name: p\nroot: {tmp_path}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
+    )
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:500", ok=False)])
+    assert chat._chat_alert_test(None) == alert_summary([ChannelResult("p:slack:500", ok=False)])
 
 
 def test_chat_alert_test_filter_project(projects_dir, tmp_path, monkeypatch):
@@ -486,7 +496,7 @@ def test_chat_alert_test_filter_project(projects_dir, tmp_path, monkeypatch):
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    monkeypatch.setattr(chat, "_notify", lambda spec, rec: ["slack:200"])
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:200", ok=True)])
     # anderes Projekt gefiltert → kein Send
     assert "Kein Projekt" in chat._chat_alert_test("anderes")
 

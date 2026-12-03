@@ -40,13 +40,50 @@ def test_git_raises_on_error(tmp_path):
         git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref")
 
 
-def test_git_check_false_returns_stderr(tmp_path):
-    # check=False: kein Raise, Output (hier stderr) wird zurückgegeben
-    out = git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref", check=False)
-    assert "not a git repository" in out
+def test_git_returns_stdout_only(tmp_path, monkeypatch):
+    """A warning on stderr of a successful command is not output (empty stdout stays empty)."""
+    done = subprocess.CompletedProcess([], 0, stdout="", stderr="warning: could not open directory 'x/'")
+    monkeypatch.setattr(git, "_run_git", lambda *a, **k: done)
+    assert git._git(_ctx(tmp_path), tmp_path, "status", "--porcelain") == ""
 
 
 # ---------------------------------------------------------------- _step_git
+def test_branch_check_reports_a_git_failure(tmp_path):
+    """Not "the branch exists" followed by a misleading checkout error (issue #156)."""
+    with pytest.raises(RuntimeError, match=r"git rev-parse .*not a git repository"):
+        git._step_git(_ctx(tmp_path), {"branch": "fix/7"})
+
+
+def test_ref_exists(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    assert git._ref_exists(repo, "HEAD")
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
+@pytest.mark.parametrize(
+    ("ref", "content"),
+    [("refs/remotes/origin/work", "garbage\n"), ("refs/heads/work", "ref: refs/heads/gone\n")],
+    ids=["broken", "dangling"],
+)
+def test_corrupt_ref_is_not_a_missing_one(tmp_path, ref, content):
+    repo = _make_repo(tmp_path)
+    path = repo / ".git" / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+    with pytest.raises(RuntimeError, match="warning: ignoring"):
+        git._step_git(_ctx(repo), {"branch": "work"})
+
+
+def test_config_warning_does_not_make_a_missing_ref_a_failure(tmp_path):
+    repo = _make_repo(tmp_path)
+    with (repo / ".git" / "config").open("a") as config_file:
+        config_file.write("[core]\n\tfsync = bogus\n")
+
+    assert not git._ref_exists(repo, "refs/heads/nope")
+
+
 def test_step_git_noop(tmp_path):
     res = git._step_git(_ctx(tmp_path), {})
     assert res["ok"] is True
@@ -71,6 +108,21 @@ def test_step_git_branch_and_commit(tmp_path):
         ["git", "-C", str(repo), "log", "-1", "--format=%s"], capture_output=True, text=True
     ).stdout.strip()
     assert log == "msg r1"
+
+
+def test_step_git_commit_does_not_run_tracked_hooks(tmp_path):
+    """A hook in a ``core.hooksPath`` inside the worktree, which an agent can edit, must not run on the commit."""
+    repo = _make_repo(tmp_path)
+    hooks = repo / "hooks"
+    hooks.mkdir()
+    marker = repo / "hook_ran"
+    (hooks / "pre-commit").write_text(f"#!/bin/sh\ntouch {marker}\n")
+    (hooks / "pre-commit").chmod(0o755)
+    subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", "hooks"], check=True)
+    (repo / "new.txt").write_text("y")
+    res = git._step_git(_ctx(repo), {"commit": {"message": "m"}})
+    assert res["ok"] is True
+    assert not marker.exists(), "a tracked pre-commit hook ran with fabrikant's rights"
 
 
 def test_step_git_branch_substitutes_variables(tmp_path):
@@ -135,10 +187,10 @@ def test_step_git_commit_clean_tree_is_noop(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError(f"git {' '.join(args)}: On branch main\nnothing to commit, working tree clean")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     res = git._step_git(_ctx(repo), {"commit": {"message": "msg"}})
@@ -160,10 +212,10 @@ def test_step_git_commit_real_error_still_raises(tmp_path, monkeypatch):
     (repo / "new.txt").write_text("x")  # gestagte Änderung → Commit-Pfad wird erreicht
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError("git commit -m msg: some other failure")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     with pytest.raises(RuntimeError, match="some other failure"):

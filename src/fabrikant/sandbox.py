@@ -56,14 +56,19 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
+from .gitenv import hardened_git_env
 from .i18n import t
 from .remote import relay
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .execution.port import SandboxRuntime
 
 log = logging.getLogger(__name__)
 
@@ -216,6 +221,10 @@ class SandboxError(RuntimeError):
     """Exchange with the container failed or result rejected."""
 
 
+class SandboxUnavailable(SandboxError):
+    """The sandbox runtime could not be reached (e.g. the relay server, the Kubernetes API); retrying later may succeed."""
+
+
 class SandboxResultRejected(SandboxError):
     """The container's result failed validation (ADR 0054).
 
@@ -316,7 +325,7 @@ class Exchange:
     tmpdir: Path
     base: str  # Commit of the worktree state before the agent step
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
-    session_id: str = ""  # for `stop_container` before reading in the result
+    session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
 
     @property
     def in_bundle(self) -> Path:
@@ -340,18 +349,25 @@ def container_name(session_id: str) -> str:
     return (_CONTAINER_PREFIX + _SLUG_RE.sub("-", session_id))[:63]
 
 
-def _git(
+def _run_git(
     workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    """git in the host worktree; error → SandboxError with stderr."""
-    p = subprocess.run(
+    """git in the host worktree, unchecked; repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+    return subprocess.run(
         ["git", *_GIT_QUIET_CONFIG, *args],
         cwd=workdir,
-        env={**os.environ, **(env or {})},
+        env=hardened_git_env({**os.environ, **(env or {})}),
         input=stdin,
         capture_output=True,
         check=False,
     )
+
+
+def _git(
+    workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """git in the host worktree; error → SandboxError with stderr."""
+    p = _run_git(workdir, *args, env=env, stdin=stdin)
     if p.returncode != 0:
         err = p.stderr.decode(errors="replace").strip()
         raise SandboxError(f"git {args[0]} fehlgeschlagen (exit {p.returncode}): {err}")
@@ -369,10 +385,56 @@ def init_scratch_repo(path: str) -> None:
     _git(path, *commit, env=_GIT_IDENTITY)
 
 
+def _enclosing_worktree(directory: str) -> str | None:
+    """Root of the git worktree containing `directory` (a resolved path); None outside any."""
+    while True:
+        if os.path.lexists(os.path.join(directory, ".git")):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def reject_escaping_symlinks(workdir: str) -> None:
+    """A symlink inside a git worktree must not lead the exchange out of it.
+
+    Repository content (committed or created by an agent) decides where such a link points, so
+    following it would bundle another host repository and apply the result there. Links outside
+    any worktree are the operator's own layout. The path is walked as the kernel resolves it.
+
+    Raises:
+        SandboxError: a component of `workdir` is a link that leaves its worktree."""
+    current = os.path.sep
+    for part in os.path.join(os.getcwd(), workdir).split(os.path.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        if not os.path.islink(step):
+            current = step
+            continue
+        target = os.path.realpath(step)
+        top = _enclosing_worktree(current)
+        if top is not None and os.path.commonpath((top, target)) != top:
+            raise SandboxError(t("sandbox.workdir_symlink_leaves_worktree", link=step, top=top))
+        current = target
+
+
+def worktree_root(workdir: str) -> str:
+    """Root of the git worktree that contains ``workdir``.
+
+    Raises:
+        SandboxError: ``workdir`` is not inside a git worktree."""
+    return _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+
+
 def _require_worktree_root(workdir: str) -> None:
     """`workdir` must be the root of a git worktree. In a subdirectory the
     bundle would contain the whole repo and the root-relative patch would be applied in the wrong place."""
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+    top = worktree_root(workdir)
     if os.path.realpath(top) != os.path.realpath(workdir):
         raise SandboxError(t("sandbox.sandbox_needs_the_worktree_root", top=top, workdir=workdir))
 
@@ -418,6 +480,7 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
+        reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
         base = _worktree_commit(workdir, tmpdir)
         _git(workdir, "update-ref", ref, base)
@@ -507,20 +570,19 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
 def discard_exchange(ex: Exchange, workdir: str) -> None:
     """Remove refs and temporary directory (best effort, idempotent)."""
     for ref in (ex.ref, ex.result_ref):
-        subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "update-ref", "-d", ref], cwd=workdir, capture_output=True, check=False
-        )
+        _run_git(workdir, "update-ref", "-d", ref)
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str) -> tuple[str, bool] | None:
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> tuple[str, bool] | None:
     """After process end: take over the result and clean up. ``(error message, retryable)`` or None.
 
-    The container is ended beforehand: after a timeout/kill of the docker CLI it may keep running
-    and still write to `/out` while we read."""
+    The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
+    and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
+    it, the configured runtime's (``execution.registry``)."""
     try:
         if ex.session_id:
-            stop_container(ex.session_id)
+            (stop or _runtime().stop)(ex.session_id)
         apply_result(ex, workdir)
         return None
     except SandboxResultRejected as e:
@@ -556,6 +618,20 @@ def render_sandbox_cmd(
     """The argv that runs ``agent_cmd`` sandboxed: ``docker run``, or the relay client in a remote run pod."""
     if cfg.runtime != RELAY_RUNTIME:
         return render_docker_cmd(cfg, session_id, agent_cmd, exchange, env, shell)
+    return render_relay_cmd(cfg, session_id, agent_cmd, exchange, env, shell)
+
+
+def render_relay_cmd(
+    cfg: SandboxConfig,
+    session_id: str,
+    agent_cmd: list[str],
+    exchange: Exchange,
+    env: dict[str, str],
+    shell: ShellOptions | None = None,
+) -> list[str]:
+    """The relay-client argv that runs ``agent_cmd`` in a sandbox pod of the run pod (ADR 0073).
+
+    Transport of the relay sandbox runtime (:mod:`fabrikant.execution.relay`)."""
     passed = {k: v for k, v in env.items() if k not in SANDBOX_ENV_STRIP}
     return relay.render_relay_cmd(
         container_name(session_id),
@@ -566,6 +642,16 @@ def render_sandbox_cmd(
         {**passed, **fixed_container_env(cfg)},
         helpers=cfg.helper_scripts + (shell.helper_files if shell else ()),
     )
+
+
+def _runtime() -> SandboxRuntime:
+    """The configured isolated sandbox runtime (chosen by ``execution.registry``, default Docker).
+
+    Raises:
+        SandboxError: unknown or unavailable runtime."""
+    from .execution.registry import create_runtime  # local: the registry's adapters import this module
+
+    return create_runtime()
 
 
 def render_docker_cmd(
@@ -704,28 +790,12 @@ def sweep_stale_containers() -> int:
 def default_branch_refs(workdir: str) -> tuple[str, ...]:
     """The worktree's remote default branch as a ref (`origin/HEAD`, else `origin/main|master`) — the
     usual diff base of lint/test scripts (`--base origin/main`). Empty when there is none."""
-    head = subprocess.run(
-        ["git", *_GIT_QUIET_CONFIG, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD"],
-        cwd=workdir,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    head = _run_git(workdir, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD").stdout.decode().strip()
     candidates = (head, f"{_REMOTE_REFS}origin/main", f"{_REMOTE_REFS}origin/master")
     for ref in filter(None, candidates):
-        verified = subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
-            cwd=workdir,
-            capture_output=True,
-            check=False,
-        )
-        if verified.returncode == 0:
+        if _run_git(workdir, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0:
             return (ref,)
     return ()
-
-
-# `sh -c` in the container: change into the step's subdirectory, then run the command.
-_SHELL_IN_SUBDIR = f'cd "$1" || exit {EX_EXCHANGE}; exec sh -c "$2"'
 
 
 def run_shell(
@@ -736,7 +806,7 @@ def run_shell(
     timeout: float,
     helper_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Run a shell step's command in the agent container.
+    """Run a shell step's command in an isolated execution (the configured sandbox runtime).
 
     Same exchange as for agents: the worktree state (plus the remote default branch) goes in as a
     bundle, changes come back through `finish_exchange`. `workdir` may be a subdirectory of the
@@ -750,31 +820,18 @@ def run_shell(
 
     Raises:
         SandboxError: the exchange failed before or after the run (no result bundle, result rejected)."""
-    from .procs import run_group  # local: procs registers atexit hooks
+    from .execution.port import ExecutionRequest  # local: the execution package imports this module
+    from .execution.runner import run
 
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
-    rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
-    # Read before the exchange: a config error must not leave refs/tmpdir behind.
-    cfg = SandboxConfig.from_env()
-    ex = prepare_exchange(session_id, top, default_branch_refs(top))
-    argv = render_sandbox_cmd(
-        cfg,
-        session_id,
-        ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd],
-        ex,
-        env,
-        ShellOptions(helper_files=tuple(dict.fromkeys(helper_files))),
+    reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
+    runtime = _runtime()
+    request = ExecutionRequest(
+        session_id=session_id,
+        cmd=("sh", "-c", cmd),
+        workdir=workdir,
+        env=env,
+        helper_files=helper_files,
+        shell_step=True,
+        extra_refs=default_branch_refs(workdir),
     )
-    try:
-        proc = run_group(argv, timeout=timeout, env=docker_cli_env(env), stdin=subprocess.DEVNULL)
-    except BaseException:
-        stop_container(session_id)
-        discard_exchange(ex, top)
-        raise
-    has_result = os.path.lexists(ex.result_bundle)  # docker run has returned: the container is done
-    error = finish_exchange(ex, top)
-    if error:
-        raise SandboxError(error)
-    if not has_result:
-        raise SandboxError(t("sandbox.shell_result_missing", code=proc.returncode))
-    return proc
+    return run(runtime, request, timeout, stdin=subprocess.DEVNULL)

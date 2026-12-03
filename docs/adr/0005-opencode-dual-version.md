@@ -27,6 +27,21 @@ breaking ways (verified 2026-10-17 against 2.0.32 + OpenAPI spec):
 
 Existing deployments run on 1.x; 2.x is the current release branch.
 
+## Overview
+
+One adapter serves both API generations: the server version is detected lazily (and cached) by probing the
+endpoints, and the dialect difference is normalized away so that a single, version-agnostic `poll()` works for both.
+
+```mermaid
+flowchart TD
+    A["OpenCodeBackend (one adapter)"] --> B{"Lazy version detection (cached)"}
+    B -- "GET /api/info succeeds" --> C["Dialect 2 (opencode 2.x)"]
+    B -- "else: GET /api/health" --> D["Dialect 1 (opencode 1.x)"]
+    C --> E["Transport + shape normalization (per dialect)"]
+    D --> E
+    E -- "2.x messages normalized into the 1.x envelope" --> F["Single version-agnostic poll()"]
+```
+
 ## Decision
 
 **One adapter, two dialects.** `OpenCodeBackend` detects the server
