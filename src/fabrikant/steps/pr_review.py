@@ -138,7 +138,7 @@ DEFAULT_MAX_FINDINGS = 5
 # unescaped characters in the JSON). A bounded retry heals this without discarding the round.
 VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
-DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
+DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -389,8 +389,9 @@ def _post_verdict(
     - **Head binding:** the review carries ``commit_id`` = the reviewed head; if the head moved since
       the review started, nothing is posted (``posted: False, stale: True``).
     - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
-      Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR.
-      Different loops that review the same PR belong in one `exclusive_group`.
+      Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR
+      (`test_dedup_pr_and_plain_loop`). Different loops that review the same PR belong in one
+      `exclusive_group`.
     - **Own PRs:** ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host forbids the latter
       on one's own PR).
     - **Inline comments:** findings with ``path``+``line`` in the diff; the rest goes into the summary.
@@ -462,7 +463,7 @@ _HEAD_SYNC_INTERVAL_S = 3
 
 
 def _resolve_pr_number(ctx: dict, step: dict, repo: str, provider: Provider) -> int:
-    """PR-Number: Step-Def ({pr_number} substituiert) → ctx → Lookup per Head-Branch."""
+    """PR number: step def ({pr_number} substituted) → ctx → lookup by head branch."""
     raw = _substitute(str(step.get("pr") or ""), ctx).strip()
     if not raw:
         raw = str(ctx.get("pr_number") or "").strip()
