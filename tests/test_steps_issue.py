@@ -182,6 +182,23 @@ def test_http_error_becomes_failed_result(api):
     assert res["ok"] is False and "403" in res["summary"] and "boom" in res["summary"]
 
 
+@pytest.mark.parametrize("code", [401, 403])
+def test_rejected_credentials_flow_through_adapter_and_step(monkeypatch, code):
+    """ADR 0076 integration edge case, full chain: the GitHub adapter normalizes a
+    rejected credential into HostingAuthError, and the issue step still returns a
+    classified ``environment`` failure with the host's diagnostic detail — it must
+    not crash with the port error (regression of the lost #241 fix round)."""
+
+    def _reject(method, url, token, payload=None, accept=None):
+        raise http_error(code, url, "err", body=b"boom")
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok-dev")
+    monkeypatch.setattr(gitops, "_gh_api", _reject)
+    res = issue._step_issue({"issue_number": "4"}, {"action": "close", "repo": "o/r"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"] and "boom" in res["summary"]
+
+
 def test_invalid_inputs(api):
     assert issue._step_issue({}, {"action": "delete", "repo": "o/r"})["ok"] is False
     assert issue._step_issue({}, {"action": "close", "repo": "o/r"})["ok"] is False  # number fehlt

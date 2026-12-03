@@ -36,6 +36,19 @@ class HostingConfigError(HostingError, ValueError):
     """The repo/provider configuration is unknown or unsupported (e.g. an unparseable repo ref)."""
 
 
+class HostingAuthError(HostingError):
+    """The host rejected the credentials (HTTP 401/403): the token is invalid or lacks access.
+
+    The adapters translate the host's answer into this port error, so callers classify an
+    authentication/authorization failure without reading an HTTP status or a host payload.
+    ``status`` is the host status for diagnostics only; callers use the type.
+    """
+
+    def __init__(self, status: int, message: str = "") -> None:
+        super().__init__(message or f"credentials rejected (HTTP {status})")
+        self.status = status
+
+
 class HostingNotSupported(HostingError, NotImplementedError):
     """The operation has no equivalent on this provider.
 

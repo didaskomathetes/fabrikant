@@ -754,6 +754,73 @@ class TestGitHubCompare:
         assert (res.ahead_by, res.behind_by) == (3, 1)
 
 
+# --------------------------------------------------------------------------- credential rejection is a port error
+
+
+class TestAuthErrorNormalization:
+    """Adapters translate 401/403 into the port error; the core never reads an HTTP status."""
+
+    def _http_error(self, url: str, code: int):
+        import http.client
+        import urllib.error
+
+        return urllib.error.HTTPError(url, code, "rejected", http.client.HTTPMessage(), None)
+
+    def test_github_401_and_403_become_hosting_auth_error(self, monkeypatch):
+        from fabrikant.hosting import HostingAuthError
+
+        def raises(code):
+            def fake(*args, **kwargs):
+                raise self._http_error("u", code)
+
+            return fake
+
+        monkeypatch.setattr(GitHubProvider, "_token", lambda self: "t")
+        for code in (401, 403):
+            monkeypatch.setattr(gitops, "_gh_api", raises(code))
+            with pytest.raises(HostingAuthError) as exc:
+                GitHubProvider().list_issues("o/n")
+            assert exc.value.status == code
+
+    def test_github_other_http_error_is_not_an_auth_error(self, monkeypatch):
+        import urllib.error
+
+        def fake(*args, **kwargs):
+            raise self._http_error("u", 500)
+
+        monkeypatch.setattr(GitHubProvider, "_token", lambda self: "t")
+        monkeypatch.setattr(gitops, "_gh_api", fake)
+        with pytest.raises(urllib.error.HTTPError):
+            GitHubProvider().list_issues("o/n")
+
+    def test_gitlab_401_and_403_become_hosting_auth_error(self, monkeypatch):
+        from fabrikant.hosting import HostingAuthError
+
+        def raises(code):
+            def fake(*args, **kwargs):
+                raise self._http_error("u", code)
+
+            return fake
+
+        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda: "t")
+        for code in (401, 403):
+            monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", raises(code))
+            with pytest.raises(HostingAuthError) as exc:
+                GitLabProvider().list_issues("o/n")
+            assert exc.value.status == code
+
+    def test_gitlab_other_http_error_is_not_an_auth_error(self, monkeypatch):
+        import urllib.error
+
+        def fake(*args, **kwargs):
+            raise self._http_error("u", 500)
+
+        monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda: "t")
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake)
+        with pytest.raises(urllib.error.HTTPError):
+            GitLabProvider().list_issues("o/n")
+
+
 # --------------------------------------------------------------------------- dataclass sanity
 
 
