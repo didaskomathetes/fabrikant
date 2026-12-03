@@ -1,8 +1,8 @@
 # ADR 0024: Review as a GitHub review with verdict marker, inline threads, reply lock
 
-**Status:** Accepted (2026-10-19, merge #130; proposed 2026-10-19)
+**Status:** Accepted (2026-10-19; proposed 2026-10-19); references fixed 2026-12-02
 **Deciders:** Human (approval pending)
-**Context:** PR #124 was stuck in a review loop. The PR was created by the
+**Context:** A PR was stuck in a review loop. The PR was created by the
 personal account — the same account that `review-pr` reviews with. GitHub forbids
 both approve **and** request-changes on one's own PRs
 (`Can not approve your own pull request`); ADR 0010 only solves this for

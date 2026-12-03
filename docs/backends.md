@@ -153,7 +153,9 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
 
 - **Permissions:** default `--allow-all-tools` (the agent edits files + shell). Override with `step.tools` /
   `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`. Real isolation (non-root/container/VM)
-  is a deployment prerequisite, not a config option.
+  is a deployment prerequisite, not a config option. Note: the read-only default of `pr_review` review rounds
+  cannot be expressed with copilot — the tool list has no documented read-only set, so a copilot review round
+  runs with the backend default (all tools) unless the step sets `tools` itself.
 - **Model:** `--model <name>` (e.g. `gpt-5.3-codex`, `claude-haiku-4.5`); optional — the CLI has a default model.
   An `anthropic/` prefix (opencode convention) is stripped.
 - **Output:** `--output-format json` → JSONL (one JSON line per event). The schema isn't fully documented, so
@@ -252,6 +254,10 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
 - Robust against transient backend/transport errors (ADR 0012): if `poll()`/`transcript()` throws (e.g.
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
+- Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
+  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
+  restarted.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

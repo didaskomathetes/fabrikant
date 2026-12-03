@@ -202,7 +202,16 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
   with the review marker for `escalation-check` to find it;
 - dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
-  account. A project whose approval rules forbid approval by the author refuses the reviewer's approval.
+  account.
+
+**Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
+object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
+the head moved; a plain note has no commit binding, so for a note only the engine's head check before posting
+applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
+second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
+anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
+because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
+otherwise refuse it.
 
 ## Minimal spec
 

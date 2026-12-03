@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from .. import connections, egress
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
-from .opencode import opencode_tokens
+from .opencode import opencode_tokens, tool_calls_from_parts
 
 CONFIG_CONTENT_VAR = "OPENCODE_CONFIG_CONTENT"
 # opencode switches in the sandbox: take nothing from the repo or HOME, download nothing.
@@ -152,16 +152,19 @@ class OpenCodeConfig:
         )
 
 
-def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str]:
-    """JSONL from `opencode run --format json` → (text, tokens, cost, tools, error).
+def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str, list[dict]]:
+    """JSONL from `opencode run --format json` → (text, tokens, cost, tools, error, step_finishes).
 
     Text = all `text` parts in order; tokens/cost summed over `step_finish`
-    (cache tokens count as input, reasoning as output); error = the last `error` message."""
+    (cache tokens count as input, reasoning as output); error = the last `error` message;
+    step_finishes = one entry per model call with its own token counts (context size per
+    call — the sum alone double-counts the cache)."""
     texts: list[str] = []
     tools: list[str] = []
     tokens = TokenCounts()
     cost = 0.0
     error = ""
+    step_finishes: list[dict] = []
     for line in out.splitlines():
         try:
             event = json.loads(line)
@@ -185,7 +188,25 @@ def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str]:
         elif part.get("type") == "step-finish":
             tokens += opencode_tokens(part.get("tokens"))
             cost += float(part.get("cost") or 0)
-    return "\n".join(texts).strip(), tokens.as_poll(), cost, tools, error
+            step_finishes.append({"tokens": opencode_tokens(part.get("tokens")).as_poll()})
+    return "\n".join(texts).strip(), tokens.as_poll(), cost, tools, error, step_finishes
+
+
+def parse_tool_calls(out: str) -> list[dict]:
+    """Tool parts of the JSONL → `{tool, status, input, output_chars, ts}` per call, in order.
+
+    Parallel to the `tools` list of :func:`parse_events` (same length, same order);
+    :func:`tool_call_from_part` caps the arguments."""
+    parts: list[dict] = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        raw_part = event.get("part") if isinstance(event, dict) else None
+        if isinstance(raw_part, dict) and raw_part.get("type") == "tool" and raw_part.get("tool"):
+            parts.append(raw_part)
+    return tool_calls_from_parts(parts)
 
 
 class OpenCodeCliBackend(OneShotCliBackend):
@@ -226,9 +247,23 @@ class OpenCodeCliBackend(OneShotCliBackend):
         return ["opencode", "run", "--standalone", "--format", "json", "--model", model]
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        text, tokens, cost, tools, error = parse_events(out)
-        base = {"tokens": tokens, "cost": cost, "tools": tools}
+        text, tokens, cost, tools, error, step_finishes = parse_events(out)
+        base = {
+            "tokens": tokens,
+            "cost": cost,
+            "tools": tools,
+            "tool_calls": parse_tool_calls(out),
+            "step_finishes": step_finishes,
+            "model_calls": len(step_finishes),
+        }
         if returncode == 0 and not error:
             return {**base, "status": "done", "text": text}
         reason = error or err.strip() or text or f"opencode: Exit {returncode}"
-        return {**base, "status": "failed", "text": reason[-_FAILURE_TEXT_MAX:]}
+        res = {**base, "status": "failed", "text": reason[-_FAILURE_TEXT_MAX:]}
+        if not error and text and not err.strip():
+            # Exit ≠ 0, but the model delivered prose and the CLI reported no error event:
+            # the session "failed" only by exit code — not a backend error (`model_output`
+            # carries the prose; the agent step and pr_review restart such a session).
+            res["model_output"] = text[-_FAILURE_TEXT_MAX:]
+            res["prose_failure"] = True
+        return res

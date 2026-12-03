@@ -2,13 +2,13 @@
 
 **Status:** Accepted (2026-10-19); amendment 2026-10-28 (ADR 0036 implemented):
 auto-retry is possible through the retry policy (ADR 0036, decision 7) — the
-"No auto-retry" section still applies unchanged to `reconcile` itself
-**Deciders:** Fabrikant (dogfooding, issue #131)
+"No auto-retry" section still applies unchanged to `reconcile` itself; references fixed 2026-12-02
+**Deciders:** Fabrikant (dogfooding)
 **Context:** The `on_issue` trigger remembered seen issues only in memory. The
 first poll after every server start marked all open issues as seen without
 firing. Every issue that already existed at (re)start, or that was created during
-downtime, was never processed — among them the refactor issues #63–#65 from
-`refactor-sweep` and the roadmap backlog #16–#34. In addition, the poll only saw
+downtime, was never processed — among them the refactor issues from
+`refactor-sweep` and the roadmap backlog. In addition, the poll only saw
 the 50 newest issues.
 
 ## Decision

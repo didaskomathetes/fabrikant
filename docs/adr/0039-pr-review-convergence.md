@@ -2,12 +2,12 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed (2026-10-23)
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/steps/pr_review.py`; proposed 2026-10-23); references fixed 2026-12-02
 **Amends:** ADR 0010 (dual-identity PR pipeline, fix rounds), ADR 0003 (verdict contract).
 
 ## Context
 
-Runs `20261023T000806Z-…` (PR #311) and `20261023T001958Z-…` (PR #313) failed
+Runs `20261023T000806Z-…` and `20261023T001958Z-…` (two `develop` PRs) failed
 with "still changes_requested after 3 rounds", although every fix round had
 resolved the reported findings. Causes:
 

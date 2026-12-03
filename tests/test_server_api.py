@@ -670,6 +670,20 @@ def test_post_state_roundtrip(fabrikant_url):
     assert status == 200
 
 
+def test_projects_payload_loop_inherits_project_state_until(fabrikant_url):
+    """A paused project hides a loop's own state; the UI needs the effective resume time."""
+    until = "2999-01-01T00:00:00+00:00"
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "until": until})
+    assert status == 200
+    _, body, _ = _get(f"{fabrikant_url}/api/projects")
+    project = json.loads(body)[0]
+    loop = project["loops"][0]
+    assert project["state"] == {"state": "paused", "until": until}
+    assert loop["state"]["state"] == "active"  # own state of the loop stays untouched
+    assert loop["effective_state"] == "paused"  # inherited from the project
+    assert loop["effective_until"] == until
+
+
 def test_post_state_errors(fabrikant_url):
     url = f"{fabrikant_url}/api/projects/uitest/state"
     assert _req(url, "POST", {"state": "bogus"})[0] == 400

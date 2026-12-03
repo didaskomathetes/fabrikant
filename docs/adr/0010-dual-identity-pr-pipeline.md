@@ -2,13 +2,13 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-18); amendment 2026-10-27 (PR #364): concrete
+**Status:** Accepted (2026-10-18); amendment 2026-10-27: concrete
 identities are configuration, not architecture — the invariant "two
 different identities" is the decision.
-Amendment 2026-11-03 (PR #453): identities can be overridden per project
+Amendment 2026-11-03: identities can be overridden per project
 (`github_env_file`); optional GitHub-signed commits (`commit_via: api`).
 Addendum 2026-11-04 (ADR 0013 stage 2): AC verification in `pr_review`
-(structured `acceptance` verdict, `unmet` → `changes_requested`).
+(structured `acceptance` verdict, `unmet` → `changes_requested`); references fixed 2026-12-02.
 
 ## Context
 
@@ -66,7 +66,7 @@ author) stays the same.
 
 *Historical bindings (configuration, not part of the decision):*
 - 2026-10-18: GitHub-App (builder) + personal PAT (reviewer).
-- 2026-10-27 (PR #364): two GitHub apps — `fabrikant-builder` (builder) +
+- 2026-10-27: two GitHub apps — `fabrikant-builder` (builder) +
   `fabrikant-reviewer` (reviewer), both with 1h installation tokens.
 
 **Example: token handling (GitHub implementation, config):**
@@ -142,7 +142,7 @@ the `pr_review` step (bounded), not via on_pr re-runs — on_pr loops
 should be filtered by `labels` so that review updates are not interpreted as
 new work triggers.
 
-## Amendment 2026-11-03 (PR #453): per-project identities, signed commits
+## Amendment 2026-11-03: per-project identities, signed commits
 
 The invariant (builder ≠ reviewer) remains. Two extensions, both opt-in:
 

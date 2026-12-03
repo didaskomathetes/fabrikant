@@ -416,7 +416,12 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     lg.start()
     lg.event("step_start", step_name="step-00", step_type="shell")
     lg.event("prompt", step_name="step-00", step_type="agent", text="do the thing")
-    lg.event("tool_call", step_name="step-00", step_type="agent", tool={"name": "bash", "cmd": "make"})
+    lg.event(
+        "tool_call",
+        step_name="step-00",
+        step_type="agent",
+        tool={"name": "bash", "cmd": "make", "ts": "2001-01-01T00:00:00+00:00"},
+    )
     lg.event("message", step_name="step-00", step_type="agent", text="all good")
     lg.event(
         "step_done",
@@ -447,6 +452,9 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     # Agent-Events als (collapsed) Drill-down
     assert page.locator("#runlog .trace-event").count() == 3
     assert page.locator("#runlog .trace-event-tool_call").count() == 1
+    # Tool-Calls mit der Zeit des Aufrufs (nicht der Event-Schreibzeit, cf. Issue #252)
+    tool_head = page.eval_on_selector("#runlog .trace-event-tool_call summary", "el => el.textContent")
+    assert "2001-01-01T00:00:00+00:00" in tool_head
     # Artefakt-Liste
     assert page.locator("#runlog .trace-artifact").count() == 1
     assert "/tmp/report.md" in page.eval_on_selector("#runlog .trace-artifact", "el => el.textContent")

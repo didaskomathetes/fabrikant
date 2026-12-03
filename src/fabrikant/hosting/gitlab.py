@@ -48,6 +48,7 @@ from .base import (
     Provider,
     PullRequest,
     RepoRef,
+    Review,
     WebhookEvent,
     repo_host,
 )
@@ -158,6 +159,7 @@ def _issue_from(raw: dict) -> Issue:
 def _pr_from(raw: dict) -> PullRequest:
     source, target = raw.get("source_project_id"), raw.get("target_project_id")
     state = str(raw.get("state", ""))
+    author = raw.get("author") or {}
     return PullRequest(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
@@ -172,6 +174,7 @@ def _pr_from(raw: dict) -> PullRequest:
         raw=raw,
         from_fork=source is None or source != target,
         updated_at=str(raw.get("updated_at") or ""),
+        author=str(author.get("username", "")),
     )
 
 
@@ -183,6 +186,22 @@ def _comment_from(raw: dict) -> Comment:
         body=str(raw.get("body") or ""),
         created_at=str(raw.get("created_at", "")),
         url=str(raw.get("web_url", "")),
+        raw=raw,
+    )
+
+
+def _review_from_note(raw: dict) -> Review:
+    """A merge-request note as a review. GitLab has no review object (state is always ``""``).
+
+    The engine's reviews are notes carrying its verdict marker; mapping notes keeps the
+    idempotency rule ("at most one review per SHA") working on GitLab.
+    """
+    author = raw.get("author") or {}
+    return Review(
+        author=str(author.get("username", "")),
+        body=str(raw.get("body") or ""),
+        state="",
+        submitted_at=str(raw.get("created_at", "")),
         raw=raw,
     )
 
@@ -563,6 +582,12 @@ class GitLabProvider(Provider):
         return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
     def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
+        """Post a review as an approval and/or a note.
+
+        ``APPROVE`` binds the approval to ``commit_id`` (the ``sha`` parameter), so GitLab refuses it
+        when the head moved. A note has no commit binding in the GitLab API: the caller's head check
+        remains the only guarantee for the note itself (documented gap).
+        """
         mr = f"/projects/{self._pid(ref)}/merge_requests/{number}"
         # GitLab notes have no per-line anchoring: fold inline comments into the note body.
         if comments:
@@ -571,9 +596,23 @@ class GitLabProvider(Provider):
         # Approve first: a refused approval (e.g. 401 for the author's own merge request) then leaves no note
         # behind, like GitHub's review, which is posted with its text or not at all.
         if event == "APPROVE":
-            self._request("POST", f"{mr}/approve", {})
+            self._request("POST", f"{mr}/approve", {"sha": commit_id} if commit_id else {})
         if body:  # an approval carries no text on GitLab: keep the review text (and its marker) as a note
             self._request("POST", f"{mr}/notes", {"body": body})
+
+    def list_reviews(self, ref, number):
+        """MR notes as reviews, oldest first (GitLab has no review object; see ``_review_from_note``)."""
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        reviews: list[Review] = []
+        page = 1
+        while True:
+            items = self._request("GET", f"{path}?{_NOTES_ORDER}&page={page}&per_page={_PAGE_SIZE}")
+            items = items or []
+            # System notes ("approved this merge request", label changes) are not reviews.
+            reviews.extend(_review_from_note(it) for it in items if not it.get("system"))
+            if len(items) < _PAGE_SIZE:
+                return reviews
+            page += 1
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)
