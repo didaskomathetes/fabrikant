@@ -97,11 +97,14 @@ def _loop_entry(name: str, lname: str, ldef: dict) -> dict:
     }
 
 
-def _degraded_note(entries: list[trigger_health.DegradedTrigger]) -> str:
-    """Marker for a project whose polling triggers reject their credentials."""
+def _degraded_note(entries: list[dict]) -> str:
+    """Marker for a project whose polling triggers reject their credentials.
+
+    ``entries`` is the serialized ``trigger_health`` list of a project entry
+    (``DegradedTrigger.to_dict()``), as exposed by ``_list_entries`` and JSON."""
     if not entries:
         return ""
-    parts = [f"{e.trigger} {e.repo} HTTP {e.status}" for e in entries]
+    parts = [f"{e['trigger']} {e['repo']} HTTP {e['status']}" for e in entries]
     return "  ⚠ degraded: " + ", ".join(parts)
 
 

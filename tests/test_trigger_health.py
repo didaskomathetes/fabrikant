@@ -102,4 +102,20 @@ def test_list_entries_exposes_degraded_project(monkeypatch):
 
     assert entry["degraded"] is True
     assert entry["trigger_health"][0]["repo"] == "o/r"
-    assert "degraded" in cli._degraded_note(trigger_health.entries("p"))
+    assert "degraded" in cli._degraded_note(entry["trigger_health"])
+
+
+def test_cmd_list_text_shows_degraded_project(monkeypatch, capsys):
+    """Text output must render an active outage instead of crashing on the serialized dicts."""
+    from fabrikant import cli
+
+    monkeypatch.setattr(
+        cli, "load_projects", lambda: {"p": {"repo": {"branch": "main"}, "loops": {}, "description": ""}}
+    )
+    trigger_health.record_failure("p", "l", "on_issue", "o/r", 401)
+
+    cli.cmd_list(None)
+
+    out = capsys.readouterr().out
+    assert "degraded" in out
+    assert "on_issue o/r HTTP 401" in out
