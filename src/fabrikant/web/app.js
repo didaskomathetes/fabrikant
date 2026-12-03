@@ -367,7 +367,7 @@ function renderProjects() {
     }
     return `<div class="project ${p.name === state.selected ? "active" : ""}"
         data-act="select-project" data-name="${esc(p.name)}">
-      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${approvalBadge(p)}${proposalBadge(p)}${shelvedBadge(p)}</div>
+      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${proposalBadge(p)}${shelvedBadge(p)}</div>
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
@@ -578,6 +578,14 @@ function stateBadge(st) {
   if (!st || st.state === "active") return "";
   const until = st.until ? esc(t("state.until", { until: fmtDateTime(st.until) })) : "";
   return ` <span class="statebadge ${esc(st.state)}">${esc(stateLabel(st.state))}${until}</span>`;
+}
+
+// Degraded polling trigger (e.g. expired GitHub token, 401/403): the project
+// keeps running but its on_issue/on_pr triggers are blind.
+function degradedBadge(p) {
+  if (!p.degraded) return "";
+  const detail = (p.trigger_health || []).map((h) => `${h.trigger} ${h.repo} HTTP ${h.status}`).join(", ");
+  return ` <span class="statebadge degraded" title="${esc(detail)}">${esc(t("health.degraded"))}</span>`;
 }
 
 // State buttons (pause/resume/disable): values in data-*, action via delegation

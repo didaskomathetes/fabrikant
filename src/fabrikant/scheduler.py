@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, schedule, slack
+from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -23,6 +23,8 @@ from .hosting import (
     change_key,
     get_provider,
 )
+from .hosting.base import HostingRefused
+from .hosting.compat import as_provider
 from .i18n import t as _t
 from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
@@ -55,6 +57,15 @@ def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[s
         yield from [it for it in issues if not it.is_pr]
         if len(issues) < GH_PER_PAGE:
             return
+
+
+def _poll_provider(repo: str, spec: dict) -> Provider:
+    """The provider of a trigger poll, always behind the port.
+
+    ``get_provider`` already normalizes adapters, but a directly injected/plugin
+    provider must not bypass that: wrapping here keeps a raw 401/403 from leaking
+    into the trigger-health classification (ADR 0076/0077)."""
+    return as_provider(get_provider(repo, spec=spec))
 
 
 def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[PullRequest]:
@@ -549,6 +560,55 @@ class Scheduler(threading.Thread):
             self._seen_files[key] = {"mtime": newest, "stable_since": now, "fired": True}
             _safe_run(name, lname, f"on_file:{pattern}")
 
+    def _poll_failed(self, name: str, lname: str, trigger: str, repo: str, spec: dict, error: Exception) -> None:
+        """Report a failed trigger poll; 401/403 additionally marks the project degraded.
+
+        The poll interval already throttles this to once per interval. The state
+        change and its alert happen only when the outage is new (`record_failure`
+        returns ``False`` on every further failed poll)."""
+        status = trigger_health.auth_status(error)
+        if status is None:
+            print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
+            return
+        new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
+        print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: HTTP {status} (Trigger {trigger}, Repo {repo})")
+        if new_outage:
+            print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
+            self._notify_outage(spec, name, lname, trigger, repo, status)
+
+    def _credentials_missing(self, name: str, lname: str, trigger: str, repo: str, spec: dict) -> None:
+        """The provider has no credentials: as silent as a rejected token (the dead
+        token-refresh job of #241) — record and alert the same way (ADR 0077)."""
+        self._poll_failed(name, lname, trigger, repo, spec, HostingRefused(401, "credentials missing"))
+
+    def _notify_outage(self, spec: dict, name: str, lname: str, trigger: str, repo: str, status: int) -> None:
+        """Send one alert per outage through the project's configured notify channels.
+
+        Sends the dedicated ``trigger_degraded`` event (not a synthetic run record:
+        webhook/Slack/GitHub-issue receivers can filter outages out, and no fake run
+        id is fabricated). Notification errors must never stop polling."""
+        if not spec.get("notify"):
+            return
+        record = {
+            "id": "",
+            "project": name,
+            "loop": lname,
+            "status": RunStatus.FAIL.value,
+            "trigger": trigger,
+            "failure_kind": "environment",
+            "error": f"{trigger} poll of {repo} failed: HTTP {status} — credentials rejected",
+            "repo": repo,
+            "http_status": status,
+            "event": "trigger_degraded",
+        }
+        try:
+            sent = _notify(spec, record)
+        except Exception as e:  # an alert must not kill the scheduler thread
+            print(f"[fabrikant] trigger outage alert for {name} failed: {e}")
+            return
+        if sent:
+            print(f"[fabrikant] {alert_summary(sent)}")
+
     def _check_issue(self, name: str, lname: str, spec: dict, trig: dict):
         """Polls GitHub issues (optionally label-filtered, AND); new issue → loop start.
 
@@ -586,8 +646,9 @@ class Scheduler(threading.Thread):
         priority_labels = [str(x) for x in (trig.get("priority_labels") or [])]
         exclude = [str(x) for x in (trig.get("exclude_labels") or [])]
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_issue", repo, spec)
                 return
             if trig.get("reconcile"):
                 max_per_poll = max(1, int(trig.get("max_per_poll", DEFAULT_MAX_PER_POLL)))
@@ -603,8 +664,9 @@ class Scheduler(threading.Thread):
                 )
                 new = _new_issues(st, [it for it in issues if not it.is_pr])
                 todo = _by_priority(_without_excluded(new, exclude), priority_labels)
+            trigger_health.record_success(name, lname, "on_issue")
         except Exception as e:
-            print(f"[fabrikant] on_issue Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_issue", repo, spec, e)
             return
         for it in todo:
             print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
@@ -719,13 +781,15 @@ class Scheduler(threading.Thread):
         states = list(dict.fromkeys(str(s) for s in (trig.get("states") or ["open"])))
         found: list[PullRequest] = []
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_pr", repo, spec)
                 return
             for state in states:
                 found.extend(_list_pulls(repo, provider, state, required_labels))
+            trigger_health.record_success(name, lname, "on_pr")
         except Exception as e:
-            print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_pr", repo, spec, e)
             return
         _log_missing_updated_at(st, provider, found)
         if trig.get("forks") is not True:

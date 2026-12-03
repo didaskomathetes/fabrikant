@@ -513,6 +513,7 @@ a { color: var(--run); }
 .statebadge { font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 8px; border: 1px solid var(--dim); color: var(--dim); }
 .statebadge.paused { color: var(--run); border-color: var(--run); }
 .statebadge.disabled { color: var(--dim); }
+.statebadge.degraded { color: var(--warn); border-color: var(--warn); }
 /* Disabled loop: dim everything except the state buttons (resume/pause,
    button.ghost) — they are the only action still possible there. Phrased as
    an exclusion so new card elements are dimmed automatically. */

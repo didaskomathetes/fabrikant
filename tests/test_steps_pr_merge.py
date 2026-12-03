@@ -6,6 +6,7 @@ import pytest
 from helpers import http_error
 
 from fabrikant import gitops
+from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
 
@@ -96,6 +97,17 @@ def test_merge_http_error_kind(monkeypatch, code, kind):
     err = http_error(code, "https://api.github.com/x", "x", body=b"{}")
     _patch(monkeypatch, exc=err)
     assert pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})["failure_kind"] == kind
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_merge_auth_error_from_adapter_is_environment(monkeypatch, code):
+    """ADR 0076: the adapter translates a rejected credential (401/403) into the port
+    error. The step classifies it as ``environment`` without reading an HTTP status itself
+    (regression: the normalized error used to escape the step's HTTPError handler)."""
+    _patch(monkeypatch, exc=HostingRefused(code, f"credentials rejected (HTTP {code})"))
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"]
 
 
 def test_merge_config_and_refusal_kinds(monkeypatch):
@@ -197,6 +209,18 @@ def test_update_branch_other_http_error_classified(monkeypatch):
     _patch_update(monkeypatch, pr_seq=[_pr(OLD)], update_exc=err)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and "HTTP 403" in res["summary"]
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_update_branch_auth_error_from_adapter_is_environment(monkeypatch, code):
+    """ADR 0076 edge case: update-branch sees the adapter-normalized credential
+    rejection; the step returns ``environment`` (the old 401/403 classification)."""
+    _patch_update(
+        monkeypatch, pr_seq=[_pr(OLD)], update_exc=HostingRefused(code, f"credentials rejected (HTTP {code})")
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"]
 
 
 def test_update_branch_unsupported_merges_without_it(monkeypatch):
