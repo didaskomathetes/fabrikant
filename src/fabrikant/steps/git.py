@@ -101,7 +101,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
     summary_parts = []
     if step.get("fetch"):
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
-            _git(ctx, base, "fetch", "origin")
+            _git_fetch(base)  # authenticated (token-in-URL fallback for GitHub, ADR 0062)
         summary_parts.append("fetch")
     if step.get("branch") and (missing := missing_vars(step["branch"], ctx)):
         # Typically a manual run without trigger variables — name it clearly instead of "illegal characters".

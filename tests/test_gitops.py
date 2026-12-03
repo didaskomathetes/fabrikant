@@ -115,6 +115,72 @@ def test_git_fetch_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_ur
     assert _retried_urls(tmp_path, monkeypatch, remote_url) == []
 
 
+# ---------------------------------------------------------------- _git_push
+def test_git_push_ok(tmp_path):
+    repo = _make_repo(tmp_path)
+    gitops._git_push(repo, "main")  # up-to-date → no-op, darf keine Exception werfen
+
+
+def _retried_push_urls(tmp_path, monkeypatch, remote_url: str) -> list[str]:
+    """What `_git_push` pushes to after the plain push of `remote_url` failed (no network)."""
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", remote_url], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    pushed: list[str] = []
+
+    def failing_push(cmd, **_kwargs):
+        pushed.append(cmd[4])  # the remote/URL (after `push`), before the branch
+        return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_push)
+    with pytest.raises(RuntimeError, match="git push"):
+        gitops._git_push(repo, "feat")
+    return pushed[1:]
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    ["https://github.com/o/r.git", "https://GitHub.com/o/r.git", "https://user@github.com/o/r.git"],
+)
+def test_git_push_retries_github_with_token(tmp_path, monkeypatch, remote_url):
+    [url] = _retried_push_urls(tmp_path, monkeypatch, remote_url)
+    assert url.lower() == "https://x-access-token:tok@github.com/o/r.git"
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    [
+        "https://codeberg.org/o/r.git",
+        "https://github.com.example.org/o/r.git",
+        "https://github.com@example.org/o/r.git",
+        "https://example.org/github.com/r.git",
+        "http://github.com/o/r.git",
+        "git@github.com:o/r.git",
+    ],
+)
+def test_git_push_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url):
+    assert _retried_push_urls(tmp_path, monkeypatch, remote_url) == []
+
+
+def test_git_push_force_uses_force_with_lease(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    cmds: list[list[str]] = []
+
+    def failing_push(cmd, **_kwargs):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_push)
+    with pytest.raises(RuntimeError, match="git push"):
+        gitops._git_push(repo, "feat", force=True)
+    # both the plain push and the token-in-URL retry carry --force-with-lease
+    assert len(cmds) == 2 and all("--force-with-lease" in c for c in cmds)
+
+
 # ---------------------------------------------------------------- ensure_worktree
 def test_ensure_worktree_no_repo(tmp_path, monkeypatch):
     from fabrikant import config
