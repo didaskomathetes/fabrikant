@@ -269,6 +269,20 @@ def test_env_agent_connection_resolves_without_a_state_db(monkeypatch):
     assert (out["backend"], out["endpoint"], out["model"]) == ("opencode", "http://e:1", "p/m")
 
 
+def test_resolve_default_llm_falls_back_to_env_without_a_state_db(monkeypatch):
+    """A worker's unreadable state DB must not hide the default env LLM provider either."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_URL", "http://env:1/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_MODEL", "m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    conn = connections.resolve_connection(None, LLM)
+    assert conn is not None and (conn.name, conn.source) == ("envllm", Source.ENV)
+
+
 def test_resolve_prefers_ui_connection_over_env_when_the_state_db_is_healthy(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://env:1")
