@@ -16,17 +16,22 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import urllib.error
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import config
-from .failures import AUTH_HTTP_STATUSES, is_auth_rejection
-from .hosting.base import HostingAuthError
+from .failures import AUTH_HTTP_STATUSES
+from .hosting.base import HostingRefused
 
 _lock = threading.Lock()
 log = logging.getLogger("fabrikant.trigger_health")
+
+# Reserved top-level key of the state file: one alert per repo (ADR 0077) — the
+# broken thing is the repo's credential, not each loop that stumbles over it.
+REPO_ALERTS_KEY = "_repo_alerts"
+# Stale-state TTL (ADR 0077): outages of removed/renamed projects end after this.
+ALERT_TTL = timedelta(days=30)
 
 
 @dataclass(frozen=True)
@@ -50,23 +55,16 @@ def state_path() -> Path:
     return config.STATE_DIR / "trigger-health.json"
 
 
-def auth_status(error: BaseException | None, *, allow_raw_http: bool = False) -> int | None:
+def auth_status(error: BaseException | None) -> int | None:
     """Host status of a credential rejection, otherwise ``None``.
 
-    Hosting adapters translate a 401/403 into :class:`HostingAuthError` (ADR 0076),
-    so the normalized port error is the normal path. ``allow_raw_http`` additionally
-    accepts a leaked :class:`urllib.error.HTTPError`; the scheduler enables it so a
-    third-party/fake provider cannot make an expired token fail silently.
+    Hosting adapters (including the compatibility adapter for plugin providers)
+    translate a 401/403 into :class:`HostingRefused` (ADR 0076), so the normalized
+    port error is the only accepted form: this module never reads a raw HTTP error.
     """
     while error is not None:
-        if isinstance(error, HostingAuthError):
+        if isinstance(error, HostingRefused):
             return error.status if error.status in AUTH_HTTP_STATUSES else None
-        if (
-            allow_raw_http
-            and isinstance(error, urllib.error.HTTPError)
-            and is_auth_rejection(error.code, error.headers)
-        ):
-            return int(error.code)
         error = error.__cause__ or error.__context__
     return None
 
@@ -78,7 +76,21 @@ def _load() -> dict[str, dict]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+    data = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+    return _prune(data)
+
+
+def _prune(data: dict[str, dict]) -> dict[str, dict]:
+    """Drop stale state (ADR 0077): entries of projects/loops that no longer exist are
+    not updated anymore and would otherwise stay degraded forever; the TTL also bounds
+    the repo-alert memory. A project's removal ends its alerts after the TTL."""
+    cutoff = (datetime.now(UTC) - ALERT_TTL).isoformat(timespec="seconds")
+    return {
+        k: v
+        for k, v in data.items()
+        if (k == REPO_ALERTS_KEY and isinstance(v, dict) and all(t > cutoff for t in v.values() if isinstance(t, str)))
+        or (k != REPO_ALERTS_KEY and str(v.get("since", "")) > cutoff)
+    }
 
 
 def _save(data: dict[str, dict]) -> None:
@@ -106,16 +118,22 @@ def _entry(project: str, loop: str, trigger: str, repo: str, status: int, since:
 
 
 def record_failure(project: str, loop: str, trigger: str, repo: str, status: int) -> bool:
-    """Record a 401/403 poll failure; return ``True`` only when the outage is new.
+    """Record a 401/403 poll failure; return ``True`` when an alert is due.
 
-    The first failure of an outage fixes ``since`` and returns ``True`` (the
-    scheduler sends one alert). Repeated failures only update ``status`` and
-    return ``False``.
+    The broken thing is the repo's credential, not the loop: the alert is deduped
+    **per repo** — the first degraded loop of an outage returns ``True`` (one alert
+    for the repo), further loops return ``False`` (ADR 0077). The per-trigger entry
+    is still recorded, so the UI shows every affected trigger. Repeated failures
+    update ``status`` without a new alert.
     """
     key = _key(project, loop, trigger)
     now = datetime.now(UTC).isoformat(timespec="seconds")
     with _lock:
         data = _load()
+        alerts = data.setdefault(REPO_ALERTS_KEY, {})
+        new_alert = repo not in alerts
+        if new_alert:
+            alerts[repo] = now
         raw = data.get(key)
         if raw is not None:
             try:
@@ -134,17 +152,25 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
             return False
         data[key] = _entry(project, loop, trigger, repo, status, now).to_dict()
         _persist(data)
-        return True
+        return new_alert
 
 
 def record_success(project: str, loop: str, trigger: str) -> bool:
-    """Clear a trigger's outage after a successful poll; return whether it was degraded."""
+    """Clear a trigger's outage after a successful poll; return whether it was degraded.
+
+    When this was the last degraded trigger of its repo, the repo's alert memory is
+    cleared too, so a future outage of the same repo alerts again."""
     key = _key(project, loop, trigger)
     with _lock:
         data = _load()
         if key not in data:
             return False
+        repo = str(data[key].get("repo", ""))
         del data[key]
+        if repo and not any(
+            isinstance(v, dict) and v.get("repo") == repo for k, v in data.items() if k != REPO_ALERTS_KEY
+        ):
+            data.get(REPO_ALERTS_KEY, {}).pop(repo, None)
         _persist(data)
         return True
 
@@ -154,7 +180,9 @@ def entries(project: str | None = None) -> list[DegradedTrigger]:
     with _lock:
         data = _load()
     out: list[DegradedTrigger] = []
-    for raw in data.values():
+    for key, raw in data.items():
+        if key == REPO_ALERTS_KEY:  # repo-alert memory, not an outage entry
+            continue
         try:
             entry = DegradedTrigger(
                 project=str(raw["project"]),

@@ -116,35 +116,46 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[Ch
     cfg = spec.get("notify") or {}
     if not cfg:
         return []
-    events = cfg.get("events") or spec.get("notify_events") or ["run_failed", "run_exhausted"]
-    status = record["status"]
-    if status in FAILED_RUN_STATUSES:
-        if retry_state in _SILENT_RETRY_STATES:
-            return []  # Chain is still retrying or was discarded (ADR 0036, decision 6)
-        ev = "run_exhausted" if retry_state == "exhausted" else "run_failed"
-    elif status == "pass":
-        ev = "run_passed"
-    else:
-        ev = None
+    events = cfg.get("events") or spec.get("notify_events") or ["run_failed", "run_exhausted", "trigger_degraded"]
+    # ``trigger_degraded`` (ADR 0077): a scheduler trigger outage — sent with a dedicated
+    # event instead of a synthetic run record, so receivers can filter it out; there is
+    # no run behind it. It is only suppressed when explicitly not subscribed.
+    ev = str(record.get("event") or "")
+    if not ev:
+        status = record["status"]
+        if status in FAILED_RUN_STATUSES:
+            if retry_state in _SILENT_RETRY_STATES:
+                return []  # Chain is still retrying or was discarded (ADR 0036, decision 6)
+            ev = "run_exhausted" if retry_state == "exhausted" else "run_failed"
+        elif status == "pass":
+            ev = "run_passed"
     if not ev or not (ev in events or (ev == "run_exhausted" and "run_failed" in events)):
         return []
     # log_tail: known secrets are already masked by emit() at log write; additionally
-    # pattern-based redaction (ADR 0026) — single call point for all channels.
+    # pattern-based redaction (ADR 0026) — single call point for all channels. A
+    # trigger outage has no run log.
     tail = ""
-    logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log"
-    if logf.is_file():
+    logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log" if record.get("id") else None
+    if logf is not None and logf.is_file():
         tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-15:])
         tail = redact_log_tail(tail)
     payload = {
         "event": ev,
         "projekt": record["project"],
         "loop": record["loop"],
-        "status": status,
-        "lauf": record["id"],
+        "status": record.get("status", ""),
+        "lauf": record.get("id", ""),
         "trigger": record.get("trigger", ""),
-        "message": f"fabrikant: {record['project']}/{record['loop']} → {status}",
+        "message": f"fabrikant: {record['project']}/{record['loop']} → {record.get('status', '')}",
         "log_tail": tail,
     }
+    if ev == "trigger_degraded":
+        payload["message"] = (
+            f"fabrikant: trigger degraded — {record['project']}/{record['loop']} {record['trigger']} → {record['repo']} (HTTP {record.get('http_status', '?')})"
+        )
+        payload["repo"] = record.get("repo", "")
+        payload["http_status"] = record.get("http_status")
+        payload["error"] = record.get("error", "")
     if ev in ("run_failed", "run_exhausted"):
         kind = parse_kind(record.get("failure_kind"))
         payload["failure_kind"] = kind.value
@@ -158,7 +169,7 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[Ch
     for wh in cfg.get("webhooks") or []:
         code, _ = _http_post(str(wh["url"]), {**payload, "channel": wh.get("name", "webhook")})
         sent.append(ChannelResult.from_http(wh.get("name", "webhook"), code))
-    if ev in ("run_failed", "run_exhausted") and cfg.get("github_issue"):
+    if ev in ("run_failed", "run_exhausted", "trigger_degraded") and cfg.get("github_issue"):
         gh = spec.get("github")
         if gh:
             try:

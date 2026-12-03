@@ -1,13 +1,18 @@
 """Trigger health: rejected credentials degrade the project, alert once, recover on success."""
 
+import json
+
+import pytest
+
 import fabrikant
 from fabrikant import trigger_health
-from fabrikant.hosting import HostingAuthError
+from fabrikant.hosting import HostingRefused
+from fabrikant.hosting.compat import CompatProvider
 from fabrikant.steps import notify
 
 
-def _auth_error(status: int) -> HostingAuthError:
-    return HostingAuthError(status, f"HTTP {status}")
+def _auth_error(status: int) -> HostingRefused:
+    return HostingRefused(status, f"HTTP {status}")
 
 
 class _FakeProvider:
@@ -64,13 +69,33 @@ def test_auth_status_ignores_raw_http_errors():
     assert trigger_health.auth_status(raw) is None
 
 
-def test_raw_http_401_from_a_provider_degrades(monkeypatch):
-    """A provider that leaks the raw HTTP error instead of HostingAuthError still degrades."""
+def test_raw_http_401_from_a_plugin_provider_degrades(monkeypatch):
+    """A plugin provider that leaks the raw HTTP error still degrades: the
+    compatibility adapter translates a rejected credential into the port error
+    (ADR 0076 decision 2) — the scheduler itself never reads a raw HTTP error."""
     import urllib.error
     from email.message import Message
 
-    raw = urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", 401, "Unauthorized", Message(), None)
-    _check(monkeypatch, _FakeProvider(raw))
+    class _RawProvider:
+        """A legacy adapter (no Provider contract): raises raw HTTP errors."""
+
+        name = "raw"
+
+        def has_credentials(self) -> bool:
+            return True
+
+        def list_issues(self, *args, **kwargs):
+            raise urllib.error.HTTPError("https://host/repos/o/r/issues", 401, "Unauthorized", Message(), None)
+
+        def list_prs(self, *args, **kwargs):
+            raise urllib.error.HTTPError("https://host/repos/o/r/pulls", 401, "Unauthorized", Message(), None)
+
+    raw = urllib.error.HTTPError("u", 401, "Unauthorized", Message(), None)
+    assert trigger_health.auth_status(raw) is None  # the scheduler ignores raw errors
+    provider = CompatProvider(_RawProvider())
+    with pytest.raises(HostingRefused):
+        provider.list_issues("o/r")  # the compat adapter translates
+    _check(monkeypatch, provider)
 
     assert trigger_health.is_degraded("p")
     assert trigger_health.entries("p")[0].status == 401
@@ -142,6 +167,54 @@ def test_notify_sends_once_per_outage(monkeypatch):
 def test_non_auth_error_does_not_degrade(monkeypatch):
     _check(monkeypatch, _FakeProvider(ValueError("boom")))
     assert not trigger_health.is_degraded("p")
+
+
+def test_alert_deduped_per_repo_across_loops(monkeypatch):
+    """The broken thing is the repo credential: two loops on one repo send ONE alert
+    (ADR 0077). A second repo alerts on its own; recovery re-arms the repo."""
+    posts: list[str] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: (posts.append(url) or 200, "ok"))
+    spec = {"github": "o/r", "notify": {"slack": "https://hooks.example/x"}}
+
+    _check(monkeypatch, _FakeProvider(_auth_error(401)), spec)  # loop l, repo o/r
+    sched = fabrikant.Scheduler()
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda *a, **k: _FakeProvider(_auth_error(401)))
+    monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda *a, **k: None)
+    sched._check_pr("p", "other", spec, {"repo": "o/r", "poll": 0, "type": "on_pr"})
+    assert len(posts) == 1  # second loop, same repo → no second alert
+
+    sched._check_issue("p", "third", spec, {"repo": "other/r", "poll": 0})
+    assert len(posts) == 2  # different repo → its own alert
+
+    _check(monkeypatch, _FakeProvider(), spec)  # recovery of loop l ...
+    sched._check_pr("p", "other", spec, {"repo": "o/r", "poll": 0, "type": "on_pr"})  # ... and of loop other
+    # both degraded triggers of the repo recovered → the repo's alert memory re-arms
+    _check(monkeypatch, _FakeProvider(_auth_error(401)), spec)
+    assert len(posts) == 3  # a new outage of the same repo alerts again
+
+
+def test_stale_entries_are_pruned(monkeypatch, tmp_path):
+    """An entry of a removed project/loop ends after the TTL instead of staying
+    degraded forever (ADR 0077)."""
+    from datetime import UTC, datetime, timedelta
+
+    old = (datetime.now(UTC) - timedelta(days=31)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p", loop="l", trigger="on_issue", repo="o/r", status=401, since=old
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {"o/r": old},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert trigger_health.entries("p") == []  # pruned on load
+    trigger_health.record_failure("p", "l", "on_issue", "o/r", 401)
+    assert len(trigger_health.entries("p")) == 1  # the new outage alerted again
 
 
 def test_list_entries_exposes_degraded_project(monkeypatch):

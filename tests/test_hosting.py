@@ -767,7 +767,7 @@ class TestAuthErrorNormalization:
         return urllib.error.HTTPError(url, code, "rejected", http.client.HTTPMessage(), None)
 
     def test_github_401_and_403_become_hosting_auth_error(self, monkeypatch):
-        from fabrikant.hosting import HostingAuthError
+        from fabrikant.hosting import HostingRefused
 
         def raises(code):
             def fake(*args, **kwargs):
@@ -778,7 +778,7 @@ class TestAuthErrorNormalization:
         monkeypatch.setattr(GitHubProvider, "_token", lambda self: "t")
         for code in (401, 403):
             monkeypatch.setattr(gitops, "_gh_api", raises(code))
-            with pytest.raises(HostingAuthError) as exc:
+            with pytest.raises(HostingRefused) as exc:
                 GitHubProvider().list_issues("o/n")
             assert exc.value.status == code
 
@@ -810,7 +810,7 @@ class TestAuthErrorNormalization:
             GitHubProvider().list_issues("o/n")
 
     def test_gitlab_401_and_403_become_hosting_auth_error(self, monkeypatch):
-        from fabrikant.hosting import HostingAuthError
+        from fabrikant.hosting import HostingRefused
 
         def raises(code):
             def fake(*args, **kwargs):
@@ -821,7 +821,7 @@ class TestAuthErrorNormalization:
         monkeypatch.setattr(gitlab_mod, "gitlab_token", lambda: "t")
         for code in (401, 403):
             monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", raises(code))
-            with pytest.raises(HostingAuthError) as exc:
+            with pytest.raises(HostingRefused) as exc:
                 GitLabProvider().list_issues("o/n")
             assert exc.value.status == code
 

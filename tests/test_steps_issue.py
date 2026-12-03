@@ -185,7 +185,7 @@ def test_http_error_becomes_failed_result(api):
 @pytest.mark.parametrize("code", [401, 403])
 def test_rejected_credentials_flow_through_adapter_and_step(monkeypatch, code):
     """ADR 0076 integration edge case, full chain: the GitHub adapter normalizes a
-    rejected credential into HostingAuthError, and the issue step still returns a
+    rejected credential into HostingRefused, and the issue step still returns a
     classified ``environment`` failure with the host's diagnostic detail — it must
     not crash with the port error (regression of the lost #241 fix round)."""
 
