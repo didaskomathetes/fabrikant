@@ -41,6 +41,7 @@ from .base import (
     Commit,
     CompareResult,
     FileChange,
+    HostingAuthError,
     HostingConfigError,
     HostingError,
     HostingNotSupported,
@@ -86,6 +87,7 @@ _GIT_SCHEMES = ("https", "http")
 # Notes come newest first by default; the port promises the oldest first.
 _NOTES_ORDER = "order_by=created_at&sort=asc"
 _PAGE_SIZE = 100  # GitLab's maximum ``per_page``
+_AUTH_STATUSES = (401, 403)
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -340,7 +342,9 @@ class GitLabProvider(Provider):
                 with httpsafe.urlopen(req, timeout=60) as r:
                     body = r.read()
                     break
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as e:
+                if e.code in _AUTH_STATUSES:
+                    raise HostingAuthError(int(e.code), str(e)) from e
                 raise
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
                 if attempt == len(waits) or not netretry.may_replay(method, e):

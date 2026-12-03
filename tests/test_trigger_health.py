@@ -1,15 +1,13 @@
-"""Trigger health: 401/403 polls degrade the project, alert once, recover on success."""
-
-import urllib.error
-from email.message import Message
+"""Trigger health: rejected credentials degrade the project, alert once, recover on success."""
 
 import fabrikant
 from fabrikant import trigger_health
+from fabrikant.hosting import HostingAuthError
 from fabrikant.steps import notify
 
 
-def _http_error(code: int) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", code, "Unauthorized", Message(), None)
+def _auth_error(status: int) -> HostingAuthError:
+    return HostingAuthError(status, f"HTTP {status}")
 
 
 class _FakeProvider:
@@ -36,15 +34,23 @@ def _check(monkeypatch, provider, spec=None):
     return sched
 
 
-def test_auth_status_only_401_403():
-    assert trigger_health.auth_status(_http_error(401)) == 401
-    assert trigger_health.auth_status(_http_error(403)) == 403
-    assert trigger_health.auth_status(_http_error(500)) is None
+def test_auth_status_reads_the_normalized_port_error():
+    assert trigger_health.auth_status(_auth_error(401)) == 401
+    assert trigger_health.auth_status(_auth_error(403)) == 403
     assert trigger_health.auth_status(ValueError("boom")) is None
 
 
+def test_auth_status_ignores_raw_http_errors():
+    """The core classifies the port error, not an HTTP status (ADR 0076 decision 2)."""
+    import urllib.error
+    from email.message import Message
+
+    raw = urllib.error.HTTPError("u", 401, "Unauthorized", Message(), None)
+    assert trigger_health.auth_status(raw) is None
+
+
 def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
-    provider = _FakeProvider(_http_error(401))
+    provider = _FakeProvider(_auth_error(401))
     _check(monkeypatch, provider)
 
     degraded = trigger_health.entries("p")
@@ -62,7 +68,7 @@ def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
 
 
 def test_success_clears_degraded_state(monkeypatch):
-    _check(monkeypatch, _FakeProvider(_http_error(403)))
+    _check(monkeypatch, _FakeProvider(_auth_error(403)))
     assert trigger_health.is_degraded("p")
 
     _check(monkeypatch, _FakeProvider())
@@ -74,7 +80,7 @@ def test_notify_sends_once_per_outage(monkeypatch):
     posts: list[str] = []
     monkeypatch.setattr(notify, "_http_post", lambda url, payload: (posts.append(url) or 200, "ok"))
     spec = {"github": "o/r", "notify": {"slack": "https://hooks.example/x"}}
-    provider = _FakeProvider(_http_error(401))
+    provider = _FakeProvider(_auth_error(401))
 
     _check(monkeypatch, provider, spec)
     _check(monkeypatch, provider, spec)
@@ -86,7 +92,7 @@ def test_notify_sends_once_per_outage(monkeypatch):
 
 
 def test_non_auth_error_does_not_degrade(monkeypatch):
-    _check(monkeypatch, _FakeProvider(_http_error(500)))
+    _check(monkeypatch, _FakeProvider(ValueError("boom")))
     assert not trigger_health.is_degraded("p")
 
 

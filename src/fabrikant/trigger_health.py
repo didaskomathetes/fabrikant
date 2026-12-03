@@ -16,15 +16,14 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
-import urllib.error
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import config
+from .hosting.base import HostingAuthError
 
 _lock = threading.Lock()
-AUTH_STATUSES = (401, 403)  # rejected/forbidden credentials → trigger is blind
 
 
 @dataclass(frozen=True)
@@ -49,10 +48,10 @@ def state_path() -> Path:
 
 
 def auth_status(error: BaseException | None) -> int | None:
-    """HTTP status of a credential rejection (401/403), otherwise ``None``."""
+    """Host status of a credential rejection raised by the port, otherwise ``None``."""
     while error is not None:
-        if isinstance(error, urllib.error.HTTPError) and error.code in AUTH_STATUSES:
-            return int(error.code)
+        if isinstance(error, HostingAuthError):
+            return error.status
         error = error.__cause__ or error.__context__
     return None
 
