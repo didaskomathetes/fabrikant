@@ -601,6 +601,7 @@ MESSAGES: dict[str, str] = {
     "steps.agent.agent_session_aborted_after_exception": "  ⚠ agent session {sid} nach Exception abgebrochen",
     "steps.agent.agent_backend_error_retry_error": "  ⚠ agent({backend_name}): Backend-Fehler ({v2}) — Retry (Fehler #{err_streak})",
     "steps.agent.agent_transient_error_retry_in": "  ⚠ agent({backend_name}): transienter Fehler ({v2}) — Retry in {wait}s (Versuch {v4}/{v5})",
+    "steps.agent.agent_prose_failure_retry_in": "  ⚠ agent({backend_name}): Session endete mit Prosa statt Ergebnis ({v2}) — Retry in {wait}s (Versuch {v4}/{v5})",
     "steps.agent.context_exhausted": "  ⚠ agent: Kontextfenster erschöpft (session {sid}) — ein Retry mit derselben Eingabe scheitert wieder; Arbeit neu zuschneiden (kleinerer Auftrag, PR/Issue aufteilen) oder den Agenten auf die relevanten Dateien hinweisen",
     "steps.alert_route.alert_route_category_no_hotfix": "  alert_route: Kategorie '{category}' → kein Hotfix",
     "steps.alert_route.category_no_hotfix_workflow": "category={category}: kein Hotfix-Workflow",

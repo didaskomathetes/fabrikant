@@ -310,6 +310,55 @@ def test_agent_context_exhausted_is_not_retried(monkeypatch):
     assert any("Kontextfenster erschöpft" in line for line in emits)
 
 
+def test_agent_retries_prose_failure_then_succeeds(monkeypatch):
+    """A session that failed only because the model ended with prose restarts (the worktree keeps
+    the work) — like the pr_review verdict retry (#287), but here for the builder changes step."""
+    prose = {
+        "status": "failed",
+        "text": "Added tests and docs. Not implemented: nothing.",
+        "exit_code": 1,
+        "model_output": "Added tests and docs. Not implemented: nothing.",
+        "prose_failure": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose], [done]]))
+    assert res["ok"] is True
+    assert res["output"] == "fertig"
+    assert fake.attempt == 2
+    assert any("Prosa statt Ergebnis" in line for line in emits)
+
+
+def test_agent_retries_text_classified_transient_stream_error(monkeypatch):
+    """A truncated stream (no `retryable` flag, only the error text) is transient: restart the
+    session instead of killing a run that did its work (#289/#290)."""
+    failed = {
+        "status": "failed",
+        "text": "OpenAI Chat stream ended without finish_reason",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert any("transienter Fehler" in line for line in emits)
+
+
+def test_agent_prose_failure_retries_exhausted_reports_prose(monkeypatch):
+    """Without retries the prose failure is reported as before: class `outcome`, prose in `output`."""
+    prose = {"status": "failed", "text": "summary", "model_output": "summary", "prose_failure": True}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[prose]]), {"retries": 0})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"] == "summary"
+    assert fake.attempt == 1
+
+
 # ---------------------------------------------------------------- Transport-Fehler (ADR 0012)
 class _FlakyBackend:
     """Backend-Fake für Transport-Fehler-Tests: `poll()` liefert pro Aufruf den

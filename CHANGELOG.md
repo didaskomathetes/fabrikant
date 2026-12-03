@@ -25,6 +25,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The agent step restarts a session (`retries`, default 2) that failed only because the model ended with prose
+  (`prose_failure`) or because of a text-classified transient error such as a truncated stream
+  (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
+  the `changes` step on a summary sentence or a stream hiccup.
 - The failure text of a failed agent session is cut once, at the end: the step previously took the
   first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
   mid-word.
