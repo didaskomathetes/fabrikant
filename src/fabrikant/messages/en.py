@@ -36,6 +36,7 @@ MESSAGES: dict[str, str] = {
     "chat.proposal_valid": "\n\n✅ Proposal validated — say `apply {name}` and {path} will be overwritten.",
     "chat.proposal_invalid": "\n\n⚠ YAML proposal invalid ({error}) — not adopted.",
     "chat.proposal_truncated": "\n\n⚠ Answer truncated — the YAML block is incomplete (no closing ```). Proposal NOT validated/saved. Please try again.",
+    "chat.proposal_truncated_recovered": "\n\n⚠ Answer truncated — the YAML block has no closing fence, but it parses as a complete proposal and was validated. Say `apply {name}` to use it.",
     "chat.no_projects": "(no projects)",
     "chat.no_runs": "(no runs)",
     "chat.no_project": "✖ No project '{name}' (available: {available})",
