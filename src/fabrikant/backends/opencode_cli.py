@@ -262,8 +262,8 @@ class OpenCodeCliBackend(OneShotCliBackend):
         res = {**base, "status": "failed", "text": reason[-_FAILURE_TEXT_MAX:]}
         if not error and text and not err.strip():
             # Exit ≠ 0, but the model delivered prose and the CLI reported no error event:
-            # the session "failed" only by exit code — the failure is a missing verdict, not a
-            # backend error (`model_output` carries the prose for the verdict retry, pr_review).
+            # the session "failed" only by exit code — not a backend error (`model_output`
+            # carries the prose; the agent step and pr_review restart such a session).
             res["model_output"] = text[-_FAILURE_TEXT_MAX:]
             res["prose_failure"] = True
         return res

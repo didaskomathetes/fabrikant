@@ -252,6 +252,10 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
 - Robust against transient backend/transport errors (ADR 0012): if `poll()`/`transcript()` throws (e.g.
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
+- Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
+  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
+  restarted.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.
