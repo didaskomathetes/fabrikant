@@ -3,6 +3,7 @@
 Focus: a runtime failure without a result must surface the client process's stderr (the runtime's own
 error), not only a bare exit code — otherwise an evicted pod is undiagnosable (see the #238 incident).
 """
+
 from __future__ import annotations
 
 import subprocess
@@ -49,7 +50,8 @@ def _completed(returncode: int, stderr: str = "", stdout: str = "") -> subproces
 def test_missing_result_surfaces_the_client_stderr(monkeypatch):
     """A runtime failure (exit 125, no result) carries the client's stderr in the error message."""
     monkeypatch.setattr(
-        "fabrikant.procs.run_group", lambda *a, **k: _completed(125, stderr="fabrikant k8s: exec failed: task not found")
+        "fabrikant.procs.run_group",
+        lambda *a, **k: _completed(125, stderr="fabrikant k8s: exec failed: task not found"),
     )
     with pytest.raises(SandboxError) as exc:
         runner.run(_FakeRuntime(finish_result=False), ExecutionRequest("s", ("true",), "/work"), 60)

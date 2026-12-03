@@ -588,7 +588,10 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_SANDBOX_WORK_SIZE", _X, "Size of the working clone's tmpfs, counted against the memory limit", "`2g`"
     ),
     EnvVar(
-        "FABRIKANT_SANDBOX_TMP_SIZE", _X, "Size of the container's /tmp volume (test runners write temp files there)", "`1g`"
+        "FABRIKANT_SANDBOX_TMP_SIZE",
+        _X,
+        "Size of the container's /tmp volume (test runners write temp files there)",
+        "`1g`",
     ),
     EnvVar("FABRIKANT_SANDBOX_USER", _X, "`uid:gid` inside the container", "the host user; `10001:10001` as root"),
     EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),
