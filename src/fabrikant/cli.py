@@ -75,9 +75,10 @@ def _state_note(state: str, until: str | None) -> str:
 
 def _loop_state_note(loop: dict) -> str:
     """Effective state marker; when a paused/disabled project hides the loop's own
-    state and resume time, both are shown (project beats loop, ADR 0019)."""
+    state or resume time, both are shown (project beats loop, ADR 0019)."""
     note = _state_note(loop["state"], loop["until"])
-    if loop["own_state"] != loop["state"] and loop["own_state"] != pause.ACTIVE:
+    own_differs = (loop["own_state"], loop["own_until"]) != (loop["state"], loop["until"])
+    if own_differs and loop["own_state"] != pause.ACTIVE:
         note += f"  (own: {loop['own_state']}" + (f" until {loop['own_until']})" if loop["own_until"] else ")")
     return note
 

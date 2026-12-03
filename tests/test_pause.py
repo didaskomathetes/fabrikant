@@ -167,6 +167,20 @@ def test_list_shows_paused_project_and_loop(proj, projects_dir, tmp_path, capsys
     assert "(own: disabled)" in m  # eigener Loop-Zustand neben dem geerbten
 
 
+def test_list_shows_loop_own_until_under_paused_project(proj, projects_dir, tmp_path, capsys):
+    """A loop paused longer than its project keeps its own resume time visible."""
+    _write_q(projects_dir, tmp_path)
+    proj_until = _future()
+    loop_until = _future(h=2)
+    pause.set_state("q", None, "paused", until=proj_until, actor="t")
+    pause.set_state("q", "m", "paused", until=loop_until, actor="t")
+    capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
+    cli.main(["list"])
+    m = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("    - m"))
+    assert f"⏸ paused (until {proj_until})" in m  # effektiv: Projekt schlägt Loop
+    assert f"(own: paused until {loop_until})" in m  # eigener Resume-Zeitpunkt bleibt sichtbar
+
+
 def test_list_json_carries_state(proj, projects_dir, tmp_path, capsys):
     _write_q(projects_dir, tmp_path)
     until = _future()
