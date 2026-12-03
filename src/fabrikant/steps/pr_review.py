@@ -654,7 +654,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 t(
                     "steps.pr_review.pr_review_no_verdict_round",
                     v1=round_i + 1,
-                    v2=res.get("summary", "unlesbarer Output"),
+                    v2=res.get("summary", t("steps.pr_review.unreadable_output")),
                 ),
                 from_result(res),  # Class of the agent step; readable but unparseable output → unknown
                 output=res.get("output", ""),
@@ -696,7 +696,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 "usage": res.get("usage"),
             }
         # changes_requested
-        emit(f"  ⚠ changes_requested ({len(verdict['findings'])} Findings)")
+        emit(t("steps.pr_review.changes_requested_findings", n=len(verdict["findings"])))
         if review_only:
             # ADR 0071 s.2: with max_rounds 0 a posted changes_requested is a successful run.
             return {
