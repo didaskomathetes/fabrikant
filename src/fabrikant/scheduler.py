@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, schedule, slack
+from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -549,6 +549,48 @@ class Scheduler(threading.Thread):
             self._seen_files[key] = {"mtime": newest, "stable_since": now, "fired": True}
             _safe_run(name, lname, f"on_file:{pattern}")
 
+    def _poll_failed(self, name: str, lname: str, trigger: str, repo: str, spec: dict, error: Exception) -> None:
+        """Report a failed trigger poll; 401/403 additionally marks the project degraded.
+
+        The poll interval already throttles this to once per interval. The state
+        change and its alert happen only when the outage is new (`record_failure`
+        returns ``False`` on every further failed poll)."""
+        status = trigger_health.auth_status(error)
+        if status is None:
+            print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
+            return
+        new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
+        print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: HTTP {status} (Trigger {trigger}, Repo {repo})")
+        if new_outage:
+            print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
+            self._notify_outage(spec, name, lname, trigger, repo, status)
+
+    def _notify_outage(self, spec: dict, name: str, lname: str, trigger: str, repo: str, status: int) -> None:
+        """Send one alert per outage through the project's configured notify channels.
+
+        Reuses the run alert path with a synthetic failure record: the trigger
+        outage is an environment failure, not a run, but Slack/webhook/GitHub
+        issue delivery and dedup already live there. Notification errors must
+        never stop polling."""
+        if not spec.get("notify"):
+            return
+        record = {
+            "id": f"trigger-{name}-{lname}".replace("/", "-"),
+            "project": name,
+            "loop": lname,
+            "status": RunStatus.FAIL.value,
+            "trigger": trigger,
+            "failure_kind": "environment",
+            "error": f"{trigger} poll of {repo} failed: HTTP {status} — credentials rejected",
+        }
+        try:
+            sent = _notify(spec, record)
+        except Exception as e:  # an alert must not kill the scheduler thread
+            print(f"[fabrikant] trigger outage alert for {name} failed: {e}")
+            return
+        if sent:
+            print(f"[fabrikant] {alert_summary(sent)}")
+
     def _check_issue(self, name: str, lname: str, spec: dict, trig: dict):
         """Polls GitHub issues (optionally label-filtered, AND); new issue → loop start.
 
@@ -603,8 +645,9 @@ class Scheduler(threading.Thread):
                 )
                 new = _new_issues(st, [it for it in issues if not it.is_pr])
                 todo = _by_priority(_without_excluded(new, exclude), priority_labels)
+            trigger_health.record_success(name, lname, "on_issue")
         except Exception as e:
-            print(f"[fabrikant] on_issue Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_issue", repo, spec, e)
             return
         for it in todo:
             print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
@@ -724,8 +767,9 @@ class Scheduler(threading.Thread):
                 return
             for state in states:
                 found.extend(_list_pulls(repo, provider, state, required_labels))
+            trigger_health.record_success(name, lname, "on_pr")
         except Exception as e:
-            print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_pr", repo, spec, e)
             return
         _log_missing_updated_at(st, provider, found)
         if trig.get("forks") is not True:

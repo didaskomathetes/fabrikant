@@ -42,6 +42,7 @@ from . import (
     sessionlog,
     spec_proposals,
     stream,
+    trigger_health,
     webhook,
 )
 from . import llm as llm_registry
@@ -1171,6 +1172,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     }
                 )
             repo = spec.get("repo") or {}
+            degraded = trigger_health.entries(name)
             # Open approval requests (needs_approval) for the project view:
             # count + expandable list (newest first). Compact projection
             # — the full record comes via /api/run/<id> when the modal opens.
@@ -1195,6 +1197,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "branch": repo.get("branch", "-"),
                     "github": spec.get("github", ""),
                     "notify": sorted((spec.get("notify") or {}).keys()),
+                    "degraded": bool(degraded),
+                    "trigger_health": [e.to_dict() for e in degraded],
                     "state": pause.get_state(name),
                     "loops": loops,
                     "pending_approvals": approvals,
