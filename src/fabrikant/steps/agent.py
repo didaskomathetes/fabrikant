@@ -192,8 +192,16 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
+    fragment = text[-(_FAILURE_TEXT_CHARS - 1):]
+    if len(text) > _FAILURE_TEXT_CHARS:
+        # the cut can start mid-word; snap to the next word boundary and mark the gap
+        # (the ellipsis is part of the budget, so the summary stays one cut, ≤ budget)
+        sp = fragment.find(" ")
+        if 0 < sp < _FAILURE_TEXT_CHARS - 40:  # never eats most of the budget
+            fragment = fragment[sp + 1 :]
+        fragment = "…" + fragment
     return failed(
-        f"agent session failed{exit_note}: {text[-_FAILURE_TEXT_CHARS:]} (session {sid})",
+        f"agent session failed{exit_note}: {fragment} (session {sid})",
         failure,
         usage=usage,
         **extra,
