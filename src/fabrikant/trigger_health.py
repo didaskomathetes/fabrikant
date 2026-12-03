@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import urllib.error
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from . import config
 from .hosting.base import HostingAuthError
 
 _lock = threading.Lock()
+_AUTH_STATUSES = (401, 403)  # fallback for providers that leak the raw HTTP error
 
 
 @dataclass(frozen=True)
@@ -47,11 +49,19 @@ def state_path() -> Path:
     return config.STATE_DIR / "trigger-health.json"
 
 
-def auth_status(error: BaseException | None) -> int | None:
-    """Host status of a credential rejection raised by the port, otherwise ``None``."""
+def auth_status(error: BaseException | None, *, allow_raw_http: bool = False) -> int | None:
+    """Host status of a credential rejection, otherwise ``None``.
+
+    Hosting adapters translate a 401/403 into :class:`HostingAuthError` (ADR 0076),
+    so the normalized port error is the normal path. ``allow_raw_http`` additionally
+    accepts a leaked :class:`urllib.error.HTTPError`; the scheduler enables it so a
+    third-party/fake provider cannot make an expired token fail silently.
+    """
     while error is not None:
         if isinstance(error, HostingAuthError):
             return error.status
+        if allow_raw_http and isinstance(error, urllib.error.HTTPError) and error.code in _AUTH_STATUSES:
+            return int(error.code)
         error = error.__cause__ or error.__context__
     return None
 
