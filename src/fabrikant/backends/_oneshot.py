@@ -49,6 +49,14 @@ from ..tokens import TokenCounts
 # Tail of stderr carried by a `failed` result — large enough for a crash banner including
 # stack (Bun panic, Python traceback), small enough for run record and run log.
 STDERR_TAIL_CHARS = 4000
+TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
+
+
+def cap_tool_arg(value: object) -> object:
+    """Cap long string values of a tool argument (the trace is for orientation, not for payloads)."""
+    if isinstance(value, str) and len(value) > TOOL_ARG_MAX:
+        return value[:TOOL_ARG_MAX] + "…"
+    return value
 
 
 def csv_arg(value: object) -> str:
@@ -240,7 +248,11 @@ class OneShotCliBackend:
             try:
                 execution.finish()
             except sandbox.SandboxError as e:
-                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}, rc, err)
+                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}
+                if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
+                    # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
+                    res["retryable"] = True
+                return self._with_exit(res, rc, err)
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)

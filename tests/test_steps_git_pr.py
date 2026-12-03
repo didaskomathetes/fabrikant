@@ -40,10 +40,11 @@ def test_git_raises_on_error(tmp_path):
         git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref")
 
 
-def test_git_check_false_returns_stderr(tmp_path):
-    # check=False: kein Raise, Output (hier stderr) wird zurückgegeben
-    out = git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref", check=False)
-    assert "not a git repository" in out
+def test_git_returns_stdout_only(tmp_path, monkeypatch):
+    """A warning on stderr of a successful command is not output (empty stdout stays empty)."""
+    done = subprocess.CompletedProcess([], 0, stdout="", stderr="warning: could not open directory 'x/'")
+    monkeypatch.setattr(git, "_run_git", lambda *a, **k: done)
+    assert git._git(_ctx(tmp_path), tmp_path, "status", "--porcelain") == ""
 
 
 # ---------------------------------------------------------------- _step_git
@@ -186,10 +187,10 @@ def test_step_git_commit_clean_tree_is_noop(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError(f"git {' '.join(args)}: On branch main\nnothing to commit, working tree clean")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     res = git._step_git(_ctx(repo), {"commit": {"message": "msg"}})
@@ -211,10 +212,10 @@ def test_step_git_commit_real_error_still_raises(tmp_path, monkeypatch):
     (repo / "new.txt").write_text("x")  # gestagte Änderung → Commit-Pfad wird erreicht
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError("git commit -m msg: some other failure")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     with pytest.raises(RuntimeError, match="some other failure"):

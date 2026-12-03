@@ -101,7 +101,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `github_identity` | `dev` \| `reviewer` | optional | agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps `fabrikant validate` and spec loading warn: the agent/step can read the token. |
 | `sandboxed` | boolean | optional | shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host. |
 | `workdir` | string | optional | agent: working directory inside the worktree. |
-| `permissions` | list of string | optional | agent: tool permissions for the session. |
+| `permissions` | list of object | optional | agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied). |
 | `retries` | → `numeric` | optional | agent: number of session restarts after the first attempt (integer >= 0, default 2). |
 | `stale_after` | → `numeric` | optional | agent: seconds without progress before the session counts as stale (>= 0, default 900). |
 | `text` | string | optional | report: report text (template allowed); logged, or written with write:. |
@@ -134,8 +134,10 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_timeout` | → `numeric` | optional | pr_review: fix agent timeout in seconds (integer >= 1). |
 | `fix_check_timeout` | → `numeric` | optional | pr_review: fix check timeout in seconds (integer >= 1). |
 | `fix_checks` | list of string | optional | pr_review: shell commands that must pass after a fix round. |
+| `allowed_mentions` | list of string | optional | pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered. |
 | `fix_checks_sandboxed` | boolean | optional | pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host. |
-| `fix_commit` | boolean | optional | pr_review: commit fix rounds to the PR branch. |
+| `comment_only` | boolean | optional | pr_review: post every verdict as a COMMENT review instead of APPROVE / REQUEST_CHANGES (the loop never approves or blocks a PR). |
+| `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
@@ -251,7 +253,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `state` | `key` |
 | `verify` | `checks` |
 | `review` | `model` |
-| `pr_review` | `repo`, `model` |
+| `pr_review` | `model` |
 | `alert_route` | `routes` |
 
 ## Trigger types: required fields

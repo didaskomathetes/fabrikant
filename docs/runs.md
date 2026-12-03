@@ -143,10 +143,12 @@ operation.
 
 Next to the run JSONs there is an append-only event store: `$FABRIKANT_HOME/sessionlog.db` (override:
 `FABRIKANT_SESSIONLOG`), WAL mode. Tables: `sessions` (one row per run), `events`
-(`run_start`/`step_start`/`step_done`/`tool_call`/`message`/`cost`/`approval`/`run_end`), `artifacts`,
+(`run_start`/`step_start`/`step_done`/`tool_call`/`step_finish`/`message`/`cost`/`approval`/`run_end`), `artifacts`,
 `checkpoints` (only `pass` steps).
 
 The run JSON stays the single source of truth for the engine — the log is a durable, queryable projection (raw
 data: tokens + cost from the agent, no price table). Agent steps additionally land tool-call events per newly
-seen tool. Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
+seen tool — with the call's arguments (capped), result size and start time — and one `step_finish` event per
+model call with its context tokens (the summed prompt tokens double-count the cache; the step summary shows the
+number of model calls next to the tokens). Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
 sessions win). Log errors never fail a run (best effort).

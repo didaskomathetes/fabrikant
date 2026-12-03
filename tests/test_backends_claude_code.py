@@ -7,8 +7,9 @@ import time
 
 import pytest
 
-from fabrikant.backends import ClaudeCodeBackend
+from fabrikant.backends import ClaudeCodeBackend, claude_code
 from fabrikant.steps.agent import _step_agent_backend
+from fabrikant.tokens import TokenCounts
 
 _FAKE_EXIT_TIMEOUT_S = 2.0
 
@@ -120,7 +121,7 @@ def test_send_prompt_spawns_process_with_flags_and_stdin(monkeypatch):
     cap = _spawn(monkeypatch, be, sid)
     cmd = cap["proc"].args
     assert "-p" in cmd
-    assert cmd[cmd.index("--output-format") + 1] == "json"
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json" and "--verbose" in cmd
     assert cmd[cmd.index("--model") + 1] == "sonnet"
     assert cap["proc"].cwd == "/tmp/wd"
     assert cap["proc"].stdin_buf.data == b"hello prompt"
@@ -348,3 +349,130 @@ def test_unrestricted_step_keeps_generic_failure():
     r = _poll_with_stderr(ClaudeCodeBackend("", "m"), _MANAGED_MCP_ERR)
     assert r["status"] == "failed"
     assert "failure_kind" not in r
+
+
+def test_parse_stream_collects_tool_calls_and_result():
+    """stream-json: tool_use/tool_result pairs → calls with arguments; the `result` line is the outcome."""
+    events = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/w/LICENSE", "limit": 1}}
+                ]
+            },
+        },
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Apache"}]}},
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "x" * 1000}}]
+            },
+        },
+        {
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "no"}]},
+        },
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}},
+        SUCCESS_JSON,
+    ]
+    result, calls = claude_code.parse_stream("\n".join(json.dumps(e) for e in events))
+    assert result == SUCCESS_JSON
+    assert calls[0] == {
+        "tool": "Read",
+        "input": {"file_path": "/w/LICENSE", "limit": 1},
+        "status": "completed",
+        "output_chars": 6,
+    }
+    assert calls[1]["status"] == "error" and calls[1]["input"]["command"].endswith("…")
+    assert claude_code.parse_stream(json.dumps(SUCCESS_JSON)) == (SUCCESS_JSON, [])  # old single-object format
+
+
+# ---------------------------------------------------------------- stream parsing / _parse
+def _tool_use(tid, name, args):
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}}
+
+
+def _tool_result(tid, content: object = "ok", **kw):
+    block = {"type": "tool_result", "tool_use_id": tid, "content": content, **kw}
+    return {"type": "user", "message": {"content": [block]}}
+
+
+def _stream(*events) -> str:
+    return "\n".join(e if isinstance(e, str) else json.dumps(e) for e in events)
+
+
+def test_parse_stream_without_result_line_keeps_calls():
+    """Crash mid-run: no `result` line, but the tool calls so far survive."""
+    out = _stream({"type": "system"}, _tool_use("t1", "Read", {"file_path": "a"}), _tool_result("t1"))
+    result, calls = claude_code.parse_stream(out)
+    assert result is None
+    assert [c["tool"] for c in calls] == ["Read"] and calls[0]["status"] == "completed"
+    assert claude_code.parse_stream("") == (None, [])
+
+
+def test_parse_stream_ignores_unmatched_results_and_odd_blocks():
+    out = _stream(
+        _tool_result("ghost"),  # no matching tool_use
+        "garbage {",
+        "[1, 2]",
+        '"text"',
+        {"type": "assistant", "message": "not a dict"},
+        {"type": "assistant", "message": {"content": "not a list"}},
+        {"type": "assistant", "message": {"content": ["str", {"type": "tool_use", "name": ""}]}},
+        _tool_use("t1", "Bash", ["not", "a", "dict"]),
+        _tool_result("t1", [{"type": "text", "text": "abc"}], is_error=False),
+        SUCCESS_JSON,
+    )
+    result, calls = claude_code.parse_stream(out)
+    assert result == SUCCESS_JSON
+    assert len(calls) == 1 and calls[0]["tool"] == "Bash" and calls[0]["input"] == {}
+    assert calls[0]["status"] == "completed" and calls[0]["output_chars"] > 0
+
+
+def _backend(**kw) -> ClaudeCodeBackend:
+    return ClaudeCodeBackend.create(kw, "", "m", 900)
+
+
+def test_parse_stream_end_to_end_success():
+    out = _stream(_tool_use("t1", "Bash", {"command": "ls"}), _tool_result("t1"), SUCCESS_JSON)
+    r = _backend()._parse(out, "", 0)
+    assert r["status"] == "done" and r["text"] == "pong" and r["cost"] == 0.13
+    assert r["tools"] == ["Bash"]
+    assert r["tool_calls"][0]["input"] == {"command": "ls"}
+    assert r["tokens"] == TokenCounts(input=2 + 16223 + 11168, output=4, cache_read=11168, cache_write=16223).as_poll()
+
+
+def test_parse_is_error_result_fails():
+    out = _stream(_tool_use("t1", "Bash", {"command": "ls"}), {**SUCCESS_JSON, "is_error": True})
+    r = _backend()._parse(out, "", 0)
+    assert r["status"] == "failed" and r["tools"] == ["Bash"]
+
+
+def test_parse_nonzero_exit_with_result_line_reports_result_text():
+    out = _stream(_tool_use("t1", "Bash", {}), {**SUCCESS_JSON, "is_error": True, "result": "usage limit reached"})
+    r = _backend()._parse(out, "stderr noise", 1)
+    assert r["status"] == "failed" and r["text"] == "usage limit reached" and len(r["tool_calls"]) == 1
+
+
+def test_parse_without_result_line_fails_with_stderr_or_stdout():
+    out = _stream({"type": "system"}, _tool_use("t1", "Read", {"file_path": "a"}))
+    r = _backend()._parse(out, "panic: boom", 1)
+    assert r["status"] == "failed" and r["text"] == "panic: boom" and r["tools"] == ["Read"]
+    assert _backend()._parse("only stdout", "", 1)["text"] == "only stdout"
+
+
+def test_parse_old_single_json_output_still_works():
+    r = _backend()._parse(json.dumps(SUCCESS_JSON), "", 0)
+    assert r["status"] == "done" and r["text"] == "pong" and r["tools"] == [] and r["tool_calls"] == []
+
+
+def test_parse_restricted_stream_still_detects_managed_mcp_conflict():
+    out = _stream({"type": "system"}, _tool_use("t1", "Read", {}))
+    r = _backend(tools="Read")._parse(out, _MANAGED_MCP_ERR.decode(), 1)
+    assert r["status"] == "failed" and r["failure_kind"] == "environment" and r["tools"] == ["Read"]
+
+
+def test_parse_stream_single_non_result_event_is_not_a_result():
+    assert claude_code.parse_stream(_stream({"type": "system", "subtype": "init"}))[0] is None
