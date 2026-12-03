@@ -465,21 +465,20 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     reason = _restart_reason(last, failure)
                     if reason and not exhausted and attempt < max_retries:
                         wait = 5 * (attempt + 1)
-                        key = (
-                            "steps.agent.agent_prose_failure_retry_in"
-                            if reason == "prose"
-                            else "steps.agent.agent_transient_error_retry_in"
+                        # Note: the message key must be a literal inside `_t(...)` — the
+                        # i18n guard test (tests/test_backend_i18n.py) statically extracts
+                        # used keys only from direct calls.
+                        kw = dict(
+                            backend_name=backend_name,
+                            v2=str(last.get("text", ""))[:80],
+                            wait=wait,
+                            v4=attempt + 2,
+                            v5=max_retries + 1,
                         )
-                        emit(
-                            _t(
-                                key,
-                                backend_name=backend_name,
-                                v2=str(last.get("text", ""))[:80],
-                                wait=wait,
-                                v4=attempt + 2,
-                                v5=max_retries + 1,
-                            )
-                        )
+                        if reason == "prose":
+                            emit(_t("steps.agent.agent_prose_failure_retry_in", **kw))
+                        else:
+                            emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
                         carry = _agent_usage(last, backend_name, model, carry, billing)
                         time.sleep(wait)
                         break  # → next for iteration (new session)
