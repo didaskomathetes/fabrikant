@@ -188,7 +188,7 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
 class _RecordingExecution:
     """Stand-in for an execution of the sandbox runtime port (``Execution``): records finish and discard."""
 
-    def __init__(self, error: str = "") -> None:
+    def __init__(self, error: str | Exception = "") -> None:
         self.error = error
         self.calls: list[str] = []
 
@@ -196,6 +196,8 @@ class _RecordingExecution:
         from fabrikant import sandbox
 
         self.calls.append("finish")
+        if isinstance(self.error, Exception):
+            raise self.error
         if self.error:
             raise sandbox.SandboxError(self.error)
         return True
@@ -215,6 +217,26 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "berührt .git" in r["text"]
+    assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+
+
+def test_retryable_result_rejection_is_marked_retryable(tmp_path):
+    """ADR 0054 + #296: a rejected result the validation deems retryable (the agent rewrote history, e.g.
+    amended the base commit) is reported with `retryable: True`, so the agent step restarts the session."""
+    from fabrikant import sandbox
+
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    rejection = sandbox.SandboxResultRejected("Result rejected: does not descend from the base commit", retryable=True)
+    be._sessions[sid]["execution"] = _RecordingExecution(rejection)
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and "does not descend" in r["text"]
+    assert r.get("retryable") is True
 
 
 def test_cancel_discards_sandbox_exchange(tmp_path):

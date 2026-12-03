@@ -221,6 +221,19 @@ class SandboxUnavailable(SandboxError):
     """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
 
 
+class SandboxResultRejected(SandboxError):
+    """The execution's result failed validation (ADR 0054).
+
+    ``retryable`` marks rejections a fresh session can plausibly heal: the worktree keeps its state, so the
+    agent step restarts the session from the same base (ADR 0035). A history rewrite ("does not descend",
+    e.g. the agent amended the base commit) is the typical case; tampering such as touching ``.git`` is not.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
@@ -524,7 +537,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     try:
         _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
     except SandboxError:
-        raise SandboxError(t("sandbox.result_rejected_does_not_descend")) from None
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -543,8 +556,8 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> str | None:
-    """After process end: take over the result and clean up. Error message or None.
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> SandboxError | None:
+    """After process end: take over the result and clean up. The error (typed, see ``SandboxResultRejected``) or None.
 
     The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
     and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
@@ -554,8 +567,10 @@ def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | No
             (stop or _runtime().stop)(ex.session_id)
         apply_result(ex, workdir)
         return None
-    except (SandboxError, OSError) as e:
-        return str(e)
+    except SandboxError as e:
+        return e
+    except OSError as e:
+        return SandboxError(str(e))
     finally:
         discard_exchange(ex, workdir)
 

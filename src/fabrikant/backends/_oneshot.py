@@ -248,7 +248,11 @@ class OneShotCliBackend:
             try:
                 execution.finish()
             except sandbox.SandboxError as e:
-                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}, rc, err)
+                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}"}
+                if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
+                    # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
+                    res["retryable"] = True
+                return self._with_exit(res, rc, err)
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
