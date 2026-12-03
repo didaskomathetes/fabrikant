@@ -369,8 +369,16 @@ class Scheduler(threading.Thread):
             time.sleep(2)
 
     def _log_paused_loops(self) -> None:
-        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019)."""
-        for name, spec in load_projects().items():
+        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019).
+
+        Best effort: a transient spec-loading error is reported, not raised, so the
+        scheduler thread survives and subsequent ticks keep running."""
+        try:
+            projects = load_projects()
+        except Exception as e:
+            print(_t("scheduler.loop_trigger_scan_failed", e=e))
+            return
+        for name, spec in projects.items():
             if spec.get("_error"):
                 continue
             for lname in spec.get("loops", {}):

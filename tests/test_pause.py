@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import timedelta
 
 import pytest
 from helpers import not_none
 
-from fabrikant import chat, cli, config, pause, scheduler
+from fabrikant import chat, cli, config, pause, scheduler, specs
 from fabrikant.scheduler import Scheduler
 
 
@@ -150,29 +151,71 @@ def _write_q(projects_dir, tmp_path):
 def test_list_shows_paused_project_and_loop(proj, projects_dir, tmp_path, capsys):
     _write_q(projects_dir, tmp_path)
     until = _future()
-    pause.set_state("q", None, "paused", actor="t")
+    proj_until = _future(h=2)
+    pause.set_state("q", None, "paused", until=proj_until, actor="t")  # Projekt pausiert bis morgen
+    pause.set_state("q", "m", "disabled", actor="t")  # Loop-Deaktivierung wird vom Projekt verdeckt
     pause.set_state("p", "l", "paused", until=until, actor="t")
     capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
     cli.main(["list"])
     lines = capsys.readouterr().out.splitlines()
-    assert any(line.startswith("● q") and "⏸ paused" in line for line in lines)  # pausiertes Projekt
-    assert any("⏸ paused (until " + until + ")" in line for line in lines)  # pausierte Loop mit Wiederaufnahme
+    assert any(
+        line.startswith("● q") and f"⏸ paused (until {proj_until})" in line for line in lines
+    )  # pausiertes Projekt
+    assert any(f"⏸ paused (until {until})" in line for line in lines)  # pausierte Loop mit Wiederaufnahme
+    m = next(line for line in lines if line.startswith("    - m"))
+    assert "⏸ paused (until " + proj_until + ")" in m  # geerbt vom Projekt
+    assert "(own: disabled)" in m  # eigener Loop-Zustand neben dem geerbten
 
 
 def test_list_json_carries_state(proj, projects_dir, tmp_path, capsys):
     _write_q(projects_dir, tmp_path)
     until = _future()
     pause.set_state("q", None, "paused", actor="t")
+    pause.set_state("q", "m", "disabled", actor="t")
     pause.set_state("p", "l", "paused", until=until, actor="t")
     capsys.readouterr()  # Audit-Zeilen der set_state-Aufrufe
     cli.main(["list", "--json"])
     data = json.loads(capsys.readouterr().out)
     by_name = {p["name"]: p for p in data["projects"]}
     assert by_name["q"]["state"] == "paused"
-    assert by_name["q"]["loops"][0]["state"] == "paused"  # vom Projekt geerbt
+    qloop = by_name["q"]["loops"][0]
+    assert qloop["state"] == "paused"  # vom Projekt geerbt
+    assert qloop["own_state"] == "disabled" and qloop["own_until"] is None  # eigener Zustand der Loop
     assert by_name["p"]["state"] == "active"
     loop = by_name["p"]["loops"][0]
     assert loop["state"] == "paused" and loop["until"] == until
+    assert loop["own_state"] == "paused" and loop["own_until"] == until  # kein Projekt-Override: gleich
+
+
+def test_list_json_parseable_despite_retry_cron_warning(proj, projects_dir, tmp_path, capsys, caplog, monkeypatch):
+    """Retry/Cron-Warnung beim Laden der Specs geht via logging (stderr) — stdout von `list --json` bleibt reines JSON."""
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {tmp_path / 'root'}\n"
+        'retry: {max: 3, backoff: ["25m"]}\n'
+        "loops:\n"
+        "  l:\n"
+        "    triggers:\n"
+        '      - {type: cron, cron: "0 * * * *"}\n'
+        "    steps:\n"
+        '      - {type: shell, cmd: "true"}\n'
+    )
+    monkeypatch.setattr(specs, "_logged_retry_warnings", set())
+    with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
+        cli.main(["list", "--json"])
+    out = capsys.readouterr().out
+    assert json.loads(out)["projects"][0]["name"] == "p"  # stdout: reines JSON
+    assert any("Ticks werden übersprungen" in r.getMessage() for r in caplog.records)  # Warnung via logging
+
+
+def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
+    """Transiente Load-Fehler beim Start: melden, nicht werfen — der Scheduler-Thread muss weiterlaufen."""
+
+    def boom():
+        raise OSError("transient")
+
+    monkeypatch.setattr(scheduler, "load_projects", boom)
+    Scheduler()._log_paused_loops()  # darf nicht werfen
+    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
 
 
 def test_scheduler_start_logs_paused_loop(proj, capsys):

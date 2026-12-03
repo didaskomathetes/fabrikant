@@ -73,6 +73,28 @@ def _state_note(state: str, until: str | None) -> str:
     return f"  ⏸ {state}" + (f" (until {until})" if until else "")
 
 
+def _loop_state_note(loop: dict) -> str:
+    """Effective state marker; when a paused/disabled project hides the loop's own
+    state and resume time, both are shown (project beats loop, ADR 0019)."""
+    note = _state_note(loop["state"], loop["until"])
+    if loop["own_state"] != loop["state"] and loop["own_state"] != pause.ACTIVE:
+        note += f"  (own: {loop['own_state']}" + (f" until {loop['own_until']})" if loop["own_until"] else ")")
+    return note
+
+
+def _loop_entry(name: str, lname: str, ldef: dict) -> dict:
+    """One list row for a loop: effective state plus the loop's own state (ADR 0019)."""
+    own = pause.get_state(name, lname)
+    return {
+        "name": lname,
+        "description": ldef.get("description", ""),
+        "triggers": [t.get("type", "?") for t in ldef.get("triggers") or []],
+        **pause.effective_state_detail(name, lname),
+        "own_state": own["state"],
+        "own_until": own["until"],
+    }
+
+
 def _list_entries() -> list[dict]:
     """Projects with their loops and effective run states (pause.py, ADR 0019)."""
     entries = []
@@ -84,15 +106,7 @@ def _list_entries() -> list[dict]:
                 "error": spec.get("_error"),
                 "description": spec.get("description", ""),
                 "branch": repo.get("branch"),
-                "loops": [
-                    {
-                        "name": lname,
-                        "description": ldef.get("description", ""),
-                        "triggers": [t.get("type", "?") for t in ldef.get("triggers") or []],
-                        **pause.effective_state_detail(name, lname),
-                    }
-                    for lname, ldef in spec.get("loops", {}).items()
-                ],
+                "loops": [_loop_entry(name, lname, ldef) for lname, ldef in spec.get("loops", {}).items()],
                 **pause.effective_state_detail(name),
             }
         )
@@ -115,7 +129,7 @@ def cmd_list(args):
         print(f"● {e['name']}  {e['description']}{branch}{_state_note(e['state'], e['until'])}")
         for loop in e["loops"]:
             trigs = ", ".join(loop["triggers"])
-            print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_state_note(loop['state'], loop['until'])}")
+            print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_loop_state_note(loop)}")
 
 
 def cmd_validate(args):

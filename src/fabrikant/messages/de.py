@@ -502,6 +502,7 @@ MESSAGES: dict[str, str] = {
     "scheduler.fabrikant_on_start_run_not": "[fabrikant] {name}: on_start-Run nach {v2}s nicht fertig — Trigger laufen weiter",
     "scheduler.fabrikant_one_time_started": "[fabrikant] One-time {name}/{lname} gestartet: {run_id}",
     "scheduler.fabrikant_one_time_not_started": "[fabrikant] One-time {name}/{lname} nicht gestartet ({outcome}): {e}",
+    "scheduler.loop_trigger_scan_failed": "[fabrikant] Scan der pausierten/deaktivierten Loops beim Start fehlgeschlagen: {e}",
     "scheduler.loop_trigger_skipped": "[fabrikant] {name}/{lname} ist {state} — Trigger werden übersprungen{until}",
     "secrets.log_tail_redaction_failed_alert": "log_tail-Redaction fehlgeschlagen — Alert wird unredigiert gesendet",
     "server.login_only_in_fabrikant_auth": "Login nur im Modus FABRIKANT_AUTH=local",
