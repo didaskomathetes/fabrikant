@@ -1,7 +1,7 @@
 # Template Library
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
-is an [ADR 0047](../adr/0047-spec-sources-vars-templates.md) file in
+is an [ADR 0047](adr/0047-spec-sources-vars-templates.md) file in
 `src/fabrikant/templates/` (`params:` + `loop:`) that a spec can instantiate with
 `use:`/`with:`.
 

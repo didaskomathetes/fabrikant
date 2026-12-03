@@ -79,5 +79,5 @@ and checks the interactive UI behavior (scrollbars, run modal, clickable loop sp
 `uv run playwright install chromium`. To skip: `uv run pytest -m "not browser"`.
 
 **CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test`,
-`postgres` and `browser`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
+`postgres`, `sandbox`, `kubernetes`, `gitlab`, `browser`, `package` and `classifier`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
 [sonarqube.md](sonarqube.md).

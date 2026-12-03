@@ -8,9 +8,10 @@ Jobs run in the repository root (no `working-directory`).
 
 ## Jobs
 
-- `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), JS lint (Biome, `biome.json`, only `src/fabrikant/web/app.js`; errors block,
-  warnings don't) and a dependency audit (`pip-audit` against the locked environment), then `scripts/lint.sh`
-  (ruff check + format, pyright, bandit from severity medium), `fabrikant validate --offline projects/*.fabrikant.yaml`
+- `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), `scripts/lint.sh`
+  (ruff check + format, pyright, bandit from severity medium), JS lint (Biome, `biome.json`, only
+  `src/fabrikant/web/app.js`; errors block, warnings don't), a dependency audit (`pip-audit` against the locked
+  environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
   `pytest -m "not browser and not perf" -n auto` (parallel via pytest-xdist, with `--cov=fabrikant`; coverage gate
   `fail_under = 90` in `pyproject.toml`). Finally `pytest -m perf` runs serially, because wall-clock budgets don't
@@ -56,6 +57,10 @@ Jobs run in the repository root (no `working-directory`).
   uv run pytest -m gitlab
   scripts/gitlab-test-server.sh down
   ```
+<<<<<<< HEAD
+- `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`), then builds the Docker
+  image.
+=======
 - `package`: builds the wheel and runs the clean-venv smoke test (`scripts/smoke-wheel.sh`).
 - `pr-title` (`pr-title.yml`, pull requests only): compares `docs/public-contract.json` with the base branch
   (`scripts/contract.py --breaking`, run with the plain interpreter, so it needs only the standard library) and
@@ -65,6 +70,7 @@ Jobs run in the repository root (no `working-directory`).
   `deploy/helm/fabrikant-steps` (`helm/<chart>/...` entries: the properties of `values.schema.json`, else the keys
   of `values.yaml`; template behaviour and changed defaults are not covered). It fails unless the PR title marks the change
   with `!` (Conventional Commits).
+>>>>>>> origin/main
 
 ## No leaks through artifacts
 

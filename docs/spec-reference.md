@@ -124,7 +124,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `key` | string | optional | state: state key (required). |
 | `value` | None | optional | state: value to set/add (any JSON type). |
 | `file` | string | optional | state: state file path (default: project state dir). |
-| `checks` | list of → `step` | optional | verify: check-list of steps that must all pass (issue #117). |
+| `checks` | list of → `step` | optional | verify: check-list of steps that must all pass. |
 | `target` | string | optional | review: review target (default: the worktree diff). |
 | `max_rounds` | → `numeric` | optional | pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039). |
 | `max_findings` | → `numeric` | optional | pr_review: max findings per round (integer >= 1, ADR 0039). |
@@ -188,7 +188,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `states` | list of `open` \| `closed` | optional | on_pr: PR states to react to (default: open). |
 | `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required). |
 | `map` | object | optional | on_webhook: variable -> JSON path in the payload. |
-| `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, issue #60). |
+| `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058). |
 | `source` | `sentry` \| `cloudwatch` | optional | on_alert: alert source (required). |
 | `token_env` | string | optional | on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec). |
 | `channels` | list of string | optional | on_slack: non-empty whitelist of channel IDs like C0123ABC (required). |

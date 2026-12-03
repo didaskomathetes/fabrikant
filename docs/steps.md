@@ -8,7 +8,7 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 |----------|---------------------------------------------------------------|----------|
 | `shell`  | `cmd`, `workdir`, `env`, `timeout` (default 600 s), `name`, `failure_kind`, `github_identity`, `sandboxed`, `done_marker` | Run `sh -c`; exit ≠ 0 aborts the loop. `github_identity: dev\|reviewer` runs `gh`/`git` with that role's token (ADR 0010), e.g. to post as the reviewer app. `sandboxed: true` runs the command in the per-run agent container when `FABRIKANT_SANDBOX` is on (ADR 0054) — use it for every step that executes repo code (lint, tests): the container gets a clone of the worktree plus the remote default branch (`--base origin/main` works), fabrikant's `scripts/` read-only at the host path, the scrubbed agent env, the step's `env:` and, with `github_identity`, only that token; file changes come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` it runs on the host. In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself stays relative (the worktree's copy runs); on the host, and whenever the step has a token, the spec directory's helper wins over a same-named script in the worktree. Only helpers named literally in `cmd` are mounted, and paths containing `..` are never resolved. **Token risk:** with `github_identity`, any repo code the step runs (build files, tests, scripts that exist only in the worktree) can read that role's token inside the container; the egress allowlist (ADR 0051) does not protect it, because GitHub is always reachable. Give steps that run untrusted code no identity, or a least-privilege token. `fabrikant validate` and spec loading warn about `github_identity` on agent steps and `sandboxed: true` shell steps (a warning, never an error): limit the token's permissions, or do the GitHub calls in a separate shell step. `failure_kind` (`outcome`\|`transient`\|`environment`) names the [failure class](runs.md#failure-classes-adr-0035) for exit ≠ 0, e.g. `outcome` for test/lint steps. Fixed exit codes take precedence: 126/127 and 78 (`EX_CONFIG`) → `environment`, 75 (`EX_TEMPFAIL`) → `transient` — this is how a script reports the class itself; death by signal (OOM kill, SIGTERM; exit > 128) stays `unknown`. Allowed on shell steps only. `done_marker: true` (opt-in, default false) lets a stdout line `::fabrikant-done::` (exit 0) end the run successfully after this step — see [runs.md](runs.md#verdict-business-result); without it the line is ordinary output |
 | `git`    | `fetch`, `branch`, `track`, `commit: {add, message}`, `push` | Git op; `push` blocks on protected branches; `commit` on a clean tree is a no-op; repository hooks do not run ([security](security.md)) |
-| `pr`     | `repo: owner/name`, `base`, `head`, `title`, `body`          | PR via the GitHub API (token from `GITHUB_TOKEN` / `FABRIKANT_ENV_FILE` / `~/.config/fabrikant/fabrikant.env`). An open PR for `head` → reused; `head` without commits ahead of `base` → no PR, the run ends successfully, follow-up steps `skipped` (the tier gate still applies) |
+| `pr`     | `repo: owner/name`, `base`, `head`, `title`, `body`          | PR via the code host's API (GitHub token from `GITHUB_TOKEN` / `FABRIKANT_ENV_FILE` / `~/.config/fabrikant/fabrikant.env`; GitLab: [configuration](configuration.md#gitlab)). An open PR for `head` → reused; `head` without commits ahead of `base` → no PR, the run ends successfully, follow-up steps `skipped` (the tier gate still applies) |
 | `agent`  | `backend` (e.g. `opencode`), `connection`, `prompt`, `prompt_file`, `workdir`, `endpoint`, `model`, `variant` (`opencode` only: model variant from the opencode config, e.g. reasoning effort), `permissions`, `tools`/`allowed_tools` (`claude_code`: restrict tools and permission rules, see [backends](backends.md#claude_code)), `timeout`, `retries` (session restarts, default 2), `stale_after` (seconds without progress, default 900), `github_identity` — or legacy: `cmd`, `prompt` | Agent task via a pluggable [backend](backends.md) (session + prompt + polling) or an agent CLI. `retries` restarts the session after a transient error (including a truncated stream without `finish_reason`) or a session that ended with prose instead of a result (`prose_failure`); an exhausted context window is not restarted. Without `backend`/`cmd` = cleanly skipped. `github_identity: dev\|reviewer` (CLI backends only) sets the role's `GH_TOKEN`/`GITHUB_TOKEN` in the agent process — `gh` (and `git` with `gh` as credential helper) then runs as the builder or QA app instead of as the local user. A `gh` wrapper at the front of the PATH reads the token fresh from `FABRIKANT_ENV_FILE` on every call, so runs with `timeout` > 1h survive the 1h installation token |
 | `report` | `text`, `write` (optional: file path, relative to the project root) | Message to the run log and/or a report file |
 | `http`   | `url`, `method`, `headers`, `body`, `expect: {status}`, `emit: {var: body\|status}` | HTTP request; the response/status becomes available as a variable for following steps |
@@ -57,7 +57,8 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 ## `issue` step
 
-Deterministic issue operations over the GitHub REST API (ADR 0018). All string fields are `{vars}`-substituted
+Deterministic issue operations over the code host's REST API (ADR 0018; GitHub, or GitLab with the limits in
+[configuration](configuration.md#gitlab)). All string fields are `{vars}`-substituted
 and go to the API as a JSON payload — never through a shell, so untrusted text (LLM output, issue body) is safe.
 
 | Field | Applies to | Meaning |
@@ -88,7 +89,8 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 - {type: issue, action: close, repo: o/r, number: "{issue_number}", comment: "Duplicate of #65"}
 ```
 
-**Auth:** `GITHUB_TOKEN` (env or `FABRIKANT_ENV_FILE`, developer identity as with `pr`). The token ends up in no
+**Auth:** `GITHUB_TOKEN` (env or `FABRIKANT_ENV_FILE`, developer identity as with `pr`; GitLab:
+`FABRIKANT_GITLAB_TOKEN`). The token ends up in no
 step result; logs and run records are additionally protected by secret masking (`[REDACTED]`). Error → step
 `fail` with the HTTP status.
 
@@ -186,13 +188,14 @@ spec) and the satisfied **condition**. If a referenced variable is missing, the 
 
 **Risk tiers** (per loop: `tier: 1-4`): T1 runs through automatically after green checks; T2+ ends with a
 synthetic tier approval step (`needs_approval`), even if no single step has `approval: true`. The mapping lives
-in one function (`tier_policy`) — P1/P2 extend it instead of scattering logic.
+in one function — P1/P2 extend it instead of scattering logic.
 
-**Locking** (ADR 0020): all loops of a project share one git worktree and therefore run one after another
-(project lock). A loop with `worktree: false` instead gets an empty workdir per run and its own lock — it runs
-in parallel to all other loops, but never twice. Allowed only without `git`/`pr`/`agent`/`review`/`pr_review`
-steps (spec validation). If the spec changes between lock selection and run, the run falls back to the project
-lock; scratch cleanup errors land in the run log.
+**Locking** (ADR 0020, ADR 0028): each run of a loop works in its own git worktree and occupies one of the
+project's `max_parallel` slots ([worktrees](operations.md#parallel-runs-and-worktrees-adr-0028)). A loop with
+`worktree: false` instead gets an empty workdir per run and occupies no slot — it runs in parallel to all other
+loops. Allowed only without `git`/`pr`/`agent`/`review`/`pr_review`
+steps (spec validation). If the spec changes between slot selection and run, the run follows the current spec and
+the run log notes the changed scope; scratch cleanup errors land in the run log.
 
 ## Substitution
 
