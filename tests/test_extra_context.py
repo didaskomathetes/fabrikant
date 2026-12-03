@@ -133,7 +133,8 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "src" / "fabrikant" / "temp
 
 
 def test_loop_templates_pass_context_params_to_llm_steps():
-    """develop/review-pr reichen `builder_context`/`review_context` an die LLM-Steps durch; Default leer."""
+    """develop/review-pr reichen `builder_context`/`review_context` an die LLM-Steps durch; review-pr
+    lädt linked issue + quality report (untrusted, ADR 0071 s.2), develop bleibt leer."""
     agents = {"name": "agents_md", "file": "AGENTS.md", "trusted": True}
     develop = {"repo": "o/r", "prompt_file": "p.md", "lint_cmd": "l", "test_cmd": "t"}
     develop |= {"builder_model": "b", "reviewer_model": "r"}
@@ -147,7 +148,13 @@ def test_loop_templates_pass_context_params_to_llm_steps():
     assert steps["d"]["changes"][xc.KEY] == [agents]
     assert steps["d"]["review"][xc.KEY] == [agents]
     assert steps["d0"]["changes"][xc.KEY] == []
-    assert steps["r"]["review"][xc.KEY] == []
+    review_context = steps["r"]["review"][xc.KEY]
+    assert [e["name"] for e in review_context] == ["linked_issues", "quality_report"]
+    assert all(set(e) & set(xc.SOURCE_KINDS) == {"cmd"} for e in review_context)  # cmd source …
+    assert all("trusted" not in e for e in review_context)  # … untrusted (ADR 0071 s.2)
+    assert all(
+        "pr-status.py" in e["cmd"] and "{pr_number}" in e["cmd"] and "{repo}" in e["cmd"] for e in review_context
+    )
 
 
 # ---------------------------------------------------------------- Quellen + Trust
