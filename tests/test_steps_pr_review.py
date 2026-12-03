@@ -251,6 +251,54 @@ def test_backend_error_fails(monkeypatch, tmp_path):
     assert "backend down" in res["summary"]
 
 
+_PROSE = "I have reviewed the diff and everything " + "looks quite reasonable here. " * 4
+
+
+def _prose_failure():
+    """Step result of a session that exited 1 with prose and no error event (local model)."""
+    return {
+        "ok": False,
+        "summary": f"agent session failed (exit 1): …{_PROSE[-260:]} (session opencode-x)",
+        "failure_kind": "outcome",
+        "prose_failure": True,
+        "exit_code": 1,
+        "output": _PROSE[-300:],
+        "usage": {"total_tokens": 1},
+    }
+
+
+def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
+    """Exit 1 + prose (kein Error-Event) ist kein Backend-Fehler: der Verdict-Retry läuft und
+    der zweite Versuch liefert ein gültiges Verdict (lokales Modell, vgl. #80)."""
+    _patch(monkeypatch, [])
+    seen = []
+    results = [_prose_failure(), {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}}]
+
+    def _agent(ctx, step, emit, backend, prompt):
+        seen.append(prompt)
+        return results.pop(0)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert "approved" in res["summary"]
+    assert len(seen) == 2  # 1. Versuch (Prose, Exit 1) + 1 Retry
+
+
+def test_prose_session_failure_exhausts_retries_and_reports_output_end(monkeypatch, tmp_path):
+    """Beide Versuche enden mit Prose und Exit 1 → 'kein Verdict' mit dem Ende des Outputs,
+    Klasse `outcome` (nicht `unknown`); der echte Backend-Fehler bleibt außen vor (ADR 0012)."""
+    _patch(monkeypatch, [])
+    seen = []
+    monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a, **k: seen.append(1) or _prose_failure())
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert "kein Verdict" in res["summary"]
+    assert res["failure_kind"] == "outcome"
+    assert res["output"].endswith(_PROSE[-50:])
+    assert len(seen) == 1 + pr_review.VERDICT_RETRIES
+
+
 # ---------------------------------------------------------------- AC-Verifikation (ADR 0013 Stufe 2)
 APPROVED_WITH_AC = json.dumps(
     {

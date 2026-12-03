@@ -31,6 +31,10 @@ from ..tokens import TokenCounts
 from .extra_context import render_extra_context
 from .shell import _step_shell
 
+# Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
+# trim their `text` to the last ~300 characters (see `_FAILURE_TEXT_MAX`, opencode CLI).
+_FAILURE_TEXT_CHARS = 300
+
 
 def _step_agent(ctx: dict, step: dict, emit) -> dict:
     """Agent step: pluggable backend (e.g. opencode) or legacy CLI (cmd).
@@ -142,12 +146,16 @@ def _record_agent_messages(lg, msgs: list[dict], recorded_n: int, step_name: str
 
 def _session_failure(last: dict) -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
-    otherwise text fallback for the agent CLI output."""
+    otherwise text fallback for the agent CLI output. A session that ended with model prose
+    instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
+    ``outcome`` — the model produced no usable verdict, retrying the session does not heal it."""
     reported = from_result(last)
     if reported.kind is not FailureKind.UNKNOWN:
         return reported
     if last.get("retryable"):
         return Failure(FailureKind.TRANSIENT)
+    if last.get("prose_failure"):
+        return Failure(FailureKind.OUTCOME)
     return classify_agent_output(str(last.get("text") or ""))
 
 
@@ -162,7 +170,13 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record —
     on a crash the cause is there, not in the truncated `text`. Exhausted context window (judged from
-    `text`, the backend's error): a warning and class ``outcome`` (:func:`_context_exhausted`)."""
+    `text`, the backend's error): a warning and class ``outcome`` (:func:`_context_exhausted`).
+
+    The failure text is cut ONCE, at the end: the backends already trim their `text`
+    (last ``_FAILURE_TEXT_CHARS``, see `_FAILURE_TEXT_MAX` in the opencode CLI) — a second
+    cut at the front showed a fragment starting mid-word. Without stderr, model prose
+    (`model_output`) goes into `output` — the caller (pr_review) can still try to parse a
+    verdict from it."""
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
@@ -171,12 +185,17 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
         for line in tail.splitlines():
             emit(f"    {line}")
         extra["output"] = _cap(tail)
+    elif model_output := str(last.get("model_output") or ""):
+        extra["output"] = _cap(model_output)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
-    exhausted = is_context_exhausted(str(last.get("text") or ""))
+    text = str(last.get("text") or "")
+    exhausted = is_context_exhausted(text)
     failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
+    if last.get("prose_failure"):
+        extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
-        f"agent session failed{exit_note}: {str(last.get('text', ''))[:120]} (session {sid})",
+        f"agent session failed{exit_note}: {text[-_FAILURE_TEXT_CHARS:]} (session {sid})",
         failure,
         usage=usage,
         **extra,
@@ -286,6 +305,17 @@ def _record_cost(lg, step_name: str, usage: dict, last: dict | None = None) -> N
             cost_usd=usage.get("cost_usd", 0.0),
             **extra,
         )
+        # Per model call (opencode): context size of each call — the summed prompt tokens
+        # double-count the cache (every call re-reads the context), the per-call view doesn't.
+        for i, finish in enumerate(((last or {}).get("step_finishes")) or [], 1):
+            if isinstance(finish, dict):
+                lg.event(
+                    "step_finish",
+                    step_name=step_name,
+                    step_type="agent",
+                    call=i,
+                    tokens=finish.get("tokens") or {},
+                )
 
 
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
@@ -490,8 +520,10 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             usage = _agent_usage(last, backend_name, model, carry, billing)
             premium = last.get("premium_requests")
             cost = usage.get("cost_usd")
+            calls = int(last.get("model_calls") or 0)
             summary = (
                 f"{dur}s · {TokenCounts.from_usage(usage).summary()}"
+                + (f" · {calls} model calls" if calls else "")
                 + (f" · ${cost:.2f}" if cost else "")
                 + (f" · {premium} premium requests" if premium is not None else "")
                 + (f" · tools: {', '.join(tools[:5])}" if tools else "")
