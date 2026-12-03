@@ -26,11 +26,24 @@ class _FakeProvider:
             raise self.error
         return []
 
+    def list_prs(self, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return []
+
 
 def _check(monkeypatch, provider, spec=None):
     sched = fabrikant.Scheduler()
     monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda *a, **k: provider)
     sched._check_issue("p", "l", spec or {"github": "o/r"}, {"repo": "o/r", "poll": 0})
+    return sched
+
+
+def _check_pr(monkeypatch, provider, spec=None):
+    sched = fabrikant.Scheduler()
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda *a, **k: provider)
+    sched._check_pr("p", "l", spec or {"github": "o/r"}, {"repo": "o/r", "poll": 0})
     return sched
 
 
@@ -49,6 +62,18 @@ def test_auth_status_ignores_raw_http_errors():
     assert trigger_health.auth_status(raw) is None
 
 
+def test_raw_http_401_from_a_provider_degrades(monkeypatch):
+    """A provider that leaks the raw HTTP error instead of HostingAuthError still degrades."""
+    import urllib.error
+    from email.message import Message
+
+    raw = urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", 401, "Unauthorized", Message(), None)
+    _check(monkeypatch, _FakeProvider(raw))
+
+    assert trigger_health.is_degraded("p")
+    assert trigger_health.entries("p")[0].status == 401
+
+
 def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
     provider = _FakeProvider(_auth_error(401))
     _check(monkeypatch, provider)
@@ -65,6 +90,14 @@ def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
     # The second failed poll is still in the same outage: no duplicate state.
     _check(monkeypatch, provider)
     assert trigger_health.entries("p") == degraded
+
+
+def test_pr_trigger_degrades_and_recovers(monkeypatch):
+    _check_pr(monkeypatch, _FakeProvider(_auth_error(403)))
+    assert [e.trigger for e in trigger_health.entries("p")] == ["on_pr"]
+
+    _check_pr(monkeypatch, _FakeProvider())
+    assert not trigger_health.is_degraded("p")
 
 
 def test_success_clears_degraded_state(monkeypatch):

@@ -555,7 +555,7 @@ class Scheduler(threading.Thread):
         The poll interval already throttles this to once per interval. The state
         change and its alert happen only when the outage is new (`record_failure`
         returns ``False`` on every further failed poll)."""
-        status = trigger_health.auth_status(error)
+        status = trigger_health.auth_status(error, allow_raw_http=True)
         if status is None:
             print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
             return

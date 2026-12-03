@@ -139,7 +139,7 @@ def _step_issue(ctx: dict, step: dict) -> dict:
         if isinstance(e.__cause__, urllib.error.HTTPError):
             with contextlib.suppress(Exception):  # body read is best-effort
                 detail = e.__cause__.read().decode()[:300] or detail
-        return _fail(f"{action} failed (HTTP {e.status}): {detail}", FailureKind.ENVIRONMENT)
+        return _fail(f"{action} failed (HTTP {e.status}): {detail}", Failure(FailureKind.ENVIRONMENT))
     except urllib.error.HTTPError as e:
         detail = ""
         with contextlib.suppress(Exception):  # body read is best-effort
