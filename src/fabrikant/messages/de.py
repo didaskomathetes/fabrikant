@@ -250,6 +250,8 @@ MESSAGES: dict[str, str] = {
     "connections.already_exists_as_a_connection": "'{v1}' existiert bereits als {v2}-Verbindung",
     "connections.connection_secrets_could_not_be": "Connection-Secrets fürs Masking nicht ladbar — Masking lückenhaft",
     "connections.agent_connection_unknown_2": "Agent-Verbindung '{name}' unbekannt",
+    "connections.agent_connection_not_visible": "UI-Verbindungen liegen in der State-Datenbank des Servers (ADR 0052); ein Worker ohne diese Datenbank sieht nur Env-Verbindungen — FABRIKANT_AGENT_* oder die Felder des Steps verwenden",
+    "connections.llm_connection_not_visible": "UI-Verbindungen liegen in der State-Datenbank des Servers (ADR 0052); ein Worker ohne diese Datenbank sieht nur Env-Provider — FABRIKANT_LLM_PROVIDERS/FABRIKANT_LLM_<NAME>_URL oder Endpoint und Modell im Step verwenden",
     "connections.backend_does_not_match_connection": "backend '{v1}' passt nicht zur Verbindung '{name}' ({v3})",
     "connections.backend_unknown_available": "Backend '{v1}' unbekannt (verfügbar: {v2})",
     "connections.opencode_needs_endpoint_and_model": "opencode braucht endpoint und model",

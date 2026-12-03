@@ -54,6 +54,10 @@ GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/README.md). Runs then execute inside
 the server pod, without the Docker sandbox.
 
+The step namespace and workers have no server state database, so connections created in the web UI (ADR 0052) do not
+reach them. Use env providers (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_AGENT_*`) or the
+step's own fields until the orchestrator shares the database (ADR 0075, stage 2).
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development

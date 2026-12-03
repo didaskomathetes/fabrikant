@@ -250,6 +250,8 @@ MESSAGES: dict[str, str] = {
     "connections.already_exists_as_a_connection": "'{v1}' already exists as a {v2} connection",
     "connections.connection_secrets_could_not_be": "Connection secrets could not be loaded for masking — masking incomplete",
     "connections.agent_connection_unknown_2": "Agent connection '{name}' unknown",
+    "connections.agent_connection_not_visible": "UI connections live in the server's state database (ADR 0052); a worker without that database only sees env connections — use FABRIKANT_AGENT_* or the step's own fields",
+    "connections.llm_connection_not_visible": "UI connections live in the server's state database (ADR 0052); a worker without that database only sees env providers — use FABRIKANT_LLM_PROVIDERS/FABRIKANT_LLM_<NAME>_URL or the step's own endpoint and model",
     "connections.backend_does_not_match_connection": "backend '{v1}' does not match connection '{name}' ({v3})",
     "connections.backend_unknown_available": "Backend '{v1}' unknown (available: {v2})",
     "connections.opencode_needs_endpoint_and_model": "opencode needs endpoint and model",

@@ -398,7 +398,10 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
     if name:
         conn = get_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None:
-            raise InvalidConnection(_t("connections.agent_connection_unknown_2", name=name))
+            raise InvalidConnection(
+                f"{_t('connections.agent_connection_unknown_2', name=name)} — "
+                f"{_t('connections.agent_connection_not_visible')}"
+            )
         if step.get("backend") and step["backend"] != conn.driver:
             raise InvalidConnection(
                 _t("connections.backend_does_not_match_connection", v1=step["backend"], name=name, v3=conn.driver)

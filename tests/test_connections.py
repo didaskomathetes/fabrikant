@@ -229,6 +229,16 @@ def test_apply_unknown_connection_or_backend_conflict_raises():
         connections.apply_to_step({"type": "review", "connection": "oc", "backend": "codex"})
 
 
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker has no server state DB: a UI connection is unknown there — the error says why
+    and what to use instead (env or step fields), instead of only the bare name."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    message = str(exc.value)
+    assert "worker" in message and "state database" in message and "FABRIKANT_AGENT" in message
+
+
 def test_apply_default_connection_only_when_backend_matches():
     connections.save_connection(_agent(is_default=True))
     assert connections.apply_to_step({"type": "agent"})["endpoint"] == "http://127.0.0.1:4096"

@@ -122,6 +122,17 @@ def test_config_errors(conn, conn_value, ref, error):
         OpenCodeConfig.from_connection(ref)
 
 
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker pod has no server state DB: a UI-defined LLM connection is unknown there.
+    The error must name the cause instead of only suggesting <connection>/<model>."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    message = str(exc.value)
+    assert "state database" in message and "worker" in message
+    assert "FABRIKANT_LLM_PROVIDERS" in message and "FABRIKANT_LLM_<NAME>_URL" in message
+
+
 def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     """Endpoint-Host ohne Egress-Allowlist-Eintrag → fail-closed mit Hinweis (ADR 0051)."""
     monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # nur Basis-Allowlist (github.com, …)

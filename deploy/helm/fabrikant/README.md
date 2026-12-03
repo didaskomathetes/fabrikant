@@ -143,6 +143,10 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values \
 The server's account may then create, watch, exec into and delete pods in the step namespace, nothing else. Needs a
 network plugin that enforces NetworkPolicies and an image with the `k8s` extra.
 
+Connections created in the web UI (ADR 0052) live in the server's state database; a step pod/worker without that
+database does not see them. Use env providers (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`,
+`FABRIKANT_AGENT_*`) or the step's own fields until the orchestrator shares the database (ADR 0075, stage 2).
+
 ## Local k3d cluster
 
 [`values-k3d.yaml`](values-k3d.yaml) assumes a cluster with the registry `k3d-fabrikant-registry.localhost:5111`
