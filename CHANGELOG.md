@@ -31,6 +31,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
+  Before, a step that only installs a pytest plugin (`uv pip install pytest-cov==…`) matched first, and packages
+  that import a sibling failed at collection.
+- `scripts/sonar-scan.sh` runs on macOS: possibly empty arrays no longer fail under bash 3.2 with `set -u`, and
+  the coverage-age check uses the platform's `stat` flags.
 - Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
   `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
   again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
