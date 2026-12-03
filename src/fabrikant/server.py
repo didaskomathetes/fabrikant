@@ -1157,6 +1157,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             last = last_run_per_loop(parse_runs(records, name))
             loops = []
             for lname, ldef in spec.get("loops", {}).items():
+                effective = pause.effective_state_detail(name, lname)
                 loops.append(
                     {
                         "name": lname,
@@ -1165,7 +1166,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                         "steps": [s.get("name", s.get("type")) for s in ldef.get("steps", [])],
                         "last": last.get(lname),
                         "state": pause.get_state(name, lname),
-                        "effective_state": pause.effective_state(name, lname),
+                        "effective_state": effective["state"],
+                        "effective_until": effective["until"],
                     }
                 )
             repo = spec.get("repo") or {}

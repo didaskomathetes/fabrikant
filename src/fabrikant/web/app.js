@@ -387,7 +387,7 @@ function loopSummary(p) {
   if (p.name !== state.selected || !loops.length) return head;
   return head + `<div class="ploops">` + loops.map((l) => {
     const st = l.last ? l.last.status : "–";
-    return `<div class="ploop"><span class="ploopname">${esc(l.name)}</span>
+    return `<div class="ploop"><span class="ploopname">${esc(l.name)}${stateBadge({ state: l.effective_state, until: l.effective_until })}</span>
       <span class="ploopstatus ${esc(st)}">${esc(statusLabel(st))}</span></div>`;
   }).join("") + `</div>`;
 }
@@ -673,7 +673,7 @@ function renderDetail(name) {
       : p.loops.map((l) => `
       <div class="loop ${l.effective_state === "disabled" ? "disabled" : ""}" id="loop-${esc(l.name)}" data-act="toggle-loop-spec" data-name="${esc(p.name)}" data-loop="${esc(l.name)}" title="${esc(t("detail.loopSpecHint"))}">
         <div class="row" style="margin-bottom:4px">
-          <h3 style="margin:0">${esc(l.name)}<span class="loophint">▸ spec</span>${stateBadge({ state: l.effective_state, until: (l.state || {}).until })}</h3>
+          <h3 style="margin:0">${esc(l.name)}<span class="loophint">▸ spec</span>${stateBadge({ state: l.effective_state, until: l.effective_until })}</h3>
           <span style="margin-left:auto">${l.triggers.map((tr) => badge(tr, "trig")).join("")}</span>
         </div>
         <div class="ldesc">${esc(l.description)}</div>
