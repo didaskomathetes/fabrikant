@@ -522,8 +522,28 @@ def test_symlinked_result_bundle_is_rejected(repo, tmp_path):
     secret = tmp_path / "host-secret"
     secret.write_text("geheim")
     ex.result_bundle.symlink_to(secret)
-    assert "keine reguläre Datei" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "keine reguläre Datei" in (sandbox.finish_exchange(ex, str(repo)) or ("", False))[0]
     assert not ex.tmpdir.exists()
+
+
+def test_descend_rejection_is_retryable(repo):
+    """The 'does not descend' rejection (history rewrite, e.g. an amend of the base
+    commit) is retryable: the worktree state survives untouched, so a fresh session
+    can redo the work (issue #296)."""
+    head = _state(repo)[0]
+    ex = sandbox.prepare_exchange("sid-descend", str(repo))
+    # simulate a container result that is not a descendant of the base commit:
+    # amend the base commit with a tree change (the classic agent history-rewrite) —
+    # the amended commit is a new root, not a descendant of the temporary base
+    (repo / "a.txt").write_text("rewritten\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "--amend", "--no-edit")
+    _sh(repo, "git", "bundle", "create", str(ex.result_bundle), "HEAD")
+    _sh(repo, "git", "reset", "-q", "--hard", head.strip())  # host worktree state back
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    sandbox.discard_exchange(ex, str(repo))
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
@@ -585,7 +605,7 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
         raise PermissionError("nope")
 
     monkeypatch.setattr(sandbox, "apply_result", boom)
-    assert "nope" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "nope" in (sandbox.finish_exchange(ex, str(repo)) or ("", False))[0]
     assert not ex.tmpdir.exists()
 
 

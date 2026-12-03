@@ -234,7 +234,13 @@ class OneShotCliBackend:
             # (like an agent on the host whose changes remain after an error).
             error = sandbox.finish_exchange(exchange, directory)
             if error:
-                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {error}"}, rc, err)
+                text, retryable = error
+                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {text}"}
+                # A rejected result the validation deems retryable (e.g. a history
+                # rewrite) heals with a fresh session from the same base (ADR 0035).
+                if retryable:
+                    res["retryable"] = True
+                return self._with_exit(res, rc, err)
         return self._with_exit(self._parse(out, err, rc), rc, err)
 
     @staticmethod

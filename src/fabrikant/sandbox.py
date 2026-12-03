@@ -216,6 +216,20 @@ class SandboxError(RuntimeError):
     """Exchange with the container failed or result rejected."""
 
 
+class SandboxResultRejected(SandboxError):
+    """The container's result failed validation (ADR 0054).
+
+    ``retryable`` marks rejections a fresh session can plausibly heal: the worktree
+    keeps its state, so the agent step restarts the session from the same base
+    (ADR 0035 retry). A history rewrite ("does not descend") is the typical case —
+    e.g. the agent amended the base commit; the retry works from the untouched base.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
@@ -478,7 +492,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     try:
         _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
     except SandboxError:
-        raise SandboxError(t("sandbox.result_rejected_does_not_descend")) from None
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -499,8 +513,8 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str) -> str | None:
-    """After process end: take over the result and clean up. Error message or None.
+def finish_exchange(ex: Exchange, workdir: str) -> tuple[str, bool] | None:
+    """After process end: take over the result and clean up. ``(error message, retryable)`` or None.
 
     The container is ended beforehand: after a timeout/kill of the docker CLI it may keep running
     and still write to `/out` while we read."""
@@ -509,8 +523,10 @@ def finish_exchange(ex: Exchange, workdir: str) -> str | None:
             stop_container(ex.session_id)
         apply_result(ex, workdir)
         return None
+    except SandboxResultRejected as e:
+        return str(e), e.retryable
     except (SandboxError, OSError) as e:
-        return str(e)
+        return str(e), False
     finally:
         discard_exchange(ex, workdir)
 

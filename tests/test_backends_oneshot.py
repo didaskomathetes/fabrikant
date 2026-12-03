@@ -184,13 +184,37 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path, monkeypatch):
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     be._sessions[sid]["sandbox"] = object()
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, wd: "Ergebnis abgewiesen: Pfad '.git/x' berührt .git")
+    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, wd: ("Ergebnis abgewiesen: Pfad '.git/x' berührt .git", False))
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "berührt .git" in r["text"]
+    assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+
+
+def test_retryable_result_rejection_is_marked_retryable(tmp_path, monkeypatch):
+    """ADR 0054 + #296: a rejected result that validation deems retryable (the agent
+    rewrote history, e.g. amended the base commit) is reported with `retryable: True`,
+    so the agent step restarts the session from the untouched base."""
+    from fabrikant import sandbox
+
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["sandbox"] = object()
+    monkeypatch.setattr(
+        sandbox, "finish_exchange",
+        lambda ex, wd: ("Result rejected: does not descend from the base commit", True),
+    )
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and "does not descend" in r["text"]
+    assert r.get("retryable") is True
 
 
 def test_cancel_discards_sandbox_exchange(tmp_path, monkeypatch):
