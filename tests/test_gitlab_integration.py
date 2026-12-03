@@ -8,10 +8,12 @@ the provider its base URL; agent runs are replaced by a recorder.
 from __future__ import annotations
 
 import base64
+import datetime
 import json
 import os
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -56,8 +58,12 @@ class Instance:
             data=json.dumps(payload).encode() if payload is not None else None,
             headers={"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 - the configured test server
-            return json.loads(response.read() or "{}")
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 - the configured test server
+                return json.loads(response.read() or "{}")
+        except urllib.error.HTTPError as e:  # GitLab says why in the body; keep it in the failure
+            e.msg = f"{e.msg}: {e.read().decode(errors='replace')[:500]}"
+            raise
 
     def commit(self, project_id: int, branch: str) -> None:
         action = {"action": "create", "file_path": f"{branch}.txt", "content": f"{branch}\n"}
@@ -387,7 +393,10 @@ def _member(instance: Instance, project: dict) -> tuple[str, Instance]:
     instance.call(
         "POST", f"/projects/{project['id']}/members", {"user_id": user["id"], "access_level": DEVELOPER_ACCESS}
     )
-    token = instance.call("POST", f"/users/{user['id']}/impersonation_tokens", {"name": "it", "scopes": ["api"]})
+    expires = (datetime.date.today() + datetime.timedelta(days=2)).isoformat()  # GitLab 16+: tokens must expire
+    token = instance.call(
+        "POST", f"/users/{user['id']}/impersonation_tokens", {"name": "it", "scopes": ["api"], "expires_at": expires}
+    )
     return name, Instance(instance.api_url.removesuffix("/api/v4"), token["token"])
 
 
