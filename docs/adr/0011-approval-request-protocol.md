@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-18, revised 2026-10-19); amendment accepted 2026-10-24 (PR #302 merged): gate directly on the `pr_merge` step instead of on a separate `approve` step
+**Status:** Accepted (2026-10-18, revised 2026-10-19); amendment accepted 2026-10-24: gate directly on the `pr_merge` step instead of on a separate `approve` step; references fixed 2026-12-02
 
 ## Context
 
@@ -22,11 +22,11 @@ requires an ADR/a critical decision:
    - The `pr-reply` agent can only write a PR comment — no
      actionable approval request.
 4. Result: the request for approval is buried in PR comments, there is no
-   clear way to approve → the PR is never merged. (Example: PR #72.)
+   clear way to approve → the PR is never merged.
 
 **First protocol version (2026-10-18) and its failure:** the first version
 had the agent create a `needs approval` **issue**; an `approval` loop
-(`on_issue` trigger) paused at the approval gate. In the field (issue #88, 2026-10-18)
+(`on_issue` trigger) paused at the approval gate. In the field (2026-10-18)
 that failed for two reasons:
 
 1. **Event trigger vs. reconciling controller:** `on_issue` only fires on
@@ -114,7 +114,7 @@ approval:
       approval_reason: "{pr_title}"  # PR title/link appear in the approval context
 ```
 
-**Amendment (PR #302):** the gate sits directly on the `pr_merge` step instead of on an
+**Amendment:** the gate sits directly on the `pr_merge` step instead of on an
 upstream `shell` step `approve`. The approval context (`ApprovalRequest`)
 carries PR link and title in a typed way so that the human sees the concrete action
 to be approved. Resume compatibility: runs already paused with the old
@@ -134,7 +134,7 @@ to be approved. Resume compatibility: runs already paused with the old
   The GitHub API only filters server-side with OR — without the client-side
   AND filter, `needs approval` alone would also hit non-fabrikant PRs
   (the repo hosts several projects; field finding 2026-10-19:
-  the loop fired on PRs #3/#4/#7 without any label).
+  the loop fired on PRs without any label).
 
 **Why `tier: 1`:** the loop does near-T4 work (merging an ADR PR). The
 control here comes from the **front** `approval: true` gate — the human
@@ -175,7 +175,7 @@ met by front gate + review.
 - **`needs approval` issue + `on_issue` loop (first version, 2026-10-18):**
   the event trigger swallows existing issues (first poll initializes);
   approving an abstract description without ADR content is pointless. Failed
-  in the field (issue #88).
+  in the field.
 - **Approval via GitHub comment** (`approved` in the issue/PR): a second,
   parallel approval protocol next to `fabrikant approve` — inconsistent, two
   ways to the same approval.

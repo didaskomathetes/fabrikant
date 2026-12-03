@@ -265,7 +265,8 @@ to the installation (`prompts/...`, `scripts/...` of the factory — so keep scr
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
 `vars` (`a: "{b}"`); cycles are an error.
 
-**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `review-pr`, `escalation`):
+**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `docs`, `dogfood`, `escalation`, `hotfix`,
+`review-pr`, see [templates.md](templates.md)):
 `use:` + `with:`. Required parameters (`null` in the template) come from `with` or `vars`; further loop keys
 override the template, `insert: [{after: <step>, steps: [...]}]` inserts steps (not together with own `steps:`).
 Unknown `with` keys (neither `params` nor placeholders in the template) are an error. A second project (repo
@@ -315,5 +316,5 @@ app ("Verified", author = app bot) — for repos with `required_signatures`, wit
 `--profile homelab|cloud` (global, before the subcommand) or `FABRIKANT_PROFILE`; default `homelab`, CLI beats
 env. At startup the profile selects the adapter per port (`fabrikant.profiles`): `homelab` → local store,
 `cloud` → placeholder (`NotImplementedError`, until the follow-up issues land). New ports/adapters are
-registered in `profiles._build_default_registry`; the business logic doesn't know the profile name (guard test
+registered in the default registry of `fabrikant.profiles`; the business logic doesn't know the profile name (guard test
 in `tests/test_profiles.py`).
