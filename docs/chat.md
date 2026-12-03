@@ -57,10 +57,11 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the
   key separately from the DB.
 - Connections are **host state**: on Kubernetes (`FABRIKANT_LAUNCHER=k8s`) a step runs in a worker pod that does
-  not have the server's state database, so UI-defined connections do not reach it. Use environment providers
-  (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_AGENT_*`) or the step's own
-  `endpoint`/`model`/`password` fields there. The unknown-connection error says this; a shared database for the
-  orchestrator job (ADR 0075, stage 2) will remove the limitation.
+  not have the server's state database, so UI-defined connections do not reach it. Configure a complete env
+  provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`) and
+  reference it in an LLM/opencode step as `<env-provider>/<model>`; agent steps can use `FABRIKANT_AGENT_*`
+  (`connection: env`). The unknown-connection error says this; a shared database for the orchestrator job
+  (ADR 0075, stage 2) will remove the limitation.
 
 ```yaml
 steps:

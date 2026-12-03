@@ -297,19 +297,25 @@ def default_connection(kind: ConnectionKind, *, with_secret: bool = True) -> Con
     return next((c for c in db_connections(kind, with_secret=with_secret) if c.is_default), None)
 
 
+def _env_connection(name: str | None, kind: ConnectionKind) -> Connection | None:
+    """Env connection by name, or the first of the kind for the default lookup (``name=None``)."""
+    return next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
+
+
 def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
-    """Lookup for dispatch: an unreadable state DB counts as "not found" (``None``).
+    """Lookup for dispatch; an unreadable state DB falls back to env connections.
 
     A Kubernetes worker pod has no server state DB (or an empty one), so a UI connection is
-    unknown there and the caller falls back to env/step fields or reports the reason. A raw
-    database error would hide that cause. ``name=None`` selects the default connection."""
+    unknown there. A raw database error would hide the env connection that still works, so the
+    lookup falls back to :func:`env_connections`. With a healthy DB, UI connections keep their
+    precedence over env entries of the same name. ``name=None`` selects the default connection."""
     try:
         if name is None:
             return default_connection(kind, with_secret=with_secret)
         return get_connection(name, kind, with_secret=with_secret)
     except Exception:
         log.warning(_t("connections.state_db_unreadable"), exc_info=True)
-        return None
+        return _env_connection(name, kind)
 
 
 def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:

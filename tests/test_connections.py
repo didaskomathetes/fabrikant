@@ -255,6 +255,28 @@ def test_worker_without_a_reachable_state_db_reports_the_cause_instead_of_a_db_e
     assert "state database" in str(exc.value) and "worker" in str(exc.value)
 
 
+def test_env_agent_connection_resolves_without_a_state_db(monkeypatch):
+    """An unreadable state DB must not hide the env-defined agent connection (Issue #238)."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"})
+    assert (out["backend"], out["endpoint"], out["model"]) == ("opencode", "http://e:1", "p/m")
+
+
+def test_resolve_prefers_ui_connection_over_env_when_the_state_db_is_healthy(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://env:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    connections.save_connection(_agent(name="env", endpoint="http://ui:1"))
+    assert connections.resolve_connection("env", AGENT).endpoint == "http://ui:1"
+
+
 def test_apply_default_connection_only_when_backend_matches():
     connections.save_connection(_agent(is_default=True))
     assert connections.apply_to_step({"type": "agent"})["endpoint"] == "http://127.0.0.1:4096"

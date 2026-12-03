@@ -55,8 +55,9 @@ The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/
 the server pod, without the Docker sandbox.
 
 The step namespace and workers have no server state database, so connections created in the web UI (ADR 0052) do not
-reach them. Use env providers (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_AGENT_*`) or the
-step's own fields until the orchestrator shares the database (ADR 0075, stage 2).
+reach them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`,
+`FABRIKANT_LLM_<NAME>_MODEL`) and reference it as `<env-provider>/<model>`; agent steps can use `FABRIKANT_AGENT_*`
+(`connection: env`). A shared database for the orchestrator job (ADR 0075, stage 2) will remove the limitation.
 
 ## Worker pool
 
