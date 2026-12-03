@@ -28,6 +28,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
+  amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
+  `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
 - The agent step restarts a session (`retries`, default 2) that failed only because the model ended with prose
   (`prose_failure`) or because of a text-classified transient error such as a truncated stream
   (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
