@@ -24,6 +24,7 @@ from .hosting import (
     get_provider,
 )
 from .hosting.base import HostingRefused
+from .hosting.compat import as_provider
 from .i18n import t as _t
 from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
@@ -56,6 +57,15 @@ def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[s
         yield from [it for it in issues if not it.is_pr]
         if len(issues) < GH_PER_PAGE:
             return
+
+
+def _poll_provider(repo: str, spec: dict) -> Provider:
+    """The provider of a trigger poll, always behind the port.
+
+    ``get_provider`` already normalizes adapters, but a directly injected/plugin
+    provider must not bypass that: wrapping here keeps a raw 401/403 from leaking
+    into the trigger-health classification (ADR 0076/0077)."""
+    return as_provider(get_provider(repo, spec=spec))
 
 
 def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[PullRequest]:
@@ -636,7 +646,7 @@ class Scheduler(threading.Thread):
         priority_labels = [str(x) for x in (trig.get("priority_labels") or [])]
         exclude = [str(x) for x in (trig.get("exclude_labels") or [])]
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
                 self._credentials_missing(name, lname, "on_issue", repo, spec)
                 return
@@ -771,7 +781,7 @@ class Scheduler(threading.Thread):
         states = list(dict.fromkeys(str(s) for s in (trig.get("states") or ["open"])))
         found: list[PullRequest] = []
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
                 self._credentials_missing(name, lname, "on_pr", repo, spec)
                 return
