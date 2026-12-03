@@ -1,7 +1,7 @@
 # ADR 0077: Observable trigger health on credential rejection
 
 **Status:** Proposed (2026-12-03)
-**Affects:** ADR 0076 (host ports, stage 2), ADR 0075 (run store). Issue #241.
+**Affects:** ADR 0075 (run store). Issue #241.
 
 ## Context
 
@@ -25,8 +25,8 @@ hand. Re-alerting on every poll would turn a long outage into alert spam.
 4. Non-auth failures keep their existing generic log line and do not degrade
    the project. The scheduler never reads raw HTTP errors: classification
    consumes only the normalized port error — `HostingRefused` is the "refused"
-   error, whose final naming and shape ADR 0076 settled in stage 2 — and plugin
-   providers are translated by the compatibility adapter.
+   error, whose final naming and shape ADR 0076 settled in stage 2 — and
+   plugin providers are translated by the compatibility adapter.
 
 ## Consequences
 
