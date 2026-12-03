@@ -190,15 +190,24 @@ def complete(
 ) -> dict:
     """One chat-completion call against ``prov`` (HTTP or CLI).
 
-    → ``{"text": str | None, "finish_reason": str, "usage": {prompt_tokens,
-    completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens}}``. ``text`` None/empty = empty answer
-    (caller decides). Transport errors raise. CLI providers ignore
+    → ``{"text": str | None, "reasoning": str | None, "finish_reason": str,
+    "usage": {prompt_tokens, completion_tokens, total_tokens, cache_read_tokens,
+    cache_write_tokens}}``. ``text`` is the answer without thinking output;
+    ``reasoning`` holds ``reasoning_content``/``reasoning`` and
+    ``<think>``/``<thinking>`` segments (None if absent). ``text`` None/empty =
+    empty answer (caller decides). Transport errors raise. CLI providers ignore
     ``temperature``/``max_tokens``; ``cancel_event`` kills the CLI there.
     """
     model = model or prov["model"]
     if prov.get("cli"):
         text, tokens = llm_cli.complete(prov["cli"], model, system, user, timeout, cancel_event)
-        return {"text": text, "finish_reason": "stop", "usage": TokenCounts.from_poll(tokens).usage_fields()}
+        answer, reasoning = _split_reasoning(text, None)
+        return {
+            "text": answer,
+            "reasoning": reasoning,
+            "finish_reason": "stop",
+            "usage": TokenCounts.from_poll(tokens).usage_fields(),
+        }
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -212,11 +221,38 @@ def complete(
     with httpsafe.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode())
     choice = (data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    answer, reasoning = _split_reasoning(
+        message.get("content"), message.get("reasoning_content") or message.get("reasoning")
+    )
     return {
-        "text": (choice.get("message") or {}).get("content"),
+        "text": answer,
+        "reasoning": reasoning,
         "finish_reason": choice.get("finish_reason", "?"),
         "usage": _usage(data.get("usage")),
     }
+
+
+_REASONING_BLOCK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.S | re.I)
+_REASONING_OPEN_RE = re.compile(r"<think(?:ing)?>.*\Z", re.S | re.I)
+
+
+def _split_reasoning(content: object, reasoning: object) -> tuple[str | None, str | None]:
+    """Split an answer into user-visible text and thinking output.
+
+    Reasoning-capable endpoints expose ``reasoning_content``/``reasoning`` and
+    some models also leak ``<think>…</think>`` blocks into ``content``. Both are
+    removed from the answer; open (truncated) thinking blocks are dropped to the
+    end. Returns ``(answer, reasoning)``; empty values become None."""
+    text = content if isinstance(content, str) else ("" if content is None else str(content))
+    parts = [reasoning] if isinstance(reasoning, str) and reasoning else []
+    parts += _REASONING_BLOCK_RE.findall(text)
+    text = _REASONING_BLOCK_RE.sub("", text)
+    if open_block := _REASONING_OPEN_RE.search(text):
+        parts.append(open_block.group(0))
+        text = text[: open_block.start()]
+    answer = text.strip() or None
+    return answer, "\n".join(parts) or None
 
 
 def _usage(u: object) -> dict[str, int]:

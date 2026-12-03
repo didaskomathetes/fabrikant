@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Draft (2026-10-19) — requires approval (PR #76)
+**Status:** Accepted (2026-12-02: implemented — `POST /api/runs` returns `run_id`, `POST /api/approve`/`/api/reject` return `resumed`, `src/fabrikant/server.py`; draft 2026-10-19); references fixed 2026-12-02
 
 ## Context
 

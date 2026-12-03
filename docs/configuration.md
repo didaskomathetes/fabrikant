@@ -202,7 +202,16 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
   with the review marker for `escalation-check` to find it;
 - dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
-  account. A project whose approval rules forbid approval by the author refuses the reviewer's approval.
+  account.
+
+**Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
+object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
+the head moved; a plain note has no commit binding, so for a note only the engine's head check before posting
+applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
+second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
+anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
+because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
+otherwise refuse it.
 
 ## Minimal spec
 
@@ -256,7 +265,8 @@ to the installation (`prompts/...`, `scripts/...` of the factory — so keep scr
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
 `vars` (`a: "{b}"`); cycles are an error.
 
-**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `review-pr`, `escalation`):
+**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `docs`, `dogfood`, `escalation`, `hotfix`,
+`review-pr`, see [templates.md](templates.md)):
 `use:` + `with:`. Required parameters (`null` in the template) come from `with` or `vars`; further loop keys
 override the template, `insert: [{after: <step>, steps: [...]}]` inserts steps (not together with own `steps:`).
 Unknown `with` keys (neither `params` nor placeholders in the template) are an error. A second project (repo
@@ -306,5 +316,5 @@ app ("Verified", author = app bot) — for repos with `required_signatures`, wit
 `--profile homelab|cloud` (global, before the subcommand) or `FABRIKANT_PROFILE`; default `homelab`, CLI beats
 env. At startup the profile selects the adapter per port (`fabrikant.profiles`): `homelab` → local store,
 `cloud` → placeholder (`NotImplementedError`, until the follow-up issues land). New ports/adapters are
-registered in `profiles._build_default_registry`; the business logic doesn't know the profile name (guard test
+registered in the default registry of `fabrikant.profiles`; the business logic doesn't know the profile name (guard test
 in `tests/test_profiles.py`).

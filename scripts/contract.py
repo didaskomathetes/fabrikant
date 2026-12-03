@@ -7,9 +7,12 @@ with that git ref (Griffe, run through ``uvx``). It exits 1 if something broke a
 ``PR_TITLE``) has no ``!``. Comparing needs only the standard library; generating needs the package.
 
 Covered: CLI commands and arguments, MCP tools and their arguments, parameters of the bundled templates,
-``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema and the
-signatures of ``fabrikant.sdk``. Not covered: changes in
-behaviour behind an unchanged name, value patterns and limits in the schema, and the server's HTTP API.
+``FABRIKANT_*`` environment variables, runtime variables, step and trigger types, the spec JSON schema, the
+signatures of ``fabrikant.sdk`` and the Helm charts' values (``helm/<chart>/<path>``): the properties of a chart's
+``values.schema.json`` (path, ``type``, ``enum``, ``required``), or the keys of its ``values.yaml`` (path only) if
+it has no schema. Not covered: changes in behaviour behind an unchanged name (including defaults that change and
+what the templates do with a value), properties a schema does not list, other schema keywords, and the server's
+HTTP API.
 """
 
 from __future__ import annotations
@@ -28,8 +31,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = REPO_ROOT / "docs" / "public-contract.json"
 SCHEMA = REPO_ROOT / "src" / "fabrikant" / "fabrikant-spec.schema.json"
+HELM_CHARTS = REPO_ROOT / "deploy" / "helm"
 GRIFFE = "griffe@2.4.1"
 PLUGIN_API = "fabrikant.sdk"  # the only Python module that follows semantic versioning (ADR 0069)
+ARRAY = "[]"  # the path segment for items of a ranged list
+HELM_PREFIX = "helm/"  # the entries of one chart's values
 
 
 @dataclass(frozen=True)
@@ -151,7 +157,7 @@ def _walk_schema(key: str, node: dict, required: bool, out: Contract) -> None:
         if isinstance(part.get("additionalProperties"), dict):
             _walk_schema(f"{key}/*", part["additionalProperties"], False, out)
     if isinstance(node.get("items"), dict):
-        _walk_schema(f"{key}/[]", node["items"], False, out)
+        _walk_schema(f"{key}/{ARRAY}", node["items"], False, out)
 
 
 def _type_rules(kind: str, node: dict, out: Contract) -> None:
@@ -223,6 +229,71 @@ def _template_entries() -> Contract:
     return out
 
 
+def _load_yaml(path: Path) -> Any:
+    """A YAML file; imported lazily so that ``--breaking`` (run with the plain interpreter in CI) stays
+    on the standard library."""
+    import yaml  # type: ignore
+
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _helm_type(node: dict) -> tuple[str, ...] | None:
+    """The property's own ``type`` (``oneOf`` and the like are not read), sorted."""
+    kind = node.get("type")
+    if kind is None:
+        return None
+    return tuple(sorted([kind] if isinstance(kind, str) else kind))
+
+
+def _helm_schema_entries(key: str, node: dict | bool, required: bool, out: Contract) -> None:
+    """The ``properties`` of a values schema, recursively: path, ``type``, ``enum`` and ``required``.
+    A boolean schema (``true``) is an unrestricted entry."""
+    if not isinstance(node, dict):
+        out[key] = Entry(required=required)
+        return
+    values = node.get("enum")
+    out[key] = Entry(
+        required=required,
+        types=_helm_type(node),
+        values=tuple(sorted(json.dumps(v, sort_keys=True) for v in values)) if values else None,
+    )
+    needed = set(node.get("required", []))
+    for name, child in node.get("properties", {}).items():
+        _helm_schema_entries(f"{key}/{_segment(name)}", child, name in needed, out)
+
+
+def _helm_key_entries(key: str, node: Any, out: Contract) -> None:
+    """The keys of a values.yaml, recursively; only the paths count, not the types."""
+    out[key] = Entry()
+    if isinstance(node, dict):
+        for name, child in node.items():
+            _helm_key_entries(f"{key}/{_segment(str(name))}", child, out)
+
+
+def helm_chart_entries(chart: str, values: Any, schema: dict | None) -> Contract:
+    """One chart's values as entries under ``helm/<chart>``: the properties of its values.schema.json if it
+    has one (and nothing else), else the keys of its values.yaml."""
+    out: Contract = {}
+    root = f"{HELM_PREFIX}{chart}"
+    if schema is not None:
+        _helm_schema_entries(root, schema, False, out)
+    else:
+        _helm_key_entries(root, values, out)
+    return out
+
+
+def _helm_entries() -> Contract:
+    """The values of the shipped charts, as entries under ``helm/<chart>``."""
+    out: Contract = {}
+    for values_path in sorted(HELM_CHARTS.glob("*/values.yaml")):
+        chart = values_path.parent
+        schema_path = chart / "values.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.exists() else None
+        values = None if schema is not None else _load_yaml(values_path) or {}
+        out.update(helm_chart_entries(chart.name, values, schema))
+    return out
+
+
 def collect() -> Contract:
     """The contract of the code in this checkout."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -236,6 +307,7 @@ def collect() -> Contract:
     out.update(_cli_entries())
     out.update(_mcp_entries())
     out.update(_template_entries())
+    out.update(_helm_entries())
     return out
 
 

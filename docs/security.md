@@ -6,12 +6,11 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 
 - The server binds to **127.0.0.1 only by default**; other addresses only with `FABRIKANT_AUTH=local` or `oidc`
   ([auth](auth.md))
-- The API is hardened against cross-origin: `POST` requests are accepted only from the own origin (no
-  `Access-Control-Allow-Origin: *`), so that an arbitrary web page in the operator's browser can't fire shell
-  steps (drive-by RCE). Optional: `FABRIKANT_TOKEN` enforces a bearer token for all `POST` endpoints
+- The API is hardened against cross-origin: writing requests (`POST`, `PUT`, `DELETE`) are accepted only from the
+  own origin (no `Access-Control-Allow-Origin: *`), so that an arbitrary web page in the operator's browser can't
+  fire shell steps (drive-by RCE). Optional: `FABRIKANT_TOKEN` enforces a bearer token for all writing endpoints
 - Pushing to `main`/`master` is hard-refused (the spec's `protected:` list is legacy and informational only)
-- Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (`validate_branch_name`:
-  allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
+- Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
 - Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`
   (`fabrikant.gitenv`): a hook the worktree's content can select would run with fabrikant's rights. Operator
   hooks (`pre-commit`, `commit-msg`, git-lfs `pre-push`) therefore do not run either; run those checks as a
@@ -22,7 +21,7 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
   data)
 - Secrets are masked from logs **and** run records (env + `fabrikant.env` + spec env values); git error messages
   are redacted
-- Webhook/alert intake is HMAC-signed with replay protection ([triggers](triggers.md))
+- Webhook/alert intake is HMAC-signed; webhooks can add replay protection (`replay_protection`, [triggers](triggers.md))
 - SonarQube: use only the cached token from `state/sonar-token.txt` (`state/` and `fabrikant.env` are
   gitignored); `SONAR_ADMIN_PASSWORD` serves exclusively to mint a fresh token — never write it to the repo,
   issues, commits or logs

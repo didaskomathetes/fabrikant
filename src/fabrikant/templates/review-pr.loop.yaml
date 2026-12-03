@@ -14,7 +14,14 @@ params:
   pr_label: fabrikant  # manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010)
   poll: 300  # seconds between two polls of the trigger
   timeout: 1800  # timeout of the review agent session, in seconds
-  review_context: []  # extra_context of the review step
+  # Review context (ADR 0071 s.2): the agent holds no token, so the host loads the linked issue's
+  # acceptance criteria and the latest quality report via `cmd` entries (run with the engine's
+  # credentials; output reaches the prompt as untrusted data). An operator can override or empty it.
+  review_context:  # extra_context of the review step: linked issue + quality report (untrusted)
+    - name: linked_issues
+      cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'
+    - name: quality_report
+      cmd: 'python3 "{fabrikant_scripts}/pr-status.py" quality-report {pr_number} --repo "{repo}"'
   human_label: needs human  # do not review escalated PRs (ADR 0059)
   stall_rounds: 2  # this many changes_requested rounds without a builder commit → escalation `stalled`
 loop:

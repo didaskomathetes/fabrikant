@@ -358,6 +358,18 @@ def _validate_int_field(st: dict, key: str, where: str, minimum: int) -> list[st
     return []
 
 
+def _validate_pr_review_mentions(st: dict, where: str) -> list[str]:
+    """``allowed_mentions`` (untrusted agent text): list of non-empty logins."""
+    mentions = st.get("allowed_mentions")
+    if mentions is not None and (
+        not isinstance(mentions, list) or not all(isinstance(m, str) and m.strip() for m in mentions)
+    ):
+        errs = [_t("specs.allowed_mentions_must_be_a", where=where, mentions=mentions)]
+    else:
+        errs = []
+    return errs
+
+
 def _validate_pr_review_fix(st: dict, where: str) -> list[str]:
     """pr_review-Fix-Runden: ``fix_variant`` String, ``fix_timeout``/``fix_check_timeout`` int >= 1,
     ``fix_checks`` list of non-empty strings."""
@@ -383,7 +395,8 @@ def _validate_retry_block(raw: object, where: str) -> list[str]:
     return errs
 
 
-_printed_retry_warnings: set[str] = set()
+log = logging.getLogger(__name__)
+_logged_retry_warnings: set[str] = set()
 
 
 def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
@@ -392,17 +405,18 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     Check the effective policy (loop ``retry`` replaces the project block) against the
     cron interval: backoff value ≥ interval → error; the whole chain
     longer than the interval → warning (no spec error). Specs are reloaded on
-    every scheduler tick and request — each warning is therefore printed only
-    once per process."""
+    every scheduler tick and request — each warning is therefore logged only
+    once per process. Logged (stderr), not printed: stdout carries the
+    protocol of ``fabrikant list --json`` and ``fabrikant mcp``."""
     from .retry_chains import policy_for, validate_retry_cron
 
     policy = policy_for(spec, lname)
     errs, warns = validate_retry_cron(spec, lname, ldef, policy)
     for w in warns:
         msg = f"{spec.get('name', '?')}: {w}"
-        if msg not in _printed_retry_warnings:
-            _printed_retry_warnings.add(msg)
-            print(f"[fabrikant] {msg}")
+        if msg not in _logged_retry_warnings:
+            _logged_retry_warnings.add(msg)
+            log.warning("[fabrikant] %s", msg)
     return errs
 
 
@@ -410,7 +424,6 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
 IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
-log = logging.getLogger(__name__)
 _logged_identity_warnings: set[str] = set()
 
 
@@ -450,18 +463,23 @@ def _log_identity_warnings(projects: dict[str, dict]) -> None:
                 log.warning("[fabrikant] %s", msg)
 
 
+def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
+    """False if the boolean step key ``key`` is set on another step type or is not a boolean."""
+    return key not in st or (st.get("type") == step_type and isinstance(st[key], bool))
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
     Checked for every step, so a key on a step type that ignores it fails validation instead of
     being dropped silently at runtime."""
     errs = []
-    if "sandboxed" in st and (st.get("type") != "shell" or not isinstance(st["sandboxed"], bool)):
+    if not _is_flag_of(st, "sandboxed", "shell"):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
-    if "fix_checks_sandboxed" in st and (
-        st.get("type") != "pr_review" or not isinstance(st["fix_checks_sandboxed"], bool)
-    ):
+    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "comment_only", "pr_review"):
+        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
@@ -513,6 +531,10 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
         if isinstance(chk, dict):
             errs += _validate_step_common(chk, cwhere)
+            if t == "pr_review":  # nested pr_review needs repo or project github too
+                errs += _validate_step_pr_review(chk, cwhere, spec)
+            elif t == "verify":  # nested verify: validate its checks recursively
+                errs += _validate_step_verify(chk, cwhere, spec)
     return errs
 
 
@@ -553,13 +575,29 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+# Step types whose `repo` defaults to the project-level `github:`.
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+
+
+def with_default_repo(spec: dict, step: dict) -> dict:
+    """Step with `repo` filled from the project's `github:` when the step has none.
+
+    Recurses into the checks of a `verify` step."""
+    if step.get("type") == "verify" and isinstance(step.get("checks"), list):
+        checks = [with_default_repo(spec, c) if isinstance(c, dict) else c for c in step["checks"]]
+        return {**step, "checks": checks}
+    if step.get("type") in REPO_STEP_TYPES and not step.get("repo") and spec.get("github"):
+        return {**step, "repo": spec["github"]}
+    return step
+
+
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs = []
-    if not st.get("repo"):
+    if not (st.get("repo") or spec.get("github")):
         errs.append(_t("specs.pr_review_without_repo_owner", where=where))
     if not st.get("model"):
         errs.append(_t("specs.pr_review_without_model_required", where=where))
@@ -569,6 +607,8 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs += _validate_int_field(st, "max_rounds", where, 0)
     errs += _validate_int_field(st, "max_findings", where, 1)
     errs += _validate_pr_review_fix(st, where)
+    # Untrusted agent text: only these logins keep their `@mention` in the posted review.
+    errs += _validate_pr_review_mentions(st, where)
     return errs
 
 

@@ -6,10 +6,14 @@ image:
   tag: ""
   # `sha256:...`; wins over `tag`.
   digest: ""
+  # Kubernetes image pull policy of the server container.
   pullPolicy: IfNotPresent
+# Secrets (`- name: ...`) for pulling the image from a private registry.
 imagePullSecrets: []
 
+# Replaces the chart name in resource names.
 nameOverride: ""
+# Replaces the full resource name prefix (default: release name and chart name).
 fullnameOverride: ""
 
 auth:
@@ -28,12 +32,16 @@ existingSecret: ""
 # PostgreSQL instance from the official image: a generated password, kept (with the volume) across upgrades and `helm
 # uninstall`. No high availability, no automated backups. Needs an image with the `postgres` extra.
 postgresql:
+  # Deploy the bundled PostgreSQL; `false` needs `database.existingSecret`.
   enabled: true
   # Official image, multi-arch index pinned by digest.
   image: postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3
+  # Name of the database the chart creates.
   database: fabrikant
+  # Owner of that database.
   user: fabrikant
   persistence:
+    # Size of the database volume (kept on uninstall).
     size: 10Gi
     # Empty: the cluster's default storage class.
     storageClass: ""
@@ -41,27 +49,33 @@ postgresql:
   waitTimeoutSeconds: 300
   # uid/gid of the image's `postgres` user.
   runAsUser: 999
+  # gid of the image's `postgres` group.
   runAsGroup: 999
+  # Requests and limits of the database pod.
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 1Gi}
 
 # With `postgresql.enabled: false`: an external PostgreSQL (self-hosted or managed; only PostgreSQL is supported).
 database:
-  # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://user:pw@host:5432/fabrikant.
+  # Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://host:5432/fabrikant (user and password in the URL).
   existingSecret: ""
+  # Key of that Secret that holds the URL.
   urlKey: url
   tls:
     # The server verifies the database's certificate and host name (PGSSLMODE=verify-full). Without a CA Secret the
     # system's trusted CAs apply (managed databases); with one, its key `caKey`.
     caSecret: ""
+    # Key of the CA Secret that holds the CA certificate (PEM).
     caKey: ca.crt
 
 # The server's ServiceAccount. Its token is mounted only when the Kubernetes sandbox runtime is on.
 serviceAccount:
+  # Create the ServiceAccount; `false` uses an existing one named by `name`.
   create: true
   # Empty: the release's full name.
   name: ""
+  # Annotations of the ServiceAccount (e.g. a cloud IAM role).
   annotations: {}
 
 # Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR (0075)): agents and `sandboxed: true`
@@ -70,6 +84,7 @@ serviceAccount:
 # shell steps still run in this pod.
 sandbox:
   kubernetes:
+    # Turn the Kubernetes sandbox runtime on.
     enabled: false
     # The step namespace (FABRIKANT_K8S_NAMESPACE). Required.
     namespace: ""
@@ -83,6 +98,7 @@ sandbox:
     gateImage: ""
     # `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies.
     networkIsolation: required
+    # How long an execution pod may take to start (seconds) before the step fails.
     startupTimeoutSeconds: 300
 
 # Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
@@ -92,29 +108,38 @@ env: {}
 containerPort: 8321
 
 service:
+  # Kubernetes Service type.
   type: ClusterIP
+  # Port of the Service.
   port: 8321
+  # Annotations of the Service.
   annotations: {}
 
 ingress:
+  # Create an Ingress.
   enabled: false
   # Empty: the cluster's default ingress class.
   className: ""
   # Required when enabled.
   host: ""
+  # Annotations of the Ingress.
   annotations: {}
   tls:
     # Adds a `tls` section for `host`; without `secretName` the controller's default certificate applies.
     enabled: false
+    # TLS Secret of the Ingress; empty: the controller's default certificate.
     secretName: ""
 
 # FABRIKANT_HOME and HOME of the server: users, run store (SQLite), session log, keys, specs,
 # registered repositories and their worktrees.
 persistence:
+  # Mount path of the data volume (FABRIKANT_HOME and HOME).
   mountPath: /data
+  # Size of the data volume.
   size: 10Gi
   # Empty: the cluster's default storage class.
   storageClass: ""
+  # Access mode of the data volume.
   accessMode: ReadWriteOnce
   # Use this claim instead of creating one.
   existingClaim: ""
@@ -127,6 +152,7 @@ tmp:
 
 # uid/gid of the image's `fabrikant` user.
 runAsUser: 10001
+# gid of the image's `fabrikant` group.
 runAsGroup: 10001
 
 # Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps):
@@ -140,9 +166,15 @@ resources:
     memory: 2Gi
     ephemeral-storage: 2Gi
 
+# Seconds the pod gets to shut down.
 terminationGracePeriodSeconds: 30
+# Extra annotations of the server pod.
 podAnnotations: {}
+# Extra labels of the server pod.
 podLabels: {}
+# Node selector of the server pod.
 nodeSelector: {}
+# Tolerations of the server pod.
 tolerations: []
+# Affinity of the server pod.
 affinity: {}

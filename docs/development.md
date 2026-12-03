@@ -14,6 +14,25 @@ bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), ba
 `scripts/lint.sh` is the single source for CI, the develop/refactor `lint_cmd` and the Sonar reports. The spec
 reference is regenerated with `python scripts/generate-spec-reference.py` (check mode: `--check`).
 
+### Running the tests on macOS
+
+The suite targets Linux, as CI does. On macOS some tests cannot pass on the host: the fake kubelet in
+`tests/test_k8s_runtime.py` writes more than the 8 KiB a macOS socketpair buffers before anything reads it, so those
+tests hang (on the host, `uv run --with pytest-timeout pytest --timeout 60` turns the hang into a failure), and parts of
+`tests/test_sonar_scan.py` and `tests/test_sandbox.py` fail. Run the suite in a Linux container instead, with podman
+or Docker:
+
+```bash
+bash scripts/test-in-container.sh                         # CI selection: -m "not browser and not perf" -n auto
+bash scripts/test-in-container.sh tests/test_k8s_runtime.py -x   # any pytest arguments
+bash scripts/test-in-container.sh --rebuild               # rebuild the runner image (uv base image + git)
+```
+
+The script copies the files git knows about (tracked and untracked, without ignored ones such as `.venv` or
+`fabrikant.env`) into a fresh container, so the checkout itself is never mounted or changed. `CONTAINER_RUNTIME`
+picks `podman` or `docker`; `TEST_CONTAINER_IMAGE` overrides the base image (default: uv with the Python version of
+CI). Browser tests and the docker/k8s/gitlab integration tests are not covered. Lint runs on the host as usual.
+
 ### Generated reference tables
 
 The command tables in [cli.md](cli.md), the tool table in [mcp.md](mcp.md), the parameter tables in
@@ -49,8 +68,9 @@ To run the suite on PostgreSQL, point `FABRIKANT_TEST_DB_URL` at a throwaway dat
 not dropped afterwards):
 
 ```bash
-docker run --rm -d -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17
-FABRIKANT_TEST_DB_URL=postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres uv run pytest -n auto \
+docker run --rm -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
+TEST_DB_URL="postgresql+psycopg://postgres@127.0.0.1:5432/postgres"
+FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
   -m "not browser and not perf"
 ```
 
@@ -59,5 +79,5 @@ and checks the interactive UI behavior (scrollbars, run modal, clickable loop sp
 `uv run playwright install chromium`. To skip: `uv run pytest -m "not browser"`.
 
 **CI:** see [ci.md](ci.md) (`.github/workflows/fabrikant-ci.yml`, PRs + pushes to `main`; jobs `test`,
-`postgres` and `browser`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
+`postgres`, `sandbox`, `kubernetes`, `gitlab`, `browser`, `package` and `classifier`; coverage gate `fail_under = 90`). Releases: [releasing.md](releasing.md). Code quality scans:
 [sonarqube.md](sonarqube.md).

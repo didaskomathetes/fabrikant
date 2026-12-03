@@ -6,6 +6,29 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `pr_review` `comment_only: true` posts every verdict as a COMMENT review that names the verdict, so a loop can
+  review without approving or blocking a PR (the decision stays with a person). A COMMENT review on one's own PR
+  now names the verdict too.
+- Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
+  start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
+  agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
+- pr_review: a review session that exits non-zero but delivered prose (no error event, e.g. a local model that
+  ends with review text) is no longer treated as a backend error: it goes through the bounded verdict retry and,
+  if it still yields no verdict, is reported as "no verdict" with the end of its output and failure class
+  `outcome` instead of `unknown`.
+- `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
+  commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
+  value tables of the chart READMEs are gone.
+- `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
+- `list`: paused/disabled projects and loops are marked (`⏸`, with the resume time of `pause --until`), and `list --json` carries the run state of each project and loop. The trigger poller logs once at server start which loops are paused/disabled and therefore skipped.
+- `pr-status.py`: read-only subcommands `linked-issues <pr>` (title + body of the issues the PR closes,
+  i.e. the acceptance criteria) and `quality-report <pr>` (latest `fabrikant-quality` comment), both
+  capped and untrusted. The `review-pr` template ships them as the default `review_context` entries:
+  they run on the host with the engine's credentials and feed the review prompt, which again checks the
+  linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
+
 ### Fixed
 
 - `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
@@ -13,6 +36,28 @@ All notable changes to fabrikant are documented here. The format follows
   that import a sibling failed at collection.
 - `scripts/sonar-scan.sh` runs on macOS: possibly empty arrays no longer fail under bash 3.2 with `set -u`, and
   the coverage-age check uses the platform's `stat` flags.
+- Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
+  `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
+  again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
+  text is stripped of the old form too.
+- `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
+  `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+- `scripts/gh-upsert-comment.sh` no longer fails with a jq parse error under a GitHub App token: the 403 body
+  `gh api user` prints was taken as the login. It now falls back to matching any bot comment with the marker.
+- A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
+  amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
+  `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
+- The agent step restarts a session (`retries`, default 2) that failed only because the model ended with prose
+  (`prose_failure`) or because of a text-classified transient error such as a truncated stream
+  (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
+  the `changes` step on a summary sentence or a stream hiccup.
+- The failure text of a failed agent session is cut once, at the end: the step previously took the
+  first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
+  mid-word. A cut text now starts at a word boundary and begins with an ellipsis.
+- Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
+  `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
+  logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
+  (e.g. `{issue_body}`) now logs a warning naming it (#257).
 
 ### Deprecated
 
@@ -21,6 +66,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
+  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
+  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
+  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
+  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
+  has no read-only default (no documented read-only tool list).
 - `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
   agent's text — an injected reviewer can no longer plant a verdict marker.
 - `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
@@ -41,6 +92,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
+  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
+  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
 - [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
   keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
@@ -82,11 +137,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
 - **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
   review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
   must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
-  without `{target}` is a configuration error. Known gap: the review no longer reads the linked issue's acceptance
-  criteria or the `fabrikant-quality` report, because the agent holds no token to load them.
+  without `{target}` is a configuration error.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -105,6 +161,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
+  `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
+- A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
+  (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
   head SHA is refused if the source branch moved on.
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;

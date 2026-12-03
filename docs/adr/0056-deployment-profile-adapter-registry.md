@@ -2,12 +2,12 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13)
-**Affects:** ADR 0034 (SQLite/Postgres storage), follow-up issues #19, #28
+**Status:** Accepted (2026-11-13); references fixed 2026-12-02
+**Affects:** ADR 0034 (SQLite/Postgres storage), follow-up issues (Postgres registry/queue; cloud profile, epic #114)
 
 ## Context
 
-Several planned issues (#19 Postgres registry/queue, #28 cloud profile) distinguish
+Several planned issues (a Postgres registry/queue, the cloud profile in epic #114) distinguish
 `homelab` and `cloud`. Without a central mechanism this ends up as `if profile == …` or a
 feature flag in the business logic.
 

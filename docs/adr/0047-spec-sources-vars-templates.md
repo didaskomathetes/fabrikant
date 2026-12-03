@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-26, merge #329; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with open PR #332, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout)
+**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout); references fixed 2026-12-02
 **Origin:** issue "Specs and prompts outside the Fabrikant repo" (portability). Related: data directory decision (no. 0016, not yet merged;
 `FABRIKANT_DATA` is introduced here minimally as `config.DATA_DIR`), ADR 0001 (dogfooding).
 
@@ -32,7 +32,7 @@ fork or a second instance had to commit specs or search and replace.
 3. **`vars:`** (top-level mapping): `{name}` is replaced in all strings of the spec at load time. If a
    string consists only of `{name}`, the type is preserved (list, number). Only keys from `vars` are replaced;
    all other `{x}` remain runtime variables. Names of the runtime variables (`project`, `root`,
-   `issue_number`, …) are forbidden as `vars` keys. `connection:` references (#156) are follow-up work.
+   `issue_number`, …) are forbidden as `vars` keys. `connection:` references are follow-up work.
 4. **Loop templates:** `templates/<name>.loop.yaml` (search: `<spec-folder>/templates`, `FABRIKANT_DATA/templates`,
    `FABRIKANT_HOME/templates`) with `params:` (defaults; `null` = required) and `loop:`. A project includes one via
    `use: <name>` and `with: {…}`. Precedence of the parameters: `with` > spec `vars` > template default. Further
