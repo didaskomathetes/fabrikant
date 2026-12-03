@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import httpsafe, netretry
+from ..failures import is_auth_rejection
 from .base import (
     GITHUB_HOST,
     Comment,
@@ -44,6 +45,7 @@ from .base import (
     HostingConfigError,
     HostingError,
     HostingNotSupported,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
@@ -340,7 +342,10 @@ class GitLabProvider(Provider):
                 with httpsafe.urlopen(req, timeout=60) as r:
                     body = r.read()
                     break
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as e:
+                if is_auth_rejection(e.code, e.headers):
+                    detail = e.read().decode(errors="replace")[:300]  # diagnostics on the port error
+                    raise HostingRefused(int(e.code), str(e), detail) from e
                 raise
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
                 if attempt == len(waits) or not netretry.may_replay(method, e):

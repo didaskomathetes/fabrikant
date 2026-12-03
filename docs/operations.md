@@ -52,7 +52,8 @@ GitHub App token refresh units (`deploy/gh-token-refresh*.{service,timer}`): see
 ## Kubernetes
 
 The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/README.md). Runs then execute inside
-the server pod, without the Docker sandbox.
+the server pod, without the Docker sandbox; with the chart's Kubernetes sandbox runtime, agents and `sandboxed: true`
+shell steps run in isolated pods ([backends](backends.md#security-layers-for-agent-processes)).
 
 The step namespace and workers have no server state database, so connections created in the web UI (ADR 0052) do not
 reach them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`,

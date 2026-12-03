@@ -15,17 +15,20 @@ for reviews.
 from __future__ import annotations
 
 import base64
+import contextlib
 import re
 import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, NoReturn
 
 from .. import gitops
+from ..failures import is_auth_rejection
 from .base import (
     Comment,
     CompareResult,
     FileChange,
     HostingConfigError,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
@@ -37,6 +40,19 @@ from .registry import register_provider
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
 _GITHUB_URL = re.compile(r"^(?:https?://|git@)(?:[^@/]+@)?(?P<host>github\.com)[:/](?P<path>.+?)(?:\.git)?/?$")
+
+
+def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
+    """Translate a rejected credential into the port error; other HTTP errors pass through.
+
+    A rate-limited 403 is not a rejected credential and keeps its HTTP error, so the retry
+    classification still treats it as transient. The host's diagnostic body travels on the
+    port error (``detail``): core callers never read the raw response."""
+    if is_auth_rejection(error.code, error.headers):
+        with contextlib.suppress(Exception):  # body read is best-effort
+            detail = error.read().decode(errors="replace")[:300]
+        raise HostingRefused(int(error.code), str(error), detail) from error
+    raise error
 
 
 def _label_names(raw: dict) -> list[str]:
@@ -163,7 +179,10 @@ class GitHubProvider(Provider):
     def _api(self, method: str, path: str, payload: dict | None = None) -> Any:
         # 4-arg call (no ``accept``): the diff endpoint uses ``accept`` and goes through
         # ``gitops._gh_diff`` directly, so the common path keeps the historical signature.
-        return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        try:
+            return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
@@ -264,7 +283,10 @@ class GitHubProvider(Provider):
         return _parse_list(items, _file_from)
 
     def pr_diff(self, ref, number):
-        return gitops._gh_diff(ref, number, self._token())
+        try:
+            return gitops._gh_diff(ref, number, self._token())
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
     def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
         payload: dict[str, Any] = {"event": event, "body": body}
@@ -298,7 +320,10 @@ class GitHubProvider(Provider):
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
-        items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        try:
+            items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
         return [_issue_from(it) for it in (items or [])]
 
     def add_issue_dependency(self, ref, number, *, blocker_id):

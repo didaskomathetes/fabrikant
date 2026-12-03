@@ -85,12 +85,23 @@ FABRIKANT_HOME = default_home(os.environ)
 NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 
 
+# Rotating credential keys that must NOT be copied into os.environ at import time. They are
+# read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
+# startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
+# Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
+_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+
+
 def _load_env_file(p: Path):
     """fabrikant.env: KEY=VALUE lines (os.environ wins).
 
     Explicitly UTF-8: loading runs on every `import fabrikant` — under
     `LC_ALL=C` (container, systemd) the default encoding would be ASCII and
     non-ASCII bytes in the file would crash the import.
+
+    Rotating token keys (:data:`_ROTATING_TOKEN_KEYS`) are skipped: they are resolved from the
+    token file on every use, so caching them here at startup would freeze a 1h installation
+    token and shadow the file that an external refresh keeps updating (Issue #312).
     """
     if os.environ.get(NO_ENV_FILE_VAR) or not p.is_file():
         return
@@ -99,7 +110,10 @@ def _load_env_file(p: Path):
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        k = k.strip()
+        if k in _ROTATING_TOKEN_KEYS:
+            continue
+        os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
 # Load before all env-dependent constants: e.g. FABRIKANT_DATA also takes effect from fabrikant.env.
@@ -572,6 +586,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_SANDBOX_PIDS_LIMIT", _X, "Process limit per container", "`512`"),
     EnvVar(
         "FABRIKANT_SANDBOX_WORK_SIZE", _X, "Size of the working clone's tmpfs, counted against the memory limit", "`2g`"
+    ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_TMP_SIZE",
+        _X,
+        "Size of the container's /tmp volume (test runners write temp files there)",
+        "`1g`",
     ),
     EnvVar("FABRIKANT_SANDBOX_USER", _X, "`uid:gid` inside the container", "the host user; `10001:10001` as root"),
     EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),

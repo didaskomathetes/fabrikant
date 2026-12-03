@@ -2,9 +2,9 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review in PR #291 and PR #295);
-amendment 2026-10-26 (draft, PR #362): capping of `retry_after` concretely via `max_wait` (ADR 0036); references fixed 2026-11-26
-**Implementation:** #289
+**Status:** Accepted (2026-10-23; draft 2026-10-21, revised 2026-10-22 after review);
+amendment 2026-10-26 (draft): capping of `retry_after` concretely via `max_wait` (ADR 0036); references fixed 2026-11-26 and 2026-12-02
+**Implementation:** shipped (`src/fabrikant/failures.py`)
 **Amends:** ADR 0012 (transient backend errors in the agent step), ADR 0025 (alert dedup),
 ADR 0034 (typed run model).
 **Basis for:** ADR 0036 (run retry).

@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13, merge #324; proposed 2026-10-23).
+**Status:** Accepted (2026-11-13; proposed 2026-10-23); references fixed 2026-12-02.
 **Amends:** ADR 0001 (cron + agent + state), ADR 0027 (`on_webhook`).
 
 ## Context

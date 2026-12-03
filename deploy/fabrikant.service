@@ -17,10 +17,10 @@
 # ExecStartPre records the started commit (state/serve-commit), which
 # scripts/fabrikant-autoupdate.py uses to detect whether a restart is due.
 #
-# All secrets come from fabrikant/fabrikant.env (loaded by config.py) —
+# All secrets come from fabrikant.env in FABRIKANT_HOME (loaded by config.py) —
 # no shell env variables needed.
 #
-# Path: FABRIKANT_HOME (= the fabrikant/ directory of the checkout) comes from
+# Path: FABRIKANT_HOME (= the root of the checkout) comes from
 # ~/.config/fabrikant/deploy.env — see docs/operations.md, "Local operation".
 
 [Unit]

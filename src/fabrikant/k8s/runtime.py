@@ -83,6 +83,7 @@ class KubernetesRuntime:
             memory=cfg.memory,
             cpus=cfg.cpus,
             work_size=cfg.work_size,
+            tmp_size=cfg.tmp_size,
             user=cfg.user,
         )
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]

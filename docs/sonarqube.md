@@ -93,7 +93,7 @@ comment. Logs go to stderr.
 ## Orphaned legacy PR projects (ADR 0053)
 
 The daily main scan also cleans up orphaned legacy PR projects (`scripts/sonar-pr-cleanup.py`): before native PR
-analysis (#524), a separate project `<org>:fabrikant:pr-<n>` was created per PR. All `...:pr-<n>` projects whose
+analysis, a separate project `<org>:fabrikant:pr-<n>` was created per PR. All `...:pr-<n>` projects whose
 PR is no longer open on GitHub are listed and deleted. Fail-safe: undeterminable PR status → the project stays; a
 cleanup failure is only a warning and doesn't change the scan's exit code.
 `scripts/sonar-pr-cleanup.py --dry-run` shows what would be deleted.

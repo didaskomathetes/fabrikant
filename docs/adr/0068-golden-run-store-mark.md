@@ -1,7 +1,7 @@
 # ADR 0068: Golden Runs — Run-Store Mark + `eval --golden`
 
-**Status:** Accepted (2026-11-24)
-**Relates to:** ADR 0065 (Golden Runs, `fabrikant eval`), ADR 0034 (run store, JSON + SQL), `docs/roadmap.md` First win 2 (#130)
+**Status:** Accepted (2026-11-24); references fixed 2026-12-02
+**Relates to:** ADR 0065 (Golden Runs, `fabrikant eval`), ADR 0034 (run store, JSON + SQL), `docs/roadmap.md` First win 2
 
 ## Context
 
@@ -11,7 +11,7 @@ you usually only know *which run* was the known-good one — "the run we signed
 off last week" — and want to run the eval against it, not reconstruct
 project/loop/name.
 
-The gap (#130, gaps 1+2): the run store (ADR 0034) does not know whether a run
+The gap (ADR 0065, gaps 1+2): the run store (ADR 0034) does not know whether a run
 is marked as a golden baseline. The mark lives only in the sidecar file
 `projects/<project>.golden.json` (`baseline_run`), which sits next to the spec
 and has nothing to do with the run record itself.

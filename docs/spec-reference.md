@@ -124,7 +124,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `key` | string | optional | state: state key (required). |
 | `value` | None | optional | state: value to set/add (any JSON type). |
 | `file` | string | optional | state: state file path (default: project state dir). |
-| `checks` | list of → `step` | optional | verify: check-list of steps that must all pass (issue #117). |
+| `checks` | list of → `step` | optional | verify: check-list of steps that must all pass. |
 | `target` | string | optional | review: review target (default: the worktree diff). |
 | `max_rounds` | → `numeric` | optional | pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039). |
 | `max_findings` | → `numeric` | optional | pr_review: max findings per round (integer >= 1, ADR 0039). |
@@ -134,7 +134,9 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_timeout` | → `numeric` | optional | pr_review: fix agent timeout in seconds (integer >= 1). |
 | `fix_check_timeout` | → `numeric` | optional | pr_review: fix check timeout in seconds (integer >= 1). |
 | `fix_checks` | list of string | optional | pr_review: shell commands that must pass after a fix round. |
+| `allowed_mentions` | list of string | optional | pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered. |
 | `fix_checks_sandboxed` | boolean | optional | pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host. |
+| `comment_only` | boolean | optional | pr_review: post every verdict as a COMMENT review instead of APPROVE / REQUEST_CHANGES (the loop never approves or blocks a PR). |
 | `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
@@ -186,7 +188,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `states` | list of `open` \| `closed` | optional | on_pr: PR states to react to (default: open). |
 | `secret_env` | string | optional | on_webhook/on_alert: name of the environment variable holding the shared HMAC secret (required). |
 | `map` | object | optional | on_webhook: variable -> JSON path in the payload. |
-| `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, issue #60). |
+| `replay_protection` | boolean | optional | on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058). |
 | `source` | `sentry` \| `cloudwatch` | optional | on_alert: alert source (required). |
 | `token_env` | string | optional | on_slack: name of the environment variable holding the bot token (required; the token itself never goes into the spec). |
 | `channels` | list of string | optional | on_slack: non-empty whitelist of channel IDs like C0123ABC (required). |

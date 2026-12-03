@@ -10,7 +10,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   triggers (cron, file, issue and PR polls) wait
 - **on_file** — fires when a file in the glob (relative to `root`) changes and has been stable for `debounce`
   seconds
-- **on_issue** — polls GitHub (`repo` from spec or trigger, optional `labels`), starts the loop for every new
+- **on_issue** — polls the code host, GitHub or GitLab (`repo` from spec or trigger, optional `labels`), starts the loop for every new
   issue. With `reconcile: true` (ADR 0014) it instead fires for every open issue for which the loop has never
   had a run — survives restarts; max. `max_per_poll` (default 2) runs per poll, oldest first. Optional
   `priority_labels` (ADR 0021, e.g. `[p0, p1, p2, p3]`): issues with a higher priority label first, unlabeled
@@ -19,7 +19,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   (`duplicate`/`not_planned` keep blocking). GitHub only: GitLab has no issue dependencies, so there the poll
   fails and starts nothing. `exclude_labels` (also on **on_pr**, ADR 0059, e.g.
   `[needs human]`): items with one of these labels do not start; once the label is removed they fire again
-- **on_pr** — polls GitHub PRs (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
+- **on_pr** — polls GitHub pull requests or GitLab merge requests (`repo` from spec or trigger, optional `labels` (AND semantics), `poll` in
   seconds, `states: [open|closed]` (default `[open]`)), starts the loop for new/updated PRs (updated_at change)
   and on state changes (e.g. open→closed if `closed` is in `states`; `closed` includes merged pull requests, on GitLab too). Dedup: a PR fires only on change — polling
   the same PR again doesn't trigger a second run. Variables: `{pr_number}`, `{pr_title}`, `{pr_head_ref}`,
@@ -42,9 +42,14 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   outsiders. `forks: true` includes them; use it only for loops whose agents hold no credentials. A pull
   request whose origin the host does not report counts as a fork. Retries follow the same rule: a retry of a
   run on a fork's pull request starts nothing unless the trigger sets `forks: true`.
+- **Polling failures** — when an `on_issue` or `on_pr` poll is rejected with HTTP 401/403 (expired/invalid
+  token; a rate-limited 403 is transient and does not degrade), the scheduler logs the trigger, repo and
+  status, and marks the project degraded in
+  `fabrikant list` and the web UI. The project stays degraded until a poll succeeds again. With `notify`
+  configured, one alert is sent per outage (not per poll). Persisted state: `state/trigger-health.json` (ADR 0077).
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
-  header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Replay protection via
-  `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
+  header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Opt-in replay protection
+  (`replay_protection: true`) via `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
   `400`, missing field `422`). CORS only for `FABRIKANT_WEBHOOK_ORIGIN` (tunnel origin, never `*`); over this
   host only the webhook route is reachable.
   ```yaml
@@ -78,7 +83,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
 
 | Trigger | Source | Mechanism | Auth |
 |---|---|---|---|
-| `on_issue` | GitHub issues | polling | GitHub token |
+| `on_issue` | GitHub/GitLab issues | polling | GitHub/GitLab token |
 | `on_webhook` | HTTP sender | push | HMAC-SHA256 |
 | `on_alert` | Sentry / CloudWatch | push | HMAC-SHA256 |
 | `on_slack` | Slack channels/DMs | polling | bot token (env) |
@@ -127,8 +132,8 @@ Chat: `pause|resume|disable <project> [loop]`; UI: buttons per project/loop; API
 
 ## Incident round trip
 
-Alert → triage → hotfix → verify → PR (ADR 0045). Further intake sources are tracked as issues (#33 `on_slack`
-shipped as ADR 0040; #34 `on_datadog` is not implemented); the ACP backend status is in ADR 0044 (watching).
+Alert → triage → hotfix → verify → PR (ADR 0045). Further intake sources: `on_slack` shipped as ADR 0040;
+`on_datadog` is not implemented (Datadog as an `on_alert` source: #266). The ACP backend status is in ADR 0044 (watching).
 
 ```yaml
 loops:
@@ -173,7 +178,7 @@ After every run whose status is in `events`:
   `config.py`: `ALERT_OPEN_ISSUES_PAGE` (max. 100), `ALERT_LOOKUP_MAX_PAGES`, `ALERT_FP_LEN`,
   `ALERT_REASON_CAP` (details: ADR 0025)
 - **log_tail policy:** known secrets (env/token files) are already masked in the log; in addition
-  `secrets.redact_text` redacts bearer/API/AWS keys, private key blocks and `key=`/`token=` assignments to
+  fabrikant redacts bearer/API/AWS keys, private key blocks and `key=`/`token=` assignments to
   `[REDACTED]` (switch `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
   warning). Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
 

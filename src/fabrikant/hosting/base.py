@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+from ..failures import FailureKind
 
 # --------------------------------------------------------------------------- errors
 
@@ -34,6 +35,24 @@ class HostingError(Exception):
 
 class HostingConfigError(HostingError, ValueError):
     """The repo/provider configuration is unknown or unsupported (e.g. an unparseable repo ref)."""
+
+
+class HostingRefused(HostingError):
+    """The host refused the request because it rejected the credentials (HTTP 401/403).
+
+    ADR 0076's "refused" port error (naming aligned; the error set's final shape is
+    settled in stage 2 before it is exported in ``fabrikant.sdk``). The adapters
+    translate the host's answer into this error, so callers classify an
+    authentication/authorization failure without reading an HTTP status or a host
+    payload. ``status`` and ``detail`` are for diagnostics only; callers use the type.
+    """
+
+    failure_kind = FailureKind.ENVIRONMENT  # the error carries its class (no hosting import in failures)
+
+    def __init__(self, status: int, message: str = "", detail: str = "") -> None:
+        super().__init__(message or f"credentials rejected (HTTP {status})")
+        self.status = status
+        self.detail = detail or message
 
 
 class HostingNotSupported(HostingError, NotImplementedError):
