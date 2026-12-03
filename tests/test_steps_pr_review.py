@@ -1143,10 +1143,16 @@ def test_neutralise_mentions_breaks_mentions_keeps_allowed():
 
 
 def test_sanitize_agent_text_defuses_images_and_keeps_links():
-    """`![alt](url)` renders an image — the `!` is removed so it stays a plain link."""
-    out = pr_review._sanitize_agent_text("see ![tracking](https://x.test/p.png) and [a](https://x.test)", frozenset())
+    """Every image form renders an image: the markdown `!` is removed (reference-style too),
+    a raw HTML `<img>` becomes code; plain links stay links."""
+    text = (
+        "see ![tracking](https://x.test/p.png), ![ref][id] and <img src='https://x.test/i.png'> and [a](https://x.test)"
+    )
+    out = pr_review._sanitize_agent_text(text, frozenset())
     assert "![tracking](https://x.test/p.png)" not in out
-    assert "[tracking](https://x.test/p.png)" in out and "[a](https://x.test)" in out
+    assert "[tracking](https://x.test/p.png)" in out and "[ref][id]" in out
+    assert "and `<img src='https://x.test/i.png'>`" in out  # backticks: rendered as code, not as an image
+    assert "[a](https://x.test)" in out
     # markers are still stripped by the same rule
     assert "fabrikant-review" not in pr_review._sanitize_agent_text(FORGED_MARKER, frozenset())
 
@@ -1163,16 +1169,23 @@ def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_pat
                     "text": "ping @someone, see ![img](https://x.test/i.png)",
                     "path": "f.py",
                     "line": 2,
-                }
+                },
+                {
+                    "severity": "low",
+                    "text": "overflow pings @team/lead and shows ![px](https://x.test/p.png)",
+                    "path": "f.py",
+                    "line": 99,  # outside the diff → moves into the summary
+                },
             ],
             "summary": "cc @someone and @org/team, see ![img](https://x.test/i.png)",
         }
     )
     payload = _run_with_verdict(monkeypatch, tmp_path, verdict)
     zwsp = pr_review._ZWSP
-    assert f"@{zwsp}someone" in payload["body"]
+    assert f"@{zwsp}someone" in payload["body"] and f"@{zwsp}team" in payload["body"]
     assert f"@{zwsp}org" in payload["body"]
     assert "![img]" not in payload["body"] and "[img](https://x.test/i.png)" in payload["body"]
+    assert "![px]" not in payload["body"] and "[px](https://x.test/p.png)" in payload["body"]  # finding overflow
     inline = payload["comments"][0]["body"]
     assert f"@{zwsp}someone" in inline and "![img]" not in inline
 

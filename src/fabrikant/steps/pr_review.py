@@ -276,7 +276,7 @@ def _strip_markers(text: str) -> str:
 # addresses (`name@host`) intact.
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
 _ZWSP = "\u200b"  # zero-width space: breaks the mention, the text stays readable
-_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<url>[^)]*)\)")
+_HTML_IMAGE_RE = re.compile(r"<\s*img\b[^>]*>", re.IGNORECASE)  # raw HTML renders like `![…](…)`
 
 
 def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
@@ -294,9 +294,11 @@ def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
 
 
 def _defuse_images(text: str) -> str:
-    """`![alt](url)` renders an image in the posted review; without the ``!`` it stays a plain
-    link — a review must not render images (tracking pixels) under the reviewer identity."""
-    return _IMAGE_RE.sub(r"[\g<alt>](\g<url>)", text)
+    """Images render (tracking pixels) under the reviewer identity; defuse every form: a markdown
+    image (``![alt](url)``, reference-style too) loses its ``!`` and stays a plain link, a raw
+    HTML ``<img>`` is shown as code instead of being rendered."""
+    text = text.replace("![", "[")
+    return _HTML_IMAGE_RE.sub(lambda m: f"`{m.group(0)}`", text)
 
 
 def _sanitize_agent_text(text: str, allowed_mentions: frozenset[str]) -> str:
