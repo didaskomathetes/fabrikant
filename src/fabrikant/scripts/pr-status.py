@@ -128,6 +128,18 @@ from pathlib import Path
 REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
 REPLY_MARKER_RE = re.compile(r"<!-- fabrikant-reply(?: re=([\w,-]+))? -->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
+
+
+def _strip_markers(text: str) -> str:
+    """Remove every fabrikant marker from agent-controlled text (marker forgery): the only
+    marker in a posted comment is the host's own. Repeated until nothing changes, because removing
+    a marker nested inside another can leave a valid one behind."""
+    while (stripped := _ANY_FABRIKANT_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
 VERDICT_APPROVED = "approved"
 PAGE_SIZE = 100
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -503,7 +515,7 @@ def with_verdict_marker(payload: dict, sha: str) -> dict:
     if not _SHA_RE.fullmatch(sha or ""):
         raise ValueError("Review ohne Marker und ohne --sha: reviewter Commit unbekannt")
     marker = f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
-    return {**payload, "body": f"{_ANY_FABRIKANT_MARKER_RE.sub('', body).rstrip()}\n{marker}"}
+    return {**payload, "body": f"{_strip_markers(body).rstrip()}\n{marker}"}
 
 
 def _insert_before_marker(body: str, section: str) -> str:
@@ -829,7 +841,7 @@ class IssueRef:
             raise ValueError(f"{where}: relation {relation!r} nicht erlaubt ({sorted(REF_RELATIONS)})")
         if not isinstance(why, str) or len(why) > MAX_REF_WHY:
             raise ValueError(f"{where}: why muss Text mit höchstens {MAX_REF_WHY} Zeichen sein")
-        return cls(issue, relation, _ANY_FABRIKANT_MARKER_RE.sub("", why).strip())
+        return cls(issue, relation, _strip_markers(why).strip())
 
     @classmethod
     def parse_all(cls, raw: object, where: str) -> tuple[IssueRef, ...]:
@@ -869,7 +881,7 @@ class FollowUp:
             raise ValueError(f"{where}: follow_up.title fehlt oder ist länger als {MAX_FOLLOWUP_TITLE} Zeichen")
         if not isinstance(body, str) or not body.strip() or len(body) > MAX_FOLLOWUP_BODY:
             raise ValueError(f"{where}: follow_up.body fehlt oder ist länger als {MAX_FOLLOWUP_BODY} Zeichen")
-        clean = _ANY_FABRIKANT_MARKER_RE.sub("", body)
+        clean = _strip_markers(body)
         return cls(" ".join(title.split()), FOLLOWUP_MARKER_RE.sub("", clean).strip())
 
 
@@ -928,7 +940,7 @@ class RefContext:
 
 def _safe_title(title: str) -> str:
     """Issue title (untrusted) for a comment: single line, truncated, without markers/mentions/autolinks."""
-    t = " ".join(_ANY_FABRIKANT_MARKER_RE.sub("", title).split())[:MAX_TITLE_IN_REF]
+    t = " ".join(_strip_markers(title).split())[:MAX_TITLE_IN_REF]
     return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("@", "@​"))
 
 
@@ -1040,7 +1052,6 @@ DEFAULT_MAX_REPLY_COMMENTS = 5
 DEFAULT_MAX_FIX_ROUNDS = 3
 COMMIT_PLACEHOLDER = "{commit}"
 MAX_REPLY_CHARS = 6000
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
 _COMMENT_FIELDS = ("key", "kind", "id", "author", "created", "body", "url", "path", "line", "in_reply_to")
 
 
@@ -1182,7 +1193,7 @@ class ReplyDraft:
         escalate = raw.get("escalate") or ""
         if escalate not in ("", *BUILDER_ESCALATION_KINDS):
             raise ValueError(f"Entwurf für {keys}: escalate {escalate!r} nicht erlaubt ({BUILDER_ESCALATION_KINDS})")
-        body = _ANY_FABRIKANT_MARKER_RE.sub("", body).strip()
+        body = _strip_markers(body).strip()
         where = f"Entwurf für {keys}"
         raw_refs = raw.get("refs")
         refs = IssueRef.parse_all(raw_refs, where)
