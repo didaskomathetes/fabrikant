@@ -122,6 +122,48 @@ def test_config_errors(conn, conn_value, ref, error):
         OpenCodeConfig.from_connection(ref)
 
 
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker pod has no server state DB: a UI-defined LLM connection is unknown there.
+    The error must name the cause instead of only suggesting <connection>/<model>."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    message = str(exc.value)
+    assert "state database" in message and "worker" in message
+    assert "FABRIKANT_LLM_PROVIDERS" in message and "FABRIKANT_LLM_<NAME>_URL" in message
+    assert "FABRIKANT_LLM_<NAME>_MODEL" in message and "<env-provider>/<model>" in message
+
+
+def test_unknown_connection_without_a_reachable_state_db_explains_the_cause(monkeypatch):
+    """Also when the state DB cannot even be opened, the lookup reports an unknown connection
+    with the worker hint instead of a database traceback."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
+def test_complete_env_provider_resolves_without_a_state_db(monkeypatch):
+    """A worker's unreadable state DB must not hide a complete env provider (Issue #238):
+    with URL and MODEL set, the provider is registered and its model reference resolves."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "llama")
+    monkeypatch.setenv("FABRIKANT_LLM_LLAMA_URL", ENDPOINT)
+    monkeypatch.setenv("FABRIKANT_LLM_LLAMA_MODEL", "qwen")
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "llm.example")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    cfg = OpenCodeConfig.from_connection("llama/qwen-big")
+    assert (cfg.provider, cfg.model, cfg.base_url) == ("llama", "qwen-big", "https://llm.example/v1")
+
+
 def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     """Endpoint-Host ohne Egress-Allowlist-Eintrag → fail-closed mit Hinweis (ADR 0051)."""
     monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # nur Basis-Allowlist (github.com, …)

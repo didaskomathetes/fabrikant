@@ -55,6 +55,13 @@ The server can run on Kubernetes with the [Helm chart](../deploy/helm/fabrikant/
 the server pod, without the Docker sandbox; with the chart's Kubernetes sandbox runtime, agents and `sandboxed: true`
 shell steps run in isolated pods ([backends](backends.md#security-layers-for-agent-processes)).
 
+The step namespace and workers have no server state database, so connections created in the web UI (ADR 0052) do not
+reach them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`,
+`FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it with `provider: <env-provider>` (optionally `model: <model>`);
+a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other agent steps can use `FABRIKANT_AGENT_*`
+(`connection: env`). Stage 3 will resolve connections in the run orchestrator, which has the database, and hand only
+the values a step needs to the execution explicitly; execution pods still get no database access (ADR 0075).
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development

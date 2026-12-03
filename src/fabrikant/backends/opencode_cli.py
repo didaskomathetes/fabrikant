@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .. import connections, egress
+from ..i18n import t as _t
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
 from .opencode import opencode_tokens, tool_calls_from_parts
@@ -103,10 +104,11 @@ class OpenCodeConfig:
         """`<connection>/<model>` → config. If the model is missing, the connection's model applies.
         Raises :class:`connections.InvalidConnection` for an unknown/unsuitable connection."""
         name, _, model = model_ref.strip().partition("/")
-        conn = connections.get_connection(name, connections.ConnectionKind.LLM)
+        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
         if conn is None:
             raise connections.InvalidConnection(
-                f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>"
+                f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>. "
+                f"{_t('connections.llm_connection_not_visible')}"
             )
         if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
             raise connections.InvalidConnection(
