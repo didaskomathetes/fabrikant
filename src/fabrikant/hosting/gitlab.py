@@ -42,10 +42,10 @@ from .base import (
     Commit,
     CompareResult,
     FileChange,
-    HostingAuthError,
     HostingConfigError,
     HostingError,
     HostingNotSupported,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
@@ -344,7 +344,8 @@ class GitLabProvider(Provider):
                     break
             except urllib.error.HTTPError as e:
                 if is_auth_rejection(e.code, e.headers):
-                    raise HostingAuthError(int(e.code), str(e)) from e
+                    detail = e.read().decode(errors="replace")[:300]  # diagnostics on the port error
+                    raise HostingRefused(int(e.code), str(e), detail) from e
                 raise
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
                 if attempt == len(waits) or not netretry.may_replay(method, e):

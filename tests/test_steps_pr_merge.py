@@ -6,7 +6,7 @@ import pytest
 from helpers import http_error
 
 from fabrikant import gitops
-from fabrikant.hosting.base import HostingAuthError
+from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
 
@@ -104,7 +104,7 @@ def test_merge_auth_error_from_adapter_is_environment(monkeypatch, code):
     """ADR 0076: the adapter translates a rejected credential (401/403) into the port
     error. The step classifies it as ``environment`` without reading an HTTP status itself
     (regression: the normalized error used to escape the step's HTTPError handler)."""
-    _patch(monkeypatch, exc=HostingAuthError(code, f"credentials rejected (HTTP {code})"))
+    _patch(monkeypatch, exc=HostingRefused(code, f"credentials rejected (HTTP {code})"))
     res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
     assert res["ok"] is False and res["failure_kind"] == "environment"
     assert f"HTTP {code}" in res["summary"]
@@ -216,7 +216,7 @@ def test_update_branch_auth_error_from_adapter_is_environment(monkeypatch, code)
     """ADR 0076 edge case: update-branch sees the adapter-normalized credential
     rejection; the step returns ``environment`` (the old 401/403 classification)."""
     _patch_update(
-        monkeypatch, pr_seq=[_pr(OLD)], update_exc=HostingAuthError(code, f"credentials rejected (HTTP {code})")
+        monkeypatch, pr_seq=[_pr(OLD)], update_exc=HostingRefused(code, f"credentials rejected (HTTP {code})")
     )
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and res["failure_kind"] == "environment"

@@ -6,7 +6,7 @@ import os
 import pytest
 
 import fabrikant
-from fabrikant import gitops, retry_chains
+from fabrikant import gitops, retry_chains, trigger_health
 
 
 # ---------------------------------------------------------------- debounce
@@ -243,8 +243,9 @@ def test_on_pr_no_repo_no_fire(monkeypatch):
     assert fired == []
 
 
-def test_on_pr_no_token_no_fire(monkeypatch, capsys):
-    """Kein GitHub-Token → stilles Überspringen (kein API-Call, kein Fire, kein Fehler-Print)."""
+def test_on_pr_no_token_degrades(monkeypatch, capsys):
+    """Kein GitHub-Token → kein API-Call, kein Fire — aber laut: degraded-State statt
+    stiller Skip (#241, ADR 0077)."""
     sched = _FakePrScheduler()
     fired = []
     api_calls = []
@@ -255,17 +256,22 @@ def test_on_pr_no_token_no_fire(monkeypatch, capsys):
     sched._check_pr("p", "l", {"github": "o/r"}, {"repo": "o/r", "poll": 0})
     assert api_calls == []
     assert fired == []
-    assert "fehlgeschlagen" not in capsys.readouterr().out
+    assert trigger_health.is_degraded("p")
+    assert "fehlgeschlagen" in capsys.readouterr().out
 
 
-def test_on_issue_no_token_silent_skip(monkeypatch, capsys):
+def test_on_issue_no_token_degrades(monkeypatch, capsys):
+    """A missing token is as loud as a rejected one (#241): the poll is skipped,
+    the trigger is recorded degraded, and the skip is visible in the log."""
     sched = _FakePrScheduler()
     api_calls = []
     monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": "")
     monkeypatch.setattr(gitops, "_gh_api", lambda m, u, t, payload=None: api_calls.append(1) or [])
     sched._check_issue("p", "l", {"github": "o/r"}, {"repo": "o/r", "poll": 0})
     assert api_calls == []
-    assert "fehlgeschlagen" not in capsys.readouterr().out
+    assert trigger_health.is_degraded("p")
+    assert trigger_health.entries("p")[0].status == 401
+    assert "fehlgeschlagen" in capsys.readouterr().out
 
 
 def test_on_pr_api_error_no_fire(monkeypatch):

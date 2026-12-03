@@ -23,6 +23,7 @@ from .hosting import (
     change_key,
     get_provider,
 )
+from .hosting.base import HostingRefused
 from .i18n import t as _t
 from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
@@ -555,7 +556,7 @@ class Scheduler(threading.Thread):
         The poll interval already throttles this to once per interval. The state
         change and its alert happen only when the outage is new (`record_failure`
         returns ``False`` on every further failed poll)."""
-        status = trigger_health.auth_status(error, allow_raw_http=True)
+        status = trigger_health.auth_status(error)
         if status is None:
             print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
             return
@@ -565,23 +566,30 @@ class Scheduler(threading.Thread):
             print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
             self._notify_outage(spec, name, lname, trigger, repo, status)
 
+    def _credentials_missing(self, name: str, lname: str, trigger: str, repo: str, spec: dict) -> None:
+        """The provider has no credentials: as silent as a rejected token (the dead
+        token-refresh job of #241) — record and alert the same way (ADR 0077)."""
+        self._poll_failed(name, lname, trigger, repo, spec, HostingRefused(401, "credentials missing"))
+
     def _notify_outage(self, spec: dict, name: str, lname: str, trigger: str, repo: str, status: int) -> None:
         """Send one alert per outage through the project's configured notify channels.
 
-        Reuses the run alert path with a synthetic failure record: the trigger
-        outage is an environment failure, not a run, but Slack/webhook/GitHub
-        issue delivery and dedup already live there. Notification errors must
-        never stop polling."""
+        Sends the dedicated ``trigger_degraded`` event (not a synthetic run record:
+        webhook/Slack/GitHub-issue receivers can filter outages out, and no fake run
+        id is fabricated). Notification errors must never stop polling."""
         if not spec.get("notify"):
             return
         record = {
-            "id": f"trigger-{name}-{lname}".replace("/", "-"),
+            "id": "",
             "project": name,
             "loop": lname,
             "status": RunStatus.FAIL.value,
             "trigger": trigger,
             "failure_kind": "environment",
             "error": f"{trigger} poll of {repo} failed: HTTP {status} — credentials rejected",
+            "repo": repo,
+            "http_status": status,
+            "event": "trigger_degraded",
         }
         try:
             sent = _notify(spec, record)
@@ -630,6 +638,7 @@ class Scheduler(threading.Thread):
         try:
             provider = get_provider(repo, spec=spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_issue", repo, spec)
                 return
             if trig.get("reconcile"):
                 max_per_poll = max(1, int(trig.get("max_per_poll", DEFAULT_MAX_PER_POLL)))
@@ -764,6 +773,7 @@ class Scheduler(threading.Thread):
         try:
             provider = get_provider(repo, spec=spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_pr", repo, spec)
                 return
             for state in states:
                 found.extend(_list_pulls(repo, provider, state, required_labels))

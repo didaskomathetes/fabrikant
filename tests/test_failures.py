@@ -33,7 +33,7 @@ from fabrikant.failures import (
     parse_retry_after,
     run_failure,
 )
-from fabrikant.hosting import HostingAuthError
+from fabrikant.hosting import HostingRefused
 from fabrikant.runmodel import FailureKind as K
 
 NOW = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
@@ -168,8 +168,8 @@ def test_github_rate_limited_403_is_transient_with_reset():
     [
         (http_error(503), K.TRANSIENT),
         (http_error(401), K.ENVIRONMENT),
-        (HostingAuthError(401), K.ENVIRONMENT),
-        (HostingAuthError(403), K.ENVIRONMENT),
+        (HostingRefused(401), K.ENVIRONMENT),
+        (HostingRefused(403), K.ENVIRONMENT),
         (urllib.error.URLError("Name or service not known"), K.TRANSIENT),
         (ConnectionResetError(), K.TRANSIENT),
         (TimeoutError(), K.TRANSIENT),

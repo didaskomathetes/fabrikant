@@ -30,7 +30,7 @@ import urllib.error
 from ..context import _substitute
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import HostingNotSupported, Provider, get_provider
-from ..hosting.base import HostingAuthError
+from ..hosting.base import HostingRefused
 from ..i18n import t
 from ..runmodel import FailureKind
 
@@ -129,14 +129,14 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
             note = t("steps.pr_merge.no_update_branch")
         except _UpdateBranchError as e:
             return e.failure
-        except HostingAuthError as e:
+        except HostingRefused as e:
             # the adapter translated a rejected credential into the port error (ADR 0076)
             return failed(f"pr_merge: update-branch failed (HTTP {e.status})", FailureKind.ENVIRONMENT)
         except urllib.error.HTTPError as e:
             return failed(f"pr_merge: update-branch failed (HTTP {e.code})", classify_http(e.code, e.headers))
     try:
         res = provider.merge_pr(repo, pr_number, method=method, sha=sha)
-    except HostingAuthError as e:
+    except HostingRefused as e:
         # the adapter translated a rejected credential into the port error (ADR 0076)
         return failed(
             t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.status, detail=str(e)),

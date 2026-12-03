@@ -121,6 +121,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
+  of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
+  **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should
+  catch `fabrikant.hosting.base.HostingRefused` instead; other HTTP errors are unchanged. The trigger-health
+  alert is the dedicated `trigger_degraded` notify event (deduped per repo), not a synthetic run record —
+  receivers of `run_failed` no longer see outage alerts as runs.
 - Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
   time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
 - **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the

@@ -20,12 +20,20 @@ hand. Re-alerting on every poll would turn a long outage into alert spam.
 - `fabrikant list` (text and `--json`) and `GET /api/projects` expose
   `degraded` plus the outage details; the web UI shows a `degraded` badge.
 - The scheduler logs trigger, repo and status on the failed poll (the poll
-  interval already bounds the frequency). The first failure of an outage sends
-  one alert through the project's configured `notify` channels; further failed
-  polls do not. A later successful poll closes the outage, so a new outage
-  alerts again.
+  interval already bounds the frequency). The alert goes out as the dedicated
+  `trigger_degraded` notify event (not a synthetic run record — receivers can
+  filter outages out, and no fake run id is fabricated). The alert is deduped
+  **per repo**: the credential is the repo's, so three loops on one repo send
+  one alert, not three. A later successful poll closes the outage and clears
+  the repo's alert memory, so a new outage alerts again.
+- Missing credentials (`has_credentials()` false) are treated the same as a
+  rejected token: recorded as a 401 outage and alerted — a missing token must
+  not be quieter than an expired one.
 - Non-auth failures keep their existing generic log line and do not degrade the
   project.
+- Classification consumes only the normalized port error
+  (`HostingRefused`, ADR 0076 "refused"); the scheduler never reads raw HTTP
+  errors. Plugin providers are translated by the compatibility adapter.
 
 ## Consequences
 
@@ -33,3 +41,14 @@ The state survives restarts and is visible to the separate `fabrikant list`
 process. An alert channel failure does not affect polling. A token fixed while
 the trigger has no poll due (long `poll` interval) clears the state only on the
 next successful poll.
+
+Entries that are no longer updated (project or loop renamed or removed during
+an outage) end after a 30-day TTL instead of staying degraded forever.
+
+## Storage note (ADR 0075 / #86)
+
+`state/trigger-health.json` with an in-process lock cannot dedup alerts across
+two server processes on one PostgreSQL database — the acceptance criterion of
+the run-store migration (ADR 0075, #86, stage 2). This state therefore moves
+into the run store under #86, with cross-replica dedup; the file is the
+single-process (and single-replica) form of the same feature.

@@ -15,6 +15,7 @@ for reviews.
 from __future__ import annotations
 
 import base64
+import contextlib
 import re
 import urllib.error
 import urllib.parse
@@ -26,8 +27,8 @@ from .base import (
     Comment,
     CompareResult,
     FileChange,
-    HostingAuthError,
     HostingConfigError,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
@@ -45,9 +46,12 @@ def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
     """Translate a rejected credential into the port error; other HTTP errors pass through.
 
     A rate-limited 403 is not a rejected credential and keeps its HTTP error, so the retry
-    classification still treats it as transient."""
+    classification still treats it as transient. The host's diagnostic body travels on the
+    port error (``detail``): core callers never read the raw response."""
     if is_auth_rejection(error.code, error.headers):
-        raise HostingAuthError(int(error.code), str(error)) from error
+        with contextlib.suppress(Exception):  # body read is best-effort
+            detail = error.read().decode(errors="replace")[:300]
+        raise HostingRefused(int(error.code), str(error), detail) from error
     raise error
 
 
