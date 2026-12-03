@@ -1,6 +1,6 @@
 # ADR 0018: Native `issue` step
 
-**Status:** Accepted (2026-10-20, merge #184; proposed 2026-10-20)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); references fixed 2026-12-02
 **Extends:** ADR 0001 §5 (`gh` CLI as a stopgap until the `issue` step exists).
 
 ## Context

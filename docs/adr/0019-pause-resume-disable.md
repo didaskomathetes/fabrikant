@@ -1,6 +1,6 @@
 # ADR 0019: Pause/resume/disable per project and loop
 
-**Status:** Accepted (2026-10-20, merge #207; proposed 2026-10-20); amendment 2026-10-25 (PR #326): queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee, #237/PR #328
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); amendment 2026-10-25: queued runs that have not started yet are checked again at execution time; changed 2026-10-23: worktree lease instead of single-process guarantee; references fixed 2026-12-02
 
 ## Context
 
@@ -58,7 +58,7 @@ stateDiagram-v2
 - Interfaces: `POST /api/projects/<p>/state` (`{state, loop?, until?}`), CLI
   `fabrikant pause|resume|disable`, chat, UI buttons.
 
-**Amendment (PR #326):** Pause/disable is checked not only when enqueuing
+**Amendment:** Pause/disable is checked not only when enqueuing
 (scheduler or UI/CLI/chat/API), but again at execution time: trigger runs waiting
 in the worker pool queue are discarded if the loop has become
 `paused`/`disabled` in the meantime; waiting manual runs (including resume) are
@@ -83,7 +83,7 @@ worktrees of running runs. **Still open** and not supported: slots
 (`max_parallel`), dedup and priority waiters (`runs.claim_run`) are
 process-local; parallel processes on the same project can exceed the slot limit
 and start the same trigger twice. Cross-process slots/dedup are a follow-up topic
-(#280). Limitation: the PID check only applies on the same host. Details of the
+(issue #86). Limitation: the PID check only applies on the same host. Details of the
 lease implementation are in ADR 0028.
 
 ## Specs without `repo:`
@@ -95,7 +95,7 @@ is fixed for these specs; a higher value in the spec is ignored.
 
 **Known gap:** The problem only exists with a shared file system
 (single-machine/homelab operation). With container-based runs (one sandbox per
-run with its own checkout, cf. #20) it goes away; syncing changes back for
+run with its own checkout, ADR 0054) it goes away; syncing changes back for
 repo-less specs remains open there.
 
 ## Consequences / non-goals
@@ -103,7 +103,7 @@ repo-less specs remains open there.
 - Cron minutes missed during a pause are not caught up; `on_issue` in event mode
   re-initializes on the first poll after resume, `reconcile` triggers work
   through the existing stock.
-- Roles (`operator`, #159) do not exist yet: access = the existing
+- Roles (`operator`, later ADR 0030) do not exist yet: access = the existing
   origin/`FABRIKANT_TOKEN` check (admin fallback). The `actor` in the audit log is
   `api:<client-ip>`, `cli:<user>` or `chat`.
 - A global emergency stop and a circuit breaker (auto-pause after N failures) are

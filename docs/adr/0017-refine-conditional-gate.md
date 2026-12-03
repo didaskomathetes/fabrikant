@@ -1,6 +1,6 @@
 # ADR 0017: Refine loop — human gate only for `needs approval` / `close`
 
-**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26; personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26
 **Deciders:** didaskomathetes
 **Change 2026-10-21:** close as a proposal with the label `close proposed`,
 criteria for `needs approval` (see §"Change 2026-10-21").
@@ -11,7 +11,7 @@ gate). The rest of ADR 0006 (steps, label semantics, close path) still applies.
 
 ADR 0006 put a static `approval: true` on `apply-label`: **every** refine run
 paused, even when the issue was already fully specified and was classified as
-`ready for development` (field finding 2026-10-19, issue #16: an issue with
+`ready for development` (field finding 2026-10-19: an issue with
 complete acceptance criteria still had to be approved).
 
 This contradicts the later line:
@@ -132,7 +132,7 @@ classify prompt (`projects/fabrikant.fabrikant.yaml`) and are pinned by
 
 **Context:** The classify prompt named topics instead of reasons and ended with
 "when in doubt: `needs approval`" — almost every issue touching the engine was
-gated (e.g. #241, #237). A gated close was visible only in the fabrikant UI, not on
+gated. A gated close was visible only in the fabrikant UI, not on
 GitHub.
 
 **Decision:**
