@@ -192,10 +192,27 @@ def classify_http(status: int, headers: Headers | None = None, now: datetime | N
     return Failure(_F.UNKNOWN)
 
 
+def is_auth_rejection(status: int, headers: Headers | None = None) -> bool:
+    """Whether the host rejected the credentials (401/403), as opposed to a rate-limited 403.
+
+    Adapters use this to translate only a real credential rejection into
+    :class:`~fabrikant.hosting.base.HostingAuthError`; a rate-limited 403 stays an HTTP error
+    so the normal retry classification applies.
+    """
+    return status in AUTH_HTTP_STATUSES and classify_http(status, headers).kind is _F.ENVIRONMENT
+
+
 def classify_exception(exc: BaseException) -> Failure:
     """Exception → class, exclusively via the type (and typed fields like the HTTP status)."""
     if isinstance(exc, StepFailure):
         return exc.failure
+    # A hosting adapter's rejected credential is the normalized form of a 401/403
+    # (ADR 0076). Imported lazily: ``fabrikant.hosting`` pulls in the adapters, which
+    # in turn import this module.
+    from .hosting.base import HostingAuthError
+
+    if isinstance(exc, HostingAuthError):
+        return Failure(_F.ENVIRONMENT)
     if isinstance(exc, urllib.error.HTTPError):
         return classify_http(exc.code, exc.headers)
     if isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError)):

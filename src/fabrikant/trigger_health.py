@@ -13,8 +13,8 @@ scheduler from polling.
 
 from __future__ import annotations
 
-import contextlib
 import json
+import logging
 import threading
 import urllib.error
 from dataclasses import asdict, dataclass
@@ -22,10 +22,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import config
+from .failures import AUTH_HTTP_STATUSES, is_auth_rejection
 from .hosting.base import HostingAuthError
 
 _lock = threading.Lock()
-_AUTH_STATUSES = (401, 403)  # fallback for providers that leak the raw HTTP error
+log = logging.getLogger("fabrikant.trigger_health")
 
 
 @dataclass(frozen=True)
@@ -59,8 +60,12 @@ def auth_status(error: BaseException | None, *, allow_raw_http: bool = False) ->
     """
     while error is not None:
         if isinstance(error, HostingAuthError):
-            return error.status
-        if allow_raw_http and isinstance(error, urllib.error.HTTPError) and error.code in _AUTH_STATUSES:
+            return error.status if error.status in AUTH_HTTP_STATUSES else None
+        if (
+            allow_raw_http
+            and isinstance(error, urllib.error.HTTPError)
+            and is_auth_rejection(error.code, error.headers)
+        ):
             return int(error.code)
         error = error.__cause__ or error.__context__
     return None
@@ -82,6 +87,14 @@ def _save(data: dict[str, dict]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)  # atomic: no half-written state after a crash
+
+
+def _persist(data: dict[str, dict]) -> None:
+    """Best-effort write: a broken state file must not stop the scheduler, but stays visible."""
+    try:
+        _save(data)
+    except OSError as e:
+        log.warning("trigger health state could not be written: %s", e)
 
 
 def _key(project: str, loop: str, trigger: str) -> str:
@@ -117,12 +130,10 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
             except (TypeError, ValueError):
                 entry = _entry(project, loop, trigger, repo, status, now)
             data[key] = entry.to_dict()
-            with contextlib.suppress(OSError):
-                _save(data)
+            _persist(data)
             return False
         data[key] = _entry(project, loop, trigger, repo, status, now).to_dict()
-        with contextlib.suppress(OSError):
-            _save(data)
+        _persist(data)
         return True
 
 
@@ -134,8 +145,7 @@ def record_success(project: str, loop: str, trigger: str) -> bool:
         if key not in data:
             return False
         del data[key]
-        with contextlib.suppress(OSError):
-            _save(data)
+        _persist(data)
         return True
 
 

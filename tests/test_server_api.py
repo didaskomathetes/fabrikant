@@ -85,6 +85,20 @@ def test_get_projects(fabrikant_url):
     assert data[0]["loops"][0]["name"] == "t"
 
 
+def test_get_projects_reports_degraded_trigger(fabrikant_url):
+    """A rejected polling credential is visible in the project payload (ADR 0077)."""
+    from fabrikant import trigger_health
+
+    trigger_health.record_failure("uitest", "t", "on_issue", "owner/repo", 401)
+    status, body, _ = _get(f"{fabrikant_url}/api/projects")
+    assert status == 200
+    project = json.loads(body)[0]
+    assert project["degraded"] is True
+    assert project["trigger_health"][0]["trigger"] == "on_issue"
+    assert project["trigger_health"][0]["repo"] == "owner/repo"
+    assert project["trigger_health"][0]["status"] == 401
+
+
 def test_get_projects_includes_pending_approvals(fabrikant_url):
     """Der Projekt-Payload enthält offene Freigaben (kompakt, neueste zuerst)."""
     status, body, _ = _get(f"{fabrikant_url}/api/projects")

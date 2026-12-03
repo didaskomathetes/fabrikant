@@ -51,6 +51,8 @@ def test_auth_status_reads_the_normalized_port_error():
     assert trigger_health.auth_status(_auth_error(401)) == 401
     assert trigger_health.auth_status(_auth_error(403)) == 403
     assert trigger_health.auth_status(ValueError("boom")) is None
+    # Only a rejected credential is an outage; a port error carrying another status is not.
+    assert trigger_health.auth_status(_auth_error(500)) is None
 
 
 def test_auth_status_ignores_raw_http_errors():
@@ -72,6 +74,19 @@ def test_raw_http_401_from_a_provider_degrades(monkeypatch):
 
     assert trigger_health.is_degraded("p")
     assert trigger_health.entries("p")[0].status == 401
+
+
+def test_raw_http_rate_limited_403_does_not_degrade(monkeypatch):
+    """A 403 rate limit is transient, not a rejected credential (GitHub uses 403 for both)."""
+    import urllib.error
+    from email.message import Message
+
+    headers = Message()
+    headers["X-RateLimit-Remaining"] = "0"
+    raw = urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", 403, "rate limited", headers, None)
+    _check(monkeypatch, _FakeProvider(raw))
+
+    assert not trigger_health.is_degraded("p")
 
 
 def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):

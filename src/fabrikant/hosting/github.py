@@ -21,6 +21,7 @@ import urllib.parse
 from typing import Any, NoReturn
 
 from .. import gitops
+from ..failures import is_auth_rejection
 from .base import (
     Comment,
     CompareResult,
@@ -38,12 +39,14 @@ from .registry import register_provider
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
 _GITHUB_URL = re.compile(r"^(?:https?://|git@)(?:[^@/]+@)?(?P<host>github\.com)[:/](?P<path>.+?)(?:\.git)?/?$")
-_AUTH_STATUSES = (401, 403)
 
 
 def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
-    """Translate a rejected credential into the port error; other HTTP errors pass through."""
-    if error.code in _AUTH_STATUSES:
+    """Translate a rejected credential into the port error; other HTTP errors pass through.
+
+    A rate-limited 403 is not a rejected credential and keeps its HTTP error, so the retry
+    classification still treats it as transient."""
+    if is_auth_rejection(error.code, error.headers):
         raise HostingAuthError(int(error.code), str(error)) from error
     raise error
 

@@ -115,9 +115,12 @@ def _list_entries() -> list[dict]:
     (``trigger_health.py``); a rejected token is visible here even when the
     scheduler log is not being watched."""
     entries = []
+    degraded_by_project: dict[str, list[trigger_health.DegradedTrigger]] = {}
+    for outage in trigger_health.entries():  # one read, not one per project
+        degraded_by_project.setdefault(outage.project, []).append(outage)
     for name, spec in load_projects().items():
         repo = spec.get("repo") or {}
-        degraded = trigger_health.entries(name)
+        degraded = degraded_by_project.get(name, [])
         entries.append(
             {
                 "name": name,

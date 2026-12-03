@@ -32,6 +32,9 @@ All notable changes to fabrikant are documented here. The format follows
   (`prose_failure`) or because of a text-classified transient error such as a truncated stream
   (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
   the `changes` step on a summary sentence or a stream hiccup.
+- `on_issue`/`on_pr` polls rejected with HTTP 401/403 no longer fail silently: the scheduler logs trigger, repo
+  and status, marks the project `degraded` in `fabrikant list` and the web UI, and (with `notify`) alerts once per
+  outage; a successful poll clears the state. Persisted in `state/trigger-health.json` (#241, ADR 0077).
 - The failure text of a failed agent session is cut once, at the end: the step previously took the
   first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
   mid-word.
