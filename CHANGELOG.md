@@ -28,6 +28,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `on_issue`/`on_pr` polls rejected with HTTP 401/403 no longer fail silently: the scheduler logs trigger, repo
+  and status, marks the project `degraded` in `fabrikant list` and the web UI, and (with `notify`) alerts once per
+  outage; a successful poll clears the state. Persisted in `state/trigger-health.json` (#241, ADR 0077).
 - The failure text of a failed agent session is cut once, at the end: the step previously took the
   first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
   mid-word.

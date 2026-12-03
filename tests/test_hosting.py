@@ -793,6 +793,22 @@ class TestAuthErrorNormalization:
         with pytest.raises(urllib.error.HTTPError):
             GitHubProvider().list_issues("o/n")
 
+    def test_github_rate_limited_403_is_not_an_auth_error(self, monkeypatch):
+        """GitHub reports primary/secondary rate limits as 403; that is transient, not a rejected token."""
+        import http.client
+        import urllib.error
+
+        headers = http.client.HTTPMessage()
+        headers["X-RateLimit-Remaining"] = "0"
+
+        def fake(*args, **kwargs):
+            raise urllib.error.HTTPError("u", 403, "rate limited", headers, None)
+
+        monkeypatch.setattr(GitHubProvider, "_token", lambda self: "t")
+        monkeypatch.setattr(gitops, "_gh_api", fake)
+        with pytest.raises(urllib.error.HTTPError):
+            GitHubProvider().list_issues("o/n")
+
     def test_gitlab_401_and_403_become_hosting_auth_error(self, monkeypatch):
         from fabrikant.hosting import HostingAuthError
 

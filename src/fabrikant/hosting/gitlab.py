@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import httpsafe, netretry
+from ..failures import is_auth_rejection
 from .base import (
     GITHUB_HOST,
     Comment,
@@ -87,7 +88,6 @@ _GIT_SCHEMES = ("https", "http")
 # Notes come newest first by default; the port promises the oldest first.
 _NOTES_ORDER = "order_by=created_at&sort=asc"
 _PAGE_SIZE = 100  # GitLab's maximum ``per_page``
-_AUTH_STATUSES = (401, 403)
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -343,7 +343,7 @@ class GitLabProvider(Provider):
                     body = r.read()
                     break
             except urllib.error.HTTPError as e:
-                if e.code in _AUTH_STATUSES:
+                if is_auth_rejection(e.code, e.headers):
                     raise HostingAuthError(int(e.code), str(e)) from e
                 raise
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
