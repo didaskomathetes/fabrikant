@@ -449,9 +449,7 @@ def _post_verdict(
     # Agent text (summary, findings, inline) is sanitized: no fabrikant markers (marker forgery),
     # no `@mentions` except the PR author and the operator's `allowed_mentions`, no rendered
     # images — and capped below the host limit; the only marker is the engine's own.
-    allowed = (
-        allowed_mentions | {casefold} if (casefold := str(pr.author or "").strip().casefold()) else allowed_mentions
-    )
+    allowed = allowed_mentions | frozenset({key} if (key := _login_key(pr.author)) else ())
     inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff), allowed)
     body = _cap_review_body(_sanitize_agent_text(_review_body(verdict, overflow), allowed))
     body = (
@@ -486,11 +484,19 @@ def _post_verdict(
         return {"posted": True, "event": event, "inline": 0, "fallback": t("steps.pr_review.inline_rejected")}
 
 
+def _login_key(value: object) -> str:
+    """Case-folded login for mention matching; accepts an operator's optional leading ``@`` and
+    surrounding whitespace. Empty for missing/invalid values (no accidental allow-all entry)."""
+    login = str(value or "").strip().lstrip("@").strip()
+    return login.casefold()
+
+
 def _allowed_mentions(step: dict) -> frozenset[str]:
     """Operator's `allowed_mentions` logins (case-folded) — `@mentions` of these in agent text are
-    kept; the PR author is always allowed (added in `_post_verdict`)."""
+    kept; the PR author is always allowed (added in `_post_verdict`). An entry may be written with
+    a leading ``@`` and is normalised, so ``["@operator"]`` and ``["operator"]`` are equivalent."""
     raw = step.get("allowed_mentions") or []
-    names = [str(x).strip().casefold() for x in raw] if isinstance(raw, (list, tuple)) else []
+    names = [_login_key(x) for x in raw] if isinstance(raw, (list, tuple)) else []
     return frozenset(name for name in names if name)
 
 

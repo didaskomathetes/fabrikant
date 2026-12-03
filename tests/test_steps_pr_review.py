@@ -1169,6 +1169,7 @@ def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_pat
                     "text": "ping @someone, see ![img](https://x.test/i.png)",
                     "path": "f.py",
                     "line": 2,
+                    "suggestion": "ping @reviewer and ![shot](https://x.test/s.png)",
                 },
                 {
                     "severity": "low",
@@ -1188,10 +1189,13 @@ def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_pat
     assert "![px]" not in payload["body"] and "[px](https://x.test/p.png)" in payload["body"]  # finding overflow
     inline = payload["comments"][0]["body"]
     assert f"@{zwsp}someone" in inline and "![img]" not in inline
+    # the suggestion is agent text too
+    assert f"@{zwsp}reviewer" in inline and "![shot]" not in inline and "[shot](https://x.test/s.png)" in inline
 
 
 def test_allowed_mentions_and_pr_author_keep_their_mention(monkeypatch, tmp_path):
-    """The operator's `allowed_mentions` and the PR author (case-insensitive) still notify."""
+    """The operator's `allowed_mentions` and the PR author (case-insensitive) still notify;
+    an operator entry may carry a leading `@`."""
     calls = _patch(monkeypatch, [APPROVED])
     _patch_diff(monkeypatch, DIFF_WITH_HUNK)
     gh_api = gitops._gh_api
@@ -1212,7 +1216,7 @@ def test_allowed_mentions_and_pr_author_keep_their_mention(monkeypatch, tmp_path
     )
     pr_review._step_pr_review(
         _ctx(tmp_path),
-        {"repo": "o/r", "model": "m2", "max_rounds": 0, "allowed_mentions": ["operator"]},
+        {"repo": "o/r", "model": "m2", "max_rounds": 0, "allowed_mentions": ["@Operator"]},
         lambda m: None,
     )
     body = calls["reviews"][0][1]["body"]
