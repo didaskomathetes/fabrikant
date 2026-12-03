@@ -147,6 +147,8 @@ def _strip_markers(text: str) -> str:
     while (stripped := _ANY_FABRIKANT_MARKER_RE.sub("", text)) != text:
         text = stripped
     return text
+
+
 VERDICT_APPROVED = "approved"
 PAGE_SIZE = 100
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary

@@ -216,6 +216,17 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
 
 
+def test_tmp_volume_is_sized_by_tmp_size(tmp_path):
+    """The /tmp emptyDir is sized by `tmp_size` (test runners write temp files there); the default is
+    larger than the old 256Mi so a parallel test run does not evict the pod."""
+    settings = K8sSettings(namespace="ns", proxy_url=SETTINGS.proxy_url)
+    volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req())["spec"]["volumes"]}
+    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "1Gi"  # DEFAULT_TMP_SIZE = "1g"
+    assert volumes["home"]["emptyDir"]["sizeLimit"] == "256Mi"  # HOME stays small
+    volumes = {v["name"]: v for v in manifests.execution_pod(settings, _req(tmp_size="3g"))["spec"]["volumes"]}
+    assert volumes["tmp"]["emptyDir"]["sizeLimit"] == "3Gi"
+
+
 def test_without_proxy_the_pod_has_no_proxy_variables():
     env = manifests.container_env(K8sSettings(namespace="ns", isolation="off"))
     assert not {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} & set(env)
