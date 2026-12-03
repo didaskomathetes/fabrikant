@@ -1175,3 +1175,22 @@ def test_reviewer_permissions_open_only_read_in_opencode():
         if perm != "read":
             assert rules[perm] == {"*": "deny"}
     assert all(action == "deny" for perm, p in rules.items() if perm != "read" for action in p.values())
+
+
+# ---------------------------------------------------------------- i18n (German strings only via messages/)
+def test_changes_requested_emit_uses_the_message_catalog(monkeypatch, tmp_path):
+    """The changes_requested progress line comes from the catalog, not hard-coded German."""
+    _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    lines = []
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lines.append)
+    expected = pr_review.t("steps.pr_review.changes_requested_findings", n=1)
+    assert expected in lines
+
+
+def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
+    """Without a backend summary, the failure names the output via the catalog (not hard-coded German)."""
+    _patch(monkeypatch, ["kein json hier"])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]

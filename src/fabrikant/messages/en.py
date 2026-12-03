@@ -709,6 +709,8 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.head_moved_reason": "Head changed during the review ({sha})",
     "steps.pr_review.inline_rejected": "Inline rejected (422)",
     "steps.pr_review.not_posted": "not posted",
+    "steps.pr_review.unreadable_output": "unreadable output",
+    "steps.pr_review.changes_requested_findings": "  ⚠ changes_requested ({n} findings)",
     "steps.review.without_findings": "without findings",
     "steps.review.model_missing_required": "{label}: model missing (required)",
     "steps.review.model_must_be_builder_model": "{label}: model must be ≠ builder model ({model}) — the cold critic is the point",
