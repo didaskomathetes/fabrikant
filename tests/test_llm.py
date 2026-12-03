@@ -261,3 +261,17 @@ def test_usage_reports_cached_prompt_tokens():
     }
     assert llm._usage(raw)["cache_read_tokens"] == 100
     assert llm._usage({**raw, "prompt_tokens_details": "kaputt"})["cache_read_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("content", "reasoning", "answer", "expected_reasoning"),
+    [
+        ("answer", "chain", "answer", "chain"),
+        ("<think>chain</think>answer", None, "answer", "<think>chain</think>"),
+        ("<thinking>chain</thinking>\nanswer", "more", "answer", "more\n<thinking>chain</thinking>"),
+        ("answer<think>truncated", None, "answer", "<think>truncated"),
+        ("", "only reasoning", None, "only reasoning"),
+    ],
+)
+def test_split_reasoning(content, reasoning, answer, expected_reasoning):
+    assert llm._split_reasoning(content, reasoning) == (answer, expected_reasoning)

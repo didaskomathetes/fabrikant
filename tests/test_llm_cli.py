@@ -177,6 +177,7 @@ def test_registry_complete_dispatches_to_cli(monkeypatch):
     assert calls == {"cli": "claude", "model": "override-m"}
     assert res == {
         "text": "txt",
+        "reasoning": None,
         "finish_reason": "stop",
         "usage": {
             "prompt_tokens": 4,

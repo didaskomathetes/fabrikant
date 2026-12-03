@@ -321,8 +321,13 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
     if not res["text"]:
         return t("chat.llm_empty", reason=res["finish_reason"])
     text = res["text"].strip()
-    # Spec-Vorschlag? → validieren + pfeilen
+    # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
+    # at the end is a truncation that can still yield a complete, usable YAML.
     m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
+    truncated = False
+    if not m:
+        m = re.search(r"```ya?ml\n(.*)", text, re.S)
+        truncated = m is not None
     if m:
         try:
             import yaml
@@ -337,12 +342,14 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
                 with _pending_guard:
                     _pending_specs[name] = (m.group(1).strip(), p)
                 text += t("chat.proposal_valid", name=name, path=p)
+                if truncated:
+                    text += t("chat.proposal_truncated_recovered", name=name)
+            elif truncated:
+                text += t("chat.proposal_truncated")
         except Exception as e:
-            text += t("chat.proposal_invalid", error=e)
-    elif re.search(r"```ya?ml", text):
-        # Opening fence without closing one → answer was truncated
-        # (max_tokens/context) → no applicable proposal.
-        text += t("chat.proposal_truncated")
+            # An unterminated fence that does not parse is still just truncated;
+            # keep the actionable retry hint instead of a parse error.
+            text += t("chat.proposal_truncated") if truncated else t("chat.proposal_invalid", error=e)
     return text
 
 
