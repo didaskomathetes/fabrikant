@@ -12,7 +12,6 @@ import json
 import os
 import subprocess
 import time
-import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -366,27 +365,58 @@ def test_git_fetch_and_push_authenticate_with_the_gitlab_token(instance, provide
 # ── ADR 0076, stage 1: verify the unknowns against a real GitLab, before designing around them ──
 
 
+DEVELOPER_ACCESS = 30  # GitLab access level: Developer may edit issues
+
+
+def _member(instance: Instance, project: dict) -> tuple[str, Instance]:
+    """A second user, Developer on ``project``, with an API client of its own (an impersonation token).
+
+    The test token is root's with the ``api`` scope: enough to create users and their tokens, not to ``Sudo``."""
+    name = f"editor-{uuid.uuid4().hex[:6]}"
+    user = instance.call(
+        "POST",
+        "/users",
+        {
+            "username": name,
+            "name": name,
+            "email": f"{name}@example.com",
+            "password": f"Pw-{uuid.uuid4().hex}!",
+            "skip_confirmation": True,
+        },
+    )
+    instance.call(
+        "POST", f"/projects/{project['id']}/members", {"user_id": user["id"], "access_level": DEVELOPER_ACCESS}
+    )
+    token = instance.call("POST", f"/users/{user['id']}/impersonation_tokens", {"name": "it", "scopes": ["api"]})
+    return name, Instance(instance.api_url.removesuffix("/api/v4"), token["token"])
+
+
 def test_capability_description_edit_authorship(instance, provider, project, repo):
     """The relay authorization gate (ADR 0037 d.7) must prove who wrote the current body.
 
-    GitLab has no ``userContentEdits`` equivalent; description edits are expected to appear only as notes.
-    This verifies that a note records the edit with an author and a time, so the gate can be proven. If GitLab
-    cannot prove it, relay stays unavailable here (ADR 0076 consequence)."""
+    GitLab has no ``userContentEdits`` equivalent; description edits are expected to appear only as system notes.
+    This verifies that an edit by a *second* user creates a "changed the description" system note that names that
+    user (not the issue's author) and a time. If GitLab cannot prove it, relay stays unavailable here (ADR 0076
+    consequence)."""
     issue = provider.create_issue(repo, "Brief", body="v1")
-    notes_path = f"/projects/{project['id']}/issues/{issue.number}/notes?per_page=100"
+    editor, as_editor = _member(instance, project)
+    issue_path = f"/projects/{project['id']}/issues/{issue.number}"
+    notes_path = f"{issue_path}/notes?per_page=100"
     before = {n["id"] for n in instance.call("GET", notes_path)}
-    provider.edit_issue(repo, issue.number, body="v2")
+    as_editor.call("PUT", issue_path, {"description": "v2"})
     new = [n for n in instance.call("GET", notes_path) if n["id"] not in before]
-    assert new, "editing the description created no note — the gate cannot prove the body's author"
-    note = max(new, key=lambda n: n.get("created_at") or "")
-    author = (note.get("author") or {}).get("username")
-    assert author, f"description-edit note names no author: {note}"
+    edits = [n for n in new if n.get("system") and "changed the description" in (n.get("body") or "")]
+    assert edits, f"editing the description created no system note — the gate cannot prove the body's author: {new}"
+    assert len(edits) == 1, f"one edit, several description notes: {edits}"
+    note = edits[0]
+    assert (note.get("author") or {}).get("username") == editor, f"the note does not name the editor: {note}"
     assert note.get("created_at"), f"description-edit note has no time: {note}"
 
 
 def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path):
     """The relay ``git-ref`` archive stores the audit trail in a hidden ref ``refs/fabrikant/relay/<N>/audit-<k>``,
-    outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push (ADR 0076 stage 1)."""
+    outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push and serves it back
+    (ADR 0076 stage 1). Checked over git: the REST API reads only branches and tags."""
     from fabrikant import gitauth, gitops
     from fabrikant.hosting import spec_context
 
@@ -400,17 +430,18 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote], check=True)
     with spec_context({"hosting": "gitlab", "gitlab_base_url": instance.api_url}):
         gitops._git_fetch(root, branch)
-        # The remote URL carries no credentials; authenticate the push the way fabrikant does
+        # The remote URL carries no credentials; authenticate the way fabrikant does
         # (Basic auth with the GitLab token via http.<url>.extraHeader).
-        push = subprocess.run(
-            ["git", "-C", str(root), "push", "-q", "origin", f"{head}:{ref}"],
-            capture_output=True,
-            text=True,
-            env=gitauth.remote_env(root),
-        )
+        env = gitauth.remote_env(root)
+
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, env=env)
+
+        push = git("push", "-q", "origin", f"{head}:{ref}")
+        listed = git("ls-remote", "origin", ref)
     assert push.returncode == 0, f"GitLab refused the custom ref push: {push.stderr}"
-    got = instance.call("GET", f"/projects/{project['id']}/repository/refs/{urllib.parse.quote(ref)}")
-    assert got["name"] == ref and got["commit"]["id"] == head, got
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.split() == [head, ref], f"GitLab does not serve the pushed ref back: {listed.stdout!r}"
 
 
 def _pr_status(instance: Instance, *args: str) -> dict:
