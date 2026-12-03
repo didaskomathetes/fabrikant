@@ -366,6 +366,8 @@
   "spec/$defs/step/action": {"types": ["string"]},
   "spec/$defs/step/adr_paths": {"types": ["array"]},
   "spec/$defs/step/adr_paths/[]": {"types": ["string"]},
+  "spec/$defs/step/allowed_mentions": {"types": ["array"]},
+  "spec/$defs/step/allowed_mentions/[]": {"types": ["string"]},
   "spec/$defs/step/allowed_tools": {"types": ["array", "string"]},
   "spec/$defs/step/append": {"types": ["boolean"]},
   "spec/$defs/step/approval": {"types": ["boolean"]},

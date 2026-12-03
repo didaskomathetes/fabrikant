@@ -549,6 +549,7 @@ MESSAGES: dict[str, str] = {
     "specs.must_be_int_is": "{where}: {key} muss int >= {minimum} sein (ist {value!r})",
     "specs.fix_variant_must_be_a": "{where}: fix_variant muss String sein (ist {v2!r})",
     "specs.fix_checks_must_be_a": "{where}: fix_checks muss Liste nicht-leerer Shell-Kommandos sein (ist {checks!r})",
+    "specs.allowed_mentions_must_be_a": "{where}: allowed_mentions muss Liste nicht-leerer Logins sein (ist {mentions!r})",
     "specs.shell_without_cmd": "{where}: shell ohne cmd",
     "specs.http_without_url": "{where}: http ohne url",
     "specs.llm_without_prompt": "{where}: llm ohne prompt",

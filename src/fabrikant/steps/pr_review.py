@@ -64,6 +64,9 @@ Step def:
     max_rounds: 2          # fix rounds after changes_requested (default 2; 0 = review-only, ADR 0071 s.2)
     max_findings: 5        # upper bound of findings per round (default 5)
     prompt_file: …         # optional; replaces the built-in review template (ADR 0071 s.2)
+    allowed_mentions: [login, …] # optional; logins whose `@mentions` in agent text still notify
+                           # (default: none — the PR author is always allowed; other names get a
+                           # zero-width space, images are not rendered)
     fix_backend: …         # optional; default: backend of the builder agent step
     fix_model: …           # optional; default: model of the builder agent step
     fix_variant: …         # optional; default: `variant` of the builder agent step (opencode)
@@ -267,6 +270,42 @@ def _strip_markers(text: str) -> str:
     return text
 
 
+# Untrusted agent text (the review text comes from an agent that read the PR — issue pr_review):
+# `@login`/`@org/team` would notify users or teams under the reviewer identity, `![alt](url)` would
+# render an image (tracking pixels). Logins are case-insensitive; the lookbehind keeps mail
+# addresses (`name@host`) intact.
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
+_ZWSP = "\u200b"  # zero-width space: breaks the mention, the text stays readable
+_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<url>[^)]*)\)")
+
+
+def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
+    """`@login` and `@org/team` in agent text notify users or teams; allowed logins (case-folded)
+    keep their mention, every other gets a zero-width space after the ``@`` — the text stays
+    readable, the host does not notify. ``#123`` references and bare links are left as they are;
+    the lookbehind keeps mail addresses (`name@host`) intact."""
+
+    def neutralise(m: re.Match) -> str:
+        if m["name"].casefold() in allowed:
+            return m[0]
+        return f"@{_ZWSP}{m['name']}"
+
+    return _MENTION_RE.sub(neutralise, text)
+
+
+def _defuse_images(text: str) -> str:
+    """`![alt](url)` renders an image in the posted review; without the ``!`` it stays a plain
+    link — a review must not render images (tracking pixels) under the reviewer identity."""
+    return _IMAGE_RE.sub(r"[\g<alt>](\g<url>)", text)
+
+
+def _sanitize_agent_text(text: str, allowed_mentions: frozenset[str]) -> str:
+    """One rule for all agent-controlled review text (summary, findings, inline comments): no
+    fabrikant markers (marker forgery), no notifications (`@mention` neutralised except
+    ``allowed_mentions``), no rendered images. ``#123`` references and bare links are untouched."""
+    return _defuse_images(_neutralise_mentions(_strip_markers(text), allowed_mentions))
+
+
 def _code_fence(text: str) -> str:
     """A backtick fence longer than any backtick run in ``text`` (a suggestion with backticks
     must not break out of its code block)."""
@@ -306,7 +345,11 @@ def _finding_in_hunk(path: str, line: int, hunks: dict[str, list[set[int]]]) -> 
     return any(line in hunk for hunk in hunks.get(path, []))
 
 
-def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]]) -> tuple[list[dict], list[dict]]:
+def _split_findings_inline(
+    findings: list[dict],
+    hunks: dict[str, list[set[int]]],
+    allowed_mentions: frozenset[str],
+) -> tuple[list[dict], list[dict]]:
     """Split findings into inline comments (``path``+``line`` in the diff, at most ``MAX_INLINE``)
     and overflow (everything else → the summary). ADR 0071 s.2: lines outside the diff move to the
     summary."""
@@ -323,7 +366,9 @@ def _split_findings_inline(findings: list[dict], hunks: dict[str, list[set[int]]
             if len(body) > MAX_INLINE_BODY_CHARS:
                 overflow.append(f)
                 continue
-            inline.append({"path": path, "line": line, "side": "RIGHT", "body": _strip_markers(body)})
+            inline.append(
+                {"path": path, "line": line, "side": "RIGHT", "body": _sanitize_agent_text(body, allowed_mentions)}
+            )
         else:
             overflow.append(f)
     return inline, overflow
@@ -383,6 +428,7 @@ def _post_verdict(
     head_sha: str,
     diff: str,
     pr,
+    allowed_mentions: frozenset[str] = frozenset(),
 ) -> dict:
     """Post the verdict as a host review (ADR 0071 s.2). Returns ``{"posted": bool, ...}``.
 
@@ -398,10 +444,14 @@ def _post_verdict(
     """
     reviewer = _reviewer_login(reviewer_provider)
     own_pr = bool(reviewer) and reviewer == pr.author
-    inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff))
-    # Agent text (summary, findings, acceptance) is stripped of fabrikant markers (marker
-    # forgery) and capped below the host limit; the only marker is the engine's own.
-    body = _cap_review_body(_strip_markers(_review_body(verdict, overflow)))
+    # Agent text (summary, findings, inline) is sanitized: no fabrikant markers (marker forgery),
+    # no `@mentions` except the PR author and the operator's `allowed_mentions`, no rendered
+    # images — and capped below the host limit; the only marker is the engine's own.
+    allowed = (
+        allowed_mentions | {casefold} if (casefold := str(pr.author or "").strip().casefold()) else allowed_mentions
+    )
+    inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff), allowed)
+    body = _cap_review_body(_sanitize_agent_text(_review_body(verdict, overflow), allowed))
     body = (
         f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
         if body
@@ -432,6 +482,14 @@ def _post_verdict(
             raise
         reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha)
         return {"posted": True, "event": event, "inline": 0, "fallback": t("steps.pr_review.inline_rejected")}
+
+
+def _allowed_mentions(step: dict) -> frozenset[str]:
+    """Operator's `allowed_mentions` logins (case-folded) — `@mentions` of these in agent text are
+    kept; the PR author is always allowed (added in `_post_verdict`)."""
+    raw = step.get("allowed_mentions") or []
+    names = [str(x).strip().casefold() for x in raw] if isinstance(raw, (list, tuple)) else []
+    return frozenset(name for name in names if name)
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
@@ -657,7 +715,17 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         # ADR 0071 s.2: the engine posts the review (head binding, marker, idempotency, own-PR→COMMENT, inline).
         # A review that could not be posted is a failure (transient — the run can be retried).
         try:
-            posted = _post_verdict(reviewer_provider, dev_provider, repo, pr_number, verdict, head_sha, diff, pr)
+            posted = _post_verdict(
+                reviewer_provider,
+                dev_provider,
+                repo,
+                pr_number,
+                verdict,
+                head_sha,
+                diff,
+                pr,
+                _allowed_mentions(step),
+            )
         except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
             return failed(
                 t("steps.pr_review.pr_review_post_failed", reason=str(e)),

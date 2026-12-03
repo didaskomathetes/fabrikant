@@ -1127,3 +1127,91 @@ def test_reviewer_permissions_open_only_read_in_opencode():
         if perm != "read":
             assert rules[perm] == {"*": "deny"}
     assert all(action == "deny" for perm, p in rules.items() if perm != "read" for action in p.values())
+
+
+# ---------------------------------------------------------------- Untrusted agent text: mentions + images
+def test_neutralise_mentions_breaks_mentions_keeps_allowed():
+    """`@login` and `@org/team` notify users/teams — neutralised unless the login is allowed
+    (case-insensitive); `#123` references and bare links are left as they are."""
+    text = "cc @someone and @org/team, see #123 and https://x.test/a (mail: a@b.test)"
+    out = pr_review._neutralise_mentions(text, frozenset({"pr-author"}))
+    zwsp = pr_review._ZWSP
+    assert f"@{zwsp}someone" in out
+    assert f"@{zwsp}org" in out and f"/{zwsp}team" not in out  # only the `@` is broken
+    assert "#123" in out and "https://x.test/a" in out and "a@b.test" in out
+    assert pr_review._neutralise_mentions("@Pr-Author did it", frozenset({"pr-author"})) == "@Pr-Author did it"
+
+
+def test_sanitize_agent_text_defuses_images_and_keeps_links():
+    """`![alt](url)` renders an image — the `!` is removed so it stays a plain link."""
+    out = pr_review._sanitize_agent_text("see ![tracking](https://x.test/p.png) and [a](https://x.test)", frozenset())
+    assert "![tracking](https://x.test/p.png)" not in out
+    assert "[tracking](https://x.test/p.png)" in out and "[a](https://x.test)" in out
+    # markers are still stripped by the same rule
+    assert "fabrikant-review" not in pr_review._sanitize_agent_text(FORGED_MARKER, frozenset())
+
+
+def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_path):
+    """A review with `@someone`, `@org/team` and an image link posts without a notification
+    and without the rendered image — in the summary, the findings and the inline comment."""
+    verdict = json.dumps(
+        {
+            "verdict": "changes_requested",
+            "findings": [
+                {
+                    "severity": "high",
+                    "text": "ping @someone, see ![img](https://x.test/i.png)",
+                    "path": "f.py",
+                    "line": 2,
+                }
+            ],
+            "summary": "cc @someone and @org/team, see ![img](https://x.test/i.png)",
+        }
+    )
+    payload = _run_with_verdict(monkeypatch, tmp_path, verdict)
+    zwsp = pr_review._ZWSP
+    assert f"@{zwsp}someone" in payload["body"]
+    assert f"@{zwsp}org" in payload["body"]
+    assert "![img]" not in payload["body"] and "[img](https://x.test/i.png)" in payload["body"]
+    inline = payload["comments"][0]["body"]
+    assert f"@{zwsp}someone" in inline and "![img]" not in inline
+
+
+def test_allowed_mentions_and_pr_author_keep_their_mention(monkeypatch, tmp_path):
+    """The operator's `allowed_mentions` and the PR author (case-insensitive) still notify."""
+    calls = _patch(monkeypatch, [APPROVED])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    gh_api = gitops._gh_api
+
+    def with_author(method, url, token, payload=None, accept=None):
+        res = gh_api(method, url, token, payload, accept)
+        return {**res, "user": {"login": "pr-author"}} if url.endswith("/pulls/7") else res
+
+    monkeypatch.setattr(gitops, "_gh_api", with_author)
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda *a, **k: {
+            "ok": True,
+            "output": json.dumps({"verdict": "approved", "findings": [], "summary": "thx @pr-author and @Operator"}),
+            "usage": {"total_tokens": 1},
+        },
+    )
+    pr_review._step_pr_review(
+        _ctx(tmp_path),
+        {"repo": "o/r", "model": "m2", "max_rounds": 0, "allowed_mentions": ["operator"]},
+        lambda m: None,
+    )
+    body = calls["reviews"][0][1]["body"]
+    assert "@pr-author" in body and "@Operator" in body and pr_review._ZWSP not in body
+
+
+def test_spec_rejects_non_list_allowed_mentions():
+    """`allowed_mentions` must be a list of non-empty logins (untrusted agent text)."""
+    from fabrikant.specs import _validate_step_pr_review
+
+    assert _validate_step_pr_review({"repo": "o/r", "model": "m", "allowed_mentions": "operator"}, "loop/step", {})
+    assert not _validate_step_pr_review(
+        {"repo": "o/r", "model": "m", "allowed_mentions": ["operator"]}, "loop/step", {}
+    )
+    assert not _validate_step_pr_review({"repo": "o/r", "model": "m"}, "loop/step", {})

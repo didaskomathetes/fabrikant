@@ -134,6 +134,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_timeout` | → `numeric` | optional | pr_review: fix agent timeout in seconds (integer >= 1). |
 | `fix_check_timeout` | → `numeric` | optional | pr_review: fix check timeout in seconds (integer >= 1). |
 | `fix_checks` | list of string | optional | pr_review: shell commands that must pass after a fix round. |
+| `allowed_mentions` | list of string | optional | pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered. |
 | `fix_checks_sandboxed` | boolean | optional | pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host. |
 | `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
