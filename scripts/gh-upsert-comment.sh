@@ -41,9 +41,16 @@ $(cat "$body_file")"
 # Only replace own comments — never a foreign one that quotes the marker. Own login as in
 # pr-status.py: FABRIKANT_REVIEWER_LOGIN, otherwise `gh api user` (PAT); app tokens may not query
 # /user → then any bot (the app is the only bot that posts with the marker).
-own_login="${FABRIKANT_REVIEWER_LOGIN:-$(gh api user --jq .login 2>/dev/null || true)}"
+own_login="${FABRIKANT_REVIEWER_LOGIN:-}"
+# `gh api user` prints the 403 error JSON on stdout for app tokens — only take a successful answer.
+[ -n "$own_login" ] || own_login="$(gh api user --jq .login 2>/dev/null)" || own_login=""
+# Bot logins as in pr-status.py: `app/<name>`, `<name>[bot]` and `<name>` are the same account (REST shows `<name>[bot]`).
+own_login="${own_login#app/}"
+own_login="${own_login%\[bot\]}"
+# Never splice anything but a plain login into the jq filter.
+case "$own_login" in *[!A-Za-z0-9_.-]*) own_login="" ;; esac
 if [ -n "$own_login" ]; then
-  author_filter=".user.login == \"$own_login\""
+  author_filter="(.user.login == \"$own_login\" or .user.login == \"$own_login[bot]\")"
 else
   author_filter='.user.type == "Bot"'
 fi

@@ -31,6 +31,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
+  `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
+  again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
+  text is stripped of the old form too.
+- `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
+  `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+- `scripts/gh-upsert-comment.sh` no longer fails with a jq parse error under a GitHub App token: the 403 body
+  `gh api user` prints was taken as the login. It now falls back to matching any bot comment with the marker.
 - A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
   amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
   `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
