@@ -371,15 +371,17 @@ class Scheduler(threading.Thread):
     def _log_paused_loops(self) -> None:
         """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019).
 
-        Best effort: a failure in any part of the scan (spec loading or a malformed
-        run-state file) is reported, not raised, so the scheduler thread survives and
+        Best effort: a failure anywhere in the scan (spec loading, malformed state or a
+        broken spec entry) is reported, not raised, so the scheduler thread survives and
         subsequent ticks keep running."""
         try:
-            projects = load_projects()
+            self._scan_paused_loops()
         except Exception as e:
             print(_t("scheduler.loop_trigger_scan_failed", e=e))
-            return
-        for name, spec in projects.items():
+
+    def _scan_paused_loops(self) -> None:
+        """Logs paused/disabled loops; a per-loop state error does not stop the scan."""
+        for name, spec in load_projects().items():
             if spec.get("_error"):
                 continue
             for lname in spec.get("loops") or {}:

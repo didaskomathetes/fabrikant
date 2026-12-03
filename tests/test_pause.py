@@ -232,6 +232,13 @@ def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
     assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
 
 
+def test_scheduler_start_unexpected_scan_error_does_not_raise(proj, monkeypatch, capsys):
+    """A broken spec entry (not a mapping) is reported, not raised — the whole scan is guarded."""
+    monkeypatch.setattr(scheduler, "load_projects", lambda: {"p": object()})
+    Scheduler()._log_paused_loops()  # darf nicht werfen
+    assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
+
+
 def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, capsys):
     """A per-loop state error (e.g. RecursionError from a malformed run-state file) is reported, not raised."""
 
