@@ -382,6 +382,7 @@
   "spec/$defs/step/checks/[]": {},
   "spec/$defs/step/cmd": {"types": ["string"]},
   "spec/$defs/step/comment": {"types": ["string"]},
+  "spec/$defs/step/comment_only": {"types": ["boolean"]},
   "spec/$defs/step/commit": {"types": ["object"]},
   "spec/$defs/step/commit/add": {"types": ["array"]},
   "spec/$defs/step/commit/add/[]": {"types": ["string"]},

@@ -7,7 +7,8 @@ the review identity must differ from the PR author (GitHub app).
 Flow per round:
   1. Fetch the PR diff
   2. Cross-model LLM review (verdict contract from ADR 0003)
-  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES, COMMENT on own PRs)
+  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES; COMMENT on own PRs and with
+     ``comment_only: true``, so the loop never approves or blocks a PR)
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
@@ -65,6 +66,7 @@ Step def:
     model: <required, review model — cold critic, ≠ builder model>
     max_rounds: 2          # fix rounds after changes_requested (default 2; 0 = review-only, ADR 0071 s.2)
     max_findings: 5        # upper bound of findings per round (default 5)
+    comment_only: false    # optional; post COMMENT reviews instead of APPROVE / REQUEST_CHANGES
     prompt_file: …         # optional; replaces the built-in review template (ADR 0071 s.2)
     fix_backend: …         # optional; default: backend of the builder agent step
     fix_model: …           # optional; default: model of the builder agent step
@@ -142,6 +144,7 @@ VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
+COMMENT_ONLY_KEY = "comment_only"  # step key (bool): post every verdict as a COMMENT review
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
@@ -167,7 +170,7 @@ REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
 _ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
-COMMENT_EVENT = "COMMENT"  # own PRs: the host only allows comment reviews on one's own PR
+COMMENT_EVENT = "COMMENT"  # own PRs (the host allows only comment reviews there) and `comment_only`
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
 MAX_REVIEW_BODY_CHARS = 60000  # below GitHub's 65536-character limit for review bodies
 MAX_INLINE_BODY_CHARS = (
@@ -376,6 +379,13 @@ def _http_status(error: Exception) -> int | None:
     return None
 
 
+def _verdict_label(verdict: str) -> str:
+    """The verdict in words (a comment review shows no approval state of its own)."""
+    if verdict == "approved":
+        return t("steps.pr_review.verdict_approved")
+    return t("steps.pr_review.verdict_changes_requested")
+
+
 def _post_verdict(
     reviewer_provider: Provider,
     dev_provider: Provider,
@@ -385,6 +395,8 @@ def _post_verdict(
     head_sha: str,
     diff: str,
     pr,
+    *,
+    comment_only: bool = False,
 ) -> dict:
     """Post the verdict as a host review (ADR 0071 s.2). Returns ``{"posted": bool, ...}``.
 
@@ -393,8 +405,9 @@ def _post_verdict(
     - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
       Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR.
       Different loops that review the same PR belong in one `exclusive_group`.
-    - **Own PRs:** ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host forbids the latter
-      on one's own PR).
+    - **Own PRs and** ``comment_only``: ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host
+      forbids the latter on one's own PR; ``comment_only`` leaves the decision to a person). The body then
+      starts with a visible verdict line, since a comment review does not show one.
     - **Inline comments:** findings with ``path``+``line`` in the diff; the rest goes into the summary.
     A 422 (inline rejected) falls back to a review without inline comments.
     """
@@ -403,13 +416,17 @@ def _post_verdict(
     inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff))
     # Agent text (summary, findings, acceptance) is stripped of fabrikant markers (marker
     # forgery) and capped below the host limit; the only marker is the engine's own.
+    as_comment = own_pr or comment_only
     body = _cap_review_body(_strip_markers(_review_body(verdict, overflow)))
+    if as_comment:
+        verdict_line = t("steps.pr_review.comment_verdict", verdict=_verdict_label(verdict["verdict"]))
+        body = f"{verdict_line}\n\n{body}" if body else verdict_line
     body = (
         f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
         if body
         else _review_marker(verdict["verdict"], head_sha)
     )
-    event = COMMENT_EVENT if own_pr else REVIEW_EVENTS[verdict["verdict"]]
+    event = COMMENT_EVENT if as_comment else REVIEW_EVENTS[verdict["verdict"]]
 
     if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
         return {
@@ -664,7 +681,17 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         # ADR 0071 s.2: the engine posts the review (head binding, marker, idempotency, own-PR→COMMENT, inline).
         # A review that could not be posted is a failure (transient — the run can be retried).
         try:
-            posted = _post_verdict(reviewer_provider, dev_provider, repo, pr_number, verdict, head_sha, diff, pr)
+            posted = _post_verdict(
+                reviewer_provider,
+                dev_provider,
+                repo,
+                pr_number,
+                verdict,
+                head_sha,
+                diff,
+                pr,
+                comment_only=step.get(COMMENT_ONLY_KEY) is True,
+            )
         except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
             return failed(
                 t("steps.pr_review.pr_review_post_failed", reason=str(e)),

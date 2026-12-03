@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `pr_review` `comment_only: true` posts every verdict as a COMMENT review that names the verdict, so a loop can
+  review without approving or blocking a PR (the decision stays with a person). A COMMENT review on one's own PR
+  now names the verdict too.
 - Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
   start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
   agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
