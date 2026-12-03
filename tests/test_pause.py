@@ -232,6 +232,17 @@ def test_scheduler_start_scan_failure_does_not_raise(proj, monkeypatch, capsys):
     assert "loop" in capsys.readouterr().out.lower()  # Fehlersmeldung (sprachenunabhängig)
 
 
+def test_scheduler_start_per_loop_error_does_not_stop_scan(proj, monkeypatch, capsys):
+    """A per-loop state error (e.g. RecursionError from a malformed run-state file) is reported, not raised."""
+
+    def boom(name, lname):
+        raise RecursionError("nested run-states.json")
+
+    monkeypatch.setattr(pause, "trigger_blocked", boom)
+    Scheduler()._log_paused_loops()  # darf nicht werfen
+    assert "loop" in capsys.readouterr().out.lower()  # Fehlermeldung (sprachenunabhängig)
+
+
 def test_scheduler_start_logs_paused_loop(proj, capsys):
     pause.set_state("p", "l", "paused", until=_future(), actor="t")
     capsys.readouterr()  # Audit-Zeilen
