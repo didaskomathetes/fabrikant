@@ -275,6 +275,8 @@ def test_git_output(stderr, kind):
         ('Error: Model "gpt-5-mini" from --model flag is not available.', K.ENVIRONMENT),
         # Real: an interrupted/truncated OpenAI chat stream (opencode CLI, #290)
         ("OpenAI Chat stream ended without finish_reason", K.TRANSIENT),
+        ("stream closed without a finish_reason", K.TRANSIENT),
+        ("Response stream ended without finish reason", K.TRANSIENT),
         # Real, ungeklärt (Issue #289: erst untersuchen) → bewusst nicht transient
         ('{"duration_api_ms":0,"stop_reason":"stop_sequence","session_id":"0862d802"', K.UNKNOWN),
         ('{"type":"session.mcp_server_status_changed","data":{"serverName":"github-mcp-server"}}', K.UNKNOWN),

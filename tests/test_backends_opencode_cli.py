@@ -197,7 +197,7 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
 
 def test_parse_exit_1_with_prose_marks_prose_failure(conn):
     """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
-    Backend-Fehler — `prose_failure` markiert den Fall für den Verdict-Retry (pr_review)."""
+    Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""
     prose_out = "\n".join([_event("text", type="text", text="Ich habe den Diff geprüft, alles okay.")])
     failed = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 1)
     assert failed["status"] == "failed"

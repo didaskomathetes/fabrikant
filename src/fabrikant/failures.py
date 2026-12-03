@@ -231,7 +231,7 @@ _AGENT_TRANSIENT = re.compile(
     r"|service unavailable|gateway time-?out|provider\.transport|connection (?:lost|reset|refused|closed)"
     r"|econnreset|etimedout|socket hang up|temporarily unavailable"
     # A stream without finish_reason is a truncated response (opencode/OpenAI), not a model result.
-    r"|stream (?:ended|closed) without (?:a )?finish_reason",
+    r"|stream (?:ended|closed) without (?:a )?finish[_ ]reason",
     re.IGNORECASE,
 )
 # The model's context window is full (Claude Code, Codex/OpenAI, opencode). A retry with the same prompt

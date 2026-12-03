@@ -872,8 +872,9 @@ def test_session_failed_other_errors_do_not_warn_about_context():
 
 def test_session_failed_prose_failure_is_outcome_with_end_of_output():
     """Exit ≠ 0 without an error event, but the model delivered prose: class `outcome` (not
-    `unknown` — the verdict retry of pr_review applies), the prose end goes into `output`,
-    and the failure text is cut ONCE, at the end (no mid-word fragment from a double cut)."""
+    `unknown` — the agent step restarts it, pr_review can retry the verdict), the prose end goes
+    into `output`, and the failure text is cut ONCE, at the end (no mid-word fragment from a
+    double cut)."""
     lines: list[str] = []
     prose = "A" * 400 + "\nthe review concludes the PR looks good"
     last = {
