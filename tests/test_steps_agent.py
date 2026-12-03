@@ -139,6 +139,45 @@ def test_agent_failed_returns_error_text(monkeypatch):
     assert fake.cancelled is True
 
 
+def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
+    """Model calls next to the tokens (the summed prompt tokens double-count the cache), and per
+    model call a `step_finish` event with its context tokens in the session log."""
+    done = {
+        "status": "done",
+        "text": "fertig",
+        "tokens": {"input": 900, "output": 3},
+        "cost": 0.0,
+        "tools": [],
+        "model_calls": 2,
+        "step_finishes": [{"tokens": {"input": 100, "output": 1}}, {"tokens": {"input": 800, "cache_read": 790}}],
+    }
+    fake = _FakeBackend([done])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    events: list[tuple] = []
+
+    class _Log:
+        def event(self, kind, **data):
+            events.append((kind, data))
+
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": _Log()}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 1,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["ok"] is True
+    assert "2 model calls" in res["summary"]
+    finishes = [d for k, d in events if k == "step_finish"]
+    assert [f["call"] for f in finishes] == [1, 2]
+    assert finishes[0]["tokens"] == {"input": 100, "output": 1}
+    assert finishes[1]["tokens"] == {"input": 800, "cache_read": 790}
+
+
 # ---------------------------------------------------------------- Health-Gate
 def _run_unhealthy(monkeypatch, diagnose):
     fake = _FakeBackend(
@@ -747,3 +786,26 @@ def test_session_failed_other_errors_do_not_warn_about_context():
     res = agent_step._session_failed({"status": "failed", "text": "boom"}, "s1", {}, lines.append)
     assert res["failure_kind"] == "unknown"
     assert not any("Kontextfenster" in line for line in lines)
+
+
+def test_session_failed_prose_failure_is_outcome_with_end_of_output():
+    """Exit ≠ 0 without an error event, but the model delivered prose: class `outcome` (not
+    `unknown` — the verdict retry of pr_review applies), the prose end goes into `output`,
+    and the failure text is cut ONCE, at the end (no mid-word fragment from a double cut)."""
+    lines: list[str] = []
+    prose = "A" * 400 + "\nthe review concludes the PR looks good"
+    last = {
+        "status": "failed",
+        "text": prose,
+        "exit_code": 1,
+        "stderr_tail": "",
+        "model_output": prose,
+        "prose_failure": True,
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {}, lines.append)
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"].endswith("the review concludes the PR looks good")
+    assert "the review concludes the PR looks good" in res["summary"]
+    body = res["summary"].split(": ", 1)[1].rsplit(" (session", 1)[0]
+    assert len(body) <= 300 and body.endswith("the review concludes the PR looks good")

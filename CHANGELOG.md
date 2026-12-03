@@ -10,6 +10,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 - `pr_review`: `comment_only: true` posts the verdict as a COMMENT review, so the loop never approves or requests
   changes.
+- Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
+  start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
+  agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
+- pr_review: a review session that exits non-zero but delivered prose (no error event, e.g. a local model that
+  ends with review text) is no longer treated as a backend error: it goes through the bounded verdict retry and,
+  if it still yields no verdict, is reported as "no verdict" with the end of its output and failure class
+  `outcome` instead of `unknown`.
 - `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
   commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
   value tables of the chart READMEs are gone.
@@ -18,6 +25,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The failure text of a failed agent session is cut once, at the end: the step previously took the
+  first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
+  mid-word.
 - Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
   `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
   logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder

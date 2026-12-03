@@ -25,8 +25,10 @@ JSON verdict contract (safeguard for local models, cf. #80): local
 reviewer models (e.g. Qwen via opencode/llama.cpp) occasionally deliver no
 valid JSON verdict (unescaped characters in the JSON). `_parse_verdict` is tolerant
 (first `{` to last `}`); additionally an unparseable verdict is retried a bounded
-number of times (`VERDICT_RETRIES`) before the round counts as failed. A
-backend error is not retried (own retry logic, ADR 0012).
+number of times (`VERDICT_RETRIES`) before the round counts as failed. The same
+applies to a session that exited non-zero but delivered prose without an error event
+(`prose_failure` — a local model that ends with review text); its failure class is
+`outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
 
 The fix rounds are written by the **builder** (ADR 0010), not the reviewer:
 backend/model/variant of the last agent step (`last_agent_backend`/`last_agent_model`/
@@ -294,12 +296,17 @@ def _review_diff(
     backend = _resolve_backend(step)
     res: dict = {}
     # An unparseable verdict (no/broken JSON) is retried a bounded number of times —
-    # local models occasionally deliver this (#80). A backend error (ok: False)
+    # local models occasionally deliver this (#80). Same for a session that exited non-zero
+    # but delivered prose without an error event (`prose_failure`): the model produced no
+    # usable verdict — retrying can heal it. A real backend error (every other `ok: False`)
     # is NOT retried (the agent step has its own retry logic, ADR 0012).
     for attempt in range(1 + VERDICT_RETRIES):
         res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
         if not res.get("ok"):
-            return None, res
+            if not res.get("prose_failure"):
+                return None, res
+            # Class `outcome` (not `unknown`) — see `_session_failure` (agent step).
+            emit(t("steps.pr_review.no_valid_json_verdict_attempt", v1=attempt + 1, v2=1 + VERDICT_RETRIES))
         verdict = _parse_verdict(res.get("output", ""))
         if verdict:
             _apply_acceptance_gate(verdict)  # unmet → changes_requested (ADR 0013), before the finding cap

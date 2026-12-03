@@ -2749,8 +2749,11 @@ function traceAgentEvent(e) {
     e.role === "tool_call"
       ? `<pre class="trace-tool">${esc(typeof e.tool === "string" ? e.tool : JSON.stringify(e.tool, null, 2))}</pre>`
       : `<pre class="trace-text">${esc(e.text)}</pre>`;
+  // The call's own start time if the backend reports one (one-shot CLIs write all
+  // tool_call events in one batch — the event timestamp is the same for every call).
+  const ts = (e.role === "tool_call" && e.tool && typeof e.tool === "object" ? e.tool.ts : "") || e.ts;
   return `<details class="trace-event trace-event-${esc(e.role)}">
-    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))}${e.role === "tool_call" ? ` <code>${esc(traceToolLabel(e.tool))}</code>` : ""} · ${esc(e.ts || "")}</summary>
+    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))}${e.role === "tool_call" ? ` <code>${esc(traceToolLabel(e.tool))}</code>` : ""} · ${esc(ts || "")}</summary>
     ${body}
   </details>`;
 }
