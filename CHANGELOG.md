@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Kubernetes runner: approval gates pause the run remotely (ADR 0073 §6, #302). The pod's `human_gate`
+  (and `approval`/`approval_when`/tier-gated steps) parks the run: a `needs_approval` record plus the
+  worktree as a git bundle is delivered and nothing waits in the cluster. On approval the server dispatches
+  a resume job whose input carries the parked run's record, log and worktree bundle; the pod continues the
+  run from the bundle without repeating steps before the gate. Limitations: a resume that would re-run agent
+  steps starts them without session history (agent state in the input is a follow-up), and the resumed
+  pod's session-log events are not merged into the original session.
 - `pr_review`: `comment_only: true` posts the verdict as a COMMENT review, so the loop never approves or requests
   changes.
 - Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its

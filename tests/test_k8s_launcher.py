@@ -51,7 +51,14 @@ LOOPS = {
             {"name": "check", "type": "shell", "cmd": "cat app.py made.txt"},
         ]
     },
-    "gated": {"steps": [{"name": "ask", "type": "shell", "cmd": "true", "approval": True}]},
+    "gated": {
+        "steps": [
+            {"name": "work", "type": "shell", "cmd": "echo hello > result.txt"},
+            {"name": "ask", "type": "shell", "cmd": "true", "approval": True},
+        ]
+    },
+    "gated_plain": {"steps": [{"name": "ask", "type": "shell", "cmd": "true", "approval": True}]},
+    "failing_approval": {"steps": [{"name": "esc", "type": "escalation"}]},
 }
 
 
@@ -288,10 +295,48 @@ def test_job_creation_failure(project, cluster):
 
 
 def test_loops_needing_approval_are_refused_before_dispatch(project, cluster):
-    record = _launcher(cluster).execute(RunRequest("demo", "gated", run_id="r-ap"))
+    record = _launcher(cluster).execute(RunRequest("demo", "failing_approval", run_id="r-ap"))
     assert record["status"] == "error"
-    assert "approval" in record["error"].lower() or "freigabe" in record["error"].lower()
-    assert not cluster.deleted_jobs or not cluster.jobs
+    assert "escalation" in record["error"].lower() or "state" in record["error"].lower()
+
+
+def test_an_approval_gate_parks_and_resumes_from_the_bundle(project, cluster):
+    """ADR 0073 §6 (#302): the pod's gate parks the run (needs_approval + worktree bundle,
+    nothing waits in the cluster); the approved resume job continues from the bundle."""
+    launcher = _launcher(cluster)
+    record = launcher.execute(RunRequest("demo", "gated", run_id="r-g"))
+    assert record["status"] == "needs_approval", record
+    stored = get_run("r-g", "demo")
+    assert stored["waiting_step"] == "ask"
+    assert stored["approval"]["reason"] in ("gate", "step")
+    bundle = config.RUNS_DIR / "demo" / "r-g.bundle"
+    assert bundle.is_file(), "the parked run delivers its worktree"
+    assert _git(project, "show", "refs/fabrikant/runs/r-g:result.txt") == "hello", "the worktree state is the bundle"
+    assert not cluster.jobs, "nothing waits in the cluster during the pause"
+
+    # A human approves → the server dispatches a resume job with the parked run as input.
+    resumed = launcher.execute(
+        RunRequest("demo", "gated", run_id="r-g", resume_id="r-g", resume_bundle=True, trigger="approve")
+    )
+    assert resumed["status"] == "pass", resumed
+    final = get_run("r-g", "demo")
+    assert final["status"] == "pass"
+    assert [s["status"] for s in final["steps"]] == ["pass", "pass"]
+    assert final.get("resumed") is True
+    assert not cluster.jobs
+
+
+def test_an_approval_gate_without_changes_resumes_from_the_branch_base(project, cluster):
+    """A parked run that delivered no worktree bundle resumes from the branch base."""
+    launcher = _launcher(cluster)
+    record = launcher.execute(RunRequest("demo", "gated_plain", run_id="r-g0"))
+    assert record["status"] == "needs_approval"
+    assert not (config.RUNS_DIR / "demo" / "r-g0.bundle").is_file()
+    resumed = launcher.execute(
+        RunRequest("demo", "gated_plain", run_id="r-g0", resume_id="r-g0", resume_bundle=True, trigger="approve")
+    )
+    assert resumed["status"] == "pass", resumed.get("error")
+    assert not cluster.jobs
 
 
 def test_server_restart_takes_over_running_jobs(project, cluster, monkeypatch):
@@ -456,11 +501,18 @@ def test_cancel_route_cli_and_resume(project, cluster, monkeypatch, capsys, live
 
     from helpers import put_run
 
+    # Approvals resume on the k8s runner now (ADR 0073 §6): the approve dispatch goes
+    # through the substrate as a resume job request.
     waiting = {"id": "r-n", "project": "demo", "loop": "gated", "status": "needs_approval", "started": "1", "steps": []}
     put_run("demo", {**waiting, "approval_queued": "1"})
+    dispatched = threading.Event()
+    requests: list = []
+    monkeypatch.setattr(chat, "execute_run", lambda request: (requests.append(request), dispatched.set()))
     reply, resumed = chat._chat_resume("demo", "r-n", True)
-    assert not resumed and "r-n" in reply
-    assert chat.requeue_approved_runs() == []
+    assert resumed and dispatched.wait(5)
+    assert requests[0].resume_id == "r-n" and requests[0].resume_bundle is True
+    # The approval is audited; a restart re-queues it (it is still needs_approval).
+    assert chat.requeue_approved_runs() == ["r-n"]
 
 
 def test_cli_cancel_requests_the_launcher(project, cluster, monkeypatch, capsys):

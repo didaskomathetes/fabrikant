@@ -192,10 +192,38 @@ def test_chat_resume_reject_logs_scratch_cleanup_failure(runs_dir, monkeypatch):
 
 def test_chat_resume_approve(runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: None)
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: None)
     out, resumed = chat._chat_resume("p", "r1", True)
     assert "setzt fort" in out
     assert resumed is True
+
+
+def test_chat_resume_approve_dispatches_through_the_substrate(runs_dir, monkeypatch):
+    """The approve dispatch runs via `execute_run` (RunRequest): in-process run_loop, or a
+    resume job with the delivered worktree bundle (ADR 0073 §6, #302)."""
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
+    requests = []
+    dispatched = threading.Event()
+    monkeypatch.setattr(chat, "execute_run", lambda request: (requests.append(request), dispatched.set()))
+    out, resumed = chat._chat_resume("p", "r1", True)
+    assert resumed is True
+    assert dispatched.wait(5)
+    assert len(requests) == 1
+    request = requests[0]
+    assert (request.project, request.loop) == ("p", "l")
+    assert request.trigger == "approve" and request.resume_id == "r1" and request.run_id == "r1"
+    assert request.resume_bundle is True
+
+
+def test_chat_resume_approve_without_bundle_still_dispatches(runs_dir, monkeypatch):
+    """A run without a delivered worktree bundle (nothing changed, or the bundle was
+    withheld) still approves: the resume job continues from the branch base (ADR 0073 §6)."""
+    put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
+    dispatched = threading.Event()
+    monkeypatch.setattr(chat, "execute_run", lambda request: dispatched.set())
+    out, resumed = chat._chat_resume("p", "r1", True)
+    assert resumed is True
+    assert dispatched.wait(5)
 
 
 def _needs_approval_run(rid="r1"):
@@ -220,11 +248,11 @@ def test_chat_resume_lock_busy_queues_and_resumes_after_release(runs_dir, monkey
     resumed_ids = []
     done = threading.Event()
 
-    def fake_run_loop(project, loop, **k):
-        resumed_ids.append(k["resume_id"])
+    def fake_run_loop(request):
+        resumed_ids.append(request.resume_id)
         done.set()
 
-    monkeypatch.setattr(chat, "run_loop", fake_run_loop)
+    monkeypatch.setattr(chat, "execute_run", fake_run_loop)
     out, resumed = chat._chat_resume("p", "r1", True)
     assert "gespeichert" in out
     assert resumed is True
@@ -244,7 +272,7 @@ def test_chat_resume_disabled_while_queued_is_dropped(runs_dir, monkeypatch):
     _needs_approval_run()
     lock = _held_lock(monkeypatch)
     resumed_ids = []
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: resumed_ids.append(k["resume_id"]))
+    monkeypatch.setattr(chat, "execute_run", lambda request: resumed_ids.append(request.resume_id))
     out, resumed = chat._chat_resume("p", "r1", True)
     assert resumed is True
     monkeypatch.setattr(chat.pause, "manual_block_reason", lambda _p, _l: "p/l ist deaktiviert")
@@ -261,7 +289,7 @@ def test_chat_resume_queued_records_approved_by(runs_dir, monkeypatch):
     """Eingereihte Freigabe (kein Slot) hält den Approver trotzdem im Audit fest."""
     _needs_approval_run()
     lock = _held_lock(monkeypatch)
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: None)
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: None)
     chat._chat_resume("p", "r1", True, actor="anna")
     rec = stored_run("r1", "p")
     assert rec["approval_queued"]
@@ -281,7 +309,7 @@ def test_queued_resume_wins_against_new_run_after_release(runs_dir, monkeypatch)
         started.set()
         release_resume.wait(5)
 
-    monkeypatch.setattr(chat, "run_loop", fake_run_loop)
+    monkeypatch.setattr(chat, "execute_run", fake_run_loop)
     chat._chat_resume("p", "r1", True)
     assert runs.has_priority_waiter("p")
     assert runs.claim_run("p", "trigger") is None
@@ -298,7 +326,7 @@ def test_chat_resume_queued_twice_starts_one_worker(runs_dir, monkeypatch):
     lock = _held_lock(monkeypatch)
     calls = []
     done = threading.Event()
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: (calls.append(1), done.set()))
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: (calls.append(1), done.set()))
     chat._chat_resume("p", "r1", True)
     out, resumed = chat._chat_resume("p", "r1", True)
     assert "bereits freigegeben" in out
@@ -314,7 +342,7 @@ def test_chat_resume_queued_then_rejected_does_not_resume(runs_dir, monkeypatch)
     _needs_approval_run()
     lock = _held_lock(monkeypatch)
     calls = []
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True)
     chat._chat_resume("p", "r1", False)
     lock.release()
@@ -330,7 +358,7 @@ def test_chat_resume_queued_approval_with_actor_can_be_rejected(runs_dir, monkey
     _needs_approval_run()
     lock = _held_lock(monkeypatch)
     calls = []
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True, actor="ann")
     assert stored_run("r1", "p")["approved_by"] == "ann"
     out, _ = chat._chat_resume("p", "r1", False, actor="bob")
@@ -348,7 +376,7 @@ def test_chat_resume_blocked_worker_revokes_approval(runs_dir, monkeypatch):
     """Loop während des Wartens deaktiviert: Freigabe zurückgenommen, Run erneut entscheidbar."""
     _needs_approval_run()
     lock = _held_lock(monkeypatch)
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: pytest.fail("darf nicht fortsetzen"))
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: pytest.fail("darf nicht fortsetzen"))
     monkeypatch.setattr(chat.pause, "manual_block_reason", lambda *a: "deaktiviert")
     chat._chat_resume("p", "r1", True, actor="ann")
     lock.release()
@@ -384,7 +412,7 @@ def test_requeue_approved_runs(runs_dir, monkeypatch):
     _needs_approval_run("r2")  # nicht freigegeben
     lock = _held_lock(monkeypatch)
     done = threading.Event()
-    monkeypatch.setattr(chat, "run_loop", lambda *a, **k: done.set())
+    monkeypatch.setattr(chat, "execute_run", lambda *a, **k: done.set())
     assert chat.requeue_approved_runs() == ["r1"]
     lock.release()
     assert done.wait(5)

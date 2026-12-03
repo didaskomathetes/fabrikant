@@ -184,7 +184,9 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path, monkeypatch):
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     be._sessions[sid]["sandbox"] = object()
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, wd: ("Ergebnis abgewiesen: Pfad '.git/x' berührt .git", False))
+    monkeypatch.setattr(
+        sandbox, "finish_exchange", lambda ex, wd: ("Ergebnis abgewiesen: Pfad '.git/x' berührt .git", False)
+    )
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -205,7 +207,8 @@ def test_retryable_result_rejection_is_marked_retryable(tmp_path, monkeypatch):
     be.send_prompt(sid, "prompt", str(tmp_path))
     be._sessions[sid]["sandbox"] = object()
     monkeypatch.setattr(
-        sandbox, "finish_exchange",
+        sandbox,
+        "finish_exchange",
         lambda ex, wd: ("Result rejected: does not descend from the base commit", True),
     )
     deadline = time.monotonic() + 10.0

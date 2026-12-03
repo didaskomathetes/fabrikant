@@ -959,6 +959,10 @@ def _run_loop(
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
         paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
+            # The substrate's collect hook runs on the pause path too: a remote run delivers its
+            # worktree bundle with the parked record — nothing waits in the cluster (ADR 0073 §6).
+            if rn.worktree and rn.base is not None and rn.hooks.before_cleanup is not None:
+                rn.hooks.before_cleanup(rn.base)
             _finish_workdir(rn, paused=True)
             return paused
     except Exception as e:

@@ -190,7 +190,7 @@ def test_k8s_launcher_is_registered_and_needs_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("FABRIKANT_K8S_CONFIG", str(path))
     monkeypatch.setattr("fabrikant.k8s.launcher.KubernetesCluster", lambda *a: object())
     launcher = create_launcher("k8s", pool_factory=lambda: None, pool_or_none=lambda: None, run_local=None)
-    assert isinstance(launcher, KubernetesLauncher) and not launcher.supports_resume
+    assert isinstance(launcher, KubernetesLauncher) and launcher.supports_resume, "ADR 0073 §6: gate-resume"
 
     def no_credentials(*_):
         raise ClusterError("no cluster credentials")

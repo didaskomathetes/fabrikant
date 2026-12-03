@@ -193,7 +193,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     failure = _context_exhausted(sid, emit) if exhausted else _session_failure(last)
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
-    fragment = text[-(_FAILURE_TEXT_CHARS - 1):]
+    fragment = text[-(_FAILURE_TEXT_CHARS - 1) :]
     if len(text) > _FAILURE_TEXT_CHARS:
         # the cut can start mid-word; snap to the next word boundary and mark the gap
         # (the ellipsis is part of the budget, so the summary stays one cut, ≤ budget)

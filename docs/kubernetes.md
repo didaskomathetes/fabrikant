@@ -45,10 +45,24 @@ secret is not delivered (the run log says so). `git: push` and `pr` steps push f
 
 Refused before dispatch, with a message in the run:
 
-- approval gates and resume (`approval`, `approval_when`, tier 2 and higher, `human_gate`, `escalation`)
-- `state` and `alert_route` steps, relay specs
+- `state`, `alert_route` and `escalation` steps, relay specs
 - named and default agent connections stored on the server
 - branch names in `git` and `pr` steps with variables that only exist while the run executes
+
+## Approval gates (ADR 0073 §6)
+
+Supported since the pause/resume chain is implemented (#302): the pod runs the `human_gate` step. When it
+classifies the PR as critical, the run parks: the pod delivers a `needs_approval` record together with its
+worktree as a git bundle and ends — nothing waits in the cluster. A human approves (UI, `/api/approve`,
+`fabrikant approve`), and the server dispatches a resume job whose input carries the parked run's record, log
+and worktree bundle; the pod continues the run from the bundle (steps before the gate are not repeated).
+Loops with `approval`, `approval_when` or tier-gated approval park the same way.
+
+Limitations of a remote resume: agent steps that a resume would run again start without their session
+history (agent state in the input is a follow-up — the `develop` loop's gate sits after all agent steps, so
+gate-resume is enough for it); the resumed pod's session-log events are not merged into the original
+session (they appear in the run log file only). A run that delivered no worktree bundle (nothing changed,
+or the bundle was withheld — it contained something that looks like a secret) resumes from the branch base.
 
 The pod has no other branches: a shell command that refers to a further `origin/<branch>` does not find it.
 

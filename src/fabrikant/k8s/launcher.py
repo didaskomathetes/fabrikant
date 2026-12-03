@@ -300,7 +300,12 @@ class KubernetesLauncher(InProcessLauncher):
     """Runs execute as Kubernetes Jobs; the server-side supervising work stays on the in-process pool."""
 
     name = "k8s"
-    supports_resume = False
+    # ADR 0073 §6 (#302): a parked run resumes as a new job whose input carries the parked
+    # run's record, log and — when the run delivered one — its worktree bundle (a run with
+    # no changes resumes from the branch base). Resumes that would re-run agent steps start
+    # those sessions without their history (agent state in the input is a follow-up) — the
+    # develop loop's gate sits after all agent steps, so gate-resume suffices there.
+    supports_resume = True
 
     def __init__(
         self,

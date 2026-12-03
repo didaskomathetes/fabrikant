@@ -22,6 +22,10 @@ class RunRequest:
     note: str = ""
     run_id: str = ""
     resume_id: str | None = None
+    # Substrate dispatch metadata (ADR 0073 §6): the input carries the parked run's
+    # delivered worktree bundle, so the pod can resume it (set by the approve
+    # dispatch; not a run_loop parameter).
+    resume_bundle: bool = False
     initial_vars: dict[str, str] | None = None
     held_scope: str | None = None
     actor: str | None = None
@@ -34,6 +38,8 @@ class RunRequest:
         """Keyword arguments for ``run_loop`` (all fields except ``project`` and ``loop``)."""
         kwargs = asdict(self)
         del kwargs["project"], kwargs["loop"]
+        # Substrate dispatch metadata only; run_loop knows no such parameter.
+        del kwargs["resume_bundle"]
         kwargs["run_id"] = self.run_id or None
         return kwargs
 

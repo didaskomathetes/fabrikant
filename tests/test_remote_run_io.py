@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
+from helpers import put_run
 
 from fabrikant import config, connections, sandbox, secrets
 from fabrikant.launcher import RunRequest
@@ -185,6 +186,61 @@ def test_input_without_repository_starts_empty(tmp_path, projects_dir):
     assert list((tmp_path / "home" / "repos" / "demo").iterdir()) == []
 
 
+def test_resume_input_carries_record_log_and_bundle(tmp_path, projects_dir, monkeypatch):
+    """ADR 0073 §6 (#302): the resume dispatch ships the parked run's record, log and the
+    delivered worktree bundle; unpack seeds the pod's store and points the mirror's loop
+    branch at the bundle tip, so the pod continues the run from the delivered work."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    root = tmp_path / "root"
+    base = _repo(root)
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "origin", "main")
+    spec = {"name": "demo", "root": str(root), "repo": {"branch": "main"}, "loops": {"one": {"steps": []}}}
+
+    # The parked run's delivered worktree state: one commit on top of base, packed as the
+    # result bundle of the run (refs/fabrikant/runs/r-1).
+    (root / "work.txt").write_text("run work\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "run work")
+    _git(root, "update-ref", "refs/fabrikant/runs/r-1", "HEAD")
+    run_dir = tmp_path / "runs" / "demo"
+    run_dir.mkdir(parents=True)
+    bundle = run_dir / "r-1.bundle"
+    _git(root, "bundle", "create", str(bundle), "refs/fabrikant/runs/r-1", f"^{base}")
+    tip = _git(root, "rev-parse", "HEAD")
+    (run_dir / "r-1.log").write_text("[00:00:00] work done\n")
+    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_JSON)  # the pod's throw-away store
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "runs")
+    put_run(
+        "demo",
+        {"id": "r-1", "project": "demo", "loop": "one", "status": "needs_approval", "started": "1", "steps": []},
+    )
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "runs")
+
+    archive = tmp_path / "input.tar.gz"
+    runinput.pack(spec, RunRequest("demo", "one", run_id="r-1", resume_id="r-1", resume_bundle=True), archive)
+    with tarfile.open(archive) as tar:
+        names = tar.getnames()
+    assert runinput.RUN_NAME in names and runinput.RUN_LOG_NAME in names and runinput.RESUME_BUNDLE_NAME in names
+
+    runinput.unpack(archive, tmp_path / "home")
+    checkout = tmp_path / "home" / "repos" / "demo"
+    assert _git(checkout, "rev-parse", "origin/main") == tip, "the mirror's loop branch continues at the bundle tip"
+    record = json.loads((tmp_path / "runs" / "demo" / "r-1.json").read_text())
+    assert record["status"] == "needs_approval"
+    assert (tmp_path / "runs" / "demo" / "r-1.log").read_text().startswith("[00:00:00]")
+
+
+def test_resume_pack_refuses_a_run_that_is_not_parked(tmp_path, projects_dir, monkeypatch):
+    spec = {"name": "demo", "root": str(tmp_path), "loops": {"one": {"steps": []}}}
+    put_run("demo", {"id": "r-1", "project": "demo", "loop": "one", "status": "pass", "started": "1", "steps": []})
+    with pytest.raises(ValueError, match="parked|Freigabe"):
+        runinput.pack(
+            spec, RunRequest("demo", "one", run_id="r-1", resume_id="r-1", resume_bundle=True), tmp_path / "in.tar.gz"
+        )
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
@@ -201,9 +257,9 @@ def test_remote_url_loses_credentials(url, expected):
     ("loop", "extra", "count"),
     [
         ({"steps": [{"type": "shell"}]}, {}, 0),
-        ({"tier": 2, "steps": [{"type": "shell"}]}, {}, 1),
-        ({"steps": [{"type": "shell", "approval_when": {"a": "b"}}]}, {}, 1),
-        ({"steps": [{"type": "human_gate"}, {"type": "state"}, {"type": "alert_route"}]}, {}, 3),
+        ({"tier": 2, "steps": [{"type": "shell"}]}, {}, 0),  # parks remotely, resumes from the bundle (ADR 0073 §6)
+        ({"steps": [{"type": "shell", "approval_when": {"a": "b"}}]}, {}, 0),
+        ({"steps": [{"type": "human_gate"}, {"type": "state"}, {"type": "alert_route"}]}, {}, 2),
         ({"steps": [{"type": "agent", "connection": "x"}]}, {}, 1),
         ({"steps": [{"type": "shell"}]}, {"relay": {}}, 0),
         ({"steps": [{"type": "shell"}]}, {"relay": {"tasks": []}}, 1),
