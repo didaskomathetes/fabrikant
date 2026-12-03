@@ -1,0 +1,105 @@
+"""Trigger health: 401/403 polls degrade the project, alert once, recover on success."""
+
+import urllib.error
+from email.message import Message
+
+import fabrikant
+from fabrikant import trigger_health
+from fabrikant.steps import notify
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", code, "Unauthorized", Message(), None)
+
+
+class _FakeProvider:
+    """Hosting provider whose issue listing either raises or returns a fixed list."""
+
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.calls = 0
+
+    def has_credentials(self) -> bool:
+        return True
+
+    def list_issues(self, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return []
+
+
+def _check(monkeypatch, provider, spec=None):
+    sched = fabrikant.Scheduler()
+    monkeypatch.setattr(fabrikant.scheduler, "get_provider", lambda *a, **k: provider)
+    sched._check_issue("p", "l", spec or {"github": "o/r"}, {"repo": "o/r", "poll": 0})
+    return sched
+
+
+def test_auth_status_only_401_403():
+    assert trigger_health.auth_status(_http_error(401)) == 401
+    assert trigger_health.auth_status(_http_error(403)) == 403
+    assert trigger_health.auth_status(_http_error(500)) is None
+    assert trigger_health.auth_status(ValueError("boom")) is None
+
+
+def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, capsys):
+    provider = _FakeProvider(_http_error(401))
+    _check(monkeypatch, provider)
+
+    degraded = trigger_health.entries("p")
+    assert len(degraded) == 1
+    outage = degraded[0]
+    assert (outage.trigger, outage.repo, outage.status) == ("on_issue", "o/r", 401)
+    assert trigger_health.is_degraded("p")
+
+    out = capsys.readouterr().out
+    assert "on_issue" in out and "o/r" in out and "401" in out
+
+    # The second failed poll is still in the same outage: no duplicate state.
+    _check(monkeypatch, provider)
+    assert trigger_health.entries("p") == degraded
+
+
+def test_success_clears_degraded_state(monkeypatch):
+    _check(monkeypatch, _FakeProvider(_http_error(403)))
+    assert trigger_health.is_degraded("p")
+
+    _check(monkeypatch, _FakeProvider())
+    assert not trigger_health.is_degraded("p")
+    assert trigger_health.entries("p") == []
+
+
+def test_notify_sends_once_per_outage(monkeypatch):
+    posts: list[str] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: (posts.append(url) or 200, "ok"))
+    spec = {"github": "o/r", "notify": {"slack": "https://hooks.example/x"}}
+    provider = _FakeProvider(_http_error(401))
+
+    _check(monkeypatch, provider, spec)
+    _check(monkeypatch, provider, spec)
+    assert len(posts) == 1  # one alert for the outage, not one per poll
+
+    _check(monkeypatch, _FakeProvider(), spec)  # recovery
+    _check(monkeypatch, provider, spec)  # a new outage alerts again
+    assert len(posts) == 2
+
+
+def test_non_auth_error_does_not_degrade(monkeypatch):
+    _check(monkeypatch, _FakeProvider(_http_error(500)))
+    assert not trigger_health.is_degraded("p")
+
+
+def test_list_entries_exposes_degraded_project(monkeypatch):
+    from fabrikant import cli
+
+    monkeypatch.setattr(
+        cli, "load_projects", lambda: {"p": {"repo": {"branch": "main"}, "loops": {}, "description": ""}}
+    )
+    trigger_health.record_failure("p", "l", "on_pr", "o/r", 403)
+
+    entry = cli._list_entries()[0]
+
+    assert entry["degraded"] is True
+    assert entry["trigger_health"][0]["repo"] == "o/r"
+    assert "degraded" in cli._degraded_note(trigger_health.entries("p"))

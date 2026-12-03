@@ -21,6 +21,7 @@ from . import (
     spec_sources,
     specschema,
     templates,
+    trigger_health,
 )
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
 from .engine import reject_run, run_loop
@@ -96,17 +97,32 @@ def _loop_entry(name: str, lname: str, ldef: dict) -> dict:
     }
 
 
+def _degraded_note(entries: list[trigger_health.DegradedTrigger]) -> str:
+    """Marker for a project whose polling triggers reject their credentials."""
+    if not entries:
+        return ""
+    parts = [f"{e.trigger} {e.repo} HTTP {e.status}" for e in entries]
+    return "  ⚠ degraded: " + ", ".join(parts)
+
+
 def _list_entries() -> list[dict]:
-    """Projects with their loops and effective run states (pause.py, ADR 0019)."""
+    """Projects with their loops and effective run states (pause.py, ADR 0019).
+
+    ``degraded``/``trigger_health`` come from persisted trigger polls
+    (``trigger_health.py``); a rejected token is visible here even when the
+    scheduler log is not being watched."""
     entries = []
     for name, spec in load_projects().items():
         repo = spec.get("repo") or {}
+        degraded = trigger_health.entries(name)
         entries.append(
             {
                 "name": name,
                 "error": spec.get("_error"),
                 "description": spec.get("description", ""),
                 "branch": repo.get("branch"),
+                "degraded": bool(degraded),
+                "trigger_health": [e.to_dict() for e in degraded],
                 "loops": [_loop_entry(name, lname, ldef) for lname, ldef in spec.get("loops", {}).items()],
                 **pause.effective_state_detail(name),
             }
@@ -117,7 +133,8 @@ def _list_entries() -> list[dict]:
 def cmd_list(args):
     """Lists projects and loops, with paused/disabled state and resume time (ADR 0019).
 
-    ``--json`` prints the same data as JSON (state per project and loop).
+    ``--json`` prints the same data as JSON (state per project and loop, plus
+    whether polling triggers are degraded).
     """
     if getattr(args, "json", False):
         print(json.dumps({"projects": _list_entries()}, indent=2, ensure_ascii=False))
@@ -127,7 +144,10 @@ def cmd_list(args):
             print(f"✖ {e['name']}: {e['error']}")
             continue
         branch = f"  @ {e['branch']}" if e["branch"] else ""
-        print(f"● {e['name']}  {e['description']}{branch}{_state_note(e['state'], e['until'])}")
+        print(
+            f"● {e['name']}  {e['description']}{branch}{_state_note(e['state'], e['until'])}"
+            f"{_degraded_note(e['trigger_health'])}"
+        )
         for loop in e["loops"]:
             trigs = ", ".join(loop["triggers"])
             print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_loop_state_note(loop)}")

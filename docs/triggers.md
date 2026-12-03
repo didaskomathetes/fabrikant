@@ -42,6 +42,10 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   outsiders. `forks: true` includes them; use it only for loops whose agents hold no credentials. A pull
   request whose origin the host does not report counts as a fork. Retries follow the same rule: a retry of a
   run on a fork's pull request starts nothing unless the trigger sets `forks: true`.
+- **Polling failures** — when an `on_issue` or `on_pr` poll is rejected with HTTP 401/403 (expired/invalid
+  token), the scheduler logs the trigger, repo and status, and marks the project degraded in
+  `fabrikant list` and the web UI. The project stays degraded until a poll succeeds again. With `notify`
+  configured, one alert is sent per outage (not per poll). Fixed state: `state/trigger-health.json` (ADR 0077).
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
   header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Replay protection via
   `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
