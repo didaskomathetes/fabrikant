@@ -359,6 +359,39 @@ def test_agent_prose_failure_retries_exhausted_reports_prose(monkeypatch):
     assert fake.attempt == 1
 
 
+def test_agent_prose_failure_with_exhausted_context_is_not_retried(monkeypatch):
+    """Context exhaustion wins over a prose-only ending: the same prompt cannot heal it."""
+    prose = {
+        "status": "failed",
+        "text": "I added the tests. Prompt is too long for the model.",
+        "prose_failure": True,
+    }
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert fake.attempt == 1
+    assert any("Kontextfenster erschöpft" in line for line in emits)
+
+
+def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypatch):
+    """A truncated stream keeps its class `transient` after all restarts (run retry can pick it up)."""
+    failed = {"status": "failed", "text": "OpenAI Chat stream ended without finish_reason"}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert fake.attempt == 3
+
+
+def test_restart_reason_prefers_prose_then_transient():
+    """The restart-cause helper keeps the message choice deterministic (prose before transient)."""
+    trans = agent_step.Failure(agent_step.FailureKind.TRANSIENT)
+    outcome = agent_step.Failure(agent_step.FailureKind.OUTCOME)
+    assert agent_step._restart_reason({"prose_failure": True, "retryable": True}, trans) == "prose"
+    assert agent_step._restart_reason({"retryable": True}, outcome) == "transient"
+    assert agent_step._restart_reason({}, trans) == "transient"
+    assert agent_step._restart_reason({}, outcome) is None
+
+
 # ---------------------------------------------------------------- Transport-Fehler (ADR 0012)
 class _FlakyBackend:
     """Backend-Fake für Transport-Fehler-Tests: `poll()` liefert pro Aufruf den

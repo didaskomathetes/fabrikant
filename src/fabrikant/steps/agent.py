@@ -160,6 +160,18 @@ def _session_failure(last: dict) -> Failure:
     return classify_agent_output(str(last.get("text") or ""))
 
 
+def _restart_reason(last: dict, failure: Failure) -> str | None:
+    """Why a failed session is worth restarting: ``"prose"`` (the model ended with prose instead
+    of a result), ``"transient"`` (retryable status or text-classified transient error, e.g. a
+    truncated stream), or ``None``. Context exhaustion is decided by the caller — it wins over
+    both reasons."""
+    if last.get("prose_failure"):
+        return "prose"
+    if last.get("retryable") or failure.kind is FailureKind.TRANSIENT:
+        return "transient"
+    return None
+
+
 def _context_exhausted(sid: str, emit) -> Failure:
     """Context window full: warn loudly in the run log. A retry of the same prompt fails again →
     ``outcome``, no automatic restart."""
@@ -450,33 +462,24 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     # (e.g. a truncated stream) restart as well; context exhaustion does not.
                     exhausted = is_context_exhausted(str(last.get("text") or ""))
                     failure = _session_failure(last)
-                    restart = (
-                        last.get("retryable") or last.get("prose_failure") or failure.kind is FailureKind.TRANSIENT
-                    )
-                    if restart and not exhausted and attempt < max_retries:
+                    reason = _restart_reason(last, failure)
+                    if reason and not exhausted and attempt < max_retries:
                         wait = 5 * (attempt + 1)
-                        if last.get("prose_failure"):
-                            emit(
-                                _t(
-                                    "steps.agent.agent_prose_failure_retry_in",
-                                    backend_name=backend_name,
-                                    v2=str(last.get("text", ""))[:80],
-                                    wait=wait,
-                                    v4=attempt + 2,
-                                    v5=max_retries + 1,
-                                )
+                        key = (
+                            "steps.agent.agent_prose_failure_retry_in"
+                            if reason == "prose"
+                            else "steps.agent.agent_transient_error_retry_in"
+                        )
+                        emit(
+                            _t(
+                                key,
+                                backend_name=backend_name,
+                                v2=str(last.get("text", ""))[:80],
+                                wait=wait,
+                                v4=attempt + 2,
+                                v5=max_retries + 1,
                             )
-                        else:
-                            emit(
-                                _t(
-                                    "steps.agent.agent_transient_error_retry_in",
-                                    backend_name=backend_name,
-                                    v2=str(last.get("text", ""))[:80],
-                                    wait=wait,
-                                    v4=attempt + 2,
-                                    v5=max_retries + 1,
-                                )
-                            )
+                        )
                         carry = _agent_usage(last, backend_name, model, carry, billing)
                         time.sleep(wait)
                         break  # → next for iteration (new session)
