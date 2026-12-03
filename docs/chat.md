@@ -56,12 +56,15 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the
   key separately from the DB.
-- Connections are **host state**: on Kubernetes (`FABRIKANT_LAUNCHER=k8s`) a step runs in a worker pod that does
-  not have the server's state database, so UI-defined connections do not reach it. Configure a complete env
-  provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`) and
-  reference it in an LLM/opencode step as `<env-provider>/<model>`; agent steps can use `FABRIKANT_AGENT_*`
-  (`connection: env`). The unknown-connection error says this; a shared database for the orchestrator job
-  (ADR 0075, stage 2) will remove the limitation.
+- Connections are **host state**: on Kubernetes (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, or
+  `sandbox.kubernetes.enabled` in the Helm chart) a sandboxed step runs in a worker pod that does not have the
+  server's state database, so UI-defined connections do not reach it. Configure a complete env provider instead
+  (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it
+  with `provider: <env-provider>` (optionally `model: <model>`); a sandboxed `opencode` agent step references
+  `<env-provider>/<model>`. Other agent steps can use `FABRIKANT_AGENT_*` (`connection: env`). The
+  unknown-connection error says this. Stage 3 resolves connections in the run orchestrator, which has the
+  database, and hands only the values a step needs to the execution explicitly; execution pods still get no
+  database access (ADR 0075).
 
 ```yaml
 steps:

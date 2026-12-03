@@ -269,6 +269,22 @@ def test_env_agent_connection_resolves_without_a_state_db(monkeypatch):
     assert (out["backend"], out["endpoint"], out["model"]) == ("opencode", "http://e:1", "p/m")
 
 
+def test_display_only_fallback_hides_env_agent_password_without_a_state_db(monkeypatch):
+    """``with_secret=False`` promises no password; the env fallback must strip the env secret too."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "env-secret-123")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"}, with_secret=False)
+    assert "password" not in out
+    assert connections.resolve_connection(None, AGENT, with_secret=False).secret == ""
+
+
 def test_resolve_default_llm_falls_back_to_env_without_a_state_db(monkeypatch):
     """A worker's unreadable state DB must not hide the default env LLM provider either."""
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")

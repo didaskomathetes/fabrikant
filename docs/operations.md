@@ -56,8 +56,10 @@ the server pod, without the Docker sandbox.
 
 The step namespace and workers have no server state database, so connections created in the web UI (ADR 0052) do not
 reach them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`,
-`FABRIKANT_LLM_<NAME>_MODEL`) and reference it as `<env-provider>/<model>`; agent steps can use `FABRIKANT_AGENT_*`
-(`connection: env`). A shared database for the orchestrator job (ADR 0075, stage 2) will remove the limitation.
+`FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it with `provider: <env-provider>` (optionally `model: <model>`);
+a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other agent steps can use `FABRIKANT_AGENT_*`
+(`connection: env`). Stage 3 will resolve connections in the run orchestrator, which has the database, and hand only
+the values a step needs to the execution explicitly; execution pods still get no database access (ADR 0075).
 
 ## Worker pool
 

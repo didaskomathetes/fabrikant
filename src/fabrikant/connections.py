@@ -280,9 +280,13 @@ def env_connections() -> list[Connection]:
 
 
 def list_connections(kind: ConnectionKind | None = None, *, with_secret: bool = True) -> list[Connection]:
-    """All connections: env first, UI connections replace env entries of the same name."""
+    """All connections: env first, UI connections replace env entries of the same name.
+
+    ``with_secret=False`` never exposes a secret, including those read from the environment."""
     merged: dict[tuple[ConnectionKind, str], Connection] = {}
     for c in env_connections() + db_connections(with_secret=with_secret):
+        if not with_secret and c.secret:
+            c = replace(c, secret="")
         if kind is None or c.kind is kind:
             merged[(c.kind, c.name)] = c
     return list(merged.values())
@@ -297,9 +301,13 @@ def default_connection(kind: ConnectionKind, *, with_secret: bool = True) -> Con
     return next((c for c in db_connections(kind, with_secret=with_secret) if c.is_default), None)
 
 
-def _env_connection(name: str | None, kind: ConnectionKind) -> Connection | None:
-    """Env connection by name, or the first of the kind for the default lookup (``name=None``)."""
-    return next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
+def _env_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Env connection by name, or the first of the kind for the default lookup (``name=None``).
+
+    ``with_secret=False`` strips the env secret, so the display-only contract of
+    :func:`apply_to_step` holds on the fallback path too."""
+    conn = next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
+    return replace(conn, secret="") if conn is not None and not with_secret else conn
 
 
 def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
@@ -315,7 +323,7 @@ def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: b
         return get_connection(name, kind, with_secret=with_secret)
     except Exception:
         log.warning(_t("connections.state_db_unreadable"), exc_info=True)
-        return _env_connection(name, kind)
+        return _env_connection(name, kind, with_secret=with_secret)
 
 
 def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:
