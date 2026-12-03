@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import gitops
+from fabrikant import gitops, specs
 from fabrikant.failures import ConfigError
+from fabrikant.i18n import t
 from fabrikant.steps import pr_review
 
 APPROVED = json.dumps({"verdict": "approved", "findings": [], "summary": "ok"})
@@ -1257,3 +1258,41 @@ def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]
+
+
+# ---------------------------------------------------------------- comment_only
+@pytest.mark.parametrize(("verdict", "key"), [(APPROVED, "approved"), (CHANGES, "changes_requested")])
+def test_comment_only_never_approves_or_requests_changes(monkeypatch, tmp_path, verdict, key):
+    """`comment_only: true` posts a COMMENT review whose first line names the verdict; the marker keeps it."""
+    calls = _patch(monkeypatch, [verdict])
+    step = {"repo": "o/r", "model": "m2", "comment_only": True, "max_rounds": 0}
+    pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    [(token, payload)] = calls["reviews"]
+    assert token == "tok-reviewer"
+    assert payload["event"] == "COMMENT"
+    label = t("steps.pr_review.comment_verdict", verdict=pr_review._verdict_label(key))
+    assert payload["body"].startswith(label + "\n\n")
+    assert "<!-- fabrikant-review verdict=" in payload["body"]
+
+
+def test_without_comment_only_the_verdict_is_the_review_event(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [APPROVED])
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    [(_token, payload)] = calls["reviews"]
+    assert payload["event"] == "APPROVE"
+    assert not payload["body"].startswith(t("steps.pr_review.comment_verdict", verdict=""))
+
+
+@pytest.mark.parametrize(
+    ("step", "valid"),
+    [
+        ({"type": "pr_review", "comment_only": True}, True),
+        ({"type": "pr_review", "comment_only": "yes"}, False),
+        ({"type": "shell", "comment_only": True}, False),
+        ({"type": "shell", "sandboxed": True}, True),
+        ({"type": "agent", "sandboxed": True}, False),
+    ],
+)
+def test_boolean_step_flags_are_validated(step, valid):
+    errors = specs._validate_step_common(step, "loop x step 0")
+    assert (not errors) is valid
