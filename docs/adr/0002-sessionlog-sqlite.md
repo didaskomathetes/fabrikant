@@ -18,6 +18,59 @@ defined in P1 (as the P2 end schema)."
 Goal: a SQLite session log that carries the **end schema** in P1. P2 then swaps
 only the storage backend (Postgres = SQLite + server), not the semantics.
 
+## Overview
+
+One SQLite file holds four tables: a `sessions` row per run, with append-only
+`events`, `artifacts` and `checkpoints` hanging off it.
+
+```mermaid
+erDiagram
+    sessions ||--o{ events : "session_id"
+    sessions ||--o{ artifacts : "session_id"
+    sessions ||--o{ checkpoints : "session_id"
+
+    sessions {
+        TEXT session_id PK
+        TEXT project
+        TEXT loop
+        TEXT trigger
+        TEXT status
+        TEXT spec_hash
+        TEXT started_at
+        TEXT finished_at
+        INTEGER tokens_in
+        INTEGER tokens_out
+        REAL cost_usd
+        TEXT source
+    }
+    events {
+        INTEGER id PK
+        TEXT session_id FK
+        INTEGER seq
+        TEXT ts
+        TEXT kind
+        TEXT step_name
+        TEXT step_type
+        TEXT status
+        TEXT data
+    }
+    artifacts {
+        INTEGER id PK
+        TEXT session_id FK
+        TEXT step_name
+        TEXT kind
+        TEXT path
+        TEXT created_at
+    }
+    checkpoints {
+        TEXT session_id PK,FK
+        INTEGER step_idx PK
+        TEXT step_name
+        TEXT status
+        TEXT data
+    }
+```
+
 ## Decision
 
 **One SQLite file as an append-only event store** next to the run JSONs. The

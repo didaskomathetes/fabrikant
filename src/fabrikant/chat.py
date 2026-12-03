@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import _validate_spec, load_projects, load_spec, spec_path
 from .steps import _notify
+from .steps.notify import ChannelResult, alert_summary
 
 _CHAT_MAX_TOKENS = 8000
 # Config hint for the copilot (details: docstring of `llm`). CLI providers
@@ -253,7 +255,7 @@ def requeue_approved_runs() -> list[str]:
 
 def _chat_alert_test(project: str | None) -> str:
     projects = load_projects()
-    sent_all = []
+    sent_all: list[ChannelResult] = []
     for name, spec in projects.items():
         if spec.get("_error"):
             continue
@@ -268,10 +270,10 @@ def _chat_alert_test(project: str | None) -> str:
             "id": f"test-{config.now_id()}",
             "trigger": "chat-test",
         }
-        sent_all += [f"{name}:{s}" for s in _notify(spec, rec)]
+        sent_all += [replace(r, label=f"{name}:{r.label}") for r in _notify(spec, rec)]
     if not sent_all:
         return t("chat.alert_no_notify")
-    return t("chat.alert_sent", sent=", ".join(sent_all))
+    return alert_summary(sent_all)
 
 
 def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id: str = "") -> str | None:
@@ -319,8 +321,13 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
     if not res["text"]:
         return t("chat.llm_empty", reason=res["finish_reason"])
     text = res["text"].strip()
-    # Spec-Vorschlag? → validieren + pfeilen
+    # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
+    # at the end is a truncation that can still yield a complete, usable YAML.
     m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
+    truncated = False
+    if not m:
+        m = re.search(r"```ya?ml\n(.*)", text, re.S)
+        truncated = m is not None
     if m:
         try:
             import yaml
@@ -335,12 +342,14 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
                 with _pending_guard:
                     _pending_specs[name] = (m.group(1).strip(), p)
                 text += t("chat.proposal_valid", name=name, path=p)
+                if truncated:
+                    text += t("chat.proposal_truncated_recovered", name=name)
+            elif truncated:
+                text += t("chat.proposal_truncated")
         except Exception as e:
-            text += t("chat.proposal_invalid", error=e)
-    elif re.search(r"```ya?ml", text):
-        # Opening fence without closing one → answer was truncated
-        # (max_tokens/context) → no applicable proposal.
-        text += t("chat.proposal_truncated")
+            # An unterminated fence that does not parse is still just truncated;
+            # keep the actionable retry hint instead of a parse error.
+            text += t("chat.proposal_truncated") if truncated else t("chat.proposal_invalid", error=e)
     return text
 
 

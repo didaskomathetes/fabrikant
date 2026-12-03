@@ -15,6 +15,24 @@ The gap (#130): mark a known-good run's outcome as a baseline, then — after a
 pipeline/spec change — re-run the loop and report whether the stable outcome
 drifted. The end goal is a CI gate that fails when a loop regresses.
 
+## Overview
+
+A golden pins the stable outcome of a loop as a committed baseline; the eval
+re-executes the loop with the baseline run's pinned inputs and compares only
+the stable surface. Any drift forces a deliberate re-baseline.
+
+```mermaid
+flowchart TD
+    A["capture: pin a known-good run's stable outcome"] --> B["golden baseline committed beside the spec<br/>loop, baseline_run, spec_hash, expect (status + per-step status/verdict)"]
+    B --> C["eval: re-execute the loop with the baseline run's pinned inputs (replay)"]
+    C --> D{"stable outcome vs. golden<br/>(a changed spec_hash is expected, not an error)"}
+    D -- "no drift (diffs empty)" --> E["exit 0 — no regression"]
+    D -- "drift (new/missing step, verdict or status flip)" --> F["exit 1 — regression"]
+    F --> G["deliberate re-baseline (re-capture)"]
+    G --> B
+    E --> H["CI gate: opt-in workflow_dispatch workflow, job fails on regression"]
+```
+
 ## Decision
 
 **Golden** pins the *stable outcome* of a loop as a reviewable, committed

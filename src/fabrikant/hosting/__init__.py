@@ -20,6 +20,7 @@ from .base import (
     GITHUB_HOST,
     BaseProvider,
     Comment,
+    Commit,
     CompareResult,
     FileChange,
     HostingConfigError,
@@ -30,12 +31,13 @@ from .base import (
     PullRequest,
     RepoRef,
     WebhookEvent,
+    change_key,
     repo_host,
 )
 from .github import GitHubProvider
 from .gitlab import GitLabProvider, gitlab_token
 from .registry import ENTRY_POINT_GROUP, get_factory, load_entry_points, register_provider, registered_providers
-from .select import current_spec, get_provider, spec_context
+from .select import current_spec, get_provider, spec_context, subprocess_env
 
 # Discover third-party providers (``fabrikant.hosting_provider`` entry point). Built-ins
 # already self-registered at import above; this adds any installed plugins.
@@ -46,6 +48,7 @@ __all__ = [
     "GITHUB_HOST",
     "BaseProvider",
     "Comment",
+    "Commit",
     "CompareResult",
     "FileChange",
     "GitHubProvider",
@@ -58,6 +61,7 @@ __all__ = [
     "PullRequest",
     "RepoRef",
     "WebhookEvent",
+    "change_key",
     "current_spec",
     "get_factory",
     "get_provider",
@@ -67,4 +71,5 @@ __all__ = [
     "registered_providers",
     "repo_host",
     "spec_context",
+    "subprocess_env",
 ]

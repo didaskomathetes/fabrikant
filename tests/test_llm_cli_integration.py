@@ -36,7 +36,7 @@ def test_cli_gets_system_and_user_prompt(agent_runtime, temp_root, cli):
     answer = _ask(cli, "hello")
 
     assert "be-brief" in answer and "hello" in answer
-    assert (CONTAINER_CWD in answer) is (agent_runtime == "docker")
+    assert (CONTAINER_CWD in answer) is (agent_runtime != "host")
     assert list(temp_root.iterdir()) == []  # system file, scratch repository and exchange are gone
 
 

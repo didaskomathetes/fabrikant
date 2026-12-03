@@ -9,6 +9,22 @@ human had to wait and then click again. With many trigger runs (on_issue/on_pr
 reconcile, ADR 0014) the project is almost always busy, so approving was
 effectively blocked.
 
+## Overview
+
+An approval given while the project lock is held is not rejected: the run is queued, a resume worker waits for the
+lock, and after acquiring it the status is re-checked — a reject while waiting wins.
+
+```mermaid
+stateDiagram-v2
+    [*] --> needs_approval
+    needs_approval --> approval_queued: approve while the project lock is held (record gets approval_queued, resumed = true)
+    approval_queued --> waiting_for_lock: resume worker waits blocking for the project lock
+    waiting_for_lock --> recheck_status: lock acquired
+    recheck_status --> needs_approval: reject while waiting wins (no resume)
+    recheck_status --> resumed: resume the run
+    resumed --> [*]
+```
+
 ## Decision
 
 - Approving while the lock is held is **accepted and queued**: the run record

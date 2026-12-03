@@ -71,9 +71,9 @@ files), and the step fails as `outcome`.
 | Backend | Transport | Model | Notes |
 |---|---|---|---|
 | `opencode` | HTTP (`opencode serve`, 1.19+) | `FABRIKANT_AGENT_MODEL` (provider/id) | needs `FABRIKANT_AGENT_ENDPOINT`; session API, polling; containment via edit/bash permissions (relative to the workdir) |
-| `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on PATH; prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
-| `codex` | CLI (`codex exec`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on PATH; prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
-| `copilot` | CLI (`copilot -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on PATH; prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
+| `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
+| `codex` | CLI (`codex exec`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
+| `copilot` | CLI (`copilot -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
 
 ## opencode (P1)
 
@@ -120,6 +120,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   ```yaml
   - type: agent
     backend: claude_code
+    prompt_file: prompts/review.md
     tools: [Read, Grep, Glob, Edit, Write]
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
@@ -150,7 +151,9 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
 
 - **Permissions:** default `--allow-all-tools` (the agent edits files + shell). Override with `step.tools` /
   `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`. Real isolation (non-root/container/VM)
-  is a deployment prerequisite, not a config option.
+  is a deployment prerequisite, not a config option. Note: the read-only default of `pr_review` review rounds
+  cannot be expressed with copilot — the tool list has no documented read-only set, so a copilot review round
+  runs with the backend default (all tools) unless the step sets `tools` itself.
 - **Model:** `--model <name>` (e.g. `gpt-5.3-codex`, `claude-haiku-4.5`); optional — the CLI has a default model.
   An `anthropic/` prefix (opencode convention) is stripped.
 - **Output:** `--output-format json` → JSONL (one JSON line per event). The schema isn't fully documented, so
@@ -185,7 +188,9 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
-  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. The other host content is
+  comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
+  through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
+  another repository. The other host content is
   fabrikant's helper scripts (the packaged `{fabrikant_scripts}` and, in a checkout, `{fabrikant_home}/scripts`),
   mounted read-only at the same path. All mount sources
   are paths as fabrikant sees them, but the Docker daemon resolves them: run fabrikant on the daemon's host. From
@@ -194,6 +199,35 @@ Can be enabled individually; see the ADRs.
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
   `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
+- **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
+  sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
+  (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
+  (at server start and for every execution), never a silent fallback to the host. Every adapter passes the same contract suite
+  (`tests/test_sandbox_runtime_contract.py`).
+  The runtime also answers where an agent CLI has to exist: without the sandbox on the server's `PATH` (checked
+  before the session starts); with it in the sandbox image only, never on the server. A CLI missing from the image
+  fails the session with exit 127 as `environment`, naming the CLI and `FABRIKANT_SANDBOX_IMAGE`.
+- **Kubernetes runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1):** each
+  execution runs in its own pod in `FABRIKANT_K8S_NAMESPACE`, with the same git exchange and result checks as Docker.
+  The pod meets the `restricted` Pod Security Standard and has no ServiceAccount token. The server streams the bundle,
+  stdin and helper files in over the Kubernetes API, runs the command over an exec stream whose stdout and stderr it
+  forwards while the command runs, and copies the result bundle back (sizes bounded while reading). The environment
+  travels over the exec stream into a memory-backed volume and is deleted before the command starts: no credential
+  in the argv, the pod spec, a Secret or on a disk. A pod that does not start within `FABRIKANT_K8S_STARTUP_TIMEOUT`
+  fails the step (class `environment`) independently of the step timeout; an unreachable Kubernetes API fails it as
+  `transient`. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
+  pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
+  namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
+  never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
+  `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
+  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
+  Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
+  64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
+  step namespace chart [`deploy/helm/fabrikant-steps`](../deploy/helm/fabrikant-steps/README.md) (egress proxy,
+  default-deny NetworkPolicies, the executor Role) and set `FABRIKANT_K8S_PROXY_URL` and `FABRIKANT_K8S_GATE_IMAGE`.
+  Every pod then starts with an isolation gate that fails it, before any untrusted code runs, unless the Kubernetes
+  API, cloud metadata, the internet and DNS are unreachable and the proxy is reachable. Only for clusters whose
+  network plugin does not enforce NetworkPolicies: `FABRIKANT_K8S_NETWORK_ISOLATION=off` (the server warns at start).
 
 ## opencode setup and behavior
 
@@ -218,6 +252,10 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
 - Robust against transient backend/transport errors (ADR 0012): if `poll()`/`transcript()` throws (e.g.
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
+- Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
+  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
+  restarted.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

@@ -28,7 +28,7 @@ from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import CopilotBackend
-from .failures import StepFailure, classify_agent_output
+from .failures import StepFailure, classify_agent_output, from_result
 from .i18n import t
 from .runmodel import FailureKind
 
@@ -145,6 +145,9 @@ def complete(
         raise LlmCliError(f"{cli}: {e}", FailureKind.ENVIRONMENT) from e
     if res["status"] != "done":
         text = str(res.get("text") or "")
-        failure = classify_agent_output(text)
+        # The adapter's own class first (e.g. a CLI missing from the sandbox image), the text otherwise.
+        failure = from_result(res)
+        if failure.kind is FailureKind.UNKNOWN:
+            failure = classify_agent_output(text)
         raise LlmCliError(f"{cli}: {text or 'fehlgeschlagen'}", failure.kind, failure.retry_after)
     return res.get("text") or "", res.get("tokens") or {}

@@ -1,55 +1,75 @@
-# ADR 0052: Benannte Verbindungen — LLM-Provider und Agent-Backends in der UI konfigurieren
+# ADR 0052: Named connections — configuring LLM providers and agent backends in the UI
 
-**Status:** Akzeptiert (2026-11-06) — mit dem Merge von PR #508; dazu Warnung in `fabrikant validate`
-bei unbekannter `connection:` und UI-Hinweis für Secrets unter der Masking-Grenze. Vorgeschlagen 2026-11-04.
-**Baut auf:** ADR 0030 (Auth/Rollen), ADR 0034 (SQL-Run-Store), ADR 0049 (UI-i18n). Umsetzung der Settings-Anforderung aus `features.md` (erste Stufe).
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-06) — with the merge of PR #508; together with a warning in `fabrikant validate`
+for an unknown `connection:` and a UI hint for secrets below the masking limit. Proposed 2026-11-04.
+**Builds on:** ADR 0030 (auth/roles), ADR 0034 (SQL run store), ADR 0049 (UI i18n). Implements the settings requirement from `features.md` (first stage).
 
-LLM-Provider (`FABRIKANT_LLM_<NAME>_*`) und das Agent-Backend (`FABRIKANT_AGENT_*`) sind nur per Env-Datei
-konfigurierbar; jede Änderung braucht Dateizugriff und Neustart. Credentials (API-Keys, opencode-Passwort)
-liegen im Klartext in `fabrikant.env`. Gewünscht sind **benannte Verbindungen**, die ein Admin in einem
-Settings-Menü der UI pflegt und die Steps beim Namen referenzieren.
+## Context
 
-Erste Stufe: LLM-Provider und Agent-Backends. GitHub, GitHub-Apps und SonarQube folgen mit demselben
-Modell (eigene `kind`-Werte), sobald der Token-Refresh-Ablauf (ADR 0010) dafür angepasst ist.
+LLM providers (`FABRIKANT_LLM_<NAME>_*`) and the agent backend (`FABRIKANT_AGENT_*`) can only be configured
+via env file; every change needs file access and a restart. Credentials (API keys, opencode password)
+are stored in plain text in `fabrikant.env`. What is wanted are **named connections** that an admin maintains in a
+settings menu of the UI and that steps reference by name.
 
-## Entscheidung
+First stage: LLM providers and agent backends. GitHub, GitHub Apps and SonarQube follow with the same
+model (own `kind` values) once the token refresh flow (ADR 0010) has been adapted for it.
 
-1. **Datenmodell:** Tabelle `connections` im SQL-Store (Alembic-Revision 0002, unabhängig vom
-   Run-Store-Backend immer über `FABRIKANT_DB_URL`): `name` (PK), `kind` (`llm` | `agent`), `driver`
-   (Agent: Backend-Name; LLM: `http` oder CLI-Name), `endpoint`, `model`, `username`, `secret`,
-   `is_default`. Ein Default je Art.
-2. **Secrets verschlüsselt:** `secret` ist ein Fernet-Token (`cryptography`). Schlüssel aus
-   `FABRIKANT_SECRET_KEY`, sonst `state/secret.key` (beim ersten Bedarf mit Modus 0600 erzeugt). Die API
-   gibt Secrets nie aus (`secret_set`); beim Speichern behält ein fehlendes `secret` den alten Wert,
-   `clear_secret` löscht ihn. Entschlüsselte Werte werden beim Log-/Record-Masking
-   (`secrets.register_source`) mitmaskiert. Ist der Schlüssel verloren, ist das Secret leer
-   (Warnung im Log) — der Admin trägt es neu ein.
-3. **Env bleibt gültig:** Env-Provider und `FABRIKANT_AGENT_*` erscheinen als schreibgeschützte
-   Verbindungen (`source: env`; Agent-Verbindung `env`). Bei Namensgleichheit gewinnt die UI-Verbindung
-   („Überschreiben“ in der UI). Keine Migration, kein Breaking Change.
-4. **Auflösung im Step:** `connections.apply_to_step` ergänzt vor dem Dispatch (`engine._dispatch_step`)
-   `backend/endpoint/model/username/password` eines `agent`-/`review`-/`pr_review`-Steps. Rangfolge:
-   **Step-Felder > `connection:` im Step > Default-Verbindung > Env.** Die Default-Verbindung greift nur,
-   wenn das Step-`backend` fehlt oder zu ihrem Treiber passt; ein explizites `connection:` mit
-   abweichendem `backend` oder unbekanntem Namen ist ein Environment-Fehler. Die Backends bleiben
-   unverändert. LLM-Verbindungen fließen über `llm.list_providers()` in die bestehende Provider-Auswahl
-   (`provider:` im Step, aktiver Provider im Chat).
-5. **API und Rechte:** `GET /api/connections` (viewer; Liste ohne Secrets + wählbare Treiber),
-   `PUT`/`DELETE /api/connections/<name>` (admin). Schreibzugriffe laufen durch die bestehende
-   Origin-/CSRF-Prüfung.
-6. **UI:** ⚙-Button im Header öffnet den Dialog „Einstellungen · Verbindungen“ (Liste, Anlegen,
-   Bearbeiten, Löschen; i18n de/en).
+## Overview
 
-## Nicht Teil dieser Entscheidung
+When a step is dispatched, the precedence is step fields > `connection:` > default connection > env;
+env providers appear as read-only connections.
 
-- Verbindungstest („Test“-Button), Rotation des `FABRIKANT_SECRET_KEY`, GitHub/SonarQube-Verbindungen.
-- Per-Projekt-Zuordnung von Verbindungen (ein Step wählt per Name).
+```mermaid
+flowchart TD
+    A["dispatch of an agent/review/pr_review step"] --> B{"step fields set (backend/endpoint/model/…)?"}
+    B -- "yes" --> Z["step fields apply"]
+    B -- "no" --> C{"explicit connection: in the step?"}
+    C -- "yes" --> C1{"known and backend matches?"}
+    C1 -- "no" --> E["environment error"]
+    C1 -- "yes" --> D["named connection (UI)"]
+    C -- "no" --> F{"default connection fits (backend missing or driver matches)?"}
+    F -- "yes" --> G["default connection"]
+    F -- "no" --> H["env connection (read-only, source: env)"]
+```
 
-## Konsequenzen
+## Decision
 
-- Neue Abhängigkeit `cryptography`.
-- Die DB-Datei enthält verschlüsselte Secrets; Schlüssel und DB gehören nicht in dasselbe Backup ohne Schutz.
-- Mehrere fabrikant-Prozesse auf derselben DB sehen Änderungen des Masking-Caches erst nach Neustart.
-- `pr_review`-Fix-Runden übernehmen Backend/Modell des Builders (ADR 0010), nicht die Verbindung des Reviewers.
+1. **Data model:** table `connections` in the SQL store (Alembic revision 0002, always via
+   `FABRIKANT_DB_URL`, independent of the run store backend): `name` (PK), `kind` (`llm` | `agent`), `driver`
+   (agent: backend name; LLM: `http` or CLI name), `endpoint`, `model`, `username`, `secret`,
+   `is_default`. One default per kind.
+2. **Secrets encrypted:** `secret` is a Fernet token (`cryptography`). Key from
+   `FABRIKANT_SECRET_KEY`, otherwise `state/secret.key` (created with mode 0600 on first use). The API
+   never outputs secrets (`secret_set`); on save, a missing `secret` keeps the old value,
+   `clear_secret` deletes it. Decrypted values are included in log/record masking
+   (`secrets.register_source`). If the key is lost, the secret is empty
+   (warning in the log) — the admin enters it again.
+3. **Env stays valid:** env providers and `FABRIKANT_AGENT_*` appear as read-only
+   connections (`source: env`; agent connection `env`). On a name clash the UI connection wins
+   ("Override" in the UI). No migration, no breaking change.
+4. **Resolution in the step:** before dispatch (`engine._dispatch_step`), `connections.apply_to_step` fills in
+   `backend/endpoint/model/username/password` of an `agent`/`review`/`pr_review` step. Precedence:
+   **step fields > `connection:` in the step > default connection > env.** The default connection only applies
+   if the step `backend` is missing or matches its driver; an explicit `connection:` with a
+   differing `backend` or an unknown name is an environment error. The backends stay
+   unchanged. LLM connections flow into the existing provider selection via `llm.list_providers()`
+   (`provider:` in the step, active provider in chat).
+5. **API and permissions:** `GET /api/connections` (viewer; list without secrets + selectable drivers),
+   `PUT`/`DELETE /api/connections/<name>` (admin). Write access goes through the existing
+   origin/CSRF check.
+6. **UI:** a ⚙ button in the header opens the dialog "Settings · Connections" (list, create,
+   edit, delete; i18n de/en).
+
+## Not part of this decision
+
+- Connection test ("Test" button), rotation of `FABRIKANT_SECRET_KEY`, GitHub/SonarQube connections.
+- Per-project assignment of connections (a step selects by name).
+
+## Consequences
+
+- New dependency `cryptography`.
+- The DB file contains encrypted secrets; key and DB do not belong in the same backup without protection.
+- Several fabrikant processes on the same DB only see changes to the masking cache after a restart.
+- `pr_review` fix rounds take over the builder's backend/model (ADR 0010), not the reviewer's connection.

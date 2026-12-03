@@ -8,14 +8,134 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
+  start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
+  agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
+- pr_review: a review session that exits non-zero but delivered prose (no error event, e.g. a local model that
+  ends with review text) is no longer treated as a backend error: it goes through the bounded verdict retry and,
+  if it still yields no verdict, is reported as "no verdict" with the end of its output and failure class
+  `outcome` instead of `unknown`.
+- `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
+  commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
+  value tables of the chart READMEs are gone.
+- `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
+- `list`: paused/disabled projects and loops are marked (`⏸`, with the resume time of `pause --until`), and `list --json` carries the run state of each project and loop. The trigger poller logs once at server start which loops are paused/disabled and therefore skipped.
+- `pr-status.py`: read-only subcommands `linked-issues <pr>` (title + body of the issues the PR closes,
+  i.e. the acceptance criteria) and `quality-report <pr>` (latest `fabrikant-quality` comment), both
+  capped and untrusted. The `review-pr` template ships them as the default `review_context` entries:
+  they run on the host with the engine's credentials and feed the review prompt, which again checks the
+  linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
+
+### Fixed
+
+- A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
+  amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
+  `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
+- The agent step restarts a session (`retries`, default 2) that failed only because the model ended with prose
+  (`prose_failure`) or because of a text-classified transient error such as a truncated stream
+  (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
+  the `changes` step on a summary sentence or a stream hiccup.
+- The failure text of a failed agent session is cut once, at the end: the step previously took the
+  first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
+  mid-word.
+- Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
+  `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
+  logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
+  (e.g. `{issue_body}`) now logs a warning naming it (#257).
+
+### Deprecated
+
+- Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
+  compatibility wrapper that logs a warning, and will be rejected by a later release.
+
+### Security
+
+- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
+  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
+  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
+  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
+  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
+  has no read-only default (no documented read-only tool list).
+- `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
+  agent's text — an injected reviewer can no longer plant a verdict marker.
+- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
+  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
+  credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
+  should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
+  sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
+  as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
+- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
+  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
+  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
+  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
+  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
+  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
+  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
+  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
+  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
+
+### Added
+
+- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
+  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
+  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
 - Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
   (default unchanged), e.g. for repositories that require Conventional Commits.
 - Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
   `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- GitLab: `pr-status.py escalation-check` and `escalate` (what the templates `review-pr` and `escalation` run) work
+  on merge requests through fabrikant's hosting provider, without `gh`. Shell steps of a run get the spec's
+  `hosting`, `gitlab_host` and `gitlab_base_url` as `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+  `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
+  GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
+  `Provider.authenticated_login` (default: not supported).
+- GitLab support for the bundled loops `develop`, `review-pr` and `escalation`: the `develop` loop runs end to end on
+  a real GitLab in CI with a stand-in agent. What is GitHub-only (relay, `commit_via: api`, native issue
+  dependencies, `update_branch`) is listed in [configuration](docs/configuration.md#gitlab). Template `develop`:
+  parameter `skip_blocked` (default `true`, unchanged); set it to `false` on GitLab, which has no issue dependencies.
+  Spec fields `gitlab_host` and `gitlab_base_url` are now in the schema and the spec reference.
 - Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
+- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
+  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
+  output is forwarded while the command runs (frame by frame, bounded while reading), and credentials travel into a
+  memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
+  the runtime setting is an error, never a silent fallback to the host.
+  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
+- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
+  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
+  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
+  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
+  the `kind` CI job tests it (#115, #140).
+- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
+- A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
+  Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
+  Docker sandbox.
+- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
+  uninstall; the server waits for it, bounded by `postgresql.waitTimeoutSeconds`) or an external database from a
+  Secret with certificate verification; the server's ServiceAccount and the settings of the Kubernetes sandbox runtime
+  (`sandbox.kubernetes.*`, step namespace from `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in
+  #174, #115).
 
 ### Changed
 
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
+- **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
+  review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
+  must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
+  without `{target}` is a configuration error.
+- Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
+  workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
+  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
+  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
+  it, and a CLI missing there fails the step as `environment` with a message naming it. A
+  contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
+  timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
+  stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
+  why the runtime cannot work (e.g. no `docker` CLI).
 - Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
 - A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
   [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
@@ -25,12 +145,85 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
+  `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
+- A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
+  (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
+- GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
+  head SHA is refused if the source branch moved on.
+- GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
+  before, a merge right after the merge request was created failed with HTTP 405. The `escalation` step reads and
+  changes the merge request (comments, labels) instead of the issue with the same number.
+- GitLab: `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with
+  the GitLab token when `origin` is on the configured GitLab host (`gitlab_base_url`, `gitlab_host`,
+  `FABRIKANT_GITLAB_HOST`, default `gitlab.com`); before, they needed a git credential helper set up by hand.
+  The token is passed as an HTTP header in git's environment, never in the remote URL.
+- GitLab: `on_pr` with `states: [closed]` also fires on merged merge requests, as it does on merged pull requests
+  on GitHub. The `issue` step with `number: "{pr_number}"` labels, comments, edits and closes the merge request
+  instead of the issue with the same number. `pr_merge` with `update_branch: true` merges without the update
+  (GitLab has none) instead of failing.
+- GitLab: comments are read oldest first, as the port promises; the `escalation` step showed the oldest
+  escalation reason of a merge request instead of the latest.
+- GitLab: the `pr` step labels the merge request (before: the issue with the same number) and finds an open merge
+  request for its branch again instead of failing to create a second one.
+- GitLab: `on_issue` and retries of issue and merge request runs use the project's code host; before, they expected
+  GitHub. `skip_blocked` starts nothing there, since GitLab has no issue dependencies. Merge request diffs name
+  their files. Listing open issues and comparing branches work: the first was rejected by GitLab, the second always
+  reported no new commits, so the `pr` step created no merge request.
+- `on_pr` with GitLab: the trigger reads merge requests correctly. Before, it expected GitHub's payload and could
+  not start runs.
+- The `git` step took any failure of its branch check for "the branch exists" and then failed with a misleading
+  checkout error. It now reports git's own error.
+- `replay_protection` on an `on_alert` trigger made every alert fail with `401`. The spec is now rejected when it
+  loads: remove the setting (it applies to `on_webhook` only).
+- Sandboxed steps no longer carry git's `Nothing specified, nothing added.` in their output and summary.
 - Templates `develop`, `docs`, `dogfood` and `hotfix`: a new work branch starts at the pull request's `base`, not at
   the project branch. A `hotfix` pull request into a release branch carried every unreleased commit. The `git` step
   accepts `base` for this. A work branch that already exists is reused as it is: delete one an earlier run created.
+- Docs: four YAML examples (minimal spec, `claude_code` tools, `extra_context`, alert triage) did not load; examples
+  are now checked in CI.
 - German UI: the chat help, usage hint and input sample showed `lauf` instead of the `run` command
   (`lauf` keeps working as an alias).
 - The chat's LLM dropdown was empty when no provider is configured; it now says so.
+- The run log, the server log and `alert test` (CLI and chat) reported alerts as sent when delivery failed. Delivered
+  and failed channels are now listed separately, in the configured language.
+- The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
+  to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+## [0.2.4] - 2026-12-02
+
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. 0.2.3 and earlier: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+
+## [0.2.3] - 2026-12-02
+
+### Security
+
+- The authenticated retry of a failed `git fetch` applies only to `https://github.com` remotes. Remotes on other
+  hosts use git's own credential setup.
+- Sandbox: a step `workdir` that goes through a symlink leaving its git worktree is rejected. Before, the exchange
+  followed it and could bundle another repository on the host and write the result into it.
+
+## [0.2.2] - 2026-12-01
+
+### Security
+
+- HTTP API: `GET /api/projects/<name>/spec.yaml` serves only the spec of a known project. Before, it could
+  return `*.fabrikant.yaml` files from outside the projects directory to a viewer (with login off: to anyone who
+  reaches the server).
+
+### Fixed
+
+- The `llm-guard` detector (extra `injection-llm-guard`) failed to import as installed. It no longer uses the
+  `llm-guard` library, which is no longer maintained (archived upstream), and loads the same model through
+  `transformers` 5.10 or newer. Detector and extra keep their names; findings now show the model's injection
+  probability. This drops the vulnerable versions of `transformers` and `json-repair`. A GPU is not needed.
 
 ## [0.2.1] - 2026-11-30
 

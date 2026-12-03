@@ -17,16 +17,27 @@ from __future__ import annotations
 import argparse
 import contextlib
 import inspect
+import json
 import os
 import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
-PAGES = ("docs/cli.md", "docs/configuration.md", "docs/mcp.md", "docs/templates.md")
+PAGES = (
+    "docs/api.md",
+    "docs/cli.md",
+    "docs/configuration.md",
+    "docs/helm-values.md",
+    "docs/mcp.md",
+    "docs/steps.md",
+    "docs/templates.md",
+    "docs/triggers.md",
+)
 TEMPLATES_DIR = REPO_ROOT / "src" / "fabrikant" / "templates"
 TEMPLATE_SUFFIX = ".loop.yaml"
 EMPTY = "—"
@@ -145,6 +156,22 @@ def render_cli(parser: argparse.ArgumentParser | None = None) -> str:
     return "\n\n".join(parts)
 
 
+# --- HTTP API --------------------------------------------------------------------------------------
+
+
+def render_api() -> str:
+    """The route table of the server; the role column is what ``auth.required_role`` enforces."""
+    from fabrikant import auth, server
+
+    rows = []
+    for route in server.ROUTES:
+        role = "signature" if route.signed else auth.required_role(route.method, route.path) or "public"
+        path = f"{route.path}?{route.query}" if route.query else route.path
+        body = f"`{_cell(route.body)}`" if route.body else EMPTY
+        rows.append((f"`{_cell(path)}`", route.method, body, role, _cell(route.summary)))
+    return _table(("Route", "Method", "JSON body", "Role", "Description"), rows)
+
+
 # --- MCP -------------------------------------------------------------------------------------------
 
 
@@ -200,6 +227,75 @@ def render_templates() -> str:
     return "\n\n".join(parts)
 
 
+# --- Step and trigger keys --------------------------------------------------------------------------
+
+SCHEMA = REPO_ROOT / "src" / "fabrikant" / "fabrikant-spec.schema.json"
+#: Schema annotation: the step or trigger types that read a property, or ``ALL_TYPES``.
+TYPES_KEY = "x-types"
+ALL_TYPES = "all"
+
+
+@dataclass(frozen=True)
+class TypeKeys:
+    """The keys one step or trigger type reads, besides the common ones."""
+
+    required: tuple[str, ...]
+    optional: tuple[str, ...]
+
+
+def common_keys(definition: dict) -> tuple[str, ...]:
+    """Keys every step or trigger type takes."""
+    return tuple(name for name, prop in definition["properties"].items() if prop[TYPES_KEY] == ALL_TYPES)
+
+
+def type_keys(definition: dict, types: tuple[str, ...]) -> dict[str, TypeKeys]:
+    """Keys per type of the schema definition ``step`` or ``trigger``, from the ``x-types`` annotations.
+
+    Required means required by the schema's ``allOf`` rule for the type."""
+    required = {
+        rule["if"]["properties"]["type"]["const"]: tuple(rule["then"].get("required", ()))
+        for rule in definition.get("allOf", [])
+    }
+    result = {}
+    for type_name in types:
+        keys = [
+            n for n, p in definition["properties"].items() if p[TYPES_KEY] != ALL_TYPES and type_name in p[TYPES_KEY]
+        ]
+        needed = required.get(type_name, ())
+        result[type_name] = TypeKeys(needed, tuple(k for k in keys if k not in needed))
+    return result
+
+
+def schema_definition(name: str) -> dict:
+    """The ``$defs`` entry ``name`` of the spec schema."""
+    return json.loads(SCHEMA.read_text(encoding="utf-8"))["$defs"][name]
+
+
+def _keys_cell(keys: tuple[str, ...]) -> str:
+    return ", ".join(f"`{k}`" for k in keys) or EMPTY
+
+
+def _render_type_keys(name: str, types: tuple[str, ...], lead: str) -> str:
+    definition = schema_definition(name)
+    rows = [
+        (f"`{type_name}`", _keys_cell(keys.required), _keys_cell(keys.optional))
+        for type_name, keys in type_keys(definition, types).items()
+    ]
+    return f"{lead} {_keys_cell(common_keys(definition))}.\n\n{_table(('Type', 'Required', 'Optional'), rows)}"
+
+
+def render_step_keys() -> str:
+    from fabrikant import config
+
+    return _render_type_keys("step", config.STEP_TYPES, "Every step type takes")
+
+
+def render_trigger_keys() -> str:
+    from fabrikant import config
+
+    return _render_type_keys("trigger", config.TRIGGER_TYPES, "Every trigger type takes")
+
+
 # --- Environment variables -------------------------------------------------------------------------
 
 
@@ -223,6 +319,149 @@ def render_env_vars() -> str:
     return "\n\n".join(parts)
 
 
+# --- Helm chart values -----------------------------------------------------------------------------
+
+HELM_DIR = REPO_ROOT / "deploy" / "helm"
+_VALUES_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_.\-]+):(?P<rest>.*)$")
+_INLINE_COMMENT = re.compile(r"\s#\s?(?P<text>.*)$")
+
+
+def _comment_text(line: str) -> str:
+    return line.strip().removeprefix("#").strip()
+
+
+def values_comments(text: str) -> dict[tuple[str, ...], str]:
+    """Description per key path (tuple of keys) of a commented ``values.yaml``.
+
+    A description is the comment block directly above a key (a blank line ends it) or the key's inline comment.
+    """
+    comments: dict[tuple[str, ...], str] = {}
+    stack: list[tuple[int, str]] = []
+    pending: list[str] = []
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            pending.append(_comment_text(line))
+            continue
+        match = _VALUES_KEY.match(line)
+        if not match:
+            pending = []
+            continue
+        indent = len(match["indent"])
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stack.append((indent, match["key"]))
+        path = tuple(key for _, key in stack)
+        inline = _INLINE_COMMENT.search(match["rest"])
+        note = " ".join(pending + ([inline["text"]] if inline else []))
+        if note:
+            comments.setdefault(path, note)
+        pending = []
+    return comments
+
+
+KeyPath = tuple[str, ...]
+
+
+def _flatten(values: object, prefix: KeyPath = ()) -> list[tuple[KeyPath, object]]:
+    """Leaves of a values tree as ``(key path, default)``; empty mappings and lists are leaves."""
+    if isinstance(values, dict) and values:
+        return [leaf for key, value in values.items() for leaf in _flatten(value, (*prefix, str(key)))]
+    return [(prefix, values)]
+
+
+def _parents(values: object, prefix: KeyPath = ()) -> list[KeyPath]:
+    """Key paths of the non-empty mappings of a values tree, the root (``()``) first."""
+    if not (isinstance(values, dict) and values):
+        return []
+    return [prefix] + [p for k, v in values.items() for p in _parents(v, (*prefix, str(k)))]
+
+
+def helm_path(path: KeyPath) -> str:
+    """The path as Helm ``--set`` takes it: dots inside a key are escaped (``a\\.b``)."""
+    return ".".join(key.replace(".", "\\.") for key in path)
+
+
+def _value_type(value: object) -> str:
+    if value is None:
+        return "null"
+    return {bool: "boolean", int: "integer", float: "number", str: "string", list: "list", dict: "object"}.get(
+        type(value), type(value).__name__
+    )
+
+
+def _shown(value: object) -> str:
+    if isinstance(value, str):
+        return f"`{json.dumps(value, ensure_ascii=False)}`"
+    return f"`{json.dumps(value)}`"
+
+
+_SCHEMA_LIMITS = (("minimum", "min"), ("maximum", "max"), ("minLength", "min length"), ("pattern", "pattern"))
+
+
+_SCHEMA_SKIPPED = {"properties", "description", "title", "default", "enum", "type", *dict(_SCHEMA_LIMITS)}
+
+
+def schema_constraints(schema: dict, path: KeyPath) -> str:
+    """Constraints of ``values.schema.json`` for a key path: declared type, allowed values, bounds, pattern and any
+    other keyword (e.g. ``additionalProperties``, ``items``), so no schema change goes unnoticed."""
+    node = schema
+    for key in path:
+        node = node.get("properties", {}).get(key)
+        if node is None:
+            return ""
+    parts = []
+    if "type" in node:
+        parts.append(f"type `{json.dumps(node['type'])}`")
+    if "enum" in node:
+        parts.append("one of " + ", ".join(f"`{json.dumps(v)}`" for v in node["enum"]))
+    parts += [f"{label} `{node[key]}`" for key, label in _SCHEMA_LIMITS if key in node]
+    parts += [f"{key} `{json.dumps(node[key], sort_keys=True)}`" for key in sorted(node) if key not in _SCHEMA_SKIPPED]
+    return "; ".join(parts)
+
+
+def _schema_paths(schema: dict, prefix: KeyPath = ()) -> list[KeyPath]:
+    """Key paths of all schema properties, parents first."""
+    return [p for k, v in schema.get("properties", {}).items() for p in [(*prefix, k), *_schema_paths(v, (*prefix, k))]]
+
+
+def render_helm_values(chart: str) -> str:
+    """A table (path, type, default, constraints, description) of ``deploy/helm/<chart>/values.yaml``.
+
+    Constraints come from the chart's ``values.schema.json``, if it has one.
+    """
+    import yaml
+
+    chart_dir = HELM_DIR / chart
+    text = (chart_dir / "values.yaml").read_text(encoding="utf-8")
+    schema_file = chart_dir / "values.schema.json"
+    schema = json.loads(schema_file.read_text(encoding="utf-8")) if schema_file.exists() else {}
+    comments = values_comments(text)
+    data = yaml.safe_load(text)
+    rows = []
+    # Every object gets a row too: its own schema constraints (``required``, ``additionalProperties``) must show.
+    for path in _parents(data):
+        label = f"`{helm_path(path)}`" if path else "*(root)*"
+        rows.append((label, "object", "", _cell(schema_constraints(schema, path)), _cell(comments.get(path, ""))))
+    for path, value in _flatten(data):
+        # A key without a comment of its own takes the nearest commented parent's.
+        note = next((comments[path[:n]] for n in range(len(path), 0, -1) if path[:n] in comments), "")
+        rows.append(
+            (
+                f"`{helm_path(path)}`",
+                _value_type(value),
+                _shown(value).replace("|", "\\|"),
+                _cell(schema_constraints(schema, path)),
+                _cell(note),
+            )
+        )
+    # Schema properties that values.yaml does not set: they would otherwise escape the check.
+    known = {path for path, _ in _flatten(data)} | set(_parents(data))
+    for path in _schema_paths(schema):
+        if path not in known:
+            rows.append((f"`{helm_path(path)}`", "", "", _cell(schema_constraints(schema, path)), "(schema only)"))
+    return _table(("Value", "Type", "Default", "Constraints", "Description"), rows)
+
+
 # --- Blocks and pages ------------------------------------------------------------------------------
 
 
@@ -230,6 +469,10 @@ def _emit(text: str) -> None:
     import cog  # pyright: ignore[reportMissingImports]  # injected by cog while it runs a block
 
     cog.outl(f"\n{text}\n")
+
+
+def api_routes() -> None:
+    _emit(render_api())
 
 
 def cli_commands() -> None:
@@ -248,8 +491,35 @@ def environment_variables() -> None:
     _emit(render_env_vars())
 
 
+def step_keys() -> None:
+    _emit(render_step_keys())
+
+
+def trigger_keys() -> None:
+    _emit(render_trigger_keys())
+
+
+def helm_values_server() -> None:
+    _emit(render_helm_values("fabrikant"))
+
+
+def helm_values_steps() -> None:
+    _emit(render_helm_values("fabrikant-steps"))
+
+
 BLOCKS: dict[str, Callable[[], None]] = {
-    f.__name__: f for f in (cli_commands, environment_variables, mcp_tools, template_parameters)
+    f.__name__: f
+    for f in (
+        api_routes,
+        cli_commands,
+        environment_variables,
+        helm_values_server,
+        helm_values_steps,
+        mcp_tools,
+        step_keys,
+        template_parameters,
+        trigger_keys,
+    )
 }
 
 

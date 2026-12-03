@@ -139,6 +139,45 @@ def test_agent_failed_returns_error_text(monkeypatch):
     assert fake.cancelled is True
 
 
+def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
+    """Model calls next to the tokens (the summed prompt tokens double-count the cache), and per
+    model call a `step_finish` event with its context tokens in the session log."""
+    done = {
+        "status": "done",
+        "text": "fertig",
+        "tokens": {"input": 900, "output": 3},
+        "cost": 0.0,
+        "tools": [],
+        "model_calls": 2,
+        "step_finishes": [{"tokens": {"input": 100, "output": 1}}, {"tokens": {"input": 800, "cache_read": 790}}],
+    }
+    fake = _FakeBackend([done])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    events: list[tuple] = []
+
+    class _Log:
+        def event(self, kind, **data):
+            events.append((kind, data))
+
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": _Log()}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 1,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["ok"] is True
+    assert "2 model calls" in res["summary"]
+    finishes = [d for k, d in events if k == "step_finish"]
+    assert [f["call"] for f in finishes] == [1, 2]
+    assert finishes[0]["tokens"] == {"input": 100, "output": 1}
+    assert finishes[1]["tokens"] == {"input": 800, "cache_read": 790}
+
+
 # ---------------------------------------------------------------- Health-Gate
 def _run_unhealthy(monkeypatch, diagnose):
     fake = _FakeBackend(
@@ -210,11 +249,11 @@ class _RetryFakeBackend:
         self.cancelled += 1
 
 
-def _run_retry(monkeypatch, fake, step_extra=None):
+def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
     monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
-    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    ctx = {"project": "p", "run_id": "r1", "workdir": workdir}
     step = {
         "name": "agent",
         "backend": "opencode",
@@ -269,6 +308,114 @@ def test_agent_context_exhausted_is_not_retried(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert fake.attempt == 1
     assert any("Kontextfenster erschöpft" in line for line in emits)
+
+
+def test_agent_retries_prose_failure_then_succeeds(monkeypatch):
+    """A session that failed only because the model ended with prose restarts (the worktree keeps
+    the work) — like the pr_review verdict retry (#287), but here for the builder changes step."""
+    prose = {
+        "status": "failed",
+        "text": "Added tests and docs. Not implemented: nothing.",
+        "exit_code": 1,
+        "model_output": "Added tests and docs. Not implemented: nothing.",
+        "prose_failure": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose], [done]]))
+    assert res["ok"] is True
+    assert res["output"] == "fertig"
+    assert fake.attempt == 2
+    assert any("Prosa statt Ergebnis" in line for line in emits)
+
+
+def test_agent_retries_text_classified_transient_stream_error(monkeypatch):
+    """A truncated stream (no `retryable` flag, only the error text) is transient: restart the
+    session instead of killing a run that did its work (#289/#290)."""
+    failed = {
+        "status": "failed",
+        "text": "OpenAI Chat stream ended without finish_reason",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert any("transienter Fehler" in line for line in emits)
+
+
+def test_agent_retry_keeps_the_failed_sessions_worktree_changes(monkeypatch, tmp_path):
+    """The issue's core expectation: a restart continues the work instead of dropping it.
+    The failed session's changes stay in the worktree, and the new session starts in the same one."""
+    prose = {"status": "failed", "text": "Added tests and docs.", "prose_failure": True}
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    partial = tmp_path / "partial.txt"
+
+    class _WorktreeBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__([[prose], [done]])
+            self.seen: list[tuple[str, bool]] = []
+
+        def send_prompt(self, sid, prompt, workdir):
+            self.seen.append((workdir, partial.exists()))
+
+        def poll(self, sid, workdir):
+            partial.write_text("work of the failed session")
+            return super().poll(sid, workdir)
+
+    fake = _WorktreeBackend()
+    res, _, _ = _run_retry(monkeypatch, fake, workdir=str(tmp_path))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert fake.seen == [(str(tmp_path), False), (str(tmp_path), True)]
+
+
+def test_agent_prose_failure_retries_exhausted_reports_prose(monkeypatch):
+    """Without retries the prose failure is reported as before: class `outcome`, prose in `output`."""
+    prose = {"status": "failed", "text": "summary", "model_output": "summary", "prose_failure": True}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[prose]]), {"retries": 0})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"] == "summary"
+    assert fake.attempt == 1
+
+
+def test_agent_prose_failure_with_exhausted_context_is_not_retried(monkeypatch):
+    """Context exhaustion wins over a prose-only ending: the same prompt cannot heal it."""
+    prose = {
+        "status": "failed",
+        "text": "I added the tests. Prompt is too long for the model.",
+        "prose_failure": True,
+    }
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert fake.attempt == 1
+    assert any("Kontextfenster erschöpft" in line for line in emits)
+
+
+def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypatch):
+    """A truncated stream keeps its class `transient` after all restarts (run retry can pick it up)."""
+    failed = {"status": "failed", "text": "OpenAI Chat stream ended without finish_reason"}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert fake.attempt == 3
+
+
+def test_restart_reason_prefers_prose_then_transient():
+    """The restart-cause helper keeps the message choice deterministic (prose before transient)."""
+    trans = agent_step.Failure(agent_step.FailureKind.TRANSIENT)
+    outcome = agent_step.Failure(agent_step.FailureKind.OUTCOME)
+    assert agent_step._restart_reason({"prose_failure": True, "retryable": True}, trans) == "prose"
+    assert agent_step._restart_reason({"retryable": True}, outcome) == "transient"
+    assert agent_step._restart_reason({}, trans) == "transient"
+    assert agent_step._restart_reason({}, outcome) is None
 
 
 # ---------------------------------------------------------------- Transport-Fehler (ADR 0012)
@@ -693,23 +840,23 @@ def test_agent_retry_accumulates_usage_of_discarded_attempts(monkeypatch):
 def test_session_failed_reports_exit_and_stderr_tail(monkeypatch):
     """Abgestürzte One-Shot-CLI: Exit-Code mit Signalname in der Summary, das stderr-Ende redigiert
     als `output` und im Run-Log — dort steht die Ursache, nicht im gekürzten `text`."""
-    secret = "super-secret-value-123"
-    monkeypatch.setattr(secrets, "_env_secrets", [secret])
+    planted = "super-secret-value-123"
+    monkeypatch.setattr(secrets, "_env_secrets", [planted])
     lines: list[str] = []
     last = {
         "status": "failed",
         "text": "=" * 60 + "\nBun v1.4.4",
         "exit_code": 134,
-        "stderr_tail": f"token {secret}\npanic(main thread): Segmentation fault at address 0x10",
+        "stderr_tail": f"token {planted}\npanic(main thread): Segmentation fault at address 0x10",
     }
     res = agent_step._session_failed(last, "claude_code-abc", {"model": "m"}, lines.append)
     assert res["ok"] is False
     assert "(exit 134 (SIGABRT))" in res["summary"]
     assert res["exit_code"] == 134
     assert res["output"].endswith("Segmentation fault at address 0x10")
-    assert secret not in res["output"] and "[REDACTED]" in res["output"]
+    assert planted not in res["output"] and "[REDACTED]" in res["output"]
     assert "    panic(main thread): Segmentation fault at address 0x10" in lines
-    assert not any(secret in line for line in lines)
+    assert not any(planted in line for line in lines)
 
 
 def test_session_failed_without_exit_info_keeps_old_shape():
@@ -747,3 +894,27 @@ def test_session_failed_other_errors_do_not_warn_about_context():
     res = agent_step._session_failed({"status": "failed", "text": "boom"}, "s1", {}, lines.append)
     assert res["failure_kind"] == "unknown"
     assert not any("Kontextfenster" in line for line in lines)
+
+
+def test_session_failed_prose_failure_is_outcome_with_end_of_output():
+    """Exit ≠ 0 without an error event, but the model delivered prose: class `outcome` (not
+    `unknown` — the agent step restarts it, pr_review can retry the verdict), the prose end goes
+    into `output`, and the failure text is cut ONCE, at the end (no mid-word fragment from a
+    double cut)."""
+    lines: list[str] = []
+    prose = "A" * 400 + "\nthe review concludes the PR looks good"
+    last = {
+        "status": "failed",
+        "text": prose,
+        "exit_code": 1,
+        "stderr_tail": "",
+        "model_output": prose,
+        "prose_failure": True,
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {}, lines.append)
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"].endswith("the review concludes the PR looks good")
+    assert "the review concludes the PR looks good" in res["summary"]
+    body = res["summary"].split(": ", 1)[1].rsplit(" (session", 1)[0]
+    assert len(body) <= 300 and body.endswith("the review concludes the PR looks good")

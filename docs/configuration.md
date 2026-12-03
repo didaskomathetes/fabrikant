@@ -96,6 +96,17 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Default | Meaning |
 |---|---|---|
 | `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`) |
+| `FABRIKANT_K8S_NAMESPACE` | — | Kubernetes runtime: namespace of the execution pods (required) |
+| `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
+| `FABRIKANT_K8S_PROXY_URL` | — | Kubernetes runtime: egress proxy `http://host:port` (required with isolation) |
+| `FABRIKANT_K8S_NETWORK_ISOLATION` | `required` | Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies) |
+| `FABRIKANT_K8S_GATE_IMAGE` | — | Kubernetes runtime: image with `python3` for the isolation gate |
+| `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
+| `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
+| `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
+| `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
@@ -126,6 +137,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
+| `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
+| `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
@@ -134,6 +149,69 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB_REVIEWER_TOKEN` (reviewer
 identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
 credentials.
+
+## GitLab
+
+fabrikant talks to GitHub or to a GitLab (gitlab.com or self-managed) through its hosting provider (ADR 0062). For
+GitLab, set in the spec:
+
+```yaml
+hosting: gitlab
+gitlab_host: gitlab.example.org  # or gitlab_base_url: http://gitlab.internal/api/v4
+loops:
+  develop:
+    use: develop
+    with:
+      repo: group/project
+      prompt_file: prompts/builder.md
+      lint_cmd: make lint
+      test_cmd: make test
+      builder_model: builder-model
+      reviewer_model: reviewer-model
+      skip_blocked: false  # GitLab has no issue dependencies
+```
+
+and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
+the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
+agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+`git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
+`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
+remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+
+**Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
+
+- triggers `on_issue` and `on_pr` (forks skipped unless `forks: true`; `states: [closed]` includes merged merge
+  requests), run retries;
+- steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
+  `human_gate`, `pr_merge`, `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
+- templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
+  `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and
+  `hotfix` use the same steps but are not run end to end in CI.
+
+**GitHub only:**
+
+- `relay` (GitLab support is planned for 0.3.1);
+- `commit_via: api` (GitHub signs the API commits);
+- native issue dependencies: the `on_issue` option `skip_blocked` and the `issue` actions `block` and `duplicate_of`.
+  With `skip_blocked: true` an `on_issue` poll on GitLab starts nothing: the `develop` template has the parameter
+  `skip_blocked` (default `true`), set it to `false` there;
+- `update_branch` of `pr_merge`: on GitLab the step merges without it, and GitLab refuses a merge that conflicts;
+- the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
+  `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
+  with the review marker for `escalation-check` to find it;
+- dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
+  account.
+
+**Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
+object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
+the head moved; a plain note has no commit binding, so for a note only the engine's head check before posting
+applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
+second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
+anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
+because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
+otherwise refuse it.
 
 ## Minimal spec
 
@@ -150,7 +228,7 @@ github: acme/my-app                         # for on_issue + github_issue alerts
 notify:                                     # alert channels on (default: run_failed)
   slack: https://hooks.slack.com/services/…
   webhooks:                                 # generic: Datadog, CloudWatch, …
-    - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
+    - {name: datadog, url: "https://http-intake.logs.datadoghq.com/v1/input?api_key=…"}
   github_issue: true                        # on run_failed: open an issue in the repo
   issue_labels: [fabrikant]
   events: [run_failed]                      # also: [run_failed, run_passed]; run_failed includes run_exhausted
@@ -161,10 +239,11 @@ loops:
     triggers:
       - {type: on_issue, labels: [migration], poll: 300}   # new issue → loop
     steps:
-      - {type: git, name: prepare, action: prepare, message: "fabrikant: …"}
+      - {type: git, name: prepare, branch: "fabrikant/{issue_number}"}
       - {type: agent, name: changes, prompt_file: prompts/….md}
       - {type: shell, name: checks, cmd: "bash scripts/run_checks.sh"}
-      - {type: pr, name: pr, base: master, title: "…", approval: true}
+      - {type: git, name: ship, commit: {add: ["."], message: "fabrikant: …"}, push: true}
+      - {type: pr, name: pr, repo: acme/my-app, base: master, title: "…", approval: true}
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).

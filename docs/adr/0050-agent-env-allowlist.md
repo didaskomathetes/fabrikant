@@ -1,80 +1,82 @@
-# ADR 0050: Agent-Env-Allowlist — Agent-Prozesse erben kein `os.environ`
+# ADR 0050: Agent env allowlist — agent processes do not inherit `os.environ`
 
-**Status:** Vorgeschlagen
-**Betrifft:** Security (Prompt-Injection-Exfiltration, OWASP ASI01/ASI03), One-Shot-CLI-Backends, `opencode serve`-Deployment.
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
+
+**Status:** Proposed
+**Affects:** security (prompt injection exfiltration, OWASP ASI01/ASI03), one-shot CLI backends, `opencode serve` deployment.
 **Issue:** #350.
 
-## Kontext
+## Context
 
-Jeder Agent-Prozess (claude-code, codex, copilot) erbte bisher das komplette `os.environ`
-des fabrikant-Prozesses — darunter `GITHUB_TOKEN` (API-Bearer, 60-min-Installation-Token),
-`GITHUB_REVIEWER_TOKEN` und LLM-Provider-Keys (`FABRIKANT_LLM_*_API_KEY`). Ein Agent ist per
-Definition ein Prozess, der untrusted Input bearbeitet (Issues, PR-Kommentare, Web-Content):
-Eine erfolgreiche Prompt-Injection kann ihn zu `printenv`/`env` auffordern und das Ergebnis
-z. B. per HTTP-POST exfiltrieren. Die bestehende Secret-Redaction (ADR 0026) schützt nur
-Logs, nicht die Prozess-Umgebung.
+Every agent process (claude-code, codex, copilot) so far inherited the complete `os.environ`
+of the fabrikant process — among it `GITHUB_TOKEN` (API bearer, 60-min installation token),
+`GITHUB_REVIEWER_TOKEN` and LLM provider keys (`FABRIKANT_LLM_*_API_KEY`). An agent is by
+definition a process that works on untrusted input (issues, PR comments, web content):
+a successful prompt injection can ask it to run `printenv`/`env` and exfiltrate the result,
+e.g. via HTTP POST. The existing secret redaction (ADR 0026) only protects
+logs, not the process environment.
 
-## Entscheidung
+## Decision
 
-- **Allowlist-Basis:** Neues Modul `fabrikant/agentenv.py`. `OneShotCliBackend.send_prompt`
-  baut die Subprozess-Env jetzt über `build_agent_env()`: nur die Namen aus
-  `AGENT_ENV_ALLOWLIST` (PATH, HOME, USER, TZ, XDG_*, … — 18 Namen, keine Secrets; bewusst ohne `PAGER`/`EDITOR`/`GIT_PAGER` als Befehls-Knöpfe und ohne `PWD`/`SHLVL`) werden
-  aus `os.environ` übernommen.
-- **Explizite Übergaben bleiben erlaubt:** `extra_env` (z. B. die `gh`-Identität eines
-  `github_identity:`-Steps via `gitops.github_env`) und Adapter-Zusätze (`_env()`, z. B.
-  `COPILOT_AUTO_UPDATE`) werden über die Allowlist gelegt und gewinnen. Das ist die
-  beabsichtigte Grenze: was ein Step *bewusst* übergibt, darf der Agent sehen; was nur
-  *geerbt* wird, nicht.
-- **Adapter-Hook geändert:** `_env()` liefert jetzt Zusätze, nicht mehr einen
-  `os.environ`-Klon. Jede CLI bekommt ihre **eigene Auth** explizit durchgereicht
+- **Allowlist base:** new module `fabrikant/agentenv.py`. `OneShotCliBackend.send_prompt`
+  now builds the subprocess env via `build_agent_env()`: only the names from
+  `AGENT_ENV_ALLOWLIST` (PATH, HOME, USER, TZ, XDG_*, … — 18 names, no secrets; deliberately without `PAGER`/`EDITOR`/`GIT_PAGER` as command knobs and without `PWD`/`SHLVL`) are
+  taken over from `os.environ`.
+- **Explicit hand-overs remain allowed:** `extra_env` (e.g. the `gh` identity of a
+  `github_identity:` step via `gitops.github_env`) and adapter additions (`_env()`, e.g.
+  `COPILOT_AUTO_UPDATE`) are laid over the allowlist and win. This is the
+  intended boundary: what a step passes *deliberately*, the agent may see; what is only
+  *inherited*, it may not.
+- **Adapter hook changed:** `_env()` now returns additions, no longer an
+  `os.environ` clone. Every CLI gets its **own auth** passed through explicitly
   (`agentenv.passthrough`): claude-code `ANTHROPIC_API_KEY`/`CLAUDE_CODE_OAUTH_TOKEN`,
-  codex `OPENAI_API_KEY`, copilot `COPILOT_GITHUB_TOKEN` (fine-grained PAT, „Copilot
-  Requests“). Das ist die Arbeits-Identität der CLI, kein fabrikant-Secret — ohne sie liefen
-  die CLIs mit env-basierter Auth nicht mehr. **Nie** durchgereicht werden `GITHUB_TOKEN`/
-  `GH_TOKEN` (fabrikants API-Token); die bekommt ein Step nur per `github_identity:`.
-- **Steps ohne `github_identity:`** (One-Shot-CLI-Backends) bekommen Allowlist, CLI-eigene
-  Auth und die Projekt-Einstellungen (`subprocess_env()`: Token-Datei, `commit_via`). Ein
-  GitHub-Token nur, wenn das Projekt eine Token-Datei (`github_env_file`) hat — dann das
-  Builder-Token über `token_overrides()`; sonst keins (vorher geerbt). `opencode`-Steps
-  betrifft das nicht: `opencode serve` ist ein eigener Prozess (siehe unten).
-- **Operator-Ergänzung:** `FABRIKANT_AGENT_ENV_EXTRA` (kommagetrennte Namen) erweitert die
-  Allowlist für Deployments, die dem Agent gezielt weitere (nicht sensible) Variablen
-  geben wollen.
-- **Geteilter `opencode serve`-Prozess:** Der wird nicht von fabrikant gestartet, bekommt
-  also die Allowlist nicht automatisch. Neu: `fabrikant agent-env` druckt die gescrubte Env
-  als `KEY=VALUE`-Zeilen — als systemd-`EnvironmentFile` oder Docker `--env-file` nutzbar.
-  Deployment-Change-Liste steht im README (Agent-Backends).
-- **`fabrikant agent-env`** überspringt Variablen, deren Wert einen Zeilenumbruch enthält
-  (würde im `EnvironmentFile`/`--env-file` Zeilen einschleusen).
-- **Nicht betroffen:** Shell-Steps (`process_env`/`token_overrides` in `gitops.py`) —
-  deren Env ist Operator-Konfiguration (Spec-`env:`), kein untrusted-Input-Expositionspfad;
-  `gitops`-Prozesse brauchen ihre Token für die GitHub-API.
+  codex `OPENAI_API_KEY`, copilot `COPILOT_GITHUB_TOKEN` (fine-grained PAT, "Copilot
+  Requests"). This is the CLI's working identity, not a fabrikant secret — without it the
+  CLIs with env-based auth would no longer run. `GITHUB_TOKEN`/
+  `GH_TOKEN` (fabrikant's API token) are **never** passed through; a step gets them only via `github_identity:`.
+- **Steps without `github_identity:`** (one-shot CLI backends) get the allowlist, the CLI's own
+  auth and the project settings (`subprocess_env()`: token file, `commit_via`). A
+  GitHub token only if the project has a token file (`github_env_file`) — then the
+  builder token via `token_overrides()`; otherwise none (previously inherited). This does not concern `opencode`
+  steps: `opencode serve` is a process of its own (see below).
+- **Operator addition:** `FABRIKANT_AGENT_ENV_EXTRA` (comma-separated names) extends the
+  allowlist for deployments that want to give the agent further (non-sensitive) variables
+  on purpose.
+- **Shared `opencode serve` process:** it is not started by fabrikant, so it does
+  not get the allowlist automatically. New: `fabrikant agent-env` prints the scrubbed env
+  as `KEY=VALUE` lines — usable as a systemd `EnvironmentFile` or Docker `--env-file`.
+  The list of deployment changes is in the README (agent backends).
+- **`fabrikant agent-env`** skips variables whose value contains a line break
+  (it would smuggle lines into the `EnvironmentFile`/`--env-file`).
+- **Not affected:** shell steps (`process_env`/`token_overrides` in `gitops.py`) —
+  their env is operator configuration (spec `env:`), not an exposure path for untrusted input;
+  `gitops` processes need their tokens for the GitHub API.
 
-## Konsequenzen
+## Consequences
 
-- Eine Injection kann dem Agent-Prozess keine Credentials mehr über die eigene Umgebung ziehen
-  (Umgehungspfade: siehe Restrisiko) — `env` zeigt nur ~23 harmlose Variablen. Pro-Step-GitHub-Identitäten bleiben vorhanden
-  (der Agent braucht sie für `gh`). Ihr Umfang ist Sache der Token-Ausstellung: sie sollen
-  least-privilege sein (Developer- bzw. Reviewer-Rolle, keine admin-PATs) — fabrikant erzwingt
-  das hier **nicht**.
-- Backends, die unauffällig auf Env-Keys zugegriffen haben (z. B. Provider-Base-URLs aus
-  der Umgebung), müssen diese jetzt über `FABRIKANT_AGENT_ENV_EXTRA` oder Step-Konfiguration
-  beziehen — bewusste Konfiguration statt impliziter Erbschaft. Häufigster Fall:
-  Corporate-Proxy — `FABRIKANT_AGENT_ENV_EXTRA=HTTPS_PROXY,HTTP_PROXY,NO_PROXY` (Proxy-URLs
-  können `user:pass@` tragen, daher bewusst kein Default).
-- Der geteilte `opencode serve`-Prozess bleibt ohne Deployment-Change anfällig;
-  `fabrikant agent-env` macht den sicheren Betrieb ein Befehl entfernt.
+- An injection can no longer pull credentials from the agent process's own environment
+  (bypass paths: see residual risk) — `env` shows only ~23 harmless variables. Per-step GitHub identities remain
+  (the agent needs them for `gh`). Their scope is a matter of token issuance: they should be
+  least-privilege (developer or reviewer role, no admin PATs) — fabrikant does
+  **not** enforce that here.
+- Backends that silently accessed env keys (e.g. provider base URLs from
+  the environment) now have to obtain them via `FABRIKANT_AGENT_ENV_EXTRA` or step configuration
+  — deliberate configuration instead of implicit inheritance. Most frequent case:
+  corporate proxy — `FABRIKANT_AGENT_ENV_EXTRA=HTTPS_PROXY,HTTP_PROXY,NO_PROXY` (proxy URLs
+  can carry `user:pass@`, hence deliberately not a default).
+- The shared `opencode serve` process remains vulnerable without a deployment change;
+  `fabrikant agent-env` puts secure operation one command away.
 
-## Restrisiko
+## Residual risk
 
-- **Dateien statt Env:** `HOME` bleibt in der Allowlist. Ein Agent als Host-Subprozess liest
-  weiterhin Dateien des Betreibers (`~/.config/gh`, `~/.ssh`, `~/.config/fabrikant/fabrikant.env`,
-  `FABRIKANT_ENV_FILE`, …) und kommt so an dieselben Tokens, die aus der Env entfernt wurden.
-- **`/proc/<ppid>/environ`:** Ein Agent als Host-Subprozess kann die Env des fabrikant-Parent-Prozesses
-  (inkl. `GITHUB_TOKEN`) lesen; die Allowlist scrubbt nur die Env des Kindes, nicht die des Parents.
-  Empirisch im Review (PR #521) reproduziert.
-- Beide Pfade schließt dieses ADR **nicht**; die Grenze liefert erst die Per-Run-Sandbox
-  (Issue #520, PR #523: kein Host-`/proc`-Mount, keine Host-`HOME`). Bis dahin ist die Allowlist
-  Härtung gegen den naiven `printenv`-Pfad, keine Isolation.
-- **Reichweite:** Gilt für die One-Shot-CLI-Backends. Das Standard-Backend `opencode`
-  (geteilter Server) wird nur über `fabrikant agent-env` + Deployment-Änderung erfasst.
+- **Files instead of env:** `HOME` stays on the allowlist. An agent as a host subprocess can still
+  read the operator's files (`~/.config/gh`, `~/.ssh`, `~/.config/fabrikant/fabrikant.env`,
+  `FABRIKANT_ENV_FILE`, …) and thus gets to the same tokens that were removed from the env.
+- **`/proc/<ppid>/environ`:** an agent as a host subprocess can read the env of the fabrikant parent process
+  (incl. `GITHUB_TOKEN`); the allowlist scrubs only the child's env, not the parent's.
+  Reproduced empirically in the review (PR #521).
+- This ADR does **not** close either path; the boundary is only provided by the per-run sandbox
+  (issue #520, PR #523: no host `/proc` mount, no host `HOME`). Until then the allowlist is
+  hardening against the naive `printenv` path, not isolation.
+- **Reach:** applies to the one-shot CLI backends. The default backend `opencode`
+  (shared server) is only covered via `fabrikant agent-env` + a deployment change.

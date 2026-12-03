@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Iterator, Mapping
@@ -26,7 +27,9 @@ from typing import TypeGuard, cast
 from . import config, httpsafe, netretry
 from .failures import GitError, SetupError
 from .filelock import locked
+from .gitenv import hardened_git_env
 from .i18n import t
+from .safepath import path_below
 from .secrets import _redact
 
 # Dual identity (ADR 0010): "dev" = builder app (creates/merges PRs),
@@ -50,6 +53,7 @@ SPEC_COMMIT_VIA_KEY = "commit_via"
 COMMIT_VIA_GIT = "git"
 COMMIT_VIA_API = "api"
 COMMIT_VIA_MODES = (COMMIT_VIA_GIT, COMMIT_VIA_API)
+DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
 
 
 @dataclass(frozen=True)
@@ -192,6 +196,7 @@ def _git_common_dir(path: Path) -> Path | None:
         capture_output=True,
         text=True,
         timeout=30,
+        env=hardened_git_env(),
     )
     return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
@@ -211,22 +216,35 @@ def repo_lock(path: Path) -> Iterator[None]:
         yield
 
 
+def _github_token_url(remote: str, token: str) -> str | None:
+    """`remote` with `token` as credentials, or None unless it is an https URL of github.com.
+
+    Compares the parsed host, not the URL text."""
+    url = urllib.parse.urlsplit(remote)
+    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
+        return None
+    return url._replace(netloc=f"x-access-token:{token}@{config.GITHUB_HOST}").geturl()
+
+
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin; on auth error (URL without token) retry via token URL.
+    """fetch origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is on github.com,
+    retry with the token in the URL.
     Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
     refs/remotes/origin/<ref> stays stale."""
+    from .gitauth import origin_url, remote_env  # gitauth → hosting → gitops
+
     refspec = [tracking_refspec(ref)] if ref else []
-    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300)
+    env = hardened_git_env(remote_env(repo_root))  # a host's own git authentication (GitLab)
+    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300, env=env)
     if p.returncode == 0:
         return
     token = _gh_token_safe()
     if token:
-        remote = subprocess.run(
-            ["git", "-C", str(repo_root), "remote", "get-url", "origin"], capture_output=True, text=True
-        ).stdout.strip()
-        if remote.startswith("https://"):
-            auth_url = remote.replace("https://", f"https://x-access-token:{token}@", 1)
-            p2 = netretry.run_git(["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300)
+        auth_url = _github_token_url(origin_url(repo_root), token)
+        if auth_url:
+            p2 = netretry.run_git(
+                ["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300, env=hardened_git_env()
+            )
             if p2.returncode == 0:
                 return
             raise GitError(f"git fetch (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
@@ -250,10 +268,10 @@ def run_worktree_path(project: str, run_id: str) -> Path:
     legacy folder (e.g. after a crashed `worktree add`) must not
     shadow the new root, otherwise `ensure_worktree` would continue in an empty directory."""
     for root in worktree_roots()[1:]:
-        legacy = root / project / run_id
+        legacy = path_below(root, project, run_id)
         if (legacy / ".git").exists():
             return legacy
-    return config.WORKTREES_DIR / project / run_id
+    return path_below(config.WORKTREES_DIR, project, run_id)
 
 
 def ensure_worktree(spec: dict, run_id: str) -> Path:
@@ -279,6 +297,7 @@ def ensure_worktree(spec: dict, run_id: str) -> Path:
                 capture_output=True,
                 text=True,
                 timeout=300,
+                env=hardened_git_env(),
             )
         if p.returncode != 0:
             output = p.stderr.strip() or p.stdout.strip()
@@ -470,6 +489,7 @@ def remove_worktree(repo_root: Path, wt: Path) -> bool:
                 capture_output=True,
                 text=True,
                 timeout=120,
+                env=hardened_git_env(),
             )
             if p.returncode != 0:
                 shutil.rmtree(wt, ignore_errors=True)
@@ -478,6 +498,7 @@ def remove_worktree(repo_root: Path, wt: Path) -> bool:
                     capture_output=True,
                     text=True,
                     timeout=120,
+                    env=hardened_git_env(),
                 )
                 if prune.returncode != 0:
                     raise subprocess.CalledProcessError(
@@ -567,21 +588,24 @@ def _remove_orphaned_leases(proj_dir: Path, keep: set[str]) -> None:
                 path.unlink(missing_ok=True)
 
 
-def _worktree_sync_check(spec: dict, base: Path) -> dict:
+def _worktree_sync_check(base: Path, configured_branch: str) -> dict:
     """Branch/head info for logs & reports.
 
     Two separate calls: `--abbrev-ref` applies globally to all refs, so
     `rev-parse --abbrev-ref HEAD HEAD` would return the branch name for BOTH
-    (instead of branch + commit SHA)."""
-    branch = subprocess.run(
-        ["git", "-C", str(base), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
-    ).stdout.strip()
-    head = subprocess.run(["git", "-C", str(base), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (instead of branch + commit SHA). Run worktrees are detached (ADR 0028), so
+    `HEAD` is reported as `configured_branch` (the project's `repo.branch`)."""
+    branch = _git_out(base, "rev-parse", "--abbrev-ref", "HEAD") or ""
+    head = _git_out(base, "rev-parse", "HEAD") or ""
+    if branch == DETACHED_HEAD:
+        branch = configured_branch
     return {"branch": branch or "?", "head": head or "?"}
 
 
 def _git_out(workdir: Path, *args: str) -> str | None:
-    p = subprocess.run(["git", "-C", str(workdir), *args], capture_output=True, text=True, timeout=30)
+    p = subprocess.run(
+        ["git", "-C", str(workdir), *args], capture_output=True, text=True, timeout=30, env=hardened_git_env()
+    )
     return p.stdout.strip() if p.returncode == 0 else None
 
 

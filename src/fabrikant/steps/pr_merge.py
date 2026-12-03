@@ -17,6 +17,8 @@ GitHub reports the new head and mergeability, and then merges. A real conflict (
 or `mergeable: false`) makes the step red (`outcome`) with a message including the PR — a human resolves
 it, there is no automatic routing. Trade-off: the resulting update-merge commit
 is **not** linted/tested again; the base's branch protection remains the gate.
+On a host without update-branch (GitLab, ADR 0062) the step merges without it: the host merges the target in
+itself, and a conflict makes it refuse the merge (`outcome`).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import urllib.error
 
 from ..context import _substitute
 from ..failures import ConfigError, Failure, classify_http, failed
-from ..hosting import Provider, get_provider
+from ..hosting import HostingNotSupported, Provider, get_provider
 from ..i18n import t
 from ..runmodel import FailureKind
 
@@ -117,11 +119,13 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
     sha: str | None = None
+    note = ""
     if step.get("update_branch"):
         try:
             # merge only the freshly updated head
-
             sha = _update_branch_if_behind(provider, repo, pr_number) or None
+        except HostingNotSupported:
+            note = t("steps.pr_merge.no_update_branch")
         except _UpdateBranchError as e:
             return e.failure
         except urllib.error.HTTPError as e:
@@ -142,7 +146,7 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
             FailureKind.OUTCOME,
         )
 
-    return {"ok": True, "summary": f"PR #{pr_number} gemerged ({method}) {res.url}"}
+    return {"ok": True, "summary": f"PR #{pr_number} gemerged ({method}) {res.url}{note}"}
 
 
 def _merge_refusal(e: urllib.error.HTTPError) -> Failure:

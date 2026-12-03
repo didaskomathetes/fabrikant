@@ -387,7 +387,7 @@ function loopSummary(p) {
   if (p.name !== state.selected || !loops.length) return head;
   return head + `<div class="ploops">` + loops.map((l) => {
     const st = l.last ? l.last.status : "–";
-    return `<div class="ploop"><span class="ploopname">${esc(l.name)}</span>
+    return `<div class="ploop"><span class="ploopname">${esc(l.name)}${stateBadge({ state: l.effective_state, until: l.effective_until })}</span>
       <span class="ploopstatus ${esc(st)}">${esc(statusLabel(st))}</span></div>`;
   }).join("") + `</div>`;
 }
@@ -673,7 +673,7 @@ function renderDetail(name) {
       : p.loops.map((l) => `
       <div class="loop ${l.effective_state === "disabled" ? "disabled" : ""}" id="loop-${esc(l.name)}" data-act="toggle-loop-spec" data-name="${esc(p.name)}" data-loop="${esc(l.name)}" title="${esc(t("detail.loopSpecHint"))}">
         <div class="row" style="margin-bottom:4px">
-          <h3 style="margin:0">${esc(l.name)}<span class="loophint">▸ spec</span>${stateBadge({ state: l.effective_state, until: (l.state || {}).until })}</h3>
+          <h3 style="margin:0">${esc(l.name)}<span class="loophint">▸ spec</span>${stateBadge({ state: l.effective_state, until: l.effective_until })}</h3>
           <span style="margin-left:auto">${l.triggers.map((tr) => badge(tr, "trig")).join("")}</span>
         </div>
         <div class="ldesc">${esc(l.description)}</div>
@@ -2733,14 +2733,27 @@ function fmtStepUsage(u) {
   return parts.join(" · ");
 }
 
+// One-line gist of a tool call for the trace summary: "bash: ls -la" (name + first argument).
+function traceToolLabel(tool) {
+  if (typeof tool === "string") return tool;
+  if (!tool || typeof tool !== "object") return "";
+  const name = tool.tool || tool.name || "";
+  const first = Object.values(tool.input || tool.call?.input || {}).find((v) => typeof v === "string");
+  const gist = first ? first.replace(/\s+/g, " ").slice(0, 80) : "";
+  return gist ? `${name}: ${gist}` : name;
+}
+
 function traceAgentEvent(e) {
   const icon = e.role === "prompt" ? "👤" : e.role === "tool_call" ? "🔧" : "💬";
   const body =
     e.role === "tool_call"
       ? `<pre class="trace-tool">${esc(typeof e.tool === "string" ? e.tool : JSON.stringify(e.tool, null, 2))}</pre>`
       : `<pre class="trace-text">${esc(e.text)}</pre>`;
+  // The call's own start time if the backend reports one (one-shot CLIs write all
+  // tool_call events in one batch — the event timestamp is the same for every call).
+  const ts = (e.role === "tool_call" && e.tool && typeof e.tool === "object" ? e.tool.ts : "") || e.ts;
   return `<details class="trace-event trace-event-${esc(e.role)}">
-    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))} · ${esc(e.ts || "")}</summary>
+    <summary><span class="trace-icon">${icon}</span> ${esc(t(`run.trace.${e.role}`))}${e.role === "tool_call" ? ` <code>${esc(traceToolLabel(e.tool))}</code>` : ""} · ${esc(ts || "")}</summary>
     ${body}
   </details>`;
 }

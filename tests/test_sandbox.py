@@ -315,7 +315,7 @@ def repo(tmp_path: Path) -> Path:
     return wt
 
 
-def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> int:
+def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> subprocess.CompletedProcess[bytes]:
     """Das Entrypoint-Skript wie im Container ausführen — `agent` ist ein sh-Snippet im Klon."""
     script = sandbox.entrypoint_script(
         work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
@@ -325,7 +325,17 @@ def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> int:
         ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", agent], env=env, capture_output=True
     )
     assert b"fabrikant-base" not in p.stdout  # git-Ausgaben gehen nach stderr, stdout gehört dem Agenten
-    return p.returncode
+    return p
+
+
+@pytest.mark.parametrize("command", ["true", "mkdir -p .fabrikant-session && echo n > .fabrikant-session/note"])
+def test_entrypoint_adds_no_output_of_its_own(repo, tmp_path, command):
+    """Git says "Nothing specified, nothing added." for an empty list; it must not end up in a step's stderr."""
+    ex = sandbox.prepare_exchange("s-quiet", str(repo))
+    p = _run_container(ex, tmp_path, command)
+    assert p.returncode == 0
+    assert p.stderr == b""
+    sandbox.discard_exchange(ex, str(repo))
 
 
 def _state(wt: Path) -> tuple[str, str, str]:
@@ -339,7 +349,7 @@ def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     agent = (
         "printf 'zwei\\n' >> a.txt && rm gone.txt && echo neu > new.txt && echo x > ignored.log && printf 'agent-out'"
     )
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "eins\nzwei\n"
     assert not (repo / "gone.txt").exists()
@@ -359,7 +369,7 @@ def test_roundtrip_carries_uncommitted_host_state_without_touching_index(repo, t
     assert ex.base != head.strip()  # temporärer Commit mit dem Host-Stand
     assert _sh(repo, "git", "status", "--porcelain") == " M a.txt\n?? untracked.txt\n"  # Index unberührt
     agent = "test \"$(cat untracked.txt)\" = 'vom vorigen Step' && echo agent >> a.txt"
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "host-geaendert\nagent\n"
     assert (repo / "untracked.txt").read_text() == "vom vorigen Step\n"
@@ -370,7 +380,7 @@ def test_agent_commits_are_collapsed_into_worktree_changes(repo, tmp_path):
     head = _state(repo)[0]
     ex = sandbox.prepare_exchange("sid-3", str(repo))
     agent = "echo c >> a.txt && git -c user.name=a -c user.email=a@a commit -qam agent && echo d > d.txt"
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert _state(repo)[0] == head
     assert (repo / "a.txt").read_text() == "eins\nc\n" and (repo / "d.txt").exists()
@@ -378,7 +388,7 @@ def test_agent_commits_are_collapsed_into_worktree_changes(repo, tmp_path):
 
 def test_failed_agent_keeps_exit_code_and_changes_are_applied(repo, tmp_path):
     ex = sandbox.prepare_exchange("sid-4", str(repo))
-    assert _run_container(ex, tmp_path, "echo halb >> a.txt; exit 3") == 3
+    assert _run_container(ex, tmp_path, "echo halb >> a.txt; exit 3").returncode == 3
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "eins\nhalb\n"
 
@@ -406,7 +416,7 @@ def test_harness_dir_travels_both_ways_but_local_paths_stay(repo, tmp_path):
         f" && echo evidence > {HARNESS_DIR}/audit/ignored.log"  # .gitignore des Repos gilt hier nicht
         f" && mkdir -p {HARNESS_DIR}/audit/work && echo c > {HARNESS_DIR}/audit/work/scratch"
     )
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (h / "audit" / "AUDIT.md").read_text() == "report\n"
     assert (h / "audit" / "ignored.log").read_text() == "evidence\n"
@@ -431,7 +441,7 @@ def test_embedded_repo_in_harness_dir_is_not_carried(repo):
 def test_entrypoint_without_harness_dir_still_returns_changes(repo, tmp_path):
     # Kein Austauschverzeichnis (Nicht-Relay-Step): Staging der Carry-Pfade ist ein No-Op.
     ex = sandbox.prepare_exchange("sid-e", str(repo))
-    assert _run_container(ex, tmp_path, "echo neu > new.txt") == 0
+    assert _run_container(ex, tmp_path, "echo neu > new.txt").returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "new.txt").read_text() == "neu\n"
     assert not (repo / HARNESS_DIR).exists()
@@ -512,8 +522,28 @@ def test_symlinked_result_bundle_is_rejected(repo, tmp_path):
     secret = tmp_path / "host-secret"
     secret.write_text("geheim")
     ex.result_bundle.symlink_to(secret)
-    assert "keine reguläre Datei" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "keine reguläre Datei" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
+
+
+def test_descend_rejection_is_retryable(repo):
+    """The 'does not descend' rejection (history rewrite, e.g. an amend of the base
+    commit) is retryable: the worktree state survives untouched, so a fresh session
+    can redo the work (issue #296)."""
+    head = _state(repo)[0]
+    ex = sandbox.prepare_exchange("sid-descend", str(repo))
+    # simulate a container result that is not a descendant of the base commit:
+    # amend the base commit with a tree change (the classic agent history-rewrite) —
+    # the amended commit is a new root, not a descendant of the temporary base
+    (repo / "a.txt").write_text("rewritten\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "--amend", "--no-edit")
+    _sh(repo, "git", "bundle", "create", str(ex.result_bundle), "HEAD")
+    _sh(repo, "git", "reset", "-q", "--hard", head.strip())  # host worktree state back
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    sandbox.discard_exchange(ex, str(repo))
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
@@ -575,7 +605,7 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
         raise PermissionError("nope")
 
     monkeypatch.setattr(sandbox, "apply_result", boom)
-    assert "nope" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "nope" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
 
 
@@ -721,7 +751,9 @@ def test_run_shell_timeout_stops_container_and_discards_exchange(repo, tmp_path,
 
 def test_run_shell_rejected_result_raises_sandbox_error(repo, tmp_path, monkeypatch):
     _local_container(monkeypatch, tmp_path)
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, top: "result rejected: test")
+    monkeypatch.setattr(
+        sandbox, "finish_exchange", lambda ex, top, stop=None: sandbox.SandboxError("result rejected: test")
+    )
     with pytest.raises(sandbox.SandboxError, match="result rejected"):
         sandbox.run_shell("shell-t5", "true", str(repo), {}, timeout=60)
 
@@ -740,3 +772,43 @@ def test_default_branch_refs(repo):
     _sh(repo, "git", "update-ref", "refs/remotes/origin/dev", "HEAD")
     _sh(repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
     assert sandbox.default_branch_refs(str(repo)) == ("refs/remotes/origin/dev",)  # target of origin/HEAD
+
+
+# ── Symlinked workdirs ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def other_repo(tmp_path: Path) -> Path:
+    """A second repository on the host that the exchange must never reach."""
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "private.txt").write_text("private")
+    return other
+
+
+@pytest.mark.parametrize("below", ["", "/deeper"])
+def test_workdir_link_out_of_the_worktree_is_rejected(repo: Path, other_repo: Path, below: str, monkeypatch):
+    (other_repo / "deeper").mkdir()
+    (repo / "sub").symlink_to(other_repo)
+    workdir = f"{repo}/sub{below}"
+    monkeypatch.setattr("fabrikant.procs.run_group", lambda *a, **k: pytest.fail("container started"))
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.prepare_exchange("s1", workdir)
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.run_shell("s2", "true", workdir, {}, 5)
+
+
+def test_workdir_link_chain_and_relative_target_are_rejected(repo: Path, other_repo: Path):
+    (repo / "hop").symlink_to("../other")
+    (repo / "sub").symlink_to("hop")
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.reject_escaping_symlinks(f"{repo}/sub")
+
+
+def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Path, tmp_path: Path):
+    (repo / "pkg").mkdir()
+    (repo / "alias").symlink_to("pkg")
+    (tmp_path / "shortcut").symlink_to(repo)  # the operator's link, not part of any repository
+    for workdir in (f"{repo}/alias", f"{tmp_path}/shortcut", f"{tmp_path}/shortcut/alias", f"{repo}/pkg/.."):
+        sandbox.reject_escaping_symlinks(workdir)

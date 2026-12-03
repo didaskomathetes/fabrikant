@@ -11,6 +11,7 @@ import pytest
 
 from fabrikant import llm, llm_cli, sandbox
 from fabrikant.backends._oneshot import OneShotCliBackend
+from fabrikant.runmodel import FailureKind
 
 
 @pytest.fixture
@@ -149,6 +150,15 @@ def test_complete_failed_raises(clean_llm_env, monkeypatch):
         llm_cli.complete("copilot", "m", "s", "u", 10)
 
 
+def test_complete_keeps_the_class_the_adapter_reported(clean_llm_env, monkeypatch):
+    """E.g. a CLI missing from the sandbox image: `environment`, although the text matches no pattern."""
+    res = {"status": "failed", "text": "CLI 'claude' could not be started", "failure_kind": "environment"}
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: res)
+    with pytest.raises(llm_cli.LlmCliError) as exc:
+        llm_cli.complete("claude", "m", "s", "u", 10)
+    assert exc.value.failure.kind is FailureKind.ENVIRONMENT
+
+
 def test_complete_unknown_cli_raises():
     with pytest.raises(llm_cli.LlmCliError, match="unknown CLI"):
         llm_cli.complete("bash", "m", "s", "u", 10)
@@ -167,6 +177,7 @@ def test_registry_complete_dispatches_to_cli(monkeypatch):
     assert calls == {"cli": "claude", "model": "override-m"}
     assert res == {
         "text": "txt",
+        "reasoning": None,
         "finish_reason": "stop",
         "usage": {
             "prompt_tokens": 4,

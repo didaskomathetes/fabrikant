@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .. import config
+from ..gitenv import hardened_git_env
 from ..i18n import t
 from .model import TrailRef, format_time
 from .workspace import AUDIT_REPORT, GIT_TIMEOUT_S, HANDOFF_FILE, Workspace, relay_dir
@@ -225,14 +226,18 @@ class LocalArchive:
 
 
 def _git_bytes(root: Path, *args: str) -> bytes:
-    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=GIT_TIMEOUT_S)
+    p = subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, timeout=GIT_TIMEOUT_S, env=hardened_git_env()
+    )
     if p.returncode != 0:
         raise ArchiveError(f"git {args[0]}: {p.stderr.decode('utf-8', 'replace').strip()}")
     return p.stdout
 
 
 def _has_commit(root: Path, sha: str) -> bool:
-    p = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{sha}^{{commit}}"], timeout=GIT_TIMEOUT_S)
+    p = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", f"{sha}^{{commit}}"], timeout=GIT_TIMEOUT_S, env=hardened_git_env()
+    )
     return p.returncode == 0
 
 

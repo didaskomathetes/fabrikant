@@ -11,7 +11,12 @@ permissions:
   contents: read
 
 jobs:
+  # The whole CI on the tagged commit, whatever ran on it before: nothing is published unless every job passes.
+  ci:
+    uses: ./.github/workflows/fabrikant-ci.yml
+
   build:
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

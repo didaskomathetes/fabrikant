@@ -24,6 +24,8 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `max_parallel` | → `numeric` | optional | Maximum parallel runs of this project (integer >= 1, default 3, ADR 0028). |
 | `github` | string | optional | GitHub repo as owner/name. Default repo for on_issue/on_pr triggers, issue/pr steps and alerts. |
 | `hosting` | string | optional | Code-hosting provider name, e.g. github, gitlab, or a registered third-party provider. Inferred from the repo host if omitted. |
+| `gitlab_host` | string | optional | GitLab host for owner/name repos (default FABRIKANT_GITLAB_HOST, else gitlab.com). git fetch/push authenticate with the GitLab token on this host only. |
+| `gitlab_base_url` | string | optional | GitLab API base URL, e.g. http://gitlab.internal/api/v4 for an instance without https; overrides gitlab_host for API calls and git authentication. |
 | `repo` | object | optional | Git repo of the project: every run gets a worktree detached on origin/<branch> (ADR 0028). |
 | `github_env_file` | string | optional | Absolute path to a KEY=VALUE file with GitHub tokens (GITHUB_TOKEN, GITHUB_REVIEWER_TOKEN). |
 | `commit_via` | `git` \| `api` | optional | How commits are made: local `git` (default) or signed commits via the GitHub API (ADR 0010 amendment). |
@@ -84,7 +86,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `base` | string | optional | git: a new `branch` starts at origin/<base> (fetched), default the workdir HEAD. pr: base branch (default: project base branch). |
 | `labels` | string / list of string | optional | pr/issue: labels to set (list or comma-separated string). |
 | `prompt` | string | optional | agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file. |
-| `prompt_file` | string | optional | agent/review: prompt file path (relative to the project root). |
+| `prompt_file` | string | optional | agent/review/pr_review: prompt file path (relative to the project root). pr_review: replaces the built-in review template. |
 | `backend` | string | optional | agent/review/pr_review: agent backend name (default: installation default; must be a known backend). |
 | `model` | string | optional | agent/llm/review/pr_review: model name. review/pr_review: required (must differ from the builder model, ADR 0003). |
 | `endpoint` | string | optional | agent: backend endpoint override. |
@@ -99,7 +101,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `github_identity` | `dev` \| `reviewer` | optional | agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps `fabrikant validate` and spec loading warn: the agent/step can read the token. |
 | `sandboxed` | boolean | optional | shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host. |
 | `workdir` | string | optional | agent: working directory inside the worktree. |
-| `permissions` | list of string | optional | agent: tool permissions for the session. |
+| `permissions` | list of object | optional | agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied). |
 | `retries` | → `numeric` | optional | agent: number of session restarts after the first attempt (integer >= 0, default 2). |
 | `stale_after` | → `numeric` | optional | agent: seconds without progress before the session counts as stale (>= 0, default 900). |
 | `text` | string | optional | report: report text (template allowed); logged, or written with write:. |
@@ -133,7 +135,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_check_timeout` | → `numeric` | optional | pr_review: fix check timeout in seconds (integer >= 1). |
 | `fix_checks` | list of string | optional | pr_review: shell commands that must pass after a fix round. |
 | `fix_checks_sandboxed` | boolean | optional | pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host. |
-| `fix_commit` | boolean | optional | pr_review: commit fix rounds to the PR branch. |
+| `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
@@ -173,11 +175,12 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | `glob` | string | optional | on_file: glob pattern relative to the project root (default *). |
 | `debounce` | → `numeric` | optional | on_file: seconds the newest mtime must be stable before firing (>= 0, default 60). |
 | `repo` | string | optional | on_issue/on_pr: GitHub repo as owner/name (default: project-level github:; one of the two is required). |
-| `labels` | list of string | optional | on_issue: label filter (AND semantics). |
+| `labels` | list of string | optional | on_issue/on_pr: label filter (AND semantics). |
 | `priority_labels` | list of string | optional | on_issue: labels used to sort candidates (first match wins, ADR 0021). |
 | `exclude_labels` | list of string | optional | on_issue/on_pr: issues/PRs with any of these labels do not start the loop (ADR 0059). |
 | `poll` | → `numeric` | optional | on_issue/on_pr/on_slack: poll interval in seconds (>= 0). |
 | `reconcile` | boolean / `head` \| `updated` | optional | on_issue: fire for every matching open issue without a run record (ADR 0014). on_pr: true/false, 'head' (per head SHA, ADR 0023) or 'updated' (per observed PR state: one run per `updated_at` seen at poll time; several changes between two polls give one run). |
+| `forks` | boolean | optional | on_pr: also start for PRs from forks (default false). Their text and diff come from outsiders; only enable it for loops whose agents hold no credentials. |
 | `skip_blocked` | boolean | optional | on_issue with reconcile: true: skip issues with open 'blocked by' dependencies (ADR 0031). |
 | `max_per_poll` | → `numeric` | optional | on_issue with reconcile: max runs started per poll (integer >= 1). |
 | `states` | list of `open` \| `closed` | optional | on_pr: PR states to react to (default: open). |
@@ -248,7 +251,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `state` | `key` |
 | `verify` | `checks` |
 | `review` | `model` |
-| `pr_review` | `repo`, `model` |
+| `pr_review` | `model` |
 | `alert_route` | `routes` |
 
 ## Trigger types: required fields

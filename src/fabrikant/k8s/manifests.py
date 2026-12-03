@@ -1,0 +1,216 @@
+"""The pod of one execution (a plain dict, no client types).
+
+One container, ``sandbox``, only waits: the client process drives the execution over the Kubernetes API.
+A pod that no client claims within :data:`CLAIM_TIMEOUT_S` of starting ends by itself (its client was
+killed while the pod was being created, after a ``stop`` had already looked for it).
+It streams the input in (bundle, stdin, helper files, then the environment into a memory-backed volume),
+runs :data:`RUN_SCRIPT` over an exec stream whose stdout and stderr it forwards while the command runs,
+copies the result bundle out and deletes the pod. The run script reads the environment and deletes it
+before the sandbox entrypoint (ADR 0054) starts any untrusted code.
+
+With network isolation (the default) the init container ``isolation-gate`` first proves that the
+NetworkPolicies of the step namespace are in force (:mod:`fabrikant.k8s.netcheck`); otherwise the pod
+fails before anything is streamed in. The pod reaches the outside only through the egress proxy.
+
+Meets the ``restricted`` Pod Security Standard: non-root, read-only root filesystem, no privilege
+escalation, all capabilities dropped, ``RuntimeDefault`` seccomp, no ServiceAccount token, no service
+links.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Any
+
+from .. import sandbox
+from . import netcheck
+from .request import PodRequest, pod_name, session_label
+from .settings import K8sSettings, proxy_address
+
+PREFIX = "fabrikant.dev/"
+LABEL_INSTALLATION = f"{PREFIX}installation"
+LABEL_COMPONENT = f"{PREFIX}component"  # selected by the NetworkPolicies of the chart
+LABEL_SESSION = f"{PREFIX}session"
+COMPONENT = "sandbox"
+
+CONTAINER = "sandbox"
+GATE = "isolation-gate"
+GATE_RESOURCES = {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}}
+IN_DIR = os.path.dirname(sandbox.IN_BUNDLE)
+SECRETS_DIR = "/secrets"
+STDIN_FILE = f"{IN_DIR}/stdin"
+CLAIM_FILE = f"{IN_DIR}/.claimed"  # created by the client's first upload
+CLAIM_TIMEOUT_S = 120  # from the container's start; the client uploads as soon as it sees it running
+ENV_FILE = f"{SECRETS_DIR}/env"
+UNPRIVILEGED_ID = 10001  # as sandbox.UNPRIVILEGED_USER
+SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
+IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
+SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
+RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
+CONTAINER_SECURITY = {
+    "allowPrivilegeEscalation": False,
+    "readOnlyRootFilesystem": True,
+    "capabilities": {"drop": ["ALL"]},
+}
+
+# Keeps the pod alive until the client deletes it; ends at once on SIGTERM, and by itself when no client
+# claims it in time.
+HOLD_SCRIPT = (
+    'trap "exit 0" TERM; i=0; '
+    f"while [ ! -e {CLAIM_FILE} ]; do i=$((i+1)); [ $i -gt {CLAIM_TIMEOUT_S} ] && exit 0; sleep 1; done; "
+    "while :; do sleep 1; done"
+)
+# Exec'd by the client: $1 = sandbox entrypoint script, $2.. = its arguments (base ref, command). The
+# environment file is sourced and deleted before any untrusted code runs. When the entrypoint has ended,
+# every process it left behind is killed (`kill -1` spares PID 1 and this shell), as `docker run --init`
+# does when its main process exits: a background process would otherwise hold the exec stream open and
+# could still change the result while it is copied out.
+KILL_LEFTOVERS = "kill -9 -1 2>/dev/null"  # only inside the pod's own PID namespace
+RUN_SCRIPT = f"""\
+set -u
+entry="$1"; shift
+set -a; . {ENV_FILE} || exit {sandbox.EX_EXCHANGE}; set +a
+rm -f {ENV_FILE}
+sh -c "$entry" fabrikant-sandbox "$@" <{STDIN_FILE}
+code=$?
+{KILL_LEFTOVERS}
+exit $code
+"""
+_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])b?$", re.IGNORECASE)
+
+
+def quantity(docker_size: str) -> str:
+    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged."""
+    m = _DOCKER_SIZE_RE.match(docker_size.strip())
+    return f"{m.group(1)}{m.group(2).upper()}i" if m else docker_size.strip()
+
+
+def labels(settings: K8sSettings, session_id: str | None = None) -> dict[str, str]:
+    """Labels of execution pods; with ``session_id`` those of one execution."""
+    out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: COMPONENT}
+    if session_id is not None:
+        out[LABEL_SESSION] = session_label(session_id)
+    return out
+
+
+def selector(settings: K8sSettings, session_id: str | None = None) -> str:
+    """Label selector of the installation's execution pods (of one session with ``session_id``)."""
+    return ",".join(f"{k}={v}" for k, v in labels(settings, session_id).items())
+
+
+def _ids(user: str) -> tuple[int, int]:
+    """``uid:gid`` (or ``uid``) → ids; anything else, and root, → the unprivileged default."""
+    parts = user.split(":") if user else []
+    try:
+        uid = int(parts[0]) if parts else UNPRIVILEGED_ID
+        gid = int(parts[1]) if len(parts) > 1 else uid
+    except ValueError:
+        return UNPRIVILEGED_ID, UNPRIVILEGED_ID
+    return (uid, gid) if uid > 0 and gid > 0 else (UNPRIVILEGED_ID, UNPRIVILEGED_ID)
+
+
+def helper_mounts(paths: tuple[str, ...]) -> list[str]:
+    """Directories to mount for the helper paths: a directory itself, a file its parent; nested ones once."""
+    dirs = {
+        (path.rsplit("/", 1)[0] or "/") if os.path.isfile(path) else path for path in (p.rstrip("/") for p in paths)
+    }
+    kept: list[str] = []
+    for d in sorted(dirs):
+        if not any(d == k or d.startswith(k + "/") for k in kept):
+            kept.append(d)
+    return kept
+
+
+def container_env(settings: K8sSettings) -> dict[str, str]:
+    """Fixed, non-secret variables of the container (they win over the execution env, as in Docker)."""
+    env = dict(sandbox.SANDBOX_ENV_OVERRIDES)
+    if settings.proxy_url:
+        for name, value in (
+            ("HTTP_PROXY", settings.proxy_url),
+            ("HTTPS_PROXY", settings.proxy_url),
+            ("NO_PROXY", sandbox.NO_PROXY_HOSTS),
+        ):
+            env[name] = value
+            env[name.lower()] = value
+    return env
+
+
+def gate_container(settings: K8sSettings) -> dict[str, Any]:
+    """Init container that fails the pod unless network isolation is in force (``settings.isolated``)."""
+    host, port = proxy_address(settings.proxy_url)
+    return {
+        "name": GATE,
+        "image": settings.gate_image,
+        "imagePullPolicy": settings.pull_policy,
+        "command": netcheck.gate_command(),
+        "env": [{"name": netcheck.PROXY_ENV, "value": f"{host}:{port}"}],
+        "resources": GATE_RESOURCES,
+        "securityContext": CONTAINER_SECURITY,
+    }
+
+
+def run_command(req: PodRequest) -> list[str]:
+    """Argv of the exec that runs the execution in the pod (no secret in it: only the command)."""
+    return ["sh", "-c", RUN_SCRIPT, "fabrikant-exec", sandbox.entrypoint_script(), req.ref, *req.cmd]
+
+
+def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
+    """Pod manifest for ``req`` (see module docstring)."""
+    helpers = {f"helper-{i}": path for i, path in enumerate(helper_mounts(req.helper_paths))}
+    volumes: dict[str, dict] = {
+        "in": {"emptyDir": {"sizeLimit": IO_VOLUME}},
+        "out": {"emptyDir": {"sizeLimit": IO_VOLUME}},
+        "secrets": {"emptyDir": {"medium": "Memory", "sizeLimit": str(SECRETS_VOLUME_BYTES)}},
+        "work": {"emptyDir": {"sizeLimit": quantity(req.work_size or sandbox.DEFAULT_WORK_SIZE)}},
+        "home": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
+        "tmp": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
+        **{vol: {"emptyDir": {"sizeLimit": SMALL_VOLUME}} for vol in helpers},
+    }
+    mounts = {
+        "in": IN_DIR,
+        "out": sandbox.OUT_DIR,
+        "secrets": SECRETS_DIR,
+        "work": sandbox.WORK_DIR,
+        "home": sandbox.SANDBOX_ENV_OVERRIDES["HOME"],
+        "tmp": "/tmp",  # nosec B108 - emptyDir inside the pod
+        **helpers,
+    }
+    limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
+    container: dict[str, Any] = {
+        "name": CONTAINER,
+        "image": req.image,
+        "imagePullPolicy": settings.pull_policy,
+        "command": ["sh", "-c", HOLD_SCRIPT],
+        "workingDir": sandbox.WORK_DIR,
+        "env": [{"name": k, "value": v} for k, v in container_env(settings).items()],
+        "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
+        "securityContext": CONTAINER_SECURITY,
+        "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
+    }
+    uid, gid = _ids(req.user)
+    spec: dict[str, Any] = {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": False,
+        "enableServiceLinks": False,
+        "activeDeadlineSeconds": settings.max_seconds,
+        "terminationGracePeriodSeconds": 1,
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": uid,
+            "runAsGroup": gid,
+            "fsGroup": gid,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+        **({"initContainers": [gate_container(settings)]} if settings.isolated else {}),
+        "containers": [container],
+        "volumes": [{"name": name, **source} for name, source in volumes.items()],
+    }
+    if settings.runtime_class:
+        spec["runtimeClassName"] = settings.runtime_class
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod_name(req.session_id), "labels": labels(settings, req.session_id)},
+        "spec": spec,
+    }

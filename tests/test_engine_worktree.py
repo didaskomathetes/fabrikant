@@ -50,6 +50,13 @@ def test_run_uses_own_worktree_and_cleans_up(runs_dir, projects_dir, tmp_path, m
     assert not (tmp_path / "wt" / name / rec["id"]).exists()
 
 
+def test_branch_variable_is_the_configured_branch(runs_dir, projects_dir, tmp_path, monkeypatch):
+    name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'test {branch} = main'}")
+    rec = run_loop(name, "s")
+    assert rec["status"] == "pass"
+    assert rec["vars"]["branch"] == "main"
+
+
 def test_failed_run_also_cleans_up(runs_dir, projects_dir, tmp_path, monkeypatch):
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'exit 1'}")
     rec = run_loop(name, "s")

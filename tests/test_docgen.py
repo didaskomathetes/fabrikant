@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -51,7 +52,10 @@ def test_rewriting_restores_a_hand_edited_block(tmp_path):
     page = tmp_path / "cli.md"
     shutil.copy(CLI_PAGE, page)
     generated = page.read_text(encoding="utf-8")
-    page.write_text(generated.replace("| `list` | Show projects + loops |", "| `list` | edited by hand |"), "utf-8")
+    page.write_text(
+        generated.replace("| `list [--json]` | Show projects + loops |", "| `list [--json]` | edited by hand |"),
+        "utf-8",
+    )
     assert docgen.main(["--check"], pages=[page]) != 0
 
     assert docgen.main([], pages=[page]) == 0
@@ -126,3 +130,145 @@ def test_argument_notation():
         "[--limit <LIMIT>]",
         "--need <ID>",
     ]
+
+
+VALUES = """\
+# header
+
+top: 1  # inline note
+# Block
+# note
+nested:
+  leaf: ""
+  other: [a]
+  empty: {}
+"""
+
+
+def test_values_comments_take_block_and_inline_notes():
+    assert docgen.values_comments(VALUES) == {("top",): "inline note", ("nested",): "Block note"}
+
+
+def test_helm_values_table_inherits_parent_notes_and_types(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text(VALUES, encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+
+    assert "| `top` | integer | `1` | — | inline note |" in table
+    assert '| `nested.leaf` | string | `""` | — | Block note |' in table
+    assert '| `nested.other` | list | `["a"]` | — | Block note |' in table
+    assert "| `nested.empty` | object | `{}` | — | Block note |" in table
+
+
+def test_a_changed_chart_value_fails_the_check(tmp_path, monkeypatch):
+    chart = tmp_path / "fabrikant"
+    chart.mkdir()
+    values = chart / "values.yaml"
+    values.write_text("a: 1\n", encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    page = tmp_path / "p.md"
+    page.write_text("<!-- [[[cog gen.helm_values_server() ]]] -->\n<!-- [[[end]]] -->\n", encoding="utf-8")
+    assert docgen.main([], pages=[page]) == 0
+    assert docgen.main(["--check"], pages=[page]) == 0
+
+    values.write_text("a: 2\n", encoding="utf-8")
+
+    assert docgen.main(["--check"], pages=[page]) != 0
+
+
+def test_helm_path_escapes_dots_in_keys():
+    assert docgen.helm_path(("a", "kubernetes.io/metadata.name")) == "a.kubernetes\\.io/metadata\\.name"
+
+
+def test_a_schema_only_change_fails_the_check(tmp_path, monkeypatch):
+    chart = tmp_path / "fabrikant"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("mode: local\n", encoding="utf-8")
+    schema = chart / "values.schema.json"
+    schema.write_text('{"properties": {"mode": {"enum": ["local", "oidc"]}}}', encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    page = tmp_path / "p.md"
+    page.write_text("<!-- [[[cog gen.helm_values_server() ]]] -->\n<!-- [[[end]]] -->\n", encoding="utf-8")
+    assert docgen.main([], pages=[page]) == 0
+    assert 'one of `"local"`, `"oidc"`' in page.read_text(encoding="utf-8")
+
+    schema.write_text('{"properties": {"mode": {"enum": ["local"]}}}', encoding="utf-8")
+
+    assert docgen.main(["--check"], pages=[page]) != 0
+
+
+def test_schema_constraints_cover_nested_keywords_and_type_mismatch():
+    schema = {
+        "properties": {"env": {"type": "object", "additionalProperties": {"type": "string"}}, "n": {"type": "string"}}
+    }
+
+    assert docgen.schema_constraints(schema, ("env",)) == 'type `"object"`; additionalProperties `{"type": "string"}`'
+    assert docgen.schema_constraints(schema, ("n",)) == 'type `"string"`'
+    schema["properties"]["env"]["additionalProperties"]["type"] = "integer"
+    assert docgen.schema_constraints(schema, ("env",)) == 'type `"object"`; additionalProperties `{"type": "integer"}`'
+
+
+def test_schema_constraints_accept_union_types():
+    schema = {"properties": {"s": {"type": ["string", "null"]}}}
+
+    assert docgen.schema_constraints(schema, ("s",)) == 'type `["string", "null"]`'
+
+
+def test_helm_values_table_shows_constraints_of_parent_objects_and_root(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("# Auth\nauth:\n  user: x\n", encoding="utf-8")
+    schema = {"required": ["auth"], "properties": {"auth": {"type": "object", "required": ["user"]}}}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+    assert '| *(root)* | object |  | required `["auth"]` |' in table
+    assert '| `auth` | object |  | type `"object"`; required `["user"]` | Auth |' in table
+
+    schema["properties"]["auth"]["required"] = ["user", "pw"]
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert docgen.render_helm_values("c") != table
+
+
+def test_schema_type_removal_and_schema_only_properties_change_output(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    (chart / "values.yaml").write_text("s: x\n", encoding="utf-8")
+    schema = {"properties": {"s": {"type": "string"}}}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+    table = docgen.render_helm_values("c")
+
+    schema["properties"]["s"] = {}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert docgen.render_helm_values("c") != table
+
+    schema["properties"]["extra"] = {"type": "integer"}
+    (chart / "values.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    assert "`extra`" in docgen.render_helm_values("c")
+
+
+def test_schema_dialect_change_is_rendered():
+    old = {"$schema": "http://json-schema.org/draft-07/schema#"}
+    new = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+
+    assert docgen.schema_constraints(old, ()) != docgen.schema_constraints(new, ())
+
+
+def test_whitespace_in_a_default_is_kept_and_objects_without_constraints_get_rows(tmp_path, monkeypatch):
+    chart = tmp_path / "c"
+    chart.mkdir()
+    values = chart / "values.yaml"
+    values.write_text('obj:\n  s: "a  b"\n', encoding="utf-8")
+    monkeypatch.setattr(docgen, "HELM_DIR", tmp_path)
+
+    table = docgen.render_helm_values("c")
+    assert "| `obj` | object |" in table
+    assert '`"a  b"`' in table
+
+    values.write_text('obj:\n  s: "a b"\n', encoding="utf-8")
+    assert docgen.render_helm_values("c") != table

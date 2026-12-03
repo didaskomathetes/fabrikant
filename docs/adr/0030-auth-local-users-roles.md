@@ -9,6 +9,34 @@ So far only an optional shared bearer token (`FABRIKANT_TOKEN`) plus an Origin c
 `POST` routes; `GET` (runs, logs, specs) is open. A shared server lacks users,
 roles and an audit of who started/approved what.
 
+## Overview
+
+Login issues a server-side session cookie and a per-session CSRF token; on every request the role is
+re-read from the user store, so role changes take effect immediately.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User (browser)
+    participant S as Server (auth)
+    participant D as User store (users.json)
+    participant R as Request handler
+
+    U->>S: POST /api/login (username, password)
+    S->>D: verify scrypt password hash
+    D-->>S: ok
+    S-->>U: session cookie (HttpOnly, SameSite=Strict) + CSRF token
+    loop every request
+        U->>R: request with session cookie
+        R->>D: read the role from the store
+        D-->>R: viewer / operator / admin
+        opt writing request
+            R->>R: require X-CSRF-Token header + Origin check
+        end
+        R-->>U: allow (role sufficient) or deny
+    end
+```
+
 ## Decision
 
 - **Modes** (`FABRIKANT_AUTH`): `none` (default, backward compatible: GET open, POST as before

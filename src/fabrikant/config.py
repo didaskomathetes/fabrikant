@@ -22,6 +22,9 @@ from pathlib import Path
 
 from .i18n import t
 
+# The canonical GitHub host (provider selection, git authentication).
+GITHUB_HOST = "github.com"
+
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
 # Helper scripts that bundled templates run on the host or in the agent container (`{fabrikant_scripts}`).
@@ -29,8 +32,25 @@ SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def user_home() -> Path:
+    """The user's home directory, or a clear error if there is none.
+
+    The default paths (env file, data, worktrees) are derived from it when the module is imported, so a
+    missing home (no `HOME`, no passwd entry — e.g. a container with an arbitrary UID) cannot be deferred:
+    set `HOME`, or set `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE` and `XDG_STATE_HOME` explicitly."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError) as exc:  # no HOME and no passwd entry
+        raise RuntimeError(
+            "fabrikant: cannot determine the home directory (HOME is unset and the user has no passwd entry); "
+            "set HOME, or FABRIKANT_HOME, FABRIKANT_ENV_FILE and XDG_STATE_HOME"
+        ) from exc
+
+
 # Default location of the operator's env file (tokens); overridable via FABRIKANT_ENV_FILE.
-DEFAULT_ENV_FILE = str(Path.home() / ".config" / "fabrikant" / ENV_FILE_NAME)
+DEFAULT_ENV_FILE = str(user_home() / ".config" / "fabrikant" / ENV_FILE_NAME)
 
 
 def is_source_checkout(root: Path) -> bool:
@@ -53,7 +73,7 @@ def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, c
     if is_source_checkout(checkout_root):
         return checkout_root
     data_home = env.get("XDG_DATA_HOME", "").strip()
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = Path(data_home).expanduser() if data_home else user_home() / ".local" / "share"
     return base / APP_DIR_NAME
 
 
@@ -122,9 +142,9 @@ def default_worktrees_dir(home: Path, env: Mapping[str, str]) -> Path:
     if state_home:
         base = Path(state_home).expanduser()
         if not base.is_absolute():  # XDG spec: absolute; relative → defensively anchored to $HOME
-            base = Path.home() / base
+            base = user_home() / base
     else:
-        base = Path.home() / XDG_STATE_DEFAULT
+        base = user_home() / XDG_STATE_DEFAULT
     return base / "fabrikant" / "worktrees" / install_id(home)
 
 
@@ -504,6 +524,48 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_RUNTIME",
+        _X,
+        "Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`)",
+        "`docker`",
+    ),
+    EnvVar("FABRIKANT_K8S_NAMESPACE", _X, "Kubernetes runtime: namespace of the execution pods (required)"),
+    EnvVar(
+        "FABRIKANT_K8S_CONTEXT", _X, "Kubernetes runtime: kubeconfig context", "in-cluster, else the current context"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_PROXY_URL", _X, "Kubernetes runtime: egress proxy `http://host:port` (required with isolation)"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_NETWORK_ISOLATION",
+        _X,
+        "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
+        "`required`",
+    ),
+    EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
+    EnvVar(
+        "FABRIKANT_NETCHECK_PROXY",
+        _X,
+        "Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec",
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_STARTUP_TIMEOUT", _X, "Kubernetes runtime: seconds until an execution pod must run", "`300`"),
+    EnvVar("FABRIKANT_K8S_MAX_SECONDS", _X, "Kubernetes runtime: upper bound of a pod's lifetime", "`21600`"),
+    EnvVar(
+        "FABRIKANT_K8S_INSTALLATION",
+        _X,
+        "Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required)",
+    ),
+    EnvVar(
+        "FABRIKANT_EXECUTION_ENV_<NAME>",
+        _X,
+        "Kubernetes runtime: the execution environment in the client process, kept apart from its own settings",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
     EnvVar("FABRIKANT_SANDBOX_CPUS", _X, "CPU limit per container", "`2`"),
@@ -532,6 +594,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
     EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
+    EnvVar(
+        "FABRIKANT_HOSTING",
+        _H,
+        "The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_BASE_URL",
+        _H,
+        "The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
     EnvVar(
         "FABRIKANT_PROJECT_ENV_FILE",
         _H,

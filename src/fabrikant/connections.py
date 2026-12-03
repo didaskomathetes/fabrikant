@@ -31,7 +31,7 @@ from .runschema import connections as connections_table
 
 log = logging.getLogger("fabrikant.connections")
 
-SECRET_KEY_ENV = "FABRIKANT_SECRET_KEY"
+KEY_ENV = "FABRIKANT_SECRET_KEY"
 SECRET_KEY_FILE = "secret.key"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
@@ -167,7 +167,7 @@ def _create_key_file(path: Path) -> None:
 
 def _load_key() -> bytes:
     """Fernet key: ``FABRIKANT_SECRET_KEY``, otherwise key file (created with 0600 on first need)."""
-    env = os.environ.get(SECRET_KEY_ENV, "").strip()
+    env = os.environ.get(KEY_ENV, "").strip()
     if env:
         return env.encode()
     path = _key_file()
@@ -190,7 +190,7 @@ def decrypt(token: str) -> str:
         return Fernet(_load_key()).decrypt(token.encode()).decode()
     except (InvalidToken, ValueError) as e:
         raise UndecryptableSecret(
-            _t("connections.secret_cannot_be_decrypted_wrong", v1=SECRET_KEY_ENV, v2=SECRET_KEY_FILE)
+            _t("connections.secret_cannot_be_decrypted_wrong", v1=KEY_ENV, v2=SECRET_KEY_FILE)
         ) from e
 
 
@@ -223,7 +223,7 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
         secret = decrypt(row["secret"]) if with_secret else ""
     except UndecryptableSecret:
         unreadable = True
-        log.warning(_t("connections.connection_s_secret_cannot_be"), row["name"], SECRET_KEY_ENV, SECRET_KEY_FILE)
+        log.warning(_t("connections.connection_s_secret_cannot_be"), row["name"], KEY_ENV, SECRET_KEY_FILE)
     return Connection(
         name=row["name"],
         kind=ConnectionKind(row["kind"]),

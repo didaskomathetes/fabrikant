@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+
 # --------------------------------------------------------------------------- errors
 
 
@@ -75,9 +77,18 @@ class Issue:
     raw: dict = field(default_factory=dict, repr=False)
 
 
+def change_key(updated_at: str, head_sha: str) -> str:
+    """What tells two snapshots of a pull request apart (:attr:`PullRequest.change_key`)."""
+    return updated_at or head_sha
+
+
 @dataclass
 class PullRequest:
-    """A normalized pull request / merge request."""
+    """A normalized pull request / merge request.
+
+    Fields added after the first release default to "unknown", never to a value that grants trust, so
+    adapters written before them keep working. Read them through the properties.
+    """
 
     number: int
     title: str
@@ -90,6 +101,20 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # Whether the source branch lives in another repository; None: the provider does not say.
+    from_fork: bool | None = None
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+    author: str = ""  # login of the author; "": not reported (unknown is not trusted as "not own")
+
+    @property
+    def same_repository(self) -> bool:
+        """True only if the source branch is known to be in this repository; unknown is not trusted."""
+        return self.from_fork is False
+
+    @property
+    def change_key(self) -> str:
+        """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
+        return change_key(self.updated_at, self.head_sha)
 
 
 @dataclass
@@ -101,6 +126,32 @@ class Comment:
     body: str
     created_at: str
     url: str
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Review:
+    """A normalized pull/merge request review (the host's review object, not a comment).
+
+    ``state`` is the host review state (``APPROVED``/``CHANGES_REQUESTED``/``COMMENTED``/
+    ``DISMISSED``/``PENDING``); ``""`` when the host does not report one.
+    """
+
+    author: str
+    body: str
+    state: str = ""
+    submitted_at: str = ""
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Commit:
+    """A normalized commit of a pull/merge request."""
+
+    sha: str
+    message: str
+    parents: list[str]
+    committed_at: str  # committer time, ISO 8601 as the host sends it
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -148,10 +199,6 @@ class WebhookEvent:
     raw: dict = field(default_factory=dict, repr=False)
 
 
-#: The canonical GitHub host (used for host-based provider inference).
-GITHUB_HOST = "github.com"
-
-
 def repo_host(ref: str | None) -> str | None:
     """The host of a repo reference, or ``None`` for a bare ``owner/name`` slug.
 
@@ -178,8 +225,8 @@ class Provider(ABC):
     The ABC documents the contract and gives a single place to add operations. New
     adapters should subclass :class:`BaseProvider` (which defaults the optional
     operations to :class:`HostingNotSupported`) and register via
-    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063); duck-typing is also
-    accepted, like ``AgentBackend``/``RunLauncher``.
+    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063). Adapters that don't subclass
+    it are wrapped (:mod:`fabrikant.hosting.compat`), which is deprecated.
 
     All methods take ``ref`` — an ``owner/name`` slug or a full clone/API URL — and
     resolve it via :meth:`parse_repo`. Tokens are resolved per call by the adapter
@@ -189,11 +236,19 @@ class Provider(ABC):
     #: provider name (``github`` / ``gitlab``)
     name: str = "abstract"
 
+    @property
+    def adapter_name(self) -> str:
+        """Class name of the adapter, for messages to its owner."""
+        return type(self).__name__
+
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""
         return True
 
     # -- repo / urls ---------------------------------------------------------
+    # True where issue listings say how many blockers an issue has (GitHub): no summary then means none.
+    sends_dependency_summary: bool = False
+
     @abstractmethod
     def parse_repo(self, ref: str) -> RepoRef:
         """Parse ``ref`` (``owner/name`` or a URL) into a :class:`RepoRef`."""
@@ -236,6 +291,54 @@ class Provider(ABC):
 
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
+
+    # Pull/merge request variants of the issue calls. Default: the issue call, right where both share one number
+    # space (GitHub); a host with separate numbers must override them.
+    def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
+        """Label a pull/merge request."""
+        self.add_labels(ref, number, labels)
+
+    def remove_pr_label(self, ref: str, number: int, label: str) -> bool:
+        """Remove a label from a pull/merge request; ``False`` if it was already gone."""
+        return self.remove_label(ref, number, label)
+
+    def create_pr_comment(self, ref: str, number: int, body: str) -> Comment:
+        """Comment on a pull/merge request."""
+        return self.create_comment(ref, number, body)
+
+    def list_pr_comments(self, ref: str, number: int, *, page: int = 1, per_page: int = 100) -> list[Comment]:
+        """Comments of a pull/merge request, oldest first."""
+        return self.list_comments(ref, number, page=page, per_page=per_page)
+
+    def edit_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        state_reason: str | None = None,
+        duplicate_issue_id: int | None = None,
+    ) -> None:
+        """Edit a pull/merge request (title, body, ``open``/``closed``); arguments as :meth:`edit_issue`."""
+        self.edit_issue(
+            ref,
+            number,
+            title=title,
+            body=body,
+            state=state,
+            state_reason=state_reason,
+            duplicate_issue_id=duplicate_issue_id,
+        )
+
+    def pr_commits(self, ref: str, number: int) -> list[Commit]:
+        """All commits of a pull/merge request, oldest first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: pr_commits")
+
+    def authenticated_login(self) -> str:
+        """Login of the account the credentials belong to. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: authenticated_login")
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
@@ -293,8 +396,27 @@ class Provider(ABC):
         """The PR/MR diff as unified-diff text."""
 
     @abstractmethod
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
-        """Post a review. ``event`` is ``APPROVE`` or ``REQUEST_CHANGES``."""
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
+        """Post a review. ``event`` is ``APPROVE``, ``REQUEST_CHANGES`` or ``COMMENT``.
+
+        ``commit_id`` binds the review to the reviewed commit (head binding): a host that supports it
+        ties the review to that commit, so a push during the review does not receive a verdict for code
+        nobody reviewed. Empty: the host posts without a binding. ``comments`` are inline review
+        comments (``{"path", "line", "side", "body"}``); a host without inline anchoring folds them
+        into the body."""
+
+    def list_reviews(self, ref: str, number: int) -> list[Review]:
+        """Reviews of a pull/merge request, oldest first. Default: none (no idempotency check)."""
+        return []
 
     @abstractmethod
     def compare(self, ref: str, base: str, head: str) -> CompareResult: ...
@@ -330,6 +452,14 @@ class Provider(ABC):
         If ``branch`` does not exist and ``start_branch`` is given, the new branch is
         created based on ``start_branch``; without it a new (orphan) branch results.
         """
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """HTTP headers that authenticate ``git fetch``/``git push`` against ``remote`` (an origin URL) on this host.
+
+        Empty (the default): git uses its own credential setup. An adapter returns headers only for remotes on the
+        host it is configured for, never for an arbitrary remote."""
+        return {}
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:
@@ -417,7 +547,16 @@ class BaseProvider(Provider):
         """No diff on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: pr_diff")
 
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
         """No reviews on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: post_review")
 

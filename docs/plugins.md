@@ -24,6 +24,7 @@ A step plugin is a function plus an entry point in a normal Python package:
 # my_steps.py
 from fabrikant.sdk import ok, failed, FailureKind
 
+
 def greet(ctx, step, emit):
     emit("greeting")
     return ok(f"hello {step.get('who', 'world')}")
@@ -40,9 +41,40 @@ After `pip install` of the package (same environment as fabrikant), `type: greet
 schema or `needs_worktree`), `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
 step types, and a plugin that fails to import is logged and skipped.
 
+## Custom hosting providers
+
+A package adds a code host by subclassing `fabrikant.hosting.BaseProvider` and exposing a factory
+`(repo, spec, role) -> Provider` ([ADR 0063](adr/0063-hosting-provider-registry.md)):
+
+```toml
+[project.entry-points."fabrikant.hosting_provider"]
+codeberg = "fabrikant_codeberg:factory"
+```
+
+Subclassing is required: a provider that only has the same methods still works through a compatibility wrapper,
+logs a deprecation warning and will be rejected by a later release.
+
+`on_pr` skips a provider silently while its `has_credentials()` is false (retry chains treat it as a transient
+failure and wait), so an unset token looks like "no pull requests".
+
+Select it with `hosting: codeberg` in the spec. Set these `PullRequest` fields; both are optional to construct:
+
+| Field | If unset |
+|---|---|
+| `from_fork` | `on_pr` and retries skip the pull request unless the trigger sets `forks: true` |
+| `updated_at` | only new commits count as a change, not comments, labels or edits |
+
+`on_pr` also needs `list_prs`, which `BaseProvider` leaves unsupported. Without `updated_at`, `reconcile: updated`
+behaves like `reconcile: head`, and removing an `exclude_labels` label does not restart a pull request that already
+ran. `reconcile: true` runs once per pull request, new commits or not.
+
+These classes are not part of `fabrikant.sdk` yet, so they carry no semantic versioning promise.
+
 ## Docker
 
-The image runs `fabrikant serve` with `FABRIKANT_HOME=/data`. Add plugins by extending it:
+The image runs `fabrikant serve` with `FABRIKANT_HOME=/data`. It contains the extras `k8s` (Kubernetes sandbox
+runtime) and `postgres` (PostgreSQL driver for `FABRIKANT_DB_URL`), so it can run as a server on Kubernetes (ADR
+0075); `oidc` is not included. Add plugins by extending it:
 
 ```dockerfile
 FROM ghcr.io/didaskomathetes/fabrikant:latest

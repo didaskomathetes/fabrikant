@@ -415,6 +415,20 @@ def test_get_static_missing(fabrikant_url):
     assert status == 404
 
 
+def test_get_static_serves_subdirectories_only_below_web_dir(fabrikant_home, fabrikant_url):
+    (fabrikant_home / "web" / "css").mkdir()
+    (fabrikant_home / "web" / "css" / "app.css").write_text("body{}")
+    (fabrikant_home / "marker.txt").write_text("outside-web-dir")
+    (fabrikant_home / "web" / "link.txt").symlink_to(fabrikant_home / "marker.txt")
+    assert _get(f"{fabrikant_url}/css/app.css")[:2] == (200, "body{}")
+    for path in ("/../marker.txt", "/css/../../marker.txt", "/link.txt", f"//{fabrikant_home}/marker.txt"):
+        conn = http.client.HTTPConnection(fabrikant_url.removeprefix("http://"), timeout=10)
+        conn.request("GET", path)  # http.client sends the path as written, without normalising ".."
+        response = conn.getresponse()
+        assert (response.status, response.read()) == (404, b""), path
+        conn.close()
+
+
 # ---------------------------------------------------------------- POST
 def test_post_runs_starts(fabrikant_url, monkeypatch):
 
@@ -654,6 +668,20 @@ def test_post_state_roundtrip(fabrikant_url):
     assert loop["state"]["state"] == "paused" and loop["effective_state"] == "paused"
     status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "active", "loop": "t"})
     assert status == 200
+
+
+def test_projects_payload_loop_inherits_project_state_until(fabrikant_url):
+    """A paused project hides a loop's own state; the UI needs the effective resume time."""
+    until = "2999-01-01T00:00:00+00:00"
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "until": until})
+    assert status == 200
+    _, body, _ = _get(f"{fabrikant_url}/api/projects")
+    project = json.loads(body)[0]
+    loop = project["loops"][0]
+    assert project["state"] == {"state": "paused", "until": until}
+    assert loop["state"]["state"] == "active"  # own state of the loop stays untouched
+    assert loop["effective_state"] == "paused"  # inherited from the project
+    assert loop["effective_until"] == until
 
 
 def test_post_state_errors(fabrikant_url):
@@ -975,3 +1003,9 @@ def test_metrics_export_includes_kpis(fabrikant_url):
 def test_get_kpis_costs_bad_date(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/kpis/costs?from=nope")
     assert status == 400
+
+
+def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_home):
+    (fabrikant_home / "outside.fabrikant.yaml").write_text("name: outside\n")
+    assert _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")[0] == 200
+    assert _get(f"{fabrikant_url}/api/projects/../outside/spec.yaml")[0] == 404

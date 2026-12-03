@@ -33,8 +33,20 @@ then `fabrikant validate`.
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
-`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` (the server Docker image ships
-`gh`; pass `GH_TOKEN`). The step is non-gating, so look for it in the run log if PRs are never escalated.
+`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
+ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and token instead (the spec needs
+`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image); it reads the
+verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
+non-gating, so look for it in the run log if PRs are never escalated.
+
+The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
+token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
+marker, own PRs → `COMMENT`, inline findings). A posted `changes_requested` is a successful run; a review that
+could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
+the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses. The agent has no token, so it cannot load the linked issue or the quality report; the review does not check acceptance criteria until the engine passes them in.
+
+On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
+the GitHub-only features: [GitLab](configuration.md#gitlab).
 
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
@@ -56,6 +68,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 |---|---|---|
 | `repo` | **required** | owner/name — issues, PR, review, merge |
 | `prompt_file` | **required** | builder prompt (relative to the spec, falls back to FABRIKANT_HOME) |
+| `autofix_cmd` | `"true"` | command that fixes what a linter or generator can fix, run before the lint step and every fix push; "true" = no-op |
 | `lint_cmd` | **required** | lint command; also run before every fix push |
 | `test_cmd` | **required** | test command; also run before every fix push |
 | `builder_model` | **required** | builder model = configuration (ADR 0022) |
@@ -79,6 +92,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `builder_context` | `[]` | extra_context of the builder step (changes) |
 | `review_context` | `[]` | extra_context of the review step (pr_review: review and fix prompt) |
 | `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
+| `skip_blocked` | `true` | wait for unresolved "blocked by" dependencies (ADR 0031); GitLab has none: set false |
 
 ### `docs`
 
@@ -131,6 +145,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 |---|---|---|
 | `repo` | **required** | owner/name — issue, PR, review, merge |
 | `prompt_file` | **required** | fix prompt (relative to the spec, fallback FABRIKANT_HOME) |
+| `autofix_cmd` | `"true"` | command that fixes what a linter or generator can fix, run before the lint step and every fix push; "true" = no-op |
 | `lint_cmd` | **required** | lint command; also run before every fix push |
 | `test_cmd` | **required** | test command; also run before every fix push |
 | `builder_model` | **required** | model choice is configuration (ADR 0022) |
@@ -156,13 +171,13 @@ Generated from the `params:` block of each bundled template; the comment next to
 | Parameter | Default | Meaning |
 |---|---|---|
 | `repo` | **required** | GitHub or GitLab repository, owner/name |
-| `prompt_file` | **required** | review prompt (relative to the spec, falls back to FABRIKANT_HOME) |
+| `prompt_file` | **required** | review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one — must contain {target} and the JSON verdict contract |
 | `reviewer_model` | **required** | ≠ builder model (guiding principle 4) |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `pr_label` | `"fabrikant"` | manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010) |
 | `poll` | `300` | seconds between two polls of the trigger |
-| `timeout` | `1800` | timeout of the review agent step, in seconds |
-| `review_context` | `[]` | extra_context of the review step |
+| `timeout` | `1800` | timeout of the review agent session, in seconds |
+| `review_context` | `[{"name": "linked_issues", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "python3 \"{fabrikant_scripts}/pr-status.py\" quality-report {pr_number} --repo \"{repo}\""}]` | extra_context of the review step: linked issue + quality report (untrusted) |
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
@@ -200,6 +215,7 @@ loops:
     with:
       repo: owner/myapi
       prompt_file: prompts/hotfix.prompt.md
+      autofix_cmd: ruff check --fix . && ruff format .   # optional, runs before lint
       lint_cmd: ruff check .
       test_cmd: pytest -q
       builder_model: llama/my-model

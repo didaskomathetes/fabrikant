@@ -1,88 +1,104 @@
-# ADR 0051: Egress default-deny — Agent-Internetzugang nur über den Allowlist-Proxy
+# ADR 0051: Egress default-deny — agent internet access only through the allowlist proxy
 
-**Status:** Akzeptiert (2026-11-19) — umgesetzt (`egress.py`, `fabrikant egress`, Denied-Log-Parser)
-**Betrifft:** Security (Prompt-Injection-Datenabfluss, OWASP ASI01/ASI05), Agent-Container, Deployment.
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
+
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser)
+**Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
 **Issue:** #519.
 
-## Kontext
+## Context
 
-Agent-Prozesse können frei ins Internet: Eine erfolgreiche Prompt-Injection kann Daten
-exfiltrieren (HTTP-/DNS-Tunneling), arbitrary APIs aufrufen oder Cloud-Metadaten lesen
-(`169.254.169.254` — z. B. IAM-Roles auf einer Cloud-VM). Prompt-basierte Defense
-reicht nicht (OWASP: Injection ist nicht perfekt veränderbar) — die Kontrolle muss in
-der Plattform sitzen. ADR 0050 (Env-Allowlist) begrenzt, *was* zu stehlen ist; dieses
-ADR begrenzt, *wohin* es gehen kann.
+Agent processes have free access to the internet: a successful prompt injection can
+exfiltrate data (HTTP/DNS tunneling), call arbitrary APIs or read cloud metadata
+(`169.254.169.254` — e.g. IAM roles on a cloud VM). Prompt-based defense
+is not enough (OWASP: injection cannot be fully prevented) — the control has to sit in
+the platform. ADR 0050 (env allowlist) limits *what* there is to steal; this
+ADR limits *where* it can go.
 
-## Entscheidung
+## Overview
 
-- **Netzwerktopologie (Docker):** Zwei Netzwerke — `fabrikant-egress` (Bridge, mit
-  Internet; Proxy-Container lebt hier) und `fabrikant-sandbox` (`internal` — kein direkter
-  Internetzugang; Agent-Container hängen hier). `ensure_networks` legt sie an **und prüft
-  vorhandene** (`internal` und Subnetz müssen passen, sonst Fehler — ein fremdes, nicht
-  internes `fabrikant-sandbox` wäre eine stille Isolationslücke). Subnets sind GEPINNT
-  (`--subnet 172.27.0.0/16` / `--subnet 172.28.0.0/16`, per
-  `FABRIKANT_EGRESS_SUBNET`/`FABRIKANT_SANDBOX_SUBNET` überschreibbar) — die gerenderten
-  `Allow`-Zeilen referenzieren genau diese Werte.
-- **Proxy:** Tinyproxy-Container (`fabrikant-egress-proxy`), Image **per Digest gepinnt**
-  (`vimagick/tinyproxy`, tinyproxy 1.11.0 — Config-Direktiven sind versionsabhängig; ein
-  Update erfordert einen Test mit echtem Proxy). Gehärtet wie die Agent-Container
-  (`--cap-drop ALL`, `no-new-privileges`, `--read-only`, Speicher-/PID-Limit) und läuft als
-  Host-uid:gid, damit er Config/Filter/Log als Eigentümer liest und schreibt (als root ohne
-  `CAP_DAC_OVERRIDE` sperrte ein unlesbarer Filter still ALLES und das Log blieb leer).
-  **Rootless Docker** (`docker info` meldet `name=rootless`): dort läuft er als Container-`0:0`.
-  Im User-Namespace des rootless Daemons *ist* Container-root der Host-User; die Host-uid im
-  Container landete dagegen auf einer subuid ohne Zugriff auf die `0600`-Config (Proxy startet
-  nicht). Ohne Capabilities hat dieser root keine Sonderrechte (`egress.proxy_user`).
-  Config + Filter-Datei werden
-  von fabrikant gerendert (`egress.render_proxy_config`/`render_filter_file`) und
-  read-only gemountet. Default-Deny = `FilterDefaultDeny Yes` + Filter-DATEI
-  (`Filter` in der Tinyproxy-Config ist ein Dateipfad, keine Inline-Patterns; ohne
-  `FilterDefaultDeny` würde Tinyproxy ALLES erlauben). Filter-Muster sind ankernde
-  POSIX-EREs (`FilterExtended Yes`; `^([a-z0-9-]+\.)*github\.com$`) — exakt + Subdomänen, aber
-  `github.com.attacker.net` matcht NICHT. `Allow` beschränkt die Clients auf die
-  gepinnten Bridge-Subnets (Agenten im Sandbox-Netz; Host-Clienten via published Port
-  kommen aus dem Egress-Bridge-Netz, nicht aus 127.0.0.1).
-- **Allowlist:** Builtins (`github.com` — inkl. `api.github.com` als Subdomäne,
-  `models.dev`, `api.anthropic.com`, `api.openai.com`) + optionale Datei
-  (`FABRIKANT_EGRESS_ALLOWLIST_FILE`, Vorlage `deploy/egress-allowlist.txt`) + Env
-  (`FABRIKANT_EGRESS_ALLOWLIST`, kommasetrennt). Jeder Eintrag wird validiert (Hostname mit
-  mind. zwei Labels; `com`, IP-Literale, Pfade, Klammern werden abgelehnt) — fail-closed beim
-  Start. `169.254.169.254` ist nicht in der Allowlist → unerreichbar.
-- **CLI:** `fabrikant egress start|stop|status`. Start legt die Netzwerke idempotent an,
-  schreibt Config + Filter-Datei (0600 nach `state/egress/`) und setzt den Container. Danach
-  prüft ein Health-Check (Container läuft + Proxy-Port antwortet, `egress.READY_TIMEOUT`);
-  sonst Fehler mit Container-Log und der Container wird entfernt (kein stiller toter Proxy).
-- **Denied-Requests als Injection-Signal:** Tinyproxy loggt Denials als
-  `Proxying refused on filtered domain "<ziel>"`; die Quell-IP steht in der zugehörigen
-  `Connect`-Zeile (Zuordnung best effort über den File-Descriptor).
-  `egress.parse_denied`/`collect_denied` (Byte-Offset, nur vollständige Zeilen, Dedup je
-  Abgleich) machen sie auswertbar; ein nicht lesbares Log ist ein Fehler, kein Schweigen.
-  Das Ziel stammt vom Agent und ist **untrusted** (Steuerzeichen entfernt, Länge begrenzt) —
-  vor Alert-/Triage-Prompts weiter behandeln. Anbindung an die Alert-Pipeline (ADR 0025/0026)
-  folgt als Follow-up.
+Agent containers are attached to the `internal` network `fabrikant-sandbox` without direct internet access;
+all egress goes through the Tinyproxy in the `fabrikant-egress` network, which only reaches the
+allowlist. Rejected destinations end up in the denied log.
 
-## Konsequenzen
+```mermaid
+flowchart LR
+    A["agent container (fabrikant-sandbox, internal — no direct internet access)"] --> P["Tinyproxy container (fabrikant-egress, default deny)"]
+    H["host clients (via published port)"] --> P
+    P -- "allowed domain (allowlist: github.com, api.anthropic.com, …)" --> I["internet (allowlist only)"]
+    P -- "domain not allowed" --> D["denial (Proxying refused) → denied log (injection signal)"]
+```
 
-- Datenabfluss aus dem Agent-Container ist auf die Allowlist begrenzt. DNS-Tunneling: auf
-  `--internal`-Netzen scheiterte die Auflösung externer Namen mit Docker 29.9.2 (SERVFAIL);
-  das ist **Docker-versionsabhängig** und beim Deployment zu prüfen.
-- Agent-Tools, die andere Domänen brauchen (z. B. ein Model-Provider), müssen in die
-  Allowlist — eine bewusste, auditierte Entscheidung statt impliziter Erreichbarkeit.
-- Docker ist ab jetzt ein Fabrikant-Bedarf im Agent-Betrieb (bisher nur optional für
-  SonarQube). Der Proxy selbst ist trivial klein (Memory-Default des Containers).
+## Decision
 
-## Restrisiko
+- **Network topology (Docker):** two networks — `fabrikant-egress` (bridge, with
+  internet; the proxy container lives here) and `fabrikant-sandbox` (`internal` — no direct
+  internet access; agent containers are attached here). `ensure_networks` creates them **and checks
+  existing ones** (`internal` and subnet must match, otherwise error — a foreign, non-internal
+  `fabrikant-sandbox` would be a silent isolation gap). Subnets are PINNED
+  (`--subnet 172.27.0.0/16` / `--subnet 172.28.0.0/16`, overridable via
+  `FABRIKANT_EGRESS_SUBNET`/`FABRIKANT_SANDBOX_SUBNET`) — the rendered
+  `Allow` lines reference exactly these values.
+- **Proxy:** Tinyproxy container (`fabrikant-egress-proxy`), image **pinned by digest**
+  (`vimagick/tinyproxy`, tinyproxy 1.11.0 — config directives depend on the version; an
+  update requires a test with the real proxy). Hardened like the agent containers
+  (`--cap-drop ALL`, `no-new-privileges`, `--read-only`, memory/PID limit) and runs as
+  the host uid:gid, so that it reads and writes config/filter/log as their owner (as root without
+  `CAP_DAC_OVERRIDE`, an unreadable filter would silently block EVERYTHING and the log stayed empty).
+  **Rootless Docker** (`docker info` reports `name=rootless`): there it runs as container `0:0`.
+  In the user namespace of the rootless daemon, container root *is* the host user; the host uid inside
+  the container would instead land on a subuid without access to the `0600` config (the proxy does not
+  start). Without capabilities this root has no special rights (`egress.proxy_user`).
+  Config and filter file are
+  rendered by fabrikant (`egress.render_proxy_config`/`render_filter_file`) and
+  mounted read-only. Default deny = `FilterDefaultDeny Yes` + filter FILE
+  (`Filter` in the Tinyproxy config is a file path, not inline patterns; without
+  `FilterDefaultDeny` Tinyproxy would allow EVERYTHING). Filter patterns are anchored
+  POSIX EREs (`FilterExtended Yes`; `^([a-z0-9-]+\.)*github\.com$`) — exact + subdomains, but
+  `github.com.attacker.net` does NOT match. `Allow` restricts the clients to the
+  pinned bridge subnets (agents in the sandbox network; host clients via the published port
+  come from the egress bridge network, not from 127.0.0.1).
+- **Allowlist:** built-ins (`github.com` — incl. `api.github.com` as a subdomain,
+  `models.dev`, `api.anthropic.com`, `api.openai.com`) + optional file
+  (`FABRIKANT_EGRESS_ALLOWLIST_FILE`, template `deploy/egress-allowlist.txt`) + env
+  (`FABRIKANT_EGRESS_ALLOWLIST`, comma-separated). Every entry is validated (host name with
+  at least two labels; `com`, IP literals, paths, brackets are rejected) — fail-closed at
+  start. `169.254.169.254` is not on the allowlist → unreachable.
+- **CLI:** `fabrikant egress start|stop|status`. Start creates the networks idempotently,
+  writes config + filter file (0600 to `state/egress/`) and starts the container. Then a
+  health check verifies it (container running + proxy port responding, `egress.READY_TIMEOUT`);
+  otherwise error with the container log, and the container is removed (no silently dead proxy).
+- **Denied requests as an injection signal:** Tinyproxy logs denials as
+  `Proxying refused on filtered domain "<target>"`; the source IP is in the corresponding
+  `Connect` line (matched best effort via the file descriptor).
+  `egress.parse_denied`/`collect_denied` (byte offset, complete lines only, dedup per
+  reconciliation) make them evaluable; an unreadable log is an error, not silence.
+  The target comes from the agent and is **untrusted** (control characters removed, length limited) —
+  treat it further before alert/triage prompts. Connecting this to the alert pipeline (ADR 0025/0026)
+  follows later.
 
-- **Geteilter `opencode serve`-Prozess ist nicht geschützt:** Er läuft unsandboxed auf dem
-  Host mit vollem Netzwerkzugang und ist das primäre Agent-Backend. Der Proxy begrenzt nur
-  Agenten in `fabrikant-sandbox` (One-Shot-Backends in der Per-Run-Sandbox, Issue #520); der
-  Egress von `opencode serve` bleibt ohne Deployment-Änderung offen.
-- **Erlaubte Domänen sind Kanäle:** `github.com` samt Subdomänen (Gist, API, Uploads) erlaubt mit
-  dem Token des Steps Schreibzugriffe im Umfang dieses Tokens; die Anbieter-APIs
-  (`api.anthropic.com`, `api.openai.com`) nehmen beliebigen Text entgegen. Die Allowlist
-  begrenzt das Ziel, nicht den Inhalt. Token-Umfang klein halten (ADR 0050).
-- **Geteiltes Sandbox-Netz:** Gleichzeitige Agent-Container im selben `fabrikant-sandbox` sehen
-  einander (Inter-Container-Verkehr ist an; ihn zu sperren würde auch den Weg zum Proxy
-  sperren). Ein Netz pro Run ist ein möglicher Follow-up.
-- **Der Proxy** ist ein Single Point of Failure und sicherheitskritisch: Image-Updates nur per
-  Digest und mit Test gegen den echten Proxy.
+## Consequences
+
+- Data exfiltration from the agent container is limited to the allowlist. DNS tunneling: on
+  `--internal` networks, resolving external names failed with Docker 29.9.2 (SERVFAIL);
+  this **depends on the Docker version** and must be checked at deployment.
+- Agent tools that need other domains (e.g. a model provider) must be added to the
+  allowlist — a deliberate, audited decision instead of implicit reachability.
+- Docker is from now on a Fabrikant requirement for agent operation (previously only optional, for
+  SonarQube). The proxy itself is trivially small (the container's memory default).
+
+## Residual risk
+
+- **The shared `opencode serve` process is not protected:** it runs unsandboxed on the
+  host with full network access and is the primary agent backend. The proxy only limits
+  agents in `fabrikant-sandbox` (one-shot backends in the per-run sandbox, issue #520); the
+  egress of `opencode serve` stays open without a deployment change.
+- **Allowed domains are channels:** `github.com` including its subdomains (gist, API, uploads) permits,
+  with the step's token, write access within that token's scope; the provider APIs
+  (`api.anthropic.com`, `api.openai.com`) accept arbitrary text. The allowlist
+  limits the destination, not the content. Keep token scopes small (ADR 0050).
+- **Shared sandbox network:** concurrent agent containers in the same `fabrikant-sandbox` see
+  each other (inter-container traffic is on; blocking it would also block the way to the
+  proxy). One network per run is a possible follow-up.
+- **The proxy** is a single point of failure and security-critical: image updates only by
+  digest and with a test against the real proxy.
