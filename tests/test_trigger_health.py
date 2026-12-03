@@ -101,6 +101,27 @@ def test_raw_http_401_from_a_plugin_provider_degrades(monkeypatch):
     assert trigger_health.entries("p")[0].status == 401
 
 
+def test_raw_http_error_from_an_injected_provider_is_normalized(monkeypatch):
+    """The scheduler wraps every poll provider behind the port, so a fake/plugin
+    provider that leaks a raw 401 still degrades (ADR 0076/0077)."""
+    import urllib.error
+    from email.message import Message
+
+    class _RawProvider:
+        """A minimal fake without the ``Provider`` contract (no has_credentials)."""
+
+        def list_issues(self, *args, **kwargs):
+            raise urllib.error.HTTPError("https://host/repos/o/r/issues", 401, "Unauthorized", Message(), None)
+
+        def list_prs(self, *args, **kwargs):
+            raise urllib.error.HTTPError("https://host/repos/o/r/pulls", 401, "Unauthorized", Message(), None)
+
+    _check(monkeypatch, _RawProvider())
+
+    assert trigger_health.is_degraded("p")
+    assert trigger_health.entries("p")[0].status == 401
+
+
 def test_raw_http_rate_limited_403_does_not_degrade(monkeypatch):
     """A 403 rate limit is transient, not a rejected credential (GitHub uses 403 for both)."""
     import urllib.error
