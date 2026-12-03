@@ -702,6 +702,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.pr_review_head_moved": "pr_review: the head moved during the review ({sha}) — review not posted",
     "steps.pr_review.pr_review_post_failed": "pr_review: the review could not be posted: {reason}",
     "steps.pr_review.pr_review_review_only_changes": "pr_review: changes_requested posted (review-only, {n} findings)",
+    "steps.pr_review.unreadable_output": "unreadable output",
     "steps.pr_review.overflow_heading": "### Further comments (not inline)",
     "steps.pr_review.already_reviewed": "Review for {sha} already exists",
     "steps.pr_review.head_moved_reason": "Head changed during the review ({sha})",

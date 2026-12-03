@@ -238,7 +238,16 @@ def test_unparseable_verdict_exhausts_retries(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
+    assert "unlesbarer Output" in res["summary"]
     assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
+
+
+def test_unparseable_verdict_fallback_uses_the_message_catalog(monkeypatch, tmp_path):
+    """The fallback summary for an empty agent result is localized, not a hard-coded German literal."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _patch(monkeypatch, ["kein json hier"])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert "unreadable output" in res["summary"]
 
 
 def test_backend_error_fails(monkeypatch, tmp_path):
@@ -638,6 +647,38 @@ def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
     assert "approved" in res["summary"]
+    assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
+def test_idempotent_skip_reports_posted_changes_requested(monkeypatch, tmp_path):
+    """An already posted changes_requested wins over this run's approved verdict (review-only)."""
+    full_sha = "a" * 40
+    calls = _patch(monkeypatch, [APPROVED], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [
+                {
+                    "user": {"login": "rev"},
+                    "body": f"<!-- fabrikant-review verdict=changes_requested sha={full_sha} -->",
+                }
+            ]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert res["review"]["verdict"] == "changes_requested"  # not this run's approved
+    assert "changes_requested" in res["summary"]
     assert calls["reviews"] == [] and calls["fixes"] == 0
 
 

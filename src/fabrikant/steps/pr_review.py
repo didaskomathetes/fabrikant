@@ -647,7 +647,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 t(
                     "steps.pr_review.pr_review_no_verdict_round",
                     v1=round_i + 1,
-                    v2=res.get("summary", "unlesbarer Output"),
+                    v2=res.get("summary") or t("steps.pr_review.unreadable_output"),
                 ),
                 from_result(res),  # Class of the agent step; readable but unparseable output → unknown
                 output=res.get("output", ""),
