@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 
 from .. import config
@@ -374,6 +375,17 @@ def _http_status(error: Exception) -> int | None:
     return None
 
 
+# The marker lookup and the post form one critical section per review target: two loops that
+# review the same PR concurrently (their run claims are per loop, ADR 0028) must not both post.
+# Fixed stripes keep the lock table bounded; concurrent processes are unsupported (ADR 0028).
+_POST_LOCKS = tuple(threading.Lock() for _ in range(16))
+
+
+def _post_lock(repo: str, pr_number: int, sha: str) -> threading.Lock:
+    """Lock that serialises the marker-check-and-post critical section for one PR head."""
+    return _POST_LOCKS[hash((repo, pr_number, sha)) % len(_POST_LOCKS)]
+
+
 def _post_verdict(
     reviewer_provider: Provider,
     dev_provider: Provider,
@@ -389,9 +401,10 @@ def _post_verdict(
     - **Head binding:** the review carries ``commit_id`` = the reviewed head; if the head moved since
       the review started, nothing is posted (``posted: False, stale: True``).
     - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
-      Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR
-      (`test_dedup_pr_and_plain_loop`). Different loops that review the same PR belong in one
-      `exclusive_group`.
+      The marker lookup and the post are one critical section per PR head, so two loops in this
+      process (their run claims are per loop, ADR 0028) cannot both post. Concurrent processes are
+      unsupported (ADR 0028); different loops that review the same PR still belong in one
+      `exclusive_group` (ADR 0028).
     - **Own PRs:** ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host forbids the latter
       on one's own PR).
     - **Inline comments:** findings with ``path``+``line`` in the diff; the rest goes into the summary.
@@ -410,29 +423,30 @@ def _post_verdict(
     )
     event = COMMENT_EVENT if own_pr else REVIEW_EVENTS[verdict["verdict"]]
 
-    if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
-        return {
-            "posted": False,
-            "skipped": True,
-            "verdict": existing,
-            "reason": t("steps.pr_review.already_reviewed", sha=head_sha[:7]),
-        }
-    # Head binding: a push during the review invalidates the verdict (code nobody reviewed).
-    if dev_provider.get_pr(repo, pr_number).head_sha != head_sha:
-        return {
-            "posted": False,
-            "stale": True,
-            "reason": t("steps.pr_review.head_moved_reason", sha=head_sha[:7]),
-        }
+    with _post_lock(repo, pr_number, head_sha):
+        if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
+            return {
+                "posted": False,
+                "skipped": True,
+                "verdict": existing,
+                "reason": t("steps.pr_review.already_reviewed", sha=head_sha[:7]),
+            }
+        # Head binding: a push during the review invalidates the verdict (code nobody reviewed).
+        if dev_provider.get_pr(repo, pr_number).head_sha != head_sha:
+            return {
+                "posted": False,
+                "stale": True,
+                "reason": t("steps.pr_review.head_moved_reason", sha=head_sha[:7]),
+            }
 
-    try:
-        reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha, comments=inline)
-        return {"posted": True, "event": event, "inline": len(inline)}
-    except Exception as e:  # noqa: BLE001 - 422 (inline rejected) → retry without inline comments
-        if not inline or _http_status(e) != 422:
-            raise
-        reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha)
-        return {"posted": True, "event": event, "inline": 0, "fallback": t("steps.pr_review.inline_rejected")}
+        try:
+            reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha, comments=inline)
+            return {"posted": True, "event": event, "inline": len(inline)}
+        except Exception as e:  # noqa: BLE001 - 422 (inline rejected) → retry without inline comments
+            if not inline or _http_status(e) != 422:
+                raise
+            reviewer_provider.post_review(repo, pr_number, event=event, body=body, commit_id=head_sha)
+            return {"posted": True, "event": event, "inline": 0, "fallback": t("steps.pr_review.inline_rejected")}
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
@@ -618,10 +632,10 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     # ADR 0059: an escalation approval grants a fresh round budget
     # (ctx variable GRANT_ROUNDS_CTX) — a resumed run is not exhausted immediately.
     base_rounds = max(0, int(step.get("max_rounds", 2)))
-    max_rounds = base_rounds + int(ctx.get(GRANT_ROUNDS_CTX, 0) or 0)
     # ADR 0071 s.2: max_rounds 0 = review-only (a posted changes_requested is a successful run).
     # A grant adds fix rounds, but must not turn a review-only loop into one without a builder step.
     review_only = base_rounds == 0
+    max_rounds = 0 if review_only else base_rounds + int(ctx.get(GRANT_ROUNDS_CTX, 0) or 0)
     pushed_sha = ""  # head after the last fix round; empty = round 1
 
     previous: list[dict] = []  # findings of the previous round (convergence, ADR 0039)

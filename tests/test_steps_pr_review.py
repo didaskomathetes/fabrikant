@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from fabrikant import gitops
 from fabrikant.failures import ConfigError
+from fabrikant.hosting import Provider, PullRequest
+from fabrikant.hosting.base import Review
 from fabrikant.steps import pr_review
 
 APPROVED = json.dumps({"verdict": "approved", "findings": [], "summary": "ok"})
@@ -712,6 +718,55 @@ def test_idempotent_skip_does_not_start_a_fix_round(monkeypatch, tmp_path):
     assert res["review"]["verdict"] == "changes_requested"
     assert res["review"]["findings"] == []  # not this run's (empty) findings
     assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
+def test_marker_check_and_post_are_atomic_per_head():
+    """Two loops posting for one head in the same process: exactly one post, the other skips."""
+
+    class _Provider:
+        def __init__(self):
+            self.reviews: list[Review] = []
+            self.posts = 0
+            self._lock = threading.Lock()
+
+        def authenticated_login(self):
+            return "rev"
+
+        def list_reviews(self, repo, number):
+            with self._lock:
+                return list(self.reviews)
+
+        def get_pr(self, repo, number):
+            return PullRequest(number, "t", "", "open", [], "u", "dev", "a" * 40, "main", author="author")
+
+        def post_review(self, repo, number, *, event, body="", commit_id="", comments=None):
+            time.sleep(0.02)  # widen the window between lookup and post
+            with self._lock:
+                self.posts += 1
+                self.reviews.append(Review(author="rev", body=body))
+
+    fake = _Provider()
+    provider = cast(Provider, fake)
+    barrier = threading.Barrier(2)
+
+    def _post():
+        barrier.wait()
+        return pr_review._post_verdict(
+            provider,
+            provider,
+            "o/r",
+            7,
+            {"verdict": "approved", "findings": [], "summary": "ok"},
+            "a" * 40,
+            "",
+            fake.get_pr("o/r", 7),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [future.result() for future in (pool.submit(_post), pool.submit(_post))]
+    assert sum(bool(r.get("posted")) for r in results) == 1
+    assert sum(bool(r.get("skipped")) for r in results) == 1
+    assert fake.posts == 1
 
 
 def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
