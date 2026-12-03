@@ -25,7 +25,10 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 The active provider is persisted in `state/active_llm` (survives restarts); the default is the first configured
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The LLM sees the
 current specs + the latest failed runs; if it proposes a spec change, it is validated and waits for
-`apply <project>` (nothing is written without consent). While an LLM call is running, the chat shows animated
+`apply <project>` (nothing is written without consent). Thinking output (`reasoning_content`/`reasoning` or
+`<think>…</think>` in the answer) is kept out of the visible answer and out of the proposal. An open yaml fence at
+the end (truncated answer) is still recovered if the YAML parses completely; the chat then shows a truncation note.
+While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar.
 

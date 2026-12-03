@@ -7,7 +7,8 @@ the review identity must differ from the PR author (GitHub app).
 Flow per round:
   1. Fetch the PR diff
   2. Cross-model LLM review (verdict contract from ADR 0003)
-  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES, COMMENT on own PRs)
+  3. Post the verdict as a host review (APPROVE / REQUEST_CHANGES; COMMENT on own PRs and with
+     ``comment_only: true``, so the loop never approves or blocks a PR)
   4. changes_requested → developer agent fixes in the worktree, pushes, re-review
      (bounded: `max_rounds` fix rounds, then step fail)
 
@@ -31,8 +32,10 @@ JSON verdict contract (safeguard for local models, cf. #80): local
 reviewer models (e.g. Qwen via opencode/llama.cpp) occasionally deliver no
 valid JSON verdict (unescaped characters in the JSON). `_parse_verdict` is tolerant
 (first `{` to last `}`); additionally an unparseable verdict is retried a bounded
-number of times (`VERDICT_RETRIES`) before the round counts as failed. A
-backend error is not retried (own retry logic, ADR 0012).
+number of times (`VERDICT_RETRIES`) before the round counts as failed. The same
+applies to a session that exited non-zero but delivered prose without an error event
+(`prose_failure` — a local model that ends with review text); its failure class is
+`outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
 
 The fix rounds are written by the **builder** (ADR 0010), not the reviewer:
 backend/model/variant of the last agent step (`last_agent_backend`/`last_agent_model`/
@@ -63,6 +66,7 @@ Step def:
     model: <required, review model — cold critic, ≠ builder model>
     max_rounds: 2          # fix rounds after changes_requested (default 2; 0 = review-only, ADR 0071 s.2)
     max_findings: 5        # upper bound of findings per round (default 5)
+    comment_only: false    # optional; post COMMENT reviews instead of APPROVE / REQUEST_CHANGES
     prompt_file: …         # optional; replaces the built-in review template (ADR 0071 s.2)
     allowed_mentions: [login, …] # optional; logins whose `@mentions` in agent text still notify
                            # (default: none — the PR author is always allowed; other names get a
@@ -143,6 +147,7 @@ VERDICT_RETRIES = 1
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # je fix_checks-Kommando (Lint/Test)
 FIX_CHECKS_SANDBOXED_KEY = "fix_checks_sandboxed"  # step key (bool): run fix_checks in the agent container
+COMMENT_ONLY_KEY = "comment_only"  # step key (bool): post every verdict as a COMMENT review
 _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
@@ -162,13 +167,15 @@ REVIEWER_TOOLS_CLAUDE_CODE = "Read,Grep,Glob"  # read-only built-ins (claude_cod
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
 # The marker format is shared with `pr-status.py` (`post-review`) — keep the two in sync.
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+# Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
+# on open PRs and issues); they are only ever written as `fabrikant-…`.
+REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 # Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
 # fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
-COMMENT_EVENT = "COMMENT"  # own PRs: the host only allows comment reviews on one's own PR
+COMMENT_EVENT = "COMMENT"  # own PRs (the host allows only comment reviews there) and `comment_only`
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
 MAX_REVIEW_BODY_CHARS = 60000  # below GitHub's 65536-character limit for review bodies
 MAX_INLINE_BODY_CHARS = (
@@ -421,6 +428,13 @@ def _http_status(error: Exception) -> int | None:
     return None
 
 
+def _verdict_label(verdict: str) -> str:
+    """The verdict in words (a comment review shows no approval state of its own)."""
+    if verdict == "approved":
+        return t("steps.pr_review.verdict_approved")
+    return t("steps.pr_review.verdict_changes_requested")
+
+
 def _post_verdict(
     reviewer_provider: Provider,
     dev_provider: Provider,
@@ -430,7 +444,9 @@ def _post_verdict(
     head_sha: str,
     diff: str,
     pr,
+    *,
     allowed_mentions: frozenset[str] = frozenset(),
+    comment_only: bool = False,
 ) -> dict:
     """Post the verdict as a host review (ADR 0071 s.2). Returns ``{"posted": bool, ...}``.
 
@@ -439,8 +455,9 @@ def _post_verdict(
     - **Marker + idempotency:** the body carries a verdict marker; at most one review per SHA.
       Runs of the same loop on one PR cannot race: `runs.claim_run` dedups per loop + PR.
       Different loops that review the same PR belong in one `exclusive_group`.
-    - **Own PRs:** ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host forbids the latter
-      on one's own PR).
+    - **Own PRs and** ``comment_only``: ``COMMENT`` instead of ``APPROVE``/``REQUEST_CHANGES`` (the host
+      forbids the latter on one's own PR; ``comment_only`` leaves the decision to a person). The body then
+      starts with a visible verdict line, since a comment review does not show one.
     - **Inline comments:** findings with ``path``+``line`` in the diff; the rest goes into the summary.
     A 422 (inline rejected) falls back to a review without inline comments.
     """
@@ -451,13 +468,17 @@ def _post_verdict(
     # images — and capped below the host limit; the only marker is the engine's own.
     allowed = allowed_mentions | frozenset({key} if (key := _login_key(pr.author)) else ())
     inline, overflow = _split_findings_inline(verdict.get("findings", []), _diff_hunks(diff), allowed)
+    as_comment = own_pr or comment_only
     body = _cap_review_body(_sanitize_agent_text(_review_body(verdict, overflow), allowed))
+    if as_comment:
+        verdict_line = t("steps.pr_review.comment_verdict", verdict=_verdict_label(verdict["verdict"]))
+        body = f"{verdict_line}\n\n{body}" if body else verdict_line
     body = (
         f"{body}\n\n{_review_marker(verdict['verdict'], head_sha)}"
         if body
         else _review_marker(verdict["verdict"], head_sha)
     )
-    event = COMMENT_EVENT if own_pr else REVIEW_EVENTS[verdict["verdict"]]
+    event = COMMENT_EVENT if as_comment else REVIEW_EVENTS[verdict["verdict"]]
 
     if existing := _already_reviewed(dev_provider, repo, pr_number, reviewer, head_sha):
         return {
@@ -604,12 +625,17 @@ def _review_diff(
     review_step = _reviewer_step(step, backend)  # read-only by default
     res: dict = {}
     # An unparseable verdict (no/broken JSON) is retried a bounded number of times —
-    # local models occasionally deliver this (#80). A backend error (ok: False)
+    # local models occasionally deliver this (#80). Same for a session that exited non-zero
+    # but delivered prose without an error event (`prose_failure`): the model produced no
+    # usable verdict — retrying can heal it. A real backend error (every other `ok: False`)
     # is NOT retried (the agent step has its own retry logic, ADR 0012).
     for attempt in range(1 + VERDICT_RETRIES):
         res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, review_step, emit, backend, prompt))
         if not res.get("ok"):
-            return None, res
+            if not res.get("prose_failure"):
+                return None, res
+            # Class `outcome` (not `unknown`) — see `_session_failure` (agent step).
+            emit(t("steps.pr_review.no_valid_json_verdict_attempt", v1=attempt + 1, v2=1 + VERDICT_RETRIES))
         verdict = _parse_verdict(res.get("output", ""))
         if verdict:
             _apply_acceptance_gate(verdict)  # unmet → changes_requested (ADR 0013), before the finding cap
@@ -713,7 +739,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 t(
                     "steps.pr_review.pr_review_no_verdict_round",
                     v1=round_i + 1,
-                    v2=res.get("summary", "unlesbarer Output"),
+                    v2=res.get("summary", t("steps.pr_review.unreadable_output")),
                 ),
                 from_result(res),  # Class of the agent step; readable but unparseable output → unknown
                 output=res.get("output", ""),
@@ -732,7 +758,8 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 head_sha,
                 diff,
                 pr,
-                _allowed_mentions(step),
+                allowed_mentions=_allowed_mentions(step),
+                comment_only=step.get(COMMENT_ONLY_KEY) is True,
             )
         except Exception as e:  # noqa: BLE001 - a post error (network, 403, …) is a transient failure
             return failed(
@@ -765,7 +792,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
                 "usage": res.get("usage"),
             }
         # changes_requested
-        emit(f"  ⚠ changes_requested ({len(verdict['findings'])} Findings)")
+        emit(t("steps.pr_review.changes_requested_findings", n=len(verdict["findings"])))
         if review_only:
             # ADR 0071 s.2: with max_rounds 0 a posted changes_requested is a successful run.
             return {

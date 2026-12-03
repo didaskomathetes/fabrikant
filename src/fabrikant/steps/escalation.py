@@ -44,8 +44,10 @@ RESUME_FLAG = "escalation_acknowledged"
 GRANT_ROUNDS_CTX = "escalation_granted_rounds"
 DEFAULT_GRANT_ROUNDS = 2  # fresh budget per approval (matches the pr_review default)
 # Same format as ESCALATE_MARKER_RE in fabrikant/scripts/pr-status.py (tests/test_escalation.py checks this).
-ESCALATE_MARKER_RE = re.compile(r"<!-- fabrikant-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
-_ANY_MARKER_RE = re.compile(r"<!--\s*fabrikant-[^>]*-->")
+# Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
+# on open PRs and issues); they are only ever written as `fabrikant-…`.
+ESCALATE_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
+_ANY_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-[^>]*-->")
 MANUAL_KIND = "blocked"  # a label without a marker (set by hand) counts as a block
 ACTIONS = (
     "Approve = resume: remove the label, loops continue. Beforehand, leave hints as a "

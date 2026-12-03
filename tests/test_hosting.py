@@ -290,24 +290,68 @@ class TestGitLabBehaviour:
         assert res == CompareResult(ahead_by=0, behind_by=0)
 
     def test_post_review_approve_vs_request_changes(self, monkeypatch):
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[str, str, dict | None]] = []
 
         def fake_request(self, method, path, payload=None, *, raw=False):
-            seen.append((method, path))
+            seen.append((method, path, payload))
 
         monkeypatch.setattr(GitLabProvider, "_request", fake_request)
         p = GitLabProvider()
         p.post_review("o/n", 4, event="APPROVE")
-        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/approve")]
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/approve", {})]
         seen.clear()
         p.post_review("o/n", 4, event="REQUEST_CHANGES", body="fix pls")
-        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/notes")]
+        assert seen == [("POST", "/projects/o%2Fn/merge_requests/4/notes", {"body": "fix pls"})]
         seen.clear()
         p.post_review("o/n", 4, event="APPROVE", body="looks good <!-- marker -->")
         assert seen == [  # approve first: a refused approval leaves no note behind
-            ("POST", "/projects/o%2Fn/merge_requests/4/approve"),
-            ("POST", "/projects/o%2Fn/merge_requests/4/notes"),
+            ("POST", "/projects/o%2Fn/merge_requests/4/approve", {}),
+            ("POST", "/projects/o%2Fn/merge_requests/4/notes", {"body": "looks good <!-- marker -->"}),
         ]
+
+    def test_post_review_binds_approval_to_the_head(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        GitLabProvider().post_review("o/n", 4, event="APPROVE", commit_id="a" * 40)
+        assert rec.calls == [("POST", "/projects/o%2Fn/merge_requests/4/approve", {"sha": "a" * 40})]
+
+    def test_post_review_folds_inline_comments_into_the_note(self, monkeypatch):
+        rec = _Recorder()
+        _install(monkeypatch, rec)
+        GitLabProvider().post_review(
+            "o/n",
+            4,
+            event="REQUEST_CHANGES",
+            body="summary",
+            comments=[{"path": "a.py", "line": 3, "body": "bug"}],
+        )
+        assert rec.calls == [
+            (
+                "POST",
+                "/projects/o%2Fn/merge_requests/4/notes",
+                {"body": "summary\n\n**`a.py:3`**\nbug"},
+            )
+        ]
+
+    def test_list_reviews_maps_marked_notes_and_skips_system_notes(self, monkeypatch):
+        marker = "<!-- fabrikant-review verdict=approved sha=" + "a" * 40 + " -->"
+        rec = _Recorder(
+            {
+                "/notes": [
+                    {"body": marker, "author": {"username": "reviewer"}, "created_at": "2026-01-01"},
+                    {"body": "approved this merge request", "author": {"username": "reviewer"}, "system": True},
+                ]
+            }
+        )
+        _install(monkeypatch, rec)
+        reviews = GitLabProvider().list_reviews("o/n", 4)
+        assert [(r.author, r.body) for r in reviews] == [("reviewer", marker)]
+        assert "order_by=created_at" in rec.calls[0][1] and "sort=asc" in rec.calls[0][1]
+
+    def test_get_pr_normalizes_author(self, monkeypatch):
+        rec = _Recorder({"/merge_requests/4": {"iid": 4, "author": {"username": "author"}}})
+        _install(monkeypatch, rec)
+        assert GitLabProvider().get_pr("o/n", 4).author == "author"
 
     def test_edit_issue_state_maps_to_event(self, monkeypatch):
         seen: list[dict] = []

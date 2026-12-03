@@ -152,9 +152,14 @@ def test_parse_events_sums_usage_and_collects_text():
             _event("step_finish", type="step-finish", tokens={"input": 50, "output": 7}),
         ]
     )
-    text, tokens, cost, tools, error = parse_events(out)
+    text, tokens, cost, tools, error, step_finishes = parse_events(out)
     assert text == "Fertig." and tools == ["read"] and error == ""
     assert tokens == {"input": 162, "output": 15, "cache_read": 10, "cache_write": 2} and cost == 0.25
+    # Per model call its own context size (per-call view; the sum double-counts the cache).
+    assert step_finishes == [
+        {"tokens": {"input": 112, "output": 8, "cache_read": 10, "cache_write": 2}},
+        {"tokens": {"input": 50, "output": 7, "cache_read": 0, "cache_write": 0}},
+    ]
 
 
 def test_parse_events_error_message():
@@ -188,6 +193,23 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
     assert failed["status"] == "failed" and failed["text"] == "boom"
     err = json.dumps({"type": "error", "error": "rate limited"})
     assert be._parse(err, "", 0) == {**be._parse(err, "", 0), "status": "failed", "text": "rate limited"}
+
+
+def test_parse_exit_1_with_prose_marks_prose_failure(conn):
+    """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
+    Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""
+    prose_out = "\n".join([_event("text", type="text", text="Ich habe den Diff geprüft, alles okay.")])
+    failed = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 1)
+    assert failed["status"] == "failed"
+    assert failed["prose_failure"] is True
+    assert "Ich habe den Diff geprüft" in failed["model_output"]
+    # Mit Error-Event (oder stderr) bleibt es ein echter Backend-Fehler:
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "warn\n", 1)
+    err_out = json.dumps({"type": "error", "error": "model not found"})
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(err_out, "", 1)
+    # Exit 0 mit Prose: done, keine Marker.
+    done = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 0)
+    assert done["status"] == "done" and "prose_failure" not in done
 
 
 def test_env_requires_create_task():
