@@ -12,6 +12,8 @@ Amendment 2026-11-28: with `github_identity` the spec's helper wins over the wor
 stated as a consequence.
 Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the container.
 Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed.
+Amendment 2026-12-02: `github_identity` on an agent or sandboxed step needs the opt-in `allow_agent_token: true`
+(breaking from 0.3.0); the 2026-11-28 warning becomes a validation error.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** #520 (replaces/refines #20 "Worker Service + Per-Run Sandbox").
 
@@ -219,3 +221,18 @@ never takes GitHub token variables from the agent env allowlist (including `FABR
 **Consequences:** with `FABRIKANT_SANDBOX` on, the sandbox image must provide the project's tools, and
 installs go through the egress allowlist. With the sandbox off, the commands run on the host as before and a
 warning is logged; there is no fail-closed mode.
+
+## Amendment 2026-12-02: `allow_agent_token` opt-in for `github_identity` on agent and sandboxed steps
+
+**Decision:** from 0.3.0, an agent step, or a shell step with `sandboxed: true`, that sets `github_identity` is a
+validation error unless it also sets `allow_agent_token: true`. The opt-in makes the deliberate hand-over of the
+role token to code that runs in the sandbox explicit. Without it, `fabrikant validate` and spec loading fail with a
+message naming the step and the alternatives: drop the identity, or move the GitHub calls into a separate,
+non-sandboxed shell step.
+
+This replaces the 2026-11-28 warning for the affected step types. Bundled templates and relay-generated loops that
+genuinely need the token in the sandbox set the opt-in; the rest move their GitHub calls into non-sandboxed steps
+(the prerequisite in #49).
+
+**Consequences:** breaking for specs that set `github_identity` on an agent or sandboxed step without the opt-in.
+The token exposure stated in the 2026-11-25 amendment becomes a hard gate instead of a warning.

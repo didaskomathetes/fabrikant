@@ -468,6 +468,32 @@ def test_poll_done_with_completed_tool(monkeypatch):
     assert r["tools"] == ["write"]
 
 
+def test_poll_carries_tool_calls_step_finishes_and_model_calls(monkeypatch):
+    """Trace per Run erklärbar: Tool-Calls mit Argumenten/Startzeit/Ergebnisgröße, je Modellaufruf
+    die Kontext-Tokens (`step_finish`) und die Anzahl der Aufrufe (Cache-Anteil lesbar)."""
+    tool_part = {
+        "type": "tool",
+        "text": json.dumps({"name": "bash"}),
+        "state": {"status": "completed", "input": {"command": "ls -la"}, "output": "x" * 50, "time": {"start": 0}},
+    }
+    msgs = [
+        _v1_msg(finish="tool-calls", parts=[tool_part], tokens={"input": 100}, cost=0.1),
+        _v1_msg(
+            finish="stop", parts=[tool_part, {"type": "text", "text": "fertig"}], tokens={"input": 200, "output": 9}
+        ),
+    ]
+    r = _poll_v1(monkeypatch, msgs)
+    assert r["status"] == "done" and r["text"] == "fertig"
+    call = r["tool_calls"][0]
+    assert call["tool"] == "bash" and call["input"] == {"command": "ls -la"}
+    assert call["output_chars"] == 50 and call["ts"] == "1970-01-01T00:00:00+00:00"
+    assert r["model_calls"] == 2
+    assert [s["tokens"]["input"] for s in r["step_finishes"]] == [100, 200]
+    # Ohne Nachrichten: leere Trace-Felder (Running-Pfad).
+    r0 = _poll_v1(monkeypatch, [])
+    assert r0["tool_calls"] == [] and r0["step_finishes"] == [] and r0["model_calls"] == 0
+
+
 def test_poll_failed_on_tool_error_with_text(monkeypatch):
     parts = [{"type": "tool", "text": json.dumps({"name": "bash"}), "state": {"status": "error"}}]
     r = _poll_v1(monkeypatch, [_v1_msg(finish="stop", parts=parts + [{"type": "text", "text": "hat geklappt"}])])

@@ -60,7 +60,7 @@ class ExchangeExecution:
         # Checked before finish_exchange removes the exchange: the client has returned, the execution is done.
         has_result = os.path.lexists(self.exchange.result_bundle)
         if error := sandbox.finish_exchange(self.exchange, self.top, self.transport.stop):
-            raise sandbox.SandboxError(error)
+            raise error
         return has_result
 
     def discard(self) -> None:

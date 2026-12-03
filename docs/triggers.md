@@ -111,6 +111,9 @@ State per project and loop: `active` | `paused` (triggers don't fire, manual run
 (additionally no manual runs). Project state beats loop state; running runs finish. Optional `until` (ISO 8601,
 without a time zone = UTC) → automatic resume. Persisted in `state/run-states.json` (not in the spec); every
 change is in the audit log `state/run-state-changes.jsonl` (who, when, from, to, until).
+`fabrikant list` marks paused/disabled projects and loops (`⏸`, with the resume time); when a project overrides
+a loop, the loop's own state and resume time are shown too. `list --json` carries the effective state per project
+and loop, plus the loop's own state.
 
 ```bash
 fabrikant pause <project> [loop] [--until 2026-01-31T18:00]

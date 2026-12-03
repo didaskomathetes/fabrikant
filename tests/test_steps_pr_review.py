@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import gitops
+from fabrikant import gitops, specs
 from fabrikant.failures import ConfigError
+from fabrikant.i18n import t
 from fabrikant.steps import pr_review
 
 APPROVED = json.dumps({"verdict": "approved", "findings": [], "summary": "ok"})
@@ -63,7 +64,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
 
-    def _git(ctx, base, *args, check=True):
+    def _git(ctx, base, *args):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             return git_status
@@ -197,6 +198,16 @@ def test_granted_rounds_extend_budget(monkeypatch, tmp_path):
     assert calls["fixes"] == 3
 
 
+def test_granted_rounds_do_not_leave_review_only(monkeypatch, tmp_path):
+    """A grant adds budget but must not turn max_rounds 0 (review-only, no builder step) into fix rounds."""
+    calls = _patch(monkeypatch, [CHANGES])
+    ctx = {**_ctx(tmp_path), pr_review.GRANT_ROUNDS_CTX: 2}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 0 and len(calls["reviews"]) == 1
+    assert res["review"]["verdict"] == "changes_requested"
+
+
 def test_fix_round_without_changes_fails(monkeypatch, tmp_path):
     _patch(monkeypatch, [CHANGES], git_status="")
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
@@ -239,6 +250,54 @@ def test_backend_error_fails(monkeypatch, tmp_path):
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is False
     assert "backend down" in res["summary"]
+
+
+_PROSE = "I have reviewed the diff and everything " + "looks quite reasonable here. " * 4
+
+
+def _prose_failure():
+    """Step result of a session that exited 1 with prose and no error event (local model)."""
+    return {
+        "ok": False,
+        "summary": f"agent session failed (exit 1): …{_PROSE[-260:]} (session opencode-x)",
+        "failure_kind": "outcome",
+        "prose_failure": True,
+        "exit_code": 1,
+        "output": _PROSE[-300:],
+        "usage": {"total_tokens": 1},
+    }
+
+
+def test_prose_session_failure_retried_then_verdict_used(monkeypatch, tmp_path):
+    """Exit 1 + prose (kein Error-Event) ist kein Backend-Fehler: der Verdict-Retry läuft und
+    der zweite Versuch liefert ein gültiges Verdict (lokales Modell, vgl. #80)."""
+    _patch(monkeypatch, [])
+    seen = []
+    results = [_prose_failure(), {"ok": True, "output": APPROVED, "usage": {"total_tokens": 1}}]
+
+    def _agent(ctx, step, emit, backend, prompt):
+        seen.append(prompt)
+        return results.pop(0)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert "approved" in res["summary"]
+    assert len(seen) == 2  # 1. Versuch (Prose, Exit 1) + 1 Retry
+
+
+def test_prose_session_failure_exhausts_retries_and_reports_output_end(monkeypatch, tmp_path):
+    """Beide Versuche enden mit Prose und Exit 1 → 'kein Verdict' mit dem Ende des Outputs,
+    Klasse `outcome` (nicht `unknown`); der echte Backend-Fehler bleibt außen vor (ADR 0012)."""
+    _patch(monkeypatch, [])
+    seen = []
+    monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *a, **k: seen.append(1) or _prose_failure())
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert "kein Verdict" in res["summary"]
+    assert res["failure_kind"] == "outcome"
+    assert res["output"].endswith(_PROSE[-50:])
+    assert len(seen) == 1 + pr_review.VERDICT_RETRIES
 
 
 # ---------------------------------------------------------------- AC-Verifikation (ADR 0013 Stufe 2)
@@ -604,6 +663,33 @@ def test_idempotency_no_second_review_for_same_sha(monkeypatch, tmp_path):
     assert calls["reviews"] == []  # nothing posted (idempotency)
 
 
+def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
+    """A review already exists for this SHA → the step reports the posted verdict, not this run's."""
+    full_sha = "a" * 40
+    calls = _patch(monkeypatch, [CHANGES], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [{"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} -->"}]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
+    assert "approved" in res["summary"]
+    assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
 def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     """The reviewer is the PR author → COMMENT instead of APPROVE/REQUEST_CHANGES."""
     calls = _patch(monkeypatch, [APPROVED])
@@ -625,6 +711,69 @@ def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert len(calls["reviews"]) == 1
     assert calls["reviews"][0][1]["event"] == "COMMENT"
+
+
+def _gitlab_review_provider(monkeypatch, *, notes=None):
+    """A GitLab provider over a fake API: reviewer/user/author are the same account."""
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    state = {"posts": [], "notes": list(notes or [])}
+
+    def _request(self, method, path, payload=None, *, raw=False):
+        path_only = path.split("?", 1)[0]
+        if path_only.endswith("/user"):
+            return {"username": "author"}
+        if path_only.endswith("/merge_requests/7/notes"):
+            if method == "POST":
+                state["posts"].append((path_only, payload))
+                return {}
+            return state["notes"]
+        if path_only.endswith("/merge_requests/7"):
+            return {"iid": 7, "author": {"username": "author"}, "sha": "a" * 40}
+        state["posts"].append((path_only, payload))
+        return {}
+
+    monkeypatch.setattr(GitLabProvider, "_request", _request)
+    return GitLabProvider(), state
+
+
+def test_gitlab_own_mr_gets_a_note_not_an_approval(monkeypatch):
+    provider, state = _gitlab_review_provider(monkeypatch)
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "approved", "findings": [], "summary": "ok"},
+        "a" * 40,
+        "",
+        pr,
+    )
+    assert result == {"posted": True, "event": "COMMENT", "inline": 0}
+    assert [path.rsplit("/", 1)[-1] for path, _ in state["posts"]] == ["notes"]
+
+
+def test_gitlab_idempotency_skips_a_marked_note_for_the_same_sha(monkeypatch):
+    sha = "a" * 40
+    note = {
+        "body": f"<!-- fabrikant-review verdict=approved sha={sha} -->",
+        "author": {"username": "author"},
+    }
+    provider, state = _gitlab_review_provider(monkeypatch, notes=[note])
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "changes_requested", "findings": [], "summary": "problem"},
+        sha,
+        "",
+        pr,
+    )
+    assert result["posted"] is False and result["verdict"] == "approved"
+    assert state["posts"] == []
 
 
 def test_inline_comments_from_findings(monkeypatch, tmp_path):
@@ -737,11 +886,14 @@ def test_inline_422_fallback(monkeypatch, tmp_path):
         pr_review, "_step_agent_backend", lambda *a, **k: {"ok": True, "output": verdict, "usage": {"total_tokens": 1}}
     )
 
+    class _HTTPError(Exception):
+        status = 422
+
     def _api(method, url, token, payload=None, accept=None):
         if url.endswith("/pulls/7/reviews"):
             calls["reviews"].append((token, payload))
             if payload and payload.get("comments"):
-                raise RuntimeError("422: inline comments not allowed")
+                raise _HTTPError("Validation Failed")
             return {}
         if method == "GET" and url.endswith("/pulls/7"):
             calls["get_pr_calls"] += 1
@@ -754,6 +906,40 @@ def test_inline_422_fallback(monkeypatch, tmp_path):
     assert len(calls["reviews"]) == 2  # first with inline (422), second without
     assert calls["reviews"][0][1].get("comments")  # the rejected attempt carried inline comments
     assert not calls["reviews"][1][1].get("comments")  # the fallback has none
+
+
+def test_422_in_message_without_status_is_not_the_fallback(monkeypatch, tmp_path):
+    """The digits "422" in an error message must not be mistaken for HTTP 422."""
+    calls = _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews") and method == "POST":
+            raise RuntimeError("upstream returned 422 in a log line")
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": PUSHED_SHA}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"  # no silent inline fallback
+
+
+def test_http_status_reads_status_or_code():
+    class _Status(Exception):
+        status = 422
+
+    class _Code(Exception):
+        code = "422"
+
+    class _MessageOnly(Exception):
+        pass
+
+    assert pr_review._http_status(_Status()) == 422
+    assert pr_review._http_status(_Code()) == 422
+    assert pr_review._http_status(_MessageOnly("422")) is None
 
 
 # ---------------------------------------------------------------- Marker forgery + text limits (ADR 0071 s.2)
@@ -851,6 +1037,15 @@ def test_overflow_suggestion_with_fence_stays_inside_a_longer_fence(monkeypatch,
     assert "````\nx\n```\n````" in payload["body"]
 
 
+def test_overflow_heading_uses_the_message_catalog(monkeypatch):
+    """The overflow heading is localized like the rest of the step text (not a German literal)."""
+    overflow = [{"severity": "high", "text": "bug"}]
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    assert pr_review._review_body({"summary": ""}, overflow).startswith("### Weitere Anmerkungen")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    assert pr_review._review_body({"summary": ""}, overflow).startswith("### Further comments")
+
+
 def test_oversize_inline_finding_moves_to_the_summary(monkeypatch, tmp_path):
     """One inline comment above the cap would be rejected by the host and drop every inline comment."""
     huge = "y" * (pr_review.MAX_INLINE_BODY_CHARS + 1)
@@ -919,3 +1114,192 @@ def test_bundled_review_prompt_has_target_placeholder():
     the engine fills it with the PR diff."""
     prompt = (Path(__file__).resolve().parent.parent / "prompts" / "fabrikant-review.prompt.md").read_text("utf-8")
     assert "{target}" in prompt
+
+
+# ---------------------------------------------------------------- Read-only review round
+def _spy_steps(monkeypatch):
+    """Capture the step defs `_step_agent_backend` gets called with (per prompt)."""
+    seen: list[tuple[dict, str]] = []
+    agent = pr_review._step_agent_backend
+
+    def _spy(ctx, step, emit, backend, prompt):
+        seen.append((step, prompt))
+        return agent(ctx, step, emit, backend, prompt)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _spy)
+    return seen
+
+
+def test_review_round_is_read_only_by_default(monkeypatch, tmp_path):
+    """The review round (untrusted PR text) denies shell/edit/web tools, whatever the
+    backend default is; the fix round keeps the builder defaults."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _spy_steps(monkeypatch)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    reviews = [s for s, p in seen if "You are the developer" not in p]
+    fixes = [s for s, p in seen if "You are the developer" in p]
+    assert len(reviews) == 2 and len(fixes) == 1
+    for s in reviews:
+        assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+        assert {"permission": "read", "pattern": "*", "action": "allow"} in s["permissions"]
+        assert "tools" not in s
+    for s in fixes:
+        assert "permissions" not in s and "tools" not in s
+
+
+def test_review_round_explicit_permissions_win(monkeypatch, tmp_path):
+    """A spec may widen the read-only default with `permissions` (e.g. to look at files)."""
+    _patch(monkeypatch, [APPROVED])
+    seen = _spy_steps(monkeypatch)
+    permissions = [{"permission": "edit", "pattern": "review.json", "action": "allow"}]
+    pr_review._step_pr_review(
+        _ctx(tmp_path), {"repo": "o/r", "model": "m2", "permissions": permissions}, lambda m: None
+    )
+    assert seen and seen[0][0]["permissions"] == permissions
+
+
+def test_review_round_claude_code_gets_read_only_tools(monkeypatch, tmp_path):
+    """claude_code: the review round limits the built-ins to read-only tools."""
+    _patch(monkeypatch, [APPROVED])
+    seen = _spy_steps(monkeypatch)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "backend": "claude_code"}, lambda m: None)
+    step, _p = seen[0]
+    assert step["tools"] == pr_review.REVIEWER_TOOLS_CLAUDE_CODE
+    assert step["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+
+
+def test_reviewer_step_defaults_and_opt_in():
+    """`_reviewer_step` per backend; the original step def is left untouched."""
+    base: dict = {}
+    s = pr_review._reviewer_step(base, "opencode")
+    assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+    assert "tools" not in s and base == {}
+    assert pr_review._reviewer_step({"tools": "Read"}, "claude_code")["tools"] == "Read"
+    assert "tools" not in pr_review._reviewer_step({}, "copilot")  # no read-only default (docs/backends.md)
+    assert pr_review._reviewer_step({"permissions": []}, "opencode")["permissions"] == []
+
+
+def test_reviewer_permissions_map_to_opencode_rules():
+    """The default review rules reach opencode as: read allowed, shell/edit/web denied."""
+    from fabrikant.backends.opencode_cli import permission_rules
+
+    rules = permission_rules(list(pr_review.REVIEWER_PERMISSIONS))
+    assert rules["read"] == {"*": "allow"}
+    for tool in pr_review.REVIEWER_DENIED_TOOLS:
+        assert rules[tool] == {"*": "deny"}
+
+
+@pytest.mark.parametrize("backend", ["claude_code", "copilot", "opencode"])
+def test_fix_round_is_not_read_only(monkeypatch, tmp_path, backend):
+    """The builder keeps its defaults on every backend: no reviewer rules, no read-only tools."""
+    _patch(monkeypatch, [CHANGES, APPROVED])
+    seen = _spy_steps(monkeypatch)
+    step = {"repo": "o/r", "model": "m2", "backend": backend, "fix_backend": backend}
+    pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    fixes = [s for s, p in seen if "You are the developer" in p]
+    assert len(fixes) == 1
+    assert "permissions" not in fixes[0] and "tools" not in fixes[0]
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude_code", "copilot"])
+@pytest.mark.parametrize("key,value", [("permissions", []), ("tools", ""), ("tools", "Bash")])
+def test_review_round_explicit_opt_in_wins_per_backend(monkeypatch, tmp_path, backend, key, value):
+    """An explicit `permissions`/`tools` (even empty) reaches the review round unchanged."""
+    _patch(monkeypatch, [APPROVED])
+    seen = _spy_steps(monkeypatch)
+    step = {"repo": "o/r", "model": "m2", "backend": backend, key: value}
+    pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    assert seen[0][0][key] == value
+
+
+def test_reviewer_step_does_not_leak_shared_state():
+    """The result owns its rule dicts; mutating it changes neither the input nor the defaults."""
+    snapshot = [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+    step = {"model": "m"}
+    out = pr_review._reviewer_step(step, "opencode")
+    out["permissions"][0]["action"] = "deny"
+    out["permissions"].append({"permission": "x", "action": "allow"})
+    assert [dict(r) for r in pr_review.REVIEWER_PERMISSIONS] == snapshot
+    assert step == {"model": "m"}
+    again = pr_review._reviewer_step(step, "opencode")
+    assert again["permissions"] == snapshot
+    assert again["permissions"][0] is not out["permissions"][0]
+
+
+def test_unparseable_verdict_retries_stay_read_only(monkeypatch, tmp_path):
+    """Every attempt of the verdict retry loop runs with the read-only step def."""
+    _patch(monkeypatch, ["kein json hier"])
+    seen = _spy_steps(monkeypatch)
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert len(seen) == 1 + pr_review.VERDICT_RETRIES
+    for s, _p in seen:
+        assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
+
+
+def test_reviewer_permissions_open_only_read_in_opencode():
+    """Only `read` is open; every other built-in permission is denied (workdir containment unchanged)."""
+    from fabrikant.backends.opencode_cli import BUILTIN_PERMISSIONS, permission_rules
+
+    rules = permission_rules(list(pr_review.REVIEWER_PERMISSIONS))
+    assert rules["read"] == {"*": "allow"}
+    for perm in BUILTIN_PERMISSIONS:
+        if perm != "read":
+            assert rules[perm] == {"*": "deny"}
+    assert all(action == "deny" for perm, p in rules.items() if perm != "read" for action in p.values())
+
+
+# ---------------------------------------------------------------- i18n (German strings only via messages/)
+def test_changes_requested_emit_uses_the_message_catalog(monkeypatch, tmp_path):
+    """The changes_requested progress line comes from the catalog, not hard-coded German."""
+    _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+    lines = []
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lines.append)
+    expected = pr_review.t("steps.pr_review.changes_requested_findings", n=1)
+    assert expected in lines
+
+
+def test_no_verdict_fallback_summary_is_localized(monkeypatch, tmp_path):
+    """Without a backend summary, the failure names the output via the catalog (not hard-coded German)."""
+    _patch(monkeypatch, ["kein json hier"])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert pr_review.t("steps.pr_review.unreadable_output") in res["summary"]
+
+
+# ---------------------------------------------------------------- comment_only
+@pytest.mark.parametrize(("verdict", "key"), [(APPROVED, "approved"), (CHANGES, "changes_requested")])
+def test_comment_only_never_approves_or_requests_changes(monkeypatch, tmp_path, verdict, key):
+    """`comment_only: true` posts a COMMENT review whose first line names the verdict; the marker keeps it."""
+    calls = _patch(monkeypatch, [verdict])
+    step = {"repo": "o/r", "model": "m2", "comment_only": True, "max_rounds": 0}
+    pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
+    [(token, payload)] = calls["reviews"]
+    assert token == "tok-reviewer"
+    assert payload["event"] == "COMMENT"
+    label = t("steps.pr_review.comment_verdict", verdict=pr_review._verdict_label(key))
+    assert payload["body"].startswith(label + "\n\n")
+    assert "<!-- fabrikant-review verdict=" in payload["body"]
+
+
+def test_without_comment_only_the_verdict_is_the_review_event(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, [APPROVED])
+    pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    [(_token, payload)] = calls["reviews"]
+    assert payload["event"] == "APPROVE"
+    assert not payload["body"].startswith(t("steps.pr_review.comment_verdict", verdict=""))
+
+
+@pytest.mark.parametrize(
+    ("step", "valid"),
+    [
+        ({"type": "pr_review", "comment_only": True}, True),
+        ({"type": "pr_review", "comment_only": "yes"}, False),
+        ({"type": "shell", "comment_only": True}, False),
+        ({"type": "shell", "sandboxed": True}, True),
+        ({"type": "agent", "sandboxed": True}, False),
+    ],
+)
+def test_boolean_step_flags_are_validated(step, valid):
+    errors = specs._validate_step_common(step, "loop x step 0")
+    assert (not errors) is valid

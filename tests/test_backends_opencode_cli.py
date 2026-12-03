@@ -9,6 +9,7 @@ import pytest
 
 from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
+from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
@@ -151,9 +152,14 @@ def test_parse_events_sums_usage_and_collects_text():
             _event("step_finish", type="step-finish", tokens={"input": 50, "output": 7}),
         ]
     )
-    text, tokens, cost, tools, error = parse_events(out)
+    text, tokens, cost, tools, error, step_finishes = parse_events(out)
     assert text == "Fertig." and tools == ["read"] and error == ""
     assert tokens == {"input": 162, "output": 15, "cache_read": 10, "cache_write": 2} and cost == 0.25
+    # Per model call its own context size (per-call view; the sum double-counts the cache).
+    assert step_finishes == [
+        {"tokens": {"input": 112, "output": 8, "cache_read": 10, "cache_write": 2}},
+        {"tokens": {"input": 50, "output": 7, "cache_read": 0, "cache_write": 0}},
+    ]
 
 
 def test_parse_events_error_message():
@@ -189,6 +195,23 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
     assert be._parse(err, "", 0) == {**be._parse(err, "", 0), "status": "failed", "text": "rate limited"}
 
 
+def test_parse_exit_1_with_prose_marks_prose_failure(conn):
+    """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
+    Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""
+    prose_out = "\n".join([_event("text", type="text", text="Ich habe den Diff geprüft, alles okay.")])
+    failed = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 1)
+    assert failed["status"] == "failed"
+    assert failed["prose_failure"] is True
+    assert "Ich habe den Diff geprüft" in failed["model_output"]
+    # Mit Error-Event (oder stderr) bleibt es ein echter Backend-Fehler:
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "warn\n", 1)
+    err_out = json.dumps({"type": "error", "error": "model not found"})
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(err_out, "", 1)
+    # Exit 0 mit Prose: done, keine Marker.
+    done = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 0)
+    assert done["status"] == "done" and "prose_failure" not in done
+
+
 def test_env_requires_create_task():
     with pytest.raises(RuntimeError, match="create_task"):
         OpenCodeCliBackend(model="lan/qwen")._env()
@@ -200,3 +223,73 @@ def test_create_switches_to_cli_in_sandbox(monkeypatch):
     assert type(create_backend("codex", {}, "", "m", 900)).__name__ == "CodexBackend"  # ohne Variante: unverändert
     monkeypatch.setenv(sandbox.ENABLE_VAR, "0")
     assert isinstance(create_backend("opencode", {}, "http://x", "lan/qwen", 900), OpenCodeBackend)
+
+
+def test_parse_tool_calls_keeps_arguments_capped():
+    """Tool parts → name, capped arguments, status, result size, start time; parallel to `tools`."""
+    long = "x" * 1000
+    out = "\n".join(
+        [
+            _event(
+                "tool_use",
+                type="tool",
+                tool="bash",
+                state={"status": "completed", "input": {"command": long}, "output": "ok\n", "time": {"start": 0}},
+            ),
+            _event("tool_use", type="tool", tool="read"),
+            _event("text", type="text", text="x"),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert [c["tool"] for c in calls] == parse_events(out)[3] == ["bash", "read"]
+    assert calls[0]["input"]["command"] == "x" * TOOL_ARG_MAX + "…"
+    assert calls[0]["status"] == "completed" and calls[0]["output_chars"] == 3
+    assert calls[0]["ts"] == "1970-01-01T00:00:00+00:00"
+    assert calls[1] == {"tool": "read", "input": {}}
+
+
+def test_parse_tool_calls_skips_malformed_and_odd_input():
+    """Garbage lines, non-dict events/parts and nameless tools are skipped; odd field types are dropped."""
+    out = "\n".join(
+        [
+            "not json",
+            "",
+            json.dumps([1, 2]),
+            json.dumps("str"),
+            json.dumps({"type": "tool_use", "part": "oops"}),
+            _event("tool_use", type="tool"),  # no tool name
+            _event("tool_use", type="tool", tool="a", state="running"),
+            _event("tool_use", type="tool", tool="b", state={"input": ["x"], "time": 5, "output": 7}),
+            _event("tool_use", type="tool", tool="c", state={"time": {"start": "soon"}, "output": ""}),
+            _event("tool_use", type="tool", tool="d", state={"input": {"n": 3, "l": [1]}, "status": "error"}),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert calls == [
+        {"tool": "a", "input": {}},
+        {"tool": "b", "input": {}},
+        {"tool": "c", "input": {}, "output_chars": 0},
+        {"tool": "d", "input": {"n": 3, "l": [1]}, "status": "error"},
+    ]
+    assert [c["tool"] for c in calls] == parse_events(out)[3]
+
+
+def test_parse_tool_calls_preserves_order_and_matches_parse_events():
+    out = "\n".join(_event("tool_use", type="tool", tool=name) for name in ("b", "a", "b", "c"))
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == ["b", "a", "b", "c"]
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == parse_events(out)[3]
+    assert opencode_cli.parse_tool_calls("") == []
+
+
+def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    be = OpenCodeCliBackend(model="lan/qwen")
+    tool = _event("tool_use", type="tool", tool="bash", state={"input": {"command": "ls"}, "status": "completed"})
+    expected = [{"tool": "bash", "input": {"command": "ls"}, "status": "completed"}]
+    done = be._parse(tool + "\n" + _event("text", type="text", text="ok"), "", 0)
+    assert done["status"] == "done" and done["tools"] == ["bash"] and done["tool_calls"] == expected
+    crashed = be._parse(tool, "boom", 1)
+    assert crashed["status"] == "failed" and crashed["tool_calls"] == expected
+    err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
+    errored = be._parse(err, "", 0)
+    assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected

@@ -24,6 +24,7 @@ from .hosting import (
     get_provider,
 )
 from .i18n import t as _t
+from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
@@ -110,27 +111,6 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
         print(_t("scheduler.fabrikant_retry_chain_unreadable", project=project, loop=loop, e=e))
         return False
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
-
-
-# Conventional Commits type per issue label, the larger version bump first (it wins).
-_COMMIT_TYPE_BY_LABEL = (("enhancement", "feat"), ("bug", "fix"), ("hotfix", "fix"), ("documentation", "docs"))
-_DEFAULT_COMMIT_TYPE = "chore"
-
-
-def _issue_commit_type(labels: list | None) -> str:
-    """Commit type for an issue's labels (names, or objects with ``name``); ``chore`` if none says."""
-    names = {str((lbl.get("name") if isinstance(lbl, dict) else lbl) or "").lower() for lbl in labels or []}
-    return next((kind for label, kind in _COMMIT_TYPE_BY_LABEL if label in names), _DEFAULT_COMMIT_TYPE)
-
-
-def issue_vars(issue: Issue) -> dict:
-    """Trigger variables of an on_issue run from an issue (untrusted!)."""
-    return {
-        "issue_number": issue.number,
-        "issue_title": issue.title,
-        "issue_body": issue.body,
-        "issue_commit_type": _issue_commit_type(issue.labels),  # fixed set, safe in titles
-    }
 
 
 def pr_vars(pr: PullRequest) -> dict:
@@ -380,12 +360,39 @@ class Scheduler(threading.Thread):
         self._start_gates: dict[str, list[tuple[threading.Event, float]]] = {}
 
     def run(self):
+        self._log_paused_loops()  # once at start, so a skipped loop is not a mystery (ADR 0019)
         while True:
             try:
                 self.tick()
             except Exception:
                 traceback.print_exc()
             time.sleep(2)
+
+    def _log_paused_loops(self) -> None:
+        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019).
+
+        Best effort: a failure anywhere in the scan (spec loading, malformed state or a
+        broken spec entry) is reported, not raised, so the scheduler thread survives and
+        subsequent ticks keep running."""
+        try:
+            self._scan_paused_loops()
+        except Exception as e:
+            print(_t("scheduler.loop_trigger_scan_failed", e=e))
+
+    def _scan_paused_loops(self) -> None:
+        """Logs paused/disabled loops; a per-loop state error does not stop the scan."""
+        for name, spec in load_projects().items():
+            if spec.get("_error"):
+                continue
+            for lname in spec.get("loops") or {}:
+                try:
+                    if not pause.trigger_blocked(name, lname):
+                        continue
+                    det = pause.effective_state_detail(name, lname)
+                    until = f" (until {det['until']})" if det.get("until") else ""
+                    print(_t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until))
+                except Exception as e:
+                    print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
     def tick(self):
         self._tick_n += 1

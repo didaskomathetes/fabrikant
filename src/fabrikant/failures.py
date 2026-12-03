@@ -229,7 +229,9 @@ _AGENT_TRANSIENT = re.compile(
     rf"{_HTTP_CODE_CONTEXT}(?:429|50[0234]|529)\b|rate.?limit|too many requests|overloaded|internal server error"
     r"|bad gateway"
     r"|service unavailable|gateway time-?out|provider\.transport|connection (?:lost|reset|refused|closed)"
-    r"|econnreset|etimedout|socket hang up|temporarily unavailable",
+    r"|econnreset|etimedout|socket hang up|temporarily unavailable"
+    # A stream without finish_reason is a truncated response (opencode/OpenAI), not a model result.
+    r"|stream (?:ended|closed) without (?:a )?finish[_ ]reason",
     re.IGNORECASE,
 )
 # The model's context window is full (Claude Code, Codex/OpenAI, opencode). A retry with the same prompt

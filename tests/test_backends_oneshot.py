@@ -188,7 +188,7 @@ def test_sandbox_enabled_wraps_cmd_in_docker_run(tmp_path, monkeypatch):
 class _RecordingExecution:
     """Stand-in for an execution of the sandbox runtime port (``Execution``): records finish and discard."""
 
-    def __init__(self, error: str = "") -> None:
+    def __init__(self, error: str | Exception = "") -> None:
         self.error = error
         self.calls: list[str] = []
 
@@ -196,6 +196,8 @@ class _RecordingExecution:
         from fabrikant import sandbox
 
         self.calls.append("finish")
+        if isinstance(self.error, Exception):
+            raise self.error
         if self.error:
             raise sandbox.SandboxError(self.error)
         return True
@@ -215,6 +217,26 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
         time.sleep(0.05)
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "berührt .git" in r["text"]
+    assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+
+
+def test_retryable_result_rejection_is_marked_retryable(tmp_path):
+    """ADR 0054 + #296: a rejected result the validation deems retryable (the agent rewrote history, e.g.
+    amended the base commit) is reported with `retryable: True`, so the agent step restarts the session."""
+    from fabrikant import sandbox
+
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    rejection = sandbox.SandboxResultRejected("Result rejected: does not descend from the base commit", retryable=True)
+    be._sessions[sid]["execution"] = _RecordingExecution(rejection)
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and "does not descend" in r["text"]
+    assert r.get("retryable") is True
 
 
 def test_cancel_discards_sandbox_exchange(tmp_path):
@@ -376,3 +398,20 @@ def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
     """Only an isolated execution reads 127 as "CLI not started": on the host a missing CLI never starts."""
     r = _final(_Exit127Backend(), tmp_path)
     assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r
+
+
+# ---------------------------------------------------------------- cap_tool_arg
+def test_cap_tool_arg_cuts_only_strings_over_the_cap():
+    from fabrikant.backends._oneshot import TOOL_ARG_MAX, cap_tool_arg
+
+    at_cap = "x" * TOOL_ARG_MAX
+    assert cap_tool_arg(at_cap) == at_cap
+    assert cap_tool_arg(at_cap + "y") == at_cap + "…"
+    assert cap_tool_arg("") == ""
+
+
+@pytest.mark.parametrize("value", [42, 1.5, True, None, ["x" * 1000], {"k": "x" * 1000}])
+def test_cap_tool_arg_leaves_non_strings_untouched(value):
+    from fabrikant.backends._oneshot import cap_tool_arg
+
+    assert cap_tool_arg(value) is value
