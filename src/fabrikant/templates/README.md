@@ -39,6 +39,11 @@ ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and 
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
 non-gating, so look for it in the run log if PRs are never escalated.
 
+By default the review also sees the linked issue's acceptance criteria and the latest `fabrikant-quality`
+report: the `review_context` param ships with two `cmd` entries that run the same helper script on the host
+(`linked-issues`, `quality-report`; GitHub-only, otherwise a log warning) and reach the prompt as untrusted
+data. Operators can replace the param with their own entries or empty it.
+
 Templates carry no version numbers: they are versioned by the repository history.
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
