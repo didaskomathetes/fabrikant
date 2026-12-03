@@ -249,11 +249,11 @@ class _RetryFakeBackend:
         self.cancelled += 1
 
 
-def _run_retry(monkeypatch, fake, step_extra=None):
+def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
     monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
-    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    ctx = {"project": "p", "run_id": "r1", "workdir": workdir}
     step = {
         "name": "agent",
         "backend": "opencode",
@@ -346,6 +346,32 @@ def test_agent_retries_text_classified_transient_stream_error(monkeypatch):
     assert res["ok"] is True
     assert fake.attempt == 2
     assert any("transienter Fehler" in line for line in emits)
+
+
+def test_agent_retry_keeps_the_failed_sessions_worktree_changes(monkeypatch, tmp_path):
+    """The issue's core expectation: a restart continues the work instead of dropping it.
+    The failed session's changes stay in the worktree, and the new session starts in the same one."""
+    prose = {"status": "failed", "text": "Added tests and docs.", "prose_failure": True}
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    partial = tmp_path / "partial.txt"
+
+    class _WorktreeBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__([[prose], [done]])
+            self.seen: list[tuple[str, bool]] = []
+
+        def send_prompt(self, sid, prompt, workdir):
+            self.seen.append((workdir, partial.exists()))
+
+        def poll(self, sid, workdir):
+            partial.write_text("work of the failed session")
+            return super().poll(sid, workdir)
+
+    fake = _WorktreeBackend()
+    res, _, _ = _run_retry(monkeypatch, fake, workdir=str(tmp_path))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert fake.seen == [(str(tmp_path), False), (str(tmp_path), True)]
 
 
 def test_agent_prose_failure_retries_exhausted_reports_prose(monkeypatch):
