@@ -86,7 +86,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0069](0069-distribution-and-plugin-contract.md) | Distribution and Plugin Contract — `pip install fabrikant`, Docker, step plugins | Accepted (2026-11-24) |
 | [0071](0071-agent-results-are-data.md) | Agent results are data; the engine performs side effects — `review-pr` via `pr_review`, `schema` for `agent` steps | Accepted (2026-11-30) |
 | [0072](0072-generated-reference-docs.md) | Reference documentation is generated from the code | Accepted (2026-11-30; updated 2026-12-01: step and trigger keys and the HTTP API table are generated too, nothing left open) |
-| [0074](0074-release-branches.md) | Release branches and backports | Accepted (2026-11-30) |
+| [0074](0074-release-branches.md) | Release branches and backports | Proposed (2026-11-30) |
 | [0075](0075-kubernetes-step-execution-and-run-orchestrator.md) | Kubernetes execution — steps in isolated pods, the run orchestrator as a job, a shared database (replaces the design proposed in PR #136) | Accepted (2026-12-01) |
 | [0076](0076-code-host-and-issue-host-ports.md) | Code host and issue host are two ports; features work on GitHub and GitLab or declare the gap | Accepted (2026-12-02) |
 
