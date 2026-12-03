@@ -46,6 +46,7 @@
   "cli/init": {},
   "cli/init/<dir>": {},
   "cli/list": {},
+  "cli/list/--json": {"types": ["switch"]},
   "cli/mcp": {},
   "cli/mcp/--allow-approvals": {"types": ["switch"]},
   "cli/mcp/--allow-spec-write": {"types": ["switch"]},

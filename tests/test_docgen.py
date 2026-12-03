@@ -51,7 +51,10 @@ def test_rewriting_restores_a_hand_edited_block(tmp_path):
     page = tmp_path / "cli.md"
     shutil.copy(CLI_PAGE, page)
     generated = page.read_text(encoding="utf-8")
-    page.write_text(generated.replace("| `list` | Show projects + loops |", "| `list` | edited by hand |"), "utf-8")
+    page.write_text(
+        generated.replace("| `list [--json]` | Show projects + loops |", "| `list [--json]` | edited by hand |"),
+        "utf-8",
+    )
     assert docgen.main(["--check"], pages=[page]) != 0
 
     assert docgen.main([], pages=[page]) == 0

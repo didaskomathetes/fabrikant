@@ -4,6 +4,8 @@ Komplementär zu test_core.py (dort: root-Expansion, verify-Checks). Hier: die
 übrigen Validierungs-Fehlerpfade, damit jeder Zweig von _validate_spec gedeckt ist.
 """
 
+import logging
+
 import pytest
 
 from fabrikant import config, specs
@@ -644,18 +646,20 @@ def test_approval_loop_spec_valid(tmp_path):
     assert merge[0].get("method") == "squash"
 
 
-def test_retry_cron_warning_printed_once(monkeypatch, capsys):
-    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal."""
-    monkeypatch.setattr(specs, "_printed_retry_warnings", set())
+def test_retry_cron_warning_logged_once(monkeypatch, capsys, caplog):
+    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal, via logging (stderr, stdout bleibt frei)."""
+    monkeypatch.setattr(specs, "_logged_retry_warnings", set())
     spec = {
         "name": "p",
         "retry": {"max": 3, "backoff": ["25m"]},
         "loops": {"l": {"triggers": [{"type": "cron", "cron": "0 * * * *"}]}},
     }
     ldef = spec["loops"]["l"]
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert capsys.readouterr().out.count("Ticks werden übersprungen") == 1
+    with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+    assert capsys.readouterr().out == ""  # stdout bleibt frei (list --json, mcp)
+    assert sum("Ticks werden übersprungen" in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize(
