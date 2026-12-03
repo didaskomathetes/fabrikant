@@ -35,6 +35,7 @@ MESSAGES: dict[str, str] = {
     "chat.proposal_valid": "\n\n✅ Vorschlag validiert — sagen `apply {name}`, dann wird {path} überschrieben.",
     "chat.proposal_invalid": "\n\n⚠ YAML-Vorschlag ungültig ({error}) — nicht übernommen.",
     "chat.proposal_truncated": "\n\n⚠ Antwort abgeschnitten — der YAML-Block ist unvollständig (kein schließendes ```). Vorschlag NICHT validiert/gespeichert. Bitte erneut versuchen.",
+    "chat.proposal_truncated_recovered": "\n\n⚠ Antwort abgeschnitten — dem YAML-Block fehlt das schließende Fence, er ist aber als vollständiger Vorschlag lesbar und wurde validiert. Sag `apply {name}`, um ihn zu übernehmen.",
     "chat.no_projects": "(keine Projekte)",
     "chat.no_runs": "(keine Runs)",
     "chat.no_project": "✖ Kein Projekt '{name}' (verfügbar: {available})",
