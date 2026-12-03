@@ -251,6 +251,30 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
     raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
 
 
+def _git_push(repo_root: Path, branch: str, *, force: bool = False) -> None:
+    """push `branch` to origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is on
+    github.com, retry with the token in the URL (mirrors :func:`_git_fetch`)."""
+    from .gitauth import origin_url, remote_env  # gitauth → hosting → gitops
+
+    args = ["git", "-C", str(repo_root), "push"]
+    if force:
+        args.append("--force-with-lease")
+    args += ["origin", branch]
+    env = hardened_git_env(remote_env(repo_root))  # a host's own git authentication (GitLab)
+    p = netretry.run_git(args, timeout=300, env=env)
+    if p.returncode == 0:
+        return
+    token = _gh_token_safe()
+    if token:
+        auth_url = _github_token_url(origin_url(repo_root), token)
+        if auth_url:
+            p2 = netretry.run_git([*args[:-2], auth_url, branch], timeout=300, env=hardened_git_env())
+            if p2.returncode == 0:
+                return
+            raise GitError(f"git push (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+    raise GitError(f"git push fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+
+
 def worktree_roots() -> list[Path]:
     """Worktree roots: current first, then the legacy root in the repo (ADR 0047, addendum)."""
     roots = [config.WORKTREES_DIR]

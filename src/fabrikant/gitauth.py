@@ -1,7 +1,7 @@
 """Authentication of git's network commands (fetch, push) against the code host (ADR 0062).
 
-GitHub: git uses its own credential setup (e.g. ``gh`` as credential helper); a failed fetch is retried with the
-token in the URL (:func:`fabrikant.gitops._git_fetch`). A host whose provider supplies HTTP headers for the remote
+GitHub: git uses its own credential setup (e.g. ``gh`` as credential helper); a failed fetch or push is retried with the
+token in the URL (:func:`fabrikant.gitops._git_fetch`, :func:`fabrikant.gitops._git_push`). A host whose provider supplies HTTP headers for the remote
 (GitLab: the GitLab token, :meth:`~fabrikant.hosting.Provider.git_http_headers`) gets them per command through
 git's environment configuration (``GIT_CONFIG_COUNT``): the token appears neither in the remote URL, nor in the
 process list, nor in git's output.
