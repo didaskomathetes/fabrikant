@@ -45,6 +45,12 @@ marker, own PRs → `COMMENT`, inline findings). A posted `changes_requested` is
 could not be posted is a failure. A custom `prompt_file` replaces the built-in review template and must contain
 the `{target}` placeholder (the engine fills it with the PR diff) and the JSON verdict contract the engine parses. The agent has no token, so it cannot load the linked issue or the quality report; the review does not check acceptance criteria until the engine passes them in.
 
+The posted review text comes from an agent that read the PR — it is sanitized before posting: `@login` and
+`@org/team` are neutralized with a zero-width space (the host does not notify), markdown images lose their `!`
+and raw HTML `<img>` is shown as code (no images are rendered); `#123` references and bare links are left as they
+are. The `allowed_mentions` parameter of
+the `pr_review` step lists logins whose mentions still notify; the PR author is always allowed.
+
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
 

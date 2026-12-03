@@ -358,6 +358,18 @@ def _validate_int_field(st: dict, key: str, where: str, minimum: int) -> list[st
     return []
 
 
+def _validate_pr_review_mentions(st: dict, where: str) -> list[str]:
+    """``allowed_mentions`` (untrusted agent text): list of non-empty logins."""
+    mentions = st.get("allowed_mentions")
+    if mentions is not None and (
+        not isinstance(mentions, list) or not all(isinstance(m, str) and m.strip() for m in mentions)
+    ):
+        errs = [_t("specs.allowed_mentions_must_be_a", where=where, mentions=mentions)]
+    else:
+        errs = []
+    return errs
+
+
 def _validate_pr_review_fix(st: dict, where: str) -> list[str]:
     """pr_review-Fix-Runden: ``fix_variant`` String, ``fix_timeout``/``fix_check_timeout`` int >= 1,
     ``fix_checks`` list of non-empty strings."""
@@ -595,6 +607,8 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs += _validate_int_field(st, "max_rounds", where, 0)
     errs += _validate_int_field(st, "max_findings", where, 1)
     errs += _validate_pr_review_fix(st, where)
+    # Untrusted agent text: only these logins keep their `@mention` in the posted review.
+    errs += _validate_pr_review_mentions(st, where)
     return errs
 
 
