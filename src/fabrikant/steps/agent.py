@@ -34,6 +34,23 @@ from .shell import _step_shell
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
 # trim their `text` to the last ~300 characters (see `_FAILURE_TEXT_MAX`, opencode CLI).
 _FAILURE_TEXT_CHARS = 300
+# Snapping a cut failure text to the next word may drop at most this much of the budget.
+_FAILURE_TEXT_MIN_KEPT = 260
+_ELLIPSIS = "…"
+
+
+def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
+    """The end of ``text`` in at most ``budget`` characters.
+
+    A cut text starts at a word boundary (unless that would keep fewer than ``_FAILURE_TEXT_MIN_KEPT``
+    characters) and is marked with a leading ellipsis, which counts against the budget."""
+    if len(text) <= budget:
+        return text
+    tail = text[-(budget - len(_ELLIPSIS)) :]
+    space = tail.find(" ")
+    if 0 <= space < len(tail) - _FAILURE_TEXT_MIN_KEPT:
+        tail = tail[space + 1 :]
+    return _ELLIPSIS + tail
 
 
 def _step_agent(ctx: dict, step: dict, emit) -> dict:
@@ -208,7 +225,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
-        f"agent session failed{exit_note}: {text[-_FAILURE_TEXT_CHARS:]} (session {sid})",
+        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid})",
         failure,
         usage=usage,
         **extra,

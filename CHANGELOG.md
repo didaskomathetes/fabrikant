@@ -37,7 +37,7 @@ All notable changes to fabrikant are documented here. The format follows
   the `changes` step on a summary sentence or a stream hiccup.
 - The failure text of a failed agent session is cut once, at the end: the step previously took the
   first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
-  mid-word.
+  mid-word. A cut text now starts at a word boundary and begins with an ellipsis.
 - Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
   `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
   logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
