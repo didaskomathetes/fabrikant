@@ -316,10 +316,13 @@ def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: b
     A Kubernetes worker pod has no server state DB (or an empty one), so a UI connection is
     unknown there. A raw database error would hide the env connection that still works, so the
     lookup falls back to :func:`env_connections`. With a healthy DB, UI connections keep their
-    precedence over env entries of the same name. ``name=None`` selects the default connection."""
+    precedence over env entries of the same name. ``name=None`` selects the default connection
+    and falls back to the env default when no UI connection is marked as default."""
     try:
         if name is None:
-            return default_connection(kind, with_secret=with_secret)
+            return default_connection(kind, with_secret=with_secret) or _env_connection(
+                None, kind, with_secret=with_secret
+            )
         return get_connection(name, kind, with_secret=with_secret)
     except Exception:
         log.warning(_t("connections.state_db_unreadable"), exc_info=True)
