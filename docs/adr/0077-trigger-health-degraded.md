@@ -31,7 +31,8 @@ hand. Re-alerting on every poll would turn a long outage into alert spam.
 ## Consequences
 
 - (+) A rejected or missing credential is visible in the project state and
-  raises one alert, instead of a silent polling outage.
+  raises one alert per outage, not per poll, instead of a silent polling
+  outage.
 - (+) An alert channel failure does not affect polling; a token fixed while no
   poll is due clears the state only on the next successful poll.
 - (−) The outage state is a new persistent piece of state to keep consistent.
