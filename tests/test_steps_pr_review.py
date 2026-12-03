@@ -197,6 +197,16 @@ def test_granted_rounds_extend_budget(monkeypatch, tmp_path):
     assert calls["fixes"] == 3
 
 
+def test_granted_rounds_do_not_leave_review_only(monkeypatch, tmp_path):
+    """A grant adds budget but must not turn max_rounds 0 (review-only, no builder step) into fix rounds."""
+    calls = _patch(monkeypatch, [CHANGES])
+    ctx = {**_ctx(tmp_path), pr_review.GRANT_ROUNDS_CTX: 2}
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["fixes"] == 0 and len(calls["reviews"]) == 1
+    assert res["review"]["verdict"] == "changes_requested"
+
+
 def test_fix_round_without_changes_fails(monkeypatch, tmp_path):
     _patch(monkeypatch, [CHANGES], git_status="")
     res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
@@ -604,6 +614,33 @@ def test_idempotency_no_second_review_for_same_sha(monkeypatch, tmp_path):
     assert calls["reviews"] == []  # nothing posted (idempotency)
 
 
+def test_idempotent_skip_reports_the_posted_verdict(monkeypatch, tmp_path):
+    """A review already exists for this SHA → the step reports the posted verdict, not this run's."""
+    full_sha = "a" * 40
+    calls = _patch(monkeypatch, [CHANGES], heads=[full_sha])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                calls["reviews"].append((token, payload))
+                return {}
+            return [{"user": {"login": "rev"}, "body": f"<!-- fabrikant-review verdict=approved sha={full_sha} -->"}]
+        if url.endswith("/user"):
+            return {"login": "rev"}
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": full_sha}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert res["review"]["verdict"] == "approved"  # not this run's changes_requested
+    assert "approved" in res["summary"]
+    assert calls["reviews"] == [] and calls["fixes"] == 0
+
+
 def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     """The reviewer is the PR author → COMMENT instead of APPROVE/REQUEST_CHANGES."""
     calls = _patch(monkeypatch, [APPROVED])
@@ -737,11 +774,14 @@ def test_inline_422_fallback(monkeypatch, tmp_path):
         pr_review, "_step_agent_backend", lambda *a, **k: {"ok": True, "output": verdict, "usage": {"total_tokens": 1}}
     )
 
+    class _HTTPError(Exception):
+        status = 422
+
     def _api(method, url, token, payload=None, accept=None):
         if url.endswith("/pulls/7/reviews"):
             calls["reviews"].append((token, payload))
             if payload and payload.get("comments"):
-                raise RuntimeError("422: inline comments not allowed")
+                raise _HTTPError("Validation Failed")
             return {}
         if method == "GET" and url.endswith("/pulls/7"):
             calls["get_pr_calls"] += 1
@@ -754,6 +794,40 @@ def test_inline_422_fallback(monkeypatch, tmp_path):
     assert len(calls["reviews"]) == 2  # first with inline (422), second without
     assert calls["reviews"][0][1].get("comments")  # the rejected attempt carried inline comments
     assert not calls["reviews"][1][1].get("comments")  # the fallback has none
+
+
+def test_422_in_message_without_status_is_not_the_fallback(monkeypatch, tmp_path):
+    """The digits "422" in an error message must not be mistaken for HTTP 422."""
+    calls = _patch(monkeypatch, [CHANGES])
+    _patch_diff(monkeypatch, DIFF_WITH_HUNK)
+
+    def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/pulls/7/reviews") and method == "POST":
+            raise RuntimeError("upstream returned 422 in a log line")
+        if method == "GET" and url.endswith("/pulls/7"):
+            calls["get_pr_calls"] += 1
+            return {"head": {"sha": PUSHED_SHA}}
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"  # no silent inline fallback
+
+
+def test_http_status_reads_status_or_code():
+    class _Status(Exception):
+        status = 422
+
+    class _Code(Exception):
+        code = "422"
+
+    class _MessageOnly(Exception):
+        pass
+
+    assert pr_review._http_status(_Status()) == 422
+    assert pr_review._http_status(_Code()) == 422
+    assert pr_review._http_status(_MessageOnly("422")) is None
 
 
 # ---------------------------------------------------------------- Marker forgery + text limits (ADR 0071 s.2)
@@ -842,6 +916,15 @@ def test_overflow_suggestion_with_fence_stays_inside_a_longer_fence(monkeypatch,
         ),
     )
     assert "````\nx\n```\n````" in payload["body"]
+
+
+def test_overflow_heading_uses_the_message_catalog(monkeypatch):
+    """The overflow heading is localized like the rest of the step text (not a German literal)."""
+    overflow = [{"severity": "high", "text": "bug"}]
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    assert pr_review._review_body({"summary": ""}, overflow).startswith("### Weitere Anmerkungen")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    assert pr_review._review_body({"summary": ""}, overflow).startswith("### Further comments")
 
 
 def test_oversize_inline_finding_moves_to_the_summary(monkeypatch, tmp_path):
