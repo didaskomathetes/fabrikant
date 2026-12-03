@@ -112,6 +112,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
 | `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
 | `FABRIKANT_SANDBOX_WORK_SIZE` | `2g` | Size of the working clone's tmpfs, counted against the memory limit |
+| `FABRIKANT_SANDBOX_TMP_SIZE` | `1g` | Size of the container's /tmp volume (test runners write temp files there) |
 | `FABRIKANT_SANDBOX_USER` | the host user; `10001:10001` as root | `uid:gid` inside the container |
 | `FABRIKANT_SANDBOX_NETWORK` | `fabrikant-sandbox` | Docker network of the agent containers |
 | `FABRIKANT_SANDBOX_SUBNET` | `172.28.0.0/16` | Subnet of the sandbox network |

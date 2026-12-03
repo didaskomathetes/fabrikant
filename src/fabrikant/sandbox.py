@@ -79,6 +79,7 @@ USER_VAR = "FABRIKANT_SANDBOX_USER"
 PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
+TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
@@ -90,6 +91,9 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
+# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
+DEFAULT_TMP_SIZE = "1g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # Marker an jedem Agent-Container (Startup-Sweep)
@@ -100,9 +104,7 @@ UNPRIVILEGED_USER = "10001:10001"
 # patch before applying. The container is untrusted.
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_PATCH_BYTES = 128 * 1024 * 1024
-SMALL_TMPFS_SIZE = "256m"  # /tmp and /home/agent (HOME)
-AGENT_TMPFS = f"/tmp:size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
-SHELL_TMPFS = f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
+SMALL_TMPFS_SIZE = "256m"  # /home/agent (HOME); /tmp is sized by `SandboxConfig.tmp_size`
 # File modes a result must not create: symlink (points out of the worktree) and
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
@@ -262,6 +264,7 @@ class SandboxConfig:
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
     work_size: str = DEFAULT_WORK_SIZE
+    tmp_size: str = DEFAULT_TMP_SIZE
     # ADR 0051: egress proxy in the sandbox network. Default = the proxy container started by
     # `fabrikant egress start`; without a running proxy agent HTTP calls fail (fail-closed).
     proxy_url: str = ""
@@ -284,6 +287,7 @@ class SandboxConfig:
             pids_limit=pids_limit,
             network=env.get(NETWORK_VAR, "") or DEFAULT_NETWORK,
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
+            tmp_size=env.get(TMP_SIZE_VAR, "") or DEFAULT_TMP_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
             helper_scripts=_helper_script_dirs(),
         )
@@ -637,7 +641,7 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        SHELL_TMPFS if shell else AGENT_TMPFS,
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
