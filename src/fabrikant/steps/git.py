@@ -132,12 +132,21 @@ def _step_git(ctx: dict, step: dict) -> dict:
             start_point = branch
         if step.get("track", True) and _tracked_on_origin(base, branch):
             start_point = f"origin/{branch}"
-        options: list[str] = []
-        if start_point == "HEAD" and step.get("base"):
-            start_point = _fetched_base(ctx, base, str(step["base"]))
-            options = ["--no-track"]  # the base must not become the upstream of the work branch
-        _git(ctx, base, "checkout", *options, "-B", branch, start_point)
-        summary_parts.append(f"branch {branch}")
+        if step.get("detach"):
+            # Read-only checkout (review, scan, probe): the commit of the branch, no local branch. A branch can
+            # be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at an
+            # approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
+            if start_point == "HEAD":
+                raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
+            _git(ctx, base, "checkout", "--detach", start_point)
+            summary_parts.append(f"detached at {start_point}")
+        else:
+            options: list[str] = []
+            if start_point == "HEAD" and step.get("base"):
+                start_point = _fetched_base(ctx, base, str(step["base"]))
+                options = ["--no-track"]  # the base must not become the upstream of the work branch
+            _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+            summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:
         for target in commit.get("add", [STAGE_ALL]):

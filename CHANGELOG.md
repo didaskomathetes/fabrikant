@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- git step `detach: true`: checks out the commit of an existing branch as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree".
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

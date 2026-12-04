@@ -391,6 +391,7 @@
   "spec/$defs/step/commit/add/[]": {"types": ["string"]},
   "spec/$defs/step/commit/message": {"required": true, "types": ["string"]},
   "spec/$defs/step/connection": {"types": ["string"]},
+  "spec/$defs/step/detach": {"types": ["boolean"]},
   "spec/$defs/step/done_marker": {"types": ["boolean"]},
   "spec/$defs/step/duplicate_of": {"types": ["string"]},
   "spec/$defs/step/emit": {"types": ["object", "string"]},
