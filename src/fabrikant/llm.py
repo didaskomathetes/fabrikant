@@ -35,6 +35,7 @@ import logging
 import os
 import re
 import threading
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Mapping
@@ -52,6 +53,10 @@ try:
     _USER_AGENT = f"fabrikant/{importlib.metadata.version('fabrikant')}"
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
     _USER_AGENT = "fabrikant/dev"
+# OpenCode Go (https://opencode.ai/docs/go) requires a stable session ID per
+# conversation in this header, for routing and prompt caching.
+_OPENCODE_HOST = "opencode.ai"
+_OPENCODE_SESSION_HEADER = "x-opencode-session"
 
 
 def _env(name: str) -> str:
@@ -183,6 +188,17 @@ def reset_cache() -> None:
         _active_cache = None
 
 
+def _is_opencode(url: str) -> bool:
+    """True if ``url`` points at an opencode.ai host (or a subdomain of it).
+
+    Matches on the hostname, not a substring of the URL, so a proxy path or
+    query naming opencode.ai or a look-alike host (``opencode.ai.example``)
+    does not receive the session header.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == _OPENCODE_HOST or host.endswith("." + _OPENCODE_HOST)
+
+
 def complete(
     prov: dict,
     system: str,
@@ -227,10 +243,8 @@ def complete(
     headers = {"Content-Type": "application/json", "User-Agent": _USER_AGENT}
     if prov.get("key"):
         headers["Authorization"] = f"Bearer {prov['key']}"
-    # opencode.ai Go models require a stable session ID per conversation for
-    # routing and prompt caching (https://opencode.ai/docs/go).
-    if "opencode.ai" in prov["url"]:
-        headers["x-opencode-session"] = session_id or str(uuid.uuid4())
+    if _is_opencode(prov["url"]):
+        headers[_OPENCODE_SESSION_HEADER] = session_id or str(uuid.uuid4())
     req = urllib.request.Request(prov["url"], data=json.dumps(payload).encode(), headers=headers, method="POST")
     with httpsafe.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode())

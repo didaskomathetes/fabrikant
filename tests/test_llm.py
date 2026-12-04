@@ -213,20 +213,24 @@ def test_complete_sends_user_agent(chat_endpoint):
     assert chat_endpoint.seen["headers"]["User-Agent"].startswith("fabrikant/")
 
 
-def test_complete_opencode_url_sends_stable_session_header(chat_endpoint):
+@pytest.fixture
+def opencode_local(monkeypatch):
+    """Treat the local test endpoint (127.0.0.1) as the opencode.ai host."""
+    monkeypatch.setattr(llm, "_OPENCODE_HOST", "127.0.0.1")
+
+
+def test_complete_opencode_url_sends_stable_session_header(chat_endpoint, opencode_local):
     """opencode.ai Go: a stable x-opencode-session per conversation (here: per run)."""
-    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
-    url = f"{base}/opencode.ai/v1/chat/completions"
+    url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
     assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
     assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
 
 
-def test_complete_opencode_url_without_session_id_generates_one(chat_endpoint):
+def test_complete_opencode_url_without_session_id_generates_one(chat_endpoint, opencode_local):
     """No session_id given → a fresh ID per call (still satisfies the header requirement)."""
-    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
-    url = f"{base}/opencode.ai/v1/chat/completions"
+    url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
     first = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
@@ -239,6 +243,30 @@ def test_complete_non_opencode_url_sends_no_session_header(chat_endpoint):
     url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
     assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+def test_complete_opencode_only_in_path_sends_no_session_header(chat_endpoint):
+    """A URL that merely names opencode.ai in its path (e.g. a proxy) is not opencode.ai."""
+    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
+    url = f"{base}/opencode.ai/v1/chat/completions"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://opencode.ai/zen/go/v1/chat/completions", True),
+        ("https://api.OpenCode.ai/v1/chat/completions", True),
+        ("https://opencode.ai.example.com/v1/chat/completions", False),
+        ("https://notopencode.ai/v1/chat/completions", False),
+        ("https://proxy.example/v1?target=opencode.ai", False),
+        ("http://127.0.0.1:8080/opencode.ai/v1/chat/completions", False),
+        ("", False),
+    ],
+)
+def test_is_opencode_matches_host_only(url, expected):
+    assert llm._is_opencode(url) is expected
 
 
 def test_complete_tolerates_overflowing_usage(chat_endpoint):
