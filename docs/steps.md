@@ -36,7 +36,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | Type | Required | Optional |
 |---|---|---|
 | `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `sandboxed`, `workdir` |
-| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `protected`, `base` |
+| `git` | — | `branch`, `commit`, `fetch`, `push`, `approval_paths`, `push_identity`, `track`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
 | `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `github_identity`, `workdir`, `permissions`, `retries`, `stale_after` |
 | `report` | — | `text`, `write` |
@@ -185,6 +185,37 @@ variables match (AND across variables, OR across values; missing variable → no
 **Reason:** `approval_reason: "{reasoning}"` (a template with run variables, e.g. from a previous `llm` step)
 appears in the approval context (UI, chat, log) as the **why** — next to the **what** (action derived from the
 spec) and the satisfied **condition**. If a referenced variable is missing, the line is omitted.
+
+**Protected-path push gate** (ADR 0078, stage 1): a `git` step with `push: true` and `approval_paths` checks the
+commits it is about to push (the branch's commits that are on no `origin` ref yet). If one of them touches a
+matching path, the step pauses the run (`needs_approval`, reason `gate`) instead of pushing, and the approval
+page shows the unified diff of the push — protected paths first, secrets redacted, capped at 60,000 characters with
+the cut stated. After approval the step pushes **as `push_identity`**, a separate GitHub App, so the everyday
+builder app never needs the `workflows` permission:
+
+```yaml
+- name: push
+  type: git
+  branch: "fabrikant/auto/{issue_number}"
+  commit: {message: "{issue_title}"}
+  push: true
+  approval_paths: [".github/workflows/**", ".github/actions/**"]
+  push_identity: workflow_pusher   # WORKFLOW_PUSHER_APP_ID, _APP_KEY_FILE, _INSTALLATION_ID
+```
+
+- The approval pins the branch, the head commit and the base of the diff. If any of them changed before the
+  resumed step pushes, it pushes nothing and fails ("changed since it was approved"); start the loop again to
+  review the new state.
+- The token is minted on demand, only in the fabrikant host process, narrowed to the target repository and
+  `contents`/`workflows: write` (`metadata: read`). It is never written to the token file or handed to a
+  sandboxed step or an agent. With `commit_via: api` the commits are rebuilt through the API and signed by GitHub
+  for that app; with `commit_via: git` the local commits are pushed over https with the token as a header.
+- Without `push_identity` the gate still pauses; approving then fails with "no push identity configured". A
+  push that touches no protected path, or a step without `approval_paths`, pushes exactly as before.
+- GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR 0078).
+- Glob syntax: `*` also crosses `/`; a pattern ending in `/` or `/**` covers the whole directory.
+
+Setting up the push app is described in [configuration.md](configuration.md#github-identity-and-commits).
 
 **Risk tiers** (per loop: `tier: 1-4`): T1 runs through automatically after green checks; T2+ ends with a
 synthetic tier approval step (`needs_approval`), even if no single step has `approval: true`. The mapping lives

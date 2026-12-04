@@ -9,7 +9,8 @@ remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetche
 else at the workdir's HEAD (the project branch).
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
-GitHub-signed API commits (`apicommit`).
+GitHub-signed API commits (`apicommit`). With `approval_paths`, a push whose commits touch a matching path
+pauses the run for approval first and, once approved, is pushed as `push_identity` (`pushgate`, ADR 0078).
 
 `commit.add` are git pathspecs relative to the workdir (for monorepos the
 project subpath!). Default is `:/` = whole repo. If changes remain after
@@ -23,7 +24,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .. import config, netretry
+from .. import config, netretry, pushgate
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..failures import GitError, failed
@@ -111,8 +112,33 @@ def _tracked_on_origin(base: Path, branch: str) -> bool:
         return sync_tracking_ref(base, branch)
 
 
+def _push(ctx: dict, base: Path, step: dict) -> dict | str:
+    """Push the current branch; returns the summary part, or a step result that ends the step
+    (refused branch, push gate pause, approved push)."""
+    protected = step.get("protected") or config.PROTECTED_DEFAULT
+    cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
+    if cur in protected or cur == "HEAD":
+        return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
+    validate_branch_name(cur)
+    gate = pushgate.PushGate.from_step(step)
+    approved = ctx.get(pushgate.APPROVED_PUSH_CTX)
+    if gate.active or isinstance(approved, pushgate.ApprovedPush):
+        tracked = _tracked_on_origin(base, cur)
+        plan = pushgate.plan_push(base, cur, gate.paths, tracked=tracked)
+        if isinstance(approved, pushgate.ApprovedPush):
+            return pushgate.push_approved(base, approved, plan, gate)
+        if plan.protected:
+            return pushgate.pause_result(base, plan, gate)
+    return push_branch(base, cur, protected=protected)
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
+    if step.get("push") and isinstance(ctx.get(pushgate.APPROVED_PUSH_CTX), pushgate.ApprovedPush):
+        # Resumed after a push-gate approval (ADR 0078): fetch/branch/commit ran before the pause; changing the
+        # branch now would only make the approved push stale.
+        pushed = _push(ctx, base, step)
+        return pushed if isinstance(pushed, dict) else {"ok": True, "summary": pushed}
     summary_parts = []
     if step.get("fetch"):
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
@@ -156,10 +182,10 @@ def _step_git(ctx: dict, step: dict) -> dict:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
             summary_parts.append("commit")
     if step.get("push"):
-        protected = step.get("protected") or config.PROTECTED_DEFAULT
-        cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-        if cur in protected or cur == "HEAD":
-            return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
-        validate_branch_name(cur)
-        summary_parts.append(push_branch(base, cur, protected=protected))
+        pushed = _push(ctx, base, step)
+        if isinstance(pushed, dict):
+            if pushed.get("needs_approval"):
+                pushed["summary"] = ", ".join([*summary_parts, pushed["summary"]])
+            return pushed
+        summary_parts.append(pushed)
     return {"ok": True, "summary": ", ".join(summary_parts) or t("steps.git.no_op")}

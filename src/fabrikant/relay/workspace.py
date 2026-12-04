@@ -13,7 +13,6 @@ Layout on the branch `fabrikant/relay/<N>`:
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import shutil
@@ -26,6 +25,7 @@ from ..apicommit import ApiPusher
 from ..failures import GitError
 from ..gitenv import hardened_git_env
 from ..i18n import t
+from ..pathglob import matches
 from ..secrets import _redact
 from .model import Handoff, HandoffError
 
@@ -77,14 +77,6 @@ def relay_dir(issue: int) -> str:
 
 def handoff_path(issue: int) -> str:
     return f"{relay_dir(issue)}/{HANDOFF_FILE}"
-
-
-def matches(path: str, pattern: str) -> bool:
-    """Path matches glob; `dir/` and `dir/**` match everything below."""
-    stem = pattern.removesuffix("**").rstrip("/")
-    if pattern.endswith(("/", "/**")):
-        return path == stem or path.startswith(stem + "/")
-    return fnmatch.fnmatchcase(path, pattern)
 
 
 @dataclass(frozen=True)

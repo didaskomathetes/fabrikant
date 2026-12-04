@@ -36,7 +36,6 @@ Security:
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import subprocess
@@ -49,12 +48,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+# JWT signing is shared with the push gate's on-demand tokens (ADR 0078).
+from fabrikant.ghapp import JWT_LIFETIME_S, JWT_SKEW_S, AppIdentity  # noqa: F401  (re-exported for callers/tests)
+from fabrikant.ghapp import b64url as _b64url  # noqa: F401
+from fabrikant.ghapp import make_jwt as _make_jwt
+
 API = "https://api.github.com"
 SCRIPT_DIR = Path(__file__).resolve().parent
 FABRIKANT_HOME = SCRIPT_DIR.parent
 DEFAULT_ENV_FILE = str(Path.home() / ".config" / "fabrikant" / "fabrikant.env")
-JWT_LIFETIME_S = 540  # 9 min — GitHub accepts max. 10 min
-JWT_SKEW_S = 60  # iat in the past (clock-skew tolerance)
 SUBPROCESS_TIMEOUT_S = 30
 HTTP_TIMEOUT_S = 30
 IMMUTABLE_ATTR = "i"  # ext attribute flag of `chattr +i` / column in `lsattr`
@@ -69,7 +71,7 @@ class AppRole:
 
     @property
     def config_keys(self) -> tuple[str, str, str]:
-        return (f"{self.prefix}_APP_ID", f"{self.prefix}_APP_KEY_FILE", f"{self.prefix}_INSTALLATION_ID")
+        return AppIdentity.config_keys(self.prefix)
 
 
 # Role names as in fabrikant.gitops.GH_TOKEN_ENV (dev/reviewer).
@@ -90,30 +92,6 @@ def _load_fabrikant_env() -> None:
             continue
         k, v = line.split("=", 1)
         os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-
-
-def _b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def _make_jwt(app_id: str, key_path: Path) -> str:
-    """RS256 JWT for app authentication (GitHub accepts ONLY RS256).
-
-    Signing via `openssl` (the stdlib has no RSA; openssl is on the
-    deployment host)."""
-    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
-    now = int(time.time())
-    payload = _b64url(json.dumps({"iat": now - JWT_SKEW_S, "exp": now + JWT_LIFETIME_S, "iss": app_id}).encode())
-    signing_input = f"{header}.{payload}".encode()
-    p = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
-        input=signing_input,
-        capture_output=True,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
-    if p.returncode != 0:
-        raise RuntimeError(f"openssl signing failed: {p.stderr.decode()[:200]}")
-    return f"{header}.{payload}.{_b64url(p.stdout)}"
 
 
 RETRIES = 3

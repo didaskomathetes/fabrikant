@@ -17,7 +17,21 @@ from .i18n import t
 # (the UI in web/app.js formatApproval keeps the same order). Labels: i18n `approval.<field>`.
 _TEXT_FIELDS = ("kind", "condition", "why", "what")
 
-_STR_FIELDS = ("reason", "kind", "step", "condition", "why", "what", "issue", "pr", "pr_title")
+_STR_FIELDS = (
+    "reason",
+    "kind",
+    "step",
+    "condition",
+    "why",
+    "what",
+    "issue",
+    "pr",
+    "pr_title",
+    "push_branch",
+    "push_sha",
+    "push_base",
+    "diff",
+)
 
 
 @dataclass(frozen=True)
@@ -37,7 +51,10 @@ class ApprovalRequest:
     pr:          link to the run's PR (on_pr trigger or `pr_url` from the pr step).
     pr_title:    title of this PR — tells the approver WHAT it is about (e.g. which ADR).
     tier:        tier of the loop at the tier gate.
-
+    push_branch, push_sha, push_base:
+                 protected-path push gate (ADR 0078): the branch, the head commit the human approves and the base
+                 of the shown diff — the resumed step refuses to push if any of them changed.
+    diff:        unified diff of that push (agent-made, capped; rendered escaped).
     """
 
     reason: str
@@ -51,6 +68,10 @@ class ApprovalRequest:
     pr: str = ""
     pr_title: str = ""
     tier: int | None = None
+    push_branch: str = ""
+    push_sha: str = ""
+    push_base: str = ""
+    diff: str = ""
 
     @classmethod
     def from_dict(cls, data: object) -> ApprovalRequest:
@@ -92,4 +113,7 @@ class ApprovalRequest:
             out.append(f"pr: {self.pr_title} — {self.pr}" if self.pr_title else f"pr: {self.pr}")
         if self.tier is not None:
             out.append(f"tier: {self.tier}")
+        if self.push_sha:
+            # The diff itself is too long for log/chat lines: the run page shows it.
+            out.append(t("approval.push_line", branch=self.push_branch, sha=self.push_sha[:12], n=len(self.diff)))
         return out

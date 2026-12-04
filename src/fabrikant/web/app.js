@@ -1939,6 +1939,8 @@ const GE_STEP_SCHEMAS = {
     ["commit", "commit (JSON: {add, message})", GE_FIELD.json],
     ["push", "push", GE_FIELD.bool],
     ["protected", "protected (Liste)", GE_FIELD.list],
+    ["approval_paths", "approval_paths (globs: pause push for approval)", GE_FIELD.list],
+    ["push_identity", "push_identity (app that pushes after approval)", GE_FIELD.text],
   ],
   pr: [
     ["repo", "repo (owner/name)", GE_FIELD.text, { required: true }],
@@ -2344,8 +2346,11 @@ function formatApproval(ctx) {
   if (ctx.issue) rows.push(row(t("approval.issue"), link(ctx.issue, ctx.issue)));
   if (ctx.pr) rows.push(row(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
   if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
+  if (ctx.push_sha) rows.push(row(t("approval.push"), esc(`${ctx.push_branch || ""} @ ${ctx.push_sha.slice(0, 12)}`)));
   if (!rows.length) return "";
-  return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;
+  // Push-gate diff (ADR 0078): agent-made text, always escaped; capped server-side with a stated cut.
+  const diff = ctx.diff ? `<div class="appr-k">${esc(t("approval.diff"))}</div><pre class="appr-diff">${esc(ctx.diff)}</pre>` : "";
+  return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}${diff}</div>`;
 }
 
 // Issue/PR of the run with links (rec.meta comes from the server, see runmeta.py).
