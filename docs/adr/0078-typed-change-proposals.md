@@ -62,8 +62,8 @@ flowchart LR
 
 3. **Blocking vs. non-blocking.** `spec` and `memory` proposals are asynchronous: the proposing run, MCP session or
    chat continues. A `push` proposal **blocks**: the run pauses as `needs_approval` (reason `gate`, ADR 0010)
-   and references the proposal; approving or rejecting the proposal resumes or ends the run. The approval page
-   of such a run shows the proposal's diff, so there is still one place to decide (no second inbox).
+   and references the proposal; approving or rejecting the proposal resumes or ends the run. The decision is made
+   in the approvals inbox (decision 9) like every other pending item, not in a second place.
 
 4. **Protected-path push gate.** The `git` step gets `approval_paths` (globs). If a commit to push touches one of
    them, the step creates a `push` proposal and pauses before pushing. After approval the resumed step pushes
@@ -118,10 +118,20 @@ flowchart LR
    **a spec holds no secret values**, only references (`${ENV_NAME}`, connection names); a secret-shaped literal
    makes validation fail. Snapshots can then be stored unmasked, and replay uses the exact spec.
 
+9. **One global approvals inbox.** Every pending decision appears on one page of the web UI, independent of the
+   project view: run gates (`approval: true`, `approval_when`, dynamic gates), `push` proposals, `spec` and `memory`
+   proposals, and later requests that belong to no project (server-wide settings, improvement suggestions across
+   projects). Each item has a `kind`, an optional `project`, its source, age and stale state; the list filters by
+   project and kind. An item opens as its own page with deep link (for notifications), the full-width diff of
+   its kind, the context (issue, PR, reason, permissions) and approve/reject under the role and CSRF rules of
+   decision 5. The project view keeps its pending badges as filtered links into the inbox. CLI and MCP list and
+   decide the same items. Until the store of decision 1 exists, the inbox reads run approvals (a stage-1 push gate
+   keeps its pinned commit and diff on the run's approval record) and the ADR 0064 proposals side by side.
+
 ## Consequences
 
-- One review page, one audit trail and one stale check for all agent-prepared changes; improvement suggestions
-  and memory writes reuse it instead of growing their own.
+- One review page (the global inbox), one audit trail and one stale check for all agent-prepared changes and run
+  gates; improvement suggestions, memory writes and project-less requests reuse it instead of growing their own.
 - Workflow and infrastructure changes become possible for loops without giving the everyday identity CI write
   access, at the cost of a second GitHub App per target repository and a human decision before every such push.
 - The proposal store moves into the database: a migration for existing JSON proposals, and the store follows the
