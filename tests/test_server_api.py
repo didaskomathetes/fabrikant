@@ -85,6 +85,20 @@ def test_get_projects(fabrikant_url):
     assert data[0]["loops"][0]["name"] == "t"
 
 
+def test_get_projects_reports_degraded_trigger(fabrikant_url):
+    """A rejected polling credential is visible in the project payload (ADR 0077)."""
+    from fabrikant import trigger_health
+
+    trigger_health.record_failure("uitest", "t", "on_issue", "owner/repo", 401)
+    status, body, _ = _get(f"{fabrikant_url}/api/projects")
+    assert status == 200
+    project = json.loads(body)[0]
+    assert project["degraded"] is True
+    assert project["trigger_health"][0]["trigger"] == "on_issue"
+    assert project["trigger_health"][0]["repo"] == "owner/repo"
+    assert project["trigger_health"][0]["status"] == 401
+
+
 def test_get_projects_includes_pending_approvals(fabrikant_url):
     """Der Projekt-Payload enthält offene Freigaben (kompakt, neueste zuerst)."""
     status, body, _ = _get(f"{fabrikant_url}/api/projects")
@@ -668,6 +682,20 @@ def test_post_state_roundtrip(fabrikant_url):
     assert loop["state"]["state"] == "paused" and loop["effective_state"] == "paused"
     status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "active", "loop": "t"})
     assert status == 200
+
+
+def test_projects_payload_loop_inherits_project_state_until(fabrikant_url):
+    """A paused project hides a loop's own state; the UI needs the effective resume time."""
+    until = "2999-01-01T00:00:00+00:00"
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "until": until})
+    assert status == 200
+    _, body, _ = _get(f"{fabrikant_url}/api/projects")
+    project = json.loads(body)[0]
+    loop = project["loops"][0]
+    assert project["state"] == {"state": "paused", "until": until}
+    assert loop["state"]["state"] == "active"  # own state of the loop stays untouched
+    assert loop["effective_state"] == "paused"  # inherited from the project
+    assert loop["effective_until"] == until
 
 
 def test_post_state_errors(fabrikant_url):

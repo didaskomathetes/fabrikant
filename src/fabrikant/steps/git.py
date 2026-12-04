@@ -3,8 +3,10 @@
 `commit` on a clean tree is a successful no-op
 ("nothing to commit") — idempotent re-runs/resumes do not abort.
 
-`branch` reuses an existing work branch. A new one starts at `origin/<base>` (fetched first) if `base` is
-set, else at the workdir's HEAD (the project branch).
+`branch` reuses an existing work branch: with `track` (default) the remote branch is fetched first, so a
+re-triggered run continues the previous attempt even in a fresh clone (issue #323); a tracking ref whose
+remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
+else at the workdir's HEAD (the project branch).
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`).
@@ -25,9 +27,9 @@ from .. import config, netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..failures import GitError, failed
-from ..gitauth import remote_env
+from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
-from ..gitops import _git_fetch, repo_lock
+from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..secrets import _redact
@@ -55,11 +57,14 @@ def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> Gi
     return GitError(f"git {' '.join(args)}: {_redact(output)}", output)
 
 
-def _git(ctx: dict, base: Path, *args: str, check: bool = True) -> str:
+def _git(ctx: dict, base: Path, *args: str) -> str:
+    """Run git and return stripped stdout; a non-zero exit raises ``GitError``.
+
+    stderr is never returned: warnings on a successful command are not data (issue #156)."""
     p = _run_git(base, args)
-    if check and p.returncode != 0:
+    if p.returncode != 0:
         raise _git_error(args, p)
-    return (p.stdout or p.stderr).strip()
+    return p.stdout.strip()
 
 
 def _ref_exists(base: Path, ref: str) -> bool:
@@ -93,12 +98,25 @@ def _fetched_base(ctx: dict, base: Path, name: str) -> str:
     return f"origin/{name}"
 
 
+def _tracked_on_origin(base: Path, branch: str) -> bool:
+    """Whether `origin/<branch>` exists after syncing it with the remote (issue #323).
+
+    A fresh worktree only fetched the base: without the sync a re-trigger would start the work branch
+    at the base again and its push would be rejected as non-fast-forward. Without an `origin` remote
+    (local project) the local tracking ref is all there is."""
+    tracked_locally = _ref_exists(base, f"origin/{branch}")  # first: a corrupt ref fails here (issue #156)
+    if not origin_url(base):
+        return tracked_locally
+    with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
+        return sync_tracking_ref(base, branch)
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
     summary_parts = []
     if step.get("fetch"):
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
-            _git(ctx, base, "fetch", "origin")
+            _git_fetch(base)
         summary_parts.append("fetch")
     if step.get("branch") and (missing := missing_vars(step["branch"], ctx)):
         # Typically a manual run without trigger variables — name it clearly instead of "illegal characters".
@@ -112,7 +130,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
         start_point = "HEAD"
         if _ref_exists(base, f"refs/heads/{branch}"):
             start_point = branch
-        if step.get("track", True) and _ref_exists(base, f"origin/{branch}"):
+        if step.get("track", True) and _tracked_on_origin(base, branch):
             start_point = f"origin/{branch}"
         options: list[str] = []
         if start_point == "HEAD" and step.get("base"):

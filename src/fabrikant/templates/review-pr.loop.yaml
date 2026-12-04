@@ -1,15 +1,27 @@
 # Loop template `review-pr`: cross-model code review of new/updated PRs with a label.
 # Usage (ADR 0047):  review-pr: {use: review-pr, with: {prompt_file: ..., model: ...}}
 # `params`: defaults; `null` = required (via `with:` or spec `vars:`).
+#
+# ADR 0071 s.2: the review is a `pr_review` step with `max_rounds: 0` (review-only). The agent
+# holds no GitHub token — the engine collects the verdict and posts the review with the reviewer
+# identity (head binding, verdict marker, own PRs → COMMENT, inline findings). A posted
+# `changes_requested` is a successful run; a review that could not be posted is a failure.
 params:
   repo: null  # GitHub or GitLab repository, owner/name
-  prompt_file: null  # review prompt (relative to the spec, falls back to FABRIKANT_HOME)
+  prompt_file: null  # review template (relative to the spec, falls back to FABRIKANT_HOME); replaces the built-in one — must contain {target} and the JSON verdict contract
   reviewer_model: null  # ≠ builder model (guiding principle 4)
   reviewer_backend: copilot  # agent backend of the reviewer
   pr_label: fabrikant  # manual/refactor PRs; develop PRs carry `fabrikant-develop` (no double review, ADR 0010)
   poll: 300  # seconds between two polls of the trigger
-  timeout: 1800  # timeout of the review agent step, in seconds
-  review_context: []  # extra_context of the review step
+  timeout: 1800  # timeout of the review agent session, in seconds
+  # Review context (ADR 0071 s.2): the agent holds no token, so the host loads the linked issue's
+  # acceptance criteria and the latest quality report via `cmd` entries (run with the engine's
+  # credentials; output reaches the prompt as untrusted data). An operator can override or empty it.
+  review_context:  # extra_context of the review step: linked issue + quality report (untrusted)
+    - name: linked_issues
+      cmd: 'python3 "{fabrikant_scripts}/pr-status.py" linked-issues {pr_number} --repo "{repo}"'
+    - name: quality_report
+      cmd: 'python3 "{fabrikant_scripts}/pr-status.py" quality-report {pr_number} --repo "{repo}"'
   human_label: needs human  # do not review escalated PRs (ADR 0059)
   stall_rounds: 2  # this many changes_requested rounds without a builder commit → escalation `stalled`
 loop:
@@ -26,12 +38,15 @@ loop:
       reconcile: head
   steps:
     - name: review
-      type: agent
+      type: pr_review
+      repo: "{repo}"
+      pr: "{pr_number}"
       backend: "{reviewer_backend}"
       model: "{reviewer_model}"
       prompt_file: "{prompt_file}"
       extra_context: "{review_context}"
       timeout: "{timeout}"
+      max_rounds: 0  # review-only (ADR 0071 s.2): the engine posts, the agent holds no token
     # Deterministic on the host (ADR 0059 §4): stall → label + escalation comment.
     - name: escalation-check
       type: shell

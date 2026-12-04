@@ -21,6 +21,7 @@ from . import (
     spec_sources,
     specschema,
     templates,
+    trigger_health,
 )
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
 from .engine import reject_run, run_loop
@@ -66,17 +67,94 @@ def cmd_init(args):
     print(t("cli.init_next", dir=dest.resolve()))
 
 
-def cmd_list(_args):
+def _state_note(state: str, until: str | None) -> str:
+    """Marker for paused/disabled projects and loops, with the resume time of `pause --until`."""
+    if state == pause.ACTIVE:
+        return ""
+    return f"  ⏸ {state}" + (f" (until {until})" if until else "")
+
+
+def _loop_state_note(loop: dict) -> str:
+    """Effective state marker; when a paused/disabled project hides the loop's own
+    state or resume time, both are shown (project beats loop, ADR 0019)."""
+    note = _state_note(loop["state"], loop["until"])
+    own_differs = (loop["own_state"], loop["own_until"]) != (loop["state"], loop["until"])
+    if own_differs and loop["own_state"] != pause.ACTIVE:
+        note += f"  (own: {loop['own_state']}" + (f" until {loop['own_until']})" if loop["own_until"] else ")")
+    return note
+
+
+def _loop_entry(name: str, lname: str, ldef: dict) -> dict:
+    """One list row for a loop: effective state plus the loop's own state (ADR 0019)."""
+    own = pause.get_state(name, lname)
+    return {
+        "name": lname,
+        "description": ldef.get("description", ""),
+        "triggers": [t.get("type", "?") for t in ldef.get("triggers") or []],
+        **pause.effective_state_detail(name, lname),
+        "own_state": own["state"],
+        "own_until": own["until"],
+    }
+
+
+def _degraded_note(entries: list[dict]) -> str:
+    """Marker for a project whose polling triggers reject their credentials.
+
+    ``entries`` is the serialized ``trigger_health`` list of a project entry
+    (``DegradedTrigger.to_dict()``), as exposed by ``_list_entries`` and JSON."""
+    if not entries:
+        return ""
+    parts = [f"{e['trigger']} {e['repo']} HTTP {e['status']}" for e in entries]
+    return "  ⚠ degraded: " + ", ".join(parts)
+
+
+def _list_entries() -> list[dict]:
+    """Projects with their loops and effective run states (pause.py, ADR 0019).
+
+    ``degraded``/``trigger_health`` come from persisted trigger polls
+    (``trigger_health.py``); a rejected token is visible here even when the
+    scheduler log is not being watched."""
+    entries = []
+    degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
     for name, spec in load_projects().items():
-        if spec.get("_error"):
-            print(f"✖ {name}: {spec['_error']}")
+        repo = spec.get("repo") or {}
+        degraded = degraded_by_project.get(name, [])
+        entries.append(
+            {
+                "name": name,
+                "error": spec.get("_error"),
+                "description": spec.get("description", ""),
+                "branch": repo.get("branch"),
+                "degraded": bool(degraded),
+                "trigger_health": [e.to_dict() for e in degraded],
+                "loops": [_loop_entry(name, lname, ldef) for lname, ldef in spec.get("loops", {}).items()],
+                **pause.effective_state_detail(name),
+            }
+        )
+    return entries
+
+
+def cmd_list(args):
+    """Lists projects and loops, with paused/disabled state and resume time (ADR 0019).
+
+    ``--json`` prints the same data as JSON (state per project and loop, plus
+    whether polling triggers are degraded).
+    """
+    if getattr(args, "json", False):
+        print(json.dumps({"projects": _list_entries()}, indent=2, ensure_ascii=False))
+        return
+    for e in _list_entries():
+        if e["error"]:
+            print(f"✖ {e['name']}: {e['error']}")
             continue
-        repo = spec.get("repo")
-        branch = f"  @ {repo['branch']}" if repo else ""
-        print(f"● {name}  {spec.get('description', '')}{branch}")
-        for lname, ldef in spec.get("loops", {}).items():
-            trigs = ", ".join(t.get("type", "?") for t in ldef.get("triggers") or [])
-            print(f"    - {lname}  [{trigs}]  {ldef.get('description', '')}")
+        branch = f"  @ {e['branch']}" if e["branch"] else ""
+        print(
+            f"● {e['name']}  {e['description']}{branch}{_state_note(e['state'], e['until'])}"
+            f"{_degraded_note(e['trigger_health'])}"
+        )
+        for loop in e["loops"]:
+            trigs = ", ".join(loop["triggers"])
+            print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_loop_state_note(loop)}")
 
 
 def cmd_validate(args):
@@ -675,7 +753,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help=t("cli.help.init"))
     p.add_argument("dir", nargs="?", default=".", help=t("cli.help.init_dir"))
     p.set_defaults(func=cmd_init)
-    sub.add_parser("list", help=t("cli.help.list")).set_defaults(func=cmd_list)
+    p = sub.add_parser("list", help=t("cli.help.list"))
+    p.add_argument("--json", action="store_true", help="Result as JSON (incl. run state)")
+    p.set_defaults(func=cmd_list)
     p = sub.add_parser("validate", help=t("cli.help.validate"))
     p.add_argument("specs", nargs="*", help=t("cli.help.validate_specs"))
     p.add_argument("--offline", action="store_true", help=t("cli.help.validate_offline"))

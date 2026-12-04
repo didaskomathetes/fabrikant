@@ -32,8 +32,25 @@ SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def user_home() -> Path:
+    """The user's home directory, or a clear error if there is none.
+
+    The default paths (env file, data, worktrees) are derived from it when the module is imported, so a
+    missing home (no `HOME`, no passwd entry — e.g. a container with an arbitrary UID) cannot be deferred:
+    set `HOME`, or set `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE` and `XDG_STATE_HOME` explicitly."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError) as exc:  # no HOME and no passwd entry
+        raise RuntimeError(
+            "fabrikant: cannot determine the home directory (HOME is unset and the user has no passwd entry); "
+            "set HOME, or FABRIKANT_HOME, FABRIKANT_ENV_FILE and XDG_STATE_HOME"
+        ) from exc
+
+
 # Default location of the operator's env file (tokens); overridable via FABRIKANT_ENV_FILE.
-DEFAULT_ENV_FILE = str(Path.home() / ".config" / "fabrikant" / ENV_FILE_NAME)
+DEFAULT_ENV_FILE = str(user_home() / ".config" / "fabrikant" / ENV_FILE_NAME)
 
 
 def is_source_checkout(root: Path) -> bool:
@@ -56,7 +73,7 @@ def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, c
     if is_source_checkout(checkout_root):
         return checkout_root
     data_home = env.get("XDG_DATA_HOME", "").strip()
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = Path(data_home).expanduser() if data_home else user_home() / ".local" / "share"
     return base / APP_DIR_NAME
 
 
@@ -68,12 +85,23 @@ FABRIKANT_HOME = default_home(os.environ)
 NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 
 
+# Rotating credential keys that must NOT be copied into os.environ at import time. They are
+# read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
+# startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
+# Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
+_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+
+
 def _load_env_file(p: Path):
     """fabrikant.env: KEY=VALUE lines (os.environ wins).
 
     Explicitly UTF-8: loading runs on every `import fabrikant` — under
     `LC_ALL=C` (container, systemd) the default encoding would be ASCII and
     non-ASCII bytes in the file would crash the import.
+
+    Rotating token keys (:data:`_ROTATING_TOKEN_KEYS`) are skipped: they are resolved from the
+    token file on every use, so caching them here at startup would freeze a 1h installation
+    token and shadow the file that an external refresh keeps updating (Issue #312).
     """
     if os.environ.get(NO_ENV_FILE_VAR) or not p.is_file():
         return
@@ -82,7 +110,10 @@ def _load_env_file(p: Path):
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        k = k.strip()
+        if k in _ROTATING_TOKEN_KEYS:
+            continue
+        os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
 # Load before all env-dependent constants: e.g. FABRIKANT_DATA also takes effect from fabrikant.env.
@@ -125,9 +156,9 @@ def default_worktrees_dir(home: Path, env: Mapping[str, str]) -> Path:
     if state_home:
         base = Path(state_home).expanduser()
         if not base.is_absolute():  # XDG spec: absolute; relative → defensively anchored to $HOME
-            base = Path.home() / base
+            base = user_home() / base
     else:
-        base = Path.home() / XDG_STATE_DEFAULT
+        base = user_home() / XDG_STATE_DEFAULT
     return base / "fabrikant" / "worktrees" / install_id(home)
 
 
@@ -555,6 +586,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_SANDBOX_PIDS_LIMIT", _X, "Process limit per container", "`512`"),
     EnvVar(
         "FABRIKANT_SANDBOX_WORK_SIZE", _X, "Size of the working clone's tmpfs, counted against the memory limit", "`2g`"
+    ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_TMP_SIZE",
+        _X,
+        "Size of the container's /tmp volume (test runners write temp files there)",
+        "`1g`",
     ),
     EnvVar("FABRIKANT_SANDBOX_USER", _X, "`uid:gid` inside the container", "the host user; `10001:10001` as root"),
     EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),

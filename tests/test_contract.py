@@ -27,6 +27,8 @@ def test_list_covers_every_kind_of_name():
     assert "env/FABRIKANT_HOME" in names
     assert "variable/issue_title" in names
     assert "spec/step-type/shell" in names and names["spec/step-type/shell/cmd"].constraint
+    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')  # from values.schema.json
+    assert names["helm/fabrikant-steps/networkPolicy/blockedCidrs"] == Entry()  # a key of values.yaml: path only
 
 
 def test_render_and_load_round_trip(tmp_path):
@@ -45,6 +47,8 @@ BASE = {
     "spec/count": Entry(types=("integer",)),
     "spec/step-type/shell": Entry(),
     "spec/step-type/shell/cmd": Entry(required=True, constraint=True),
+    "helm/chart": Entry(types=("object",)),
+    "helm/chart/port": Entry(types=("number",)),
 }
 
 
@@ -70,6 +74,7 @@ def _changes(**edits) -> list[str]:
         {"spec__count": Entry(types=("number",))},  # number includes integer
         {"spec__step-type__shell__cmd": None},  # a rule dropped
         {"spec__step-type__new": Entry(), "spec__step-type__new__x": Entry(required=True, constraint=True)},
+        {"helm__chart__extra": Entry(types=("string",))},  # a new optional values key
     ],
 )
 def test_compatible_changes_pass(edits):
@@ -101,6 +106,8 @@ def test_compatible_changes_pass(edits):
             {"spec__step-type__shell__mode": Entry(constraint=True, values=('"a"',))},
             ["spec/step-type/shell/mode: new restriction"],
         ),
+        ({"helm__chart__port": None}, ["helm/chart/port: removed"]),
+        ({"helm__chart__port": Entry(types=("string",))}, ["helm/chart/port: no longer accepts type: number"]),
     ],
 )
 def test_breaking_changes_are_reported(edits, expected):
@@ -161,6 +168,29 @@ def test_breaking_change_needs_the_mark_in_the_title(tmp_path, monkeypatch, caps
     assert "env/FABRIKANT_GONE: removed" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("title", "code"), [("fix: drop a chart value", 1), ("fix!: drop a chart value", 0)])
+def test_removed_helm_value_needs_the_mark(tmp_path, monkeypatch, capsys, title, code):
+    current = contract.load(contract.CONTRACT)
+    old = tmp_path / "old.json"
+    old.write_text(contract.render({**current, "helm/fabrikant/gone": Entry(types=("string",))}))
+    monkeypatch.setenv("PR_TITLE", title)
+
+    assert contract.main(["--breaking", str(old)]) == code
+    assert "helm/fabrikant/gone: removed" in capsys.readouterr().out
+
+
+def test_new_optional_helm_value_passes(tmp_path, monkeypatch, capsys):
+    names = contract.load(contract.CONTRACT)
+    old = tmp_path / "old.json"
+    old.write_text(contract.render(names))
+    committed = tmp_path / "new.json"
+    committed.write_text(contract.render({**names, "helm/fabrikant/newValue": Entry(types=("string",))}))
+    monkeypatch.setattr(contract, "CONTRACT", committed)
+
+    assert contract.main(["--breaking", str(old)]) == 0
+    assert "No breaking changes" in capsys.readouterr().out
+
+
 def test_no_change_passes_whatever_the_title(capsys):
     assert contract.main(["--breaking", str(contract.CONTRACT), "--title", "x"]) == 0
     assert "No breaking changes" in capsys.readouterr().out
@@ -205,3 +235,81 @@ def test_missing_earlier_list_still_checks_the_plugin_api(monkeypatch, tmp_path,
 
     assert contract.main(["--breaking", str(tmp_path / "none.json"), "--api-against", "x", "--title", title]) == code
     assert "no earlier list" in capsys.readouterr().out
+
+
+def test_helm_schema_is_the_whole_contract_of_a_chart():
+    schema = {
+        "type": "object",
+        "required": ["image"],
+        "properties": {
+            "image": {"type": "object", "required": ["tag"], "properties": {"tag": {"type": "string"}}},
+            "mode": {"enum": ["local", "oidc"]},
+            "a/b": {"type": ["string", "null"]},
+        },
+    }
+
+    names = contract.helm_chart_entries("chart", {"unlisted": 1, "mode": "local"}, schema)
+
+    assert names == {
+        "helm/chart": Entry(types=("object",)),
+        "helm/chart/image": Entry(required=True, types=("object",)),
+        "helm/chart/image/tag": Entry(required=True, types=("string",)),
+        "helm/chart/mode": Entry(values=('"local"', '"oidc"')),
+        "helm/chart/a%2Fb": Entry(types=("null", "string")),
+    }  # a property the schema does not list (even if values.yaml has it) is not part of the contract
+
+
+def test_helm_chart_without_schema_lists_the_keys_of_values_yaml():
+    names = contract.helm_chart_entries("chart", {"a": {"b": 1, "c/d": [1]}, "e": "x"}, None)
+
+    assert names == {
+        "helm/chart": Entry(),
+        "helm/chart/a": Entry(),
+        "helm/chart/a/b": Entry(),
+        "helm/chart/a/c%2Fd": Entry(),
+        "helm/chart/e": Entry(),
+    }
+
+
+def test_helm_schema_changes_are_breaking():
+    def chart(**props):
+        return contract.helm_chart_entries("chart", {}, {"properties": props})
+
+    old = chart(a={"type": "string"}, b={"type": "number"}, c={})
+    new = contract.helm_chart_entries(
+        "chart", {}, {"required": ["c"], "properties": {"b": {"type": "string"}, "c": {}, "d": {}}}
+    )
+
+    assert contract.breaking_changes(old, new) == [
+        "helm/chart/a: removed",
+        "helm/chart/b: no longer accepts type: number",
+        "helm/chart/c: is now required",
+    ]  # the new optional "d" is not breaking
+
+
+def test_helm_entries_cover_the_shipped_charts():
+    names = contract._helm_entries()
+
+    assert names["helm/fabrikant/auth/mode"].values == ('"local"', '"oidc"')
+    assert "helm/fabrikant-steps/egressProxy/resources/requests/cpu" in names
+
+
+def test_a_renamed_helm_value_is_a_removal():
+    old = contract.helm_chart_entries("chart", {}, {"properties": {"mode": {"type": "string"}}})
+    new = contract.helm_chart_entries("chart", {}, {"properties": {"kind": {"type": "string"}}})
+
+    assert contract.breaking_changes(old, new) == ["helm/chart/mode: removed"]
+
+
+def test_helm_schema_reads_the_direct_type_boolean_properties_and_sorts_enum_keys():
+    schema = {
+        "properties": {"n": {"type": "number", "oneOf": [{"minimum": 0}]}, "t": True, "e": {"enum": [{"b": 1, "a": 2}]}}
+    }
+
+    names = contract.helm_chart_entries("chart", {}, schema)
+
+    assert names["helm/chart/n"].types == ("number",)
+    assert names["helm/chart/t"] == Entry()
+    assert names["helm/chart/e"].values == ('{"a": 2, "b": 1}',)
+    new = contract.helm_chart_entries("chart", {}, {"required": ["t"], "properties": {"t": True}})
+    assert contract.breaking_changes(names, {**names, **new}) == ["helm/chart/t: is now required"]

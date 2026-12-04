@@ -4,12 +4,12 @@
 Amendment 2026-11-22: scope clarified as the *local* profile; hardening and opt-in approvals added;
 hosted profile deferred to a future ADR.
 Amendment 2026-11-23: the transport is the official MCP Python SDK instead of hand-rolled JSON-RPC
-(reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in).
+(reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in); references fixed 2026-12-02.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
 
-Roadmap #132 ("Spec as a standard") wants fabrikant's runs, specs and approvals to be
+The roadmap item "Spec as a standard" wants fabrikant's runs, specs and approvals to be
 reachable from *any* MCP-capable agent (Claude Desktop, opencode, a coding agent, a
 custom orchestrator). Today those capabilities are only reachable through the HTTP
 API + web UI (ADR 0030) or the `fabrikant` CLI. An external agent would have to speak
@@ -103,7 +103,7 @@ thin adapter. Actions are audited with actor `mcp`.
 | `list_projects` | `specs.load_projects` | specs |
 | `get_spec` | `load_projects` + `spec_hash` | specs |
 | `get_raw_spec` | `specs.load_spec_raw` + `spec_hash` | specs |
-| `validate_spec` | `specschema.validate_spec` (the #131 JSON schema, on the *expanded* spec) | specs |
+| `validate_spec` | `specschema.validate_spec` (the spec JSON schema, on the *expanded* spec) | specs |
 | `list_runs` | `runs.list_runs` (+ status/limit filter) | runs |
 | `get_run` | `runs.get_run` | runs |
 | `get_run_log` | `runs.get_run_log` (+ `lines` tail) | runs |

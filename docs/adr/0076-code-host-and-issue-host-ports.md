@@ -1,6 +1,6 @@
 # ADR 0076: Code host and issue host are two ports; features work on GitHub and GitLab or declare the gap
 
-**Status:** Accepted (2026-12-02)
+**Status:** Accepted (2026-12-02); stage 1 results recorded 2026-12-04 (custom refs work; description edits leave an authored system note; gate open in #325)
 **Affects:** ADR 0062 (hosting provider), ADR 0063 (provider registry), ADR 0037 (relay tasks), ADR 0010 (dual
 identity), ADR 0059 (escalation), ADR 0069 (plugin contract). None of them is edited here; see "Follow-up
 amendments".
@@ -147,6 +147,18 @@ grows with each promise.
 4. Relay on the ports, GitHub behaviour unchanged.
 5. Relay on GitLab, only if stage 1 shows that the authorization gate can be proven.
 
+### Stage 1 results (2026-12-04)
+
+Checked in the GitLab CE integration job (#227, `tests/test_gitlab_integration.py`, the pinned image of
+`scripts/gitlab-test-server.sh`):
+
+- **Custom refs:** a push to `refs/fabrikant/relay/<N>/audit-<k>` is accepted, and `git ls-remote` serves it back.
+  The REST API reads only branches and tags, so tools check such refs over git. Relay's `git-ref` archive works.
+- **Description edits:** an edit by a second user (Developer) creates exactly one system note
+  `changed the description` that names that user and a time. The note carries no text or version of the body.
+  Whether that proves the *current* body comes from an `allowed` login is open (#325); until it is decided, stage 5
+  does not start.
+
 ## Alternatives (rejected)
 
 - **Keep one `Provider` port and add the missing operations.** It cannot express issues and code on different
@@ -180,3 +192,4 @@ no change.
 2. Whether self-hosted GitLab with a private CA must be supported (today: `https://<host>`; the API URL can be
    overridden with `gitlab_base_url`, including plain http).
 3. Which GitLab versions are tested and therefore guaranteed.
+4. Whether description-edit notes are enough for the relay authorization gate on GitLab (#325).

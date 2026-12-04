@@ -34,6 +34,71 @@ def test_notify_no_matching_event() -> None:
     assert notify._notify(spec, _record(status="pass")) == []
 
 
+def test_notify_trigger_degraded_is_its_own_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR 0077: the outage alert is the dedicated `trigger_degraded` event — no
+    synthetic run record (no fake run id), the repo and status ride in the payload,
+    and `run_failed`-only subscribers receive nothing."""
+    calls: list[dict] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: calls.append(payload) or (200, "ok"))
+    record = {
+        "id": "",
+        "project": "p",
+        "loop": "l",
+        "status": "fail",
+        "trigger": "on_issue",
+        "failure_kind": "environment",
+        "error": "on_issue poll of o/r failed: HTTP 401 — credentials rejected",
+        "repo": "o/r",
+        "http_status": 401,
+        "event": "trigger_degraded",
+    }
+    sent = notify._notify({"notify": {"webhooks": [{"name": "wh", "url": "https://x"}]}}, record)
+    assert sent and sent[0].ok
+    payload = calls[0]
+    assert payload["event"] == "trigger_degraded"
+    assert payload["lauf"] == "" and payload["repo"] == "o/r" and payload["http_status"] == 401
+    # a subscriber that only wants run alerts does not see outages
+    calls.clear()
+    assert (
+        notify._notify({"notify": {"events": ["run_failed"], "webhooks": [{"name": "wh", "url": "https://x"}]}}, record)
+        == []
+    )
+    assert calls == []
+    # explicitly unsubscribed: no fire either
+    assert (
+        notify._notify(
+            {"notify": {"events": ["run_failed", "run_exhausted"], "webhooks": [{"name": "wh", "url": "https://x"}]}},
+            record,
+        )
+        == []
+    )
+
+
+def test_notify_trigger_degraded_opens_github_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = {
+        "id": "",
+        "project": "p",
+        "loop": "l",
+        "status": "fail",
+        "trigger": "on_pr",
+        "repo": "o/r",
+        "http_status": 403,
+        "event": "trigger_degraded",
+        "error": "credentials rejected",
+    }
+    opened: list[str] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: (200, "ok"))
+    monkeypatch.setattr(
+        notify,
+        "_alert_issue",
+        lambda provider, repo, labels, rec, tail: (
+            opened.append(rec["trigger"]) or ChannelResult("github-issue:201", ok=True)
+        ),
+    )
+    notify._notify({"github": "o/r", "notify": {"github_issue": True}}, record)
+    assert opened == ["on_pr"]
+
+
 def test_notify_slack_and_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
 

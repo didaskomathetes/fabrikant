@@ -164,7 +164,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "secrets": {"emptyDir": {"medium": "Memory", "sizeLimit": str(SECRETS_VOLUME_BYTES)}},
         "work": {"emptyDir": {"sizeLimit": quantity(req.work_size or sandbox.DEFAULT_WORK_SIZE)}},
         "home": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
-        "tmp": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
+        "tmp": {"emptyDir": {"sizeLimit": quantity(req.tmp_size or sandbox.DEFAULT_TMP_SIZE)}},
         **{vol: {"emptyDir": {"sizeLimit": SMALL_VOLUME}} for vol in helpers},
     }
     mounts = {

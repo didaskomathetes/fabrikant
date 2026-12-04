@@ -43,12 +43,15 @@ def test_from_env_defaults_and_overrides(monkeypatch):
         sandbox.PIDS_LIMIT_VAR,
         sandbox.NETWORK_VAR,
         sandbox.PROXY_URL_VAR,
+        sandbox.WORK_SIZE_VAR,
+        sandbox.TMP_SIZE_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
     cfg = sandbox.SandboxConfig.from_env()
     assert cfg.image == sandbox.DEFAULT_IMAGE
     assert cfg.memory == "4g" and cfg.cpus == "2" and cfg.pids_limit == 512
     assert cfg.network == "fabrikant-sandbox"
+    assert cfg.work_size == sandbox.DEFAULT_WORK_SIZE and cfg.tmp_size == sandbox.DEFAULT_TMP_SIZE
     assert cfg.proxy_url == egress.agent_proxy_url()  # Default: der von `fabrikant egress start` gestartete Proxy
 
     env = {
@@ -58,11 +61,13 @@ def test_from_env_defaults_and_overrides(monkeypatch):
         sandbox.USER_VAR: "1000:1000",
         sandbox.PIDS_LIMIT_VAR: "128",
         sandbox.PROXY_URL_VAR: "http://fabrikant-egress-proxy:8888",
+        sandbox.TMP_SIZE_VAR: "2g",
     }
     cfg = sandbox.SandboxConfig.from_env(env)
     assert cfg.image == "my/img:1" and cfg.memory == "8g" and cfg.cpus == "4"
     assert cfg.user == "1000:1000" and cfg.pids_limit == 128
     assert cfg.proxy_url == "http://fabrikant-egress-proxy:8888"
+    assert cfg.tmp_size == "2g"
 
 
 def test_from_env_invalid_pids_limit_raises_cleanly(monkeypatch):
@@ -88,8 +93,8 @@ def test_shell_tmp_exec_does_not_change_agent_default():
     cfg = sandbox.SandboxConfig()
     agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
     shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {}, sandbox.ShellOptions())
-    assert "/tmp:size=256m" in agent_cmd
-    assert "/tmp:rw,exec,mode=1777,size=256m" in shell_cmd
+    assert "/tmp:size=1g" in agent_cmd
+    assert "/tmp:rw,exec,mode=1777,size=1g" in shell_cmd
 
 
 def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
@@ -130,7 +135,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     # Arbeitsklon im tmpfs (exec für Build-Tools, Größe begrenzt), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
-        "/tmp:size=256m",  # agent sandbox retains its original options
+        "/tmp:size=1g",  # /tmp sized by `tmp_size` (test runners write temp files here)
         "/home/agent:rw,mode=1777,size=256m",
         "/work:rw,exec,mode=1777,size=2g",
     ]
@@ -522,8 +527,28 @@ def test_symlinked_result_bundle_is_rejected(repo, tmp_path):
     secret = tmp_path / "host-secret"
     secret.write_text("geheim")
     ex.result_bundle.symlink_to(secret)
-    assert "keine reguläre Datei" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "keine reguläre Datei" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
+
+
+def test_descend_rejection_is_retryable(repo):
+    """The 'does not descend' rejection (history rewrite, e.g. an amend of the base
+    commit) is retryable: the worktree state survives untouched, so a fresh session
+    can redo the work (issue #296)."""
+    head = _state(repo)[0]
+    ex = sandbox.prepare_exchange("sid-descend", str(repo))
+    # simulate a container result that is not a descendant of the base commit:
+    # amend the base commit with a tree change (the classic agent history-rewrite) —
+    # the amended commit is a new root, not a descendant of the temporary base
+    (repo / "a.txt").write_text("rewritten\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "--amend", "--no-edit")
+    _sh(repo, "git", "bundle", "create", str(ex.result_bundle), "HEAD")
+    _sh(repo, "git", "reset", "-q", "--hard", head.strip())  # host worktree state back
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    sandbox.discard_exchange(ex, str(repo))
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
@@ -585,7 +610,7 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
         raise PermissionError("nope")
 
     monkeypatch.setattr(sandbox, "apply_result", boom)
-    assert "nope" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "nope" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
 
 
@@ -731,7 +756,9 @@ def test_run_shell_timeout_stops_container_and_discards_exchange(repo, tmp_path,
 
 def test_run_shell_rejected_result_raises_sandbox_error(repo, tmp_path, monkeypatch):
     _local_container(monkeypatch, tmp_path)
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, top, stop=None: "result rejected: test")
+    monkeypatch.setattr(
+        sandbox, "finish_exchange", lambda ex, top, stop=None: sandbox.SandboxError("result rejected: test")
+    )
     with pytest.raises(sandbox.SandboxError, match="result rejected"):
         sandbox.run_shell("shell-t5", "true", str(repo), {}, timeout=60)
 

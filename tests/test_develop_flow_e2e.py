@@ -121,7 +121,7 @@ def _patch_externals(monkeypatch, verdicts, files):
         v = verdicts[min(review_n - 1, len(verdicts) - 1)]
         return {"ok": True, "output": v, "usage": {"total_tokens": 1}}
 
-    def _git(ctx, base, *args, check=True):
+    def _git(ctx, base, *args):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             return "M docs/adr/0010-dual-identity.md"

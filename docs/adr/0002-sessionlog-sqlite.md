@@ -2,9 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-17)
+**Status:** Accepted (2026-10-17); references fixed 2026-12-02
 **Partially superseded by:** ADR 0034 (2026-10-21) — run JSON is no longer the source of truth and the session log no longer a projection; both are absorbed into the relational run store. The event schema remains the foundation.
-**Issue:** #14
 
 ## Context
 

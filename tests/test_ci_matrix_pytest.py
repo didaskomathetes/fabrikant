@@ -52,6 +52,16 @@ def test_from_workflow_reads_entries_and_local_env(matrix):
     assert matrix.env == {"PYTHONPATH": ".:.."}  # GitHub-Expressions sind lokal nicht auflösbar
 
 
+def test_from_workflow_takes_env_of_the_step_that_runs_pytest(mod):
+    """A step that only installs a pytest plugin must not shadow the test step's env (PYTHONPATH)."""
+    steps = [
+        {"name": "Install coverage tooling", "run": "uv pip install --python .venv pytest-cov==7.1.0"},
+        {"name": "Run pytest", "env": {"PYTHONPATH": ".:.."}, "run": ".venv/bin/python -m pytest -q -v\n--cov=."},
+    ]
+    job = {**WORKFLOW["jobs"]["python-test"], "steps": steps}
+    assert mod.TestMatrix.from_workflow({"jobs": {"python-test": job}}, "python-test").env == {"PYTHONPATH": ".:.."}
+
+
 @pytest.mark.parametrize(
     ("workflow", "message"),
     [({"jobs": {}}, "fehlt"), ({"jobs": {"python-test": {"steps": []}}}, "keine matrix")],
