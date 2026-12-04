@@ -19,6 +19,10 @@ Usage: Copilot accounts in premium requests, not tokens. The `result` event
 carries `usage.premiumRequests`; the adapter reports it as `premium_requests` in the
 poll result (step summary + `cost` event in the session log). Tokens and USD costs
 are not provided by the CLI — they stay 0 (documented gap, no pricing table).
+
+Tool calls (trace): each `tool.execution_start` (`toolCallId`, `toolName`, `arguments`,
+`timestamp`) is paired with its `tool.execution_complete` (`success`, `result.content`,
+`shellExecution.exitCode`) — :func:`parse_tool_calls`.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from ..agentenv import COPILOT_AUTH_VARS, passthrough
 from ..billing import Billing
 from ..i18n import t as _t
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, csv_arg
+from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
 
 # JSONL event types of the Copilot CLI schema (read defensively — the schema is
 # not fully documented; new/older variants are ignored).
@@ -42,6 +46,69 @@ _EVENT_ASSISTANT_DELTA = "assistant.message_delta"
 _EVENT_MESSAGE = "message"
 _EVENT_ASSISTANT = "assistant"
 _EVENT_SESSION_ERROR = "session.error"
+_EVENT_TOOL_START = "tool.execution_start"
+_EVENT_TOOL_COMPLETE = "tool.execution_complete"
+# Trace status of a finished call, like the other backends' (`completed`/`failed`).
+_STATUS_COMPLETED = "completed"
+_STATUS_FAILED = "failed"
+# Key for a tool's free-text (non-object) arguments, e.g. `apply_patch`'s patch.
+_RAW_ARGS_KEY = "input"
+
+
+def _jsonl_events(out: str):
+    """JSON objects of a JSONL stream; non-JSON lines and non-objects are skipped."""
+    for ln in out.splitlines():
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            yield d
+
+
+def _tool_input(args: object) -> dict:
+    """Tool arguments for the trace: an object's values capped, free text under ``input``."""
+    if isinstance(args, dict):
+        return {str(k): cap_tool_arg(v) for k, v in args.items()}
+    if isinstance(args, str) and args:
+        return {_RAW_ARGS_KEY: cap_tool_arg(args)}
+    return {}
+
+
+def _complete_call(call: dict, data: dict) -> None:
+    """Add the outcome of `tool.execution_complete` to a started call."""
+    if isinstance(data.get("success"), bool):
+        call["status"] = _STATUS_COMPLETED if data["success"] else _STATUS_FAILED
+    result = data.get("result")
+    content = result.get("content") if isinstance(result, dict) else None
+    if isinstance(content, str):
+        call["output_chars"] = len(content)
+    shell = data.get("shellExecution")
+    exit_code = shell.get("exitCode") if isinstance(shell, dict) else None
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        call["exit_code"] = exit_code
+
+
+def parse_tool_calls(out: str) -> list[dict]:
+    """JSONL stdout → trace tool calls ``{tool, input, status?, output_chars?, exit_code?, ts?}`` in start order.
+
+    Same shape as the other backends: arguments capped (:func:`cap_tool_arg`), the result
+    only as its size. A call without a completion event (session cut off) keeps no status."""
+    calls: dict[str, dict] = {}
+    for ev in _jsonl_events(out):
+        raw = ev.get("data")
+        data = raw if isinstance(raw, dict) else {}
+        call_id = str(data.get("toolCallId") or "")
+        if not call_id:
+            continue
+        if ev.get("type") == _EVENT_TOOL_START and data.get("toolName"):
+            call: dict = {"tool": str(data["toolName"]), "input": _tool_input(data.get("arguments"))}
+            if isinstance(ev.get("timestamp"), str):
+                call["ts"] = ev["timestamp"]
+            calls[call_id] = call
+        elif ev.get("type") == _EVENT_TOOL_COMPLETE and call_id in calls:
+            _complete_call(calls[call_id], data)
+    return list(calls.values())
 
 
 class CopilotBackend(OneShotCliBackend):
@@ -86,7 +153,13 @@ class CopilotBackend(OneShotCliBackend):
         return {"COPILOT_AUTO_UPDATE": "false", **passthrough(COPILOT_AUTH_VARS)}
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        base = {"tokens": TokenCounts().as_poll(), "cost": 0.0, "tools": []}
+        calls = parse_tool_calls(out)
+        base = {
+            "tokens": TokenCounts().as_poll(),
+            "cost": 0.0,
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
         premium = self._premium_requests(out)
         if premium is not None:
             base["premium_requests"] = premium
@@ -122,12 +195,8 @@ class CopilotBackend(OneShotCliBackend):
     def _premium_requests(out: str) -> int | None:
         """``usage.premiumRequests`` of the last ``result`` event; None if not present."""
         found = None
-        for ln in out.splitlines():
-            try:
-                d = json.loads(ln)
-            except ValueError:
-                continue
-            usage = d.get("usage") if isinstance(d, dict) and d.get("type") == _EVENT_RESULT else None
+        for d in _jsonl_events(out):
+            usage = d.get("usage") if d.get("type") == _EVENT_RESULT else None
             n = usage.get("premiumRequests") if isinstance(usage, dict) else None
             if isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 0:
                 found = int(n)
