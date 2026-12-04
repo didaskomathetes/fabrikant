@@ -216,39 +216,47 @@ def repo_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _github_token_url(remote: str, token: str) -> str | None:
-    """`remote` with `token` as credentials, or None unless it is an https URL of github.com.
-
-    Compares the parsed host, not the URL text."""
-    url = urllib.parse.urlsplit(remote)
-    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
-        return None
-    return url._replace(netloc=f"x-access-token:{token}@{config.GITHUB_HOST}").geturl()
+# Timeout of one git network command (fetch, push) on the host.
+GIT_NET_TIMEOUT_S = 300
 
 
-def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is on github.com,
-    retry with the token in the URL.
-    Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
-    refs/remotes/origin/<ref> stays stale."""
-    from .gitauth import origin_url, remote_env  # gitauth → hosting → gitops
+def _git_remote(repo_root: Path, *args: str) -> None:
+    """``git <args>`` against origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is an
+    https URL on github.com, retry once with the developer token as an HTTP Basic header.
 
-    refspec = [tracking_refspec(ref)] if ref else []
-    env = hardened_git_env(remote_env(repo_root))  # a host's own git authentication (GitLab)
-    p = netretry.run_git(["git", "-C", str(repo_root), "fetch", "origin", *refspec], timeout=300, env=env)
+    The retry runs the same command against ``origin``, so the remote-tracking refs are updated and
+    ``--force-with-lease`` checks against them as for the plain command (a URL in place of ``origin`` would
+    update neither, and git rejects a lease against it as stale). The token is neither in the URL nor in
+    argv. Raises :class:`~fabrikant.failures.GitError` with redacted output if no attempt succeeds."""
+    from .gitauth import github_token_env, origin_url, remote_env  # gitauth → hosting → gitops
+
+    cmd = ["git", "-C", str(repo_root), *args]
+    verb = args[0]
+    push = verb == "push"  # a push goes to origin's push URL, which may differ from its fetch URL
+    p = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(remote_env(repo_root, push=push)))
     if p.returncode == 0:
         return
     token = _gh_token_safe()
-    if token:
-        auth_url = _github_token_url(origin_url(repo_root), token)
-        if auth_url:
-            p2 = netretry.run_git(
-                ["git", "-C", str(repo_root), "fetch", auth_url, *refspec], timeout=300, env=hardened_git_env()
-            )
-            if p2.returncode == 0:
-                return
-            raise GitError(f"git fetch (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
-    raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+    token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
+    if token_env is None:
+        raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+    p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
+    if p2.returncode != 0:
+        raise GitError(f"git {verb} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+
+
+def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
+    """fetch origin, authenticated with the GitHub token fallback of :func:`_git_remote`.
+
+    Explicit refspec for ``ref`` — otherwise the fetch lands only in FETCH_HEAD and
+    refs/remotes/origin/<ref> stays stale."""
+    _git_remote(repo_root, "fetch", "origin", *([tracking_refspec(ref)] if ref else []))
+
+
+def _git_push(repo_root: Path, branch: str, *, force: bool = False) -> None:
+    """push ``branch`` to origin (``--force-with-lease`` with ``force``), authenticated with the GitHub token
+    fallback of :func:`_git_remote`."""
+    _git_remote(repo_root, "push", *(["--force-with-lease"] if force else []), "origin", branch)
 
 
 def worktree_roots() -> list[Path]:
