@@ -185,6 +185,24 @@ def test_git_push_force_uses_lease(tmp_path, monkeypatch):
     assert calls[0][4] == "--force-with-lease"
 
 
+def test_git_push_force_token_retry_keeps_lease(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    cmds: list[list[str]] = []
+
+    def failing_push(cmd, **_kwargs):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_push)
+    with pytest.raises(RuntimeError, match="git push"):
+        gitops._git_push(repo, "feat", force=True)
+    # both the plain push and the token-in-URL retry carry --force-with-lease
+    assert len(cmds) == 2 and all("--force-with-lease" in c for c in cmds)
+
+
 # ---------------------------------------------------------------- ensure_worktree
 def test_ensure_worktree_no_repo(tmp_path, monkeypatch):
     from fabrikant import config
