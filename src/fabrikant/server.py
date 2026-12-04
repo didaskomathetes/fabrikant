@@ -28,6 +28,7 @@ from . import (
     config,
     connections,
     costs,
+    inbox,
     kpis,
     metrics,
     oidc,
@@ -89,6 +90,7 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 PROPOSALS_PATH = "/api/spec-proposals"
+APPROVALS_PATH = "/api/approvals"
 UI_ACTOR_PREFIX = "ui:"  # audit actor of decisions taken in the web UI: ``ui:<user>``
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
@@ -255,6 +257,17 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return {"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]}
 
         self._proposals_response(payload)
+
+    def _get_approvals(self) -> None:
+        """GET /api/approvals[?project=&kind=]: the approvals inbox (every pending decision)."""
+        raw_kind = self._query_param("kind") or ""
+        try:
+            kind = inbox.InboxKind(raw_kind) if raw_kind else None
+        except ValueError:
+            self._json({"error": t("api.unknown_inbox_kind", kind=raw_kind)}, 400)
+            return
+        items = inbox.pending_items(self._query_param("project") or None, kind)
+        self._json({"items": [i.to_dict() for i in items], "count": len(items)})
 
     def _get_proposal(self, proposal_id: str) -> None:
         """GET /api/spec-proposals/<id>: one proposal with its diff."""
@@ -1497,6 +1510,15 @@ ROUTES: tuple[Route, ...] = (
         query="project=",
     ),
     # Schedule, approvals, retry chains
+    Route(
+        "GET",
+        APPROVALS_PATH,
+        _H._get_approvals,
+        "Approvals inbox: every pending decision across projects, longest-waiting first. Each item has a "
+        "`kind` (`run_gate`, `push_gate`, `spec_proposal`) and an optional `project`; no push diff (the run "
+        "carries it)",
+        query="project=&kind=",
+    ),
     Route(
         "GET",
         "/api/schedule",

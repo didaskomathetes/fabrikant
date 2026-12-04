@@ -22,6 +22,12 @@ run (e.g. after an approval gate); `false` if the run is already running or fini
 `resumed` defensively (`if (r && r.resumed)`) — older clients without the field stay compatible (additive API
 change).
 
+Every pending decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the
+count over all projects; `#/approvals`, filterable by project and kind, deep links `#/approvals/<kind>/<id>`): runs
+waiting at an approval gate (`run_gate`), protected-path pushes (`push_gate`, with the diff full width) and spec
+proposals (`spec_proposal`). The badges on a project row open it filtered by that project. The list comes from
+`GET /api/approvals` (every item has a `kind` and an optional `project`); approve/reject use the endpoints above.
+
 ## Failure classes (ADR 0035)
 
 Failed runs (`fail`/`error`) and steps carry `failure_kind`; the UI shows it as a badge (loop list, history, run

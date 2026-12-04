@@ -177,6 +177,7 @@ MESSAGES: dict[str, str] = {
     "api.project_loop_required": "project + loop required",
     "api.message_required": "message required",
     "api.req_id_required": "req_id required",
+    "api.unknown_inbox_kind": "unknown kind {kind!r}",
     "api.project_run_required": "project + run_id required",
     "api.provider_required": "provider required",
     "api.no_repo": "project has no repo (no branch switch)",

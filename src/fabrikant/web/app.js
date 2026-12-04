@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openApprovals: null, openProposals: null, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
 // Last loaded run record of the open panel — basis for the log toggle
 // (formatted view ↔ raw log) and for the refresh after approve/reject.
 let runPanelRec = null;
@@ -87,6 +87,9 @@ function i18nApply() {
     renderDetail(state.selected);
   }
   if (state.online !== undefined) setHealth(state.online);
+  renderInboxCount();
+  if (inbox.route && inbox.route.id) renderInboxDetail();
+  else if (inbox.route) renderInbox();
   if (runPanelRec) {
     // Re-label status badge + actions; log/transcript tab (live stream,
     // content) stays untouched — only the overview gets re-rendered.
@@ -160,8 +163,12 @@ async function initSession() {
   } catch (e) {
     /* server offline — the health indicator shows that */
   }
-  if (sessionReady()) refresh();
-  else showLogin();
+  if (sessionReady()) {
+    refresh();
+    applyRoute(); // also after a login: a deep link opened before it is loaded now
+  } else {
+    showLogin();
+  }
 }
 
 async function doLogin(ev) {
@@ -206,10 +213,7 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project": selectProject(d.name); break;
-    case "toggle-approvals": toggleApprovals(d.name); break;
-    case "open-run": openRun(d.run); break;
-    case "toggle-proposals": toggleProposals(d.name); break;
-    case "open-proposal": openProposal(d.id); break;
+    case "nav": break; // a link (badge → approvals inbox): the browser follows it
     case "toggle-shelved": toggleShelved(d.name); break;
     case "shelved-retry":
     case "shelved-dismiss":
@@ -348,6 +352,7 @@ async function refresh(opts = {}) {
   }
   setHealth(true);
   renderProjects();
+  refreshInbox();
   // Re-render the detail view only if no loop spec is open and no graph is open
   // — otherwise
   // the auto-refresh (5 s) would discard the open spec. The
@@ -371,8 +376,6 @@ function renderProjects() {
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
-      ${approvalList(p)}
-      ${proposalList(p)}
       ${shelvedList(p)}
     </div>`;
   }).join("");
@@ -392,63 +395,28 @@ function loopSummary(p) {
   }).join("") + `</div>`;
 }
 
-// Open approval requests (needs_approval): badge with count in the project view.
-// Click (stopPropagation: the project is NOT selected) expands the list.
+// Open decisions in the project view: badges with counts. They are secondary entries into the
+// approvals inbox (top-level page, see below), filtered by the project — the inbox replaced the
+// per-project lists and the spec-proposal modal.
+function inboxBadge(p, n, cls, title, icon, kind) {
+  if (!n) return "";
+  return `<a class="apprbadge ${cls}" href="${esc(inboxHash({ project: p.name, kind }))}" data-act="nav"
+      title="${esc(title)}">${icon} ${n}</a>`;
+}
+
 function approvalBadge(p) {
   const n = (p.pending_approvals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge" title="${esc(t("approvals.badgeTitle", { n }))}"
-      data-act="toggle-approvals" data-name="${esc(p.name)}">⏸ ${n}</span>`;
+  return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
 }
-
-// Expanded list of open approvals (newest first). Clicking an
-// entry opens the run-log modal — the approval context (what/why) is
-// rendered there as usual (formatRun → formatApproval).
-function approvalList(p) {
-  const appr = p.pending_approvals || [];
-  if (!appr.length || state.openApprovals !== p.name) return "";
-  return `<div class="applist">` + appr.map((a) => {
-    const ap = a.approval || {};
-    const what = [ap.condition, ap.why || ap.pr_title || ap.what || ap.reason].filter(Boolean).join(" · ");
-    return `<div class="apprline" title="${esc(t("approvals.openRun"))}" data-act="open-run" data-run="${esc(a.id)}">
-      <span class="apprloop">${esc(a.loop)}</span>
-      <span class="apprtime">${esc(fmtDateTime(a.started))}</span>
-      <span class="apprwhat">${esc(what)}</span>
-    </div>`;
-  }).join("") + `</div>`;
-}
-
-function toggleApprovals(name) {
-  state.openApprovals = state.openApprovals === name ? null : name;
-  renderProjects();
-}
-
-// Spec change proposals (ADR 0066): badge with count, expandable list, diff modal
-// with apply/reject. The server computes the diff (GET /api/spec-proposals/<id>).
-const PROPOSALS_API = "/api/spec-proposals";
-const proposalUi = { diff: null, error: "" };
 
 function proposalBadge(p) {
   const n = (p.pending_proposals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge propbadge" title="${esc(t("proposals.badgeTitle", { n }))}"
-      data-act="toggle-proposals" data-name="${esc(p.name)}">✎ ${n}</span>`;
+  return inboxBadge(p, n, "propbadge", t("proposals.badgeTitle", { n }), "✎", INBOX_PROPOSAL);
 }
 
-function proposalList(p) {
-  const list = p.pending_proposals || [];
-  if (!list.length || state.openProposals !== p.name) return "";
-  return `<div class="applist">` + list.map((pr) => `<div class="apprline" data-act="open-proposal" data-id="${esc(pr.id)}">
-      <span class="apprloop">${esc(pr.proposed_by)}</span>
-      <span class="apprtime">${esc(fmtDateTime(pr.created))}</span>
-      <span class="apprwhat">${esc(pr.changes.join(", "))}</span>
-    </div>`).join("") + `</div>`;
-}
-
-function toggleProposals(name) {
-  state.openProposals = state.openProposals === name ? null : name;
-  renderProjects();
-}
+// Spec change proposals (ADR 0066): diff with apply/reject, shown on the inbox detail page.
+// The server computes the diff (GET /api/spec-proposals/<id>).
+const PROPOSALS_API = "/api/spec-proposals";
 
 // Line diff (unified) in red/green; `@@` headers dimmed.
 function diffHtml(lines) {
@@ -464,8 +432,9 @@ function loopChangeHtml(c) {
   return `<details class="proploop"><summary><span class="propkind ${esc(c.kind)}">${esc(t(`proposals.kind.${c.kind}`))}</span> ${esc(c.name)}</summary>${body}</details>`;
 }
 
-function proposalHtml(d) {
-  const canDecide = d.status === "pending" && !d.error && auth.role !== "viewer";
+// One proposal with its diff; `error` = the last failed decision.
+function proposalHtml(d, error = "") {
+  const canDecide = d.status === "pending" && !d.error && canDecideApprovals();
   const n = d.counts || {};
   const fields = d.fields.map((f) => `<div class="propfield"><b>${esc(f.name)}</b> ${esc(f.before || "–")} → ${esc(f.after || "–")}</div>`).join("");
   return `<div class="propmeta">${esc(d.project)} · ${esc(t("proposals.by", { who: d.proposed_by }))} · ${esc(fmtDateTime(d.created))}
@@ -474,51 +443,268 @@ function proposalHtml(d) {
     ${d.error ? `<div class="proposal-warn">${esc(d.error)}</div>` : ""}
     ${d.status === "pending" && !d.error ? `<div class="propsummary">${esc(t("proposals.summary", { added: n.added, changed: n.changed, removed: n.removed }))}</div>` : ""}
     ${fields}${d.loops.map(loopChangeHtml).join("")}
-    <div class="proposal-err">${esc(proposalUi.error)}</div>
+    <div class="proposal-err">${esc(error)}</div>
     ${canDecide ? `<div class="propactions">
       <button class="run" data-act="prop-apply"${d.stale ? " disabled" : ""}>${esc(t("proposals.apply"))}</button>
       <button class="ghost" data-act="prop-reject">${esc(t("proposals.reject"))}</button></div>` : ""}`;
 }
 
-function renderProposal() {
-  $("#proposalbody").innerHTML = proposalUi.diff ? proposalHtml(proposalUi.diff) : `<div class="proposal-err">${esc(proposalUi.error)}</div>`;
+// ---- Approvals inbox (ADR proposal 0078): every pending decision of the instance on one page ----
+// A top-level view next to the project view (header nav "Approvals (n)"). Hash routes:
+// #/approvals[?project=&kind=] = list, #/approvals/<kind>/<id>[?project=] = detail; anything else =
+// the project view. The server list (GET /api/approvals) is compact: the detail loads the run
+// (with the push diff) or the proposal diff through the existing endpoints.
+const INBOX_API = "/api/approvals";
+const INBOX_ROUTE = "#/approvals";
+const INBOX_PROPOSAL = "spec_proposal";
+const INBOX_KINDS = ["run_gate", "push_gate", INBOX_PROPOSAL];
+const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
+const RUN_PENDING = "needs_approval";
+const MS_MIN = 60e3;
+const MS_HOUR = 60 * MS_MIN;
+const AGE_HOURS_MAX = 48; // up to 48 h the age reads in hours, then in days
+const tsOf = (iso) => Date.parse(iso) || 0;
+const byAge = (a, b) => tsOf(a.created) - tsOf(b.created);
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const INBOX_SORTS = {
+  oldest: byAge,
+  newest: (a, b) => byAge(b, a),
+  project: (a, b) => byText(a.project || "", b.project || "") || byAge(a, b),
+  kind: (a, b) => INBOX_KINDS.indexOf(a.kind) - INBOX_KINDS.indexOf(b.kind) || byAge(a, b),
+};
+// items: null = not loaded yet. decided: "kind:id" decided here — hidden until the server
+// stops listing them (a resumed run leaves needs_approval only shortly after the POST).
+const inbox = {
+  items: null, error: "", sort: "oldest", route: null, listHash: INBOX_ROUTE,
+  detail: null, detailError: "", actionError: "", detailSeq: 0, decided: new Set(),
+};
+
+// Viewers see decisions but cannot take them (the server enforces it too).
+const canDecideApprovals = () => auth.role !== "viewer";
+const inboxKey = (kind, id) => `${kind}:${id}`;
+const inboxKindLabel = (kind) => tOr(`inbox.kind.${kind}`, kind);
+
+function inboxHash({ project = "", kind = "", id = "" } = {}) {
+  const qs = new URLSearchParams();
+  if (project) qs.set("project", project);
+  if (kind && !id) qs.set("kind", kind);
+  const path = id ? `${INBOX_ROUTE}/${encodeURIComponent(kind)}/${encodeURIComponent(id)}` : INBOX_ROUTE;
+  const q = qs.toString();
+  return q ? `${path}?${q}` : path;
 }
 
-async function openProposal(id) {
-  Object.assign(proposalUi, { diff: null, error: "" });
-  $("#proposalbackdrop").classList.remove("hidden");
-  $("#proposalpanel").classList.remove("hidden");
+// Inbox route of `hash` ({kind, id, project}; id "" = the list) or null (project view).
+function parseRoute(hash) {
+  const [path, query = ""] = hash.split("?");
+  if (path !== INBOX_ROUTE && !path.startsWith(`${INBOX_ROUTE}/`)) return null;
+  const qs = new URLSearchParams(query);
+  const project = qs.get("project") || "";
+  let parts;
   try {
-    proposalUi.diff = await api(`${PROPOSALS_API}/${encodeURIComponent(id)}`);
-  } catch (e) {
-    proposalUi.error = e.detail || e.message;
+    parts = path.slice(INBOX_ROUTE.length + 1).split("/").map(decodeURIComponent);
+  } catch {
+    parts = []; // malformed escape → the list
   }
-  renderProposal();
+  const [kind = "", id = ""] = parts;
+  return id ? { kind, id, project } : { kind: qs.get("kind") || "", id: "", project };
 }
 
-function closeProposal() {
-  $("#proposalbackdrop").classList.add("hidden");
-  $("#proposalpanel").classList.add("hidden");
+// "12 min" / "5 h" / "3 d" since `iso`.
+function fmtAge(iso) {
+  const ms = Date.now() - tsOf(iso);
+  if (!tsOf(iso) || ms < 0) return "";
+  if (ms < MS_HOUR) return t("inbox.age.min", { n: Math.floor(ms / MS_MIN) });
+  const h = Math.floor(ms / MS_HOUR);
+  return h < AGE_HOURS_MAX ? t("inbox.age.hours", { n: h }) : t("inbox.age.days", { n: Math.floor(h / 24) });
 }
 
-async function decideProposal(action) {
-  const d = proposalUi.diff;
-  if (!d || !confirm(t(`proposals.confirm.${action}`, { project: d.project }))) return;
+function applyRoute() {
+  const r = parseRoute(location.hash);
+  inbox.route = r;
+  inbox.actionError = "";
+  $("#inbox").classList.toggle("hidden", !r);
+  $("#projects").classList.toggle("hidden", !!r);
+  $("#detail").classList.toggle("hidden", !!r);
+  $("#navprojects").classList.toggle("active", !r);
+  $("#inboxlink").classList.toggle("active", !!r);
+  if (!r) return;
+  if (r.id) {
+    loadInboxDetail(r);
+  } else {
+    inbox.listHash = location.hash;
+    renderInbox();
+    refreshInbox();
+  }
+}
+
+async function refreshInbox() {
   try {
-    await api(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    closeProposal();
-    await refresh({ force: true });
+    const data = await api(INBOX_API);
+    inbox.items = data.items || [];
+    inbox.error = "";
+    const listed = new Set(inbox.items.map((i) => inboxKey(i.kind, i.id)));
+    for (const k of inbox.decided) if (!listed.has(k)) inbox.decided.delete(k);
   } catch (e) {
-    proposalUi.error = e.detail || e.message;
-    renderProposal();
+    inbox.error = e.detail || e.message;
+  }
+  renderInboxCount();
+  if (inbox.route && !inbox.route.id) renderInboxRows();
+}
+
+const visibleInboxItems = () => (inbox.items || []).filter((i) => !inbox.decided.has(inboxKey(i.kind, i.id)));
+
+function renderInboxCount() {
+  const n = visibleInboxItems().length;
+  const el = $("#inboxcount");
+  el.textContent = String(n);
+  el.classList.toggle("hidden", !n);
+  $("#inboxlink").title = t("inbox.navTitle", { n });
+}
+
+function inboxSelect(id, label, value, options) {
+  const opts = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
+  return `<label>${esc(label)} <select id="${id}">${opts}</select></label>`;
+}
+
+// List page: the filter bar is rendered per route (an auto-refresh must not close an open
+// select), the rows on every refresh.
+function renderInbox() {
+  const r = inbox.route;
+  const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
+  for (const i of inbox.items || []) if (i.project) names.add(i.project);
+  if (r.project) names.add(r.project);
+  const all = [["", t("inbox.all")]];
+  $("#inbox").innerHTML = `<div class="inboxhead"><h2>${esc(t("inbox.title"))}</h2></div>
+    <div class="histfilters inboxfilters">
+      ${inboxSelect("inbox-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
+      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, all.concat(INBOX_KINDS.map((k) => [k, inboxKindLabel(k)])))}
+      ${inboxSelect("inbox-sort", t("inbox.sort"), inbox.sort, Object.keys(INBOX_SORTS).map((s) => [s, t(`inbox.sortBy.${s}`)]))}
+    </div>
+    <div id="inbox-rows"></div>`;
+  renderInboxRows();
+}
+
+function renderInboxRows() {
+  const el = $("#inbox-rows");
+  if (!el) return;
+  const r = inbox.route;
+  const items = visibleInboxItems()
+    .filter((i) => (!r.project || i.project === r.project) && (!r.kind || i.kind === r.kind))
+    .sort(INBOX_SORTS[inbox.sort]);
+  if (inbox.error) el.innerHTML = `<div class="proposal-err">${esc(inbox.error)}</div>`;
+  else if (inbox.items === null) el.innerHTML = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (!items.length) el.innerHTML = `<div class="histempty">${esc(t("inbox.empty"))}</div>`;
+  else el.innerHTML = `<table class="inboxtable"><thead><tr>${INBOX_COLUMNS.map((c) => `<th>${esc(t(`inbox.col.${c}`))}</th>`).join("")}</tr></thead>
+    <tbody>${items.map(inboxRowHtml).join("")}</tbody></table>`;
+}
+
+function inboxRowHtml(i) {
+  const source = i.kind === INBOX_PROPOSAL ? i.id : `${i.loop} · ${i.id}`;
+  const flags = (i.stale ? badge(t("inbox.stale"), "stale") : "") + (i.queued ? badge(t("inbox.queued"), "queued") : "");
+  const href = inboxHash({ kind: i.kind, id: i.id, project: i.project || "" });
+  return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}">
+    <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
+    <td>${esc(i.project || t("inbox.global"))}</td>
+    <td class="inboxsrc">${esc(source)}</td>
+    <td>${esc(i.step)}${i.reason ? ` <span class="inboxdim">(${esc(i.reason)})</span>` : ""}</td>
+    <td class="inboxwhat">${esc(i.summary)} ${flags}</td>
+    <td>${esc(i.requested_by)}</td>
+    <td class="inboxage" title="${esc(fmtDateTime(i.created))}">${esc(fmtAge(i.created))}</td>
+  </tr>`;
+}
+
+async function loadInboxDetail(r) {
+  Object.assign(inbox, { detail: null, detailError: "" });
+  const seq = ++inbox.detailSeq;
+  renderInboxDetail();
+  try {
+    let data;
+    if (r.kind === INBOX_PROPOSAL) data = await api(`${PROPOSALS_API}/${encodeURIComponent(r.id)}`);
+    else if (INBOX_KINDS.includes(r.kind)) {
+      const qs = r.project ? `?project=${encodeURIComponent(r.project)}` : "";
+      data = await api(`/api/run/${encodeURIComponent(r.id)}${qs}`);
+    } else throw new Error(t("inbox.unknownKind", { kind: r.kind }));
+    if (seq === inbox.detailSeq) inbox.detail = data;
+  } catch (e) {
+    if (seq === inbox.detailSeq) inbox.detailError = e.detail || e.message;
+  }
+  if (seq === inbox.detailSeq) renderInboxDetail();
+}
+
+// Run gate / push gate: the run's approval context (formatApproval — the push diff full width),
+// its issue/PR, approve/reject and a way into the full run log.
+function runDecisionHtml(rec) {
+  const pending = rec.status === RUN_PENDING;
+  const kind = rec.approval?.push_sha ? "push_gate" : "run_gate";
+  const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
+  const buttons = pending && canDecideApprovals()
+    ? `<button class="run" data-act="inbox-approve">${esc(t("history.approve"))}</button>
+       <button class="ghost" data-act="inbox-reject">${esc(t("history.reject"))}</button>` : "";
+  return `<h2>${esc(inboxKindLabel(kind))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
+    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
+    ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
+    ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
+    ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval) : ""}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>
+    <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run">${esc(t("inbox.openRun"))}</button></div>`;
+}
+
+function renderInboxDetail() {
+  const r = inbox.route;
+  const d = inbox.detail;
+  let body;
+  if (inbox.detailError) body = `<div class="proposal-err">${esc(inbox.detailError)}</div>`;
+  else if (!d) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (r.kind === INBOX_PROPOSAL) body = `<h2>${esc(t("proposals.title"))}</h2>${proposalHtml(d, inbox.actionError)}`;
+  else body = runDecisionHtml(d);
+  $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
+}
+
+// Approve/apply (ok) or reject the open item via the existing endpoints, then back to the list.
+async function inboxDecide(ok) {
+  const r = inbox.route;
+  const d = inbox.detail;
+  if (!r?.id || !d) return;
+  const isProposal = r.kind === INBOX_PROPOSAL;
+  const question = isProposal
+    ? t(ok ? "proposals.confirm.apply" : "proposals.confirm.reject", { project: d.project })
+    : t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") });
+  if (!confirm(question)) return;
+  const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    if (isProposal) await post(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${ok ? "apply" : "reject"}`, {});
+    else await post(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id });
+  } catch (e) {
+    inbox.actionError = e.detail || e.message;
+    renderInboxDetail();
+    return;
+  }
+  // The URL's gate kind may be either one (a run is listed by what its approval carries).
+  const kinds = isProposal ? [INBOX_PROPOSAL] : ["run_gate", "push_gate"];
+  for (const k of kinds) inbox.decided.add(inboxKey(k, r.id));
+  location.hash = inbox.listHash; // hashchange → the list is rendered and reloaded
+  refresh();
+}
+
+function onInboxClick(e) {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  switch (el.dataset.act) {
+    case "inbox-open": location.hash = el.dataset.href; break;
+    case "inbox-approve": case "prop-apply": inboxDecide(true); break;
+    case "inbox-reject": case "prop-reject": inboxDecide(false); break;
+    case "inbox-run": if (inbox.detail) openRun(inbox.detail.id, inbox.detail.project); break;
   }
 }
 
-function onProposalClick(e) {
-  const act = e.target.closest("[data-act]")?.dataset.act;
-  if (act === "prop-apply") decideProposal("apply");
-  else if (act === "prop-reject") decideProposal("reject");
-  else if (act === "prop-close") closeProposal();
+function onInboxChange(e) {
+  const id = e.target.id;
+  if (id === "inbox-sort") {
+    inbox.sort = e.target.value;
+    renderInboxRows();
+  } else if (id === "inbox-project" || id === "inbox-kind") {
+    location.hash = inboxHash({ project: $("#inbox-project").value, kind: $("#inbox-kind").value });
+  }
 }
 
 // Exhausted retry chains ("shelved", ADR 0036, decision 6): like
@@ -3453,8 +3639,7 @@ document.querySelectorAll("#runtabs button").forEach((b) => {
 });
 $("#runbackdrop").addEventListener("click", closeRun);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("#proposalpanel").classList.contains("hidden")) closeProposal();
-  else if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
+  if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
 });
 $("#loginform").addEventListener("submit", doLogin);
@@ -3466,8 +3651,9 @@ $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
 $("#runactions").addEventListener("click", onRunActionsClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
-$("#proposalpanel").addEventListener("click", onProposalClick);
-$("#proposalbackdrop").addEventListener("click", closeProposal);
+$("#inbox").addEventListener("click", onInboxClick);
+$("#inbox").addEventListener("change", onInboxChange);
+window.addEventListener("hashchange", applyRoute);
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and
 // apply it (static + dynamic views). The chat greeting is content —

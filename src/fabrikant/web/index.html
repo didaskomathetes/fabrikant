@@ -8,7 +8,13 @@
 </head>
 <body>
 <header>
-  <div class="logo">FABRIKANT<span class="sub" data-i18n="logo.sub">Software factory · agentic loops</span></div>
+  <div class="hdr-left">
+    <div class="logo">FABRIKANT<span class="sub" data-i18n="logo.sub">Software factory · agentic loops</span></div>
+    <nav class="topnav">
+      <a id="navprojects" href="#/" class="active" data-i18n="nav.projects">Projects</a>
+      <a id="inboxlink" href="#/approvals"><span data-i18n="nav.approvals">Approvals</span> <span id="inboxcount" class="inboxcount hidden">0</span></a>
+    </nav>
+  </div>
   <div class="hdr-right">
     <div id="health" class="health">…</div>
     <button id="langtoggle" class="ghost" title="Switch language" data-i18n-title="header.lang">DE</button>
@@ -37,6 +43,7 @@
   <section id="detail" class="col right">
     <div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">Select a project</div>
   </section>
+  <section id="inbox" class="col inboxview hidden" aria-live="polite"></section>
 </main>
 <div id="runbackdrop" class="runbackdrop hidden"></div>
 <div id="runpanel" class="runpanel hidden" role="dialog" aria-modal="true" aria-labelledby="runtitle">
@@ -64,14 +71,6 @@
     <button id="settingsclose" class="ghost" title="close (Esc)" data-i18n-title="run.close">✕</button>
   </div>
   <div id="settingsbody"></div>
-</div>
-<div id="proposalbackdrop" class="runbackdrop hidden"></div>
-<div id="proposalpanel" class="runpanel proposalpanel hidden" role="dialog" aria-modal="true" aria-labelledby="proposaltitle">
-  <div class="runbar">
-    <span id="proposaltitle" data-i18n="proposals.title">Spec change proposal</span>
-    <button class="ghost" title="close (Esc)" data-i18n-title="run.close" data-act="prop-close">✕</button>
-  </div>
-  <div id="proposalbody"></div>
 </div>
 <div id="chatpanel" class="chatpanel hidden">
   <div class="chatbar">
