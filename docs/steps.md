@@ -213,7 +213,8 @@ builder app never needs the `workflows` permission:
 - Without `push_identity` the gate still pauses; approving then fails with "no push identity configured". A
   push that touches no protected path, or a step without `approval_paths`, pushes exactly as before.
 - GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR 0078).
-- Glob syntax: `*` also crosses `/`; a pattern ending in `/` or `/**` covers the whole directory.
+- Globs are relative to the repository root (also when the workdir is a monorepo subpath); `*` also crosses `/`,
+  and a pattern ending in `/` or `/**` covers the whole directory.
 
 Setting up the push app is described in [configuration.md](configuration.md#github-identity-and-commits).
 

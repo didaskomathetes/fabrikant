@@ -199,8 +199,8 @@ def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
     net = _names(_git(root, "diff", "-z", "--name-only", "--no-renames", plan.base, plan.head))
     in_net = [p for p in plan.protected if p in net]
     history_only = [p for p in plan.protected if p not in net]
-    oneline = _git(root, "log", "--no-color", "--format=%h %s", f"-{MAX_LISTED_COMMITS}", plan.head, "--not",
-                   f"--remotes={gitops.ORIGIN}")  # fmt: skip
+    pending = [plan.head, "--not", f"--remotes={gitops.ORIGIN}"]
+    oneline = _git(root, "log", "--no-color", "--format=%h %s", f"-{MAX_LISTED_COMMITS}", *pending)
     header = [
         t(
             "pushgate.diff_header",
@@ -208,7 +208,7 @@ def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
             n=len(plan.commits),
             base=plan.base[:SHA_SHORT],
             head=plan.head[:SHA_SHORT],
-        ),  # fmt: skip
+        ),
         t("pushgate.diff_protected", paths=", ".join(plan.protected)),
         *("  " + line for line in oneline.splitlines()),
         "",
@@ -218,22 +218,10 @@ def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
         parts.append(_git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", *_literal(in_net)))
     if history_only:
         parts.append(t("pushgate.diff_history_only", paths=", ".join(history_only)))
-        parts.append(
-            _git(
-                root,
-                "log",
-                "-p",
-                "-m",
-                *_DIFF_OPTS,
-                "--format=commit %H%n%s%n",
-                plan.head,
-                "--not",
-                f"--remotes={gitops.ORIGIN}",
-                "--",
-                *_literal(history_only),
-            )  # fmt: skip
-        )
-    rest = _git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", ".", *_literal(plan.protected, exclude=True))
+        log_args = ("log", "-p", "-m", *_DIFF_OPTS, "--format=commit %H%n%s%n", *pending)
+        parts.append(_git(root, *log_args, "--", *_literal(history_only)))
+    # `:/` = the repository root, also when the workdir is a monorepo subpath.
+    rest = _git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", ":/", *_literal(plan.protected, exclude=True))
     if rest.strip():
         parts.append(rest)
     return cap_diff(_redact("\n".join(parts)), limit)

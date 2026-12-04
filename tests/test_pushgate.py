@@ -87,6 +87,21 @@ def test_push_touching_protected_path_pauses_with_diff(tmp_path):
     assert "feat" not in _remote_branches(origin)  # nothing pushed before the approval
 
 
+def test_paths_are_relative_to_the_repo_root_in_a_subpath_workdir(tmp_path):
+    """Monorepo: the workdir is a subdirectory; globs and the diff still cover the whole repository."""
+    repo, _origin = _make_repo(tmp_path)
+    sub = repo / "service"
+    _write(repo, "service/app.py", "x\n")
+    _write(repo, WORKFLOW, "on: push\n")
+    _write(repo, "docs/readme.md", "outside the subpath\n")
+
+    res = git._step_git(_ctx(sub), _step(**GATE))
+
+    diff = res["approval"]["diff"]
+    assert res["needs_approval"] is True
+    assert f"+++ b/{WORKFLOW}" in diff and "+++ b/docs/readme.md" in diff and "+++ b/service/app.py" in diff
+
+
 def test_push_without_match_pushes_as_before(tmp_path):
     repo, origin = _make_repo(tmp_path)
     _write(repo, "app.py", "print('hi')\n")
