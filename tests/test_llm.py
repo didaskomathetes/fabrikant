@@ -3,6 +3,7 @@
 import http.server
 import os
 import threading
+import uuid
 
 import pytest
 
@@ -186,6 +187,11 @@ def chat_endpoint():
 _HI = b'{"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}'
 
 
+def _hdr(headers: dict, name: str) -> str | None:
+    """Case-insensitive header lookup (urllib capitalizes header names)."""
+    return next((v for k, v in headers.items() if k.lower() == name), None)
+
+
 def test_complete_sets_bearer_header(chat_endpoint):
     """Regression: Authorization-Header trägt den echten Key (kein Literal-Platzhalter)."""
     url = chat_endpoint(_HI)
@@ -198,6 +204,41 @@ def test_complete_without_key_sends_no_authorization(chat_endpoint):
     url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
     assert "Authorization" not in chat_endpoint.seen["headers"]
+
+
+def test_complete_sends_user_agent(chat_endpoint):
+    """Clients identify themselves (opencode.ai Go requirement, not a generic SDK name)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    assert chat_endpoint.seen["headers"]["User-Agent"].startswith("fabrikant/")
+
+
+def test_complete_opencode_url_sends_stable_session_header(chat_endpoint):
+    """opencode.ai Go: a stable x-opencode-session per conversation (here: per run)."""
+    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
+    url = f"{base}/opencode.ai/v1/chat/completions"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+
+
+def test_complete_opencode_url_without_session_id_generates_one(chat_endpoint):
+    """No session_id given → a fresh ID per call (still satisfies the header requirement)."""
+    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
+    url = f"{base}/opencode.ai/v1/chat/completions"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    first = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    second = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    assert first and second and first != second
+    uuid.UUID(first)  # well-formed UUID
+
+
+def test_complete_non_opencode_url_sends_no_session_header(chat_endpoint):
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
 
 
 def test_complete_tolerates_overflowing_usage(chat_endpoint):
