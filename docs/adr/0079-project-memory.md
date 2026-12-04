@@ -40,12 +40,16 @@ flowchart LR
    `project` (or global), `kind` (`decision`, `goal`, `convention`, `fact`, `gotcha`, extensible), `title`,
    `body` (text), `scopes` (see 2), `tags`, `status` (`active | superseded | expired`), `valid_until`,
    `supersedes_id`, `version`, `content_hash`, `created_by`, `approved_by`, `proposal_id`, `source_run_id`,
-   timestamps. Entries are never deleted by the system, only expired or superseded, so audit and replay keep
-   working.
+   timestamps. The system never deletes entries, it only expires or supersedes them, so audit and replay keep
+   working. An admin can **hard-delete** an entry (e.g. it holds personal data that must go); `run_memory_refs`
+   then keep only id and content hash, and a replay reports the entry as deleted.
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),
-   `github_milestone`) plus expiry rules (`expires_on: issue_closed | milestone_closed`, `expires_after: 14d`).
+   `milestone`) plus expiry rules (`expires_on: issue_closed | milestone_closed`, `expires_after: 14d`).
+   `issue_parent` and `milestone` read the issue host through its port (ADR 0076): GitHub sub-issues and
+   milestones, GitLab epics (where the tier has them) and milestones; a host without the concept reports the
+   scope as unsupported at validation instead of silently never matching.
    fabrikant ships defaults; the global configuration or a project's spec adds or overrides scope types:
 
    ```yaml
@@ -55,7 +59,7 @@ flowchart LR
        loop:      {match: loop}
        paths:     {match: paths}
        epic:      {match: issue_parent, expires_on: issue_closed}
-       milestone: {match: github_milestone, expires_on: milestone_closed}
+       milestone: {match: milestone, expires_on: milestone_closed}
        sprint:    {expires_after: 14d}
    ```
 
@@ -64,7 +68,9 @@ flowchart LR
    event sets the memory to `expired`.
 
 3. **Writing goes through proposals only** (ADR 0078, kind `memory`): agents, MCP sessions and the chat (on a
-   human's request) propose; a human approves after seeing the diff. Which sources may propose, and whether a
+   human's request) propose; a human approves after seeing the diff. The review shows similar existing entries
+   (same scope, full-text match), so a near-duplicate becomes an update instead of a second entry, and the
+   ADR 0078 limits keep agents from flooding the review. Which sources may propose, and whether a
    human may write directly, is part of the ADR 0078 policy matrix, so RBAC can tighten it later. Proposals are
    secret-scanned; a memory never contains credentials.
 
@@ -79,13 +85,19 @@ flowchart LR
       optional extra (`fabrikant[memory-embeddings]`, CPU, pinned model revision and a configurable model
       cache, no network call per query); a remote provider via a named connection can be added behind the same
       interface. Without the extra, recall uses full text only; a configured but missing extra fails loudly at
-      start. A changed model re-embeds without touching the memories;
+      start. A changed model re-embeds without touching the memories. With the Kubernetes runtime (ADR 0075) the
+      model is loaded only by the long-running server: memory vectors are computed when a proposal is applied,
+      and a run orchestrator job asks the server to embed its recall query instead of loading the model per
+      job; if the server is unreachable, that recall falls back to full text and says so in the run log;
    4. reciprocal rank fusion, then a token budget.
 
-   v1 ships 1, 2 and 4, plus 3 when the extra is installed.
+   v1 ships 1, 2 and 4, plus 3 when the extra is installed. Ranking is deterministic per backend (FTS5 and
+   `tsvector` score differently); replay does not depend on it, because a run pins the entries it got (6).
 
 5. **Both push and pull.** At run start the engine injects the recalled memories into agent prompts as a marked
-   block ("Project memory, approved by …"), separate from untrusted issue text; sandboxed runs get it as a file
+   block ("Project memory, approved by …"), separate from untrusted issue text. **Precedence:** the repository's
+   own guidance (AGENTS.md/CLAUDE.md, ADRs) and the spec win over memory; the block says so, and a memory that
+   contradicts them is a candidate for promotion (8), not an override; sandboxed runs get it as a file
    in the carry directory, so no new channel out of the sandbox is needed. During a run or a chat, `recall(query)`
    is offered as an MCP and chat tool. A runtime query *from inside the sandbox* needs a host channel through
    the egress proxy and is decided separately.
@@ -110,6 +122,8 @@ flowchart LR
 - Two more tables and a migration per run-store backend; FTS needs SQLite's FTS5 (standard in CPython builds) or
   PostgreSQL full-text search.
 - Prompt size grows by the memory block; the token budget caps it.
+- Memory can contradict the repository; precedence keeps the repo authoritative, and promotion moves lasting
+  knowledge there instead of letting the two drift.
 - Vector search is opt-in: the `memory-embeddings` extra adds a model download (once, cached) and CPU work in the
   server process at write time and per recall query; without it nothing changes.
 

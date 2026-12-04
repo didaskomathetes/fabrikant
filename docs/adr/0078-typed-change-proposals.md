@@ -56,7 +56,7 @@ flowchart LR
 
    | kind | diff | stale when | apply |
    |---|---|---|---|
-   | `spec` | dry-run result vs. spec on disk (ADR 0066), secrets masked | spec hash changed | spec under `PROJECTS_DIR`: write (as today); spec in a target repo: open a PR there with the change |
+   | `spec` | dry-run result vs. spec on disk (ADR 0066) | spec hash changed | spec under `PROJECTS_DIR`: write after approval (as today); spec in a target repo: open a PR there right away — the PR review **is** the decision (the proposal follows the PR: merged → applied, closed → rejected), so there is no second approval |
    | `push` | unified diff of the commit(s), protected paths first, capped with a stated cut | branch head moved | resume the paused run; its `git` step pushes with the protected identity |
    | `memory` | old vs. new entry (title, body, scopes, expiry) | entry changed since | insert/update/expire the memory (ADR 0079) |
 
@@ -82,10 +82,20 @@ flowchart LR
        push:   {agent: propose, self_approval: false}
    ```
 
-   `propose` creates a pending proposal; `direct` (later) applies without review; a missing entry forbids it.
+   `propose` creates a pending proposal; a missing entry forbids it. `direct` (apply without review, later) is
+   allowed **only for the `ui` source** (a human acting in the UI or CLI): agents, MCP sessions and the chat always
+   propose (ADR 0064: an agent proposes, a human applies); validation refuses `direct` for them.
+   `limits` cap the review load per source — e.g. `memory: {max_pending_per_run: 3}` — and proposals of one run
+   or chat session are shown together in one review, so humans are not trained to click through a stream of
+   small requests (approval fatigue would undo the protection this ADR is about).
    `self_approval` says whether the human who asked for a proposal (chat, UI) may approve it. Today the single
    operator may; with RBAC the matrix maps sources and decisions onto roles, and four-eyes becomes
    `self_approval: false`. Approval always needs the `operator` role (ADR 0030) and a CSRF token in the UI.
+
+   The code-host parts work on GitHub and GitLab (ADR 0076): the target-repo spec PR is a merge request on
+   GitLab. The protected-path gate is host-neutral; `push_identity` is GitHub-specific in stage 1 (a GitHub App
+   signs its API commits) — on GitLab the gate pauses and the push needs a configured project access token,
+   a declared gap until a signing equivalent is decided.
 
 6. **The chat becomes a proposal frontend.** The chat copilot answers questions with read-only tools (the
    functions of `fabrikant mcp --read-only` plus KPI tools: costs, success rates, failure classes, loop health),
@@ -100,11 +110,13 @@ flowchart LR
 
 8. **Content-addressed spec snapshots.** Runs record only a `spec_hash` today, so replay (ADR 0061) and golden
    runs (ADR 0065) can report a changed spec but cannot show or restore the spec a run used. A table
-   `spec_snapshots` (`hash`, `project`, `content` with secrets masked, `created_at`) stores every spec content
+   `spec_snapshots` (`hash`, `project`, `content`, `created_at`) stores every spec content
    once per hash: written at run start (deduplicated) and for each proposal (its base and its result). Runs
    keep their `spec_hash`; proposals reference `base_hash` and `result_hash`. The diff of a `spec` proposal, the
    spec history of a project, "what changed between these two runs" and replay with the exact spec all read
-   from the same table.
+   from the same table. This needs a rule that specs already follow by convention and validation now enforces:
+   **a spec holds no secret values**, only references (`${ENV_NAME}`, connection names); a secret-shaped literal
+   makes validation fail. Snapshots can then be stored unmasked, and replay uses the exact spec.
 
 ## Consequences
 
@@ -115,7 +127,11 @@ flowchart LR
 - The proposal store moves into the database: a migration for existing JSON proposals, and the store follows the
   run store's backends. Spec snapshots add one row per distinct spec version, which makes spec history, run-to-run
   spec diffs and exact replay possible.
-- Chat answers become tool-driven: better answers on runs and KPIs, but only with API providers.
+- Chat answers become tool-driven: better answers on runs and KPIs, but only with API providers; deployments that
+  use CLI providers for the chat (claude, copilot) keep the plain-text chat until those CLIs can be given the
+  fabrikant MCP server.
+- Specs with secret literals stop validating; such specs have to move the value into the environment or a
+  connection first.
 - A blocked `push` proposal holds its run (and its worktree) until someone decides; stale proposals are visible
   and cannot be applied.
 
