@@ -12,7 +12,9 @@ Usage: `codex exec --json` streams JSONL; `turn.completed.usage`
 **cumulative** total of the thread — the last event counts, not the sum (`input_tokens`
 already includes the cached share). Credits/limits (`rate_limits`) are not in the
 `--json` stream, only in the rollout file under `$CODEX_HOME/sessions`. The final
-answer is the last `item.completed`/`agent_message`; errors are in
+answer is the last `item.completed`/`agent_message`; the tool items (`command_execution`,
+`file_change`, `mcp_tool_call`, `web_search`, see `codex-rs/exec/src/exec_events.rs`) become the
+trace's tool calls (:func:`tool_call_from_item`); errors are in
 `turn.failed`/`error`. No cost in USD — the CLI provides none (`cost`
 stays 0.0). Without JSON in stdout (older CLI) the raw stdout counts as the answer.
 """
@@ -22,12 +24,14 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from ..agentenv import CODEX_AUTH_VARS, passthrough
 from ..billing import Billing, from_auth
 from ..i18n import t
 from ..tokens import TokenCounts, as_count
-from ._oneshot import OneShotCliBackend
+from ._oneshot import OneShotCliBackend, cap_tool_arg
 
 # ChatGPT login as env (base64 of auth.json); without it the CLI reads ~/.codex/auth.json — billing mode unknown.
 _CHATGPT_LOGIN_VAR = "CODEX_AUTH_JSON_B64"
@@ -40,6 +44,67 @@ _EVENT_TURN_FAILED = "turn.failed"
 _EVENT_ERROR = "error"
 _EVENT_ITEM_COMPLETED = "item.completed"
 _ITEM_AGENT_MESSAGE = "agent_message"
+
+
+def _command_call(item: dict) -> dict:
+    call: dict = {"tool": "command_execution", "input": {"command": cap_tool_arg(str(item.get("command") or ""))}}
+    if isinstance(item.get("aggregated_output"), str):
+        call["output_chars"] = len(item["aggregated_output"])
+    if isinstance(item.get("exit_code"), int):
+        call["exit_code"] = item["exit_code"]
+    return call
+
+
+def _file_change_call(item: dict) -> dict:
+    raw = item.get("changes")
+    changes = raw if isinstance(raw, list) else []
+    listed = [f"{c.get('kind', '')} {c.get('path', '')}".strip() for c in changes if isinstance(c, dict)]
+    return {"tool": "file_change", "input": {"changes": listed}}
+
+
+def _mcp_call(item: dict) -> dict:
+    raw = item.get("arguments")
+    args = raw if isinstance(raw, dict) else {}
+    # Same naming as Claude Code's MCP tools, so the trace reads alike across backends.
+    name = f"mcp__{item.get('server') or ''}__{item.get('tool') or ''}"
+    return {"tool": name, "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+
+
+def _web_search_call(item: dict) -> dict:
+    return {"tool": "web_search", "input": {"query": cap_tool_arg(str(item.get("query") or ""))}}
+
+
+# Codex item type → trace entry builder; other items (messages, reasoning, todo lists) are no tool calls.
+_TOOL_ITEMS: dict[str, Callable[[dict], dict]] = {
+    "command_execution": _command_call,
+    "file_change": _file_change_call,
+    "mcp_tool_call": _mcp_call,
+    "web_search": _web_search_call,
+}
+
+
+def tool_call_from_item(item: dict) -> dict | None:
+    """A completed Codex tool item → trace entry ``{tool, input, status, output_chars?, exit_code?}``.
+
+    Same shape as the other backends' tool calls: arguments capped (:func:`cap_tool_arg`), a
+    command's output only as its size. None for items that are not tool calls."""
+    build = _TOOL_ITEMS.get(str(item.get("type") or ""))
+    if build is None:
+        return None
+    call = build(item)
+    if item.get("status"):
+        call["status"] = str(item["status"])
+    return call
+
+
+@dataclass
+class _Events:
+    """What a `codex exec --json` stream says: final text, token total, error, tool calls."""
+
+    text: str = ""
+    tokens: TokenCounts = field(default_factory=TokenCounts)
+    error: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
 
 
 def _failure_text(out: str, err: str) -> str:
@@ -88,23 +153,28 @@ class CodexBackend(OneShotCliBackend):
         return cmd
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        text, tokens, error = self._read_events(out)
-        base = {"tokens": tokens.as_poll(), "cost": 0.0, "tools": []}
+        ev = self._read_events(out)
+        base = {
+            "tokens": ev.tokens.as_poll(),
+            "cost": 0.0,
+            "tools": [c["tool"] for c in ev.tool_calls],
+            "tool_calls": ev.tool_calls,
+        }
         if returncode == 0:
-            return {**base, "status": "done", "text": text.strip()}
-        if error:
-            return {**base, "status": "failed", "text": error[:_FAILURE_TEXT_MAX]}
+            return {**base, "status": "done", "text": ev.text.strip()}
+        if ev.error:
+            return {**base, "status": "failed", "text": ev.error[:_FAILURE_TEXT_MAX]}
         return {**base, "status": "failed", "text": _failure_text(out, err)}
 
     @staticmethod
-    def _read_events(out: str) -> tuple[str, TokenCounts, str]:
-        """JSONL stdout → (final agent text, token total, error message).
-
+    def _read_events(out: str) -> _Events:
+        """JSONL stdout → final agent text, token total, error message and tool calls.
 
         Defensive: non-JSON lines and unknown events are ignored; if there is no JSON
         at all, the raw stdout is the text (schema fallback)."""
         text, error = "", ""
         tokens = TokenCounts()
+        calls: list[dict] = []
         parsed_json = False
         for line in out.splitlines():
             try:
@@ -129,8 +199,10 @@ class CodexBackend(OneShotCliBackend):
                 item = ev["item"]
                 if item.get("type") == _ITEM_AGENT_MESSAGE and isinstance(item.get("text"), str):
                     text = item["text"]
+                elif (call := tool_call_from_item(item)) is not None:
+                    calls.append(call)
             elif kind in (_EVENT_TURN_FAILED, _EVENT_ERROR):
                 err = ev.get("error") if kind == _EVENT_TURN_FAILED else ev
                 msg = err.get("message") if isinstance(err, dict) else None
                 error = str(msg or error)
-        return (text if parsed_json else out), tokens, error
+        return _Events(text if parsed_json else out, tokens, error, calls)
