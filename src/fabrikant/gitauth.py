@@ -21,10 +21,11 @@ from .hosting import HostingError
 from .hosting.select import provider_for_remote
 
 
-def origin_url(repo_root: Path) -> str:
-    """URL of the ``origin`` remote ("" without one)."""
+def origin_url(repo_root: Path, *, push: bool = False) -> str:
+    """URL of the ``origin`` remote ("" without one); with ``push`` the URL ``git push origin`` goes to
+    (``remote.origin.pushurl`` if set)."""
     p = subprocess.run(
-        ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+        ["git", "-C", str(repo_root), "remote", "get-url", *(["--push"] if push else []), "origin"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -57,12 +58,13 @@ def github_token_env(base: Mapping[str, str], remote: str, token: str) -> dict[s
     return with_http_headers(base, f"https://{config.GITHUB_HOST}/", basic_auth_headers(GITHUB_TOKEN_USER, token))
 
 
-def remote_env(repo_root: Path) -> dict[str, str] | None:
-    """Environment for a git network command on ``repo_root``'s origin that authenticates it.
+def remote_env(repo_root: Path, *, push: bool = False) -> dict[str, str] | None:
+    """Environment for a git network command on ``repo_root``'s origin that authenticates it (``push``: for the
+    push URL, see :func:`origin_url`).
 
     ``None`` if the host's provider sends no headers for it (GitHub, unconfigured hosts, SSH remotes): git then
     runs with the inherited environment as before."""
-    remote = origin_url(repo_root)
+    remote = origin_url(repo_root, push=push)
     if not remote:
         return None
     try:

@@ -149,3 +149,29 @@ def test_github_token_env_sends_basic_auth_to_github(remote):
 )
 def test_github_token_env_refuses_other_remotes(remote):
     assert gitauth.github_token_env({}, remote, "tok") is None
+
+
+def test_origin_url_push_is_the_pushurl(tmp_path):
+    root = _repo(tmp_path, "https://github.com/o/r.git")
+    assert gitauth.origin_url(root, push=True) == "https://github.com/o/r.git"  # no pushurl: the fetch URL
+    subprocess.run(
+        ["git", "-C", str(root), "remote", "set-url", "--push", "origin", "https://mirror.example/r.git"], check=True
+    )
+
+    assert gitauth.origin_url(root) == "https://github.com/o/r.git"
+    assert gitauth.origin_url(root, push=True) == "https://mirror.example/r.git"
+
+
+def test_remote_env_for_a_push_follows_the_pushurl(tmp_path):
+    root = _repo(tmp_path, "https://other.example/o/r.git")
+    subprocess.run(
+        ["git", "-C", str(root), "remote", "set-url", "--push", "origin", "https://gitlab.example.org/o/r.git"],
+        check=True,
+    )
+
+    with spec_context({"hosting": "gitlab", "gitlab_host": "gitlab.example.org"}):
+        assert gitauth.remote_env(root) is None
+        env = gitauth.remote_env(root, push=True)
+
+    assert env is not None
+    assert "http.https://gitlab.example.org/.extraHeader" in env.values()

@@ -94,12 +94,24 @@ def test_net_op_failure_no_token(tmp_path, monkeypatch, op):
         call(repo)
 
 
-def _failing_attempts(tmp_path, monkeypatch, remote_url: str, op: str) -> list[tuple[list[str], dict]]:
-    """(argv, env) of every attempt of `op` against `remote_url` when each attempt fails (no network)."""
+def _failing_attempts(
+    tmp_path, monkeypatch, remote_url: str, op: str, *, push_url: str | None = None, token_in_file: bool = False
+) -> list[tuple[list[str], dict]]:
+    """(argv, env) of every attempt of `op` against `remote_url` (and `push_url` as origin's pushurl) when each
+    attempt fails (no network). The token "tok" is in the process env, or with `token_in_file` only in the env
+    file (as on the k8s server after #313)."""
     repo = _make_repo(tmp_path)
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", remote_url], check=True)
-    monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    if push_url:
+        subprocess.run(["git", "-C", str(repo), "remote", "set-url", "--push", "origin", push_url], check=True)
+    if token_in_file:
+        env_file = tmp_path / ".env"
+        env_file.write_text('GITHUB_TOKEN="tok"\n')
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.setenv("FABRIKANT_ENV_FILE", str(env_file))
+    else:
+        monkeypatch.setenv("GITHUB_TOKEN", "tok")
+        monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
     attempts: list[tuple[list[str], dict]] = []
 
     def failing_git(cmd, **kwargs):
@@ -133,7 +145,7 @@ def test_net_op_retries_github_against_origin_with_token_header(tmp_path, monkey
     assert plain_cmd[3:] == NET_OPS[op][1]
     assert not any("tok" in arg for arg in retry_cmd)
     assert _header(plain_env) == ""
-    assert _header(retry_env) == "Authorization: Basic " + base64.b64encode(b"x-access-token:tok").decode()
+    assert _header(retry_env) == TOKEN_HEADER
     assert retry_env["GIT_CONFIG_KEY_" + str(int(retry_env["GIT_CONFIG_COUNT"]) - 1)] == "core.fsmonitor"  # hardened
 
 
@@ -151,6 +163,32 @@ def test_net_op_retries_github_against_origin_with_token_header(tmp_path, monkey
 )
 def test_net_op_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url, op):
     assert len(_failing_attempts(tmp_path, monkeypatch, remote_url, op)) == 1
+
+
+GITHUB_URL = "https://github.com/o/r.git"
+OTHER_URL = "https://codeberg.org/o/r.git"
+TOKEN_HEADER = "Authorization: Basic " + base64.b64encode(b"x-access-token:tok").decode()
+
+
+@pytest.mark.parametrize("op", NET_OPS)
+def test_net_op_reads_the_token_from_the_env_file(tmp_path, monkeypatch, op):
+    """The k8s server case (#315): the rotating token is only in the env file, not in os.environ."""
+    _, (_, retry_env) = _failing_attempts(tmp_path, monkeypatch, GITHUB_URL, op, token_in_file=True)
+    assert _header(retry_env) == TOKEN_HEADER
+
+
+@pytest.mark.parametrize(
+    ("op", "fetch_url", "push_url", "retried"),
+    [
+        ("push", GITHUB_URL, OTHER_URL, False),  # the push goes to codeberg: no GitHub token for it
+        ("push", OTHER_URL, GITHUB_URL, True),  # the push goes to GitHub although origin fetches elsewhere
+        ("fetch", OTHER_URL, GITHUB_URL, False),  # a fetch goes by the fetch URL
+        ("fetch", GITHUB_URL, OTHER_URL, True),
+    ],
+)
+def test_net_op_decides_by_the_url_the_command_uses(tmp_path, monkeypatch, op, fetch_url, push_url, retried):
+    attempts = _failing_attempts(tmp_path, monkeypatch, fetch_url, op, push_url=push_url)
+    assert len(attempts) == (2 if retried else 1)
 
 
 def test_net_op_token_retry_success(tmp_path, monkeypatch):

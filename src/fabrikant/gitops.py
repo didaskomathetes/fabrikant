@@ -232,11 +232,12 @@ def _git_remote(repo_root: Path, *args: str) -> None:
 
     cmd = ["git", "-C", str(repo_root), *args]
     verb = args[0]
-    p = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(remote_env(repo_root)))
+    push = verb == "push"  # a push goes to origin's push URL, which may differ from its fetch URL
+    p = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(remote_env(repo_root, push=push)))
     if p.returncode == 0:
         return
     token = _gh_token_safe()
-    token_env = github_token_env(os.environ, origin_url(repo_root), token) if token else None
+    token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
     if token_env is None:
         raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
     p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
