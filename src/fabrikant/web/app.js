@@ -2644,6 +2644,9 @@ function formatRun(rec) {
   if (rec.status === "needs_approval") {
     if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
     out += formatApproval(rec.approval);
+    // The decision lives in the approvals inbox: link the run's entry there (full-width diff, approve/reject).
+    const kind = rec.approval?.push_sha ? "push_gate" : "run_gate";
+    out += `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, kind, id: rec.id }))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
   for (const s of rec.steps || []) {
     out += `<div class="runstep ${esc(s.status)}">
@@ -3654,6 +3657,8 @@ $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
 $("#inbox").addEventListener("change", onInboxChange);
 window.addEventListener("hashchange", applyRoute);
+// Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
+document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and
 // apply it (static + dynamic views). The chat greeting is content —

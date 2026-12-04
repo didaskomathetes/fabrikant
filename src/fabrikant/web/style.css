@@ -412,6 +412,7 @@ a { color: var(--run); }
 .runapproval .appr-k { color: var(--dim); min-width: 52px; flex-shrink: 0; }
 .runapproval .appr-v { color: var(--text); word-break: break-word; }
 .runapproval .appr-v a { color: var(--acc); }
+.appr-inbox { margin: 6px 0 10px; font-weight: 600; }
 .runapproval .appr-diffwrap { margin: 6px 0 0; max-height: 60vh; overflow: auto; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font-family: var(--mono); font-size: 12px; }
 .runapproval .appr-diffwrap.full { position: fixed; inset: 3vh 3vw; max-height: none; z-index: 1000; box-shadow: 0 8px 40px rgba(0, 0, 0, 0.5); }
 .appr-diffwrap .pdbar { display: flex; justify-content: space-between; align-items: center; position: sticky; top: -6px; background: var(--bg); padding: 2px 0; }

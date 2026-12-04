@@ -208,3 +208,18 @@ def test_viewer_sees_decisions_without_buttons(fabrikant_url, two_projects, monk
         pg.wait_for_selector("#inbox .inboxdetail .propmeta")
         assert pg.locator("#inbox [data-act=prop-apply], #inbox [data-act=prop-reject]").count() == 0
         browser.close()
+
+
+def test_run_modal_links_its_inbox_entry(page, fabrikant_url, two_projects):
+    """The run modal of a waiting run links its entry in the inbox; following it closes the modal."""
+    page.goto(f"{fabrikant_url}/#/approvals/push_gate/{PUSH_RUN_ID}?project=other")
+    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-run]")
+    page.click("#inbox [data-act=inbox-run]")
+    link = page.wait_for_selector("#runpanel a[data-act=run-to-inbox]")
+    assert f"#/approvals/push_gate/{PUSH_RUN_ID}" in (link.get_attribute("href") or "")
+    page.goto(f"{fabrikant_url}/#/approvals")  # leave the detail, so following the link is a real route change
+    page.wait_for_selector("#inbox .inboxfilters")
+    page.evaluate(f"openRun({PUSH_RUN_ID!r}, 'other')")
+    page.click("#runpanel a[data-act=run-to-inbox]")
+    page.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
+    assert page.is_hidden("#runpanel")

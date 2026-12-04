@@ -178,6 +178,7 @@
   "run.retryOther": "Retry: {st}",
   "run.queued": "⏳ eingereiht — startet, sobald der laufende Run des Projekts fertig ist",
   "run.approvalQueued": "⏳ freigegeben — setzt fort, sobald der laufende Run des Projekts fertig ist",
+  "run.openInInbox": "In Freigaben öffnen",
   "run.error": "FEHLER: {error}",
   "run.logEmpty": "(leeres Log)",
   "run.transcriptFailed": "Transkript nicht geladen: {error}",

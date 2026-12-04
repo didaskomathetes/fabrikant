@@ -178,6 +178,7 @@
   "run.retryOther": "Retry: {st}",
   "run.queued": "⏳ queued — starts as soon as the project's running run is done",
   "run.approvalQueued": "⏳ approved — resumes as soon as the project's running run is done",
+  "run.openInInbox": "Open in Approvals",
   "run.error": "ERROR: {error}",
   "run.logEmpty": "(empty log)",
   "run.transcriptFailed": "Transcript not loaded: {error}",
