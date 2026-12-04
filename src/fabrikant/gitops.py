@@ -468,11 +468,12 @@ def lease_held_by_other(wt: Path, now: float | None = None) -> bool:
     return _pid_alive(lease.pid)
 
 
-class WorktreeLease:
-    """Holds the lease of a run worktree via heartbeat thread until `release()` (ADR 0028).
+class HeartbeatLease:
+    """Holds a lease file next to ``anchor`` via heartbeat thread until `release()` (ADR 0028).
 
-    Call `start()` before creating the worktree: that way a foreign cleanup never sees
-    a run's worktree without a lease. All write accesses run under `lease_lock`."""
+    Used for run worktrees (call `start()` before creating the worktree: that way a foreign
+    cleanup never sees a run's worktree without a lease) and for run liveness
+    (:mod:`fabrikant.run_lease`). All write accesses run under `lease_lock`."""
 
     def __init__(self, wt: Path):
         self._wt = wt
@@ -513,6 +514,10 @@ class WorktreeLease:
             self._thread.join()
         with lease_lock(self._wt):
             release_lease(self._wt, self._token)
+
+
+# Name of the worktree use (ADR 0028); same class as the run-liveness lease.
+WorktreeLease = HeartbeatLease
 
 
 def remove_worktree(repo_root: Path, wt: Path) -> bool:
