@@ -165,6 +165,9 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   extraction is defensive: `result` field > last assistant text > raw stdout (fallback).
 - **No token/cost data:** Copilot bills in premium requests/AI credits and the CLI reports no usage — the step
   summary shows 0 tokens (like codex).
+- **Tool calls in the trace:** each `tool.execution_start` (tool name, arguments, timestamp) is paired with its
+  `tool.execution_complete` (success → `completed`/`failed`, result size, shell exit code) by `toolCallId`.
+  Free-text arguments (e.g. `apply_patch`'s patch) appear under `input`; arguments are capped like the other backends.
 - **Auth:** `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained PAT with "Copilot Requests") —
   belongs in the deployment environment, not the spec. `COPILOT_AUTO_UPDATE=false` is set per process.
 - **Sandbox (`FABRIKANT_SANDBOX=1`):** the default egress allowlist does not contain the Copilot API. Add the hosts
