@@ -41,6 +41,31 @@ def _run(step: dict, ctx: dict | None = None) -> tuple[dict, list[str]]:
     return llm_step._step_llm(ctx if ctx is not None else {}, step, lines.append), lines
 
 
+def test_step_forwards_run_id_as_session_id(provider, monkeypatch):
+    """Stable x-opencode-session per run (opencode.ai Go: routing + prompt caching)."""
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x"}, {"run_id": "20261204-abc-develop"})
+    assert seen["session_id"] == "20261204-abc-develop"
+
+
+def test_step_without_run_id_passes_no_session_id(provider, monkeypatch):
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x"}, {})
+    assert seen["session_id"] is None
+
+
 def test_resolve_provider_unknown_pinned(provider):
     with pytest.raises(llm_step._ProviderError, match="unbekannt.*dummy"):
         llm_step._resolve_provider({"provider": "nope"})
