@@ -45,8 +45,10 @@ flowchart LR
 
 ## Decision
 
-1. **One proposal store, typed by `kind`.** The ADR 0064 store (today JSON files under `state/spec-proposals`)
-   moves into the run-store database (SQLite/PostgreSQL, ADR 0034) and gains a `kind` column: `spec`, `push`,
+1. **One proposal store, typed by `kind`.** Proposals are first-class records in the run-store database
+   (SQLite locally, PostgreSQL on Kubernetes, ADR 0034/0075) and readable through the API, CLI and MCP; no
+   proposal lives in a file. The ADR 0064 store (today JSON files under `state/spec-proposals`, which a pod
+   would lose on restart) moves there and gains a `kind` column: `spec`, `push`,
    `memory`. Every proposal records `kind`, `project`, `payload`, `base_hash` (state it was made against),
    `source` (`run:<id>`, `mcp`, `chat:<user>`, `ui:<user>`), `requested_by`, `status`
    (`pending | applied | rejected | stale`), `decided_by`, timestamps and a decision note. Existing spec proposals
@@ -59,6 +61,14 @@ flowchart LR
    | `spec` | dry-run result vs. spec on disk (ADR 0066) | spec hash changed | spec under `PROJECTS_DIR`: write after approval (as today); spec in a target repo: open a PR there right away — the PR review **is** the decision (the proposal follows the PR: merged → applied, closed → rejected), so there is no second approval |
    | `push` | unified diff of the commit(s), protected paths first, capped with a stated cut | branch head moved | resume the paused run; its `git` step pushes with the protected identity |
    | `memory` | old vs. new entry (title, body, scopes, expiry) | entry changed since | insert/update/expire the memory (ADR 0079) |
+
+   **Where an approved `spec` change goes depends on where the spec comes from, never on the server's disk
+   alone.** A spec in a target repository (ADR 0047) is changed by the PR above. A spec under `PROJECTS_DIR` is
+   written there only when that directory is durable (a local or single-host install); on Kubernetes the
+   directory is an image or volume detail and a write would vanish with the pod, so there the server refuses the
+   file apply and the project's spec has to come from a repository (PR path). Specs managed in the database
+   itself, with the approved snapshot (decision 8) as the active spec, are a possible later source and need
+   their own decision.
 
 3. **Blocking vs. non-blocking.** `spec` and `memory` proposals are asynchronous: the proposing run, MCP session or
    chat continues. A `push` proposal **blocks**: the run pauses as `needs_approval` (reason `gate`, ADR 0010)
