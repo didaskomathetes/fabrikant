@@ -590,3 +590,63 @@ def test_parallel_worktree_ops_are_serialized(tmp_path, monkeypatch):
     assert state["max"] == 1
     assert not doomed.exists()
     assert all((tmp_path / "wt" / "p" / f"r{i}").is_dir() for i in range(4))
+
+
+# ---------------------------------------------------------------- remote_branch_exists / sync_tracking_ref
+def test_remote_branch_exists_tells_present_from_absent(tmp_path):
+    repo = _make_repo(tmp_path)
+
+    assert gitops.remote_branch_exists(repo, "main")
+    assert not gitops.remote_branch_exists(repo, "missing")
+
+
+def test_remote_branch_exists_raises_on_a_remote_failure(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", "/nonexistent/.env")
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "/nonexistent/origin.git"], check=True)
+
+    with pytest.raises(RuntimeError, match="git ls-remote"):
+        gitops.remote_branch_exists(repo, "main")
+
+
+def test_remote_branch_exists_retries_github_with_token(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    remotes: list[str] = []
+
+    def fake_run_git(cmd, **_kwargs):
+        remotes.append(cmd[6])  # git -C <root> ls-remote --exit-code --heads <remote> <ref>
+        code = 128 if len(remotes) == 1 else 2
+        return subprocess.CompletedProcess(cmd, code, "", "authentication failed")
+
+    monkeypatch.setattr(gitops.netretry, "run_git", fake_run_git)
+
+    assert not gitops.remote_branch_exists(repo, "missing")
+    assert remotes[0] == "origin"
+    assert remotes[1].lower() == "https://x-access-token:tok@github.com/o/r.git"
+
+
+def test_sync_tracking_ref_fetches_a_present_branch(tmp_path):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+
+    assert gitops.sync_tracking_ref(repo, "main")
+    assert _rev(repo, "refs/remotes/origin/main") == _rev(repo, "HEAD")
+
+
+def test_sync_tracking_ref_drops_a_stale_ref(tmp_path):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/gone", "HEAD"], check=True)
+
+    assert not gitops.sync_tracking_ref(repo, "gone")
+    assert _rev(repo, "refs/remotes/origin/gone") == ""
+
+
+def _rev(repo, ref: str) -> str:
+    p = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True
+    )
+    return p.stdout.strip()

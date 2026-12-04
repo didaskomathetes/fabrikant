@@ -453,6 +453,36 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     assert listed.stdout.split() == [head, ref], f"GitLab does not serve the pushed ref back: {listed.stdout!r}"
 
 
+def test_sync_tracking_ref_against_gitlab(instance, project, repo, tmp_path):
+    """A re-triggered run asks GitLab whether its work branch exists (issue #323): an existing branch is
+    fetched, a missing one is reported as absent (not as an error) and its stale tracking ref is dropped."""
+    from fabrikant import gitops
+    from fabrikant.hosting import spec_context
+
+    branch = f"retrigger-{uuid.uuid4().hex[:6]}"
+    instance.commit(project["id"], branch)
+    head = instance.call("GET", f"/projects/{project['id']}/repository/branches/{branch}")["commit"]["id"]
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    remote = f"{instance.api_url.removesuffix('/api/v4')}/{repo}.git"
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", remote], check=True)
+
+    def tracking(name: str) -> str:
+        p = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}"],
+            capture_output=True,
+            text=True,
+        )
+        return p.stdout.strip()
+
+    with spec_context({"hosting": "gitlab", "gitlab_base_url": instance.api_url}):
+        assert gitops.sync_tracking_ref(root, branch)
+        assert tracking(branch) == head
+        subprocess.run(["git", "-C", str(root), "update-ref", f"refs/remotes/origin/{branch}-gone", head], check=True)
+        assert not gitops.sync_tracking_ref(root, f"{branch}-gone")
+    assert tracking(f"{branch}-gone") == ""
+
+
 def _pr_status(instance: Instance, *args: str) -> dict:
     """Run the packaged pr-status.py as the `review-pr` template does, with the env a shell step of a GitLab run gets."""
     import sys
