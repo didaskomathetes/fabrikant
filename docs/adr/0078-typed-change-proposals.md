@@ -98,6 +98,14 @@ flowchart LR
    they are validated, secret-scanned (a proposal containing a secret-shaped value is refused) and rendered
    escaped. A proposal is effective only after a human decision on the rendered diff.
 
+8. **Content-addressed spec snapshots.** Runs record only a `spec_hash` today, so replay (ADR 0061) and golden
+   runs (ADR 0065) can report a changed spec but cannot show or restore the spec a run used. A table
+   `spec_snapshots` (`hash`, `project`, `content` with secrets masked, `created_at`) stores every spec content
+   once per hash: written at run start (deduplicated) and for each proposal (its base and its result). Runs
+   keep their `spec_hash`; proposals reference `base_hash` and `result_hash`. The diff of a `spec` proposal, the
+   spec history of a project, "what changed between these two runs" and replay with the exact spec all read
+   from the same table.
+
 ## Consequences
 
 - One review page, one audit trail and one stale check for all agent-prepared changes; improvement suggestions
@@ -105,7 +113,8 @@ flowchart LR
 - Workflow and infrastructure changes become possible for loops without giving the everyday identity CI write
   access, at the cost of a second GitHub App per target repository and a human decision before every such push.
 - The proposal store moves into the database: a migration for existing JSON proposals, and the store follows the
-  run store's backends.
+  run store's backends. Spec snapshots add one row per distinct spec version, which makes spec history, run-to-run
+  spec diffs and exact replay possible.
 - Chat answers become tool-driven: better answers on runs and KPIs, but only with API providers.
 - A blocked `push` proposal holds its run (and its worktree) until someone decides; stale proposals are visible
   and cannot be applied.
