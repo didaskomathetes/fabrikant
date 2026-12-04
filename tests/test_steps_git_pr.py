@@ -229,6 +229,17 @@ def test_step_git_push(tmp_path):
     assert "push dev" in res["summary"]
 
 
+def test_step_git_fetch_uses_authenticated_fetch(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    calls = []
+    monkeypatch.setattr(git, "_git_fetch", lambda base, ref=None: calls.append((base, ref)))
+
+    res = git._step_git(_ctx(repo), {"fetch": True})
+
+    assert res["summary"] == "fetch"
+    assert calls == [(repo, None)]
+
+
 def test_step_git_push_protected(tmp_path):
     repo = _make_repo(tmp_path)
     res = git._step_git(_ctx(repo), {"push": True})  # HEAD = main (geschützt)

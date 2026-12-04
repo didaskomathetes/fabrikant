@@ -55,7 +55,6 @@ COMMIT_VIA_API = "api"
 COMMIT_VIA_MODES = (COMMIT_VIA_GIT, COMMIT_VIA_API)
 DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
 ORIGIN = "origin"  # the remote every worktree fetches from and pushes to
-GIT_REMOTE_TIMEOUT_S = 300  # timeout of one git command that talks to the remote
 # `ls-remote --exit-code`: 0 = ref found, 2 = no matching ref (anything else is a failure)
 LS_REMOTE_OK_CODES = (0, 2)
 
@@ -220,48 +219,49 @@ def repo_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _github_token_url(remote: str, token: str) -> str | None:
-    """`remote` with `token` as credentials, or None unless it is an https URL of github.com.
-
-    Compares the parsed host, not the URL text."""
-    url = urllib.parse.urlsplit(remote)
-    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
-        return None
-    return url._replace(netloc=f"x-access-token:{token}@{config.GITHUB_HOST}").geturl()
+# Timeout of one git network command (fetch, push) on the host.
+GIT_NET_TIMEOUT_S = 300
 
 
-def _run_remote_git(
-    repo_root: Path, args: list[str], ok_codes: tuple[int, ...] = (0,)
-) -> tuple[subprocess.CompletedProcess[str], bool]:
-    """Run a git command against `origin` (authenticated as :mod:`fabrikant.gitauth` says).
+def _git_remote(repo_root: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+    """``git <args>`` against origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is an
+    https URL on github.com, retry once with the developer token as an HTTP Basic header.
 
-    If the exit code is not in `ok_codes` and origin is on github.com, retry once with the token in the
-    URL (every `origin` argument is replaced). Returns the last process and whether the token retry ran."""
-    from .gitauth import origin_url, remote_env  # gitauth → hosting → gitops
+    The retry runs the same command against ``origin``, so the remote-tracking refs are updated and
+    ``--force-with-lease`` checks against them as for the plain command (a URL in place of ``origin`` would
+    update neither, and git rejects a lease against it as stale). The token is neither in the URL nor in
+    argv. An exit code in ``ok_codes`` counts as success; returns that process. Raises
+    :class:`~fabrikant.failures.GitError` with redacted output if no attempt succeeds."""
+    from .gitauth import github_token_env, origin_url, remote_env  # gitauth → hosting → gitops
 
-    env = hardened_git_env(remote_env(repo_root))  # a host's own git authentication (GitLab)
-    p = netretry.run_git(["git", "-C", str(repo_root), *args], timeout=GIT_REMOTE_TIMEOUT_S, env=env)
+    cmd = ["git", "-C", str(repo_root), *args]
+    verb = args[0]
+    push = verb == "push"  # a push goes to origin's push URL, which may differ from its fetch URL
+    p = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(remote_env(repo_root, push=push)))
     if p.returncode in ok_codes:
-        return p, False
+        return p
     token = _gh_token_safe()
-    auth_url = _github_token_url(origin_url(repo_root), token) if token else None
-    if not auth_url:
-        return p, False
-    retry = [auth_url if arg == ORIGIN else arg for arg in args]
-    p = netretry.run_git(["git", "-C", str(repo_root), *retry], timeout=GIT_REMOTE_TIMEOUT_S, env=hardened_git_env())
-    return p, True
+    token_env = github_token_env(os.environ, origin_url(repo_root, push=push), token) if token else None
+    if token_env is None:
+        raise GitError(f"git {verb} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+    p2 = netretry.run_git(cmd, timeout=GIT_NET_TIMEOUT_S, env=hardened_git_env(token_env))
+    if p2.returncode not in ok_codes:
+        raise GitError(f"git {verb} (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
+    return p2
 
 
 def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
-    """fetch origin (authenticated as :mod:`fabrikant.gitauth` says); if that fails and origin is on github.com,
-    retry with the token in the URL.
-    Explicit refspec — otherwise the fetch lands only in FETCH_HEAD and
+    """fetch origin, authenticated with the GitHub token fallback of :func:`_git_remote`.
+
+    Explicit refspec for ``ref`` — otherwise the fetch lands only in FETCH_HEAD and
     refs/remotes/origin/<ref> stays stale."""
-    refspec = [tracking_refspec(ref)] if ref else []
-    p, via_token = _run_remote_git(repo_root, ["fetch", ORIGIN, *refspec])
-    if p.returncode != 0:
-        label = "git fetch (token)" if via_token else "git fetch"
-        raise GitError(f"{label} fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+    _git_remote(repo_root, "fetch", ORIGIN, *([tracking_refspec(ref)] if ref else []))
+
+
+def _git_push(repo_root: Path, branch: str, *, force: bool = False) -> None:
+    """push ``branch`` to origin (``--force-with-lease`` with ``force``), authenticated with the GitHub token
+    fallback of :func:`_git_remote`."""
+    _git_remote(repo_root, "push", *(["--force-with-lease"] if force else []), ORIGIN, branch)
 
 
 def remote_branch_exists(repo_root: Path, branch: str) -> bool:
@@ -269,11 +269,9 @@ def remote_branch_exists(repo_root: Path, branch: str) -> bool:
 
     Only git's "no matching ref" exit code means absent; authentication, network and local failures
     raise `GitError`, so a caller never mistakes them for a missing branch."""
-    p, _ = _run_remote_git(
-        repo_root, ["ls-remote", "--exit-code", "--heads", ORIGIN, f"refs/heads/{branch}"], LS_REMOTE_OK_CODES
+    p = _git_remote(
+        repo_root, "ls-remote", "--exit-code", "--heads", ORIGIN, f"refs/heads/{branch}", ok_codes=LS_REMOTE_OK_CODES
     )
-    if p.returncode not in LS_REMOTE_OK_CODES:
-        raise GitError(f"git ls-remote fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
     return p.returncode == 0
 
 

@@ -453,12 +453,13 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     assert listed.stdout.split() == [head, ref], f"GitLab does not serve the pushed ref back: {listed.stdout!r}"
 
 
-def test_sync_tracking_ref_against_gitlab(instance, project, repo, tmp_path):
+def test_sync_tracking_ref_against_gitlab(instance, provider, project, repo, tmp_path, monkeypatch):
     """A re-triggered run asks GitLab whether its work branch exists (issue #323): an existing branch is
     fetched, a missing one is reported as absent (not as an error) and its stale tracking ref is dropped."""
     from fabrikant import gitops
     from fabrikant.hosting import spec_context
 
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")  # a refused login fails instead of asking
     branch = f"retrigger-{uuid.uuid4().hex[:6]}"
     instance.commit(project["id"], branch)
     head = instance.call("GET", f"/projects/{project['id']}/repository/branches/{branch}")["commit"]["id"]

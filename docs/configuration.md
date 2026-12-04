@@ -149,7 +149,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB_REVIEWER_TOKEN` (reviewer
 identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
-credentials.
+credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential helper on the host), fabrikant retries
+it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
+configuration: the token appears neither in the remote URL nor in the process list.
 
 ## GitLab
 

@@ -31,6 +31,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
+  has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
+  developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs
+  behave as without the retry; the token is no longer put into the remote URL. The `git` step's `fetch` uses
+  the same authenticated fetch.
 - `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
   Before, a step that only installs a pytest plugin (`uv pip install pytest-cov==…`) matched first, and packages
   that import a sibling failed at collection.

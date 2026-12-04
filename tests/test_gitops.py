@@ -1,10 +1,12 @@
-"""gitops: _gh_token_safe, _git_fetch, ensure_worktree, _gh_api, _http_post."""
+"""gitops: _gh_token_safe, _git_fetch/_git_push, ensure_worktree, _gh_api, _http_post."""
 
 from __future__ import annotations
 
+import base64
 import subprocess
 import urllib.error
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from helpers import http_error, put_run
@@ -60,46 +62,94 @@ def _make_repo(tmp_path):
 
 def test_git_fetch_ok(tmp_path):
     repo = _make_repo(tmp_path)
-    gitops._git_fetch(repo)  # darf keine Exception werfen
+    gitops._git_fetch(repo)  # must not raise
 
 
-def test_git_fetch_failure_no_token(tmp_path, monkeypatch):
+def test_git_push_ok(tmp_path):
+    repo = _make_repo(tmp_path)
+    gitops._git_push(repo, "main")  # up to date: a no-op that must not raise
+
+
+# The network operations with the GitHub token fallback: (call, expected git arguments after `-C <repo>`).
+NET_OPS: dict[str, tuple[Callable[[Path], None], list[str]]] = {
+    "fetch": (lambda repo: gitops._git_fetch(repo), ["fetch", "origin"]),
+    "fetch-ref": (lambda repo: gitops._git_fetch(repo, "feat"), ["fetch", "origin", gitops.tracking_refspec("feat")]),
+    "push": (lambda repo: gitops._git_push(repo, "feat"), ["push", "origin", "feat"]),
+    "push-force": (
+        lambda repo: gitops._git_push(repo, "feat", force=True),
+        ["push", "--force-with-lease", "origin", "feat"],
+    ),
+}
+
+
+@pytest.mark.parametrize("op", NET_OPS)
+def test_net_op_failure_no_token(tmp_path, monkeypatch, op):
     repo = _make_repo(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "")
     monkeypatch.setenv("FABRIKANT_ENV_FILE", "/nonexistent/.env")
-    # origin auf ungültige URL → fetch schlägt fehl, kein Token → RuntimeError
+    # origin points nowhere: the command fails, and without a token there is no retry
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "/nonexistent/origin.git"], check=True)
-    with pytest.raises(RuntimeError, match="git fetch"):
-        gitops._git_fetch(repo)
+    call, args = NET_OPS[op]
+    with pytest.raises(RuntimeError, match=f"git {args[0]}"):
+        call(repo)
 
 
-def _retried_urls(tmp_path, monkeypatch, remote_url: str) -> list[str]:
-    """What `_git_fetch` fetches from after the plain fetch of `remote_url` failed (no network)."""
+def _failing_attempts(
+    tmp_path, monkeypatch, remote_url: str, op: str, *, push_url: str | None = None, token_in_file: bool = False
+) -> list[tuple[list[str], dict]]:
+    """(argv, env) of every attempt of `op` against `remote_url` (and `push_url` as origin's pushurl) when each
+    attempt fails (no network). The token "tok" is in the process env, or with `token_in_file` only in the env
+    file (as on the k8s server after #313)."""
     repo = _make_repo(tmp_path)
     subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", remote_url], check=True)
-    monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
-    fetched: list[str] = []
+    if push_url:
+        subprocess.run(["git", "-C", str(repo), "remote", "set-url", "--push", "origin", push_url], check=True)
+    if token_in_file:
+        env_file = tmp_path / ".env"
+        env_file.write_text('GITHUB_TOKEN="tok"\n')
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.setenv("FABRIKANT_ENV_FILE", str(env_file))
+    else:
+        monkeypatch.setenv("GITHUB_TOKEN", "tok")
+        monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    attempts: list[tuple[list[str], dict]] = []
 
-    def failing_fetch(cmd, **_kwargs):
-        fetched.append(cmd[4])
+    def failing_git(cmd, **kwargs):
+        attempts.append((cmd, kwargs["env"]))
         return subprocess.CompletedProcess(cmd, 1, "", "authentication failed")
 
-    monkeypatch.setattr(gitops.netretry, "run_git", failing_fetch)
-    with pytest.raises(RuntimeError, match="git fetch"):
-        gitops._git_fetch(repo)
-    return fetched[1:]
+    monkeypatch.setattr(gitops.netretry, "run_git", failing_git)
+    call, args = NET_OPS[op]
+    with pytest.raises(RuntimeError, match=f"git {args[0]}"):
+        call(repo)
+    return attempts
 
 
+def _header(env: dict) -> str:
+    """Value of the github.com extraHeader `env` configures ("" without one)."""
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    keys = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)}
+    return keys.get("http.https://github.com/.extraHeader", "")
+
+
+@pytest.mark.parametrize("op", NET_OPS)
 @pytest.mark.parametrize(
     "remote_url",
     ["https://github.com/o/r.git", "https://GitHub.com/o/r.git", "https://user@github.com/o/r.git"],
 )
-def test_git_fetch_retries_github_with_token(tmp_path, monkeypatch, remote_url):
-    [url] = _retried_urls(tmp_path, monkeypatch, remote_url)
-    assert url.lower() == "https://x-access-token:tok@github.com/o/r.git"
+def test_net_op_retries_github_against_origin_with_token_header(tmp_path, monkeypatch, remote_url, op):
+    """The retry is the same command against `origin` (tracking refs and --force-with-lease keep working), the
+    token travels as a header and never in argv."""
+    (plain_cmd, plain_env), (retry_cmd, retry_env) = _failing_attempts(tmp_path, monkeypatch, remote_url, op)
+    assert plain_cmd == retry_cmd
+    assert plain_cmd[3:] == NET_OPS[op][1]
+    assert not any("tok" in arg for arg in retry_cmd)
+    assert _header(plain_env) == ""
+    assert _header(retry_env) == TOKEN_HEADER
+    assert retry_env["GIT_CONFIG_KEY_" + str(int(retry_env["GIT_CONFIG_COUNT"]) - 1)] == "core.fsmonitor"  # hardened
 
 
+@pytest.mark.parametrize("op", NET_OPS)
 @pytest.mark.parametrize(
     "remote_url",
     [
@@ -111,8 +161,79 @@ def test_git_fetch_retries_github_with_token(tmp_path, monkeypatch, remote_url):
         "git@github.com:o/r.git",
     ],
 )
-def test_git_fetch_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url):
-    assert _retried_urls(tmp_path, monkeypatch, remote_url) == []
+def test_net_op_does_not_retry_other_remotes(tmp_path, monkeypatch, remote_url, op):
+    assert len(_failing_attempts(tmp_path, monkeypatch, remote_url, op)) == 1
+
+
+GITHUB_URL = "https://github.com/o/r.git"
+OTHER_URL = "https://codeberg.org/o/r.git"
+TOKEN_HEADER = "Authorization: Basic " + base64.b64encode(b"x-access-token:tok").decode()
+
+
+@pytest.mark.parametrize("op", NET_OPS)
+def test_net_op_reads_the_token_from_the_env_file(tmp_path, monkeypatch, op):
+    """The k8s server case (#315): the rotating token is only in the env file, not in os.environ."""
+    _, (_, retry_env) = _failing_attempts(tmp_path, monkeypatch, GITHUB_URL, op, token_in_file=True)
+    assert _header(retry_env) == TOKEN_HEADER
+
+
+@pytest.mark.parametrize(
+    ("op", "fetch_url", "push_url", "retried"),
+    [
+        ("push", GITHUB_URL, OTHER_URL, False),  # the push goes to codeberg: no GitHub token for it
+        ("push", OTHER_URL, GITHUB_URL, True),  # the push goes to GitHub although origin fetches elsewhere
+        ("fetch", OTHER_URL, GITHUB_URL, False),  # a fetch goes by the fetch URL
+        ("fetch", GITHUB_URL, OTHER_URL, True),
+    ],
+)
+def test_net_op_decides_by_the_url_the_command_uses(tmp_path, monkeypatch, op, fetch_url, push_url, retried):
+    attempts = _failing_attempts(tmp_path, monkeypatch, fetch_url, op, push_url=push_url)
+    assert len(attempts) == (2 if retried else 1)
+
+
+def test_net_op_token_retry_success(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    codes = iter([1, 0])
+    monkeypatch.setattr(
+        gitops.netretry, "run_git", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, next(codes), "", "")
+    )
+    gitops._git_push(repo, "feat")  # the retry succeeds: no exception
+
+
+def test_net_op_token_retry_error_is_redacted(tmp_path, monkeypatch):
+    monkeypatch.setattr(gitops, "_redact", lambda s: s.replace("secret", "[REDACTED]"))
+    attempts = iter([(1, "plain failed"), (1, "token secret rejected")])
+
+    def git(cmd, **_kw):
+        code, err = next(attempts)
+        return subprocess.CompletedProcess(cmd, code, "", err)
+
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    monkeypatch.setattr(gitops.netretry, "run_git", git)
+    with pytest.raises(RuntimeError, match=r"git push \(token\).*\[REDACTED\]"):
+        gitops._git_push(repo, "feat")
+
+
+def test_force_push_against_origin_checks_the_lease(tmp_path):
+    """Real git: a forced push against `origin` overwrites what the tracking ref knows and refuses what it
+    does not (the property the token retry keeps by not pushing to a URL)."""
+    repo = _make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--amend", "-m", "c1'"], check=True)
+    gitops._git_push(repo, "main", force=True)  # lease matches origin/main
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(other)], check=True)
+    identity = ["-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(["git", "-C", str(other), *identity, "commit", "-q", "--allow-empty", "-m", "theirs"], check=True)
+    subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--amend", "-m", "c1''"], check=True)
+    with pytest.raises(RuntimeError, match="git push"):
+        gitops._git_push(repo, "main", force=True)  # origin/main is stale: the lease refuses
 
 
 # ---------------------------------------------------------------- ensure_worktree
@@ -610,23 +731,27 @@ def test_remote_branch_exists_raises_on_a_remote_failure(tmp_path, monkeypatch):
         gitops.remote_branch_exists(repo, "main")
 
 
-def test_remote_branch_exists_retries_github_with_token(tmp_path, monkeypatch):
+def test_remote_branch_exists_retries_github_with_token_header(tmp_path, monkeypatch):
+    """The ls-remote retry goes to `origin` with the token as a header; "no matching ref" (2) means absent."""
     repo = _make_repo(tmp_path)
-    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/o/r.git"], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", GITHUB_URL], check=True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
-    remotes: list[str] = []
+    attempts: list[tuple[list[str], dict]] = []
 
-    def fake_run_git(cmd, **_kwargs):
-        remotes.append(cmd[6])  # git -C <root> ls-remote --exit-code --heads <remote> <ref>
-        code = 128 if len(remotes) == 1 else 2
+    def fake_run_git(cmd, **kwargs):
+        attempts.append((cmd, kwargs["env"]))
+        code = 128 if len(attempts) == 1 else 2
         return subprocess.CompletedProcess(cmd, code, "", "authentication failed")
 
     monkeypatch.setattr(gitops.netretry, "run_git", fake_run_git)
 
     assert not gitops.remote_branch_exists(repo, "missing")
-    assert remotes[0] == "origin"
-    assert remotes[1].lower() == "https://x-access-token:tok@github.com/o/r.git"
+    (plain_cmd, plain_env), (retry_cmd, retry_env) = attempts
+    assert plain_cmd == retry_cmd
+    assert plain_cmd[3:] == ["ls-remote", "--exit-code", "--heads", "origin", "refs/heads/missing"]
+    assert _header(plain_env) == ""
+    assert _header(retry_env) == TOKEN_HEADER
 
 
 def test_sync_tracking_ref_fetches_a_present_branch(tmp_path):
