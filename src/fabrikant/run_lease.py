@@ -30,9 +30,13 @@ def run_lease_anchor(project: str, run_id: str) -> Path:
 
 @contextmanager
 def held(project: str, run_id: str) -> Iterator[None]:
-    """Holds the run's liveness lease (heartbeat) for the duration of the block."""
+    """Holds the run's liveness lease (heartbeat) for the duration of the block.
+
+    Raises :class:`~fabrikant.gitops.LeaseHeldError` if another live process already runs
+    ``run_id`` (e.g. a concurrent resume of the same approved run): the duplicate start fails
+    before touching the record, and the owner keeps its lease."""
     lease = HeartbeatLease(run_lease_anchor(project, run_id))
-    lease.start()
+    lease.start(exclusive=True)
     try:
         yield
     finally:

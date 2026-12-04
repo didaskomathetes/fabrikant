@@ -468,6 +468,10 @@ def lease_held_by_other(wt: Path, now: float | None = None) -> bool:
     return _pid_alive(lease.pid)
 
 
+class LeaseHeldError(RuntimeError):
+    """`HeartbeatLease.start(exclusive=True)`: another live process already holds the lease."""
+
+
 class HeartbeatLease:
     """Holds a lease file next to ``anchor`` via heartbeat thread until `release()` (ADR 0028).
 
@@ -481,8 +485,15 @@ class HeartbeatLease:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._beat, daemon=True, name=f"fabrikant-lease-{wt.name}")
 
-    def start(self) -> None:
+    def start(self, *, exclusive: bool = False) -> None:
+        """Writes the lease and starts the heartbeat.
+
+        exclusive: raise :class:`LeaseHeldError` instead of taking over a lease another live
+        process holds (check and write are atomic under `lease_lock`). Otherwise the loser
+        would overwrite the owner's lease and remove it on release, leaving the owner without one."""
         with lease_lock(self._wt):
+            if exclusive and lease_held_by_other(self._wt):
+                raise LeaseHeldError(t("gitops.lease_held_by_other", path=lease_path(self._wt)))
             write_lease(self._wt, self._token)
         self._thread.start()
 
