@@ -616,6 +616,26 @@ def test_validation_rejects_bad_values(extra, message):
     assert any(message in e for e in _errors({"type": "git", "push": True, **extra}))
 
 
+@pytest.mark.parametrize(
+    "pattern", ["/.github/workflows/**", "./.github/**", "../x/**", "a/../b", ".github\\workflows"]
+)
+def test_validation_rejects_globs_that_never_match_a_repo_path(pattern):
+    """git paths have no leading `/`, no `.`/`..` segments and no backslashes: such a glob would protect nothing."""
+    errors = _errors({"type": "git", "push": True, "approval_paths": [pattern]})
+    assert any("relative to the repository root" in e for e in errors)
+
+
+@pytest.mark.parametrize("pattern", [".github/workflows", ".github"])
+def test_a_directory_glob_without_slash_covers_the_directory(tmp_path, pattern):
+    """`.github/workflows` (no trailing `/`) protects the files below it, not only a file of that name."""
+    repo, _origin = _make_repo(tmp_path)
+    _write(repo, WORKFLOW, "on: push\n")
+
+    res = git._step_git(_ctx(repo), _step(approval_paths=[pattern], push_identity="workflow_pusher"))
+
+    assert res["needs_approval"] is True
+
+
 # ── approval channels: only where the diff is shown ──────────────────────────
 
 _GATE_RECORD = {

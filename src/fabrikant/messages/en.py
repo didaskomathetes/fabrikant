@@ -819,6 +819,7 @@ MESSAGES: dict[str, str] = {
     "pushgate.what": "push of {branch} ({n} commit(s)) touches protected paths: {paths} — approval pushes it as push_identity",
     "pushgate.what_no_identity": "(no push_identity configured: approving will fail)",
     "pushgate.paused": "push of {branch} paused: {n} protected path(s) need approval",
+    "pushgate.approval_path_invalid": "approval_paths glob {pattern!r} never matches: globs are relative to the repository root (no leading '/', no '.' or '..' segments, '/' as separator)",
     "pushgate.identity_name_invalid": "push_identity must match {pattern} (is {name!r})",
     "pushgate.identity_reserved": "push_identity must not be an everyday identity ({reserved}): {name!r}",
     "pushgate.not_github": "push_identity is a GitHub App: the push target ({host}) is not on GitHub (declared gap, ADR proposal 0078)",
@@ -830,5 +831,6 @@ MESSAGES: dict[str, str] = {
     "specs.push_gate_key_only_for_git_push": "{where}: {key} only for git steps with push: true",
     "specs.approval_paths_must_be_globs": "{where}: approval_paths must be a non-empty list of path globs",
     "specs.push_identity_without_approval_paths": "{where}: push_identity has no effect without approval_paths",
+    "specs.push_gate_glob_invalid": "{where}: {error}",
     "specs.push_identity_invalid": "{where}: {error}",
 }

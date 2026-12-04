@@ -157,6 +157,27 @@ def _base(root: Path, head: str, rev_args: list[str], tracked: bool, branch: str
         return EMPTY_TREE  # unrelated histories: show everything
 
 
+def is_protected(path: str, patterns: Iterable[str]) -> bool:
+    """Whether ``path`` or one of its parent directories matches a glob of ``patterns``.
+
+    The parents make the gate fail closed: ``.github/workflows`` (no trailing ``/``) covers the files below it,
+    as a human writing it means, not only a file of that name."""
+    patterns = tuple(patterns)
+    parts = path.split("/")
+    return any(matches_any("/".join(parts[:i]), patterns) for i in range(len(parts), 0, -1))
+
+
+def approval_path_error(pattern: str) -> str:
+    """Validation message for an ``approval_paths`` glob that can never match a git path ("" if it can).
+
+    git paths are relative to the repository root: no leading ``/``, no ``.``/``..`` segments, ``/`` as the
+    separator. A glob outside that form would protect nothing, silently."""
+    segments = pattern.split("/")
+    if pattern.startswith("/") or "\\" in pattern or any(s in (".", "..") for s in segments):
+        return t("pushgate.approval_path_invalid", pattern=pattern)
+    return ""
+
+
 def plan_push(root: Path, branch: str, patterns: Iterable[str], *, tracked: bool) -> PushPlan:
     """The commits ``branch`` would push (not on any ``origin`` ref) and which of their paths match ``patterns``.
 
@@ -171,7 +192,7 @@ def plan_push(root: Path, branch: str, patterns: Iterable[str], *, tracked: bool
     touched = _names(_git(root, "log", "-z", "--format=", "--name-only", "-m", "--no-renames", *rev_args))
     touched |= _names(_git(root, "diff", "-z", "--name-only", "--no-renames", base, head))
     patterns = tuple(patterns)
-    protected = tuple(sorted(p for p in touched if matches_any(p, patterns)))
+    protected = tuple(sorted(p for p in touched if is_protected(p, patterns)))
     return PushPlan(branch, head, base, commits, tuple(sorted(touched)), protected)
 
 

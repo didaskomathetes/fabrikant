@@ -819,6 +819,7 @@ MESSAGES: dict[str, str] = {
     "pushgate.what": "Push von {branch} ({n} Commit(s)) berührt geschützte Pfade: {paths} — die Freigabe pusht ihn als push_identity",
     "pushgate.what_no_identity": "(keine push_identity konfiguriert: die Freigabe wird fehlschlagen)",
     "pushgate.paused": "Push von {branch} pausiert: {n} geschützte(r) Pfad(e) brauchen Freigabe",
+    "pushgate.approval_path_invalid": "approval_paths-Glob {pattern!r} trifft nie: Globs sind relativ zur Repository-Wurzel (kein führendes '/', keine Segmente '.' oder '..', '/' als Trenner)",
     "pushgate.identity_name_invalid": "push_identity muss {pattern} entsprechen (ist {name!r})",
     "pushgate.identity_reserved": "push_identity darf keine Alltags-Identität sein ({reserved}): {name!r}",
     "pushgate.not_github": "push_identity ist eine GitHub App: das Push-Ziel ({host}) liegt nicht auf GitHub (erklärte Lücke, ADR proposal 0078)",
@@ -830,5 +831,6 @@ MESSAGES: dict[str, str] = {
     "specs.push_gate_key_only_for_git_push": "{where}: {key} nur für git-Steps mit push: true",
     "specs.approval_paths_must_be_globs": "{where}: approval_paths muss eine nicht-leere Liste von Pfad-Globs sein",
     "specs.push_identity_without_approval_paths": "{where}: push_identity wirkt nicht ohne approval_paths",
+    "specs.push_gate_glob_invalid": "{where}: {error}",
     "specs.push_identity_invalid": "{where}: {error}",
 }
