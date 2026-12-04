@@ -11,9 +11,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from helpers import put_run, stored_run
 
-from fabrikant import ghapp, gitops, pushgate, specs
+from fabrikant import chat, ghapp, gitops, mcp_server, pushgate, specs
+from fabrikant.auth import Principal
 from fabrikant.engine import run_loop
+from fabrikant.mcp_server import ToolError
 from fabrikant.steps import git
 
 WORKFLOW = ".github/workflows/ci.yml"
@@ -528,3 +531,60 @@ def test_validation_requires_git_push(step):
 )
 def test_validation_rejects_bad_values(extra, message):
     assert any(message in e for e in _errors({"type": "git", "push": True, **extra}))
+
+
+# ── approval channels: only where the diff is shown ──────────────────────────
+
+_GATE_RECORD = {
+    "id": "r1",
+    "project": "p",
+    "loop": "l",
+    "status": "needs_approval",
+    "waiting_step": "push",
+    "approval": {"reason": "gate", "push_branch": "feat", "push_sha": "a" * 40, "push_base": "b" * 40},
+}
+
+
+@pytest.fixture
+def no_resume(monkeypatch):
+    """A resume worker must not start."""
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda *a: pytest.fail("push gate resumed without the diff"))
+
+
+def test_chat_cannot_approve_a_push_gate(runs_dir, no_resume):
+    """Chat (Slack, web chat) shows no diff: a push-gate approval needs the run page (ADR proposal 0078)."""
+    put_run("p", _GATE_RECORD)
+
+    reply = chat._chat("approve r1", "p", who=Principal("alice", "operator"))
+
+    assert "approve it on the run page" in reply
+    stored = stored_run("r1", "p")
+    assert stored["status"] == "needs_approval" and not stored.get("approved_by")
+
+
+def test_mcp_cannot_approve_a_push_gate(runs_dir, no_resume):
+    """An MCP client (possibly an agent) must not approve a push to protected paths."""
+    put_run("p", _GATE_RECORD)
+
+    with pytest.raises(ToolError, match="approve it on the run page"):
+        mcp_server._resume("p", "r1", approve=True)
+    stored = stored_run("r1", "p")
+    assert stored["status"] == "needs_approval" and not stored.get("approved_by")
+
+
+def test_web_ui_can_approve_a_push_gate(runs_dir, monkeypatch):
+    started = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    put_run("p", _GATE_RECORD)
+
+    _reply, resumed = chat._chat_resume("p", "r1", True, actor="alice")
+
+    assert resumed is True and started == ["r1"]
+
+
+def test_chat_can_still_reject_a_push_gate(runs_dir):
+    put_run("p", _GATE_RECORD)
+
+    chat._chat("reject r1", "p")
+
+    assert stored_run("r1", "p")["status"] == "rejected"

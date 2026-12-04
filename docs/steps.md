@@ -203,6 +203,8 @@ builder app never needs the `workflows` permission:
   push_identity: workflow_pusher   # WORKFLOW_PUSHER_APP_ID, _APP_KEY_FILE, _INSTALLATION_ID
 ```
 
+- Approve it on the run page (or with `fabrikant approve` on the host). Chat and MCP show no diff, so they can
+  reject such a run but not approve it.
 - The approval pins the branch, the head commit and the base of the diff. If any of them changed before the
   resumed step pushes, it pushes nothing and fails ("changed since it was approved"); start the loop again to
   review the new state.

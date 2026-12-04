@@ -22,6 +22,7 @@ MESSAGES: dict[str, str] = {
     "chat.cannot_reject": "⚠ {run_id} could not be rejected: {error}",
     "chat.rejected": "⊘ {run_id} rejected — the loop ends here.{detail}",
     "chat.already_approved": "⏳ {run_id} is already approved and waiting for {project}.",
+    "chat.push_gate_needs_run_page": "✖ Run {run_id} waits at a protected-path push gate: approve it on the run page, where the diff is shown (chat and MCP cannot approve it; reject works here).",
     "chat.cannot_approve": "⚠ {run_id} could not be approved: {error}",
     "chat.resume_error": "⚠ {run_id}: {error}",
     "chat.thread_start_failed": "✖ Thread start failed — {run_id} stays needs_approval.",

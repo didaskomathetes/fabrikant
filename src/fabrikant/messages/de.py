@@ -22,6 +22,7 @@ MESSAGES: dict[str, str] = {
     "chat.cannot_reject": "⚠ {run_id} konnte nicht abgelehnt werden: {error}",
     "chat.rejected": "⊘ {run_id} abgelehnt — der Loop endet hier.{detail}",
     "chat.already_approved": "⏳ {run_id} ist bereits freigegeben und wartet auf {project}.",
+    "chat.push_gate_needs_run_page": "✖ Run {run_id} wartet am Push-Gate für geschützte Pfade: gib ihn auf der Run-Seite frei, dort steht der Diff (Chat und MCP können ihn nicht freigeben; ablehnen geht hier).",
     "chat.cannot_approve": "⚠ {run_id} konnte nicht freigegeben werden: {error}",
     "chat.resume_error": "⚠ {run_id}: {error}",
     "chat.thread_start_failed": "✖ Thread-Start fehlgeschlagen — {run_id} bleibt needs_approval.",

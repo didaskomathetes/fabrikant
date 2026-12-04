@@ -467,7 +467,7 @@ _RESUME_FAILURE_MARKERS = ("✖", "⚠")
 
 def _resume(project: str, run_id: str, *, approve: bool) -> ResumeResult:
     """Shared approve/reject: failures (unknown run, wrong status, ...) become tool errors."""
-    reply, resumed = _chat_resume(project, run_id, approve, actor=MCP_ACTOR)
+    reply, resumed = _chat_resume(project, run_id, approve, actor=MCP_ACTOR, shows_diff=False)
     if reply.lstrip().startswith(_RESUME_FAILURE_MARKERS):
         raise ToolError(reply)
     return ResumeResult(ok=resumed if approve else True, reply=reply, run_id=run_id)
