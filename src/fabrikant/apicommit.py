@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import re
 import subprocess
 import sys
@@ -289,6 +290,16 @@ class ApiPusher:
         return None
 
 
+def _refresh_tracking_ref(root: Path, branch: str) -> None:
+    """Fetch `refs/remotes/origin/<branch>` so `--force-with-lease` has a baseline.
+
+    A branch that does not exist remotely yet (first push) makes the fetch fail; the
+    following push creates it, so that error is not fatal here. The push itself still
+    reports authentication or network problems."""
+    with contextlib.suppress(GitError):
+        gitops._git_fetch(root, branch)
+
+
 def push_branch(
     root: Path,
     branch: str,
@@ -308,6 +319,10 @@ def push_branch(
         msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
         raise GitError(msg, msg)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
+        if force:
+            # `--force-with-lease` needs an up-to-date tracking ref; a fresh re-trigger
+            # worktree may never have fetched the remote branch (issue: non-fast-forward).
+            _refresh_tracking_ref(root, branch)
         _git(root, "push", *(["--force-with-lease"] if force else []), "origin", branch)
         return f"push {branch}"
     remote_url = repo or _git(root, "remote", "get-url", "origin")

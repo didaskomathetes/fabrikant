@@ -189,6 +189,9 @@ Generated from the `params:` block of each bundled template; the comment next to
 
 <!-- [[[end]]] -->
 
+Re-triggering an issue is idempotent: `ship` force-pushes the run-owned branch (`force: true`, ADR 0078)
+and `pr` reuses the open PR for that branch instead of creating a duplicate.
+
 ## Examples
 
 ### docs — documentation PRs

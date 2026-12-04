@@ -90,3 +90,4 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0075](0075-kubernetes-step-execution-and-run-orchestrator.md) | Kubernetes execution — steps in isolated pods, the run orchestrator as a job, a shared database (replaces the design proposed in PR #136) | Accepted (2026-12-01) |
 | [0076](0076-code-host-and-issue-host-ports.md) | Code host and issue host are two ports; features work on GitHub and GitLab or declare the gap | Accepted (2026-12-02) |
 | [0077](0077-trigger-health-degraded.md) | Observable trigger health on credential rejection (401/403) | Proposed (2026-12-03) |
+| [0078](0078-force-push-run-owned-work-branches-on-retrigger.md) | Force-push run-owned work branches on re-trigger (`git` step `force`, develop `ship`, reuse PR) | Proposed (2026-12-03) |

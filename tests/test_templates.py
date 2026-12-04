@@ -272,6 +272,13 @@ def test_main_template_list(capsys):
     assert "● develop" in capsys.readouterr().out
 
 
+def test_develop_ship_force_pushes_its_run_owned_branch():
+    """A re-trigger replaces the previous attempt of the same issue (ADR 0078)."""
+    spec = {"name": "t", "loops": {"develop": {"use": "develop", "with": SAMPLE_PARAMS["develop"]}}}
+    steps = expand_spec(spec)["loops"]["develop"]["steps"]
+    assert next(s for s in steps if s.get("name") == "ship")["force"] is True
+
+
 @pytest.mark.parametrize("name", ["docs", "dogfood", "hotfix"])
 def test_commit_add_param_default_and_override(name):
     def ship_add(extra):

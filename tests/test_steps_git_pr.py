@@ -236,6 +236,55 @@ def test_step_git_push_protected(tmp_path):
     assert "BLOCKED" in res["summary"]
 
 
+def _run(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+
+def _out(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_step_git_push_force_replaces_remote_branch_without_tracking_ref(tmp_path):
+    """A re-trigger starts in a fresh worktree (no origin/<branch>) but owns its branch:
+    force-push must replace the previous attempt instead of failing non-fast-forward."""
+    repo = _make_repo(tmp_path)
+    origin = _out(repo, "remote", "get-url", "origin")
+    _run(repo, "checkout", "-q", "-b", "dev")
+    (repo / "old.txt").write_text("old\n")
+    _run(repo, "add", ".")
+    _run(repo, "commit", "-q", "-m", "previous attempt")
+    _run(repo, "push", "-q", "origin", "dev")
+    # Divergent local history (as a fresh run built on base instead of the remote branch)
+    _run(repo, "reset", "-q", "--hard", "HEAD~1")
+    (repo / "new.txt").write_text("new\n")
+    _run(repo, "add", ".")
+    _run(repo, "commit", "-q", "-m", "retriggered attempt")
+    head = _out(repo, "rev-parse", "HEAD")
+    # No remote-tracking ref, exactly like a worktree that only fetched the base branch.
+    _run(repo, "update-ref", "-d", "refs/remotes/origin/dev")
+
+    res = git._step_git(_ctx(repo), {"push": True, "force": True})
+
+    assert res["ok"] is True
+    assert _out(origin, "rev-parse", "refs/heads/dev") == head
+
+
+def test_step_git_push_force_new_branch_creates_it(tmp_path):
+    """`force` on a branch that does not exist remotely yet (fetch finds no ref)."""
+    repo = _make_repo(tmp_path)
+    origin = _out(repo, "remote", "get-url", "origin")
+    _run(repo, "checkout", "-q", "-b", "feature")
+    (repo / "new.txt").write_text("new\n")
+    _run(repo, "add", ".")
+    _run(repo, "commit", "-q", "-m", "first")
+    head = _out(repo, "rev-parse", "HEAD")
+
+    res = git._step_git(_ctx(repo), {"push": True, "force": True})
+
+    assert res["ok"] is True
+    assert _out(origin, "rev-parse", "refs/heads/feature") == head
+
+
 def test_step_git_push_custom_protected(tmp_path):
     repo = _make_repo(tmp_path)
     res = git._step_git(_ctx(repo), {"branch": "dev", "push": True, "protected": ["dev"]})

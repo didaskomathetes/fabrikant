@@ -146,5 +146,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
         if cur in protected or cur == "HEAD":
             return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
         validate_branch_name(cur)
-        summary_parts.append(push_branch(base, cur, protected=protected))
+        # `force`: the run owns its work branch; a re-trigger replaces the remote
+        # state of the failed previous attempt instead of failing non-fast-forward.
+        summary_parts.append(push_branch(base, cur, force=bool(step.get("force")), protected=protected))
     return {"ok": True, "summary": ", ".join(summary_parts) or t("steps.git.no_op")}

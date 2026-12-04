@@ -164,7 +164,7 @@ def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
         if step.get("commit"):
             parts.append("commit")
         if step.get("push"):
-            parts.append("push")
+            parts.append("push (force)" if step.get("force") else "push")
         intent = f"Git: {', '.join(parts) or 'no-op'}"
     elif t == "pr":
         intent = f"PR anlegen: {step.get('repo', '')} (base {step.get('base', 'main')})"

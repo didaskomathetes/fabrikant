@@ -77,6 +77,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `commit` | object | optional | git: commit the worktree changes (add = pathspecs, message = commit message). |
 | `fetch` | boolean | optional | git: fetch before checkout. |
 | `push` | boolean | optional | git: push the branch after commit. |
+| `force` | boolean | optional | git: force-push the branch (with lease) — for a run-owned work branch whose remote state a re-trigger replaces. |
 | `track` | boolean | optional | git: track the branch. |
 | `protected` | boolean | optional | git/pr_review: refuse to touch protected branches. |
 | `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |

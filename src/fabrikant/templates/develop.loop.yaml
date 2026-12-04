@@ -82,7 +82,10 @@ loop:
       commit:
         add: "{commit_add}"
         message: "{title_prefix}: {issue_title} (Issue #{issue_number}, auto)"
+      # The run owns fabrikant/.../<issue>: a re-trigger after a later failure
+      # replaces the previous attempt instead of failing non-fast-forward.
       push: true
+      force: true
     - name: pr
       type: pr
       repo: "{repo}"

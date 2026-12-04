@@ -457,10 +457,15 @@ def test_git_step_pushes_via_push_branch(remote, monkeypatch):
 
     repo, _, _ = remote
     seen = {}
-    monkeypatch.setattr(git_step, "push_branch", lambda base, b, protected: seen.setdefault("b", b) and "push X")
+
+    def fake_push(base, b, *, force=False, protected):
+        seen.update(b=b, force=force)
+        return "push X"
+
+    monkeypatch.setattr(git_step, "push_branch", fake_push)
     commit(repo, "one", **{"a.txt": "1\n"})
-    res = git_step._step_git({"workdir": str(repo)}, {"push": True})
-    assert res == {"ok": True, "summary": "push X"} and seen == {"b": "feat"}
+    res = git_step._step_git({"workdir": str(repo)}, {"push": True, "force": True})
+    assert res == {"ok": True, "summary": "push X"} and seen == {"b": "feat", "force": True}
 
 
 def test_relay_workspace_push_uses_api_in_api_mode(remote, monkeypatch):

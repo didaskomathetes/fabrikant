@@ -415,6 +415,7 @@
   "spec/$defs/step/fix_model": {"types": ["string"]},
   "spec/$defs/step/fix_timeout": {},
   "spec/$defs/step/fix_variant": {"types": ["string"]},
+  "spec/$defs/step/force": {"types": ["boolean"]},
   "spec/$defs/step/gate": {"types": ["boolean"]},
   "spec/$defs/step/github_identity": {"types": ["string"], "values": ["\"dev\"", "\"reviewer\""]},
   "spec/$defs/step/grant_rounds": {},
