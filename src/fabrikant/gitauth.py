@@ -1,8 +1,8 @@
 """Authentication of git's network commands (fetch, push) against the code host (ADR 0062).
 
 GitHub: git uses its own credential setup (e.g. ``gh`` as credential helper); a failed fetch or push is retried with the
-token in the URL (:func:`fabrikant.gitops._git_fetch`, :func:`fabrikant.gitops._git_push`). A host whose provider supplies HTTP headers for the remote
-(GitLab: the GitLab token, :meth:`~fabrikant.hosting.Provider.git_http_headers`) gets them per command through
+developer token as an HTTP header (:func:`github_token_env`, :func:`fabrikant.gitops._git_remote`). A host whose
+provider supplies HTTP headers for the remote (GitLab: the GitLab token, :meth:`~fabrikant.hosting.Provider.git_http_headers`) gets them per command through
 git's environment configuration (``GIT_CONFIG_COUNT``): the token appears neither in the remote URL, nor in the
 process list, nor in git's output.
 """
@@ -15,7 +15,8 @@ import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 
-from .gitenv import append_config, hardened_git_env
+from . import config
+from .gitenv import append_config, basic_auth_headers, hardened_git_env
 from .hosting import HostingError
 from .hosting.select import provider_for_remote
 
@@ -39,6 +40,21 @@ def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str
     url = urllib.parse.urlsplit(remote)
     key = f"http.{url.scheme}://{url.netloc}/.extraHeader"
     return append_config(base, ((key, f"{name}: {value}") for name, value in headers.items()))
+
+
+# User name GitHub expects with an installation or personal access token over HTTP Basic.
+GITHUB_TOKEN_USER = "x-access-token"
+
+
+def github_token_env(base: Mapping[str, str], remote: str, token: str) -> dict[str, str] | None:
+    """``base`` plus git config that sends ``token`` to github.com as HTTP Basic credentials.
+
+    ``None`` unless ``remote`` is an https URL on github.com (the parsed host is compared, not the URL text), so
+    the token never goes to another host or over plain http."""
+    url = urllib.parse.urlsplit(remote)
+    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
+        return None
+    return with_http_headers(base, f"https://{config.GITHUB_HOST}/", basic_auth_headers(GITHUB_TOKEN_USER, token))
 
 
 def remote_env(repo_root: Path) -> dict[str, str] | None:

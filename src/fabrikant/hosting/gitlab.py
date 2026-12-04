@@ -23,7 +23,6 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import time
@@ -36,6 +35,7 @@ from typing import Any
 
 from .. import httpsafe, netretry
 from ..failures import is_auth_rejection
+from ..gitenv import basic_auth_headers
 from .base import (
     GITHUB_HOST,
     Comment,
@@ -665,8 +665,7 @@ class GitLabProvider(Provider):
             token = gitlab_token()
         except HostingError:
             return {}
-        credentials = base64.b64encode(f"{_GIT_USER}:{token}".encode()).decode()
-        return {"Authorization": f"Basic {credentials}"}
+        return basic_auth_headers(_GIT_USER, token)
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:

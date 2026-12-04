@@ -121,3 +121,31 @@ def test_remote_env_without_origin_is_none(tmp_path):
 def test_remote_env_ignores_an_unknown_hosting(tmp_path):
     with spec_context({"hosting": "nowhere"}):
         assert gitauth.remote_env(_repo(tmp_path, "https://h.example/o/r.git")) is None
+
+
+@pytest.mark.parametrize(
+    "remote",
+    ["https://github.com/o/r.git", "https://GitHub.com/o/r.git", "https://user@github.com/o/r.git"],
+)
+def test_github_token_env_sends_basic_auth_to_github(remote):
+    env = gitauth.github_token_env({"KEEP": "1"}, remote, "tok")
+
+    assert env is not None and env["KEEP"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    assert env["GIT_CONFIG_VALUE_0"] == "Authorization: Basic " + base64.b64encode(b"x-access-token:tok").decode()
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "https://codeberg.org/o/r.git",
+        "https://github.com.example.org/o/r.git",
+        "https://github.com@example.org/o/r.git",
+        "https://example.org/github.com/r.git",
+        "http://github.com/o/r.git",
+        "git@github.com:o/r.git",
+        "",
+    ],
+)
+def test_github_token_env_refuses_other_remotes(remote):
+    assert gitauth.github_token_env({}, remote, "tok") is None

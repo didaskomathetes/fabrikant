@@ -9,6 +9,7 @@ command-line precedence and so overrides the repository's own config.
 
 from __future__ import annotations
 
+import base64
 import os
 from collections.abc import Iterable, Mapping
 
@@ -53,3 +54,9 @@ def hardened_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     Use it for every git command fabrikant runs on the host. Appended last, so it also wins over ``base``'s own
     ``GIT_CONFIG_*`` entries for the same keys."""
     return append_config(os.environ if base is None else base, HARDENED_CONFIG)
+
+
+def basic_auth_headers(user: str, token: str) -> dict[str, str]:
+    """HTTP headers that authenticate a git command as ``user`` with ``token`` (HTTP Basic)."""
+    credentials = base64.b64encode(f"{user}:{token}".encode()).decode()
+    return {"Authorization": f"Basic {credentials}"}
