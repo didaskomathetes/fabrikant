@@ -59,7 +59,8 @@ def _file_change_call(item: dict) -> dict:
     raw = item.get("changes")
     changes = raw if isinstance(raw, list) else []
     listed = [f"{c.get('kind', '')} {c.get('path', '')}".strip() for c in changes if isinstance(c, dict)]
-    return {"tool": "file_change", "input": {"changes": listed}}
+    # One string, not a list: the UI's trace label shows the first string argument (`traceToolLabel`).
+    return {"tool": "file_change", "input": {"changes": cap_tool_arg(", ".join(listed))}}
 
 
 def _mcp_call(item: dict) -> dict:

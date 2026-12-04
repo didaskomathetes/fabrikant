@@ -293,7 +293,7 @@ def test_parse_traces_completed_tool_items_in_order():
             "exit_code": 0,
             "status": "completed",
         },
-        {"tool": "file_change", "input": {"changes": ["update x.py", "add y.py"]}, "status": "completed"},
+        {"tool": "file_change", "input": {"changes": "update x.py, add y.py"}, "status": "completed"},
         {"tool": "mcp__gh__get_pr", "input": {"number": 7}, "status": "failed"},
         {"tool": "web_search", "input": {"query": "codex exec json"}},
     ]
@@ -315,7 +315,10 @@ def test_tool_call_caps_long_arguments_and_tolerates_bad_fields():
     assert "output_chars" not in call and "exit_code" not in call
     assert tool_call_from_item({"type": "file_change", "changes": "bad"}) == {
         "tool": "file_change",
-        "input": {"changes": []},
+        "input": {"changes": ""},
     }
+    many = [{"path": f"src/module_{i}.py", "kind": "update"} for i in range(100)]
+    capped = tool_call_from_item({"type": "file_change", "changes": many})
+    assert capped is not None and len(capped["input"]["changes"]) == TOOL_ARG_MAX + 1
     assert tool_call_from_item({"type": "mcp_tool_call", "server": "s", "tool": "t", "arguments": "bad"})["input"] == {}
     assert tool_call_from_item({"type": "reasoning", "text": "hm"}) is None
