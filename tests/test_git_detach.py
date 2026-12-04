@@ -1,7 +1,8 @@
 """git step `detach: true`: read-only loops check out the PR head as a detached HEAD.
 
 A branch can be checked out in one worktree only. A run paused at an approval gate keeps its worktree (and so
-the branch), and every other loop's `checkout -B <branch>` then failed with "already used by worktree"."""
+the branch), and every other loop's `checkout -B <branch>` then failed with "already used by worktree" (git >= 2.42;
+older git silently reset the branch under the other worktree instead — worse). A detached HEAD avoids both."""
 
 from __future__ import annotations
 
@@ -28,12 +29,6 @@ def held_branch(tmp_path):
     run_wt = tmp_path / "run"
     _sh(repo, "worktree", "add", "-q", "--detach", str(run_wt), "main")
     return repo, run_wt
-
-
-def test_branch_checkout_collides_with_a_worktree_that_holds_the_branch(held_branch):
-    _, run_wt = held_branch
-    with pytest.raises(RuntimeError, match="already used by worktree"):
-        git._step_git(_ctx(run_wt), {"branch": "fabrik/7"})
 
 
 def test_detach_checks_out_the_origin_commit_beside_the_holder(held_branch):
