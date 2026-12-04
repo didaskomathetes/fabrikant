@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import contextlib
 import re
 import subprocess
 import sys
@@ -293,11 +292,20 @@ class ApiPusher:
 def _refresh_tracking_ref(root: Path, branch: str) -> None:
     """Fetch `refs/remotes/origin/<branch>` so `--force-with-lease` has a baseline.
 
-    A branch that does not exist remotely yet (first push) makes the fetch fail; the
-    following push creates it, so that error is not fatal here. The push itself still
-    reports authentication or network problems."""
-    with contextlib.suppress(GitError):
-        gitops._git_fetch(root, branch)
+    Runs under `repo_lock` so the fetch is not parallel to a worktree add (issue #460).
+    Only a verified absent remote branch (first push) is tolerated: the following push
+    creates it. Authentication, network, and local fetch failures propagate instead of
+    leaving the lease without a current baseline."""
+    with gitops.repo_lock(root):
+        try:
+            gitops._git_fetch(root, branch)
+        except GitError as fetch_error:
+            try:
+                absent = not gitops._git_remote_ref_exists(root, f"refs/heads/{branch}")
+            except GitError:
+                raise fetch_error from None
+            if not absent:
+                raise
 
 
 def push_branch(

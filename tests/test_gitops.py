@@ -63,6 +63,21 @@ def test_git_fetch_ok(tmp_path):
     gitops._git_fetch(repo)  # darf keine Exception werfen
 
 
+def test_git_remote_ref_exists_verifies_both_cases(tmp_path):
+    repo = _make_repo(tmp_path)
+    assert gitops._git_remote_ref_exists(repo, "refs/heads/main")
+    assert not gitops._git_remote_ref_exists(repo, "refs/heads/missing")
+
+
+def test_git_remote_ref_exists_propagates_a_remote_failure(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", "/nonexistent/.env")
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "/nonexistent/origin.git"], check=True)
+    with pytest.raises(RuntimeError, match="git ls-remote"):
+        gitops._git_remote_ref_exists(repo, "refs/heads/main")
+
+
 def test_git_fetch_failure_no_token(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "")

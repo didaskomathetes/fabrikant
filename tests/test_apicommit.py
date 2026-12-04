@@ -8,6 +8,7 @@ So prüfen die Tests echte Tree-SHAs, Modi, Löschungen und Merge-Parents.
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import re
 import subprocess
@@ -403,6 +404,59 @@ def test_push_branch_git_mode_force_uses_lease(remote):
         push_branch(repo, "feat")
     git(repo, "fetch", "-q", "origin")
     assert push_branch(repo, "feat", force=True) == "push feat"
+
+
+def test_refresh_tracking_ref_tolerates_only_a_verified_missing_branch(tmp_path, monkeypatch):
+    def failing_fetch(*_args):
+        raise GitError("git fetch: boom", "boom")
+
+    monkeypatch.setattr(gitops, "_git_fetch", failing_fetch)
+    monkeypatch.setattr(gitops, "_git_remote_ref_exists", lambda _root, _ref: False)
+    apicommit._refresh_tracking_ref(tmp_path, "feat")  # no raise: the push creates the branch
+
+
+def test_refresh_tracking_ref_propagates_a_fetch_failure_for_an_existing_branch(tmp_path, monkeypatch):
+    checked = []
+
+    def failing_fetch(*_args):
+        raise GitError("git fetch: authentication failed", "authentication failed")
+
+    monkeypatch.setattr(gitops, "_git_fetch", failing_fetch)
+    monkeypatch.setattr(gitops, "_git_remote_ref_exists", lambda _root, ref: checked.append(ref) or True)
+    with pytest.raises(GitError, match="authentication failed"):
+        apicommit._refresh_tracking_ref(tmp_path, "feat")
+    assert checked == ["refs/heads/feat"]
+
+
+def test_refresh_tracking_ref_propagates_the_fetch_error_when_it_cannot_verify(tmp_path, monkeypatch):
+    def failing_fetch(*_args):
+        raise GitError("git fetch: network is down", "network is down")
+
+    def failing_ls_remote(*_args):
+        raise GitError("git ls-remote: network is down", "network is down")
+
+    monkeypatch.setattr(gitops, "_git_fetch", failing_fetch)
+    monkeypatch.setattr(gitops, "_git_remote_ref_exists", failing_ls_remote)
+    with pytest.raises(GitError, match="git fetch: network is down"):
+        apicommit._refresh_tracking_ref(tmp_path, "feat")
+
+
+def test_refresh_tracking_ref_fetches_under_the_repo_lock(tmp_path, monkeypatch):
+    locked = []
+    order = []
+
+    @contextlib.contextmanager
+    def recording_lock(_root):
+        locked.append(True)
+        yield
+
+    def recording_fetch(*_args):
+        order.append(bool(locked))
+
+    monkeypatch.setattr(gitops, "repo_lock", recording_lock)
+    monkeypatch.setattr(gitops, "_git_fetch", recording_fetch)
+    apicommit._refresh_tracking_ref(tmp_path, "feat")
+    assert order == [True]
 
 
 def _diverge_plain(repo: Path, bare: Path) -> None:

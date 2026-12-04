@@ -54,6 +54,7 @@ COMMIT_VIA_GIT = "git"
 COMMIT_VIA_API = "api"
 COMMIT_VIA_MODES = (COMMIT_VIA_GIT, COMMIT_VIA_API)
 DETACHED_HEAD = "HEAD"  # what `rev-parse --abbrev-ref HEAD` prints for a detached worktree
+LS_REMOTE_NO_MATCH = 2  # git's exit code for `ls-remote --exit-code` without a matching ref
 
 
 @dataclass(frozen=True)
@@ -249,6 +250,27 @@ def _git_fetch(repo_root: Path, ref: str | None = None) -> None:
                 return
             raise GitError(f"git fetch (token) fehlgeschlagen: {_redact(p2.stderr.strip())}", p2.stderr)
     raise GitError(f"git fetch fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
+
+
+def _git_remote_ref_exists(repo_root: Path, ref: str) -> bool:
+    """Whether `origin` has `ref` (e.g. `refs/heads/main`), verified through `ls-remote`.
+
+    Only git's exit code 2 ("no matching ref") means absent; authentication, network and
+    local failures raise `GitError` so a caller never mistakes them for a missing branch."""
+    from .gitauth import origin_url, remote_env  # gitauth → hosting → gitops
+
+    args = ["ls-remote", "--exit-code", "--heads", "origin", ref]
+    env = hardened_git_env(remote_env(repo_root))  # a host's own git authentication (GitLab)
+    p = netretry.run_git(["git", "-C", str(repo_root), *args], timeout=300, env=env)
+    if p.returncode not in (0, LS_REMOTE_NO_MATCH):
+        token = _gh_token_safe()
+        auth_url = _github_token_url(origin_url(repo_root), token) if token else None
+        if auth_url:
+            retry = [auth_url if arg == "origin" else arg for arg in args]
+            p = netretry.run_git(["git", "-C", str(repo_root), *retry], timeout=300, env=hardened_git_env())
+    if p.returncode in (0, LS_REMOTE_NO_MATCH):
+        return p.returncode == 0
+    raise GitError(f"git ls-remote fehlgeschlagen: {_redact(p.stderr.strip())}", p.stderr)
 
 
 def worktree_roots() -> list[Path]:
