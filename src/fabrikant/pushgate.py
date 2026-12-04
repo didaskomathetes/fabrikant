@@ -361,11 +361,12 @@ def mint_push_token(identity: AppIdentity, repo: str) -> str:
     return token
 
 
-def _git_push_with_token(root: Path, remote: str, branch: str, token: str) -> str:
+def _git_push_with_token(root: Path, remote: str, branch: str, token: str, head: str) -> str:
+    """``git push`` of the commit ``head`` (not whatever ``branch`` points to by then) to ``branch``."""
     env = github_token_env(os.environ, remote, token)
     if env is None:
         raise HostingNotSupported(t("pushgate.https_remote_needed"))
-    cmd = ["git", "-C", str(root), "push", gitops.ORIGIN, f"refs/heads/{branch}:refs/heads/{branch}"]
+    cmd = ["git", "-C", str(root), "push", gitops.ORIGIN, f"{head}:refs/heads/{branch}"]
     p = netretry.run_git(cmd, timeout=GIT_TIMEOUT_S, env=hardened_git_env(env))
     if p.returncode != 0:
         output = _redact((p.stderr or "").strip())
@@ -373,14 +374,23 @@ def _git_push_with_token(root: Path, remote: str, branch: str, token: str) -> st
     return f"push {branch}"
 
 
-def push_with_identity(root: Path, branch: str, identity_name: str) -> str:
-    """Push ``branch`` as ``identity_name``; the path (API or ``git push``) follows the project's ``commit_via``."""
+def _branch_head(root: Path, branch: str) -> str:
+    return _git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+
+
+def push_with_identity(root: Path, branch: str, identity_name: str, head: str) -> str:
+    """Push ``branch`` at the approved commit ``head`` as ``identity_name``; the path (API or ``git push``)
+    follows the project's ``commit_via``. Raises :class:`GitError` if ``branch`` no longer points to ``head``
+    (checked before a token is minted)."""
     remote, repo = _github_repo(root)
+    if (current := _branch_head(root, branch)) != head:
+        reason = f"head {head[:SHA_SHORT]} → {current[:SHA_SHORT]}"
+        raise GitError(t("pushgate.stale", reason=reason), reason)
     identity = AppIdentity.from_env(identity_name)
     token = mint_push_token(identity, repo)
     if gitops.commit_via() == gitops.COMMIT_VIA_API:
         return ApiPusher(root, repo, token).push(branch).summary
-    return _git_push_with_token(root, remote, branch, token)
+    return _git_push_with_token(root, remote, branch, token, head)
 
 
 def push_approved(root: Path, approved: ApprovedPush, plan: PushPlan, gate: PushGate) -> dict:
@@ -390,7 +400,7 @@ def push_approved(root: Path, approved: ApprovedPush, plan: PushPlan, gate: Push
     if reason := stale_reason(approved, plan):
         return failed(t("pushgate.stale", reason=reason), FailureKind.ENVIRONMENT)
     try:
-        summary = push_with_identity(root, plan.branch, gate.identity)
+        summary = push_with_identity(root, plan.branch, gate.identity, plan.head)
     except LookupError as e:
         return failed(t("pushgate.identity_not_configured", name=gate.identity, missing=e), FailureKind.ENVIRONMENT)
     return {"ok": True, "summary": t("pushgate.pushed", summary=summary, identity=gate.identity)}

@@ -21,6 +21,7 @@ from fabrikant.steps import git
 
 WORKFLOW = ".github/workflows/ci.yml"
 GATE = {"approval_paths": [".github/workflows/**"], "push_identity": "workflow_pusher"}
+HEAD = "c" * 40  # an approved head commit
 
 
 @pytest.fixture(autouse=True)
@@ -190,7 +191,7 @@ def test_nothing_to_push_has_no_protected_paths(tmp_path):
 
 def test_git_push_with_token_needs_https_github_remote(tmp_path):
     with pytest.raises(pushgate.HostingNotSupported, match="https origin"):
-        pushgate._git_push_with_token(tmp_path, "git@github.com:acme/app.git", "feat", "ghs_tok")
+        pushgate._git_push_with_token(tmp_path, "git@github.com:acme/app.git", "feat", "ghs_tok", "c" * 40)
 
 
 def test_git_push_with_token_reports_a_failed_push(tmp_path, monkeypatch):
@@ -198,7 +199,7 @@ def test_git_push_with_token_reports_a_failed_push(tmp_path, monkeypatch):
         pushgate.netretry, "run_git", lambda cmd, timeout, env: subprocess.CompletedProcess(cmd, 1, "", "denied")
     )
     with pytest.raises(pushgate.GitError, match="denied"):
-        pushgate._git_push_with_token(tmp_path, "https://github.com/acme/app.git", "feat", "ghs_tok")
+        pushgate._git_push_with_token(tmp_path, "https://github.com/acme/app.git", "feat", "ghs_tok", "c" * 40)
 
 
 def test_forged_run_variable_does_not_count_as_approval(tmp_path):
@@ -228,12 +229,14 @@ def _paused(tmp_path) -> tuple[Path, Path, dict]:
 def test_approved_push_uses_push_identity(tmp_path, monkeypatch):
     repo, _origin, ctx = _paused(tmp_path)
     calls = []
-    monkeypatch.setattr(pushgate, "push_with_identity", lambda root, branch, name: calls.append((branch, name)) or "ok")
+    monkeypatch.setattr(
+        pushgate, "push_with_identity", lambda root, branch, name, head: calls.append((branch, name, head)) or "ok"
+    )
 
     res = git._step_git(ctx, _step(**GATE))
 
     assert res["ok"] is True
-    assert calls == [("feat", "workflow_pusher")]
+    assert calls == [("feat", "workflow_pusher", ctx[pushgate.APPROVED_PUSH_CTX].head)]  # the approved commit
     assert "workflow_pusher" in res["summary"]
 
 
@@ -314,7 +317,9 @@ def test_run_pauses_and_approval_pushes_with_identity(runs_dir, projects_dir, tm
     repo, origin = _make_repo(tmp_path)
     _spec(projects_dir, repo, "gated", GATE)
     calls = []
-    monkeypatch.setattr(pushgate, "push_with_identity", lambda root, branch, name: calls.append((branch, name)) or "ok")
+    monkeypatch.setattr(
+        pushgate, "push_with_identity", lambda root, branch, name, head: calls.append((branch, name, head)) or "ok"
+    )
 
     rec = run_loop("gated", "s")
 
@@ -329,7 +334,7 @@ def test_run_pauses_and_approval_pushes_with_identity(runs_dir, projects_dir, tm
     rec2 = run_loop("gated", "s", resume_id=rec["id"])
 
     assert rec2["status"] == "pass", rec2
-    assert calls == [("feat", "workflow_pusher")]
+    assert calls == [("feat", "workflow_pusher", rec["approval"]["push_sha"])]
     assert [s["status"] for s in rec2["steps"]] == ["pass", "pass", "pass"]
     assert pushgate.APPROVED_PUSH_CTX not in rec2["vars"]
 
@@ -519,6 +524,7 @@ def test_mint_push_token_is_scoped_to_repo_and_permissions(tmp_path, monkeypatch
 
 def test_push_with_identity_api_path_uses_minted_token(tmp_path, monkeypatch):
     monkeypatch.setattr(pushgate, "_github_repo", lambda root: ("https://github.com/acme/app.git", "acme/app"))
+    monkeypatch.setattr(pushgate, "_branch_head", lambda root, branch: HEAD)
     monkeypatch.setattr(pushgate.AppIdentity, "from_env", classmethod(lambda cls, name: _identity(tmp_path)))
     monkeypatch.setattr(pushgate, "mint_push_token", lambda identity, repo: "ghs_tok")
     monkeypatch.setattr(gitops, "commit_via", lambda: gitops.COMMIT_VIA_API)
@@ -534,12 +540,13 @@ def test_push_with_identity_api_path_uses_minted_token(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pushgate, "ApiPusher", FakePusher)
 
-    assert pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher") == "push feat via API (signed)"
+    assert pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher", HEAD) == "push feat via API (signed)"
     assert seen == {"repo": "acme/app", "token": "ghs_tok", "branch": "feat"}
 
 
 def test_push_with_identity_git_path_sends_token_as_header(tmp_path, monkeypatch):
     monkeypatch.setattr(pushgate, "_github_repo", lambda root: ("https://github.com/acme/app.git", "acme/app"))
+    monkeypatch.setattr(pushgate, "_branch_head", lambda root, branch: HEAD)
     monkeypatch.setattr(pushgate.AppIdentity, "from_env", classmethod(lambda cls, name: _identity(tmp_path)))
     monkeypatch.setattr(pushgate, "mint_push_token", lambda identity, repo: "ghs_tok")
     monkeypatch.setattr(gitops, "commit_via", lambda: gitops.COMMIT_VIA_GIT)
@@ -551,16 +558,26 @@ def test_push_with_identity_git_path_sends_token_as_header(tmp_path, monkeypatch
 
     monkeypatch.setattr(pushgate.netretry, "run_git", fake_run_git)
 
-    assert pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher") == "push feat"
-    assert seen["cmd"][-2:] == ["origin", "refs/heads/feat:refs/heads/feat"]
+    assert pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher", HEAD) == "push feat"
+    assert seen["cmd"][-2:] == ["origin", f"{HEAD}:refs/heads/feat"]  # the approved commit, not the branch
     assert "ghs_tok" not in " ".join(seen["cmd"])  # never in argv
     assert any("extraHeader" in k for k in seen["env"].values())
+
+
+def test_push_with_identity_refuses_a_branch_that_moved_before_minting(tmp_path, monkeypatch):
+    """The branch must still be at the approved commit when the push starts (both paths), else no token is made."""
+    monkeypatch.setattr(pushgate, "_github_repo", lambda root: ("https://github.com/acme/app.git", "acme/app"))
+    monkeypatch.setattr(pushgate, "_branch_head", lambda root, branch: "d" * 40)
+    monkeypatch.setattr(pushgate, "mint_push_token", lambda *a: pytest.fail("no token for a moved branch"))
+
+    with pytest.raises(pushgate.GitError, match="changed since it was approved"):
+        pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher", HEAD)
 
 
 def test_push_identity_refuses_other_hosts(tmp_path, monkeypatch):
     monkeypatch.setattr(pushgate, "origin_url", lambda root, push=False: "https://gitlab.example.com/g/p.git")
     with pytest.raises(pushgate.HostingNotSupported, match="not on GitHub"):
-        pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher")
+        pushgate.push_with_identity(tmp_path, "feat", "workflow_pusher", HEAD)
 
 
 def test_app_identity_from_env(tmp_path):
