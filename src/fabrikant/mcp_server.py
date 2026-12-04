@@ -474,7 +474,8 @@ def _resume(project: str, run_id: str, *, approve: bool) -> ResumeResult:
 
 
 def approve_run(project: _Project, run_id: _RunId) -> ResumeResult:
-    """Approve a ``needs_approval`` run: resumes it (atomic, audited as actor 'mcp')."""
+    """Approve a ``needs_approval`` run: resumes it (atomic, audited as actor 'mcp').
+    A protected-path push gate is refused: it needs the run page, where the diff is shown."""
     return _resume(project, run_id, approve=True)
 
 

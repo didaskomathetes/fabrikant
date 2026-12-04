@@ -218,6 +218,9 @@ builder app never needs the `workflows` permission:
 - Without `push_identity` the gate still pauses; approving then fails with "no push identity configured". A
   push that touches no protected path, or a step without `approval_paths`, pushes exactly as before.
 - GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR proposal 0078).
+- The gate guards this step's push only. For workflow files, the builder app's missing `workflows` permission
+  also blocks every other push path (a second `git` step, `pr_review` fixes, the relay, `git push` in a shell
+  step). For other protected paths, make sure no other step of the loop pushes the branch as the builder.
 - Globs are relative to the repository root (also when the workdir is a monorepo subpath); `*` also crosses `/`.
   A path is protected if it or one of its parent directories matches, so `.github/workflows`, `.github/workflows/`
   and `.github/workflows/**` all cover the whole directory. Validation refuses globs that can never match a git
