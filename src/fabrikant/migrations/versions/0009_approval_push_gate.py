@@ -1,4 +1,4 @@
-"""Protected-path push gate (ADR 0078): ``approvals.push_branch``, ``push_sha``, ``push_base`` and ``diff``.
+"""Protected-path push gate (ADR proposal 0078): ``approvals.push_branch``, ``push_sha``, ``push_base`` and ``diff``.
 
 Nullable columns, native ADD COLUMN on SQLite and PostgreSQL; older approvals have none of them.
 

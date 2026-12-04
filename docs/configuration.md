@@ -299,7 +299,7 @@ the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
 runs.
 
-**Push identity for protected paths (ADR 0078):** the builder app deliberately has no `workflows` permission:
+**Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows` permission:
 a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A `git` step with
 `approval_paths` pauses such a push for approval and then pushes as its `push_identity: <name>`, a second GitHub
 App configured like the others: `<NAME>_APP_ID` (client ID or app ID), `<NAME>_APP_KEY_FILE` (PEM key) and

@@ -186,7 +186,7 @@ variables match (AND across variables, OR across values; missing variable → no
 appears in the approval context (UI, chat, log) as the **why** — next to the **what** (action derived from the
 spec) and the satisfied **condition**. If a referenced variable is missing, the line is omitted.
 
-**Protected-path push gate** (ADR 0078, stage 1): a `git` step with `push: true` and `approval_paths` checks the
+**Protected-path push gate** (ADR proposal 0078, stage 1): a `git` step with `push: true` and `approval_paths` checks the
 commits it is about to push (the branch's commits that are on no `origin` ref yet). If one of them touches a
 matching path, the step pauses the run (`needs_approval`, reason `gate`) instead of pushing, and the approval
 page shows the unified diff of the push — protected paths first, secrets redacted, capped at 60,000 characters with
@@ -212,7 +212,7 @@ builder app never needs the `workflows` permission:
   for that app; with `commit_via: git` the local commits are pushed over https with the token as a header.
 - Without `push_identity` the gate still pauses; approving then fails with "no push identity configured". A
   push that touches no protected path, or a step without `approval_paths`, pushes exactly as before.
-- GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR 0078).
+- GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR proposal 0078).
 - Globs are relative to the repository root (also when the workdir is a monorepo subpath); `*` also crosses `/`,
   and a pattern ending in `/` or `/**` covers the whole directory.
 

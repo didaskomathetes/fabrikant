@@ -8,7 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
-- Protected-path push gate (ADR 0078, stage 1): `git` steps take `approval_paths` (globs) and `push_identity`.
+- Protected-path push gate (ADR proposal 0078, stage 1): `git` steps take `approval_paths` (globs) and `push_identity`.
   A push whose commits touch a protected path (e.g. `.github/workflows/**`) pauses the run as `needs_approval`
   with the diff of the push on the approval page (protected paths first, redacted, capped with a stated cut).
   After approval the step pushes as the separate GitHub App `push_identity` (`<NAME>_APP_ID`,

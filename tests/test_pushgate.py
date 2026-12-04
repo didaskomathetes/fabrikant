@@ -1,4 +1,4 @@
-"""Protected-path push gate of the git step (ADR 0078, stage 1).
+"""Protected-path push gate of the git step (ADR proposal 0078, stage 1).
 
 A push whose commits touch `approval_paths` pauses the run with the diff; after approval the step pushes as
 `push_identity`, refuses a push that changed since (stale), and fails clearly without an identity. Without

@@ -491,7 +491,7 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
 
 
 def _validate_push_gate(st: dict, where: str) -> list[str]:
-    """`approval_paths` / `push_identity` (ADR 0078): only on git steps with `push: true`; globs as a non-empty
+    """`approval_paths` / `push_identity` (ADR proposal 0078): only on git steps with `push: true`; globs as a non-empty
     list; a well-formed identity name that is not an everyday identity. Whether the identity's app is configured
     is checked when the approved push runs: the server's environment is not the validator's."""
     keys = [k for k in (pushgate.APPROVAL_PATHS_KEY, pushgate.PUSH_IDENTITY_KEY) if st.get(k) is not None]

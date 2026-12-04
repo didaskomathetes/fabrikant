@@ -2348,7 +2348,7 @@ function formatApproval(ctx) {
   if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
   if (ctx.push_sha) rows.push(row(t("approval.push"), esc(`${ctx.push_branch || ""} @ ${ctx.push_sha.slice(0, 12)}`)));
   if (!rows.length) return "";
-  // Push-gate diff (ADR 0078): agent-made text, always escaped; capped server-side with a stated cut.
+  // Push-gate diff (ADR proposal 0078): agent-made text, always escaped; capped server-side with a stated cut.
   const diff = ctx.diff ? `<div class="appr-k">${esc(t("approval.diff"))}</div><pre class="appr-diff">${esc(ctx.diff)}</pre>` : "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}${diff}</div>`;
 }

@@ -816,7 +816,7 @@ MESSAGES: dict[str, str] = {
     "pushgate.paused": "push of {branch} paused: {n} protected path(s) need approval",
     "pushgate.identity_name_invalid": "push_identity must match {pattern} (is {name!r})",
     "pushgate.identity_reserved": "push_identity must not be an everyday identity ({reserved}): {name!r}",
-    "pushgate.not_github": "push_identity is a GitHub App: the push target ({host}) is not on GitHub (declared gap, ADR 0078)",
+    "pushgate.not_github": "push_identity is a GitHub App: the push target ({host}) is not on GitHub (declared gap, ADR proposal 0078)",
     "pushgate.https_remote_needed": "push_identity with commit_via: git needs an https origin on github.com (or use commit_via: api)",
     "pushgate.no_identity": "push gate approved, but step '{step}' has no push identity configured (push_identity): nothing pushed",
     "pushgate.stale": "push gate: the push changed since it was approved ({reason}) — nothing pushed; start the loop again to review the new state",

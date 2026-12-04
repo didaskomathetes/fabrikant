@@ -52,7 +52,7 @@ class ApprovalRequest:
     pr_title:    title of this PR — tells the approver WHAT it is about (e.g. which ADR).
     tier:        tier of the loop at the tier gate.
     push_branch, push_sha, push_base:
-                 protected-path push gate (ADR 0078): the branch, the head commit the human approves and the base
+                 protected-path push gate (ADR proposal 0078): the branch, the head commit the human approves and the base
                  of the shown diff — the resumed step refuses to push if any of them changed.
     diff:        unified diff of that push (agent-made, capped; rendered escaped).
     """

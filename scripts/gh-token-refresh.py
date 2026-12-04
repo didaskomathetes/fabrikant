@@ -48,7 +48,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-# JWT signing is shared with the push gate's on-demand tokens (ADR 0078).
+# JWT signing is shared with the push gate's on-demand tokens (ADR proposal 0078).
 from fabrikant.ghapp import JWT_LIFETIME_S, JWT_SKEW_S, AppIdentity  # noqa: F401  (re-exported for callers/tests)
 from fabrikant.ghapp import b64url as _b64url  # noqa: F401
 from fabrikant.ghapp import make_jwt as _make_jwt

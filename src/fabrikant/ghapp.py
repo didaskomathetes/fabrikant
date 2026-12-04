@@ -1,7 +1,7 @@
 """GitHub App authentication: app JWT and installation tokens (ADR 0010).
 
 Shared by ``scripts/gh-token-refresh.py`` (writes the 1h tokens of the everyday identities into the token file) and
-the protected-path push gate (ADR 0078), which mints a token for its ``push_identity`` on demand, scoped down to one
+the protected-path push gate (ADR proposal 0078), which mints a token for its ``push_identity`` on demand, scoped down to one
 repository and the permissions the push needs, and keeps it in memory only.
 
 An identity named ``<name>`` is configured like the builder and reviewer apps: ``<NAME>_APP_ID`` (client ID or

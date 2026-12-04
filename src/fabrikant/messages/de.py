@@ -816,7 +816,7 @@ MESSAGES: dict[str, str] = {
     "pushgate.paused": "Push von {branch} pausiert: {n} geschützte(r) Pfad(e) brauchen Freigabe",
     "pushgate.identity_name_invalid": "push_identity muss {pattern} entsprechen (ist {name!r})",
     "pushgate.identity_reserved": "push_identity darf keine Alltags-Identität sein ({reserved}): {name!r}",
-    "pushgate.not_github": "push_identity ist eine GitHub App: das Push-Ziel ({host}) liegt nicht auf GitHub (erklärte Lücke, ADR 0078)",
+    "pushgate.not_github": "push_identity ist eine GitHub App: das Push-Ziel ({host}) liegt nicht auf GitHub (erklärte Lücke, ADR proposal 0078)",
     "pushgate.https_remote_needed": "push_identity mit commit_via: git braucht einen https-origin auf github.com (oder commit_via: api)",
     "pushgate.no_identity": "Push-Gate freigegeben, aber Step '{step}' hat keine Push-Identität konfiguriert (push_identity): nichts gepusht",
     "pushgate.stale": "Push-Gate: der Push hat sich seit der Freigabe geändert ({reason}) — nichts gepusht; den Loop neu starten, um den neuen Stand zu prüfen",

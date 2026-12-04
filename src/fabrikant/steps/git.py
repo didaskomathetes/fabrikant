@@ -10,7 +10,7 @@ else at the workdir's HEAD (the project branch).
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`). With `approval_paths`, a push whose commits touch a matching path
-pauses the run for approval first and, once approved, is pushed as `push_identity` (`pushgate`, ADR 0078).
+pauses the run for approval first and, once approved, is pushed as `push_identity` (`pushgate`, ADR proposal 0078).
 
 `commit.add` are git pathspecs relative to the workdir (for monorepos the
 project subpath!). Default is `:/` = whole repo. If changes remain after
@@ -135,7 +135,7 @@ def _push(ctx: dict, base: Path, step: dict) -> dict | str:
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
     if step.get("push") and isinstance(ctx.get(pushgate.APPROVED_PUSH_CTX), pushgate.ApprovedPush):
-        # Resumed after a push-gate approval (ADR 0078): fetch/branch/commit ran before the pause; changing the
+        # Resumed after a push-gate approval (ADR proposal 0078): fetch/branch/commit ran before the pause; changing the
         # branch now would only make the approved push stale.
         pushed = _push(ctx, base, step)
         return pushed if isinstance(pushed, dict) else {"ok": True, "summary": pushed}

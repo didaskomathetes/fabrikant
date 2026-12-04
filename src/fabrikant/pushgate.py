@@ -1,4 +1,4 @@
-"""Protected-path push gate of the ``git`` step (ADR 0078, decision 4 — stage 1, without a proposal store).
+"""Protected-path push gate of the ``git`` step (ADR proposal 0078, decision 4 — stage 1, without a proposal store).
 
 A ``git`` step with ``push: true`` and ``approval_paths`` (globs, :mod:`fabrikant.pathglob`) checks the commits it
 is about to push. If one of them touches a matching path, the step does not push: it returns ``needs_approval``
@@ -17,7 +17,7 @@ record, never from run variables: trigger or step output cannot forge it). The s
 
 Without ``push_identity`` the gate still pauses; the approval then fails with "no push identity configured".
 ``push_identity`` is GitHub-specific: on other hosts the approved push fails as unsupported (declared gap,
-ADR 0078 decision 5).
+ADR proposal 0078 decision 5).
 
 What counts as "the commits to push" is what :class:`fabrikant.apicommit.ApiPusher` rebuilds: the branch head
 ``--not --remotes=origin``. The protected-path check takes every path a pending commit touches (merges against each

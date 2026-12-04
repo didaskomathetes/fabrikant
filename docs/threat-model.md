@@ -85,7 +85,7 @@ Boundaries that matter, in order of how much they carry:
 |---|---|---|---|
 | Untrusted values reach shell steps via `env:`, not inline substitution | 2 | ADR 0008 | Accepted |
 | Dual identity: builder ≠ reviewer | 2 | ADR 0010 | Accepted |
-| Protected-path push gate: pushes touching `approval_paths` (e.g. workflows) pause for a human who sees the diff; the approved head is pinned; the push then uses a separate host-only app (`contents`+`workflows`, one repo), so the builder never holds `workflows` | 2 | ADR 0078 | Stage 1 (git step; GitHub only) |
+| Protected-path push gate: pushes touching `approval_paths` (e.g. workflows) pause for a human who sees the diff; the approved head is pinned; the push then uses a separate host-only app (`contents`+`workflows`, one repo), so the builder never holds `workflows` | 2 | ADR proposal 0078 | Stage 1 (git step; GitHub only) |
 | Pattern-based secret redaction in alert log tails | 1 | ADR 0026 | Accepted |
 | Local users, roles (`viewer`/`operator`/`admin`), CSRF, loopback bind, audit fields | 3 | ADR 0030 | Accepted; default mode `none` |
 | Agent env allowlist — agents do not inherit `os.environ` | 1 | ADR 0050 | shipped (`agentenv.build_agent_env`, used by the one-shot backends) |

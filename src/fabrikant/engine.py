@@ -750,7 +750,7 @@ def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
 
 
 def _grant_approved_push(rn: _Run, sname: str, *, resumed: bool) -> None:
-    """Hand the resumed step the push a human approved at its push gate (ADR 0078).
+    """Hand the resumed step the push a human approved at its push gate (ADR proposal 0078).
 
     Only the engine sets it, from the run record, and only for the step the run waited at; any other step runs
     without one. The value is an object, not a string: run variables (trigger input, step output) cannot forge it,
