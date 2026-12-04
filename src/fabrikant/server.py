@@ -1182,7 +1182,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "id": r["id"],
                     "loop": r.get("loop", ""),
                     "started": r.get("started", ""),
-                    "approval": r.get("approval") or {},
+                    # Without the push-gate diff (up to 60k characters each): the run modal loads it with the run.
+                    "approval": {k: v for k, v in (r.get("approval") or {}).items() if k != "diff"},
                     "approval_queued": r.get("approval_queued", ""),
                 }
                 for r in select_pending_approvals(records)

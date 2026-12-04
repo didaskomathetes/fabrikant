@@ -38,6 +38,7 @@ from .gitops import (
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
 from .launcher import LauncherStatus, RunLauncher, create_launcher
+from .pushgate import APPROVED_PUSH_CTX, ApprovedPush
 from .runmodel import FAILED_RUN_STATUSES, RunStatus, StepStatus
 from .runs import (
     RunClaim,
@@ -748,6 +749,18 @@ def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
         rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
 
 
+def _grant_approved_push(rn: _Run, sname: str, *, resumed: bool) -> None:
+    """Hand the resumed step the push a human approved at its push gate (ADR proposal 0078).
+
+    Only the engine sets it, from the run record, and only for the step the run waited at; any other step runs
+    without one. The value is an object, not a string: run variables (trigger input, step output) cannot forge it,
+    and it is never persisted with them."""
+    rn.ctx.pop(APPROVED_PUSH_CTX, None)
+    approved = ApprovedPush.from_record(rn.record, sname) if resumed else None
+    if approved is not None:
+        rn.ctx[APPROVED_PUSH_CTX] = approved
+
+
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
@@ -770,7 +783,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 condition=condition,
             )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
-        outcome = _execute_step(rn, step, i)
+        _grant_approved_push(rn, sname, resumed=resuming and i == start_i + 1)
+        try:
+            outcome = _execute_step(rn, step, i)
+        finally:
+            rn.ctx.pop(APPROVED_PUSH_CTX, None)
         if outcome == "waiting":
             return record
         if outcome == "done":

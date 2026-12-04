@@ -77,6 +77,8 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `commit` | object | optional | git: commit the worktree changes (add = pathspecs, message = commit message). |
 | `fetch` | boolean | optional | git: fetch before checkout. |
 | `push` | boolean | optional | git: push the branch after commit. |
+| `approval_paths` | list of string | optional | git (push: true): path globs relative to the repository root (e.g. .github/workflows/**); a push whose commits touch one pauses the run for approval with the diff, then pushes as push_identity (ADR proposal 0078). |
+| `push_identity` | string | optional | git (push: true, approval_paths): GitHub App identity that pushes after approval, configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; host-only, never given to agents (ADR proposal 0078). |
 | `track` | boolean | optional | git: track the branch. |
 | `protected` | boolean | optional | git/pr_review: refuse to touch protected branches. |
 | `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |

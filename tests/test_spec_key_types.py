@@ -38,6 +38,7 @@ SHARED_MODULES = {
     "backends.copilot": SESSION_TYPES,
     "backends.opencode": SESSION_TYPES,
     "backends.opencode_cli": SESSION_TYPES,
+    "pushgate": ("git",),  # the push gate reads approval_paths/push_identity of the git step
 }
 #: Single keys a step type reads through another type's helper: (type, key) → where.
 BORROWED_KEYS = {("human_gate", "pr"): "steps.pr_review._resolve_pr_number"}

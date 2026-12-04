@@ -371,6 +371,8 @@
         },
         "fetch": { "x-types": ["git"], "type": "boolean", "description": "git: fetch before checkout." },
         "push": { "x-types": ["git"], "type": "boolean", "description": "git: push the branch after commit." },
+        "approval_paths": { "x-types": ["git"], "type": "array", "items": { "type": "string" }, "description": "git (push: true): path globs relative to the repository root (e.g. .github/workflows/**); a push whose commits touch one pauses the run for approval with the diff, then pushes as push_identity (ADR proposal 0078)." },
+        "push_identity": { "x-types": ["git"], "type": "string", "description": "git (push: true, approval_paths): GitHub App identity that pushes after approval, configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; host-only, never given to agents (ADR proposal 0078)." },
         "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
         "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
         "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },

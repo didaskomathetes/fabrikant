@@ -421,6 +421,7 @@ a { color: var(--run); }
 .runapproval .appr-k { color: var(--dim); min-width: 52px; flex-shrink: 0; }
 .runapproval .appr-v { color: var(--text); word-break: break-word; }
 .runapproval .appr-v a { color: var(--acc); }
+.runapproval .appr-diff { max-height: 50vh; overflow: auto; white-space: pre; font-size: 12px; margin: 4px 0 0; padding: 6px; background: var(--bg); border: 1px solid var(--line); font-family: var(--mono); }
 
 /* ---- Chat ---- */
 #chattoggle { margin-left: 14px; }

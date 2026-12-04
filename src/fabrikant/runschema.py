@@ -239,6 +239,11 @@ approvals = Table(
     Column("pr", Text),
     Column("pr_title", Text),
     Column("tier", Integer),
+    # Protected-path push gate (ADR proposal 0078): pinned branch/head/base and the diff the human approves.
+    Column("push_branch", Text),
+    Column("push_sha", Text),
+    Column("push_base", Text),
+    Column("diff", Text),
     CheckConstraint(in_enum("status", ApprovalStatus), name="status"),
     CheckConstraint(_nullable_in_enum("reason", ApprovalReason), name="reason"),
 )

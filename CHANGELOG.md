@@ -8,6 +8,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Protected-path push gate (ADR proposal 0078, stage 1): `git` steps take `approval_paths` (globs) and `push_identity`.
+  A push whose commits touch a protected path (e.g. `.github/workflows/**`) pauses the run as `needs_approval`
+  with the diff of the push on the approval page (protected paths first, redacted, capped with a stated cut).
+  After approval the step pushes as the separate GitHub App `push_identity` (`<NAME>_APP_ID`,
+  `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with a token minted on the host for that one repository and
+  `contents`/`workflows` only — the builder app keeps no `workflows` permission. A push that changed after the
+  approval request is refused; without `push_identity` the approval fails with a clear error. Run store migration
+  `0009` adds the approval columns `push_branch`, `push_sha`, `push_base` and `diff`. GitHub only.
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

@@ -91,7 +91,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0008"
+    assert version == "0009"
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -540,4 +540,32 @@ def test_golden_mark_round_trips_and_migration_0006_to_0007_keeps_rows(sql, tmp_
     with engine.connect() as conn:
         assert "golden" not in {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT count(*) FROM runs").scalar() == 1
+    engine.dispose()
+
+
+def test_push_gate_approval_round_trips_and_migration_0009_keeps_permissions(sql, tmp_path):
+    """ADR proposal 0078: push-gate pins and diff in the SQL store; 0008 → 0009 → 0008 keeps approvals and their
+    permission rows (a table rebuild in the downgrade must not cascade-delete them)."""
+    approval = {"reason": "gate", "push_branch": "feat", "push_sha": "a" * 40, "push_base": "b" * 40, "diff": "+x"}
+    sql.create("p", "pg", _rec(id="pg", status="needs_approval", approval=approval))
+    assert runs.get_run("pg", "p")["approval"] == approval
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'pg.db'}")
+    migrate(engine, "0008")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO approvals (run_id, status, reason) VALUES ('r1', 'pending', 'gate')"))
+        conn.execute(text("INSERT INTO approval_permissions (run_id, seq, permission) VALUES ('r1', 0, 'push')"))
+    migrate(engine)
+    with engine.begin() as conn:
+        assert tuple(conn.exec_driver_sql("SELECT push_sha, diff FROM approvals").one()) == (None, None)
+        conn.execute(text("UPDATE approvals SET push_sha = 'abc', diff = '+x' WHERE run_id = 'r1'"))
+    with engine.begin() as conn:
+        cfg = alembic_config()
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0008")
+    with engine.connect() as conn:
+        assert "push_sha" not in {c["name"] for c in inspect(conn).get_columns("approvals")}
+        assert conn.exec_driver_sql("SELECT count(*) FROM approvals").scalar() == 1
+        assert conn.exec_driver_sql("SELECT count(*) FROM approval_permissions").scalar() == 1
     engine.dispose()

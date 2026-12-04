@@ -192,6 +192,8 @@
   "approval.pr": "pr",
   "approval.prFiles": "geänderte Dateien",
   "approval.tier": "Stufe",
+  "approval.push": "Push-Gate",
+  "approval.diff": "Diff des Pushs (geschützte Pfade zuerst)",
   "approval.title": "⏸ Freigabe-Kontext",
   "llm.switchFailed": "LLM-Provider wechseln fehlgeschlagen: {error}",
   "llm.none": "kein Provider konfiguriert",

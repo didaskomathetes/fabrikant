@@ -188,8 +188,14 @@ def _start_resume_worker(project: str, run: dict) -> bool:
     return True
 
 
-def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = None) -> tuple[str, bool]:
+def _chat_resume(
+    project: str, run_id: str, approve: bool, actor: str | None = None, *, shows_diff: bool = True
+) -> tuple[str, bool]:
     """Approve/reject a needs_approval run.
+
+    ``shows_diff``: the caller's channel shows the approval's diff (the run page). Chat and MCP do not, so they
+    cannot approve a protected-path push gate (ADR proposal 0078: the human decides on the rendered diff; an MCP
+    client may be an agent); rejecting stays possible.
 
     Returns (reply, resumed): resumed=True if a resume worker for the
     run exists — NOT that it has already written "running" to disk.
@@ -214,6 +220,8 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
         except PreconditionError as e:
             return t("chat.cannot_reject", run_id=run["id"], error=e), False
         return t("chat.rejected", run_id=run["id"], detail=detail), False
+    if not shows_diff and ApprovalRequest.from_dict(run.get("approval")).is_push_gate:
+        return t("chat.push_gate_needs_run_page", run_id=run["id"]), False
     with _resume_guard:
         already = run_id in _resume_workers
     if already:
@@ -406,7 +414,8 @@ def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal
     if low.startswith(("approve ", "freigeben ")):
         rid = parts[1] if len(parts) > 1 else ""
         run_rec = get_run(rid, None)
-        reply, _ = _chat_resume(run_rec["project"] if run_rec else project_hint, rid, True, actor=actor)
+        project = run_rec["project"] if run_rec else project_hint
+        reply, _ = _chat_resume(project, rid, True, actor=actor, shows_diff=False)
         return reply
     if low.startswith(("reject ", "ablehnen ")):
         rid = parts[1] if len(parts) > 1 else ""
