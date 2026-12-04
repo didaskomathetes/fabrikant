@@ -12,7 +12,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | Command | Purpose |
 |---|---|
 | `init [<dir>]` | Scaffold a project directory (specs, fabrikant.env, plugin skeleton) |
-| `list` | Show projects + loops |
+| `list [--json]` | Show projects + loops |
 | `validate [<specs>...] [--offline]` | Validate specs |
 | `project add <path>` | Register the fabrikant spec of a target repository (ADR 0047) |
 | `template list` | List all templates (bundled + user dir) with required parameters |
@@ -48,6 +48,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | Command | Argument | Meaning |
 |---|---|---|
 | `init` | `<dir>` | Target directory (default: current directory) |
+| `list` | `--json` | Result as JSON (incl. run state) |
 | `validate` | `<specs>...` | Only these spec files (default: all sources) |
 | `validate` | `--offline` | Skip checks that depend on this machine, such as the root directory (for CI) |
 | `project` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |

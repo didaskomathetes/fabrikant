@@ -2,16 +2,16 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13)
-**Origin:** follow-up to PR #348 (Sonar quality report in the PR review).
+**Status:** Accepted (2026-11-13); references fixed 2026-12-02
+**Origin:** follow-up to the PR that added the Sonar quality report to the PR review.
 
 ## Context
 
-Until native PR analysis (community branch plugin, PR #524),
+Until native PR analysis (community branch plugin),
 `scripts/sonar-scan.sh --pr <n>` created a separate SonarQube project
 `<org>:fabrikant:pr-<n>` per PR, because the Community Edition could not do
 PR analysis at the time. After merge or close of the PR the project was never removed
-and accumulated in SonarQube (one project per historical PR). Since #524,
+and accumulated in SonarQube (one project per historical PR). Since then,
 **no** more `:pr-<n>` projects are created — the set of legacy projects
 is static and is only being reduced.
 

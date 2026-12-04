@@ -33,6 +33,7 @@ class PodRequest:
     memory: str = ""
     cpus: str = ""
     work_size: str = ""
+    tmp_size: str = ""  # /tmp volume; empty: the sandbox default
     user: str = ""  # "uid:gid"; empty: the unprivileged default
 
     def to_json(self) -> str:

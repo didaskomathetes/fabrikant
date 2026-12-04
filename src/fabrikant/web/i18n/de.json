@@ -6,6 +6,7 @@
   "header.lang": "Sprache wechseln",
   "health.online": "online",
   "health.offline": "offline",
+  "health.degraded": "beeinträchtigt",
   "login.title": "Anmelden",
   "login.user": "Benutzer",
   "login.password": "Passwort",

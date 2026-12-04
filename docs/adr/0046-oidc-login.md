@@ -2,8 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13)
-**Affects:** auth modes from ADR 0030 (foreseen there as follow-up issue #160), principle "stdlib + PyYAML" (issue #160).
+**Status:** Accepted (2026-11-13); references fixed 2026-12-02
+**Affects:** auth modes from ADR 0030 (foreseen there as a follow-up), principle "stdlib + PyYAML".
 
 ## Context
 

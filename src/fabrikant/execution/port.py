@@ -78,7 +78,8 @@ class Execution(Protocol):
         Returns ``False`` when no result came back (the runtime failed before or after the command).
 
         Raises:
-            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied."""
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied. A rejection a
+                fresh session may heal is a ``SandboxResultRejected`` with ``retryable`` set."""
         ...
 
     def discard(self) -> None:

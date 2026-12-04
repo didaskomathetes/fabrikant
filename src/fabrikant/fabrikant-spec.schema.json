@@ -387,7 +387,7 @@
           "description": "pr/issue: labels to set (list or comma-separated string)."
         },
         "prompt": { "x-types": ["agent", "llm"], "type": "string", "description": "agent/llm: prompt text (template allowed). agent: exactly one of prompt/prompt_file." },
-        "prompt_file": { "x-types": ["agent", "review"], "type": "string", "description": "agent/review: prompt file path (relative to the project root)." },
+        "prompt_file": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent/review/pr_review: prompt file path (relative to the project root). pr_review: replaces the built-in review template." },
         "backend": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent/review/pr_review: agent backend name (default: installation default; must be a known backend)." },
         "model": { "x-types": ["agent", "llm", "review", "pr_review", "human_gate"], "type": "string", "description": "agent/llm/review/pr_review: model name. review/pr_review: required (must differ from the builder model, ADR 0003)." },
         "endpoint": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend endpoint override." },
@@ -418,8 +418,17 @@
         "permissions": {
           "x-types": ["agent", "review", "pr_review"],
           "type": "array",
-          "items": { "type": "string" },
-          "description": "agent: tool permissions for the session."
+          "items": {
+            "type": "object",
+            "required": ["permission", "action"],
+            "properties": {
+              "permission": { "type": "string", "description": "Tool name, e.g. bash, edit, read, webfetch." },
+              "pattern": { "type": "string", "description": "Pattern the rule applies to (default *)." },
+              "action": { "type": "string", "enum": ["allow", "deny", "ask"] }
+            },
+            "additionalProperties": false
+          },
+          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
@@ -496,7 +505,7 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/step" },
-          "description": "verify: check-list of steps that must all pass (issue #117)."
+          "description": "verify: check-list of steps that must all pass."
         },
         "target": { "x-types": ["review"], "type": "string", "description": "review: review target (default: the worktree diff)." },
         "max_rounds": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: max review/fix rounds (integer >= 0; 0 = review only, ADR 0039)." },
@@ -507,8 +516,10 @@
         "fix_timeout": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: fix agent timeout in seconds (integer >= 1)." },
         "fix_check_timeout": { "x-types": ["pr_review"], "$ref": "#/$defs/numeric", "description": "pr_review: fix check timeout in seconds (integer >= 1)." },
         "fix_checks": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
+        "allowed_mentions": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered." },
         "fix_checks_sandboxed": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
-        "fix_commit": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: commit fix rounds to the PR branch." },
+        "comment_only": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: post every verdict as a COMMENT review instead of APPROVE / REQUEST_CHANGES (the loop never approves or blocks a PR)." },
+        "fix_commit": { "x-types": ["pr_review"], "type": "string", "default": "fabrikant: review fixes ({run_id})", "description": "pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`." },
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
@@ -602,7 +613,7 @@
         },
         {
           "if": { "properties": { "type": { "const": "pr_review" } } },
-          "then": { "required": ["repo", "model"] }
+          "then": { "required": ["model"] }
         },
         {
           "if": { "properties": { "type": { "const": "alert_route" } } },
@@ -671,7 +682,7 @@
         "replay_protection": {
           "x-types": ["on_webhook"],
           "type": "boolean",
-          "description": "on_webhook: require timestamp + nonce in the signature (replay protection, issue #60)."
+          "description": "on_webhook: require timestamp + nonce in the signature (replay protection, ADR 0058)."
         },
         "source": {
           "x-types": ["on_alert"],

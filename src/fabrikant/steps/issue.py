@@ -57,6 +57,7 @@ from collections.abc import Iterable, Mapping
 from ..context import _cond_matches, _substitute
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
+from ..hosting.base import HostingRefused
 from ..i18n import t
 from ..runmodel import FailureKind
 from .pr import _normalize_labels
@@ -131,6 +132,11 @@ def _step_issue(ctx: dict, step: dict) -> dict:
     provider = get_provider(repo)
     try:
         return _HANDLERS[action](ctx, step, repo, number, provider)
+    except HostingRefused as e:
+        # the adapter translated a rejected credential into the port error (ADR 0076);
+        # the host's diagnostic body rides on the error (``detail``) — the step never
+        # reads a raw response
+        return _fail(f"{action} failed (HTTP {e.status}): {e.detail}", Failure(FailureKind.ENVIRONMENT))
     except urllib.error.HTTPError as e:
         detail = ""
         with contextlib.suppress(Exception):  # body read is best-effort

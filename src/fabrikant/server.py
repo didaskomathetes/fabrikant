@@ -42,6 +42,7 @@ from . import (
     sessionlog,
     spec_proposals,
     stream,
+    trigger_health,
     webhook,
 )
 from . import llm as llm_registry
@@ -1146,6 +1147,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         pending_proposals: dict[str, list[spec_proposals.SpecProposal]] = {}
         for pr in spec_proposals.list_proposals(spec_proposals.ProposalStatus.PENDING):
             pending_proposals.setdefault(pr.project, []).append(pr)
+        degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
         for name, spec in load_projects().items():
             if spec.get("_error"):
                 projects.append({"name": name, "error": spec["_error"]})
@@ -1157,6 +1159,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             last = last_run_per_loop(parse_runs(records, name))
             loops = []
             for lname, ldef in spec.get("loops", {}).items():
+                effective = pause.effective_state_detail(name, lname)
                 loops.append(
                     {
                         "name": lname,
@@ -1165,10 +1168,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                         "steps": [s.get("name", s.get("type")) for s in ldef.get("steps", [])],
                         "last": last.get(lname),
                         "state": pause.get_state(name, lname),
-                        "effective_state": pause.effective_state(name, lname),
+                        "effective_state": effective["state"],
+                        "effective_until": effective["until"],
                     }
                 )
             repo = spec.get("repo") or {}
+            degraded = degraded_by_project.get(name, [])
             # Open approval requests (needs_approval) for the project view:
             # count + expandable list (newest first). Compact projection
             # — the full record comes via /api/run/<id> when the modal opens.
@@ -1193,6 +1198,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "branch": repo.get("branch", "-"),
                     "github": spec.get("github", ""),
                     "notify": sorted((spec.get("notify") or {}).keys()),
+                    "degraded": bool(degraded),
+                    "trigger_health": [e.to_dict() for e in degraded],
                     "state": pause.get_state(name),
                     "loops": loops,
                     "pending_approvals": approvals,

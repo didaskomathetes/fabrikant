@@ -64,6 +64,12 @@ def test_latest_marker_wins_and_text_is_cleaned():
     assert esc == escalation.Escalation("blocked", "Braucht MAS-PR.", f"{PR_URL}#issuecomment-3")
 
 
+def test_pre_rename_marker_is_read():
+    comments = [_comment("Needs a human.\n<!-- fabrik-escalate kind=stalled -->", 1)]
+    esc = escalation.Escalation.from_comments(comments)
+    assert esc == escalation.Escalation("stalled", "Needs a human.", f"{PR_URL}#issuecomment-1")
+
+
 def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
     assert escalation.Escalation.from_comments([_comment("<!-- fabrikant-escalate kind=panic -->")]).kind == "blocked"
     manual = escalation.Escalation.from_comments([_comment("nur Text")])

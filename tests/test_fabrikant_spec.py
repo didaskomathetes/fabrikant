@@ -497,7 +497,7 @@ def test_develop_review_fix_rounds_are_bounded_and_checked():
     review = _loop_steps("develop")["review"]
     assert review["fix_timeout"] == 1800
     develop_test_cmd = spec["vars"]["test_cmd"] + " --cov=src --cov-report=xml:coverage.xml"
-    assert review["fix_checks"] == [spec["vars"]["lint_cmd"], develop_test_cmd]
+    assert review["fix_checks"] == ["true", spec["vars"]["lint_cmd"], develop_test_cmd]  # autofix_cmd default: no-op
     assert _loop_steps("develop")["merge"]["update_branch"] is True
 
 

@@ -25,7 +25,10 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 The active provider is persisted in `state/active_llm` (survives restarts); the default is the first configured
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The LLM sees the
 current specs + the latest failed runs; if it proposes a spec change, it is validated and waits for
-`apply <project>` (nothing is written without consent). While an LLM call is running, the chat shows animated
+`apply <project>` (nothing is written without consent). Thinking output (`reasoning_content`/`reasoning` or
+`<think>…</think>` in the answer) is kept out of the visible answer and out of the proposal. An open yaml fence at
+the end (truncated answer) is still recovered if the YAML parses completely; the chat then shows a truncation note.
+While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar.
 
@@ -53,6 +56,15 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the
   key separately from the DB.
+- Connections are **host state**: on Kubernetes (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, or
+  `sandbox.kubernetes.enabled` in the Helm chart) a sandboxed step runs in a worker pod that does not have the
+  server's state database, so UI-defined connections do not reach it. Configure a complete env provider instead
+  (`FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it
+  with `provider: <env-provider>` (optionally `model: <model>`); a sandboxed `opencode` agent step references
+  `<env-provider>/<model>`. Other agent steps can use `FABRIKANT_AGENT_*` (`connection: env`). The
+  unknown-connection error says this. Stage 3 resolves connections in the run orchestrator, which has the
+  database, and hands only the values a step needs to the execution explicitly; execution pods still get no
+  database access (ADR 0075).
 
 ```yaml
 steps:

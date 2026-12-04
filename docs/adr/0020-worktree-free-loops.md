@@ -1,6 +1,6 @@
 # ADR 0020: Worktree-free loops
 
-**Status:** Accepted (2026-10-20, merge #231; proposed 2026-10-20; changed by ADR 0028)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed by ADR 0028); references fixed 2026-12-02
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR 0021: Issue prioritization via phase labels (`priority_labels`)
 
-**Status:** Accepted (2026-10-20, merge #213; proposed 2026-10-19); references fixed 2026-11-26
+**Status:** Accepted (2026-10-20; proposed 2026-10-19); references fixed 2026-11-26 and 2026-12-02
 **Context:** `refine` and `develop` work through the issue stock via `on_issue`
 reconcile (ADR 0014), **oldest first**. The issues now carry phase labels
 `p0`–`p3` according to the phases in `docs/roadmap.md`. Every phase must be

@@ -1,12 +1,12 @@
 # Runs
 
 A run is a record in the run store (status, steps, variables, approvals) plus a human-readable live log
-`runs/<project>/<id>.log`. Step output is capped at 200 KB. Status: `queued`, `running`, `needs_approval`, `pass`,
+`runs/<project>/<id>.log`. Step output is capped at 200,000 characters. Status: `queued`, `running`, `needs_approval`, `pass`,
 `fail`, `error`, `rejected` (`pass`, `fail`, `error`, `rejected` are terminal). The raw `.log` is served via
 `GET /api/run/<id>/log` and shown on demand in the run panel via the log button (toggle between the formatted
 record view and the raw log). The run panel also has a **Trace** tab: a chronological step timeline from the
 session log (`GET /api/run/<id>/events`) showing each step's status, duration and usage (tokens/cost), with agent
-events (prompt / tool call / message) as drill-down items and the run's artifacts listed at the end (issue #128).
+events (prompt / tool call / message) as drill-down items and the run's artifacts listed at the end.
 
 **Single node:** on start, `fabrikant serve` sets every `running` record to `error` (restart recovery,
 `needs_approval` stays). Two server processes sharing a `runs/` directory are therefore not supported.
@@ -86,8 +86,8 @@ retry:
 
 Short network blips (DNS, dropped connections) usually never reach the run retry: GitHub/GitLab API calls
 and `git fetch`/`push`/`pull` retry themselves first, with growing waits (5 s, 15 s, 30 s, 60 s; about 2 minutes
-in total, `config.NET_RETRY_DELAYS_S`). Only a network error that outlasts these waits fails the step as
-`transient`. API writes are replayed only when that is safe (`netretry.may_replay`): GET/HEAD/PUT/DELETE and
+in total). Only a network error that outlasts these waits fails the step as
+`transient`. API writes are replayed only when that is safe (`fabrikant.netretry`): GET/HEAD/PUT/DELETE and
 PATCH (fabrikant's PATCHes set absolute values) always, and so are POSTs without a repeatable side effect
 (GitHub git blobs/trees, which are content-addressed, and GraphQL queries). Any other POST (new issue, comment,
 GraphQL mutation) is replayed only if it never reached the server (name resolution failed, connection refused). A
@@ -143,10 +143,12 @@ operation.
 
 Next to the run JSONs there is an append-only event store: `$FABRIKANT_HOME/sessionlog.db` (override:
 `FABRIKANT_SESSIONLOG`), WAL mode. Tables: `sessions` (one row per run), `events`
-(`run_start`/`step_start`/`step_done`/`tool_call`/`message`/`cost`/`approval`/`run_end`), `artifacts`,
+(`run_start`/`step_start`/`step_done`/`tool_call`/`step_finish`/`message`/`cost`/`approval`/`run_end`), `artifacts`,
 `checkpoints` (only `pass` steps).
 
 The run JSON stays the single source of truth for the engine — the log is a durable, queryable projection (raw
 data: tokens + cost from the agent, no price table). Agent steps additionally land tool-call events per newly
-seen tool. Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
+seen tool — with the call's arguments (capped), result size and start time — and one `step_finish` event per
+model call with its context tokens (the summed prompt tokens double-count the cache; the step summary shows the
+number of model calls next to the tokens). Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
 sessions win). Log errors never fail a run (best effort).

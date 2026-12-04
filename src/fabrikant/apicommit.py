@@ -308,7 +308,7 @@ def push_branch(
         msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
         raise GitError(msg, msg)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
-        _git(root, "push", *(["--force-with-lease"] if force else []), "origin", branch)
+        gitops._git_push(root, branch, force=force)
         return f"push {branch}"
     remote_url = repo or _git(root, "remote", "get-url", "origin")
     # Decide on the host before a provider (and its credentials) is built.
