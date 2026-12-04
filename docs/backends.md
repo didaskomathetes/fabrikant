@@ -139,6 +139,9 @@ failure text (deduplicated; codex prints banners, warnings and the prompt before
   sandbox.
 - **Tokens yes, cost no:** `codex exec --json` reports tokens per turn (incl. `cached_input_tokens`) but no USD
   cost — the step counts as `unpriced`.
+- **Tool calls in the trace:** completed `command_execution`, `file_change`, `mcp_tool_call` and `web_search` items
+  become the run trace's tool calls (command, changed paths, MCP arguments as `mcp__<server>__<tool>`, query),
+  arguments capped like the other backends, a command's output only as its size.
 - **Auth:** Codex CLI login (ChatGPT plan or `OPENAI_API_KEY` via `codex login`) — belongs in the deployment
   environment, not the spec. Of the environment, the CLI gets only `OPENAI_API_KEY`; with `FABRIKANT_SANDBOX=1`
   the container does not see the host's login either, so set `OPENAI_API_KEY` there. `CODEX_AUTH_JSON_B64` only
