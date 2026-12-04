@@ -194,6 +194,7 @@
   "approval.tier": "tier",
   "approval.push": "push gate",
   "approval.diff": "diff of the push (protected paths first)",
+  "approval.diffFull": "full window (click again to close)",
   "approval.title": "⏸ Approval context",
   "llm.switchFailed": "Switching LLM provider failed: {error}",
   "llm.none": "no provider configured",

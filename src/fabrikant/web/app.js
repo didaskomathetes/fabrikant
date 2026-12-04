@@ -2349,9 +2349,37 @@ function formatApproval(ctx) {
   if (ctx.push_sha) rows.push(row(t("approval.push"), esc(`${ctx.push_branch || ""} @ ${ctx.push_sha.slice(0, 12)}`)));
   if (!rows.length) return "";
   // Push-gate diff (ADR proposal 0078): agent-made text, always escaped; capped server-side with a stated cut.
-  const diff = ctx.diff ? `<div class="appr-k">${esc(t("approval.diff"))}</div><pre class="appr-diff">${esc(ctx.diff)}</pre>` : "";
+  const diff = ctx.diff ? pushDiffHtml(ctx.diff) : "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}${diff}</div>`;
 }
+
+// Push-gate diff, readable: the header (branch, commits, protected paths) and one collapsible section per file
+// with +/− counts and coloured lines (diffHtml). Git plumbing lines (index, ---, +++) are dropped; every
+// file starts open. ⤢ toggles a full-window view. All of it is agent-made text: escaped by esc/diffHtml.
+function pushDiffHtml(text) {
+  const head = [];
+  const files = [];
+  let cur = null;
+  for (const ln of text.split("\n")) {
+    const m = ln.match(/^diff --git a\/.+? b\/(.+)$/);
+    if (m) { cur = { path: m[1], lines: [] }; files.push(cur); continue; }
+    if (cur && /^(index |--- |\+\+\+ |similarity |rename |new file mode|deleted file mode|old mode|new mode)/.test(ln)) continue;
+    (cur ? cur.lines : head).push(ln);
+  }
+  const count = (lines, c) => lines.filter((l) => l.startsWith(c)).length;
+  const sections = files.map((f) => `<details class="pdfile" open><summary><code>${esc(f.path)}</code>
+      <span class="pdadd">+${count(f.lines, "+")}</span> <span class="pddel">−${count(f.lines, "-")}</span></summary>
+      ${diffHtml(f.lines)}</details>`).join("");
+  const headText = head.join("\n").trim();
+  return `<div class="appr-diffwrap"><div class="pdbar"><span class="appr-k">${esc(t("approval.diff"))}</span>
+      <button type="button" class="pdfull" data-act="appr-diff-full" title="${esc(t("approval.diffFull"))}">⤢</button></div>
+    ${headText ? `<pre class="pdhead">${esc(headText)}</pre>` : ""}${sections}</div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act='appr-diff-full']");
+  if (btn) btn.closest(".appr-diffwrap").classList.toggle("full");
+});
 
 // Issue/PR of the run with links (rec.meta comes from the server, see runmeta.py).
 function formatRunMeta(meta) {
