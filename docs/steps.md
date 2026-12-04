@@ -205,6 +205,9 @@ builder app never needs the `workflows` permission:
 
 - Approve it on the run page (or with `fabrikant approve` on the host). Chat and MCP show no diff, so they can
   reject such a run but not approve it.
+- The protected part is shown in full or not at all: if it is longer than the cap, contains a file git shows
+  only as binary (also a text file marked `-diff` in `.gitattributes`) or the value of a known secret, the step
+  fails without pausing and nothing is pushed. Only the rest of the diff is redacted and cut.
 - The approval pins the branch, the head commit and the base of the diff. If any of them changed before the
   resumed step pushes, it pushes nothing and fails ("changed since it was approved"); start the loop again to
   review the new state.

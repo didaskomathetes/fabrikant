@@ -189,13 +189,51 @@ def cap_diff(text: str, limit: int = DIFF_MAX_CHARS) -> str:
     return text[:cut] + "\n" + t("pushgate.diff_cut", shown=cut, total=len(text)) + "\n"
 
 
-def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
+class UnreviewablePush(Exception):
+    """The protected part of a push cannot be shown to the approver in full; the push is refused, not paused."""
+
+
+def _binary_paths(numstat: str) -> list[str]:
+    """Paths git reports as binary in ``--numstat -z`` output (``-<TAB>-<TAB>path``).
+
+    git also reports a text file as binary when ``.gitattributes`` marks it ``-diff``: its content would not be
+    shown either."""
+    return sorted({rec.split("\t", 2)[2] for rec in numstat.split("\0") if rec.startswith("-\t-\t")})
+
+
+def _check_reviewable(
+    root: Path, plan: PushPlan, in_net: list[str], history_only: list[str], patches: str, size: int, limit: int
+) -> None:
+    """Refuse a protected part the human would not see in full (ADR proposal 0078, decisions 4 and 7).
+
+    ``patches``: the protected patches as they would be shown; ``size``: length of the protected part with its
+    header. Refused: content git shows only as "Binary files differ", a known secret value (masking it would hide
+    part of what is approved, pushing it would publish it) and a protected part longer than ``limit`` (the cut
+    would hide the rest)."""
+    numstat = ("--numstat", "-z", "--no-renames", "--no-textconv", "--no-ext-diff")
+    raw = ""
+    if in_net:
+        raw += _git(root, "diff", *numstat, plan.base, plan.head, "--", *_literal(in_net))
+    if history_only:
+        pending = [plan.head, "--not", f"--remotes={gitops.ORIGIN}"]
+        raw += "\0" + _git(root, "log", *numstat, "-m", "--format=", *pending, "--", *_literal(history_only))
+    if binary := _binary_paths(raw):
+        raise UnreviewablePush(t("pushgate.unreviewable_binary", paths=", ".join(binary)))
+    if _redact(patches) != patches:
+        raise UnreviewablePush(t("pushgate.unreviewable_secret"))
+    if size > limit:
+        raise UnreviewablePush(t("pushgate.unreviewable_size", size=size, limit=limit))
+
+
+def render_diff(root: Path, plan: PushPlan, limit: int | None = None) -> str:
     """Unified diff of the push for the approval page: header, protected paths first, then the rest.
 
     Protected paths that only intermediate commits touch (the net diff no longer shows them) follow as per-commit
-    patches. Secret values are redacted; the result is capped at ``limit`` characters with a stated cut. The text
-    is agent-made data: the UI renders it escaped."""
+    patches. The protected part must be shown in full (:func:`_check_reviewable`, else :class:`UnreviewablePush`);
+    in the rest, secret values are redacted and the whole is capped at ``limit`` (default :data:`DIFF_MAX_CHARS`)
+    characters with a stated cut. The text is agent-made data: the UI renders it escaped."""
     root = Path(root)
+    limit = DIFF_MAX_CHARS if limit is None else limit
     net = _names(_git(root, "diff", "-z", "--name-only", "--no-renames", plan.base, plan.head))
     in_net = [p for p in plan.protected if p in net]
     history_only = [p for p in plan.protected if p not in net]
@@ -213,22 +251,29 @@ def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
         *("  " + line for line in oneline.splitlines()),
         "",
     ]
-    parts = ["\n".join(header)]
+    patches = []
     if in_net:
-        parts.append(_git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", *_literal(in_net)))
+        patches.append(_git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", *_literal(in_net)))
     if history_only:
-        parts.append(t("pushgate.diff_history_only", paths=", ".join(history_only)))
+        patches.append(t("pushgate.diff_history_only", paths=", ".join(history_only)))
         log_args = ("log", "-p", "-m", *_DIFF_OPTS, "--format=commit %H%n%s%n", *pending)
-        parts.append(_git(root, *log_args, "--", *_literal(history_only)))
+        patches.append(_git(root, *log_args, "--", *_literal(history_only)))
+    protected = "\n".join([_redact("\n".join(header)), *patches])
+    _check_reviewable(root, plan, in_net, history_only, "\n".join(patches), len(protected), limit)
     # `:/` = the repository root, also when the workdir is a monorepo subpath.
     rest = _git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", ":/", *_literal(plan.protected, exclude=True))
-    if rest.strip():
-        parts.append(rest)
-    return cap_diff(_redact("\n".join(parts)), limit)
+    if not rest.strip():
+        return protected
+    return cap_diff(protected + "\n" + _redact(rest), limit)
 
 
 def pause_result(root: Path, plan: PushPlan, gate: PushGate) -> dict:
-    """Step result that pauses the run before the push (dynamic gate, ADR 0010)."""
+    """Step result that pauses the run before the push (dynamic gate, ADR 0010), or a failure if the protected
+    part of the push cannot be shown in full (:class:`UnreviewablePush`): nothing is pushed either way."""
+    try:
+        diff = render_diff(root, plan)
+    except UnreviewablePush as e:
+        return failed(t("pushgate.unreviewable", branch=plan.branch, reason=e), FailureKind.ENVIRONMENT)
     what = t("pushgate.what", branch=plan.branch, n=len(plan.commits), paths=", ".join(plan.protected[:10]))
     if not gate.identity:
         what += " " + t("pushgate.what_no_identity")
@@ -240,7 +285,7 @@ def pause_result(root: Path, plan: PushPlan, gate: PushGate) -> dict:
             "push_branch": plan.branch,
             "push_sha": plan.head,
             "push_base": plan.base,
-            "diff": render_diff(root, plan),
+            "diff": diff,
         },
         "summary": t("pushgate.paused", branch=plan.branch, n=len(plan.protected)),
     }
