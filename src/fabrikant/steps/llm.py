@@ -122,9 +122,12 @@ def _build_prompt(step: dict, ctx: dict) -> str:
     return prompt
 
 
-def _complete(prov: dict, step: dict, prompt: str, model: str, emit) -> dict:
+def _complete(prov: dict, step: dict, prompt: str, model: str, emit, session_id: str = "") -> dict:
     """LLM call; on ``finish_reason=length`` one retry with multiplied
-    ``max_tokens`` (usage of both calls summed). Exceptions propagate."""
+    ``max_tokens`` (usage of both calls summed). Exceptions propagate.
+
+    ``session_id`` is forwarded as a stable ``x-opencode-session`` header
+    (opencode.ai Go: routing + prompt caching per conversation)."""
     max_tokens = int(step.get("max_tokens", _DEFAULT_MAX_TOKENS))
 
     def _call(budget: int) -> dict:
@@ -136,6 +139,7 @@ def _complete(prov: dict, step: dict, prompt: str, model: str, emit) -> dict:
             temperature=float(step.get("temperature", 0.2)),
             max_tokens=budget,
             timeout=int(step.get("timeout", 180)),
+            session_id=session_id or None,
         )
 
     res = _call(max_tokens)
@@ -200,7 +204,7 @@ def _step_llm(ctx: dict, step: dict, emit) -> dict:
         + ")"
     )
     try:
-        res = _complete(prov, step, prompt, model, emit)
+        res = _complete(prov, step, prompt, model, emit, session_id=ctx.get("run_id", ""))
         text = (res["text"] or "").strip()
     except Exception as e:
         return failed(f"LLM call failed: {e}", classify_exception(e), output="")
