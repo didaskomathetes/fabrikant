@@ -507,7 +507,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "a key file under the state directory",
         secret=True,
     ),
-    EnvVar("FABRIKANT_WORKERS", _R, "Worker pool size for trigger runs", "`4`"),
+    EnvVar(
+        "FABRIKANT_WORKERS",
+        _R,
+        "Worker pool size for trigger runs (loops with `lane: system` start beside the pool)",
+        "`4`",
+    ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),

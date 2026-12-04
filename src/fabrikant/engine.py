@@ -49,6 +49,7 @@ from .runs import (
     loop_run_triggers,
     mark_priority_waiter,
     runs_dir_for,
+    uses_system_lane,
     uses_worktree,
 )
 from .runstore import STORE, PreconditionError, RunStoreError
@@ -1200,6 +1201,15 @@ def pool_status() -> LauncherStatus:
     return _get_launcher().status()
 
 
+def _system_lane(project: str, loop_name: str) -> bool:
+    """Whether trigger runs of the loop use the system lane (``lane: system``); False if the spec is unreadable."""
+    try:
+        loop = (load_projects().get(project) or {}).get("loops", {}).get(loop_name)
+    except Exception:  # noqa: BLE001 - an unreadable spec must not stop the trigger; the run reports it
+        return False
+    return uses_system_lane(loop if isinstance(loop, dict) else None)
+
+
 def _safe_run(
     name: str,
     lname: str,
@@ -1256,7 +1266,10 @@ def _safe_run(
             claim.release()
 
     try:
-        launcher.submit(work)
+        if _system_lane(name, lname):
+            launcher.submit_priority(work)  # beside the pool: never queued behind long runs
+        else:
+            launcher.submit(work)
     except Exception:
         # Submit failed (e.g. invalid FABRIKANT_WORKERS when building the pool):
         # do not suppress the trigger permanently — remove the entry again.

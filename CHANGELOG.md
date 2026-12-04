@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `lane: system` for light, worktree-less loops: their trigger runs start beside the worker pool, so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401).
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

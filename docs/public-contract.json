@@ -327,6 +327,7 @@
   "spec/$defs/loop/insert/[]/after": {"required": true, "types": ["string"]},
   "spec/$defs/loop/insert/[]/steps": {"required": true, "types": ["array"]},
   "spec/$defs/loop/insert/[]/steps/[]": {},
+  "spec/$defs/loop/lane": {"types": ["string"], "values": ["\"default\"", "\"system\""]},
   "spec/$defs/loop/retry": {},
   "spec/$defs/loop/steps": {"required": true, "types": ["array"]},
   "spec/$defs/loop/steps/[]": {},

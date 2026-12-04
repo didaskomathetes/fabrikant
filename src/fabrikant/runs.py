@@ -32,6 +32,12 @@ def uses_worktree(loop: dict) -> bool:
     return loop.get("worktree", True) is not False
 
 
+def uses_system_lane(loop: dict | None) -> bool:
+    """Trigger runs of this loop start beside the worker pool (``lane: system``; validation keeps it to light,
+    worktree-less loops), so housekeeping such as a token refresh never queues behind long agent runs."""
+    return bool(loop) and loop.get("lane") == "system"
+
+
 def loop_lock_key(project: str, loop_name: str, loop: dict | None) -> str:
     """Scope key of a loop from its spec definition (ADR 0028/0020).
 
