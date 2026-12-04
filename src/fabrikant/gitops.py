@@ -468,11 +468,16 @@ def lease_held_by_other(wt: Path, now: float | None = None) -> bool:
     return _pid_alive(lease.pid)
 
 
-class WorktreeLease:
-    """Holds the lease of a run worktree via heartbeat thread until `release()` (ADR 0028).
+class LeaseHeldError(RuntimeError):
+    """`HeartbeatLease.start(exclusive=True)`: another live process already holds the lease."""
 
-    Call `start()` before creating the worktree: that way a foreign cleanup never sees
-    a run's worktree without a lease. All write accesses run under `lease_lock`."""
+
+class HeartbeatLease:
+    """Holds a lease file next to ``anchor`` via heartbeat thread until `release()` (ADR 0028).
+
+    Used for run worktrees (call `start()` before creating the worktree: that way a foreign
+    cleanup never sees a run's worktree without a lease) and for run liveness
+    (:mod:`fabrikant.run_lease`). All write accesses run under `lease_lock`."""
 
     def __init__(self, wt: Path):
         self._wt = wt
@@ -480,8 +485,15 @@ class WorktreeLease:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._beat, daemon=True, name=f"fabrikant-lease-{wt.name}")
 
-    def start(self) -> None:
+    def start(self, *, exclusive: bool = False) -> None:
+        """Writes the lease and starts the heartbeat.
+
+        exclusive: raise :class:`LeaseHeldError` instead of taking over a lease another live
+        process holds (check and write are atomic under `lease_lock`). Otherwise the loser
+        would overwrite the owner's lease and remove it on release, leaving the owner without one."""
         with lease_lock(self._wt):
+            if exclusive and lease_held_by_other(self._wt):
+                raise LeaseHeldError(t("gitops.lease_held_by_other", path=lease_path(self._wt)))
             write_lease(self._wt, self._token)
         self._thread.start()
 
@@ -513,6 +525,10 @@ class WorktreeLease:
             self._thread.join()
         with lease_lock(self._wt):
             release_lease(self._wt, self._token)
+
+
+# Name of the worktree use (ADR 0028); same class as the run-liveness lease.
+WorktreeLease = HeartbeatLease
 
 
 def remove_worktree(repo_root: Path, wt: Path) -> bool:

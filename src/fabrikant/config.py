@@ -187,6 +187,10 @@ TEMPLATE_SUFFIX = ".loop.yaml"
 WORKTREE_LEASE_SUFFIX = ".lease"
 WORKTREE_LEASE_HEARTBEAT_S = 30.0
 WORKTREE_LEASE_TIMEOUT_S = 300.0
+# Run liveness lease: every running run holds `<STATE_DIR>/run-leases/<project>/<run_id>.lease`
+# with the worktree lease's heartbeat cadence and timeout, so a starting server reaps only runs
+# whose owner process is gone (not a CLI run beside it).
+RUN_LEASES_DIRNAME = "run-leases"
 
 DEFAULT_PORT = 8321
 PORT_ENV = "FABRIKANT_PORT"

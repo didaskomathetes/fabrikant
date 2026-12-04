@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, retry_chains
+from . import agent_state, config, connections, hosting, pause, retry_chains, run_lease
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .excerpt import failure_excerpt
@@ -873,7 +873,14 @@ def run_loop(
     if not loop:
         raise SetupError(_t("engine.unknown_loop_available", loop_name=loop_name, v2=list(spec["loops"])))
 
-    with project_github(spec), hosting.spec_context(spec):  # GitHub identities + hosting provider (ADR 0062)
+    # Fix the id up front: the liveness lease must exist before the record says `running`, so a
+    # starting server never reaps this run while it is alive (run_lease).
+    run_id = resume_id or run_id or f"{config.now_id()}-{loop_name}"
+    with (
+        project_github(spec),  # GitHub identities
+        hosting.spec_context(spec),  # hosting provider (ADR 0062)
+        run_lease.held(project_name, run_id),
+    ):
         return _run_loop(
             spec,
             loop,
