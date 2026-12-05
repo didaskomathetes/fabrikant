@@ -537,3 +537,23 @@ def test_withdraw_by_source_or_operator_only(project):
         service.withdraw(req.id, actor=Actor.agent("mcp:other"))
     assert service.withdraw(req.id, actor=Actor.agent("mcp:s")).status is S.WITHDRAWN
     assert store.decision_store().require(req.id).decided_by == "mcp:s"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_cli_shows_the_diff_and_its_rejection_resumes_the_run(host, projects_dir, capsys):
+    from fabrikant import cli
+
+    repo, _origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+
+    cli.main(["requests", "show", request_id])
+    shown = capsys.readouterr().out
+    assert f"=== {WORKFLOW} [protected]" in shown and "+on-push" in shown
+
+    cli.main(["requests", "reject", request_id, "--note", "use the shared workflow"])
+
+    final = get_run(rec["id"], "dp")
+    assert final["status"] == "fail" and final["vars"]["decision_note"] == "use the shared workflow"
+    assert service.get(request_id).decided_by.startswith("cli:")

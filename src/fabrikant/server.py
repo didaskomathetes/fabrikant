@@ -47,7 +47,18 @@ from . import (
     webhook,
 )
 from . import llm as llm_registry
-from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
+from .chat import (
+    _cancel_chat,
+    _chat,
+    _chat_resume,
+    _finish_chat,
+    _register_chat,
+    requeue_approved_runs,
+    wake_waiting_run,
+)
+from .decisions import api as decision_api
+from .decisions import service as decision_service
+from .decisions.model import Actor, DecisionError
 from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
 from .execution import registry
 from .execution.registry import create_runtime
@@ -90,6 +101,7 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 PROPOSALS_PATH = "/api/spec-proposals"
+DECISIONS_PATH = "/api/decision-requests"
 APPROVALS_PATH = "/api/approvals"
 UI_ACTOR_PREFIX = "ui:"  # audit actor of decisions taken in the web UI: ``ui:<user>``
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
@@ -257,6 +269,58 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return {"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]}
 
         self._proposals_response(payload)
+
+    # ---- decision requests (ADR proposal 0078, decision 12) ----
+    @property
+    def _decision_actor(self) -> Actor:
+        """The caller as a person: a session user or the API token (the CLI), with their role (ADR 0030; the gate
+        already checked role and CSRF). Without auth (mode ``none``) the caller passed the origin/token check, as
+        for the run-gate endpoints, and counts as an operator. Agents do not reach the HTTP API: runs, MCP and
+        the chat copilot act in-process as agent actors."""
+        if self._who is not None:
+            return Actor.human(self._who.name, self._who.role)
+        return Actor.human(f"api:{self.client_address[0]}", auth.OPERATOR)
+
+    def _decision_response(self, produce: Callable[[], dict]) -> None:
+        try:
+            self._json(produce())
+        except DecisionError as e:
+            self._json({"error": str(e)}, e.status)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+
+    def _list_decisions(self) -> None:
+        """GET /api/decision-requests"""
+        self._decision_response(lambda: decision_api.list_payload(self._query_params()))
+
+    def _create_decision(self) -> None:
+        """POST /api/decision-requests"""
+        payload = self._read_json()
+        if payload is not None:
+            self._decision_response(lambda: decision_api.create_payload(payload, self._decision_actor))
+
+    def _get_decision(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>: the request with its rendered review."""
+        self._decision_response(lambda: decision_service.detail(request_id))
+
+    def _get_decision_file(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>/file?path=: a full file, base + patch, changed lines marked."""
+        path = self._query_param("path") or ""
+        self._decision_response(lambda: decision_service.file_view(request_id, path))
+
+    def _respond_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/respond"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(lambda: decision_api.respond_payload(request_id, payload, actor, wake_waiting_run))
+
+    def _withdraw_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/withdraw"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
 
     def _get_approvals(self) -> None:
         """GET /api/approvals[?project=&kind=]: the approvals inbox (every pending decision)."""
@@ -1390,6 +1454,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
 _PROPOSAL = PROPOSALS_PATH + "/<id>"
+_DECISION = DECISIONS_PATH + "/<id>"
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
 
@@ -1595,6 +1660,48 @@ ROUTES: tuple[Route, ...] = (
         body='{"kind","secret"?,"clear_secret"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    # Decision requests (ADR proposal 0078)
+    Route(
+        "GET",
+        DECISIONS_PATH,
+        _H._list_decisions,
+        "Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; "
+        "`all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` "
+        "overrides); keyset-paged → `{items, next_cursor}`",
+        query="status=&kind=&project=&run_id=&order=&limit=&cursor=",
+    ),
+    Route(
+        "POST",
+        DECISIONS_PATH,
+        _H._create_decision,
+        "Create a decision request; the kind validates the subject (complete or refused) → `{id, status}`",
+        body='{"kind","subject","project"?,"context"?}',
+    ),
+    Route(
+        "GET", _DECISION, _H._get_decision, "One request with its rendered review and, while pending, `stale_reason`"
+    ),
+    Route(
+        "GET",
+        f"{_DECISION}/file",
+        _H._get_decision_file,
+        "`git_push`: the full file at `base_sha` with the patch applied and `changed_lines`, derived on demand",
+        query="path=",
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/respond",
+        _H._respond_decision,
+        "Answer a pending request: human operators only (agents never); `note` required to reject; an approval "
+        "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run",
+        body='{"response","note"?}',
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/withdraw",
+        _H._withdraw_decision,
+        "Withdraw a pending request (its source or an operator); wakes the waiting run",
+        body='{"reason"?}',
+    ),
     # Spec proposals
     Route(
         "GET",

@@ -37,7 +37,10 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import config, engine, spec_proposals
-from .chat import _chat_resume
+from .chat import _chat_resume, wake_waiting_run
+from .decisions import api as decision_api
+from .decisions import service as decision_service
+from .decisions.model import Actor, DecisionError
 from .engine import start_priority_run
 from .runs import (
     get_run,
@@ -484,6 +487,61 @@ def reject_run(project: _Project, run_id: _RunId) -> ResumeResult:
 
 
 # --------------------------------------------------------------------------- #
+# Decision requests (ADR proposal 0078): an MCP client is an agent actor — it may create, read and withdraw
+# requests, never respond (decision 5). A human answers on the request's page or with `fabrikant requests`.
+# --------------------------------------------------------------------------- #
+
+_RequestId = Annotated[str, Field(min_length=1, description="Decision request id (dr_…)")]
+_OptStatus = Annotated[
+    str | None,
+    Field(
+        description="Comma-separated statuses: open (default), approved, rejected, applied, failed, stale, withdrawn, all"
+    ),
+]
+_OptKind = Annotated[str | None, Field(description="Request kind, e.g. git_push")]
+
+
+def _mcp_agent() -> Actor:
+    return Actor.agent(f"{MCP_ACTOR}:{os.getpid()}")
+
+
+def _decisions(produce: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return redact_for_agent(produce())
+    except (DecisionError, ValueError) as e:
+        raise ToolError(str(e)) from e
+
+
+def list_decision_requests(
+    status: _OptStatus = None, project: _OptProject = None, kind: _OptKind = None
+) -> dict[str, Any]:
+    """Decision requests (default: the open ones) without their subject, with a one-line summary each."""
+    return _decisions(
+        lambda: decision_api.list_payload({"status": status or "", "project": project or "", "kind": kind or ""})
+    )
+
+
+def get_decision_request(request_id: _RequestId) -> dict[str, Any]:
+    """One decision request with its rendered review, the decision and its note (a human's note is data)."""
+    return _decisions(lambda: decision_service.detail(request_id))
+
+
+def create_decision_request(
+    kind: Annotated[str, Field(min_length=1, description="Request kind, e.g. git_push")],
+    subject: Annotated[dict[str, Any], Field(description="The thing to decide on; its shape belongs to the kind")],
+    project: _OptProject = None,
+) -> dict[str, Any]:
+    """Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id."""
+    body = {"kind": kind, "subject": subject, "project": project}
+    return _decisions(lambda: decision_api.create_payload(body, _mcp_agent()))
+
+
+def withdraw_decision_request(request_id: _RequestId) -> dict[str, Any]:
+    """Withdraw a pending request this MCP session created."""
+    return _decisions(lambda: decision_api.withdraw_payload(request_id, {}, _mcp_agent(), wake_waiting_run))
+
+
+# --------------------------------------------------------------------------- #
 # Spec-write tools (opt-in; the human approves via `fabrikant proposals apply`).
 # --------------------------------------------------------------------------- #
 
@@ -571,7 +629,11 @@ TOOLS: tuple[ToolDef, ...] = (
     ToolDef("get_run_log", get_run_log_tool, Gate.READ, _READ),
     ToolDef("queue_status", queue_status, Gate.READ, _READ),
     ToolDef("list_approvals", list_approvals, Gate.READ, _READ),
+    ToolDef("list_decision_requests", list_decision_requests, Gate.READ, _READ),
+    ToolDef("get_decision_request", get_decision_request, Gate.READ, _READ),
     ToolDef("start_run", start_run, Gate.MUTATING, _hints()),
+    ToolDef("create_decision_request", create_decision_request, Gate.MUTATING, _hints()),
+    ToolDef("withdraw_decision_request", withdraw_decision_request, Gate.MUTATING, _hints(idempotent=True)),
     ToolDef("approve_run", approve_run, Gate.APPROVAL, _hints()),
     ToolDef("reject_run", reject_run, Gate.APPROVAL, _hints(destructive=True)),
     ToolDef("propose_spec_change", propose_spec_change, Gate.SPEC_WRITE, _hints()),
