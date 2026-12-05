@@ -129,6 +129,13 @@ def test_deep_link_opens_push_detail_with_per_file_diff(page, fabrikant_url, two
     assert ".github/workflows/ci.yml" in files.nth(0).locator("summary").inner_text()
     assert "src/app.py" in files.nth(1).locator("summary").inner_text()
     assert page.locator("#inbox .pdfile .propdiff .add").count() == 2
+    # Overview lists both files; the protected one is marked and open, the other one starts closed.
+    assert page.locator("#inbox .pdlist li").count() == 2
+    assert page.locator("#inbox .pdlist li").nth(0).locator(".pdprot").count() == 1
+    assert page.locator("#inbox .pdlist li").nth(1).locator(".pdprot").count() == 0
+    assert files.nth(0).get_attribute("open") is not None and files.nth(1).get_attribute("open") is None
+    page.click("#inbox .pdlist [data-act=pd-jump][data-i='1']")
+    page.wait_for_function("document.querySelectorAll('#inbox .pdfile')[1].open")
     # Full width: the diff spans (nearly) the whole inbox column.
     widths = page.evaluate(
         "[document.querySelector('#inbox .appr-diffwrap').offsetWidth, document.querySelector('#inbox').clientWidth]"
@@ -175,7 +182,7 @@ def test_agent_text_is_rendered_escaped(page, two_projects):
     assert XSS in page.inner_text(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']")
     page.click(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']")
     page.wait_for_selector("#inbox .appr-diffwrap")
-    body = page.inner_text("#inbox .inboxdetail")
+    body = page.text_content("#inbox .inboxdetail")  # includes closed file sections
     assert f"touches CI {XSS}" in body and "<script>window.__pwned=2</script>" in body
     assert page.locator("#inbox img, #inbox .inboxdetail script").count() == 0
     assert page.evaluate("window.__pwned") is None

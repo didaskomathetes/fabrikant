@@ -195,6 +195,8 @@
   "approval.push": "Push-Gate",
   "approval.diff": "Diff des Pushs (geschützte Pfade zuerst)",
   "approval.diffFull": "Vollbild (erneut klicken zum Schließen)",
+  "approval.protected": "geschützt",
+  "approval.files": "{n} Datei(en)",
   "approval.title": "⏸ Freigabe-Kontext",
   "llm.switchFailed": "LLM-Provider wechseln fehlgeschlagen: {error}",
   "llm.none": "kein Provider konfiguriert",

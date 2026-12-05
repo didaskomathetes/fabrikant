@@ -2553,14 +2553,33 @@ function pushDiffHtml(text) {
     (cur ? cur.lines : head).push(ln);
   }
   const count = (lines, c) => lines.filter((l) => l.startsWith(c)).length;
-  const sections = files.map((f) => `<details class="pdfile" open><summary><code>${esc(f.path)}</code>
-      <span class="pdadd">+${count(f.lines, "+")}</span> <span class="pddel">−${count(f.lines, "-")}</span></summary>
+  // Protected = named in the header's path list (the indented lines are the commit list, not paths).
+  const listed = head.filter((l) => !l.startsWith("  ")).join("\n");
+  const isProtected = (path) => listed.split(/[\s,]+/).includes(path);
+  const stat = (f) => `<span class="pdadd">+${count(f.lines, "+")}</span> <span class="pddel">−${count(f.lines, "-")}</span>`;
+  const mark = (f) => (isProtected(f.path) ? `<span class="pdprot">${esc(t("approval.protected"))}</span> ` : "");
+  // Overview: every file with its counts; a click opens and scrolls to its section (no hash: the router owns it).
+  const overview = files.length > 1 ? `<ul class="pdlist">${files.map((f, i) =>
+    `<li><a href="javascript:void 0" data-act="pd-jump" data-i="${i}">${mark(f)}<code>${esc(f.path)}</code></a> ${stat(f)}</li>`).join("")}</ul>` : "";
+  // Protected files start open, the rest closed (all open when nothing is protected).
+  const anyProtected = files.some((f) => isProtected(f.path));
+  const sections = files.map((f, i) => `<details class="pdfile" data-i="${i}"${!anyProtected || isProtected(f.path) ? " open" : ""}>
+      <summary>${mark(f)}<code>${esc(f.path)}</code> ${stat(f)}</summary>
       ${diffHtml(f.lines)}</details>`).join("");
   const headText = head.join("\n").trim();
-  return `<div class="appr-diffwrap"><div class="pdbar"><span class="appr-k">${esc(t("approval.diff"))}</span>
+  return `<div class="appr-diffwrap"><div class="pdbar"><span class="appr-k">${esc(t("approval.diff"))} · ${esc(t("approval.files", { n: files.length }))}</span>
       <button type="button" class="pdfull" data-act="appr-diff-full" title="${esc(t("approval.diffFull"))}">⤢</button></div>
-    ${headText ? `<pre class="pdhead">${esc(headText)}</pre>` : ""}${sections}</div>`;
+    ${headText ? `<pre class="pdhead">${esc(headText)}</pre>` : ""}${overview}${sections}</div>`;
 }
+
+document.addEventListener("click", (e) => {
+  const jump = e.target.closest("[data-act='pd-jump']");
+  if (jump) {
+    e.preventDefault();
+    const sec = jump.closest(".appr-diffwrap").querySelector(`.pdfile[data-i="${jump.dataset.i}"]`);
+    if (sec) { sec.open = true; sec.scrollIntoView({ block: "start", behavior: "smooth" }); }
+  }
+});
 
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act='appr-diff-full']");
