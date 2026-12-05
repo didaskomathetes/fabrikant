@@ -23,7 +23,8 @@ depend only on trigger variables, never on what a step found out (e.g. "this iss
 flowchart LR
     S["step executes"] --> R["StepResult<br/>(status, summary, output, verdict,<br/>failure, usage, outputs)"]
     R --> V{"outputs declared<br/>in the spec? type ok?"}
-    V -- "no" --> W["dropped + warning"]
+    V -- "no, not gating" --> W["dropped + warning"]
+    V -- "no, a gate depends on it" --> F["step fails or<br/>step_run request"]
     V -- "yes" --> C["run context<br/>steps.&lt;name&gt;.outputs.&lt;key&gt;"]
     C --> G["approval_when / templates<br/>of later steps"]
     R --> REC["run record + trace<br/>(replay, golden compare)"]
@@ -49,9 +50,12 @@ flowchart LR
      cmd: python3 scripts/issue-gates.py {issue_number} --outputs
    ```
 
-   Types: `enum`, `int` (with bounds), `bool`, `str` (with `max_len`, default 200). An undeclared or invalid value
-   is dropped with a warning; a declared output that the step does not produce is absent (templates referencing
-   it fail the step as a missing variable, as today).
+   Types: `enum`, `int` (with bounds), `bool`, `str` (with `max_len`, default 200), and `json`: a list or dict
+   with limits on depth (`max_depth`, default 4) and encoded size (`max_bytes`, default 16 KiB), whose trust
+   applies to the whole value (5). `json` values can be passed on and compared for presence, never substituted
+   into `cmd`. An undeclared or invalid value is dropped with a warning; a declared output that the step does not
+   produce is absent (templates referencing it fail the step as a missing variable, as today). Both rules yield
+   to decision 5 for outputs a gate depends on.
 
 3. **Namespace, no overwriting.** Outputs live under `steps.<step-name>.outputs.<key>` and are read-only: a step
    can never overwrite trigger variables (`issue_number`, `pr_head_ref`, …) or another step's outputs. The
@@ -67,7 +71,10 @@ flowchart LR
    and summary, like the verdict marker). `http`: `emit:` becomes outputs. `llm`: schema keys become outputs.
    `pr`: `number`, `url`, `title` as outputs. `agent` with a result `schema` (ADR 0071): its validated keys become
    outputs, untrusted. `pr_review`: verdict and finding counts. The old flat variables (`pr_number`, emitted `http` vars, `llm`
-   keys) stay as aliases for one release, with a validation warning, then go.
+   keys) stay as aliases for one release, with a validation warning, then go. So do the flat `decision_*` run
+   variables with which ADR 0078 stage 1 hands a decision to the waiting run; the typed `StepResult.decision`
+   replaces them (#340). An existing ADR 0071 or `llm` schema that no output type can express is rejected by
+   `fabrikant validate` with a migration hint (e.g. "declare `findings` as `json`"), never dropped at runtime.
 
 5. **Trust is a property of the output.** Each output carries `trusted` (bool). A step that reads untrusted input
    (issue or PR text, agent output, a sandboxed step) produces untrusted outputs by default; a spec can mark a
@@ -76,6 +83,13 @@ flowchart LR
    spec-defined values) is allowed in one direction only: **an untrusted output may add a gate (a `step_run`
    decision request, ADR 0078), never waive one**, and a sandboxed step's outputs never decide that same run's
    sandboxing — agent code and prompt-injected text must not choose whether they are gated.
+   - **Gates fail closed.** An output that an `approval_when` gate depends on is required: if it is missing,
+     invalid or cannot be evaluated, the producing step fails or a `step_run` request is created (the gate's
+     choice, default: request); it is never dropped into "condition false". Omitting `trace_run` does not
+     remove the trace-run gate.
+   - **Composition is monotonic.** Static gates (`approval: true`), tier gates and server policy are evaluated
+     independently of outputs; the gates of a step are their union. An untrusted output can add a gate, never
+     remove one that another source requires.
 
 6. **Persisted and visible.** Outputs are stored with the step in the run record (a column or child table in the
    SQL store, ADR 0034; the JSON store as is) and shown in the run view and trace. Replay (ADR 0061) compares

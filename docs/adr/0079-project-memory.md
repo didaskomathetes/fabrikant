@@ -101,8 +101,12 @@ flowchart LR
 5. **Both push and pull.** At run start the engine injects the recalled memories into agent prompts as a marked
    block ("Project memory, approved by …"), separate from untrusted issue text. **Precedence:** the repository's
    own guidance (AGENTS.md/CLAUDE.md, ADRs) and the spec win over memory; the block says so, and a memory that
-   contradicts them is a candidate for promotion (8), not an override; sandboxed runs get it as a file
-   in the carry directory, so no new channel out of the sandbox is needed. During a run or a chat, `recall(query)`
+   contradicts them is a candidate for promotion (8), not an override. **The block is never read back from
+   anything a step can write.** The carry directory is two-way (a sandbox's changes come back through it), so
+   memory is not taken from it: the engine rebuilds the block from the database on every use, verifies each
+   entry's hash against the pinned `run_memory_refs` hash (6), and delivers it to the sandbox through a
+   read-only, one-way input channel (like the step's other inputs, ADR 0054/0075). A mismatch or a missing entry
+   fails the step closed; the block is never injected partly. During a run or a chat, `recall(query)`
    is offered as an MCP and chat tool. A runtime query *from inside the sandbox* needs a host channel through
    the egress proxy and is decided separately.
 
