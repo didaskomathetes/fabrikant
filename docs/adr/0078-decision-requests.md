@@ -146,7 +146,10 @@ flowchart LR
 10. **One approvals inbox.** The web UI has one top-level view of all pending requests of the instance, beside
     the project view. The list is a query over decision requests (filter by project, kind, status; sort by
     `requested_at`); each request opens as its own page (`#/requests/<id>`, the link used in notifications) with
-    the rendering of its kind and the response controls. Project views show counts that link into the inbox. CLI
+    the rendering of its kind and the response controls. Past decisions stay reachable through the same list: a
+    status filter (default: pending; approved, rejected, applied, failed, stale, withdrawn, all) with newest-first
+    paging, and a decided request shows who decided when, the note and the outcome, without response controls.
+    Project views show counts that link into the inbox. CLI
     and MCP list the same requests through the same API. Notification channels — the `needs human` label and
     comment of ADR 0059, chat, Slack — point to a request; they are not mechanisms of their own.
 

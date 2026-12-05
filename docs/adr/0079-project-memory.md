@@ -36,13 +36,16 @@ flowchart LR
 
 ## Decision
 
-1. **Memories live in the run-store database** (SQLite and PostgreSQL, ADR 0034), table `memories`: `id`,
+1. **Memories live in the run-store database** (SQLite and PostgreSQL, ADR 0034; the JSON store does not
+   support memory), table `memories`: `id`,
    `project` (or global), `kind` (`decision`, `goal`, `convention`, `fact`, `gotcha`, extensible), `title`,
    `body` (text), `scopes` (see 2), `tags`, `status` (`active | superseded | expired`), `valid_until`,
    `supersedes_id`, `version`, `content_hash`, `created_by`, `approved_by`, `request_id`, `source_run_id`,
-   timestamps. The system never deletes entries, it only expires or supersedes them, so audit and replay keep
-   working. An admin can **hard-delete** an entry (e.g. it holds personal data that must go); `run_memory_refs`
-   then keep only id and content hash, and a replay reports the entry as deleted.
+   timestamps. **Every version is its own immutable row:** a change inserts a new row with `version + 1` and
+   `supersedes_id` pointing to the previous one, which becomes `superseded`; nothing is edited in place. The
+   system never deletes entries, it only expires or supersedes them, so audit and replay keep working. An admin
+   can **hard-delete** an entry (e.g. it holds personal data that must go): all its versions go, and
+   `run_memory_refs` keep id, version and content hash, so a replay reports the entry as deleted.
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),
@@ -86,9 +89,10 @@ flowchart LR
       cache, no network call per query); a remote provider via a named connection can be added behind the same
       interface. Without the extra, recall uses full text only; a configured but missing extra fails loudly at
       start. A changed model re-embeds without touching the memories. With the Kubernetes runtime (ADR 0075) the
-      model is loaded only by the long-running server: memory vectors are computed when a request is applied,
-      and a run orchestrator job asks the server to embed its recall query instead of loading the model per
-      job; if the server is unreachable, that recall falls back to full text and says so in the run log;
+      model is loaded only by the long-running server, where memory vectors are computed when a request is
+      applied. Run orchestrator jobs recall with full text and do not call the server (ADR 0075 removes
+      orchestrator-to-server calls); vector recall for them needs the model in the job or an embedding
+      connection and is decided when needed;
    4. reciprocal rank fusion, then a token budget.
 
    v1 ships 1, 2 and 4, plus 3 when the extra is installed. Ranking is deterministic per backend (FTS5 and
@@ -102,13 +106,13 @@ flowchart LR
    is offered as an MCP and chat tool. A runtime query *from inside the sandbox* needs a host channel through
    the egress proxy and is decided separately.
 
-6. **Runs record what they were given:** `run_memory_refs` stores memory id and version per run. Replay
+6. **Runs record what they were given:** `run_memory_refs` stores memory id, version and content hash per run. Replay
    (ADR 0061) and golden evals (ADR 0065) pin that set, so a replay sees the same memory, and "why did the agent
    build it this way" stays answerable.
 
-7. **Visibility:** every memory is readable by everyone with access to the project. The ADR 0078 policy (decision 7)
-   has a `read` entry per kind and source that RBAC fills later, so roles can restrict reading without a schema
-   change.
+7. **Visibility:** every memory is readable by every signed-in user (ADR 0030 has no per-project access yet).
+   Restricting reading by role or project is a later RBAC decision; it needs no schema change, because every
+   memory carries its project and scopes.
 
 8. **Promotion to the repository.** Memory is for knowledge that does not belong in the repo yet. A memory that
    has stayed stable can be promoted: fabrikant proposes a PR that moves it into AGENTS.md or an ADR, and the
