@@ -133,10 +133,11 @@ def _step_git(ctx: dict, step: dict) -> dict:
         if step.get("track", True) and _tracked_on_origin(base, branch):
             start_point = f"origin/{branch}"
         if step.get("detach"):
-            # Read-only checkout (review, scan, probe): the commit of the branch, no local branch. A branch can
-            # be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at an
-            # approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
-            if start_point == "HEAD":
+            # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
+            # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
+            # an approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
+            # Origin only: a local branch may carry another run's unpushed commits.
+            if not start_point.startswith("origin/"):
                 raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
             _git(ctx, base, "checkout", "--detach", start_point)
             summary_parts.append(f"detached at {start_point}")

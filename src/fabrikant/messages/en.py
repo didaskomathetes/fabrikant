@@ -640,7 +640,7 @@ MESSAGES: dict[str, str] = {
     "steps.extra_context.no_output": "no output",
     "steps.extra_context.or_false": " (or false)",
     "steps.extra_context.extra_context_not_available": "  ⚠ extra_context {v1} not available: {e}",
-    "steps.git.detach_needs_existing_branch": "git: detach needs a branch that exists on origin or locally: {branch!r}",
+    "steps.git.detach_needs_existing_branch": "git: detach needs a branch that exists on origin: {branch!r}",
     "steps.git.no_op": "no-op",
     "steps.git.blocked_change_s_outside_commit": "BLOCKED: {v1} change(s) outside commit.add not staged: {v2}",
     "steps.git.blocked_push_to_protected_branch": "BLOCKED: push to protected branch '{cur}' refused",

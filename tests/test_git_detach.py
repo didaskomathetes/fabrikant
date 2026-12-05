@@ -64,3 +64,11 @@ def test_detach_validates(tmp_path):
 def test_detach_refuses_misuse(tmp_path, step, message):
     with pytest.raises(ValueError, match=message):
         _validate_spec(_spec(tmp_path, step))
+
+
+def test_detach_refuses_a_branch_that_exists_only_locally(tmp_path):
+    """A local branch may hold another run's unpushed commits: detach reads origin only."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "branch", "local/only")
+    with pytest.raises(ValueError, match="origin"):
+        git._step_git(_ctx(repo), {"branch": "local/only", "detach": True})
