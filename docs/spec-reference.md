@@ -78,6 +78,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fetch` | boolean | optional | git: fetch before checkout. |
 | `push` | boolean | optional | git: push the branch after commit. |
 | `track` | boolean | optional | git: track the branch. |
+| `detach` | boolean | optional | git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit` or `push`. |
 | `protected` | boolean | optional | git/pr_review: refuse to touch protected branches. |
 | `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |
 | `title` | string | optional | pr: PR title. issue (create/edit): issue title. Templates allowed. |
