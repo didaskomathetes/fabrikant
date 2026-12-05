@@ -102,6 +102,13 @@ flowchart LR
    an LLM-interpreted message: the chat shows a link to the request instead of accepting "approve" as text. The
    rule is checked on the actor, not on the channel, so a new channel is closed by default.
 
+   **A rejection says why, and the reason steers the next attempt.** Rejecting needs a note (the UI shows a text
+   box, the CLI takes `--note`); approving may carry one. The note is stored with the decision (audit) and goes
+   back to the source as human-written input: a waiting run receives it as the response's reason and can hand it
+   to its agent (e.g. "rejected: keep the job timeout at 60 min"); for a request that did not block, the next run
+   on the same issue or branch gets the earlier decisions and notes in its context, and an MCP session reads them
+   from the request. A note is trusted as human input but enters prompts as data, like any other context.
+
 6. **Waiting is one engine primitive.** A blocking request pauses its run (status `needs_approval`, the run
    references the request id); the response wakes it — no polling, no failure-and-retry loop. A run waits on
    requests only, so the same primitive serves every blocking kind. Waiting on other events (a check run that
@@ -149,7 +156,7 @@ flowchart LR
     GET  /api/decision-requests          ?status=&kind=&project=              →  [{id, kind, project, source, run_id,
                                                                                     requested_at, status, stale, summary}]
     GET  /api/decision-requests/<id>                                          →  request + rendered review
-    POST /api/decision-requests/<id>/respond   {response, note?}              →  human actors only (5)
+    POST /api/decision-requests/<id>/respond   {response, note}               →  human actors only (5); note required to reject
     POST /api/decision-requests/<id>/withdraw                                 →  the source
     ```
 
