@@ -27,7 +27,7 @@ try:
 except ImportError:
     yaml = None
 
-from . import alerts, billing, branches, config, pushgate, slack, spec_sources, specschema, webhook
+from . import alerts, billing, branches, config, slack, spec_sources, specschema, webhook
 from .backends import known_backends
 from .backends._oneshot import csv_arg
 from .failures import SPEC_FAILURE_KINDS
@@ -480,43 +480,12 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
     if not _is_flag_of(st, "comment_only", "pr_review"):
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
-    errs += _validate_push_gate(st, where)
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
             errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
         elif gid not in GH_TOKEN_ENV:
             errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
-    return errs
-
-
-def _validate_push_gate(st: dict, where: str) -> list[str]:
-    """`approval_paths` / `push_identity` (ADR proposal 0078): only on git steps with `push: true`; globs as a non-empty
-    list; a well-formed identity name that is not an everyday identity. Whether the identity's app is configured
-    is checked when the approved push runs: the server's environment is not the validator's."""
-    keys = [k for k in (pushgate.APPROVAL_PATHS_KEY, pushgate.PUSH_IDENTITY_KEY) if st.get(k) is not None]
-    if not keys:
-        return []
-    if st.get("type") != "git" or st.get("push") is not True:
-        return [_t("specs.push_gate_key_only_for_git_push", where=where, key=k) for k in keys]
-    errs = []
-    paths = st.get(pushgate.APPROVAL_PATHS_KEY)
-    if paths is not None and not (
-        isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() for p in paths)
-    ):
-        errs.append(_t("specs.approval_paths_must_be_globs", where=where))
-    elif paths is not None:
-        errs += [
-            _t("specs.push_gate_glob_invalid", where=where, error=e)
-            for p in paths
-            if (e := pushgate.approval_path_error(p))
-        ]
-    identity = st.get(pushgate.PUSH_IDENTITY_KEY)
-    if identity is not None:
-        if paths is None:
-            errs.append(_t("specs.push_identity_without_approval_paths", where=where))
-        if error := pushgate.identity_name_error(identity):
-            errs.append(_t("specs.push_identity_invalid", where=where, error=error))
     return errs
 
 

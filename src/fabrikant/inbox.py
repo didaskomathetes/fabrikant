@@ -22,15 +22,12 @@ from .specs import load_projects, spec_hash
 
 #: Separator between the parts of an item's one-line summary.
 SUMMARY_SEP = " · "
-#: Characters of a commit sha shown in a summary.
-SHORT_SHA = 12
 
 
 class InboxKind(StrEnum):
     """What a pending decision is about."""
 
     RUN_GATE = "run_gate"
-    PUSH_GATE = "push_gate"
     SPEC_PROPOSAL = "spec_proposal"
 
 
@@ -74,17 +71,14 @@ def _str(data: Mapping, key: str) -> str:
 def run_item(record: Mapping) -> InboxItem:
     """Inbox item for a run record in status ``needs_approval``.
 
-    A push gate is an approval carrying ``push_sha`` (ADR proposal 0078); its diff is left out,
-    the detail view loads it with the run. The summary uses the same fields as the project view.
+    The summary uses the same fields as the project view.
     """
     approval = record.get("approval")
     approval = approval if isinstance(approval, Mapping) else {}
-    push_sha = _str(approval, "push_sha")
-    parts = [f"{_str(approval, 'push_branch')} @ {push_sha[:SHORT_SHA]}".strip()] if push_sha else []
     detail = next((_str(approval, k) for k in ("why", "pr_title", "what") if _str(approval, k)), "")
-    parts += [p for p in (_str(approval, "condition"), detail) if p]
+    parts = [p for p in (_str(approval, "condition"), detail) if p]
     return InboxItem(
-        kind=InboxKind.PUSH_GATE if push_sha else InboxKind.RUN_GATE,
+        kind=InboxKind.RUN_GATE,
         id=str(record["id"]),
         project=_str(record, "project") or None,
         created=_str(record, "started"),
@@ -143,7 +137,7 @@ def _proposal_items(project: str | None) -> Iterable[InboxItem]:
 def pending_items(project: str | None = None, kind: InboxKind | None = None) -> list[InboxItem]:
     """All pending decisions (optionally of one project and/or kind), longest-waiting first."""
     items: list[InboxItem] = []
-    if kind in (None, InboxKind.RUN_GATE, InboxKind.PUSH_GATE):
+    if kind in (None, InboxKind.RUN_GATE):
         items += [i for i in _run_items(project) if kind is None or i.kind is kind]
     if kind in (None, InboxKind.SPEC_PROPOSAL):
         items += _proposal_items(project)

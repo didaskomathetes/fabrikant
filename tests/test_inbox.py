@@ -18,8 +18,6 @@ pytestmark = pytest.mark.run_stores
 
 APPROVALS = "/api/approvals"
 PUSH_RUN_ID = "20240103T000000Z-other-push"
-SHA = "0123456789abcdef0123456789abcdef01234567"
-DIFF = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+<script>x</script>\n"
 NEW_LOOP = {"steps": [{"type": "shell", "cmd": "echo hi"}]}
 
 
@@ -40,7 +38,7 @@ def two_projects(fabrikant_home):
             "trigger": "on_issue:#7",
             "started": "2024-01-03T00:00:00Z",
             "waiting_step": "push",
-            "approval": {"reason": "gate", "step": "push", "push_branch": "fix-7", "push_sha": SHA, "diff": DIFF},
+            "approval": {"reason": "gate", "step": "push", "what": "<script>x</script>"},
         },
     )
     return fabrikant_home
@@ -70,13 +68,6 @@ def test_run_item_run_gate_summary_and_fields():
     assert item.requested_by == "manual" and item.queued is True and item.stale is None
 
 
-def test_run_item_push_gate_without_diff():
-    item = inbox.run_item({"id": "r", "project": "p", "approval": {"push_branch": "b", "push_sha": SHA, "diff": DIFF}})
-    assert item.kind is inbox.InboxKind.PUSH_GATE
-    assert item.summary == f"b @ {SHA[:12]}"
-    assert "diff" not in json.dumps(item.to_dict())
-
-
 def test_run_item_tolerates_broken_approval():
     item = inbox.run_item({"id": "r", "approval": "garbage", "started": 42, "waiting_step": None})
     assert item.kind is inbox.InboxKind.RUN_GATE
@@ -99,12 +90,11 @@ def test_pending_items_kinds_projects_and_order(two_projects):
     items = inbox.pending_items()
     assert [(i.kind, i.id) for i in items] == [
         (inbox.InboxKind.RUN_GATE, APPROVAL_RUN_ID),
-        (inbox.InboxKind.PUSH_GATE, PUSH_RUN_ID),
+        (inbox.InboxKind.RUN_GATE, PUSH_RUN_ID),
         (inbox.InboxKind.SPEC_PROPOSAL, pr.id),
     ]  # longest-waiting first
     assert items[2].stale is False and items[2].requested_by == "mcp-agent"
     assert [i.id for i in inbox.pending_items("other")] == [PUSH_RUN_ID]
-    assert [i.id for i in inbox.pending_items(kind=inbox.InboxKind.PUSH_GATE)] == [PUSH_RUN_ID]
     assert [i.id for i in inbox.pending_items(kind=inbox.InboxKind.SPEC_PROPOSAL)] == [pr.id]
     assert inbox.pending_items("other", inbox.InboxKind.SPEC_PROPOSAL) == []
 
@@ -116,13 +106,12 @@ def test_get_approvals_lists_all_kinds(fabrikant_url, two_projects):
     assert status == 200
     data = json.loads(body)
     assert data["count"] == 3
-    assert [i["kind"] for i in data["items"]] == ["run_gate", "push_gate", "spec_proposal"]
+    assert [i["kind"] for i in data["items"]] == ["run_gate", "run_gate", "spec_proposal"]
     assert {i["project"] for i in data["items"]} == {"uitest", "other"}
-    assert "<script>" not in body  # the push diff stays out of the list
 
 
 def test_get_approvals_filters_and_rejects_unknown_kind(fabrikant_url, two_projects):
-    data = json.loads(_req(f"{fabrikant_url}{APPROVALS}?project=other&kind=push_gate")[1])
+    data = json.loads(_req(f"{fabrikant_url}{APPROVALS}?project=other&kind=run_gate")[1])
     assert [i["id"] for i in data["items"]] == [PUSH_RUN_ID]
     status, body, _ = _req(f"{fabrikant_url}{APPROVALS}?kind=nope")
     assert status == 400 and "nope" in json.loads(body)["error"]

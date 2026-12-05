@@ -2125,8 +2125,6 @@ const GE_STEP_SCHEMAS = {
     ["commit", "commit (JSON: {add, message})", GE_FIELD.json],
     ["push", "push", GE_FIELD.bool],
     ["protected", "protected (Liste)", GE_FIELD.list],
-    ["approval_paths", "approval_paths (globs: pause push for approval)", GE_FIELD.list],
-    ["push_identity", "push_identity (app that pushes after approval)", GE_FIELD.text],
   ],
   pr: [
     ["repo", "repo (owner/name)", GE_FIELD.text, { required: true }],

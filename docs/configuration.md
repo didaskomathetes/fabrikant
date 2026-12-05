@@ -299,16 +299,6 @@ the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
 runs.
 
-**Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows` permission:
-a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A `git` step with
-`approval_paths` pauses such a push for approval and then pushes as its `push_identity: <name>`, a second GitHub
-App configured like the others: `<NAME>_APP_ID` (client ID or app ID), `<NAME>_APP_KEY_FILE` (PEM key) and
-`<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment (`builder` and `reviewer` are refused as
-names). Create the app with the repository permissions **Contents: read and write**, **Workflows: read and write**
-and **Metadata: read**, no events, and install it on **only the target repository**. No cron job: fabrikant mints
-its token per approved push, narrowed to that repository and those permissions, and keeps it in memory. See
-[steps.md](steps.md#gates-approval-and-tiers).
-
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
 steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
