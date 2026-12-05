@@ -235,14 +235,14 @@ def test_approval_badge_opens_inbox_filtered_by_project(page):
     page.click("#projects .apprbadge")
     page.wait_for_selector("#inbox:not(.hidden) .inboxrow")
     assert page.evaluate("state.selected") is None, "Badge-Klick darf das Projekt nicht auswählen"
-    assert page.evaluate("location.hash") == "#/approvals?project=uitest"
+    assert page.evaluate("location.hash") == "#/requests?project=uitest"
     assert page.is_hidden("#projects") and page.is_hidden("#detail")
     assert page.eval_on_selector("#inbox-project", "el => el.value") == "uitest"
     rows = page.locator("#inbox .inboxrow")
     assert rows.count() == 2
     # Älteste zuerst (Standard-Sortierung): der 2026-01-01-Run vor dem 2026-01-02-Run.
-    assert rows.nth(0).get_attribute("data-id") == RUN_ID_APPROVAL_OLD
-    assert rows.nth(1).get_attribute("data-id") == RUN_ID_APPROVAL
+    assert rows.nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL_OLD}"
+    assert rows.nth(1).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
     # Zurück zur Projektansicht über die Kopfleiste.
     page.click("#navprojects")
     page.wait_for_selector("#projects:not(.hidden) .project")
@@ -253,9 +253,9 @@ def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
     """Klick auf einen Eintrag öffnet die Detailseite mit dem Approval-Kontext (was/warum)
     und den Freigabe-Buttons; „Run-Log öffnen“ öffnet das Run-Modal wie bisher."""
     page.click("#inboxlink")
-    page.click(f"#inbox .inboxrow[data-id='{RUN_ID_APPROVAL}']")
+    page.click(f"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']")
     page.wait_for_selector("#inbox .inboxdetail .runapproval")
-    assert page.evaluate("location.hash") == f"#/approvals/run_gate/{RUN_ID_APPROVAL}?project=uitest"
+    assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
     assert "PR öffnen" in page.inner_text("#inbox .runapproval")
     assert page.locator("#inbox [data-act=inbox-approve]").count() == 1
     assert page.locator("#inbox [data-act=inbox-reject]").count() == 1
@@ -275,13 +275,13 @@ def test_inbox_list_survives_refresh(page):
         page.wait_for_timeout(100)
     assert page.locator("#inbox .inboxrow").count() == 2
     assert page.eval_on_selector("#inbox-sort", "el => el.value") == "newest"
-    assert page.locator("#inbox .inboxrow").nth(0).get_attribute("data-id") == RUN_ID_APPROVAL
+    assert page.locator("#inbox .inboxrow").nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
 
 
-def test_inbox_row_tolerates_non_string_created(page):
-    """Ein Eintrag mit nicht-string `created` bricht die Inbox-Liste nicht ab."""
+def test_inbox_row_tolerates_non_string_requested_at(page):
+    """Ein Eintrag mit nicht-string `requested_at` bricht die Inbox-Liste nicht ab."""
     html = page.evaluate(
-        """() => inboxRowHtml({kind: "run_gate", id: "r1", project: "p", loop: "develop", created: 42,
+        """() => inboxRowHtml({kind: "run_gate", id: "run:r1", project: "p", loop: "develop", requested_at: 42,
                                step: "", reason: "", summary: "x", requested_by: ""})"""
     )
     assert 'class="inboxrow"' in html

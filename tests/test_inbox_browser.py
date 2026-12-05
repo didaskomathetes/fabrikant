@@ -1,5 +1,9 @@
 # ruff: noqa: F811  (fixtures imported from test_ui_browser)
-"""Browser tests: the approvals inbox, a top-level page for every pending decision (ADR proposal 0078)."""
+"""Browser tests: the approvals inbox, one top-level page for every decision (ADR proposal 0078).
+
+Decision requests are stored directly (their git_push validation needs a repository, see test_git_push_requests);
+the effect and the file view of the kind are stubbed where a test responds or expands a file.
+"""
 
 from __future__ import annotations
 
@@ -13,24 +17,27 @@ from test_ui_browser import (  # noqa: F401
     page,
 )
 
-from fabrikant import auth, specs
-from fabrikant import spec_proposals as sp
+from fabrikant import auth
+from fabrikant.decisions import git_push, model, store
+from fabrikant.decisions.model import DecisionRequest
+from fabrikant.runmodel import DecisionStatus
 
 pytestmark = pytest.mark.browser
 
-PUSH_RUN_ID = "20260103T000000Z-other-push"
-SHA = "0123456789abcdef0123456789abcdef01234567"
+WAITING_RUN_ID = "20260103T000000Z-other-push"
+WORKFLOW = ".github/workflows/ci.yml"
 XSS = "<img src=x onerror=window.__pwned=1>"
-PUSH_DIFF = (
-    "push of fix-7 (2 commits) touches protected paths: .github/workflows/ci.yml\n"
-    "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+PATCH = (
+    f"diff --git a/{WORKFLOW} b/{WORKFLOW}\n"
     "index 1111111..2222222 100644\n"
-    "--- a/.github/workflows/ci.yml\n"
-    "+++ b/.github/workflows/ci.yml\n"
+    f"--- a/{WORKFLOW}\n"
+    f"+++ b/{WORKFLOW}\n"
     "@@ -1,2 +1,2 @@\n"
+    " name: ci\n"
     "-old: 1\n"
     f"+new: {XSS}\n"
     "diff --git a/src/app.py b/src/app.py\n"
+    "index 3333333..4444444 100644\n"
     "--- a/src/app.py\n"
     "+++ b/src/app.py\n"
     "@@ -1 +1,2 @@\n"
@@ -39,37 +46,66 @@ PUSH_DIFF = (
 )
 OTHER_SPEC = (
     "name: other\nroot: {root}\nloops:\n  deliver:\n    triggers:\n      - {{type: manual}}\n"
-    "    steps:\n      - {{type: git, name: push, action: push}}\n"
+    "    steps:\n      - {{type: shell, name: push, cmd: 'true'}}\n"
 )
 PASSWORD = "correct-horse-battery"
 
 
+def _request(at: str = "2026-01-03T00:00:00.000000Z", **kw) -> DecisionRequest:
+    data = {
+        "id": model.new_request_id(),
+        "kind": "git_push",
+        "source": f"run:{WAITING_RUN_ID}",
+        "subject": {
+            "branch": "fix-7",
+            "base_sha": "a" * 40,
+            "new_branch": False,
+            "message": f"ci: update {XSS}",
+            "patch": PATCH,
+        },
+        "requested_by": f"run:{WAITING_RUN_ID}",
+        "requested_at": at,
+        "project": "other",
+        "run_id": WAITING_RUN_ID,
+        "context": {"protected_paths": [WORKFLOW], "head_sha": "b" * 40},
+    }
+    return store.decision_store().insert(DecisionRequest(**{**data, **kw}))
+
+
 @pytest.fixture
-def two_projects(fabrikant_home):
-    """A second project ``other`` whose run waits at a push gate (agent text with markup in reason and diff)."""
+def stub_kind(monkeypatch):
+    """The git_push effect, stale check and file view without a repository."""
+    applied: list[str] = []
+    monkeypatch.setattr(git_push.GitPush, "stale_reason", lambda self, req: "")
+    monkeypatch.setattr(git_push.GitPush, "apply", lambda self, req: applied.append(req.id) or "pushed abc123 to fix-7")
+
+    def file_view(self, req, path):
+        return {"path": path, "deleted": False, "content": "name: ci\nnew: <b>1</b>\nlast\n", "changed_lines": [2]}
+
+    monkeypatch.setattr(git_push.GitPush, "file_view", file_view)
+    return applied
+
+
+@pytest.fixture
+def two_projects(fabrikant_home, stub_kind):
+    """A second project ``other`` whose run waits on a git_push request (agent text with markup in it)."""
     (fabrikant_home / "projects" / "other.fabrikant.yaml").write_text(OTHER_SPEC.format(root=fabrikant_home))
+    req = _request()
     put_run(
         "other",
         {
-            "id": PUSH_RUN_ID,
+            "id": WAITING_RUN_ID,
             "project": "other",
             "loop": "deliver",
             "status": "needs_approval",
             "trigger": "on_issue:#7",
             "started": "2026-01-03T00:00:00Z",
             "waiting_step": "push",
-            "approval": {
-                "reason": "gate",
-                "step": "push",
-                "why": f"touches CI {XSS}",
-                "push_branch": "fix-7",
-                "push_sha": SHA,
-                "diff": PUSH_DIFF,
-            },
+            "approval": {"reason": "gate", "step": "push", "decision_request": req.id},
             "steps": [],
         },
     )
-    return fabrikant_home
+    return req
 
 
 def _open_inbox(page):
@@ -78,155 +114,181 @@ def _open_inbox(page):
     page.wait_for_selector("#inbox .inboxrow")
 
 
-def test_list_shows_items_of_two_projects_with_global_count(page, two_projects):
-    """Header shows the instance-wide count; the list holds both projects' items, longest-waiting first."""
+def _goto(page, fabrikant_url, route: str) -> None:
+    page.goto(f"{fabrikant_url}/{route}")
+
+
+def test_list_shows_requests_and_run_gates_with_global_count(page, two_projects):
+    """Header count over the instance; the run waiting on the request is listed once, as the request."""
     page.evaluate("refresh()")
     page.wait_for_function("document.querySelector('#inboxcount').textContent === '3'")
-    assert page.is_visible("#inboxcount")
     _open_inbox(page)
     page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 3")
     rows = page.locator("#inbox .inboxrow")
     assert [rows.nth(i).get_attribute("data-id") for i in range(3)] == [
-        RUN_ID_APPROVAL_OLD,
-        RUN_ID_APPROVAL,
-        PUSH_RUN_ID,
+        f"run:{RUN_ID_APPROVAL_OLD}",
+        f"run:{RUN_ID_APPROVAL}",
+        two_projects.id,
     ]
-    push = page.locator(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']")
-    assert push.get_attribute("data-kind") == "push_gate"
-    text = push.inner_text()
-    assert "other" in text and "deliver" in text and "push" in text and "on_issue:#7" in text
-    assert f"fix-7 @ {SHA[:12]}" in text
+    req_row = page.locator(f"#inbox .inboxrow[data-id='{two_projects.id}']")
+    assert req_row.get_attribute("data-kind") == "git_push"
+    text = req_row.inner_text()
+    assert "other" in text and WAITING_RUN_ID in text and "fix-7" in text
+    assert page.evaluate("location.hash") == "#/requests"
 
 
-def test_filter_by_project_and_kind(page, two_projects):
-    pr = sp.propose(
-        "uitest",
-        {"loops": {"newloop": {"steps": [{"type": "shell", "cmd": "echo"}]}}},
-        specs.spec_hash(two_projects / "projects" / "uitest.fabrikant.yaml"),
-        "mcp-agent",
-    )
+def test_filter_by_project_kind_and_legacy_links(page, fabrikant_url, two_projects):
     _open_inbox(page)
-    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 4")
     page.select_option("#inbox-project", "other")
     page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 1")
-    assert page.evaluate("location.hash") == "#/approvals?project=other"
+    assert page.evaluate("location.hash") == "#/requests?project=other"
     page.select_option("#inbox-project", "")
-    page.select_option("#inbox-kind", "spec_proposal")
-    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 1")
-    row = page.locator("#inbox .inboxrow")
-    assert row.get_attribute("data-id") == pr.id and "mcp-agent" in row.inner_text()
-    assert page.evaluate("location.hash") == "#/approvals?kind=spec_proposal"
+    page.select_option("#inbox-kind", "run_gate")
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 2")
+    assert page.evaluate("location.hash") == "#/requests?kind=run_gate"
+    _goto(page, fabrikant_url, f"#/approvals/run_gate/{RUN_ID_APPROVAL}?project=uitest")  # an older link
+    page.wait_for_selector("#inbox [data-act=inbox-approve]")
 
 
-def test_deep_link_opens_push_detail_with_per_file_diff(page, fabrikant_url, two_projects):
-    """A deep link opens the detail as its own page: context + the push diff, one section per file, full width."""
-    page.goto(f"{fabrikant_url}/#/approvals/push_gate/{PUSH_RUN_ID}?project=other")
+def test_request_page_shows_per_file_diff_protected_first(page, fabrikant_url, two_projects):
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
     page.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
-    assert page.is_hidden("#projects") and page.is_hidden("#runpanel")
-    assert page.locator("#inboxlink.active").count() == 1
+    assert page.is_hidden("#projects") and page.locator("#inboxlink.active").count() == 1
     files = page.locator("#inbox .appr-diffwrap .pdfile")
     assert files.count() == 2
-    assert ".github/workflows/ci.yml" in files.nth(0).locator("summary").inner_text()
-    assert "src/app.py" in files.nth(1).locator("summary").inner_text()
-    assert page.locator("#inbox .pdfile .propdiff .add").count() == 2
-    # Overview lists both files; the protected one is marked and open, the other one starts closed.
-    assert page.locator("#inbox .pdlist li").count() == 2
-    assert page.locator("#inbox .pdlist li").nth(0).locator(".pdprot").count() == 1
-    assert page.locator("#inbox .pdlist li").nth(1).locator(".pdprot").count() == 0
+    assert WORKFLOW in files.nth(0).locator("summary").inner_text()
+    assert files.nth(0).locator(".pdprot").count() == 1 and files.nth(1).locator(".pdprot").count() == 0
     assert files.nth(0).get_attribute("open") is not None and files.nth(1).get_attribute("open") is None
+    assert page.locator("#inbox .pdlist li").count() == 2
     page.click("#inbox .pdlist [data-act=pd-jump][data-i='1']")
     page.wait_for_function("document.querySelectorAll('#inbox .pdfile')[1].open")
-    # Full width: the diff spans (nearly) the whole inbox column.
     widths = page.evaluate(
         "[document.querySelector('#inbox .appr-diffwrap').offsetWidth, document.querySelector('#inbox').clientWidth]"
     )
     assert widths[0] > 0.9 * widths[1] - 40
-    page.click("#inbox .inboxback")
-    page.wait_for_selector("#inbox .inboxfilters")
+    assert "fix-7" in page.inner_text("#inbox .inboxdetail")
 
 
-def test_approve_calls_endpoint_and_returns_to_list(page, two_projects, monkeypatch):
-    import fabrikant.server as srv
+def test_expand_a_file_to_its_full_content(page, fabrikant_url, two_projects):
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
+    page.wait_for_selector("#inbox .pdfile [data-act=pd-file]")
+    page.click(f"#inbox .pdfile[data-path='{WORKFLOW}'] [data-act=pd-file]")
+    page.wait_for_selector("#inbox .pdfullfile")
+    lines = page.locator("#inbox .pdfullfile > span")
+    assert lines.count() == 3
+    assert lines.nth(1).get_attribute("class") == "add" and "<b>1</b>" in lines.nth(1).inner_text()
+    assert page.locator("#inbox .pdfullfile b").count() == 0  # file content is text, never markup
+    page.click(f"#inbox .pdfile[data-path='{WORKFLOW}'] [data-act=pd-file]")  # back to the diff
+    page.wait_for_function("!document.querySelector('#inbox .pdfullfile')")
 
-    calls = []
 
-    def fake_resume(project, run_id, approve, actor=None):
-        calls.append((project, run_id, approve))
-        return "▶ resuming", True
-
-    monkeypatch.setattr(srv, "_chat_resume", fake_resume)
-    page.goto(page.url.split("#")[0] + f"#/approvals/push_gate/{PUSH_RUN_ID}?project=other")
-    page.wait_for_selector("#inbox [data-act=inbox-approve]")
+def test_reject_needs_a_note_then_shows_the_decision(page, fabrikant_url, two_projects):
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
+    page.wait_for_selector("#inbox [data-act=dr-reject]")
+    page.click("#inbox [data-act=dr-reject]")
+    page.wait_for_function("document.querySelector('#inbox .proposal-err').textContent.trim() !== ''")
+    assert store.decision_store().require(two_projects.id).status is DecisionStatus.PENDING
+    page.fill("#dr-note", "keep the job timeout at 60 min")
     page.once("dialog", lambda d: d.accept())
-    page.click("#inbox [data-act=inbox-approve]")
-    page.wait_for_selector("#inbox .inboxfilters")
-    assert calls == [("other", PUSH_RUN_ID, True)]
-    # The run still reads needs_approval (the fake did not resume it): the list hides the decided item anyway.
-    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 2")
-    assert page.locator(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']").count() == 0
+    page.click("#inbox [data-act=dr-reject]")
+    page.wait_for_selector("#inbox .drdecision")
+    decided = store.decision_store().require(two_projects.id)
+    assert decided.status is DecisionStatus.REJECTED and decided.note == "keep the job timeout at 60 min"
+    assert "keep the job timeout at 60 min" in page.inner_text("#inbox .drdecision")
+    assert page.locator("#inbox [data-act=dr-approve], #inbox #dr-note").count() == 0
 
 
-def test_reject_from_detail_rejects_run(page, two_projects):
-    page.goto(page.url.split("#")[0] + f"#/approvals/run_gate/{RUN_ID_APPROVAL}?project=uitest")
+def test_approve_applies_and_shows_the_result(page, fabrikant_url, two_projects, stub_kind):
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
+    page.wait_for_selector("#inbox [data-act=dr-approve]")
+    page.fill("#dr-note", "expected CI change")
+    page.once("dialog", lambda d: d.accept())
+    page.click("#inbox [data-act=dr-approve]")
+    page.wait_for_selector("#inbox .drdecision .drresult")
+    assert stub_kind == [two_projects.id]
+    text = page.inner_text("#inbox .drdecision")
+    assert "pushed abc123 to fix-7" in text and "expected CI change" in text
+
+
+def test_past_decisions_filter_and_load_more(page, fabrikant_url, two_projects):
+    ds = store.decision_store()
+    ds.transition(
+        two_projects.id,
+        DecisionStatus.REJECTED,
+        decided_by="ann",
+        note="not this way",
+        decided_at="2026-01-04T00:00:00Z",
+    )
+    for i in range(51):  # one more than a page
+        old = _request(at=f"2025-12-01T00:00:{i:02d}.000000Z")
+        ds.transition(old.id, DecisionStatus.WITHDRAWN, decided_by="run:x")
+    _goto(page, fabrikant_url, "#/requests")
+    page.wait_for_selector("#inbox-status")
+    page.select_option("#inbox-status", "rejected")
+    page.wait_for_selector("#inbox .inboxpast .inboxrow")
+    assert page.evaluate("location.hash") == "#/requests?status=rejected"
+    row = page.locator("#inbox .inboxpast .inboxrow")
+    assert row.count() == 1 and "ann" in row.inner_text() and "not this way" in row.inner_text()
+    page.select_option("#inbox-status", "all")
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxpast .inboxrow').length === 50")
+    assert page.locator("#inbox .inboxpast .inboxrow").first.get_attribute("data-id") == two_projects.id  # newest
+    page.click("#inbox [data-act=inbox-more]")
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxpast .inboxrow').length === 52")
+    assert page.locator("#inbox [data-act=inbox-more]").count() == 0
+    page.click(f"#inbox .inboxpast .inboxrow[data-id='{two_projects.id}']")
+    page.wait_for_selector("#inbox .drdecision")
+    assert page.locator("#inbox [data-act=dr-approve], #inbox [data-act=dr-reject]").count() == 0
+
+
+def test_reject_a_run_gate_from_its_page(page, fabrikant_url, two_projects):
+    _goto(page, fabrikant_url, f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest")
     page.wait_for_selector("#inbox [data-act=inbox-reject]")
     page.once("dialog", lambda d: d.accept())
     page.click("#inbox [data-act=inbox-reject]")
     page.wait_for_selector("#inbox .inboxfilters")
-    page.wait_for_function(f"!document.querySelector(\"#inbox .inboxrow[data-id='{RUN_ID_APPROVAL}']\")")
+    page.wait_for_function(f"!document.querySelector(\"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']\")")
     assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "rejected"
 
 
 def test_agent_text_is_rendered_escaped(page, two_projects):
-    """Markup in reason and diff (agent-made) shows as text and never runs."""
+    """Markup in the message and the patch (agent-made) shows as text and never runs."""
     _open_inbox(page)
-    assert XSS in page.inner_text(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']")
-    page.click(f"#inbox .inboxrow[data-id='{PUSH_RUN_ID}']")
+    page.click(f"#inbox .inboxrow[data-id='{two_projects.id}']")
     page.wait_for_selector("#inbox .appr-diffwrap")
     body = page.text_content("#inbox .inboxdetail")  # includes closed file sections
-    assert f"touches CI {XSS}" in body and "<script>window.__pwned=2</script>" in body
+    assert f"ci: update {XSS}" in body and "<script>window.__pwned=2</script>" in body
     assert page.locator("#inbox img, #inbox .inboxdetail script").count() == 0
     assert page.evaluate("window.__pwned") is None
 
 
-def test_viewer_sees_decisions_without_buttons(fabrikant_url, two_projects, monkeypatch):
-    """A viewer can read the inbox and the details but gets no approve/reject (the server refuses it too)."""
+def test_viewer_sees_requests_without_controls(fabrikant_url, two_projects, monkeypatch):
+    """A viewer reads the inbox and the request page but gets no note box and no buttons (the server refuses too)."""
     from playwright.sync_api import sync_playwright
 
     monkeypatch.setenv("FABRIKANT_AUTH", "local")
     auth._sessions.clear()
     auth.add_user("vera", PASSWORD, auth.VIEWER)
-    pr = sp.propose(
-        "uitest",
-        {"loops": {"newloop": {"steps": [{"type": "shell", "cmd": "echo"}]}}},
-        specs.spec_hash(two_projects / "projects" / "uitest.fabrikant.yaml"),
-        "mcp-agent",
-    )
     with sync_playwright() as p:
         browser = p.chromium.launch()
         pg = browser.new_page(viewport={"width": 1280, "height": 720})
-        pg.goto(f"{fabrikant_url}/#/approvals/push_gate/{PUSH_RUN_ID}?project=other")
+        pg.goto(f"{fabrikant_url}/#/requests/{two_projects.id}")
         pg.fill("#login-user", "vera")
         pg.fill("#login-pass", PASSWORD)
         pg.click("#loginform button[type=submit]")
         pg.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
-        assert pg.locator("#inbox [data-act=inbox-approve], #inbox [data-act=inbox-reject]").count() == 0
-        assert pg.locator("#inbox [data-act=inbox-run]").count() == 1
-        pg.goto(f"{fabrikant_url}/#/approvals/spec_proposal/{pr.id}?project=uitest")
-        pg.wait_for_selector("#inbox .inboxdetail .propmeta")
-        assert pg.locator("#inbox [data-act=prop-apply], #inbox [data-act=prop-reject]").count() == 0
+        assert pg.locator("#inbox [data-act=dr-approve], #inbox [data-act=dr-reject], #inbox #dr-note").count() == 0
         browser.close()
 
 
-def test_run_modal_links_its_inbox_entry(page, fabrikant_url, two_projects):
-    """The run modal of a waiting run links its entry in the inbox; following it closes the modal."""
-    page.goto(f"{fabrikant_url}/#/approvals/push_gate/{PUSH_RUN_ID}?project=other")
-    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-run]")
-    page.click("#inbox [data-act=inbox-run]")
-    link = page.wait_for_selector("#runpanel a[data-act=run-to-inbox]")
-    assert f"#/approvals/push_gate/{PUSH_RUN_ID}" in (link.get_attribute("href") or "")
-    page.goto(f"{fabrikant_url}/#/approvals")  # leave the detail, so following the link is a real route change
+def test_run_modal_links_the_request_it_waits_on(page, fabrikant_url, two_projects):
+    _goto(page, fabrikant_url, "#/requests")
     page.wait_for_selector("#inbox .inboxfilters")
-    page.evaluate(f"openRun({PUSH_RUN_ID!r}, 'other')")
-    page.click("#runpanel a[data-act=run-to-inbox]")
+    page.evaluate(f"openRun({WAITING_RUN_ID!r}, 'other')")
+    link = page.wait_for_selector("#runpanel .appr-inbox a[data-act=run-to-inbox]")
+    assert (link.get_attribute("href") or "").endswith(f"#/requests/{two_projects.id}?project=other")
+    assert (
+        page.get_attribute("#runpanel .runapproval a[data-act=run-to-inbox]", "href") == f"#/requests/{two_projects.id}"
+    )
+    page.click("#runpanel .appr-inbox a[data-act=run-to-inbox]")
     page.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
     assert page.is_hidden("#runpanel")

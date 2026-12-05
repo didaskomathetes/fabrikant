@@ -640,7 +640,7 @@ a { color: var(--run); }
 .inboxrow { cursor: pointer; }
 .inboxrow:hover { background: var(--panel2); }
 .inboxkind { font-weight: 700; color: var(--acc); text-decoration: none; white-space: nowrap; }
-.inboxkind.push_gate { color: var(--err); }
+.inboxkind.git_push { color: var(--err); }
 .inboxkind.spec_proposal { color: var(--run); }
 .inboxsrc, .inboxage { white-space: nowrap; color: var(--dim); }
 .inboxwhat { word-break: break-word; }
@@ -651,3 +651,16 @@ a { color: var(--run); }
 /* The detail is a page, not a modal: the push diff takes the full width and the page scrolls. */
 .inboxdetail .runapproval .appr-diffwrap:not(.full) { max-height: none; }
 .inboxdetail .propactions button.run { margin-left: 0; }
+/* Decision requests (ADR proposal 0078): decision status badges, the note box and the full-file view. */
+.badge.pending { color: var(--warn); border-color: var(--warn); }
+.badge.approved, .badge.applied { color: var(--ok); border-color: var(--ok); }
+.badge.rejected, .badge.failed { color: var(--err); border-color: var(--err); }
+.badge.withdrawn { color: var(--dim); border-color: var(--line); }
+.inboxpast .inboxnote { word-break: break-word; color: var(--dim); }
+.inboxpast + button { margin-top: 8px; }
+.drdecision .drnote { white-space: pre-wrap; }
+.drmessage { color: var(--text); }
+.drrespond { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; max-width: 760px; }
+.drrespond textarea { font-family: var(--mono); font-size: 12px; background: var(--panel2); color: var(--text); border: 1px solid var(--line); padding: 6px; }
+.pdexpand { float: right; font-size: 11px; padding: 0 6px; }
+.pdfullfile .lineno { display: inline-block; min-width: 4em; color: var(--dim); user-select: none; }
