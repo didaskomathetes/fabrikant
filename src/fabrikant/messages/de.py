@@ -812,4 +812,5 @@ MESSAGES: dict[str, str] = {
     "decisions.not_found": "Entscheidungsanfrage {id} nicht gefunden",
     "decisions.conflict": "Entscheidungsanfrage {id} ist {status}: nicht mehr möglich",
     "decisions.json_store": "Entscheidungsanfragen brauchen den SQL-Run-Store; {env}=json unterstützt sie nicht",
+    "apicommit.branch_moved": "Branch {branch} hat sich auf dem Host bewegt (erwartet {base}, gefunden {remote}): nichts gepusht",
 }

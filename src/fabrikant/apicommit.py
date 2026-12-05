@@ -216,6 +216,22 @@ class ApiPusher:
         self._sync_local(branch, result.sha)
         return result
 
+    def push_commit(self, branch: str, commit: str, *, base: str, create: bool) -> PushResult:
+        """Recreate the single local ``commit`` (parent ``base``) as a signed commit and move ``branch`` to it.
+
+        For an approved decision request (ADR proposal 0078): fast-forward only, never forced. ``create``: the
+        branch must not exist on GitHub yet; otherwise its head there must still be ``base``. The local branch is
+        not touched (the caller aligns it)."""
+        remote = self.remote_head(branch)
+        if (remote is not None) if create else (remote != base):
+            msg = t("apicommit.branch_moved", branch=branch, base=base[:12], remote=(remote or "-")[:12])
+            raise GitError(msg, msg)
+        result = PushResult(branch=branch, sha=commit)
+        result.sha = result.replaced[commit] = self._recreate(commit, result)
+        result.commits = 1
+        self._set_ref(branch, result.sha, exists=not create, force=False)
+        return result
+
     def _recreate(self, commit: str, result: PushResult) -> str:
         parents = self.git("rev-list", "--parents", "-n", "1", commit).split()[1:]
         if not parents:
