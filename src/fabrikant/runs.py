@@ -32,6 +32,22 @@ def uses_worktree(loop: dict) -> bool:
     return loop.get("worktree", True) is not False
 
 
+def uses_system_lane(loop: dict | None) -> bool:
+    """Trigger runs of this loop use the bounded system lane instead of the worker pool (``lane: system``), so
+    housekeeping such as a token refresh never queues behind long agent runs. The lane's cap
+    (FABRIKANT_SYSTEM_WORKERS) is the enforcement; validation's step allowlist only describes light loops."""
+    return bool(loop) and loop.get("lane") == "system"
+
+
+def lane_step_defaults(loop: dict, step: dict) -> dict:
+    """Step with the lane's defaults: in a ``lane: system`` loop a shell step without its own ``timeout`` gets
+    :data:`config.SYSTEM_LANE_STEP_TIMEOUT_S` (instead of shell's 600 s), so one hanging command cannot hold a lane
+    slot for long. Other steps are unchanged (http already defaults to 30 s)."""
+    if step.get("type") == "shell" and "timeout" not in step and uses_system_lane(loop):
+        return {**step, "timeout": config.SYSTEM_LANE_STEP_TIMEOUT_S}
+    return step
+
+
 def loop_lock_key(project: str, loop_name: str, loop: dict | None) -> str:
     """Scope key of a loop from its spec definition (ADR 0028/0020).
 

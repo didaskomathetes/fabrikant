@@ -382,6 +382,18 @@ def configured_workers() -> int:
     return int(os.environ.get("FABRIKANT_WORKERS", str(DEFAULT_WORKERS)))
 
 
+DEFAULT_SYSTEM_WORKERS = (
+    2  # Concurrency cap of the system lane (`lane: system`), overridable via FABRIKANT_SYSTEM_WORKERS
+)
+SYSTEM_LANE_DRAIN_S = 30.0  # launcher shutdown: wait this long for running/queued system-lane work
+SYSTEM_LANE_STEP_TIMEOUT_S = 120  # default timeout of shell steps in `lane: system` loops (shell default: 600)
+
+
+def configured_system_workers() -> int:
+    """Concurrency cap of the system lane (FABRIKANT_SYSTEM_WORKERS, default :data:`DEFAULT_SYSTEM_WORKERS`)."""
+    return int(os.environ.get("FABRIKANT_SYSTEM_WORKERS", str(DEFAULT_SYSTEM_WORKERS)))
+
+
 LAUNCHER_ENV = "FABRIKANT_LAUNCHER"
 DEFAULT_LAUNCHER = "inprocess"  # Execution substrate for runs (launcher.registry)
 
@@ -507,7 +519,19 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "a key file under the state directory",
         secret=True,
     ),
-    EnvVar("FABRIKANT_WORKERS", _R, "Worker pool size for trigger runs", "`4`"),
+    EnvVar(
+        "FABRIKANT_WORKERS",
+        _R,
+        "Worker pool size for trigger runs (loops with `lane: system` use the system lane instead)",
+        "`4`",
+    ),
+    EnvVar(
+        "FABRIKANT_SYSTEM_WORKERS",
+        _R,
+        "Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's "
+        "own queue, never in the worker pool",
+        "`2`",
+    ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),

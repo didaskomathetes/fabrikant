@@ -66,8 +66,18 @@ the values a step needs to the execution explicitly; execution pods still get no
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
 / initial testing: `FABRIKANT_WORKERS=1` → all runs serially on a single agent worker (no parallel LLM
-sessions). Daemon threads: Ctrl+C (or SIGTERM/SIGHUP) ends the process immediately without waiting for running
-runs; running shell steps and one-shot agents are terminated together with their process group.
+sessions). Daemon threads: Ctrl+C (or SIGTERM/SIGHUP) ends the process without waiting for running pool runs;
+running shell steps and one-shot agents are terminated together with their process group.
+
+**System lane.** Trigger runs of loops with `lane: system` (light, worktree-less housekeeping such as a token
+refresh or merge checks) do not use the worker pool, so they never queue behind long agent runs, even with
+`FABRIKANT_WORKERS=1`. They run in a second, small bounded pool with its own queue (`FABRIKANT_SYSTEM_WORKERS`,
+default 2): beyond the cap, system-lane runs wait in the lane's queue. The cap is the enforcement. The spec's step
+allowlist for `lane: system` only describes which loops belong there (specs are trusted operator config), it does
+not prove a loop is light. Shell steps in a system-lane loop default to a 120 s timeout instead of 600 s. The
+schedule view and MCP `queue_status` report the lane's cap and its running and queued runs (`system_workers`,
+`system_busy`, `system_queue`). At server end, fabrikant refuses new system-lane work and waits up to 30 s for
+the running and queued system-lane runs before it terminates step processes.
 
 ## Parallel runs and worktrees (ADR 0028)
 

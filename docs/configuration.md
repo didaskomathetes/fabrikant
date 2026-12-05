@@ -56,7 +56,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store; may contain a password |
 | `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
-| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs |
+| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
+| `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |

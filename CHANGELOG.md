@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher drains: it refuses new system-lane work and waits up to 30 s for running and queued system-lane runs.
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

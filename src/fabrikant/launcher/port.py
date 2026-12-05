@@ -19,12 +19,19 @@ from typing import Protocol, TypedDict, runtime_checkable
 
 class LauncherStatus(TypedDict):
     """Substrate observability: pool size (`workers`), busy workers (`busy`),
-    queued work (`queue`). In-process: the worker pool; remote substrates
-    report the corresponding capacity figures."""
+    queued work (`queue`), priority work running beside the pool (`beside`:
+    manual/resume runs), and the system lane's cap, running and queued work
+    (`system_workers`/`system_busy`/`system_queue`). In-process: the worker
+    pool and the system lane; remote substrates report the corresponding
+    capacity figures."""
 
     workers: int
     busy: int
     queue: int
+    beside: int
+    system_workers: int
+    system_busy: int
+    system_queue: int
 
 
 @runtime_checkable
@@ -45,6 +52,17 @@ class RunLauncher(Protocol):
         Must not raise for a normal submission."""
         ...
 
+    def submit_system(self, work: Callable[[], None]) -> None:
+        """Trigger run of a `lane: system` loop: light, worktree-less
+        housekeeping (token refresh, merge checks) that must not queue behind
+        long runs in the pool. Runs in a separate, bounded execution context
+        (in-process: ``FABRIKANT_SYSTEM_WORKERS`` threads and a queue); the cap
+        is the enforcement, the spec allowlist only describes what belongs
+        there. Which loops use the lane stays in the core (ADR 0057).
+        ``RuntimeError`` (context does not start, launcher shut down) is
+        passed on — the core then drops the queued trigger."""
+        ...
+
     def submit_priority(self, work: Callable[[], None]) -> None:
         """Work item with priority that may wait for capacity, in an
         isolated context (manual/resume runs).
@@ -55,9 +73,11 @@ class RunLauncher(Protocol):
         ...
 
     def status(self) -> LauncherStatus:
-        """Substrat-Beobachtbarkeit (in-process: ``workers``/``busy``/``queue``)."""
+        """Substrate observability (see :class:`LauncherStatus`)."""
         ...
 
-    def shutdown(self) -> None:
-        """Drain the substrate (server end). Idempotent, no-op if nothing is running."""
+    def shutdown(self, timeout: float = ...) -> bool:
+        """Drain the substrate (server end): refuse new system-lane work and wait
+        up to ``timeout`` s for the running and queued system-lane work. Returns
+        whether the system lane is idle. Idempotent, no-op if nothing is running."""
         ...
