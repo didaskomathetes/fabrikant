@@ -205,7 +205,10 @@ class PoolStatus(BaseModel):
     workers: int = 0
     busy: int = 0
     queue: int = 0
-    beside: int = 0  # manual/resume and `lane: system` runs beside the pool
+    beside: int = 0  # manual/resume runs beside the pool
+    system_workers: int = 0  # cap of the system lane (FABRIKANT_SYSTEM_WORKERS)
+    system_busy: int = 0  # `lane: system` trigger runs running
+    system_queue: int = 0  # `lane: system` trigger runs waiting for a lane slot
 
 
 class QueueStatus(BaseModel):
@@ -628,6 +631,7 @@ def serve_stdio(options: McpOptions | None = None) -> None:
     baseline = set(threading.enumerate())
     _startup_recovery()
     build_server(options).run("stdio")
+    engine.shutdown_launcher()  # pool workers stop after their queue; the system lane drains (bounded)
     _drain_workers(baseline)
 
 

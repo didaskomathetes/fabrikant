@@ -320,13 +320,14 @@ def _validate_worktree(lname: str, ldef: dict, steps: list) -> list[str]:
     return []
 
 
-# Step types a `lane: system` loop may use: short, no agent, no worktree, no sandbox (they run beside the pool).
+# Step types a `lane: system` loop may use: short, no agent, no worktree, no sandbox. Descriptive (specs are
+# operator-authored): what keeps the lane light is its cap (FABRIKANT_SYSTEM_WORKERS) and the shell timeout default.
 SYSTEM_LANE_STEP_TYPES = frozenset({"shell", "http", "pr_merge", "issue", "notify", "state", "alert_route"})
 LANES = ("default", "system")
 
 
 def _validate_lane(lname: str, ldef: dict, steps: list) -> list[str]:
-    """``lane: system`` only for light, worktree-less loops (they bypass the worker pool)."""
+    """``lane: system`` only for light, worktree-less loops (they use the bounded system lane, not the worker pool)."""
     lane = ldef.get("lane", "default")
     if lane not in LANES:
         return [_t("specs.loop_lane_invalid", lname=lname, lane=lane, lanes=", ".join(LANES))]

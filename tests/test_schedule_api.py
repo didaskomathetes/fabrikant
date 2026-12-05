@@ -88,7 +88,7 @@ def test_get_schedule_shape(sched_url):
     # Queue: leer (keine Runs); Pool-Größe ist Modul-Global (Suite-Zustand erlaubt)
     queue = body["queue"]
     assert set(queue) == {"pool", "projects", "running", "queued", "approval", "priority_waiters"}
-    assert set(queue["pool"]) == {"workers", "busy", "queue", "beside"}
+    assert set(queue["pool"]) == {"workers", "busy", "queue", "beside", "system_workers", "system_busy", "system_queue"}
     assert queue["projects"] == []
     assert queue["running"] == [] and queue["queued"] == [] and queue["approval"] == []
     assert isinstance(queue["priority_waiters"], dict)

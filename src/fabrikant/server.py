@@ -47,7 +47,7 @@ from . import (
 )
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
+from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, shutdown_launcher, start_priority_run
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
@@ -1701,6 +1701,8 @@ def serve(port: int | None = None, host: str | None = None):
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
     finally:
+        # Let running and queued system-lane work (token refresh, merge checks) finish, bounded.
+        shutdown_launcher()
         # Step processes run in their own process group (procs): without that they would keep running
         # orphaned after Ctrl+C/terminal end.
         if n := procs.kill_all():

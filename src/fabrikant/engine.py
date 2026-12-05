@@ -43,6 +43,7 @@ from .runs import (
     RunClaim,
     claim_run,
     get_run,
+    lane_step_defaults,
     list_runs,
     lock_key,
     loop_lock_key,
@@ -771,7 +772,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 condition=condition,
             )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
-        outcome = _execute_step(rn, step, i)
+        outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         if outcome == "waiting":
             return record
         if outcome == "done":
@@ -1201,6 +1202,22 @@ def pool_status() -> LauncherStatus:
     return _get_launcher().status()
 
 
+def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
+    """Server end: drain the launcher if one was built (waits up to ``timeout`` s for system-lane work).
+
+    The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
+    instead of submitting to a drained pool."""
+    global _launcher, _run_pool
+    with _launcher_guard:
+        launcher, _launcher = _launcher, None
+        with _run_pool_guard:
+            pool, _run_pool = _run_pool, None
+    if pool is not None:
+        pool.shutdown()  # workers stop after the queued work (the launcher no longer sees this pool)
+    if launcher is not None and not launcher.shutdown(timeout):
+        print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
+
+
 def _system_lane(project: str, loop_name: str) -> bool:
     """Whether trigger runs of the loop use the system lane (``lane: system``); False if the spec is unreadable."""
     try:
@@ -1267,7 +1284,7 @@ def _safe_run(
 
     try:
         if _system_lane(name, lname):
-            launcher.submit_priority(work)  # beside the pool: never queued behind long runs
+            launcher.submit_system(work)  # bounded system lane: never queued behind long runs in the pool
         else:
             launcher.submit(work)
     except Exception:

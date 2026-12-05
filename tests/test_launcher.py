@@ -16,6 +16,8 @@ from fabrikant import config, engine
 from fabrikant.launcher import InProcessLauncher, RunLauncher, create_launcher, known_launchers
 from fabrikant.launcher.registry import ADAPTERS
 
+_IDLE_LANE = {"system_workers": 2, "system_busy": 0, "system_queue": 0}  # system lane at its default cap
+
 
 def _wait(flag: threading.Event, timeout: float = 2.0) -> bool:
     return flag.wait(timeout)
@@ -62,13 +64,13 @@ class TestInProcess:
             pool_factory=lambda: (_ for _ in ()).throw(AssertionError("sollte nicht laufen")),
             pool_or_none=lambda: None,
         )
-        assert launcher.status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0}
+        assert launcher.status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
 
     def test_status_with_pool_reports_pool_stats(self):
         pool = engine._WorkerPool(3)
         launcher = InProcessLauncher(pool_factory=lambda: pool, pool_or_none=lambda: pool)
         try:
-            assert launcher.status() == {"workers": 3, "busy": 0, "queue": 0, "beside": 0}
+            assert launcher.status() == {"workers": 3, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
         finally:
             pool.shutdown()
 
@@ -153,14 +155,14 @@ class TestEngineLauncher:
         monkeypatch.setattr(engine, "_run_pool", None)
         monkeypatch.setenv("FABRIKANT_WORKERS", "7")
         assert engine.pool_status() == engine._get_launcher().status()
-        assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0}
+        assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
 
     def test_pool_status_delegates_to_launcher_with_pool(self, monkeypatch):
         pool = engine._WorkerPool(3)
         monkeypatch.setattr(engine, "_run_pool", pool)
         try:
             assert engine.pool_status() == engine._get_launcher().status()
-            assert engine.pool_status() == {"workers": 3, "busy": 0, "queue": 0, "beside": 0}
+            assert engine.pool_status() == {"workers": 3, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
         finally:
             pool.shutdown()
 

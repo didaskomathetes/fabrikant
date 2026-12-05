@@ -546,7 +546,7 @@ MESSAGES: dict[str, str] = {
     "specs.approval_and_approval_when_are": "{where}: approval and approval_when are mutually exclusive",
     "specs.approval_when_must_be_a": "{where}: approval_when must be a non-empty mapping (variable → value/values)",
     "specs.loop_lane_invalid": "loop {lname}: lane must be one of {lanes} (is {lane!r})",
-    "specs.loop_lane_system_needs_no_worktree": "loop {lname}: lane: system needs worktree: false (system-lane runs start beside the worker pool)",
+    "specs.loop_lane_system_needs_no_worktree": "loop {lname}: lane: system needs worktree: false (system-lane runs have no worktree)",
     "specs.loop_lane_system_heavy_steps": "loop {lname}: lane: system allows only light steps; not allowed: {steps}",
     "specs.loop_exclusive_group_must_be": "loop {lname}: exclusive_group must not be empty (is {group!r})",
     "specs.loop_worktree_must_be_true": "loop {lname}: worktree must be true/false (is {wt!r})",

@@ -1,7 +1,9 @@
-"""In-process run launcher: worker pool + daemon threads (today's behavior).
+"""In-process run launcher: worker pool, system lane and daemon threads (today's behavior).
 
 The substrate fabrikant uses today: trigger runs run in a bounded
-worker pool (``FABRIKANT_WORKERS``), priority runs in their own daemon threads. The
+worker pool (``FABRIKANT_WORKERS``), trigger runs of ``lane: system`` loops in
+a second, small bounded pool (``FABRIKANT_SYSTEM_WORKERS``, owned by the
+launcher), priority runs in their own daemon threads. The
 launcher is a thin wrapper around the core's existing pool
 (``engine._get_run_pool``) — it does not own the pool but delegates, so
 the scheduling policy and the existing tests (``engine._run_pool``) stay
@@ -13,12 +15,84 @@ as callables when building the launcher (``engine._get_launcher``).
 
 from __future__ import annotations
 
+import queue
 import threading
+import time
+import traceback
 from collections.abc import Callable
 from typing import Any
 
 from .. import config
 from .port import LauncherStatus
+
+
+class SystemLane:
+    """Bounded execution context of the system lane: ``limit`` worker threads and a queue.
+
+    The cap is what keeps the lane light: however many system-lane triggers fire, at most ``limit`` run at once
+    and the rest wait in the queue (the spec allowlist only describes what belongs here). Daemon threads like the
+    worker pool; they start with the first submission. :meth:`shutdown` refuses new work, lets queued work
+    run and waits for it up to a deadline."""
+
+    def __init__(self, limit: int):
+        self.limit = max(1, int(limit))
+        self._queue: queue.Queue = queue.Queue()
+        self._busy = 0
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._closed = False
+
+    def submit(self, work: Callable[[], None]) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("system lane is shut down")
+            if not self._threads:
+                threads = [
+                    threading.Thread(target=self._run, daemon=True, name=f"fabrikant-system-{i}")
+                    for i in range(self.limit)
+                ]
+                for t in threads:
+                    t.start()  # RuntimeError reaches the core, which cleans up
+                self._threads = threads
+            self._queue.put(work)
+
+    def _run(self) -> None:
+        while True:
+            work = self._queue.get()
+            if work is None:
+                break
+            with self._lock:
+                self._busy += 1
+            try:
+                work()
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with self._lock:
+                    self._busy -= 1
+
+    @property
+    def busy(self) -> int:
+        return self._busy
+
+    @property
+    def waiting(self) -> int:
+        """Queued, not yet started work items (approximately, like `Queue.qsize`)."""
+        return self._queue.qsize()
+
+    def shutdown(self, timeout: float) -> bool:
+        """Refuse new work, run what is queued, wait up to ``timeout`` s. Idempotent; True if the lane is idle."""
+        with self._lock:
+            first = not self._closed
+            self._closed = True
+            threads = list(self._threads)
+        if first:
+            for _ in threads:
+                self._queue.put(None)  # after the queued work: the workers finish it, then stop
+        deadline = time.monotonic() + max(0.0, timeout)
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
 
 
 class InProcessLauncher:
@@ -32,11 +106,23 @@ class InProcessLauncher:
         # (deliberately creates no pool if None).
         self._pool_factory = pool_factory
         self._pool_or_none = pool_or_none
-        self._beside = 0  # work running in its own thread beside the pool (status)
+        self._beside = 0  # priority work running in its own thread (status)
         self._beside_lock = threading.Lock()
+        self._system: SystemLane | None = None  # created with the first system-lane submission
+        self._system_guard = threading.Lock()
+        self._system_closed = False
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)
+
+    def submit_system(self, work: Callable[[], None]) -> None:
+        with self._system_guard:
+            if self._system_closed:
+                raise RuntimeError("system lane is shut down")
+            if self._system is None:
+                self._system = SystemLane(config.configured_system_workers())
+            lane = self._system
+        lane.submit(work)
 
     def submit_priority(self, work: Callable[[], None]) -> None:
         # RuntimeError (e.g. thread start fails) is passed on to the core,
@@ -58,13 +144,24 @@ class InProcessLauncher:
             raise
 
     def status(self) -> LauncherStatus:
+        # Pool/lane not yet created: report the configured size (not 0).
         pool = self._pool_or_none()
-        if pool is None:
-            # Pool not yet created: report the configured size (not 0).
-            return {"workers": config.configured_workers(), "busy": 0, "queue": 0, "beside": self._beside}
-        return {"workers": pool.size, "busy": pool.busy, "queue": pool.waiting, "beside": self._beside}
+        lane = self._system
+        return {
+            "workers": pool.size if pool is not None else config.configured_workers(),
+            "busy": pool.busy if pool is not None else 0,
+            "queue": pool.waiting if pool is not None else 0,
+            "beside": self._beside,
+            "system_workers": lane.limit if lane is not None else config.configured_system_workers(),
+            "system_busy": lane.busy if lane is not None else 0,
+            "system_queue": lane.waiting if lane is not None else 0,
+        }
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float = config.SYSTEM_LANE_DRAIN_S) -> bool:
         pool = self._pool_or_none()
         if pool is not None:
             pool.shutdown()
+        with self._system_guard:
+            self._system_closed = True  # a lane not yet created is never created
+            lane = self._system
+        return lane.shutdown(timeout) if lane is not None else True

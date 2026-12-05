@@ -264,7 +264,7 @@
         "lane": {
           "type": "string",
           "enum": ["default", "system"],
-          "description": "default = trigger runs wait for a slot in the worker pool (FABRIKANT_WORKERS). system = trigger runs start beside the pool, so short housekeeping loops (token refresh, merge checks) never queue behind long agent runs. Only for loops with worktree: false and light steps (shell without sandboxed, http, pr_merge, issue, notify, state); validation refuses heavier steps."
+          "description": "default = trigger runs wait for a slot in the worker pool (FABRIKANT_WORKERS). system = trigger runs use the system lane, a separate bounded pool (FABRIKANT_SYSTEM_WORKERS, default 2, with its own queue), so short housekeeping loops (token refresh, merge checks) never queue behind long agent runs. The lane's cap is the enforcement: beyond it, system-lane runs wait in the lane's queue. Shell steps without their own timeout get 120 s there. The step allowlist is descriptive, not proof that a loop is light: validation accepts only loops with worktree: false and light steps (shell without sandboxed, http, pr_merge, issue, notify, state, alert_route)."
         },
         "exclusive_group": {
           "type": "string",
