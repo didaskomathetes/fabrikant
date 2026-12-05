@@ -3,6 +3,7 @@
 import http.server
 import os
 import threading
+import uuid
 
 import pytest
 
@@ -186,6 +187,11 @@ def chat_endpoint():
 _HI = b'{"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}'
 
 
+def _hdr(headers: dict, name: str) -> str | None:
+    """Case-insensitive header lookup (urllib capitalizes header names)."""
+    return next((v for k, v in headers.items() if k.lower() == name), None)
+
+
 def test_complete_sets_bearer_header(chat_endpoint):
     """Regression: Authorization-Header trägt den echten Key (kein Literal-Platzhalter)."""
     url = chat_endpoint(_HI)
@@ -198,6 +204,69 @@ def test_complete_without_key_sends_no_authorization(chat_endpoint):
     url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
     assert "Authorization" not in chat_endpoint.seen["headers"]
+
+
+def test_complete_sends_user_agent(chat_endpoint):
+    """Clients identify themselves (opencode.ai Go requirement, not a generic SDK name)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    assert chat_endpoint.seen["headers"]["User-Agent"].startswith("fabrikant/")
+
+
+@pytest.fixture
+def opencode_local(monkeypatch):
+    """Treat the local test endpoint (127.0.0.1) as the opencode.ai host."""
+    monkeypatch.setattr(llm, "_OPENCODE_HOST", "127.0.0.1")
+
+
+def test_complete_opencode_url_sends_stable_session_header(chat_endpoint, opencode_local):
+    """opencode.ai Go: a stable x-opencode-session per conversation (here: per run)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+
+
+def test_complete_opencode_url_without_session_id_generates_one(chat_endpoint, opencode_local):
+    """No session_id given → a fresh ID per call (still satisfies the header requirement)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    first = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    second = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    assert first and second and first != second
+    uuid.UUID(first)  # well-formed UUID
+
+
+def test_complete_non_opencode_url_sends_no_session_header(chat_endpoint):
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+def test_complete_opencode_only_in_path_sends_no_session_header(chat_endpoint):
+    """A URL that merely names opencode.ai in its path (e.g. a proxy) is not opencode.ai."""
+    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
+    url = f"{base}/opencode.ai/v1/chat/completions"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://opencode.ai/zen/go/v1/chat/completions", True),
+        ("https://api.OpenCode.ai/v1/chat/completions", True),
+        ("https://opencode.ai.example.com/v1/chat/completions", False),
+        ("https://notopencode.ai/v1/chat/completions", False),
+        ("https://proxy.example/v1?target=opencode.ai", False),
+        ("http://127.0.0.1:8080/opencode.ai/v1/chat/completions", False),
+        ("", False),
+    ],
+)
+def test_is_opencode_matches_host_only(url, expected):
+    assert llm._is_opencode(url) is expected
 
 
 def test_complete_tolerates_overflowing_usage(chat_endpoint):

@@ -294,6 +294,7 @@ MESSAGES: dict[str, str] = {
     "engine.criticality_check_human_approval_if": "Kritizitäts-Check (menschliche Freigabe bei kritisch)",
     "excerpt.gap": "… ({n} Zeilen)",
     "excerpt.note": "[Auszug: {shown} von {total} Zeilen; voller Output im Run-Record]",
+    "gitops.lease_held_by_other": "Lease {path} wird von einem anderen laufenden Prozess gehalten",
     "gitops.fabrikant_warning_missing_in": "[fabrikant] Warnung: {v1} fehlt in {v2}",
     "gitops.subpath_does_not_exist_in": "Subpfad {sub} existiert nicht im Worktree {wt}",
     "gitops.not_available_env_or": "{env_key} nicht verfügbar (Env oder {v2})",

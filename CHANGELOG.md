@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
+  `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
+  for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.
 - `pr_review` `comment_only: true` posts every verdict as a COMMENT review that names the verdict, so a loop can
   review without approving or blocking a PR (the decision stays with a person). A COMMENT review on one's own PR
   now names the verdict too.

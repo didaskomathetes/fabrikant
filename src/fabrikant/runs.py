@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from . import config, metrics, sessionlog
+from . import config, metrics, run_lease, sessionlog
 from .i18n import t
 from .runmodel import Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
@@ -515,8 +515,9 @@ def loop_run_triggers(project: str, loop: str, statuses: tuple[str, ...] | None 
 def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
-    Single node: runs live only in the server process, so a 'running' record before
-    the start is dead. `needs_approval` stays (paused, resumable).
+    A 'running' record is orphaned unless another live process still holds its liveness
+    lease (:mod:`fabrikant.run_lease`, e.g. a CLI ``fabrikant run`` started before the
+    server); such runs are left alone. `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).
     Returns the cleaned-up run ids."""
@@ -532,6 +533,9 @@ def reap_orphaned_runs() -> list[str]:
         running = []
     for r in running:
         project, run_id = r["project"], r.get("id", "")
+        if run_lease.is_held_elsewhere(project, run_id):
+            print(f"[fabrikant] run {run_id} is still alive in another process → not reaped")
+            continue
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
         try:

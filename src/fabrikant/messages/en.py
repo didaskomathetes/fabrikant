@@ -294,6 +294,7 @@ MESSAGES: dict[str, str] = {
     "engine.criticality_check_human_approval_if": "Criticality check (human approval if critical)",
     "excerpt.gap": "… ({n} lines)",
     "excerpt.note": "[excerpt: {shown} of {total} lines; full output in the run record]",
+    "gitops.lease_held_by_other": "lease {path} is held by another live process",
     "gitops.fabrikant_warning_missing_in": "[fabrikant] Warning: {v1} missing in {v2}",
     "gitops.subpath_does_not_exist_in": "Subpath {sub} does not exist in worktree {wt}",
     "gitops.not_available_env_or": "{env_key} not available (env or {v2})",
