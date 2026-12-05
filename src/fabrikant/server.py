@@ -53,6 +53,7 @@ from .chat import (
     _chat_resume,
     _finish_chat,
     _register_chat,
+    recover_decisions,
     requeue_approved_runs,
     wake_waiting_run,
 )
@@ -123,6 +124,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         pass
 
     _who: auth.Principal | None = None  # Aufrufer des aktuellen Requests (None = auth none/anonym)
+    _via_token = False  # the caller authenticated with FABRIKANT_TOKEN (a machine credential, ADR proposal 0078)
 
     def _json(self, obj, code=200, headers: dict[str, str] | None = None):
         body = json.dumps(obj, indent=1, ensure_ascii=False).encode()
@@ -274,10 +276,17 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     # ---- decision requests (ADR proposal 0078, decision 12) ----
     @property
     def _decision_actor(self) -> Actor:
-        """The caller as a person: a session user or the API token (the CLI), with their role (ADR 0030; the gate
-        already checked role and CSRF). Without auth (mode ``none``) the caller passed the origin/token check, as
-        for the run-gate endpoints, and counts as an operator. Agents do not reach the HTTP API: runs, MCP and
-        the chat copilot act in-process as agent actors."""
+        """Who calls (ADR proposal 0078, decision 5; the gate already checked role and CSRF):
+
+        - ``FABRIKANT_TOKEN`` → a machine actor: creates, reads and withdraws its own requests, never responds. A
+          shared token proves no human presence (an agent or script that can read it would approve its own push).
+        - a session user (login) → a person with their role (ADR 0030).
+        - mode ``none`` without a token → the local operator, as for the run-gate endpoints. This is a local
+          single-user convenience, not a boundary against an agent with shell access on the same host (#341).
+
+        Runs, MCP and the chat copilot act in-process as agent actors and never reach this."""
+        if self._via_token:
+            return Actor.machine(f"api:{auth.TOKEN_USER}")
         if self._who is not None:
             return Actor.human(self._who.name, self._who.role)
         return Actor.human(f"api:{self.client_address[0]}", auth.OPERATOR)
@@ -388,6 +397,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         Sends 401/403 itself on rejection and then returns False.
         Mode ``none``: GET open, POST as before origin + optional token."""
         self._who = auth.token_principal(self.headers.get("Authorization", ""))
+        self._via_token = self._who is not None
         if path.startswith(INTAKE_PATH_PREFIXES):
             # Webhooks/Alerts use their own raw-body HMAC authentication (ADR 0027/0030),
             # not browser/session authentication.
@@ -1700,7 +1710,8 @@ ROUTES: tuple[Route, ...] = (
         "POST",
         f"{_DECISION}/respond",
         _H._respond_decision,
-        "Answer a pending request: human operators only (agents never); `note` required to reject; an approval "
+        "Answer a pending request: human operators only — a logged-in user, or the local operator without auth; "
+        "never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval "
         "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run",
         body='{"response","note"?}',
     ),
@@ -1824,6 +1835,8 @@ def serve(port: int | None = None, host: str | None = None):
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
+    for request_id in recover_decisions():  # settle interrupted effects first: they wake their runs themselves
+        print(t("server.decision_recovered", id=request_id))
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():

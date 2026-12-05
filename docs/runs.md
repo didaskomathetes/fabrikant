@@ -40,16 +40,31 @@ status (`pending` → `approved` | `rejected` → `applied` | `failed`, plus `st
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
 them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)).
 
-- **Who responds:** only a human with the `operator` role — on the request's page (CSRF-protected) or with
-  `fabrikant requests approve|reject <id> [--note …]`. Runs, MCP sessions and the chat copilot create and withdraw
-  requests, never respond; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
+- **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
+  or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
+  not the HTTP API). Runs, MCP sessions and the chat copilot create and withdraw requests, never respond. The API
+  token `FABRIKANT_TOKEN` is a machine credential: it creates, reads and withdraws its own requests, and `respond`
+  answers it with `403` — a shared token proves no human presence. With `FABRIKANT_AUTH=none` the UI and the CLI
+  count as the local operator by convention: a local single-user convenience, **not** a boundary against an agent
+  that has shell access on the same host (it could run the CLI itself; issue #341). Use `local` or `oidc` auth
+  where agents run on the server host; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
   a run that waits on a request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
 - **Note:** a rejection needs one (it says why), an approval may carry one. It is stored with the decision and
   reaches a waiting run as the run variable `decision_note` (with `decision_status`, `decision_response` and
   `decision_result`), so a later step or a prompt (`{decision_note}`) can act on it; it is human input, entered as
-  data.
-- **Waiting:** a run that made a blocking request pauses (`needs_approval`, `approval.decision_request`) until the
-  response; the response wakes it (also after a server restart). Rejecting the run withdraws its request.
+  data. These flat `decision_*` names are stage-1 aliases scheduled for removal once typed step results land
+  (ADR proposal 0080; issue #340).
+- **Waiting:** whether a run waits is stored on the request (`blocks`; the kind gives the default — `git_push`
+  blocks, but the `pr_review` fixer makes non-blocking ones). A run that made a blocking request pauses
+  (`needs_approval`, `approval.decision_request`) until the response; the response wakes it (also after a server
+  restart). Rejecting the run withdraws its request.
+- **After a crash:** an approval runs the effect at once. An effect inside the database (or none) commits in the
+  same transaction as `applied`, so no crash can split them. An external effect (`git_push`) first records
+  `effect_started_at`; at the next server start every request still `approved` is reconciled: for `git_push` the
+  remote branch is searched for the commit with the request's `Fabrikant-Decision: <id>` trailer (then `applied`
+  with that commit), otherwise the patch is pushed again (safe: the push is fast-forward only against the head the
+  request saw), and if it no longer applies the request is `failed` with the reason. If the remote cannot be asked,
+  the outcome is unknown: `failed` with the reason, for a human. The waiting run is then woken once.
 - **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
   `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
   `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}`, `POST …/<id>/withdraw`.

@@ -4,16 +4,24 @@ Subject (immutable, the thing itself — what is shown is what is pushed)::
 
     {"branch": "fix-7", "base_sha": "<40 hex>", "new_branch": false, "message": "...", "patch": "<git diff>"}
 
-``base_sha`` is the remote branch head (or, for a new branch, the remote commit the work starts from). The patch is
-``git diff`` text from ``base_sha`` to the run's head: stored and shown whole. Refused, never cut or masked: over
-:data:`PATCH_MAX_CHARS`, a binary change (also one that only ``.gitattributes`` makes non-textual), a symlink or
-submodule change on a protected path, a secret-shaped value, or a patch that does not apply on ``base_sha``.
+``base_sha`` is the push boundary: the remote branch head, or for a new branch the remote commit the pending commits
+start from. Either way it must be published on the remote (reachable from one of its branch heads) and, for a
+request made from a push, an ancestor of the run's head. The patch is ``git diff`` text from ``base_sha`` to the
+run's head: stored and shown whole. Refused, never cut or masked: over :data:`PATCH_MAX_CHARS`, a binary change
+(also one that only ``.gitattributes`` makes non-textual), a symlink or submodule change on a protected path, a
+secret-shaped value in an added line or the message (a removed secret may be removed: that is the fix), or a patch
+that does not apply on ``base_sha``.
 
 Effect of an approval (:meth:`GitPush.apply`): the patch is applied on ``base_sha`` in a temporary index of the
 project repository, the resulting tree is compared with the run's own commit where it is available (mismatch →
 failed), and ONE commit is created through the code host as the push identity (:class:`~fabrikant.hosting.SignedPush`,
-signed by the host), fast-forward only, never forced. Then the run's local branch is moved to the pushed commit.
+signed by the host), fast-forward only, never forced. The commit carries the trailer ``Fabrikant-Decision: <id>``
+(:data:`DECISION_TRAILER`), its idempotency key. Then the run's local branch is moved to the pushed commit.
 Stale: the remote branch moved (or a new branch appeared), or the patch no longer applies.
+
+After a restart (:meth:`GitPush.find_applied`): a commit with the request's trailer and ``base_sha`` as parent on
+the remote branch means the effect happened; otherwise it is applied again, which is safe because the push only
+succeeds while the remote head is still the one the request saw.
 """
 
 from __future__ import annotations
@@ -34,7 +42,7 @@ from ..i18n import t
 from ..pushpolicy import PolicyAction, PushNeedsDecision, PushPolicy, git
 from ..secrets import secret_shapes
 from ..validation import validate_branch_name
-from .kinds import Kind, SubjectStale, register_kind
+from .kinds import EffectClass, Kind, SubjectStale, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
 
 KIND = "git_push"
@@ -54,6 +62,7 @@ _LOCAL_AUTHOR = {
 _MODE_HEADERS = ("new file mode ", "deleted file mode ", "old mode ", "new mode ")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 COAUTHOR_TRAILER = "Co-authored-by"
+DECISION_TRAILER = "Fabrikant-Decision"  # idempotency key of the effect commit: the request id
 
 
 # ── the patch as files ───────────────────────────────────────────────────────
@@ -101,6 +110,10 @@ class FilePatch:
     @property
     def additions(self) -> int:
         return sum(1 for ln in self.body if ln.startswith("+"))
+
+    def added_lines(self) -> list[str]:
+        """Content of the added lines (``+`` in a hunk; the ``+++`` file header is not part of the body)."""
+        return [ln[1:] for ln in self.body if ln.startswith("+")]
 
     @property
     def deletions(self) -> int:
@@ -218,6 +231,33 @@ class Project:
         )
         return p.stdout.split()[0] if p.returncode == 0 and p.stdout.strip() else None
 
+    def _present(self, shas: list[str]) -> list[str]:
+        """Those of ``shas`` that are commits in the local object store (one git call)."""
+        if not shas:
+            return []
+        out = git(self.top, "cat-file", "--batch-check=%(objectname) %(objecttype)", stdin="\n".join(shas) + "\n")
+        return [ln.split()[0] for ln in out.splitlines() if ln.endswith(" commit")]
+
+    def published(self, sha: str) -> bool:
+        """Whether ``sha`` is on the remote: reachable from one of its branch heads (asked with ``ls-remote``, not
+        taken from tracking refs a step could have moved). Fetches once if a head is not available locally."""
+        p = gitops._git_remote(self.top, "ls-remote", "--heads", gitops.ORIGIN)
+        heads = sorted({ln.split()[0] for ln in p.stdout.splitlines() if ln.strip()})
+        if sha in heads:
+            return True
+        for attempt in range(2):
+            present = self._present(heads)
+            if present and self.has_object(sha):
+                stdin = "\n".join([sha, *(f"^{h}" for h in present)]) + "\n"
+                if not git(self.top, "rev-list", "-n", "1", "--stdin", stdin=stdin).strip():
+                    return True
+            if attempt == 0 and len(present) < len(heads):
+                with contextlib.suppress(GitError), gitops.repo_lock(self.top):
+                    gitops._git_fetch(self.top)
+            else:
+                break
+        return False
+
     @contextlib.contextmanager
     def temp_index(self) -> Iterator[dict[str, str]]:
         """A throwaway index in the repository's git dir (the shared object store, no worktree touched)."""
@@ -272,13 +312,24 @@ def subject_from_plan(needs: PushNeedsDecision) -> tuple[dict[str, Any], dict[st
 
 
 def request_push(
-    needs: PushNeedsDecision, *, project: str, actor: Actor, source: str, run_id: str | None
+    needs: PushNeedsDecision,
+    *,
+    project: str,
+    actor: Actor,
+    source: str,
+    run_id: str | None,
+    blocks: bool = True,
 ) -> DecisionRequest:
-    """Create the ``git_push`` request for a push the policy stopped (the subject is the patch, not the branch)."""
+    """Create the ``git_push`` request for a push the policy stopped (the subject is the patch, not the branch).
+
+    ``blocks``: the run waits on the request (git step); ``False`` for a request the run does not wait on (the
+    pr_review fixer fails its round and an approval still pushes)."""
     from .service import create  # service imports the kinds
 
     subject, context = subject_from_plan(needs)
-    return create(KIND, subject, actor=actor, source=source, project=project, run_id=run_id, context=context)
+    return create(
+        KIND, subject, actor=actor, source=source, project=project, run_id=run_id, context=context, blocks=blocks
+    )
 
 
 # ── the kind ─────────────────────────────────────────────────────────────────
@@ -295,7 +346,8 @@ class GitPush(Kind):
     """A protected push, reviewed as a patch and pushed as the push identity."""
 
     name = KIND
-    blocks = True
+    blocks = True  # default: a run that pushes waits; the pr_review fixer makes non-blocking requests
+    effect = EffectClass.EXTERNAL  # reconciled by find_applied (the Fabrikant-Decision trailer)
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None) -> dict[str, Any]:
         branch = _require_str(subject, "branch")
@@ -316,11 +368,14 @@ class GitPush(Kind):
         size = len(patch) + len(message)
         if size > PATCH_MAX_CHARS or len(message) > MESSAGE_MAX_CHARS:
             raise RequestInvalid(t("git_push.too_large", size=size, limit=PATCH_MAX_CHARS))
-        if found := secret_shapes(patch + "\n" + message):
-            raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
         files = split_patch(patch)
         if not files:
             raise RequestInvalid(t("git_push.empty_patch"))
+        # Only what the push adds is checked: a removed or unchanged line is already on the remote, and refusing
+        # it would refuse the very change that removes a hardcoded secret.
+        added = [ln for f in files for ln in f.added_lines()]
+        if found := secret_shapes("\n".join([*added, message])):
+            raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
         if binary := [f.path for f in files if f.binary]:
             raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
         proj = Project.load(project)
@@ -329,6 +384,8 @@ class GitPush(Kind):
             raise RequestInvalid(t("git_push.special_mode", paths=", ".join(special)))
         stored = {"branch": branch, "base_sha": base, "new_branch": new_branch, "message": message, "patch": patch}
         proj.ensure_base(branch, base)
+        if not proj.published(base):
+            raise RequestInvalid(t("git_push.base_not_published", base=base[:12]))
         with proj.temp_index() as env:
             try:
                 proj.apply_on_base(stored, env, check=True)
@@ -380,6 +437,8 @@ class GitPush(Kind):
             )
         try:
             proj.ensure_base(str(s["branch"]), str(s["base_sha"]))
+            if s["new_branch"] and not proj.published(str(s["base_sha"])):
+                return t("git_push.base_not_published", base=str(s["base_sha"])[:12])
             with proj.temp_index() as env:
                 proj.apply_on_base(s, env, check=True)
         except GitError as e:
@@ -398,9 +457,13 @@ class GitPush(Kind):
             raise RuntimeError(t("pushpolicy.decide_needs_capability"))
         if not proj.policy.identity:
             raise RuntimeError(t("pushpolicy.decide_needs_identity", key=pushpolicy.PUSH_IDENTITY_KEY))
-        tree, local = self._commit(proj, s)
+        tree, local = self._commit(proj, s, req.id)
         head = str(req.context.get("head_sha") or "")
         if head and proj.has_object(head):
+            try:
+                git(proj.top, "merge-base", "--is-ancestor", str(s["base_sha"]), head)
+            except GitError as e:
+                raise RuntimeError(t("git_push.base_not_ancestor", base=str(s["base_sha"])[:12], head=head[:12])) from e
             run_tree = git(proj.top, "rev-parse", f"{head}^{{tree}}").strip()
             if run_tree != tree:
                 raise RuntimeError(t("git_push.tree_mismatch", tree=tree[:12], run=run_tree[:12], head=head[:12]))
@@ -417,15 +480,48 @@ class GitPush(Kind):
         self._align_local(proj, str(s["branch"]), sha, tree)
         return t("git_push.pushed", sha=sha, branch=s["branch"], identity=proj.policy.identity)
 
+    def find_applied(self, req: DecisionRequest) -> str | None:
+        """After a restart: the result of an effect that already reached the remote, ``None`` if none did.
+
+        Looks for the effect commit on the remote branch: a commit after ``base_sha`` whose parent is ``base_sha``
+        and whose ``Fabrikant-Decision`` trailer is this request's id. Raises if the remote cannot be asked."""
+        s = req.subject
+        branch, base = str(s["branch"]), str(s["base_sha"])
+        proj = Project.load(req.project)
+        remote = proj.remote_head(branch)
+        if remote is None:
+            return None
+        with gitops.repo_lock(proj.top):
+            gitops._git_fetch(proj.top, branch)
+        span = f"{base}..{remote}" if proj.has_object(base) else remote
+        fmt = f"%H %P%x00%(trailers:key={DECISION_TRAILER},valueonly,separator=%x2C)%x1e"
+        out = git(proj.top, "log", f"--format={fmt}", "-F", f"--grep={DECISION_TRAILER}: {req.id}", span)
+        for entry in filter(None, (e.strip("\n") for e in out.split("\x1e"))):
+            shas, _, trailers = entry.partition("\0")
+            sha, *parents = shas.split()
+            if parents[:1] == [base] and req.id in {v.strip() for v in trailers.split(",")}:
+                tree = git(proj.top, "rev-parse", f"{sha}^{{tree}}").strip()
+                self._align_local(proj, branch, sha, tree)
+                return t("git_push.pushed_found", sha=sha, branch=branch)
+        return None
+
     @staticmethod
-    def _commit(proj: Project, subject: Mapping[str, Any]) -> tuple[str, str]:
-        """``(tree, commit)``: the patch applied on ``base_sha`` as a local single-parent commit."""
+    def _commit(proj: Project, subject: Mapping[str, Any], request_id: str) -> tuple[str, str]:
+        """``(tree, commit)``: the patch applied on ``base_sha`` as a local single-parent commit whose message
+        carries the request id as :data:`DECISION_TRAILER`."""
         proj.ensure_base(str(subject["branch"]), str(subject["base_sha"]))
         with proj.temp_index() as env:
             proj.apply_on_base(subject, env)
             tree = git(proj.top, "write-tree", env=env).strip()
         base = str(subject["base_sha"])
-        commit = git(proj.top, "commit-tree", tree, "-p", base, stdin=str(subject["message"]), env=_LOCAL_AUTHOR)
+        message = git(
+            proj.top,
+            "interpret-trailers",
+            "--trailer",
+            f"{DECISION_TRAILER}: {request_id}",
+            stdin=str(subject["message"]).rstrip("\n") + "\n",
+        )
+        commit = git(proj.top, "commit-tree", tree, "-p", base, stdin=message, env=_LOCAL_AUTHOR)
         return tree, commit.strip()
 
     @staticmethod

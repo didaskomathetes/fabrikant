@@ -207,16 +207,22 @@ Every push fabrikant makes is checked: `git` steps, the fix rounds of `pr_review
 
 - **`block`:** the push is refused; nothing is pushed.
 - **`decide`:** nothing is pushed; a `git_push` decision request is made whose subject is the patch from the remote
-  base (the remote branch head, or for a new branch the remote commit the work starts from) to the run's head,
+  base — the push boundary: the remote branch head, or for a new branch the remote commit the pending commits start
+  from; it must be on the remote (reachable from one of its branch heads) and an ancestor of the run's head — to
+  the run's head,
   with the head commit's message and a `Co-authored-by` for its author. A `git` step's run waits on it
   ([decision requests](runs.md#decision-requests-adr-proposal-0078)); `pr_review` fails its fix round naming the
-  request; the relay and `python -m fabrikant.push` refuse (they cannot make one).
+  request (a non-blocking request: the run goes on, an approval still pushes); the relay and
+  `python -m fabrikant.push` refuse (they cannot make one).
 - **Review:** the request's page shows the patch per file, protected files first, each expandable to the full file
   (base + patch). A patch that cannot be shown whole and as text is refused: over 200,000 characters, a binary
   change or one that `.gitattributes` makes non-text, a symlink or submodule change on a protected path, a
-  secret-shaped value (refused, not masked) or a patch that does not apply on its base.
+  secret-shaped value in an added line or the commit message (refused, not masked; removing a hardcoded secret is
+  allowed) or a patch that does not apply on its base.
 - **Approval:** the patch is applied on its base and pushed as **one** commit through the code host as
-  `push_identity` (signed by the host), fast-forward only, never forced; if the result differs from the run's own
+  `push_identity` (signed by the host), fast-forward only, never forced; the commit message gets the trailer
+  `Fabrikant-Decision: <request id>`, which lets a server restart find a push it did not get to record. The result
+  (`decision_result`, the request's `result`) names the pushed commit sha. If the result differs from the run's own
   commit the request fails, if the remote moved it becomes `stale`. Intermediate agent commits never reach the
   remote. The run's local branch then follows the pushed commit, and the resumed `git` step reports the result.
   A rejection fails the step with the note.
@@ -224,8 +230,11 @@ Every push fabrikant makes is checked: `git` steps, the fix rounds of `pr_review
   (GitHub; [configuration](configuration.md#github-identity-and-commits)); otherwise the spec fails when it is
   loaded. Decision requests need the SQL run store.
 
-Pushes that bypass fabrikant (a shell step running `git push` with the builder token) are not checked; the code
-host covers them: the everyday identity has no right to push workflow files.
+The check is enforced for pushes in the server process (`git` steps, `pr_review` fixes). Child processes (relay,
+`python -m fabrikant.push`) get the policy through the environment variable `FABRIKANT_PROTECTED_PATHS`, which the
+process itself controls: there the check is cooperative, not an enforcement boundary. Pushes that bypass fabrikant
+(a shell step running `git push` with the builder token) are not checked; the code host covers only workflow files
+(the everyday identity has no right to push them). One push path for every push is issue #338.
 
 **Locking** (ADR 0020, ADR 0028): each run of a loop works in its own git worktree and occupies one of the
 project's `max_parallel` slots ([worktrees](operations.md#parallel-runs-and-worktrees-adr-0028)). A loop with

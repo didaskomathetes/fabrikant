@@ -14,7 +14,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,9 +43,13 @@ _COLUMNS = (
     "requested_at",
     "decided_at",
     "applied_at",
+    "blocks",
+    "effect_started_at",
 )
 # Fields a transition may set besides the status (never subject, kind or source).
-_DECISION_FIELDS = frozenset({"response", "note", "result", "decided_by", "decided_at", "applied_at"})
+_DECISION_FIELDS = frozenset(
+    {"response", "note", "result", "decided_by", "decided_at", "applied_at", "effect_started_at"}
+)
 
 
 def utc_now() -> str:
@@ -184,6 +188,40 @@ class DecisionStore:
             except InvalidTransition as e:
                 raise RequestConflict(t("decisions.conflict", id=request_id, status=current)) from e
             conn.execute(update(table).where(table.c.id == request_id).values(status=str(target), **fields))
+            row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
+        return _decode(row)
+
+    def mark_effect_started(self, request_id: str) -> DecisionRequest:
+        """Record durably that the effect of an ``approved`` request starts now (before any external side effect);
+        :class:`RequestConflict` if the request is no longer ``approved``."""
+        with self._sql.write_tx() as conn:
+            row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
+            if row is None:
+                raise RequestNotFound(t("decisions.not_found", id=request_id))
+            if row["status"] != str(DecisionStatus.APPROVED):
+                raise RequestConflict(t("decisions.conflict", id=request_id, status=row["status"]))
+            conn.execute(update(table).where(table.c.id == request_id).values(effect_started_at=utc_now()))
+            row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
+        return _decode(row)
+
+    def apply_internal(
+        self, request_id: str, effect: Callable[[Any, DecisionRequest], str], *, applied_at: str
+    ) -> DecisionRequest:
+        """Run the ``internal`` ``effect(conn, request)`` of an ``approved`` request and record ``applied`` with its
+        result in ONE write transaction: both happen or neither (an exception rolls the effect back and propagates;
+        the request stays ``approved``). :class:`RequestConflict` if the request is no longer ``approved``."""
+        with self._sql.write_tx() as conn:
+            row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
+            if row is None:
+                raise RequestNotFound(t("decisions.not_found", id=request_id))
+            if row["status"] != str(DecisionStatus.APPROVED):
+                raise RequestConflict(t("decisions.conflict", id=request_id, status=row["status"]))
+            result = effect(conn, _decode(row))
+            conn.execute(
+                update(table)
+                .where(table.c.id == request_id)
+                .values(status=str(DecisionStatus.APPLIED), result=result, applied_at=applied_at)
+            )
             row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
         return _decode(row)
 

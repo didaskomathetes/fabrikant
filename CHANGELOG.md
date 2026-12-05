@@ -11,22 +11,37 @@ All notable changes to fabrikant are documented here. The format follows
 - Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
   (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
   The first kind is `git_push`:
-  - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Every push
-    fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) is checked: `block` refuses,
-    `decide` turns the push into a request whose subject is the patch from the remote base. A path is protected if it
+  - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Pushes
+    fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) are checked: `block` refuses,
+    `decide` turns the push into a request whose subject is the patch from the remote base (the push boundary, which
+    must be a published remote commit and an ancestor of the run's head). The check is enforced in the server
+    process; child processes get the policy through their environment, where it is cooperative only (#338). A path is protected if it
     or a parent directory matches; globs that never match a repository path, and a `decide` rule without a push
     identity or without a code host that can push as one (GitHub today), fail when the spec is loaded.
   - A patch is stored and shown whole or refused: over the size cap, binary or `.gitattributes`-made non-text
-    changes, symlink or submodule changes on protected paths, secret-shaped values, or a patch that does not apply.
+    changes, symlink or submodule changes on protected paths, secret-shaped values in added lines or the message
+    (removing a hardcoded secret is allowed), or a patch that does not apply.
   - An approval applies the patch on its base and creates one commit through the code host as the push identity
     (a GitHub App whose token is minted per push for that repository, in memory only), fast-forward only; it fails
-    if the result differs from the run's own commit, and becomes `stale` if the remote moved. The run's branch then
-    follows the pushed commit.
-  - The `git` step's run waits on the request; only the response wakes it. A rejection needs a note, which reaches
-    the run as the variable `decision_note` (with `decision_status`, `decision_response`, `decision_result`).
-  - Only a human with the operator role responds, in the web UI (with CSRF) or with
-    `fabrikant requests list|show|approve|reject --note`; runs, MCP sessions and the chat copilot can create and
-    withdraw requests, never respond. Chat answers "approve dr_…" with a link.
+    if the result differs from the run's own commit, and becomes `stale` if the remote moved. The commit carries the
+    trailer `Fabrikant-Decision: <id>`; the request's result names the pushed sha. The run's branch then follows the
+    pushed commit.
+  - Crash recovery: an approved request's effect is recorded as started (`effect_started_at`) before an external
+    effect runs; at server start a request left `approved` is reconciled — for `git_push`, a commit with its trailer
+    on the remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the
+    observed head) or the request becomes `failed` with the reason — and its run is woken once. Database-only
+    effects commit in the same transaction as `applied`. A kind with an external effect must declare a reconciler.
+  - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
+    request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
+    non-blocking requests. A rejection needs a note, which reaches the run as the variable `decision_note` (with
+    `decision_status`, `decision_response`, `decision_result`; stage-1 aliases, to be replaced by typed step results,
+    #340).
+  - Only a human with the operator role responds, in the web UI (logged in, with CSRF) or with
+    `fabrikant requests list|show|approve|reject --note` (the local operator; the CLI calls the store directly);
+    runs, MCP sessions and the chat copilot can create and withdraw requests, never respond. The API token
+    `FABRIKANT_TOKEN` is a machine credential: it creates, reads and withdraws, and `respond` refuses it with `403`.
+    `FABRIKANT_AUTH=none` treats every local caller as the operator — a single-user convenience, not a boundary
+    against agents with shell access on the host (#341). Chat answers "approve dr_…" with a link.
   - API: `GET/POST /api/decision-requests`, `GET …/<id>`, `GET …/<id>/file?path=` (the full file with the patch
     applied), `POST …/<id>/respond`, `POST …/<id>/withdraw`; MCP tools `list_decision_requests`,
     `get_decision_request`, `create_decision_request`, `withdraw_decision_request`.

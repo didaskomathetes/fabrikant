@@ -3,6 +3,10 @@
 A run that waits on a request references it from its approval (one nullable column, native ADD/DROP COLUMN on
 SQLite and PostgreSQL — no batch rebuild, which would cascade into ``approval_permissions``).
 
+``blocks``: whether the run that made the request waits on it (the kind gives the default). ``effect_started_at``:
+set durably before an approved request's effect runs, so that a restart can tell an interrupted effect from one
+that never started (startup reconciliation).
+
 Replaces an unreleased revision 0009 of the stage-1 push gate (columns on ``approvals``); a database that ran it
 must be downgraded to 0008 with that code first.
 
@@ -41,6 +45,8 @@ def upgrade() -> None:
         sa.Column("requested_at", sa.Text(), nullable=False),
         sa.Column("decided_at", sa.Text(), nullable=True),
         sa.Column("applied_at", sa.Text(), nullable=True),
+        sa.Column("blocks", sa.Boolean(), server_default="0", nullable=False),
+        sa.Column("effect_started_at", sa.Text(), nullable=True),
         sa.CheckConstraint("id <> ''", name=op.f("ck_decision_requests_id_not_empty")),
         sa.CheckConstraint("kind <> ''", name=op.f("ck_decision_requests_kind_not_empty")),
         sa.CheckConstraint(f"status IN ({_STATUSES})", name=op.f("ck_decision_requests_status")),

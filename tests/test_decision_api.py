@@ -201,3 +201,106 @@ def test_cli_lists_shows_and_decides(capsys, note_kind):
     assert service.get(b.id).decided_by.startswith("cli:")
     _cli("list", "--status", "rejected")
     assert b.id in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ who may respond
+def test_the_api_token_is_a_machine_creates_and_withdraws_but_never_responds(fabrikant_url, monkeypatch, note_kind):
+    monkeypatch.setenv("FABRIKANT_TOKEN", "machine-token-123")
+    token = {"Authorization": "Bearer machine-token-123"}
+    status, body, _ = _req(fabrikant_url + PATH, "POST", {"kind": "note_test", "subject": {"text": "t"}}, headers=token)
+    assert status == 200, body
+    rid = json.loads(body)["id"]
+    assert service.get(rid).requested_by == "api:token"
+    status, body, _ = _req(f"{fabrikant_url}{PATH}/{rid}/respond", "POST", {"response": "approve"}, headers=token)
+    assert status == 403 and "machine" in json.loads(body)["error"]
+    assert _req(f"{fabrikant_url}{PATH}/{rid}", headers=token)[0] == 200
+    assert service.get(rid).status is S.PENDING and note_kind.applied == []
+    status, body, _ = _req(f"{fabrikant_url}{PATH}/{rid}/withdraw", "POST", {}, headers=token)
+    assert status == 200 and json.loads(body)["request"]["status"] == "withdrawn"
+    other = _new("someone else's").id
+    assert _req(f"{fabrikant_url}{PATH}/{other}/withdraw", "POST", {}, headers=token)[0] == 403
+
+
+def test_the_api_token_cannot_respond_with_login_on_either(local_url, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_TOKEN", "machine-token-123")
+    rid = _new().id
+    url = f"{local_url}{PATH}/{rid}/respond"
+    assert _req(url, "POST", {"response": "approve"}, headers={"Authorization": "Bearer machine-token-123"})[0] == 403
+    assert _req(url, "POST", {"response": "approve"}, headers=_login(local_url, auth.OPERATOR))[0] == 200
+
+
+def test_machine_actor_is_refused_in_the_service():
+    rid = _new().id
+    with pytest.raises(service.RequestForbidden, match="machine"):
+        service.respond(rid, "approve", actor=Actor.machine("api:token"))
+
+
+def test_cli_responds_directly_as_the_local_operator_even_with_a_token_set(monkeypatch, capsys, note_kind):
+    """`fabrikant requests approve` does not go over HTTP with the token: it calls the service in-process."""
+    monkeypatch.setenv("FABRIKANT_TOKEN", "machine-token-123")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("the CLI must not use HTTP"))
+    rid = _new("cli").id
+    _cli("approve", rid)
+    assert "applied" in capsys.readouterr().out and service.get(rid).decided_by.startswith("cli:")
+
+
+# ------------------------------------------------------------------ blocks, effect classes, recovery
+def test_blocks_defaults_to_the_kind_and_decides_the_wake():
+    woken: list[str] = []
+    default = _new("default", run_id="r1")
+    blocking = _new("blocking", run_id="r1", blocks=True)
+    assert default.blocks is False and blocking.blocks is True
+    for req in (default, blocking):
+        service.respond(req.id, "approve", actor=Actor.human("ann", "operator"), wake=lambda r: woken.append(r.id))
+    assert woken == [blocking.id]
+    assert service.get(blocking.id).to_dict()["blocks"] is True
+
+
+class _External(NoteKind):
+    name = "external_test"
+    effect = kinds.EffectClass.EXTERNAL
+
+
+def test_an_external_kind_without_a_reconciler_cannot_register():
+    with pytest.raises(ValueError, match="reconciler"):
+        kinds.register_kind(_External())
+
+    class Reconciled(_External):
+        name = "external_reconciled_test"
+
+        def find_applied(self, req):
+            return None
+
+    kinds.register_kind(Reconciled())
+    kinds._KINDS.pop(Reconciled.name)
+
+
+def test_an_internal_effect_commits_with_applied_or_not_at_all(note_kind, monkeypatch):
+    from sqlalchemy import text
+
+    def apply_internal(req, conn):
+        conn.execute(text("UPDATE decision_requests SET note = 'written by the effect' WHERE id = :id"), {"id": req.id})
+        if req.subject["text"] == "boom":
+            raise RuntimeError("effect failed")
+        return "done"
+
+    monkeypatch.setattr(note_kind, "apply_internal", apply_internal)
+    ok, boom = _new("fine"), _new("boom")
+    operator = Actor.human("ann", "operator")
+    done = service.respond(ok.id, "approve", actor=operator)
+    assert done.status is S.APPLIED and done.result == "done" and done.note == "written by the effect"
+    failed = service.respond(boom.id, "approve", actor=operator)
+    assert failed.status is S.FAILED and "effect failed" in (failed.result or "")
+    assert failed.note is None  # the effect's write rolled back with it
+    assert done.effect_started_at is None  # internal: no crash gap to record
+
+
+def test_recovery_completes_an_approved_internal_request_and_wakes_once(note_kind):
+    from fabrikant.decisions import store
+
+    req = _new("left approved", run_id="r1", blocks=True)
+    store.decision_store().transition(req.id, S.APPROVED, response="approve", decided_by="ann")
+    woken: list[str] = []
+    assert [r.id for r in service.recover(wake=lambda r: woken.append(r.id))] == [req.id]
+    assert service.get(req.id).status is S.APPLIED and note_kind.applied == ["left approved"]
+    assert service.recover(wake=lambda r: woken.append(r.id)) == [] and woken == [req.id]

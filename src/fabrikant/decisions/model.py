@@ -43,10 +43,12 @@ class Response(StrEnum):
 
 
 class ActorKind(StrEnum):
-    """Who acts: a person (UI session, API token of the operator, CLI) or an agent (run, MCP session, chat)."""
+    """Who acts: a person (UI session, the local CLI), an agent (run, MCP session, chat) or a machine (the API
+    token ``FABRIKANT_TOKEN``: automation, scripts — and anything else that can read the token)."""
 
     HUMAN = "human"
     AGENT = "agent"
+    MACHINE = "machine"
 
 
 @dataclass(frozen=True)
@@ -70,9 +72,15 @@ class Actor:
         """An agent: a run (``run:<id>``), an MCP session (``mcp:<session>``) or the chat copilot (``chat:<user>``)."""
         return cls(ActorKind.AGENT, name)
 
+    @classmethod
+    def machine(cls, name: str) -> Actor:
+        """A non-interactive caller with a shared credential (``api:token``): creates, reads and withdraws its own
+        requests, never responds — a token proves no human presence."""
+        return cls(ActorKind.MACHINE, name)
+
     @property
     def may_respond(self) -> bool:
-        """Only a person with at least the operator role responds; agents never do."""
+        """Only a person with at least the operator role responds; agents and machines never do."""
         if self.kind is not ActorKind.HUMAN or self.role not in auth.ROLES:
             return False
         return auth.Principal(self.name, self.role).allows(auth.OPERATOR)
@@ -135,11 +143,16 @@ class DecisionRequest:
     decided_by: str | None = None
     decided_at: str | None = None
     applied_at: str | None = None
+    #: The run that made the request waits on it (decision 6); the kind gives the default.
+    blocks: bool = False
+    #: Set durably right before an approved request's effect runs (crash recovery tells "never started" apart).
+    effect_started_at: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subject", _frozen(self.subject))
         object.__setattr__(self, "context", _frozen(self.context))
         object.__setattr__(self, "status", DecisionStatus(self.status))
+        object.__setattr__(self, "blocks", bool(self.blocks))
 
     @property
     def is_open(self) -> bool:
@@ -168,6 +181,8 @@ class DecisionRequest:
             "requested_at": self.requested_at,
             "decided_at": self.decided_at,
             "applied_at": self.applied_at,
+            "blocks": self.blocks,
+            "effect_started_at": self.effect_started_at,
             "context": dict(self.context),
         }
         if subject:

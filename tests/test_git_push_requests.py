@@ -570,3 +570,206 @@ def test_the_replaced_step_level_gate_is_refused(projects_dir, tmp_path, key):
     )
     with pytest.raises(ValueError, match="protected_paths"):
         specs.load_spec(path)
+
+
+# ── secrets: only what the push adds ──────────────────────────────────────────
+
+FAKE_TOKEN = "ghp_" + "a" * 36
+
+
+def _commit_main(repo: Path, path: str, text: str) -> None:
+    _write(repo, path, text)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"add {path}")
+    _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    _git(repo, "fetch", "-q", "origin")
+
+
+def test_removing_a_hardcoded_token_is_allowed_adding_one_is_refused(project):
+    _commit_main(project, WORKFLOW, f"env:\n  T: {FAKE_TOKEN}\n  U: keep\n")
+    removal = _patch(project, WORKFLOW, "env:\n  T: ${{ secrets.T }}\n  U: keep\n")
+    assert f"-  T: {FAKE_TOKEN}" in removal  # the removed line still shows the token
+    assert _create(_subject(project, removal)).status is S.PENDING
+    addition = _patch(project, "app.py", f"token = '{FAKE_TOKEN}'\n")
+    with pytest.raises(RequestInvalid, match="secret"):
+        _create(_subject(project, addition))
+    with pytest.raises(RequestInvalid, match="secret"):
+        _create(_subject(project, removal, message=f"rotate {FAKE_TOKEN}"))  # the message is checked too
+
+
+# ── base: a published commit ─────────────────────────────────────────────────
+
+
+def test_a_base_that_is_not_on_the_remote_is_refused(project):
+    _git(project, "commit", "-q", "--allow-empty", "-m", "local only")
+    local = _git(project, "rev-parse", "HEAD")  # same tree as main, so main's patch applies on it
+    patch = _patch(project, "app.py", "hello\n")
+    with pytest.raises(RequestInvalid, match="not on the remote"):
+        _create({**_subject(project, patch), "base_sha": local, "new_branch": True})
+    published = _git(project, "rev-parse", "origin/main")
+    assert _create({**_subject(project, patch), "base_sha": published, "new_branch": True}).status is S.PENDING
+    _git(project, "push", "-q", "origin", "HEAD:refs/heads/other")
+    assert _create({**_subject(project, patch), "base_sha": local, "new_branch": True}).status is S.PENDING
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_base_that_is_not_an_ancestor_of_the_run_commit_fails(host, projects_dir):
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    req = service.get(rec["approval"]["decision_request"])
+    _git(repo, "checkout", "-q", "--orphan", "unrelated")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "unrelated root")
+    forged = service.create(
+        "git_push",
+        req.subject,
+        actor=Actor.agent("run:x"),
+        project="dp",
+        context={"head_sha": _git(repo, "rev-parse", "HEAD")},
+    )
+    decided = service.respond(forged.id, "approve", actor=OPERATOR)
+    assert decided.status is S.FAILED and "not an ancestor" in (decided.result or "")
+    assert minted == [] and _git(origin, "branch", "--list", "feat") == ""
+
+
+# ── blocks: on the request ───────────────────────────────────────────────────
+
+
+def test_pr_review_fix_requests_do_not_block(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_request(needs, **kw):
+        seen.update(kw)
+        return service.DecisionRequest(
+            id="dr_" + "1" * 24, kind="git_push", source="run:r", subject={}, requested_by="run:r", requested_at="t"
+        )
+
+    monkeypatch.setattr(git_push, "request_push", fake_request)
+    plan = pushpolicy.PushPlan(tmp_path, "fix", "h" * 40, "b" * 40, False)
+    needs = pushpolicy.PushNeedsDecision(plan, (WORKFLOW,), pushpolicy.PushPolicy())
+    ctx = {"project": "dp", "run_id": "r"}
+
+    held = git_step.request_push_decision(ctx, needs, wait=False)
+    assert held["ok"] is False and seen["blocks"] is False
+    waits = git_step.request_push_decision(ctx, needs, wait=True)
+    assert waits["needs_approval"] is True and seen["blocks"] is True
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_non_blocking_request_does_not_wake_its_run(host, projects_dir):
+    repo = host[0]
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    req = service.get(rec["approval"]["decision_request"])
+    assert req.blocks is True  # the kind's default: the git step waits
+    loose = service.create(
+        "git_push", req.subject, actor=Actor.agent("run:x"), project="dp", run_id=rec["id"], blocks=False
+    )
+    woken: list[str] = []
+    service.respond(loose.id, "reject", "not this one", actor=OPERATOR, wake=lambda r: woken.append(r.id))
+    assert woken == []
+    service.respond(req.id, "reject", "nor this", actor=OPERATOR, wake=lambda r: woken.append(r.id))
+    assert woken == [req.id]
+
+
+# ── crash between approval and outcome: startup reconciliation ───────────────
+
+
+def _approve_only(request_id: str):
+    """The request as a crash leaves it: approved, effect started, no outcome recorded."""
+    ds = store.decision_store()
+    ds.transition(
+        request_id, S.APPROVED, expect=[S.PENDING], response="approve", decided_by="ann", decided_at=store.utc_now()
+    )
+    return ds.mark_effect_started(request_id)
+
+
+def _counting_resume(woken: list[str]):
+    def wake(req) -> None:
+        woken.append(req.id)
+        _resume(req)
+
+    return wake
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_crash_before_the_push_reapplies_once_and_wakes_the_run(host, projects_dir):
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    woken: list[str] = []
+
+    recovered = service.recover(wake=_counting_resume(woken))
+
+    assert [r.id for r in recovered] == [request_id] and woken == [request_id]
+    req = service.get(request_id)
+    pushed = _git(origin, "rev-parse", "feat")
+    assert req.status is S.APPLIED and pushed in (req.result or "")
+    assert f"{git_push.DECISION_TRAILER}: {request_id}" in _git(origin, "log", "-1", "--format=%B", pushed)
+    assert minted == ["workflow_pusher"]
+    assert get_run(rec["id"], "dp")["status"] == "pass"
+    assert service.recover(wake=_counting_resume(woken)) == [] and woken == [request_id]  # exactly once
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_crash_after_the_push_records_the_pushed_commit_without_pushing_again(host, projects_dir):
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    req = _approve_only(request_id)
+    git_push.GitPush().apply(req)  # the push reached the host, then the process died
+    pushed = _git(origin, "rev-parse", "feat")
+    woken: list[str] = []
+
+    service.recover(wake=_counting_resume(woken))
+
+    req = service.get(request_id)
+    assert req.status is S.APPLIED and pushed in (req.result or "") and "restart" in (req.result or "")
+    assert minted == ["workflow_pusher"]  # no second credential, no second push
+    assert _git(origin, "rev-parse", "feat") == pushed
+    assert _git(origin, "rev-list", "--count", f"main..{pushed}") == "1"
+    assert woken == [request_id] and get_run(rec["id"], "dp")["status"] == "pass"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_crash_then_moved_remote_fails_with_the_reason(host, projects_dir):
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    _git(repo, "push", "-q", "origin", "main:refs/heads/feat")  # someone else created the branch meanwhile
+    woken: list[str] = []
+
+    service.recover(wake=_counting_resume(woken))
+
+    req = service.get(request_id)
+    assert req.status is S.FAILED and "restart" in (req.result or "") and "now exists" in (req.result or "")
+    assert minted == [] and woken == [request_id]
+    assert get_run(rec["id"], "dp")["status"] == "fail"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_an_unreachable_host_at_recovery_leaves_the_outcome_to_a_human(host, projects_dir, monkeypatch):
+    repo, _origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    calls: list[int] = []
+
+    def unreachable(self, req):
+        calls.append(1)
+        raise OSError("host unreachable")
+
+    monkeypatch.setattr(git_push.GitPush, "find_applied", unreachable)
+    monkeypatch.setattr(service, "RECOVER_BACKOFF_S", 0)
+
+    service.recover(wake=lambda r: None)
+
+    req = service.get(request_id)
+    assert req.status is S.FAILED and "outcome unknown" in (req.result or "") and "unreachable" in (req.result or "")
+    assert len(calls) == service.RECOVER_ATTEMPTS and minted == []

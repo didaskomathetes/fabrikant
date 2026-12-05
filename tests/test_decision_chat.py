@@ -99,3 +99,14 @@ def test_restart_resumes_a_run_whose_request_was_decided(waiting):
     assert chat.requeue_approved_runs() == []
     store.decision_store().transition(req.id, DecisionStatus.REJECTED, note="no", decided_by="ann")
     assert chat.requeue_approved_runs() == [RUN_ID]
+
+
+def test_restart_leaves_an_approved_request_to_reconciliation(waiting, monkeypatch):
+    """An ``approved`` request has no outcome yet: resuming into it would report a failure while the push may have
+    happened. requeue skips it; recover_decisions settles it and wakes the run once."""
+    req, started = waiting
+    store.decision_store().transition(req.id, DecisionStatus.APPROVED, decided_by="ann", response="approve")
+    assert chat.requeue_approved_runs() == []
+    settled = req.evolve(status=DecisionStatus.APPLIED, blocks=True)
+    monkeypatch.setattr(chat.decisions, "recover", lambda wake: [chat.wake_waiting_run(settled) or settled])
+    assert chat.recover_decisions() == [req.id] and started == [RUN_ID]

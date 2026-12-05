@@ -366,6 +366,8 @@ decision_requests = Table(
     Column("requested_at", Text, nullable=False),
     Column("decided_at", Text),
     Column("applied_at", Text),
+    Column("blocks", Boolean, nullable=False, server_default="0"),
+    Column("effect_started_at", Text),
     CheckConstraint("id <> ''", name="id_not_empty"),
     CheckConstraint("kind <> ''", name="kind_not_empty"),
     CheckConstraint(in_enum("status", DecisionStatus), name="status"),

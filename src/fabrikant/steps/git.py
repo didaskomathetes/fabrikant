@@ -120,14 +120,16 @@ def _tracked_on_origin(base: Path, branch: str) -> bool:
 def request_push_decision(ctx: dict, needs: PushNeedsDecision, *, wait: bool) -> dict:
     """Step result for a push the policy stopped at a `decide` path: a `git_push` decision request is made.
 
-    ``wait``: the run pauses on it (git step); otherwise the step fails naming the request (pr_review fixer) and
-    an approval still pushes the patch, through the request. A request that cannot be made fails the step."""
+    ``wait``: the run pauses on it (git step; a blocking request); otherwise the request does not block (pr_review
+    fixer): the step fails naming it, the run goes on, and an approval still pushes the patch, through the request. A request that cannot be made fails the step."""
     from ..decisions.git_push import request_push  # loads the kind registry only when a request is made
 
     run_id = str(ctx.get("run_id") or "")
     actor = Actor.agent(f"run:{run_id}")
     try:
-        req = request_push(needs, project=str(ctx["project"]), actor=actor, source=actor.name, run_id=run_id or None)
+        req = request_push(
+            needs, project=str(ctx["project"]), actor=actor, source=actor.name, run_id=run_id or None, blocks=wait
+        )
     except DecisionError as e:
         return failed(t("steps.git.push_decision_refused", reason=e), FailureKind.ENVIRONMENT, output="")
     if not wait:

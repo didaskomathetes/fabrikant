@@ -14,10 +14,11 @@ from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
 from .decisions import service as decisions
-from .decisions.model import Actor, DecisionError, DecisionRequest, valid_request_id
+from .decisions.model import Actor, DecisionError, DecisionRequest, DecisionsUnsupported, valid_request_id
 from .decisions.runlink import request_link, waiting_on
 from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
+from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import _validate_spec, load_projects, load_spec, spec_path
@@ -273,18 +274,31 @@ def wake_waiting_run(req: DecisionRequest) -> None:
 
 
 def _decided_request(request_id: str) -> bool:
+    """Whether the request has its final outcome (an ``approved`` one is still being applied or reconciled)."""
     try:
-        return not decisions.get(request_id).is_open
+        req = decisions.get(request_id)
     except DecisionError:
         return False
+    return not req.is_open and req.status is not DecisionStatus.APPROVED
+
+
+def recover_decisions() -> list[str]:
+    """Reconcile decision requests whose effect a crash interrupted (server start, before
+    :func:`requeue_approved_runs`), waking each waiting run once. Returns the request ids."""
+    try:
+        return [req.id for req in decisions.recover(wake=wake_waiting_run)]
+    except DecisionsUnsupported:
+        return []
 
 
 def requeue_approved_runs() -> list[str]:
     """Starts resume workers for approved runs that are still waiting (server start).
 
     Without this, an approval that was still waiting for a run slot at restart
-    would be lost (the run would hang in needs_approval). The same holds for a run whose decision request was
-    answered just before a restart. Returns the run ids."""
+    would be lost (the run would hang in needs_approval). The same holds for a run whose decision request reached
+    its outcome just before a restart; a request still ``approved`` is left to :func:`recover_decisions`, which
+    settles it first (resuming into it would report a failure while the push may have happened). Returns the run
+    ids."""
     started = []
     for run in list_runs(limit=None):
         queued = run.get("status") == "needs_approval" and run.get("approval_queued")
