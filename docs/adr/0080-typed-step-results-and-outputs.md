@@ -32,8 +32,10 @@ flowchart LR
 ## Decision
 
 1. **One typed `StepResult`** for every step type: `status`, `summary`, `output`, `verdict`, `failure`
-   (ADR 0035), `usage`, `done`, `approval`, `outputs`. Steps return it instead of a dict; the engine stops reading
-   ad-hoc keys. The backend poll result gets its own typed class in the same change (issue #92).
+   (ADR 0035), `usage`, `done`, `decision`, `outputs`. Steps return it instead of a dict; the engine stops reading
+   ad-hoc keys. The backend poll result gets its own typed class in the same change (issue #92). `decision` asks
+   for a decision request (ADR 0078): a step names the kind and its subject; the engine owns the request's id,
+   status and source, so no step can fill in fields that belong to another kind or to fabrikant.
 
 2. **Declared outputs.** A step declares the outputs it may produce, with a type:
 
@@ -63,7 +65,8 @@ flowchart LR
 
 4. **Transport per step type.** `shell`: lines `::fabrikant-output::<key>=<value>` on stdout (removed from output
    and summary, like the verdict marker). `http`: `emit:` becomes outputs. `llm`: schema keys become outputs.
-   `pr`: `number`, `url`, `title` as outputs. The old flat variables (`pr_number`, emitted `http` vars, `llm`
+   `pr`: `number`, `url`, `title` as outputs. `agent` with a result `schema` (ADR 0071): its validated keys become
+   outputs, untrusted. `pr_review`: verdict and finding counts. The old flat variables (`pr_number`, emitted `http` vars, `llm`
    keys) stay as aliases for one release, with a validation warning, then go.
 
 5. **Trust is a property of the output.** Each output carries `trusted` (bool). A step that reads untrusted input
