@@ -53,6 +53,7 @@ Anything returned to the agent (`get_run`, `list_runs`, `get_run_log`, `list_app
 secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, URLs with embedded credentials)
 are redacted in strings. This is best-effort pattern matching, not a guarantee.
 
-The web UI shows pending proposals too (ADR 0066): a badge on the project row opens a diff modal (loops
-added/changed/removed, red/green line diff, secrets masked, stale warning) where an operator can apply or
-reject (`GET /api/spec-proposals[/<id>]`, `POST /api/spec-proposals/<id>/apply|reject`; audited as `ui:<user>`).
+The web UI shows pending proposals too (ADR 0066), in the approvals inbox (header **Approvals**; a badge on the
+project row opens it filtered by the project). Its detail page shows the diff (loops added/changed/removed, red/green
+line diff, secrets masked, stale warning) where an operator can apply or reject (`GET /api/spec-proposals[/<id>]`,
+`POST /api/spec-proposals/<id>/apply|reject`; audited as `ui:<user>`).

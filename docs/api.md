@@ -32,6 +32,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/run/<id>/stream?project=&offset=` | GET | — | viewer | Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` (byte offset); secrets redacted (ADR 0038) |
 | `/api/run/<id>/transcript?project=&after=&limit=` | GET | — | viewer | Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038) |
 | `/api/run/<id>/events?project=` | GET | — | viewer | Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON string); works for legacy JSON and SQL runs. Backs the web UI trace view |
+| `/api/approvals?project=&kind=` | GET | — | viewer | Approvals inbox: every pending decision across projects, longest-waiting first. Each item has a `kind` (`run_gate`, `push_gate`, `spec_proposal`) and an optional `project`; no push diff (the run carries it) |
 | `/api/schedule` | GET | — | viewer | Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; `queue` = the actual queue (running/waiting/approvals, worker pool, slot context) |
 | `/api/schedule/onetime` | POST | `{"project","loop","when","note"?}` | operator | Schedule a one-time run (`when`: `15:05` · `in 10 min` · ISO-8601); replaces an existing entry per loop; the scheduler fires it (disabled → dropped, paused → runs) |
 | `/api/schedule/onetime` | DELETE | `{"project","loop"}` | operator | Remove a scheduled one-time run |

@@ -39,6 +39,7 @@ EXPECTED_ACCESS = {
         "GET /api/run/<id>/stream",
         "GET /api/run/<id>/transcript",
         "GET /api/run/<id>/events",
+        "GET /api/approvals",
         "GET /api/schedule",
         "GET /api/retry-chains",
         "GET /api/llm",
