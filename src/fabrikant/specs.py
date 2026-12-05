@@ -27,10 +27,11 @@ try:
 except ImportError:
     yaml = None
 
-from . import alerts, billing, branches, config, slack, spec_sources, specschema, webhook
+from . import alerts, billing, branches, config, pushpolicy, slack, spec_sources, specschema, webhook
 from .backends import known_backends
 from .backends._oneshot import csv_arg
 from .failures import SPEC_FAILURE_KINDS
+from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from .hosting import registered_providers
 from .hosting.select import HOSTING_KEY
@@ -649,6 +650,16 @@ def _validate_plugin_step(st: dict, where: str) -> list[str]:
     ]
 
 
+def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
+    """`protected_paths` / `push_identity` (ADR proposal 0078, decision 8); the origin of the project root picks the
+    code host whose capability a `decide` rule needs, when `hosting:` does not name it."""
+    if spec.get(pushpolicy.PROTECTED_PATHS_KEY) is None and spec.get(pushpolicy.PUSH_IDENTITY_KEY) is None:
+        return []
+    root = spec.get("root")
+    remote = origin_url(Path(root)) if check_root and isinstance(root, str) and Path(root).is_dir() else ""
+    return pushpolicy.validate(spec, remote=remote or None)
+
+
 def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     errs = []
     # Structural schema (issue #131): types/enums/required fields from
@@ -675,6 +686,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         )
     if extra_context.KEY in spec:
         errs += extra_context.validate(spec[extra_context.KEY], "projekt", allow_false=False)
+    errs += _validate_push_policy(spec, check_root=check_root)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))

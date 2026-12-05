@@ -9,7 +9,10 @@ remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetche
 else at the workdir's HEAD (the project branch).
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
-GitHub-signed API commits (`apicommit`).
+GitHub-signed API commits (`apicommit`). The project's protected-path policy applies (ADR proposal 0078): a push
+touching a `block` path fails; one touching a `decide` path becomes a `git_push` decision request and the run waits
+on it. The response wakes the run and re-executes this step, which then reports what the request's effect did (the
+approved patch is pushed by the request, as the push identity, not by the step).
 
 `commit.add` are git pathspecs relative to the workdir (for monorepos the
 project subpath!). Default is `:/` = whole repo. If changes remain after
@@ -26,12 +29,15 @@ from pathlib import Path
 from .. import config, netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
+from ..decisions.model import Actor, DecisionError, DecisionRequest
+from ..decisions.runlink import DECISION_CTX
 from ..failures import GitError, failed
 from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..runmodel import FailureKind
+from ..pushpolicy import PushNeedsDecision
+from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
 
@@ -111,8 +117,47 @@ def _tracked_on_origin(base: Path, branch: str) -> bool:
         return sync_tracking_ref(base, branch)
 
 
+def request_push_decision(ctx: dict, needs: PushNeedsDecision, *, wait: bool) -> dict:
+    """Step result for a push the policy stopped at a `decide` path: a `git_push` decision request is made.
+
+    ``wait``: the run pauses on it (git step); otherwise the step fails naming the request (pr_review fixer) and
+    an approval still pushes the patch, through the request. A request that cannot be made fails the step."""
+    from ..decisions.git_push import request_push  # loads the kind registry only when a request is made
+
+    run_id = str(ctx.get("run_id") or "")
+    actor = Actor.agent(f"run:{run_id}")
+    try:
+        req = request_push(needs, project=str(ctx["project"]), actor=actor, source=actor.name, run_id=run_id or None)
+    except DecisionError as e:
+        return failed(t("steps.git.push_decision_refused", reason=e), FailureKind.ENVIRONMENT, output="")
+    if not wait:
+        return failed(t("steps.git.push_held", id=req.id, branch=needs.plan.branch), FailureKind.OUTCOME, output="")
+    return {
+        "ok": True,
+        "needs_approval": True,
+        "approval": {"decision_request": req.id, "what": t("steps.git.push_waits", branch=needs.plan.branch)},
+        "summary": t("steps.git.push_waits_summary", id=req.id, n=len(needs.paths)),
+    }
+
+
+def _decided_push(decided: DecisionRequest) -> dict:
+    """Result of the resumed step: what the `git_push` request's response and effect did."""
+    if decided.status is DecisionStatus.APPLIED:
+        return {"ok": True, "summary": t("steps.git.push_applied", id=decided.id, result=decided.result or "")}
+    if decided.status is DecisionStatus.REJECTED:
+        msg = t("steps.git.push_rejected", id=decided.id, note=decided.note or "")
+        return failed(msg, FailureKind.OUTCOME, output="")
+    msg = t("steps.git.push_not_applied", id=decided.id, status=decided.status, reason=decided.result or "")
+    return failed(msg, FailureKind.ENVIRONMENT, output="")
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
+    decided = ctx.get(DECISION_CTX)
+    if step.get("push") and isinstance(decided, DecisionRequest):
+        # Resumed by the response to its git_push request: fetch/branch/commit ran before the pause, and the push
+        # is the request's effect — the step reports it.
+        return _decided_push(decided)
     summary_parts = []
     if step.get("fetch"):
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
@@ -161,5 +206,10 @@ def _step_git(ctx: dict, step: dict) -> dict:
         if cur in protected or cur == "HEAD":
             return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
         validate_branch_name(cur)
-        summary_parts.append(push_branch(base, cur, protected=protected))
+        try:
+            summary_parts.append(push_branch(base, cur, protected=protected))
+        except PushNeedsDecision as needs:
+            res = request_push_decision(ctx, needs, wait=True)
+            res["summary"] = ", ".join([*summary_parts, res["summary"]])
+            return res
     return {"ok": True, "summary": ", ".join(summary_parts) or t("steps.git.no_op")}

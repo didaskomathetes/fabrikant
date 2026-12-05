@@ -7,7 +7,7 @@ import json
 import os
 import time
 
-from .. import config, sandbox
+from .. import config, pushpolicy, sandbox
 from ..backends import AgentBackend, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -279,7 +279,8 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
             be.extra_env = cleared_tokens()
         elif isinstance(be, OneShotCliBackend):
             # Override inherited global tokens (empty = `gh` ignores them), otherwise `gh` runs as the wrong identity.
-            be.extra_env = {**token_overrides(), **subprocess_env()}
+            # The push policy travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078).
+            be.extra_env = {**token_overrides(), **subprocess_env(), **pushpolicy.subprocess_env()}
         return None
     if not isinstance(be, OneShotCliBackend):
         return _t("steps.agent.github_identity_only_for_cli", v1=be.name)
