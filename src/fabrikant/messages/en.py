@@ -807,4 +807,9 @@ MESSAGES: dict[str, str] = {
     "cli.replay.run_not_found": "Error: run {run_id} not found",
     "cli.replay.aborted": "Aborted.",
     "cli.replay.busy": "⚠ {project}: parallel-run limit reached or {loop} is already running.",
+    "approval.decision_request_line": "decision request: {id}",
+    "decisions.bad_cursor": "invalid cursor",
+    "decisions.not_found": "decision request {id} not found",
+    "decisions.conflict": "decision request {id} is {status}: no longer possible",
+    "decisions.json_store": "decision requests need the SQL run store; {env}=json does not support them",
 }
