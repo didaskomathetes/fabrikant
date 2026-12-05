@@ -57,6 +57,7 @@ from .chat import (
     wake_waiting_run,
 )
 from .decisions import api as decision_api
+from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError
 from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
@@ -323,15 +324,21 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
 
     def _get_approvals(self) -> None:
-        """GET /api/approvals[?project=&kind=]: the approvals inbox (every pending decision)."""
-        raw_kind = self._query_param("kind") or ""
-        try:
-            kind = inbox.InboxKind(raw_kind) if raw_kind else None
-        except ValueError:
-            self._json({"error": t("api.unknown_inbox_kind", kind=raw_kind)}, 400)
+        """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
+        params = self._query_params()
+        kind = params.get("kind") or None
+        if kind and kind not in {*inbox.InboxKind, *decision_kinds.kind_names()}:
+            self._json({"error": t("api.unknown_inbox_kind", kind=kind)}, 400)
             return
-        items = inbox.pending_items(self._query_param("project") or None, kind)
-        self._json({"items": [i.to_dict() for i in items], "count": len(items)})
+
+        def payload() -> dict:
+            if inbox.is_open_filter(params.get("status")):
+                items = inbox.open_items(params.get("project") or None, kind)
+                return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": None}
+            items, cursor = inbox.past_items(params)
+            return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": cursor}
+
+        self._decision_response(payload)
 
     def _get_proposal(self, proposal_id: str) -> None:
         """GET /api/spec-proposals/<id>: one proposal with its diff."""
@@ -1578,9 +1585,11 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         APPROVALS_PATH,
         _H._get_approvals,
-        "Approvals inbox: every pending decision across projects, longest-waiting first. Each item has a "
-        "`kind` (`run_gate`, `spec_proposal`) and an optional `project`",
-        query="project=&kind=",
+        "Approvals inbox (ADR proposal 0078): open decision requests, run gates and spec proposals across projects, "
+        "longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`, `proposal:<id>`), each item has `kind`, "
+        "`project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, "
+        "newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result`",
+        query="project=&kind=&status=&limit=&cursor=",
     ),
     Route(
         "GET",
