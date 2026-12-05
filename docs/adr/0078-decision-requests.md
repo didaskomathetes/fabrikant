@@ -56,16 +56,16 @@ flowchart LR
    note and the effect's result (e.g. the pushed SHA, 13).
    - **Status:** `pending → approved | rejected | answered → applied | failed`, plus `stale` (the subject no
      longer applies) and `withdrawn` (the source cancelled it). `approved` and `applied` are separate: an
-     approved push can still fail to apply, and an approved request whose effect cannot be confirmed after a
-     restart ends as `failed` (13).
+     approved push can still fail to apply, and an approved request whose reconciliation fails after a restart
+     ends as `failed` (13).
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
    - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
      (SQLite locally, PostgreSQL on Kubernetes); the JSON store does not support them.
 
 2. **Kinds, registered like steps.** A kind module defines the subject schema and validation, the renderer for
-   the review, the response type, the stale check, the effect, its reconciler (13), and whether a request blocks
-   its run by default:
+   the review, the response type, the stale check, the effect and its class (internal, or external with an
+   idempotency key and a reconciler, 13), and whether a request blocks its run by default:
 
    | kind | subject | response | effect | blocks (default) |
    |---|---|---|---|---|
@@ -221,19 +221,26 @@ flowchart LR
     directly (ADR 0075). The chat copilot answers questions with read-only tools and creates `spec_change` or
     `memory_change` requests on a human's request; it never responds to one.
 
-13. **Effects survive a crash.** A response and its effect are not one transaction, so every effect has:
-    - an **idempotency key** derived from the request id (for `git_push` the commit trailer
-      `Fabrikant-Decision: <dr_id>`; for a PR or a memory entry a marker or a unique key carrying the id);
-    - a **durable effect-attempt record**, written before the effect starts;
-    - **startup reconciliation**: for every attempt without an outcome, the kind's reconciler asks the code host
-      or the store whether the effect happened. "Applied but unrecorded" is completed (`applied`, result
-      stored); "not applied" is applied under the same key, or becomes `stale` if the subject no longer applies.
-      Either way the waiting run is woken exactly once.
+13. **Effects survive a crash.** Every kind declares one of two effect classes:
+    - **Internal effect:** a database change, or none beyond waking the run (`step_run`, `human_input`, `access_grant`,
+      `memory_change`). It is applied in the same transaction as the transition to `applied`, so a crash cannot
+      leave a gap and no reconciler is needed.
+    - **External effect:** a change on the code host or in the filesystem (`git_push`, `spec_change`). The kind
+      must declare an idempotency key derived from the request id and a reconciler; both are part of the kind
+      contract. For `git_push` the key is the commit trailer `Fabrikant-Decision: <dr_id>`; for `spec_change`
+      it is the linked PR on the host, or for a `PROJECTS_DIR` spec the file's hash compared with the expected
+      result hash. An external kind without them is a registration error, not a runtime fallback.
 
-    A kind without a reconciler ends such a request as `failed` with "outcome unknown after restart", for a
-    human to check; it is never re-applied blindly. The one exception is an effect that is a compare-and-swap
-    against observed state: a `git_push` is a fast-forward-only push against the remote head it observed, so
-    repeating it either succeeds once or is refused.
+    An external effect writes a **durable effect-attempt record** before it starts. **Startup reconciliation**
+    asks the kind's reconciler, for every attempt without an outcome, whether the effect happened: "applied but
+    unrecorded" is completed (`applied`, result stored); "not applied" is applied under the same key, or becomes
+    `stale` if the subject no longer applies. Either way the waiting run is woken exactly once. Nothing is
+    re-applied blindly; a `git_push` is safe to repeat only because it is a fast-forward-only push against the
+    remote head it observed.
+
+    Only if reconciliation itself fails (e.g. the host stays unreachable after retries) does the request end as
+    `failed` with the reason, for a human to check. This is a defensive last resort, not the path for a kind
+    that lacks a reconciler.
 
 ## Mapping from today's mechanisms
 
@@ -301,7 +308,8 @@ fails the run instead of continuing on a stale base (follow-up #339).
   cooperatively.
 - The human-only rule is a boundary only where agents run sandboxed; on an unsandboxed single-user host it is a
   convention.
-- Every effect needs an idempotency key and a reconciler, or it fails visibly after a crash.
+- Every external effect needs an idempotency key and a reconciler, checked when the kind is registered; internal
+  effects commit with their status transition.
 - `git_push` loses the agent's commit structure and authorship on the pushed branch; only the approved end state
   is published.
 - Decision requests need the SQL run store.
