@@ -1,0 +1,328 @@
+# ADR 0078: Decision requests — one mechanism for everything a human decides
+
+**Status:** Proposed (2026-12-04, revised 2026-12-05: from "typed change proposals" to decision requests)
+**Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
+ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
+(escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
+(project memory), ADR 0080 (typed step results)
+**Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments")
+
+## Context
+
+fabrikant asks a human in seven different ways today, each grown on its own: a step with `approval: true`, an
+`approval_when` condition (ADR 0017), a dynamic gate set by a step (ADR 0010), a `human_gate` step, an
+escalation that labels the issue `needs human` (ADR 0059), spec proposals stored as JSON files and reviewed in a
+per-project modal (ADR 0064/0066), and — new — a push gate for protected paths. Memory writes (ADR 0079) would
+be the eighth. Each has its own state, its own UI, its own audit (or none), its own rule for who may decide.
+
+Building the push gate made the cost visible:
+
+- The diff and the pinned commit lived as columns on the run's approval record. A run has one such record, so a
+  later gate overwrote what a human had approved, and any step could fill those columns and show a fake diff.
+- The request was "approve run X", while the push used the run's branch: display and effect came from two
+  sources, which then needed sha pinning to be bound together again.
+- Who may decide was a per-channel flag (chat and MCP may not), with permissive defaults for every new channel.
+- The pending items had to be gathered from several stores to show one inbox.
+- On Kubernetes (ADR 0075) the server's disk is ephemeral: a decision record, a proposal or an approved spec
+  written to a file is lost with the pod.
+
+What all of them have in common: something has to wait for a human, the human needs to see exactly what they
+decide on, and the decision has to be recorded and applied exactly as seen.
+
+## Overview
+
+```mermaid
+flowchart LR
+    R["run step"] -- "create" --> DR["decision request<br/>(id, kind, subject, status)"]
+    M["MCP agent"] -- "create" --> DR
+    C["chat copilot<br/>(on a human's request)"] -- "create" --> DR
+    S["fabrikant itself<br/>(protected-path policy, gates)"] -- "create" --> DR
+    DR --> V["kind module:<br/>validate · render · stale check"]
+    V --> I["approvals inbox<br/>(one page, all projects)"]
+    I -- "respond (human only)" --> E["kind module:<br/>effect"]
+    E --> E1["git_push: apply patch, push"]
+    E --> E2["spec_change: write the spec<br/>(a PR merge is mirrored)"]
+    E --> E3["memory_change: store entry"]
+    E --> E4["step_run / human_input:<br/>wake the waiting run"]
+```
+
+## Decision
+
+1. **One record: the decision request.** Every question to a human is a `decision_request` in the run-store
+   database: `id` (opaque, prefixed `dr_`), `kind`, `project` (optional — server-wide requests have none),
+   `source` (`run:<id>`, `mcp:<session>`, `chat:<user>`, `spec`, `system`), `run_id` (optional), `subject`
+   (the thing to decide on, see 3), `context` (reason, issue, PR, permissions — display only), `blocks` (2),
+   `status`, `response`, `requested_by`, `decided_by`, `requested_at`, `decided_at`, `applied_at`, a decision
+   note and the effect's result (e.g. the pushed SHA, 13).
+   - **Status:** `pending → approved | rejected | answered → applied | failed`, plus `stale` (the subject no
+     longer applies) and `withdrawn` (the source cancelled it). `approved` and `applied` are separate: an
+     approved push can still fail to apply, and an approved request whose reconciliation fails after a restart
+     ends as `failed` (13).
+   - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
+     becomes `stale` and cannot be approved into an effect.
+   - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
+     (SQLite locally, PostgreSQL on Kubernetes); the JSON store does not support them.
+
+2. **Kinds, registered like steps.** A kind module defines the subject schema and validation, the renderer for
+   the review, the response type, the stale check, the effect and its class (internal, or external with an
+   idempotency key and a reconciler, 13), and whether a request blocks its run by default:
+
+   | kind | subject | response | effect | blocks (default) |
+   |---|---|---|---|---|
+   | `git_push` | patch, `base_sha`, branch, commit message | approve/reject | apply the patch on `base_sha`, commit and push as the push identity (4, 9) | yes |
+   | `spec_change` | spec identity, source revision, `base_hash`, the complete new spec | approve/reject, or mirrored from the host (11) | write it or merge through a PR, depending on the spec's source (11) | no |
+   | `memory_change` | the entry, old and new (ADR 0079) | approve/reject | insert/update/expire the entry | no |
+   | `step_run` | step, reason, permissions, tier | approve/reject | the waiting run continues or ends | yes |
+   | `human_input` | question, context, optional choices | an answer (choice or text) | the answer reaches the waiting run as a trusted value | yes |
+   | `access_grant` | the URLs or access profile asked for, the item (ADR 0059 §5a, ADR 0060) | grant/reject per entry | the grant is recorded; later sessions may fetch or use it | no |
+
+   - **Blocking is a property of the request.** `blocks` is stored on each request; the kind gives the default,
+     and the source may choose the other mode where the kind allows it. A `git_push` from a `pr_review` fix
+     round is non-blocking: the fix round fails without pushing, links the request, and the next round or run works
+     from the decision. A non-blocking request has no waiting run to wake; its response reaches later work
+     through the notes (5) and the effect.
+   - **Access is its own kind, not `human_input`.** An ADR 0059 `access` request asks for a permission, never
+     stops the work, times out as rejected, and is answered per URL or profile; its effect is a grant, not a
+     value for one waiting run. A flag on `human_input` would give one kind two response types and two effects.
+     New URLs of a later session do not extend an open request: they create a new one that replaces it (the old
+     one becomes `stale`), so the subject stays immutable.
+
+   New kinds (improvement suggestions, server settings) add a module, not a mechanism.
+
+3. **The subject is the thing itself.** What a human sees and what is applied come from the same subject; the
+   server renders the review from it and applies exactly it. A request never carries a display-only payload
+   (a diff text next to a branch that is pushed separately). For `git_push` the subject is the patch: the change
+   travels as text, through the API, and nothing outside it reaches the remote. Consequences:
+   - **Complete or refused:** subjects are stored and shown whole. Over the size cap, a request is refused, never
+     shown cut. Content that cannot be reviewed as text — binary changes, symlink or submodule changes on
+     protected paths, a change that only `.gitattributes` makes non-textual — is refused.
+   - **Newly introduced secret-shaped values** are refused, not redacted: redaction would hide part of what is
+     approved, and approving would publish the secret. Only what the request adds counts: for `git_push` the
+     added lines and the commit message, for `spec_change` the values added or changed against the spec at
+     `base_hash`, for `memory_change` the new entry. Removing a secret, or leaving an existing one untouched, is
+     never refused, so a hard-coded credential can be deleted through a request.
+   - **Agent-written subjects stay data:** validated, rendered escaped, never interpreted.
+   - **Context beyond the diff:** a change can be harmless in its hunks and harmful through what it does not
+     show (a constant used differently elsewhere in the file, a caller that relies on the old behaviour). The
+     review of a `git_push` can therefore expand every file to its full content — the file at `base_sha` with
+     the patch applied, changed lines highlighted — and show the untouched files of the same directory on
+     request. The server derives this on demand from the base (the remote state, not the agent's worktree) and
+     the subject, so the expanded view is exactly as trustworthy as the diff; it is not stored with the request
+     and does not count against the size cap. A `spec_change` shows the complete new spec beside the diff.
+
+4. **`git_push` applies the approved patch; history stays intact.**
+   - `base_sha` is the push boundary: the remote-published commit the pending commits start from. For an
+     existing branch it is the remote branch head; for a new branch it is the merge-base of the pending commits
+     with the remote, not the current head of the base branch (which would fold reversals of commits that
+     landed after the run branched into the patch). The server validates that `base_sha` is an object on the
+     remote and an ancestor of the pending commits. The push is a fast-forward, never a force push; if the
+     remote branch moved (or, for a new branch, now exists), the request is `stale`.
+   - The effect applies the patch on `base_sha` and creates one commit through the code host as the push
+     identity, so it is signed. The commit carries the trailer `Fabrikant-Decision: <dr_id>` (the idempotency
+     key, 13). Where the run's own commit is available (shared repository), the resulting tree must equal it,
+     otherwise the effect fails.
+   - The pushed SHA is stored with the request. After the push, the run's local branch is set to the pushed
+     commit (on Kubernetes stage 3: see "Stages"); later runs check out the remote state.
+   - Only the approved end state is published: intermediate agent commits never reach the remote. The agent's
+     commit structure and authorship are not kept; the commit message can credit the builder
+     (`Co-authored-by`), and develop branches are squash-merged anyway.
+
+5. **Only humans decide, and only by a deterministic action.** Responding needs a human principal with the
+   `operator` role (ADR 0030), through a UI control with a CSRF token or a CLI command. Agent actors — runs, MCP
+   sessions, the chat copilot — can create and withdraw requests, never respond. A decision is never derived from
+   an LLM-interpreted message: the chat shows a link to the request instead of accepting "approve" as text.
+   - **Principals, not channels.** The rule is checked on the principal behind a call: a channel or credential
+     that does not map to a human principal cannot respond, so a new one is closed by default. An
+     authenticated user session is human. An API token (`FABRIKANT_TOKEN`) is a machine principal: it can
+     create, withdraw and read requests, never respond.
+   - **The local operator is a convention.** The CLI and loopback calls with `auth: none` act as the local
+     operator. This is a single-user convenience, not a boundary against agents with host shell access: on an
+     unsandboxed local host such an agent can run the CLI and *is* the operator. The rule becomes a boundary
+     once agent steps run sandboxed without host shell, database or token access (mandatory isolation,
+     ADR 0075); a proven human principal for shared hosts is follow-up #341.
+
+   **A rejection says why, and the reason steers the next attempt.** Rejecting needs a note (the UI shows a text
+   box, the CLI takes `--note`); approving may carry one. The note is stored with the decision (audit) and goes
+   back to the source as human-written input: a waiting run receives it as the response's reason and can hand it
+   to its agent (e.g. "rejected: keep the job timeout at 60 min"); for a request that did not block, the next run
+   on the same issue or branch gets the earlier decisions and notes in its context, and an MCP session reads them
+   from the request. A note is trusted as human input but enters prompts as data, like any other context.
+
+6. **Waiting is one engine primitive.** A blocking request pauses its run (status `needs_approval`, the run
+   references the request id); the response wakes it — no polling, no failure-and-retry loop. A run waits on
+   requests only, so the same primitive serves every blocking kind; a run is woken exactly once per response,
+   after the effect is `applied` or `failed` (13). Waiting on other events (a check run that completes) can
+   reuse it later and is not decided here.
+
+7. **Policy is server configuration.** Which sources may create which kinds, limits per run or chat session
+   (e.g. `memory_change: {max_pending_per_run: 3}`, so reviews are not trained into click-through), and whether
+   the human who asked for a request may decide it (`self_approval`) live in the server's configuration, never
+   in a spec: a spec from a target repository (ADR 0047) must not loosen its own review. For a request created by
+   a run the requester is the human who started the run, if any. `self_approval: false` with a single operator
+   would block every request; the server warns about it at start. Applying a change without a request
+   (`direct`) is possible only for a human acting in the UI or CLI.
+
+8. **Protected paths are a project policy, checked by the push service.** The project declares
+   `protected_paths: [{paths: [<globs>], action: block | decide}]`. Every push fabrikant makes — from any step,
+   the pr_review fixer, the relay — goes through one push service that checks it: `block` refuses, `decide`
+   turns the push into a `git_push` request. A path is protected if it or a parent directory matches; globs that
+   can never match a repository path fail validation. Exceptions need no hand-kept file: an approved `git_push`
+   request is the exception. The guarantee has two strengths:
+   - **Enforced by the code host** only for paths the step's credential cannot write at all (workflow files
+     without the `workflows` permission). A step that bypasses the push service cannot change them.
+   - **Cooperative for every other path** until there is one push path: a step that holds a ref-write
+     credential can push around the service. It becomes a boundary when steps hold no ref-write credential, the
+     push service alone writes refs, and the policy is resolved on the server from the spec, never from the
+     step's environment (follow-up #338).
+
+9. **Credentials come from the code host; effect and runtime credentials are separate contracts.**
+   - **`SignedPush` is a server-side effect capability** (ADR 0076). The push identity's token is minted on
+     demand, narrowed to the repository and the permissions the effect needs, and never leaves the server
+     process — never in a file, an environment variable, a run job, a sandboxed step or an agent. A host without
+     the capability fails at spec load, not after a human has reviewed.
+   - **Runtime credentials** for git and API steps are minted by the run orchestrator through the code-host
+     port and handed to a step only through ADR 0075's memory-only transport; the run orchestrator does not call
+     the server for them. Until that exists, the `lane: system` token-refresh loop (#333) that writes the
+     everyday tokens stays as an interim measure; `SignedPush` does not replace it.
+
+10. **One approvals inbox.** The web UI has one top-level view of all pending requests of the instance, beside
+    the project view. The list is a query over decision requests (filter by project, kind, status; sort by
+    `requested_at`); each request opens as its own page (`#/requests/<id>`, the link used in notifications) with
+    the rendering of its kind and the response controls. Past decisions stay reachable through the same list: a
+    status filter (default: pending; approved, rejected, applied, failed, stale, withdrawn, all) with newest-first
+    paging, and a decided request shows who decided when, the note and the outcome, without response controls.
+    Project views show counts that link into the inbox. CLI
+    and MCP list the same requests through the same API. Notification channels — the `needs human` label and
+    comment of ADR 0059, chat, Slack — point to a request; they are not mechanisms of their own.
+
+11. **Spec changes follow the spec's source; exactly one place decides.** The subject names the spec identity,
+    the source revision and the `base_hash` of the spec it changes, so the stale check compares like with like.
+    - **Target repository (ADR 0047):** the PR is opened and linked when the request is created. The PR merge
+      on the code host is the decision; the request only mirrors it (merged → `applied`, closed → `rejected`,
+      `decided_by` is the host login, the note links to the PR) and the inbox shows it without response
+      controls. A fabrikant approval would decide a second time.
+    - **`PROJECTS_DIR`:** the fabrikant response is the sole decision; approval writes the spec. This is offered
+      only when the directory is durable (local, single host); on Kubernetes the server refuses the request at
+      creation.
+    - Specs managed in the database are a possible later source with their own decision.
+
+12. **API.**
+
+    ```
+    POST /api/decision-requests          {kind, project?, subject, context?}  →  {id, status}
+    GET  /api/decision-requests          ?status=&kind=&project=              →  [{id, kind, project, source, run_id,
+                                                                                    requested_at, status, stale, summary}]
+    GET  /api/decision-requests/<id>                                          →  request + rendered review
+    POST /api/decision-requests/<id>/respond   {response, note}               →  human principals only (5); note required to reject
+    POST /api/decision-requests/<id>/withdraw                                 →  the source
+    ```
+
+    In-process callers use the same store service; on Kubernetes the run orchestrator writes to the store
+    directly (ADR 0075). The chat copilot answers questions with read-only tools and creates `spec_change` or
+    `memory_change` requests on a human's request; it never responds to one.
+
+13. **Effects survive a crash.** Every kind declares one of two effect classes:
+    - **Internal effect:** a database change, or none beyond waking the run (`step_run`, `human_input`, `access_grant`,
+      `memory_change`). It is applied in the same transaction as the transition to `applied`, so a crash cannot
+      leave a gap and no reconciler is needed.
+    - **External effect:** a change on the code host or in the filesystem (`git_push`, `spec_change`). The kind
+      must declare an idempotency key derived from the request id and a reconciler; both are part of the kind
+      contract. For `git_push` the key is the commit trailer `Fabrikant-Decision: <dr_id>`; for `spec_change`
+      it is the linked PR on the host, or for a `PROJECTS_DIR` spec the file's hash compared with the expected
+      result hash. An external kind without them is a registration error, not a runtime fallback.
+
+    An external effect writes a **durable effect-attempt record** before it starts. **Startup reconciliation**
+    asks the kind's reconciler, for every attempt without an outcome, whether the effect happened: "applied but
+    unrecorded" is completed (`applied`, result stored); "not applied" is applied under the same key, or becomes
+    `stale` if the subject no longer applies. Either way the waiting run is woken exactly once. Nothing is
+    re-applied blindly; a `git_push` is safe to repeat only because it is a fast-forward-only push against the
+    remote head it observed.
+
+    Only if reconciliation itself fails (e.g. the host stays unreachable after retries) does the request end as
+    `failed` with the reason, for a human to check. This is a defensive last resort, not the path for a kind
+    that lacks a reconciler.
+
+## Mapping from today's mechanisms
+
+| today | becomes |
+|---|---|
+| `approval: true`, `approval_when` (ADR 0017), dynamic gates (ADR 0010), `human_gate` step | `step_run` request |
+| escalation, `needs human` (ADR 0059) | `human_input` request; label and comment become its notification |
+| `access` escalation (ADR 0059 §5a, ADR 0060) | `access_grant` request, non-blocking |
+| push gate (`approval_paths` on the `git` step, stage-1 work) | `protected_paths` policy creating `git_push` requests |
+| spec proposals, JSON files and per-project modal (ADR 0064/0066) | `spec_change` requests in the database and the inbox |
+| memory writes (ADR 0079) | `memory_change` requests |
+
+## Stages
+
+1. **`git_push`** with the store, the API, the inbox and the actor rule (5): the first kind, replacing the
+   stage-1 push gate before it ships. The protected-path policy (8) and the code-host credential capability (9)
+   come with it. Stage-1 exceptions, each with its follow-up:
+   - protected paths other than those the code host enforces are a cooperative guard (8, #338);
+   - the CLI and `auth: none` loopback act as the local operator (5, #341);
+   - everyday tokens still come from the `lane: system` refresh loop (9, #333);
+   - a `git_push` from a `pr_review` fix round is non-blocking (2); escalations, including `access`, stay on
+     ADR 0059 until stage 2;
+   - a waiting run receives the decision as flat `decision_*` run variables, aliases until ADR 0080's typed
+     `StepResult.decision` (#340).
+2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
+   record of a run is replaced by a reference to its request (one migration of open approvals).
+3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
+   state migration (#86) is done here.
+4. **`memory_change`** with ADR 0079.
+
+On Kubernetes stage 3 (one job per run, ADR 0075), the run job ends at a blocking request and stores its
+workspace bundle; the request's subject does not depend on it, because the patch is in the subject. The effect
+runs in a trusted host or effect worker against the remote base, never in the restored workspace, and the
+request stores the resulting SHA. The stored bundle still holds the old intermediate commit, so before the next
+step the resumed run reconciles the restored workspace: the branch ref and HEAD are set to the pushed SHA (a
+detached HEAD, #334, stays detached at it), and the tree is verified against that commit. A mismatch
+fails the run instead of continuing on a stale base (follow-up #339).
+
+## Amendments
+
+- **ADR 0010 / 0017:** dynamic gates and `approval_when` create `step_run` requests instead of their own approval
+  state. ADR 0080 outputs may only add such a gate, never waive one, when they come from untrusted input.
+- **ADR 0059:** an escalation is a `human_input` request; the issue label and comment are its notification. An
+  `access` escalation (§5a) is an `access_grant` request; appending URLs to an open request becomes a new
+  request that replaces it.
+- **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5).
+- **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
+
+## Not decided here
+
+- **Spec snapshots** for replay: ADR 0075 stage 2 plans a per-run snapshot of the expanded spec and the files it
+  references; `spec_change` uses the spec hash for its stale check and adopts that design when it lands.
+- **A rule against secret literals in specs** would contradict ADR 0066's masking; it needs its own decision
+  (warning first). Decision 3 does not decide it: a `spec_change` refuses only secret values it introduces, and
+  a spec that already contains one can still be changed, including to remove it.
+
+## Consequences
+
+- One record, one API, one inbox, one audit trail and one rule for who decides; new kinds and channels do not add
+  mechanisms. Seven existing mechanisms migrate over three stages.
+- What is approved is exactly what is applied, by construction rather than by pinning.
+- Workflow and other protected changes become possible without giving the everyday identity the right to push
+  them, at the cost of a second code-host identity per repository and a human decision per push. Until steps
+  hold no ref-write credential, only paths the code host protects are enforced; the rest are guarded
+  cooperatively.
+- The human-only rule is a boundary only where agents run sandboxed; on an unsandboxed single-user host it is a
+  convention.
+- Every external effect needs an idempotency key and a reconciler, checked when the kind is registered; internal
+  effects commit with their status transition.
+- `git_push` loses the agent's commit structure and authorship on the pushed branch; only the approved end state
+  is published.
+- Decision requests need the SQL run store.
+- Chat decisions by text end: the chat links to the inbox.
+
+## Alternatives considered
+
+- **Diff and pins on the run's approval record** (the stage-1 push gate): overwritten by later gates, no audit,
+  fillable by any step, display and effect from different sources.
+- **Push the run's commits after approval, pinned by sha:** safe when built carefully, but display and effect
+  still come from two places and need the pinning to agree; intermediate commits are published.
+- **Names:** `proposal` (does not fit `step_run` or `human_input`), `agent_request` (not every request comes from
+  an agent: spec gates are configured by humans), `human_decision_request` (precise, but "human" is the rule of
+  decision 5, not a property worth repeating in every identifier).
+- **Give the everyday identity the right to push workflow files and rely on merge review:** the CI credentials
+  are exposed on push, before any review.
