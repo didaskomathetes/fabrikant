@@ -30,6 +30,8 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `github_env_file` | string | optional | Absolute path to a KEY=VALUE file with GitHub tokens (GITHUB_TOKEN, GITHUB_REVIEWER_TOKEN). |
 | `commit_via` | `git` \| `api` | optional | How commits are made: local `git` (default) or signed commits via the GitHub API (ADR 0010 amendment). |
 | `protected` | list of string | optional | Branch names the loops must not touch (legacy, informational — the engine does not enforce it). |
+| `protected_paths` | list of object | optional | Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`. |
+| `push_identity` | string | optional | Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078). |
 | `notify` | object | optional | Alert channels for run events (run_failed, run_exhausted, run_passed). |
 | `notify_events` | list of `run_failed` \| `run_exhausted` \| `run_passed` | optional | Legacy top-level form of notify.events. |
 | `extra_context` | list of → `context_source` | optional | Project-level prompt context sources for LLM steps (ADR 0008). Step-level extra_context supplements these. |

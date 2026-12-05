@@ -22,11 +22,38 @@ run (e.g. after an approval gate); `false` if the run is already running or fini
 `resumed` defensively (`if (r && r.resumed)`) — older clients without the field stay compatible (additive API
 change).
 
-Every pending decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the
-count over all projects; `#/approvals`, filterable by project and kind, deep links `#/approvals/<kind>/<id>`): runs
-waiting at an approval gate (`run_gate`), protected-path pushes (`push_gate`, with the diff full width) and spec
-proposals (`spec_proposal`). The badges on a project row open it filtered by that project. The list comes from
-`GET /api/approvals` (every item has a `kind` and an optional `project`); approve/reject use the endpoints above.
+Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
+open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
+`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`), runs waiting at a run gate
+(`run:<id>`) and spec proposals (`proposal:<id>`). A run that waits on a decision request is listed as that request.
+The badges on a project row open the inbox filtered by that project; the run modal of a waiting run links its entry.
+
+The status filter (default **open**) also shows past decisions of decision requests — approved, rejected, applied,
+failed, stale, withdrawn or all —, newest first with who decided when, the note and the result, paged with "load
+more". The list comes from `GET /api/approvals` (`?status=` with `next_cursor` for past decisions); run gates and
+proposals use the endpoints above, decision requests `POST /api/decision-requests/<id>/respond`.
+
+### Decision requests (ADR proposal 0078)
+
+A decision request is the one record of something a human decides: kind, subject (the thing itself, immutable),
+status (`pending` → `approved` | `rejected` → `applied` | `failed`, plus `stale` and `withdrawn`), who asked and who
+decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
+them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)).
+
+- **Who responds:** only a human with the `operator` role — on the request's page (CSRF-protected) or with
+  `fabrikant requests approve|reject <id> [--note …]`. Runs, MCP sessions and the chat copilot create and withdraw
+  requests, never respond; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
+  a run that waits on a request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
+- **Note:** a rejection needs one (it says why), an approval may carry one. It is stored with the decision and
+  reaches a waiting run as the run variable `decision_note` (with `decision_status`, `decision_response` and
+  `decision_result`), so a later step or a prompt (`{decision_note}`) can act on it; it is human input, entered as
+  data.
+- **Waiting:** a run that made a blocking request pauses (`needs_approval`, `approval.decision_request`) until the
+  response; the response wakes it (also after a server restart). Rejecting the run withdraws its request.
+- **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
+  `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
+  `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}`, `POST …/<id>/withdraw`.
+  CLI `fabrikant requests list|show|approve|reject`; MCP tools in [mcp.md](mcp.md).
 
 ## Failure classes (ADR 0035)
 

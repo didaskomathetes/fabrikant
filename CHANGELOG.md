@@ -8,14 +8,34 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
-- Protected-path push gate (ADR proposal 0078, stage 1): `git` steps take `approval_paths` (globs) and `push_identity`.
-  A push whose commits touch a protected path (e.g. `.github/workflows/**`) pauses the run as `needs_approval`
-  with the diff of the push on the approval page (protected paths first, redacted, capped with a stated cut).
-  After approval the step pushes as the separate GitHub App `push_identity` (`<NAME>_APP_ID`,
-  `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with a token minted on the host for that one repository and
-  `contents`/`workflows` only — the builder app keeps no `workflows` permission. A push that changed after the
-  approval request is refused; without `push_identity` the approval fails with a clear error. Run store migration
-  `0009` adds the approval columns `push_branch`, `push_sha`, `push_base` and `diff`. GitHub only.
+- Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
+  (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
+  The first kind is `git_push`:
+  - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Every push
+    fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) is checked: `block` refuses,
+    `decide` turns the push into a request whose subject is the patch from the remote base. A path is protected if it
+    or a parent directory matches; globs that never match a repository path, and a `decide` rule without a push
+    identity or without a code host that can push as one (GitHub today), fail when the spec is loaded.
+  - A patch is stored and shown whole or refused: over the size cap, binary or `.gitattributes`-made non-text
+    changes, symlink or submodule changes on protected paths, secret-shaped values, or a patch that does not apply.
+  - An approval applies the patch on its base and creates one commit through the code host as the push identity
+    (a GitHub App whose token is minted per push for that repository, in memory only), fast-forward only; it fails
+    if the result differs from the run's own commit, and becomes `stale` if the remote moved. The run's branch then
+    follows the pushed commit.
+  - The `git` step's run waits on the request; only the response wakes it. A rejection needs a note, which reaches
+    the run as the variable `decision_note` (with `decision_status`, `decision_response`, `decision_result`).
+  - Only a human with the operator role responds, in the web UI (with CSRF) or with
+    `fabrikant requests list|show|approve|reject --note`; runs, MCP sessions and the chat copilot can create and
+    withdraw requests, never respond. Chat answers "approve dr_…" with a link.
+  - API: `GET/POST /api/decision-requests`, `GET …/<id>`, `GET …/<id>/file?path=` (the full file with the patch
+    applied), `POST …/<id>/respond`, `POST …/<id>/withdraw`; MCP tools `list_decision_requests`,
+    `get_decision_request`, `create_decision_request`, `withdraw_decision_request`.
+- Approvals inbox: one top-level page (**Approvals** in the header, `#/requests`) for every decision of the instance:
+  decision requests, run gates and spec proposals side by side, filterable by project, kind and status. A request's
+  page shows the patch per file (protected files first, each expandable to the full file) with approve/reject and a
+  note box; past decisions (status filter) list who decided when, the note and the result. The run modal links the
+  request a run waits on; project badges open the inbox filtered by the project. It replaces the per-project
+  approval list and the spec-proposal modal.
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

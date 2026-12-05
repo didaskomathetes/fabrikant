@@ -143,6 +143,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
+| `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
 <!-- [[[end]]] -->
@@ -298,6 +299,18 @@ the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the
 `REVIEWER_APP_KEY_FILE`, `REVIEWER_INSTALLATION_ID` → `GITHUB_REVIEWER_TOKEN`). One cron line each, every 30
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
 runs.
+
+**Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
+permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a
+`decide` rule in `protected_paths` ([steps](steps.md#protected-paths-and-git_push-requests)) names a
+`push_identity: <name>`, a second GitHub App configured like the others: `<NAME>_APP_ID` (client ID or app ID),
+`<NAME>_APP_KEY_FILE` (PEM key) and `<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment
+(`builder` and `reviewer` are refused as names). Create the app with the repository permissions **Contents: read and
+write**, **Workflows: read and write** and **Metadata: read**, no events, and install it on **only the target
+repository**. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to that
+repository and those permissions, and keeps it in the server process only (never in a file, an environment
+variable, a step or an agent). The code-host capability is `SignedPush` (ADR 0076 ports); hosts without it (GitLab
+today) cannot use `decide`.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
