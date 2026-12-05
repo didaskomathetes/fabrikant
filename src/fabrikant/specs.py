@@ -535,6 +535,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
                 errs += _validate_step_pr_review(chk, cwhere, spec)
             elif t == "verify":  # nested verify: validate its checks recursively
                 errs += _validate_step_verify(chk, cwhere, spec)
+            elif t == "git":  # nested git: same rules as a top-level git step (detach)
+                errs += _validate_step_git(chk, cwhere, spec)
     return errs
 
 
