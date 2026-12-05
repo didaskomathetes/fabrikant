@@ -1,4 +1,4 @@
-"""Protected-path policy: the check every push passes (ADR proposal 0078, decision 8).
+"""Protected-path policy: the check fabrikant's own pushes pass (ADR proposal 0078, decision 8).
 
 A project declares which repository paths an agent's push may not change on its own::
 
@@ -12,11 +12,13 @@ never match a repository path fail validation. ``block`` refuses the push (:clas
 with :class:`PushNeedsDecision`, which carries the :class:`PushPlan` from which a ``git_push`` decision request is
 made (:mod:`fabrikant.decisions.git_push`). When both match, ``block`` wins.
 
-:func:`enforce` is called by the one push service, :func:`fabrikant.apicommit.push_branch` (git step, ``pr_review``
-fixer, ``python -m fabrikant.push``), and by the relay before its own push. Inside a run the policy comes from the
-bound spec; a subprocess (agent CLI, shell step) gets it through :data:`POLICY_ENV` (:func:`subprocess_env`). Pushes
-that bypass fabrikant (a shell ``git push`` with the builder token) stay covered by the code host: the everyday
-identity has no right to push workflow files.
+:func:`enforce` is called by :func:`fabrikant.apicommit.push_branch` (git step, ``pr_review`` fixer,
+``python -m fabrikant.push``) and by the relay before its own push. Inside the server process (git step, fixer) the
+policy comes from the bound spec: that check is enforced. A subprocess (agent CLI, shell step, relay) gets it through
+:data:`POLICY_ENV` (:func:`subprocess_env`), which the subprocess itself can change or drop: there the check is
+cooperative — it stops honest mistakes, it is not an enforcement boundary against a step that holds a write-capable
+token (one push path for everything: issue #338). Pushes that bypass fabrikant (a shell ``git push`` with the
+builder token) stay covered only by the code host: the everyday identity has no right to push workflow files.
 
 What a push sends is what :class:`fabrikant.apicommit.ApiPusher` rebuilds: the branch head ``--not --remotes=origin``.
 The check takes every path a pending commit touches (merges against each parent, conservative) plus the net diff.
@@ -92,7 +94,9 @@ class PushPolicy:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> PushPolicy:
-        """The policy a run handed down to its subprocess (:func:`subprocess_env`); none if absent or unreadable."""
+        """The policy a run handed down to its subprocess (:func:`subprocess_env`); none if absent or unreadable.
+
+        Cooperative only: the subprocess controls its own environment (see the module docstring, #338)."""
         raw = (os.environ if environ is None else environ).get(POLICY_ENV, "").strip()
         if not raw:
             return cls()

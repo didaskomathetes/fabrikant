@@ -315,8 +315,8 @@ def push_branch(
 ) -> str:
     """Push `branch` — via `git push origin` or (project `commit_via: api`) via the API. Returns a summary.
 
-    The one push service: protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are
-    refused, and the project's protected-path policy is enforced first (:func:`fabrikant.pushpolicy.enforce`, ADR
+    The shared push helper: protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are
+    refused, and the project's protected-path policy is checked first (:func:`fabrikant.pushpolicy.enforce`, ADR
     proposal 0078): a `block` path raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed).
     `commit_via: api` is GitHub-specific (GitHub signs the API commits); on other
     hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
