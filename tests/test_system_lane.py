@@ -76,3 +76,27 @@ def test_safe_run_falls_back_to_the_pool_when_the_spec_is_unreadable(monkeypatch
     monkeypatch.setattr(engine, "load_projects", boom)
     engine._safe_run("p", "l", "cron")
     assert (len(launcher.beside), len(launcher.pool)) == (0, 1)
+
+
+def test_inprocess_status_counts_work_beside_the_pool():
+    """Lane and manual runs are visible in the launcher status (they occupy no pool worker)."""
+    import threading
+
+    from fabrikant.launcher.inprocess import InProcessLauncher
+
+    lau = InProcessLauncher(pool_factory=lambda: None, pool_or_none=lambda: None)
+    started, release = threading.Event(), threading.Event()
+
+    def work():
+        started.set()
+        release.wait(5)
+
+    lau.submit_priority(work)
+    assert started.wait(5)
+    assert lau.status()["beside"] == 1
+    release.set()
+    for _ in range(100):
+        if lau.status()["beside"] == 0:
+            break
+        threading.Event().wait(0.01)
+    assert lau.status()["beside"] == 0

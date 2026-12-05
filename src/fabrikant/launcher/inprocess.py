@@ -32,6 +32,8 @@ class InProcessLauncher:
         # (deliberately creates no pool if None).
         self._pool_factory = pool_factory
         self._pool_or_none = pool_or_none
+        self._beside = 0  # work running in its own thread beside the pool (status)
+        self._beside_lock = threading.Lock()
 
     def submit(self, work: Callable[[], None]) -> None:
         self._pool_factory().submit(work)
@@ -39,14 +41,28 @@ class InProcessLauncher:
     def submit_priority(self, work: Callable[[], None]) -> None:
         # RuntimeError (e.g. thread start fails) is passed on to the core,
         # which cleans up claim/wait counter there.
-        threading.Thread(target=work, daemon=True).start()
+        def counted() -> None:
+            try:
+                work()
+            finally:
+                with self._beside_lock:
+                    self._beside -= 1
+
+        with self._beside_lock:
+            self._beside += 1
+        try:
+            threading.Thread(target=counted, daemon=True).start()
+        except RuntimeError:
+            with self._beside_lock:
+                self._beside -= 1
+            raise
 
     def status(self) -> LauncherStatus:
         pool = self._pool_or_none()
         if pool is None:
             # Pool not yet created: report the configured size (not 0).
-            return {"workers": config.configured_workers(), "busy": 0, "queue": 0}
-        return {"workers": pool.size, "busy": pool.busy, "queue": pool.waiting}
+            return {"workers": config.configured_workers(), "busy": 0, "queue": 0, "beside": self._beside}
+        return {"workers": pool.size, "busy": pool.busy, "queue": pool.waiting, "beside": self._beside}
 
     def shutdown(self) -> None:
         pool = self._pool_or_none()

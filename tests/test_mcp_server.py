@@ -306,7 +306,7 @@ def test_queue_status(monkeypatch, projects_dir, runs_dir):
     _write_run(runs_dir, "p", "r2", status="needs_approval")
     monkeypatch.setattr(engine, "pool_status", lambda: {"workers": 4, "busy": 1})
     res = mcp.queue_status()
-    assert res.pool.model_dump() == {"workers": 4, "busy": 1, "queue": 0}
+    assert res.pool.model_dump() == {"workers": 4, "busy": 1, "queue": 0, "beside": 0}
     assert [r.id for r in res.running] == ["r1"] and [r.id for r in res.needs_approval] == ["r2"]
     assert res.queued == []
 

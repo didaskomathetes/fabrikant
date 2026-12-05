@@ -205,6 +205,7 @@ class PoolStatus(BaseModel):
     workers: int = 0
     busy: int = 0
     queue: int = 0
+    beside: int = 0  # manual/resume and `lane: system` runs beside the pool
 
 
 class QueueStatus(BaseModel):

@@ -19,12 +19,14 @@ from typing import Protocol, TypedDict, runtime_checkable
 
 class LauncherStatus(TypedDict):
     """Substrate observability: pool size (`workers`), busy workers (`busy`),
-    queued work (`queue`). In-process: the worker pool; remote substrates
-    report the corresponding capacity figures."""
+    queued work (`queue`), and work running beside the pool (`beside`:
+    manual/resume runs and `lane: system` trigger runs). In-process: the worker
+    pool; remote substrates report the corresponding capacity figures."""
 
     workers: int
     busy: int
     queue: int
+    beside: int
 
 
 @runtime_checkable
@@ -47,7 +49,10 @@ class RunLauncher(Protocol):
 
     def submit_priority(self, work: Callable[[], None]) -> None:
         """Work item with priority that may wait for capacity, in an
-        isolated context (manual/resume runs).
+        isolated context: manual/resume runs, and trigger runs of loops on
+        `lane: system` (light, worktree-less housekeeping that must not queue
+        behind the pool). Scheduling policy stays in the core (ADR 0057); a
+        remote substrate needs an equivalent lane in its run request.
 
         In-process: own daemon thread (blocks on the slot, occupies no
         pool worker). If the context does not start, ``RuntimeError`` is
@@ -55,7 +60,7 @@ class RunLauncher(Protocol):
         ...
 
     def status(self) -> LauncherStatus:
-        """Substrat-Beobachtbarkeit (in-process: ``workers``/``busy``/``queue``)."""
+        """Substrate observability (in-process: ``workers``/``busy``/``queue``/``beside``)."""
         ...
 
     def shutdown(self) -> None:

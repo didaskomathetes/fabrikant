@@ -262,7 +262,7 @@ def test_pool_status_without_pool(monkeypatch):
     monkeypatch.setattr(engine, "_run_pool", None)
     monkeypatch.setenv("FABRIKANT_WORKERS", "7")
     # Konfigurierte Größe, nicht 0 (Pool entsteht erst mit dem 1. Trigger-Run)
-    assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0}
+    assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0}
 
 
 def test_slot_snapshot(monkeypatch):
