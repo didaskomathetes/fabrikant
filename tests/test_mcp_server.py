@@ -352,14 +352,15 @@ def test_list_approvals(projects_dir, runs_dir):
 def test_approve_reject_delegate_to_resume_as_mcp(monkeypatch, approve, reply, resumed):
     calls = {}
 
-    def fake_resume(project, run_id, approve, actor=None):
-        calls.update(project=project, run_id=run_id, approve=approve, actor=actor)
+    def fake_resume(project, run_id, approve, actor=None, *, shows_diff=True):
+        calls.update(project=project, run_id=run_id, approve=approve, actor=actor, shows_diff=shows_diff)
         return reply, resumed
 
     monkeypatch.setattr(mcp, "_chat_resume", fake_resume)
     res = (mcp.approve_run if approve else mcp.reject_run)("p", "r1")
     assert res.reply == reply and res.ok is True
-    assert calls == {"project": "p", "run_id": "r1", "approve": approve, "actor": "mcp"}
+    # MCP shows no diff: it cannot approve a protected-path push gate (test_pushgate.py).
+    assert calls == {"project": "p", "run_id": "r1", "approve": approve, "actor": "mcp", "shows_diff": False}
 
 
 @pytest.mark.parametrize("approve", [True, False])

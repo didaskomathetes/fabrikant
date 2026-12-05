@@ -203,6 +203,11 @@ builder app never needs the `workflows` permission:
   push_identity: workflow_pusher   # WORKFLOW_PUSHER_APP_ID, _APP_KEY_FILE, _INSTALLATION_ID
 ```
 
+- Approve it on the run page (or with `fabrikant approve` on the host). Chat and MCP show no diff, so they can
+  reject such a run but not approve it.
+- The protected part is shown in full or not at all: if it is longer than the cap, contains a file git shows
+  only as binary (also a text file marked `-diff` in `.gitattributes`) or the value of a known secret, the step
+  fails without pausing and nothing is pushed. Only the rest of the diff is redacted and cut.
 - The approval pins the branch, the head commit and the base of the diff. If any of them changed before the
   resumed step pushes, it pushes nothing and fails ("changed since it was approved"); start the loop again to
   review the new state.
@@ -213,8 +218,13 @@ builder app never needs the `workflows` permission:
 - Without `push_identity` the gate still pauses; approving then fails with "no push identity configured". A
   push that touches no protected path, or a step without `approval_paths`, pushes exactly as before.
 - GitHub only: on another code host the approved push fails as unsupported (a declared gap, ADR proposal 0078).
-- Globs are relative to the repository root (also when the workdir is a monorepo subpath); `*` also crosses `/`,
-  and a pattern ending in `/` or `/**` covers the whole directory.
+- The gate guards this step's push only. For workflow files, the builder app's missing `workflows` permission
+  also blocks every other push path (a second `git` step, `pr_review` fixes, the relay, `git push` in a shell
+  step). For other protected paths, make sure no other step of the loop pushes the branch as the builder.
+- Globs are relative to the repository root (also when the workdir is a monorepo subpath); `*` also crosses `/`.
+  A path is protected if it or one of its parent directories matches, so `.github/workflows`, `.github/workflows/`
+  and `.github/workflows/**` all cover the whole directory. Validation refuses globs that can never match a git
+  path (a leading `/`, `.` or `..` segments, backslashes).
 
 Setting up the push app is described in [configuration.md](configuration.md#github-identity-and-commits).
 

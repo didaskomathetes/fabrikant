@@ -27,7 +27,7 @@ values are redacted.
 | `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval). |
 | `list_approvals` | always | Open approval requests: runs in status `needs_approval`, newest first. |
 | `start_run` | unless `--read-only` | Start a loop run (mirrors `POST /api/runs`); queued if at the parallel limit. |
-| `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). |
+| `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). A protected-path push gate is refused: it needs the run page, where the diff is shown. |
 | `reject_run` | with `--allow-approvals` | Reject a `needs_approval` run: ends the loop here (atomic, audited as actor 'mcp'). |
 | `propose_spec_change` | with `--allow-spec-write` | Propose a spec change for human approval; nothing is written until a human applies it. |
 | `list_spec_proposals` | with `--allow-spec-write` | List spec-change proposals (pending / applied / rejected), newest first. |

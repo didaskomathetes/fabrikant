@@ -157,6 +157,27 @@ def _base(root: Path, head: str, rev_args: list[str], tracked: bool, branch: str
         return EMPTY_TREE  # unrelated histories: show everything
 
 
+def is_protected(path: str, patterns: Iterable[str]) -> bool:
+    """Whether ``path`` or one of its parent directories matches a glob of ``patterns``.
+
+    The parents make the gate fail closed: ``.github/workflows`` (no trailing ``/``) covers the files below it,
+    as a human writing it means, not only a file of that name."""
+    patterns = tuple(patterns)
+    parts = path.split("/")
+    return any(matches_any("/".join(parts[:i]), patterns) for i in range(len(parts), 0, -1))
+
+
+def approval_path_error(pattern: str) -> str:
+    """Validation message for an ``approval_paths`` glob that can never match a git path ("" if it can).
+
+    git paths are relative to the repository root: no leading ``/``, no ``.``/``..`` segments, ``/`` as the
+    separator. A glob outside that form would protect nothing, silently."""
+    segments = pattern.split("/")
+    if pattern.startswith("/") or "\\" in pattern or any(s in (".", "..") for s in segments):
+        return t("pushgate.approval_path_invalid", pattern=pattern)
+    return ""
+
+
 def plan_push(root: Path, branch: str, patterns: Iterable[str], *, tracked: bool) -> PushPlan:
     """The commits ``branch`` would push (not on any ``origin`` ref) and which of their paths match ``patterns``.
 
@@ -171,7 +192,7 @@ def plan_push(root: Path, branch: str, patterns: Iterable[str], *, tracked: bool
     touched = _names(_git(root, "log", "-z", "--format=", "--name-only", "-m", "--no-renames", *rev_args))
     touched |= _names(_git(root, "diff", "-z", "--name-only", "--no-renames", base, head))
     patterns = tuple(patterns)
-    protected = tuple(sorted(p for p in touched if matches_any(p, patterns)))
+    protected = tuple(sorted(p for p in touched if is_protected(p, patterns)))
     return PushPlan(branch, head, base, commits, tuple(sorted(touched)), protected)
 
 
@@ -189,13 +210,51 @@ def cap_diff(text: str, limit: int = DIFF_MAX_CHARS) -> str:
     return text[:cut] + "\n" + t("pushgate.diff_cut", shown=cut, total=len(text)) + "\n"
 
 
-def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
+class UnreviewablePush(Exception):
+    """The protected part of a push cannot be shown to the approver in full; the push is refused, not paused."""
+
+
+def _binary_paths(numstat: str) -> list[str]:
+    """Paths git reports as binary in ``--numstat -z`` output (``-<TAB>-<TAB>path``).
+
+    git also reports a text file as binary when ``.gitattributes`` marks it ``-diff``: its content would not be
+    shown either."""
+    return sorted({rec.split("\t", 2)[2] for rec in numstat.split("\0") if rec.startswith("-\t-\t")})
+
+
+def _check_reviewable(
+    root: Path, plan: PushPlan, in_net: list[str], history_only: list[str], patches: str, size: int, limit: int
+) -> None:
+    """Refuse a protected part the human would not see in full (ADR proposal 0078, decisions 4 and 7).
+
+    ``patches``: the protected patches as they would be shown; ``size``: length of the protected part with its
+    header. Refused: content git shows only as "Binary files differ", a known secret value (masking it would hide
+    part of what is approved, pushing it would publish it) and a protected part longer than ``limit`` (the cut
+    would hide the rest)."""
+    numstat = ("--numstat", "-z", "--no-renames", "--no-textconv", "--no-ext-diff")
+    raw = ""
+    if in_net:
+        raw += _git(root, "diff", *numstat, plan.base, plan.head, "--", *_literal(in_net))
+    if history_only:
+        pending = [plan.head, "--not", f"--remotes={gitops.ORIGIN}"]
+        raw += "\0" + _git(root, "log", *numstat, "-m", "--format=", *pending, "--", *_literal(history_only))
+    if binary := _binary_paths(raw):
+        raise UnreviewablePush(t("pushgate.unreviewable_binary", paths=", ".join(binary)))
+    if _redact(patches) != patches:
+        raise UnreviewablePush(t("pushgate.unreviewable_secret"))
+    if size > limit:
+        raise UnreviewablePush(t("pushgate.unreviewable_size", size=size, limit=limit))
+
+
+def render_diff(root: Path, plan: PushPlan, limit: int | None = None) -> str:
     """Unified diff of the push for the approval page: header, protected paths first, then the rest.
 
     Protected paths that only intermediate commits touch (the net diff no longer shows them) follow as per-commit
-    patches. Secret values are redacted; the result is capped at ``limit`` characters with a stated cut. The text
-    is agent-made data: the UI renders it escaped."""
+    patches. The protected part must be shown in full (:func:`_check_reviewable`, else :class:`UnreviewablePush`);
+    in the rest, secret values are redacted and the whole is capped at ``limit`` (default :data:`DIFF_MAX_CHARS`)
+    characters with a stated cut. The text is agent-made data: the UI renders it escaped."""
     root = Path(root)
+    limit = DIFF_MAX_CHARS if limit is None else limit
     net = _names(_git(root, "diff", "-z", "--name-only", "--no-renames", plan.base, plan.head))
     in_net = [p for p in plan.protected if p in net]
     history_only = [p for p in plan.protected if p not in net]
@@ -213,22 +272,29 @@ def render_diff(root: Path, plan: PushPlan, limit: int = DIFF_MAX_CHARS) -> str:
         *("  " + line for line in oneline.splitlines()),
         "",
     ]
-    parts = ["\n".join(header)]
+    patches = []
     if in_net:
-        parts.append(_git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", *_literal(in_net)))
+        patches.append(_git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", *_literal(in_net)))
     if history_only:
-        parts.append(t("pushgate.diff_history_only", paths=", ".join(history_only)))
+        patches.append(t("pushgate.diff_history_only", paths=", ".join(history_only)))
         log_args = ("log", "-p", "-m", *_DIFF_OPTS, "--format=commit %H%n%s%n", *pending)
-        parts.append(_git(root, *log_args, "--", *_literal(history_only)))
+        patches.append(_git(root, *log_args, "--", *_literal(history_only)))
+    protected = "\n".join([_redact("\n".join(header)), *patches])
+    _check_reviewable(root, plan, in_net, history_only, "\n".join(patches), len(protected), limit)
     # `:/` = the repository root, also when the workdir is a monorepo subpath.
     rest = _git(root, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", ":/", *_literal(plan.protected, exclude=True))
-    if rest.strip():
-        parts.append(rest)
-    return cap_diff(_redact("\n".join(parts)), limit)
+    if not rest.strip():
+        return protected
+    return cap_diff(protected + "\n" + _redact(rest), limit)
 
 
 def pause_result(root: Path, plan: PushPlan, gate: PushGate) -> dict:
-    """Step result that pauses the run before the push (dynamic gate, ADR 0010)."""
+    """Step result that pauses the run before the push (dynamic gate, ADR 0010), or a failure if the protected
+    part of the push cannot be shown in full (:class:`UnreviewablePush`): nothing is pushed either way."""
+    try:
+        diff = render_diff(root, plan)
+    except UnreviewablePush as e:
+        return failed(t("pushgate.unreviewable", branch=plan.branch, reason=e), FailureKind.ENVIRONMENT)
     what = t("pushgate.what", branch=plan.branch, n=len(plan.commits), paths=", ".join(plan.protected[:10]))
     if not gate.identity:
         what += " " + t("pushgate.what_no_identity")
@@ -240,7 +306,7 @@ def pause_result(root: Path, plan: PushPlan, gate: PushGate) -> dict:
             "push_branch": plan.branch,
             "push_sha": plan.head,
             "push_base": plan.base,
-            "diff": render_diff(root, plan),
+            "diff": diff,
         },
         "summary": t("pushgate.paused", branch=plan.branch, n=len(plan.protected)),
     }
@@ -295,11 +361,12 @@ def mint_push_token(identity: AppIdentity, repo: str) -> str:
     return token
 
 
-def _git_push_with_token(root: Path, remote: str, branch: str, token: str) -> str:
+def _git_push_with_token(root: Path, remote: str, branch: str, token: str, head: str) -> str:
+    """``git push`` of the commit ``head`` (not whatever ``branch`` points to by then) to ``branch``."""
     env = github_token_env(os.environ, remote, token)
     if env is None:
         raise HostingNotSupported(t("pushgate.https_remote_needed"))
-    cmd = ["git", "-C", str(root), "push", gitops.ORIGIN, f"refs/heads/{branch}:refs/heads/{branch}"]
+    cmd = ["git", "-C", str(root), "push", gitops.ORIGIN, f"{head}:refs/heads/{branch}"]
     p = netretry.run_git(cmd, timeout=GIT_TIMEOUT_S, env=hardened_git_env(env))
     if p.returncode != 0:
         output = _redact((p.stderr or "").strip())
@@ -307,14 +374,23 @@ def _git_push_with_token(root: Path, remote: str, branch: str, token: str) -> st
     return f"push {branch}"
 
 
-def push_with_identity(root: Path, branch: str, identity_name: str) -> str:
-    """Push ``branch`` as ``identity_name``; the path (API or ``git push``) follows the project's ``commit_via``."""
+def _branch_head(root: Path, branch: str) -> str:
+    return _git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+
+
+def push_with_identity(root: Path, branch: str, identity_name: str, head: str) -> str:
+    """Push ``branch`` at the approved commit ``head`` as ``identity_name``; the path (API or ``git push``)
+    follows the project's ``commit_via``. Raises :class:`GitError` if ``branch`` no longer points to ``head``
+    (checked before a token is minted)."""
     remote, repo = _github_repo(root)
+    if (current := _branch_head(root, branch)) != head:
+        reason = f"head {head[:SHA_SHORT]} → {current[:SHA_SHORT]}"
+        raise GitError(t("pushgate.stale", reason=reason), reason)
     identity = AppIdentity.from_env(identity_name)
     token = mint_push_token(identity, repo)
     if gitops.commit_via() == gitops.COMMIT_VIA_API:
         return ApiPusher(root, repo, token).push(branch).summary
-    return _git_push_with_token(root, remote, branch, token)
+    return _git_push_with_token(root, remote, branch, token, head)
 
 
 def push_approved(root: Path, approved: ApprovedPush, plan: PushPlan, gate: PushGate) -> dict:
@@ -324,7 +400,7 @@ def push_approved(root: Path, approved: ApprovedPush, plan: PushPlan, gate: Push
     if reason := stale_reason(approved, plan):
         return failed(t("pushgate.stale", reason=reason), FailureKind.ENVIRONMENT)
     try:
-        summary = push_with_identity(root, plan.branch, gate.identity)
+        summary = push_with_identity(root, plan.branch, gate.identity, plan.head)
     except LookupError as e:
         return failed(t("pushgate.identity_not_configured", name=gate.identity, missing=e), FailureKind.ENVIRONMENT)
     return {"ok": True, "summary": t("pushgate.pushed", summary=summary, identity=gate.identity)}

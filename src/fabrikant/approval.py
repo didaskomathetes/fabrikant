@@ -103,6 +103,11 @@ class ApprovalRequest:
             override.pop("reason", None)
         return replace(self, **override)  # type: ignore[arg-type]
 
+    @property
+    def is_push_gate(self) -> bool:
+        """A protected-path push gate: only a channel that shows the diff (the run page, the CLI) may approve it."""
+        return bool(self.push_sha)
+
     def lines(self) -> list[str]:
         """Context as "key: value" lines for run log, chat and CLI."""
         out = [f"{t(f'approval.{key}')}: {getattr(self, key)}" for key in _TEXT_FIELDS if getattr(self, key)]

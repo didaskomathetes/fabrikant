@@ -24,6 +24,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("approvals") as batch:
-        for name in reversed(_COLUMNS):
-            batch.drop_column(name)
+    # Native DROP COLUMN (SQLite >= 3.35, as in 0004), not batch mode: batch mode rebuilds `approvals` on SQLite,
+    # and dropping the old table cascade-deletes the rows of `approval_permissions`.
+    for name in reversed(_COLUMNS):
+        op.drop_column("approvals", name)

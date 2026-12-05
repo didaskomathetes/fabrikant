@@ -505,6 +505,12 @@ def _validate_push_gate(st: dict, where: str) -> list[str]:
         isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() for p in paths)
     ):
         errs.append(_t("specs.approval_paths_must_be_globs", where=where))
+    elif paths is not None:
+        errs += [
+            _t("specs.push_gate_glob_invalid", where=where, error=e)
+            for p in paths
+            if (e := pushgate.approval_path_error(p))
+        ]
     identity = st.get(pushgate.PUSH_IDENTITY_KEY)
     if identity is not None:
         if paths is None:
