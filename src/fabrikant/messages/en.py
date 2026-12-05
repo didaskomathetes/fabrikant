@@ -882,4 +882,5 @@ MESSAGES: dict[str, str] = {
     "cli.request_decided": "✔ {id}: {status} {result}",
     "cli.request_stale": "⚠ stale: {reason}",
     "cli.request_protected": "[protected]",
+    "specs.step_push_gate_replaced": "{where}: {key} on a step was replaced by the project keys protected_paths and push_identity (ADR proposal 0078)",
 }

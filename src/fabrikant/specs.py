@@ -469,6 +469,10 @@ def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
     return key not in st or (st.get("type") == step_type and isinstance(st[key], bool))
 
 
+# Keys of the replaced step-level push gate (ADR proposal 0078: project-level protected_paths/push_identity now).
+_STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
@@ -481,6 +485,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
     if not _is_flag_of(st, "comment_only", "pr_review"):
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
+    errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:

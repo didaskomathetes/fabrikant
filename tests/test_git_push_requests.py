@@ -557,3 +557,16 @@ def test_cli_shows_the_diff_and_its_rejection_resumes_the_run(host, projects_dir
     final = get_run(rec["id"], "dp")
     assert final["status"] == "fail" and final["vars"]["decision_note"] == "use the shared workflow"
     assert service.get(request_id).decided_by.startswith("cli:")
+
+
+@pytest.mark.parametrize("key", ["approval_paths", "push_identity"])
+def test_the_replaced_step_level_gate_is_refused(projects_dir, tmp_path, key):
+    """A spec written for the stage-1 step gate must not load and push unguarded."""
+    value = "[.github/]" if key == "approval_paths" else "pusher"
+    path = projects_dir / "old.fabrikant.yaml"
+    path.write_text(
+        f"name: old\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n"
+        f"      - {{type: git, branch: b, push: true, {key}: {value}}}\n"
+    )
+    with pytest.raises(ValueError, match="protected_paths"):
+        specs.load_spec(path)
