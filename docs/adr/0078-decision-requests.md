@@ -84,6 +84,13 @@ flowchart LR
    - **Secret-shaped values** in a `git_push`, `spec_change` or `memory_change` subject are refused, not
      redacted: redaction would hide part of what is approved, and approving would publish the secret.
    - **Agent-written subjects stay data:** validated, rendered escaped, never interpreted.
+   - **Context beyond the diff:** a change can be harmless in its hunks and harmful through what it does not
+     show (a constant used differently elsewhere in the file, a caller that relies on the old behaviour). The
+     review of a `git_push` can therefore expand every file to its full content — the file at `base_sha` with
+     the patch applied, changed lines highlighted — and show the untouched files of the same directory on
+     request. The server derives this on demand from the base (the remote state, not the agent's worktree) and
+     the subject, so the expanded view is exactly as trustworthy as the diff; it is not stored with the request
+     and does not count against the size cap. A `spec_change` shows the complete new spec beside the diff.
 
 4. **`git_push` applies the approved patch; history stays intact.**
    - `base_sha` is the current head of the remote branch (or of the base branch for a new branch). The push is a
