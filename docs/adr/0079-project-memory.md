@@ -1,7 +1,7 @@
 # ADR 0079: Project memory — approved facts and decisions that runs recall
 
 **Status:** Proposed (2026-12-04)
-**Relates to:** ADR 0078 (typed change proposals), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
+**Relates to:** ADR 0078 (decision requests), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
 ADR 0064 (MCP server), ADR 0028 (agent state)
 
 ## Context
@@ -22,7 +22,7 @@ prompt injection permanent if it can be written without review.
 
 ```mermaid
 flowchart LR
-    W1["agent / MCP / chat"] -- "memory proposal (ADR 0078)" --> H{"human review<br/>(diff)"}
+    W1["agent / MCP / chat"] -- "memory_change request (ADR 0078)" --> H{"human review<br/>(diff)"}
     H -- "approve" --> M[("memories<br/>(run-store DB)")]
     M --> F["scope filter<br/>(deterministic)"]
     F --> K["full-text rank"]
@@ -39,7 +39,7 @@ flowchart LR
 1. **Memories live in the run-store database** (SQLite and PostgreSQL, ADR 0034), table `memories`: `id`,
    `project` (or global), `kind` (`decision`, `goal`, `convention`, `fact`, `gotcha`, extensible), `title`,
    `body` (text), `scopes` (see 2), `tags`, `status` (`active | superseded | expired`), `valid_until`,
-   `supersedes_id`, `version`, `content_hash`, `created_by`, `approved_by`, `proposal_id`, `source_run_id`,
+   `supersedes_id`, `version`, `content_hash`, `created_by`, `approved_by`, `request_id`, `source_run_id`,
    timestamps. The system never deletes entries, it only expires or supersedes them, so audit and replay keep
    working. An admin can **hard-delete** an entry (e.g. it holds personal data that must go); `run_memory_refs`
    then keep only id and content hash, and a replay reports the entry as deleted.
@@ -67,11 +67,11 @@ flowchart LR
    cannot add match logic, only combine the rules, so selection stays deterministic and testable. An expiry
    event sets the memory to `expired`.
 
-3. **Writing goes through proposals only** (ADR 0078, kind `memory`): agents, MCP sessions and the chat (on a
+3. **Writing goes through decision requests only** (ADR 0078, kind `memory_change`): agents, MCP sessions and the chat (on a
    human's request) propose; a human approves after seeing the diff. The review shows similar existing entries
    (same scope, full-text match), so a near-duplicate becomes an update instead of a second entry, and the
-   ADR 0078 limits keep agents from flooding the review. Which sources may propose, and whether a
-   human may write directly, is part of the ADR 0078 policy matrix, so RBAC can tighten it later. Proposals are
+   The ADR 0078 limits (decision 7) keep agents from flooding the review. Which sources may propose, and whether a
+   human may write directly, is part of the ADR 0078 policy (decision 7, server configuration), so RBAC can tighten it later. Proposals are
    secret-scanned; a memory never contains credentials.
 
 4. **Recall is hybrid, deterministic first:**
@@ -86,7 +86,7 @@ flowchart LR
       cache, no network call per query); a remote provider via a named connection can be added behind the same
       interface. Without the extra, recall uses full text only; a configured but missing extra fails loudly at
       start. A changed model re-embeds without touching the memories. With the Kubernetes runtime (ADR 0075) the
-      model is loaded only by the long-running server: memory vectors are computed when a proposal is applied,
+      model is loaded only by the long-running server: memory vectors are computed when a request is applied,
       and a run orchestrator job asks the server to embed its recall query instead of loading the model per
       job; if the server is unreachable, that recall falls back to full text and says so in the run log;
    4. reciprocal rank fusion, then a token budget.
@@ -106,7 +106,7 @@ flowchart LR
    (ADR 0061) and golden evals (ADR 0065) pin that set, so a replay sees the same memory, and "why did the agent
    build it this way" stays answerable.
 
-7. **Visibility:** every memory is readable by everyone with access to the project. The policy matrix (ADR 0078)
+7. **Visibility:** every memory is readable by everyone with access to the project. The ADR 0078 policy (decision 7)
    has a `read` entry per kind and source that RBAC fills later, so roles can restrict reading without a schema
    change.
 

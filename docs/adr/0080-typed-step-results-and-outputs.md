@@ -1,7 +1,7 @@
 # ADR 0080: Typed step results with declared outputs
 
 **Status:** Proposed (2026-12-04)
-**Relates to:** ADR 0034 (typed run model), ADR 0017 (`approval_when`), ADR 0035 (failure classes), ADR 0061/0065
+**Relates to:** ADR 0034 (typed run model), ADR 0017 (`approval_when`), ADR 0078 (decision requests), ADR 0035 (failure classes), ADR 0061/0065
 (replay, golden runs), ADR 0054 (sandbox). Issue #92 (typed poll result and run record in the engine).
 
 ## Context
@@ -70,8 +70,9 @@ flowchart LR
    (issue or PR text, agent output, a sandboxed step) produces untrusted outputs by default; a spec can mark a
    `shell` step's outputs trusted only if the step is not sandboxed. The engine keeps refusing untrusted values
    inside `cmd` (as for `issue_body` today); comparing them in `approval_when` (string equality against
-   spec-defined values) is allowed. **A sandboxed step's outputs can never decide a gate on that same run's
-   sandboxing or approval** — agent code must not choose whether it is gated.
+   spec-defined values) is allowed in one direction only: **an untrusted output may add a gate (a `step_run`
+   decision request, ADR 0078), never waive one**, and a sandboxed step's outputs never decide that same run's
+   sandboxing — agent code and prompt-injected text must not choose whether they are gated.
 
 6. **Persisted and visible.** Outputs are stored with the step in the run record (a column or child table in the
    SQL store, ADR 0034; the JSON store as is) and shown in the run view and trace. Replay (ADR 0061) compares
