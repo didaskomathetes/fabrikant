@@ -143,7 +143,7 @@ def test_json_store_refuses_clearly(monkeypatch):
         (Actor.human("x", "unknown"), False),
         (Actor.agent("run:r1"), False),
         (Actor.agent("mcp:session"), False),
-        (Actor("agent", "chat:ann", "admin"), False),  # an agent never responds, whatever role it claims
+        (Actor(model.ActorKind.AGENT, "chat:ann", "admin"), False),  # an agent never responds, whatever role it claims
     ],
 )
 def test_only_human_operators_may_respond(actor, may):

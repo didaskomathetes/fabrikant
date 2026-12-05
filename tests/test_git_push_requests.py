@@ -276,7 +276,7 @@ def test_run_waits_then_approval_pushes_one_commit_as_push_identity(host, projec
 
     assert decided.status is S.APPLIED, decided.result
     pushed = _git(origin, "rev-parse", "feat")
-    assert pushed in decided.result and minted == ["workflow_pusher"]
+    assert pushed in (decided.result or "") and minted == ["workflow_pusher"]
     assert _git(origin, "rev-list", "--count", f"main..{pushed}") == "1"  # ONE commit, intermediate ones not published
     assert _git(origin, "rev-parse", f"{pushed}^") == req.subject["base_sha"]
     assert _git(origin, "rev-parse", f"{pushed}^{{tree}}") == run_head_tree  # display == effect
@@ -350,7 +350,7 @@ def test_moved_remote_makes_the_request_stale(host, projects_dir):
 
     decided = service.respond(request_id, "approve", actor=OPERATOR, wake=_resume)
 
-    assert decided.status is S.STALE and "now exists" in decided.result
+    assert decided.status is S.STALE and "now exists" in (decided.result or "")
     assert minted == []
     push = next(s for s in get_run(rec["id"], "dp")["steps"] if s["name"] == "push")
     assert push["status"] == "fail" and "stale" in push["summary"]
@@ -378,7 +378,7 @@ def test_tree_mismatch_with_the_run_commit_fails(host, projects_dir):
 
     decided = service.respond(forged.id, "approve", actor=OPERATOR)
 
-    assert decided.status is S.FAILED and "differs" in decided.result
+    assert decided.status is S.FAILED and "differs" in (decided.result or "")
     assert minted == [] and _git(origin, "branch", "--list", "feat") == ""
 
 
