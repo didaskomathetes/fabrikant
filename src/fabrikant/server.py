@@ -28,6 +28,7 @@ from . import (
     config,
     connections,
     costs,
+    inbox,
     kpis,
     metrics,
     oidc,
@@ -46,7 +47,20 @@ from . import (
     webhook,
 )
 from . import llm as llm_registry
-from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
+from .chat import (
+    _cancel_chat,
+    _chat,
+    _chat_resume,
+    _finish_chat,
+    _register_chat,
+    recover_decisions,
+    requeue_approved_runs,
+    wake_waiting_run,
+)
+from .decisions import api as decision_api
+from .decisions import kinds as decision_kinds
+from .decisions import service as decision_service
+from .decisions.model import Actor, DecisionError
 from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
 from .execution import registry
 from .execution.registry import create_runtime
@@ -89,6 +103,8 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 PROPOSALS_PATH = "/api/spec-proposals"
+DECISIONS_PATH = "/api/decision-requests"
+APPROVALS_PATH = "/api/approvals"
 UI_ACTOR_PREFIX = "ui:"  # audit actor of decisions taken in the web UI: ``ui:<user>``
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
@@ -108,6 +124,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         pass
 
     _who: auth.Principal | None = None  # Aufrufer des aktuellen Requests (None = auth none/anonym)
+    _via_token = False  # the caller authenticated with FABRIKANT_TOKEN (a machine credential, ADR proposal 0078)
 
     def _json(self, obj, code=200, headers: dict[str, str] | None = None):
         body = json.dumps(obj, indent=1, ensure_ascii=False).encode()
@@ -256,6 +273,82 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 
         self._proposals_response(payload)
 
+    # ---- decision requests (ADR proposal 0078, decision 12) ----
+    @property
+    def _decision_actor(self) -> Actor:
+        """Who calls (ADR proposal 0078, decision 5; the gate already checked role and CSRF):
+
+        - ``FABRIKANT_TOKEN`` → a machine actor: creates, reads and withdraws its own requests, never responds. A
+          shared token proves no human presence (an agent or script that can read it would approve its own push).
+        - a session user (login) → a person with their role (ADR 0030).
+        - mode ``none`` without a token → the local operator, as for the run-gate endpoints. This is a local
+          single-user convenience, not a boundary against an agent with shell access on the same host (#341).
+
+        Runs, MCP and the chat copilot act in-process as agent actors and never reach this."""
+        if self._via_token:
+            return Actor.machine(f"api:{auth.TOKEN_USER}")
+        if self._who is not None:
+            return Actor.human(self._who.name, self._who.role)
+        return Actor.human(f"api:{self.client_address[0]}", auth.OPERATOR)
+
+    def _decision_response(self, produce: Callable[[], dict]) -> None:
+        try:
+            self._json(produce())
+        except DecisionError as e:
+            self._json({"error": str(e)}, e.status)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+
+    def _list_decisions(self) -> None:
+        """GET /api/decision-requests"""
+        self._decision_response(lambda: decision_api.list_payload(self._query_params()))
+
+    def _create_decision(self) -> None:
+        """POST /api/decision-requests"""
+        payload = self._read_json()
+        if payload is not None:
+            self._decision_response(lambda: decision_api.create_payload(payload, self._decision_actor))
+
+    def _get_decision(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>: the request with its rendered review."""
+        self._decision_response(lambda: decision_service.detail(request_id))
+
+    def _get_decision_file(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>/file?path=: a full file, base + patch, changed lines marked."""
+        path = self._query_param("path") or ""
+        self._decision_response(lambda: decision_service.file_view(request_id, path))
+
+    def _respond_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/respond"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(lambda: decision_api.respond_payload(request_id, payload, actor, wake_waiting_run))
+
+    def _withdraw_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/withdraw"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
+
+    def _get_approvals(self) -> None:
+        """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
+        params = self._query_params()
+        kind = params.get("kind") or None
+        if kind and kind not in {*inbox.InboxKind, *decision_kinds.kind_names()}:
+            self._json({"error": t("api.unknown_inbox_kind", kind=kind)}, 400)
+            return
+
+        def payload() -> dict:
+            if inbox.is_open_filter(params.get("status")):
+                items = inbox.open_items(params.get("project") or None, kind)
+                return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": None}
+            items, cursor = inbox.past_items(params)
+            return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": cursor}
+
+        self._decision_response(payload)
+
     def _get_proposal(self, proposal_id: str) -> None:
         """GET /api/spec-proposals/<id>: one proposal with its diff."""
         self._proposals_response(lambda: proposal_diff.compute_diff(spec_proposals.get_proposal(proposal_id)).to_dict())
@@ -304,6 +397,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         Sends 401/403 itself on rejection and then returns False.
         Mode ``none``: GET open, POST as before origin + optional token."""
         self._who = auth.token_principal(self.headers.get("Authorization", ""))
+        self._via_token = self._who is not None
         if path.startswith(INTAKE_PATH_PREFIXES):
             # Webhooks/Alerts use their own raw-body HMAC authentication (ADR 0027/0030),
             # not browser/session authentication.
@@ -1377,6 +1471,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
 _PROPOSAL = PROPOSALS_PATH + "/<id>"
+_DECISION = DECISIONS_PATH + "/<id>"
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
 
@@ -1498,6 +1593,16 @@ ROUTES: tuple[Route, ...] = (
     # Schedule, approvals, retry chains
     Route(
         "GET",
+        APPROVALS_PATH,
+        _H._get_approvals,
+        "Approvals inbox (ADR proposal 0078): open decision requests, run gates and spec proposals across projects, "
+        "longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`, `proposal:<id>`), each item has `kind`, "
+        "`project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, "
+        "newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result`",
+        query="project=&kind=&status=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
         "/api/schedule",
         _H._get_schedule,
         "Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; "
@@ -1574,6 +1679,49 @@ ROUTES: tuple[Route, ...] = (
         body='{"kind","secret"?,"clear_secret"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    # Decision requests (ADR proposal 0078)
+    Route(
+        "GET",
+        DECISIONS_PATH,
+        _H._list_decisions,
+        "Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; "
+        "`all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` "
+        "overrides); keyset-paged → `{items, next_cursor}`",
+        query="status=&kind=&project=&run_id=&order=&limit=&cursor=",
+    ),
+    Route(
+        "POST",
+        DECISIONS_PATH,
+        _H._create_decision,
+        "Create a decision request; the kind validates the subject (complete or refused) → `{id, status}`",
+        body='{"kind","subject","project"?,"context"?}',
+    ),
+    Route(
+        "GET", _DECISION, _H._get_decision, "One request with its rendered review and, while pending, `stale_reason`"
+    ),
+    Route(
+        "GET",
+        f"{_DECISION}/file",
+        _H._get_decision_file,
+        "`git_push`: the full file at `base_sha` with the patch applied and `changed_lines`, derived on demand",
+        query="path=",
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/respond",
+        _H._respond_decision,
+        "Answer a pending request: human operators only — a logged-in user, or the local operator without auth; "
+        "never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval "
+        "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run",
+        body='{"response","note"?}',
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/withdraw",
+        _H._withdraw_decision,
+        "Withdraw a pending request (its source or an operator); wakes the waiting run",
+        body='{"reason"?}',
+    ),
     # Spec proposals
     Route(
         "GET",
@@ -1687,6 +1835,8 @@ def serve(port: int | None = None, host: str | None = None):
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
+    for request_id in recover_decisions():  # settle interrupted effects first: they wake their runs themselves
+        print(t("server.decision_recovered", id=request_id))
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():

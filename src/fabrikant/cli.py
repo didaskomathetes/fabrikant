@@ -24,6 +24,10 @@ from . import (
     trigger_health,
 )
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
+from .decisions import api as decision_api
+from .decisions import service as decision_service
+from .decisions.model import Actor, DecisionError, DecisionRequest
+from .decisions.runlink import waiting_on
 from .engine import reject_run, run_loop
 from .failures import parse_kind
 from .golden import (
@@ -552,6 +556,68 @@ def _resume_sync(project: str, run_id: str, approve: bool) -> str:
         claim.release()
 
 
+def _wake_sync(req: DecisionRequest) -> None:
+    """CLI waker (ADR proposal 0078, decision 6): resume the run that waits on the decided request, in this process
+    (daemon threads would die with it), like ``fabrikant approve``."""
+    project = req.project
+    run = get_run(req.run_id, project) if req.run_id and project else None
+    if not project or not run or waiting_on(run) != req.id:
+        return
+    claim = claim_run(project, run["loop"], run.get("vars"), exclude_run_id=run["id"])
+    if claim is None:
+        print(t("cli.run_limit_resume", project=project, loop=run["loop"]))
+        return
+    try:
+        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"], held_scope=claim.scope)
+        _print_steps(rec)
+        print(f"■ {rec['status'].upper()} — {run['loop']}")
+    finally:
+        claim.release()
+
+
+def _print_request(detail: dict) -> None:
+    """``requests show``: the request, its decision and the review — for git_push the whole patch."""
+    for key in ("id", "kind", "project", "status", "source", "run_id", "requested_at", "decided_by", "note", "result"):
+        if detail.get(key):
+            print(f"{key}: {detail[key]}")
+    print(detail.get("summary", ""))
+    if detail.get("stale_reason"):
+        print(t("cli.request_stale", reason=detail["stale_reason"]))
+    review = detail.get("review") or {}
+    if review.get("message"):
+        print("\n" + review["message"] + "\n")
+    for f in review.get("files") or []:
+        mark = t("cli.request_protected") if f.get("protected") else ""
+        print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
+        print(f["patch"])
+
+
+def cmd_requests(args):
+    """Decision requests (ADR proposal 0078): list / show / approve / reject, as the local human operator."""
+    actor = Actor.human(_cli_actor(), auth.OPERATOR)
+    try:
+        if args.action == "list":
+            params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
+            for item in decision_api.list_payload(params)["items"]:
+                where = item["project"] or "-"
+                print(
+                    f"{item['id']}  {item['status']}  {item['kind']}  {where}  {item['requested_at']}  {item['summary']}"
+                )
+            return
+        if not args.id:
+            print(t("cli.request_id_required"))
+            sys.exit(2)
+        if args.action == "show":
+            _print_request(decision_service.detail(args.id))
+            return
+        response = "approve" if args.action == "approve" else "reject"
+        req = decision_service.respond(args.id, response, args.note, actor=actor, wake=_wake_sync)
+        print(t("cli.request_decided", id=req.id, status=req.status, result=req.result or ""))
+    except (DecisionError, ValueError) as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+
+
 def cmd_approve(args):
     run = get_run(args.run_id, args.project)
     if not run:
@@ -847,6 +913,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", nargs="?", default="")
     p.add_argument("--yes", action="store_true", help=t("cli.help.proposals_yes"))
     p.set_defaults(func=cmd_proposals)
+
+    p = sub.add_parser("requests", help=t("cli.help.requests"))
+    p.add_argument("action", choices=["list", "show", "approve", "reject"])
+    p.add_argument("id", nargs="?", default="")
+    p.add_argument("--note", default=None, help=t("cli.help.requests_note"))
+    p.add_argument("--status", default=None, help=t("cli.help.requests_status"))
+    p.add_argument("--project", default=None)
+    p.add_argument("--kind", default=None)
+    p.set_defaults(func=cmd_requests)
 
     p = sub.add_parser("approve", help=t("cli.help.approve"))
     p.add_argument("run_id")

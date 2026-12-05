@@ -51,7 +51,7 @@ from __future__ import annotations
 import subprocess
 import uuid
 
-from .. import hosting, sandbox
+from .. import hosting, pushpolicy, sandbox
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..excerpt import cap_output, failure_reason
@@ -95,7 +95,8 @@ def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, s
     step_vals = {str(k): _substitute(str(v), ctx) for k, v in env_step.items()}
     if sandboxed:
         return container_env(identity_env, step_vals)
-    return {**process_env(), **hosting.subprocess_env(), **(identity_env or {}), **step_vals}
+    policy = pushpolicy.subprocess_env()  # `python -m fabrikant.push` enforces it (ADR proposal 0078)
+    return {**process_env(), **hosting.subprocess_env(), **policy, **(identity_env or {}), **step_vals}
 
 
 def _execute(cmd: str, workdir: str, env: dict[str, str], timeout: int, sandboxed: bool, helpers: list[str]):

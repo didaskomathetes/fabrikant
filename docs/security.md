@@ -9,6 +9,10 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 - The API is hardened against cross-origin: writing requests (`POST`, `PUT`, `DELETE`) are accepted only from the
   own origin (no `Access-Control-Allow-Origin: *`), so that an arbitrary web page in the operator's browser can't
   fire shell steps (drive-by RCE). Optional: `FABRIKANT_TOKEN` enforces a bearer token for all writing endpoints
+- Decision requests are answered only by a human: a logged-in operator in the UI or the local operator with the
+  CLI. The API token `FABRIKANT_TOKEN` is a machine credential and never responds. With `FABRIKANT_AUTH=none` every
+  local caller counts as the operator — a single-user convenience, not a boundary against an agent with shell
+  access on the host (issue #341)
 - Pushing to `main`/`master` is hard-refused (the spec's `protected:` list is legacy and informational only)
 - Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
 - Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`

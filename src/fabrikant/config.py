@@ -637,6 +637,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
+        "FABRIKANT_PROTECTED_PATHS",
+        _H,
+        "The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: "
+        "`python -m fabrikant.push` enforces them (ADR proposal 0078)",
+        internal=True,
+    ),
+    EnvVar(
         "FABRIKANT_NO_ENV_FILE",
         _G,
         "Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests",

@@ -228,60 +228,63 @@ def test_project_view_shows_approval_count_badge(page):
     assert "2" in badge.inner_text()
 
 
-def test_approval_badge_expands_list_without_selecting_project(page):
-    """Badge-Klick klappt die Freigabe-Liste auf (neueste zuerst) — ohne das
-    Projekt auszuwählen (stopPropagation)."""
+def test_approval_badge_opens_inbox_filtered_by_project(page):
+    """Badge-Klick öffnet den Freigaben-Eingang, gefiltert aufs Projekt — ohne das
+    Projekt auszuwählen (innerstes data-act gewinnt)."""
     assert page.evaluate("state.selected") is None
     page.click("#projects .apprbadge")
+    page.wait_for_selector("#inbox:not(.hidden) .inboxrow")
     assert page.evaluate("state.selected") is None, "Badge-Klick darf das Projekt nicht auswählen"
-    page.wait_for_selector("#projects .applist .apprline")
-    lines = page.locator("#projects .applist .apprline")
-    assert lines.count() == 2
-    # Neueste zuerst: der 2026-01-02-Run vor dem 2026-01-01-Run.
-    assert RUN_ID_APPROVAL in lines.nth(0).get_attribute("data-run")
-    assert RUN_ID_APPROVAL_OLD in lines.nth(1).get_attribute("data-run")
-    # Zweiter Klick klappt die Liste wieder ein.
-    page.click("#projects .apprbadge")
-    page.wait_for_function("document.querySelector('#projects .applist') === null")
+    assert page.evaluate("location.hash") == "#/requests?project=uitest"
+    assert page.is_hidden("#projects") and page.is_hidden("#detail")
+    assert page.eval_on_selector("#inbox-project", "el => el.value") == "uitest"
+    rows = page.locator("#inbox .inboxrow")
+    assert rows.count() == 2
+    # Älteste zuerst (Standard-Sortierung): der 2026-01-01-Run vor dem 2026-01-02-Run.
+    assert rows.nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL_OLD}"
+    assert rows.nth(1).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
+    # Zurück zur Projektansicht über die Kopfleiste.
+    page.click("#navprojects")
+    page.wait_for_selector("#projects:not(.hidden) .project")
+    assert page.is_hidden("#inbox")
 
 
-def test_approval_list_item_opens_run_modal_with_reason(page):
-    """Klick auf einen Listeneintrag öffnet das Run-Log-Modal mit dem
-    Approval-Kontext (was/warum) wie üblich — inkl. Freigabe-Buttons."""
-    page.click("#projects .apprbadge")
-    page.wait_for_selector("#projects .applist .apprline")
-    page.click("#projects .applist .apprline")
+def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
+    """Klick auf einen Eintrag öffnet die Detailseite mit dem Approval-Kontext (was/warum)
+    und den Freigabe-Buttons; „Run-Log öffnen“ öffnet das Run-Modal wie bisher."""
+    page.click("#inboxlink")
+    page.click(f"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']")
+    page.wait_for_selector("#inbox .inboxdetail .runapproval")
+    assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
+    assert "PR öffnen" in page.inner_text("#inbox .runapproval")
+    assert page.locator("#inbox [data-act=inbox-approve]").count() == 1
+    assert page.locator("#inbox [data-act=inbox-reject]").count() == 1
+    page.click("#inbox [data-act=inbox-run]")
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
     assert page.locator("#runactions button:has-text('freigeben')").count() == 1
-    assert page.locator("#runactions button:has-text('ablehnen')").count() == 1
-    # Approval-Kontext (was) ist gerendert.
-    page.wait_for_selector("#runlog .runapproval")
-    assert "PR öffnen" in page.eval_on_selector("#runlog .runapproval", "el => el.textContent")
 
 
-def test_approval_list_survives_rerender(page):
-    """Die aufgeklappte Freigabe-Liste überlebt Re-Renders (Auto-Refresh)."""
-    page.click("#projects .apprbadge")
-    page.wait_for_selector("#projects .applist .apprline")
+def test_inbox_list_survives_refresh(page):
+    """Die Inbox-Liste überlebt Auto-Refreshes; die Filterleiste bleibt dabei stehen."""
+    page.click("#inboxlink")
+    page.wait_for_selector("#inbox .inboxrow")
+    page.select_option("#inbox-sort", "newest")
     for _ in range(3):
-        page.evaluate("renderProjects()")
-        page.wait_for_timeout(50)
-    assert page.locator("#projects .applist .apprline").count() == 2
+        page.evaluate("refresh()")
+        page.wait_for_timeout(100)
+    assert page.locator("#inbox .inboxrow").count() == 2
+    assert page.eval_on_selector("#inbox-sort", "el => el.value") == "newest"
+    assert page.locator("#inbox .inboxrow").nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
 
 
-def test_approval_list_tolerates_non_string_started(page):
-    """Ein Record mit nicht-string `started` (vom Backend toleriert) bricht die
-    Freigabe-Liste nicht ab."""
+def test_inbox_row_tolerates_non_string_requested_at(page):
+    """Ein Eintrag mit nicht-string `requested_at` bricht die Inbox-Liste nicht ab."""
     html = page.evaluate(
-        """() => {
-            state.openApprovals = "p";
-            return approvalList({name: "p", pending_approvals: [
-                {id: "r1", loop: "develop", started: 42, approval: {what: "x"}},
-            ]});
-        }"""
+        """() => inboxRowHtml({kind: "run_gate", id: "run:r1", project: "p", loop: "develop", requested_at: 42,
+                               step: "", reason: "", summary: "x", requested_by: ""})"""
     )
-    assert 'class="apprline"' in html
+    assert 'class="inboxrow"' in html
 
 
 def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):

@@ -6,8 +6,9 @@ acceptance criteria), verify checks, approvals (+ permissions), run variables (k
 from :mod:`fabrikant.runmodel`, child tables hang off the run via foreign key (``ON DELETE
 CASCADE``).
 
-The only opaque column: ``run_events.data`` — the foreign payload of a session-log event (e.g.
-tool calls of the agent backends) as redacted JSON text, never interpreted by the store.
+Opaque columns: ``run_events.data`` — the foreign payload of a session-log event (e.g. tool calls of the agent
+backends) as redacted JSON text, never interpreted by the store — and ``decision_requests.subject``/``context``:
+their shape is owned by the request's kind module (ADR proposal 0078, decision 2), which validates them.
 
 This module is the target definition for ``alembic`` (``target_metadata``). Every change needs
 a new revision under ``fabrikant/migrations/versions``; a test compares ``upgrade head`` with
@@ -32,7 +33,15 @@ from sqlalchemy import (
     Text,
 )
 
-from .runmodel import AcceptanceStatus, ApprovalReason, ApprovalStatus, FailureKind, RunStatus, StepStatus
+from .runmodel import (
+    AcceptanceStatus,
+    ApprovalReason,
+    ApprovalStatus,
+    DecisionStatus,
+    FailureKind,
+    RunStatus,
+    StepStatus,
+)
 
 # Naming convention: stable constraint names (Alembic migrations, error messages in tests).
 NAMING_CONVENTION = {
@@ -239,6 +248,8 @@ approvals = Table(
     Column("pr", Text),
     Column("pr_title", Text),
     Column("tier", Integer),
+    # The decision request the run waits on (ADR proposal 0078, decision 6); the request holds subject and decision.
+    Column("decision_request", Text),
     CheckConstraint(in_enum("status", ApprovalStatus), name="status"),
     CheckConstraint(_nullable_in_enum("reason", ApprovalReason), name="reason"),
 )
@@ -332,3 +343,35 @@ connections = Table(
     Column("updated_at", Text, nullable=False, server_default=""),
     CheckConstraint("kind IN ('llm', 'agent')", name="kind_known"),
 )
+
+# Decision requests (ADR proposal 0078): every question to a human. ``subject`` (immutable after creation) and
+# ``context`` are JSON text whose shape the kind module owns; times are ISO-8601 UTC with a fixed width, so that
+# text order is time order (list order and keyset paging).
+decision_requests = Table(
+    "decision_requests",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("kind", Text, nullable=False),
+    Column("project", Text),
+    Column("source", Text, nullable=False),
+    Column("run_id", Text),
+    Column("subject", Text, nullable=False),
+    Column("context", Text, nullable=False, server_default="{}"),
+    Column("status", Text, nullable=False),
+    Column("response", Text),
+    Column("note", Text),
+    Column("result", Text),
+    Column("requested_by", Text, nullable=False),
+    Column("decided_by", Text),
+    Column("requested_at", Text, nullable=False),
+    Column("decided_at", Text),
+    Column("applied_at", Text),
+    Column("blocks", Boolean, nullable=False, server_default="0"),
+    Column("effect_started_at", Text),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint(in_enum("status", DecisionStatus), name="status"),
+)
+Index("ix_decision_requests_status_order", decision_requests.c.status, decision_requests.c.requested_at)
+Index("ix_decision_requests_order", decision_requests.c.requested_at, decision_requests.c.id)
+Index("ix_decision_requests_run", decision_requests.c.run_id)

@@ -180,6 +180,7 @@ _APPROVAL_FIELDS: Mapping[str, str] = {
     "pr": _TEXT,
     "pr_title": _TEXT,
     "tier": _INT,
+    "decision_request": _TEXT,
 }
 
 _TYPE_CHECKS: Mapping[str, Callable[[Any], bool]] = {

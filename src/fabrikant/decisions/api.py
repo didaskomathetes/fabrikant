@@ -1,0 +1,102 @@
+"""The decision-request API as plain functions (ADR proposal 0078, decision 12): HTTP, MCP and CLI call these.
+
+Each function takes already-parsed input and the acting :class:`~fabrikant.decisions.model.Actor` and returns a
+JSON-able payload; errors are :class:`~fabrikant.decisions.model.DecisionError` (with their HTTP status) or
+:class:`ValueError` for malformed query parameters. The HTTP layer only parses, authenticates and maps.
+
+List filter ``status``: comma-separated statuses; ``open`` = ``pending`` (the default), ``all`` = every status.
+Pending requests list oldest first (longest waiting on top), decided ones newest first; ``order`` overrides.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from ..i18n import t
+from ..runmodel import DecisionStatus
+from . import service
+from .model import Actor, DecisionRequest, RequestInvalid
+from .store import DEFAULT_PAGE, Query
+
+STATUS_OPEN = "open"
+STATUS_ALL = "all"
+ORDERS = ("oldest", "newest")
+
+
+def parse_statuses(raw: str | None) -> tuple[DecisionStatus, ...]:
+    """``status`` query value → statuses (empty tuple = all)."""
+    values = [v.strip().lower() for v in (raw or STATUS_OPEN).split(",") if v.strip()] or [STATUS_OPEN]
+    if STATUS_ALL in values:
+        return ()
+    out: list[DecisionStatus] = []
+    for v in values:
+        try:
+            out.append(DecisionStatus.PENDING if v == STATUS_OPEN else DecisionStatus(v))
+        except ValueError:
+            raise ValueError(
+                t("decisions.bad_status", status=v, known=", ".join([STATUS_OPEN, *DecisionStatus, STATUS_ALL]))
+            ) from None
+    return tuple(dict.fromkeys(out))
+
+
+def parse_query(params: Mapping[str, str]) -> Query:
+    """List query from request parameters (``status``, ``kind``, ``project``, ``run_id``, ``order``, ``limit``,
+    ``cursor``)."""
+    statuses = parse_statuses(params.get("status"))
+    order = (params.get("order") or "").strip().lower()
+    if order and order not in ORDERS:
+        raise ValueError(t("decisions.bad_order", order=order, known=", ".join(ORDERS)))
+    newest = order == "newest" if order else statuses != (DecisionStatus.PENDING,)
+    raw_limit = (params.get("limit") or "").strip()
+    try:
+        limit = int(raw_limit) if raw_limit else DEFAULT_PAGE
+    except ValueError:
+        raise ValueError(t("decisions.bad_limit", limit=raw_limit)) from None
+    return Query(
+        statuses=statuses,
+        kind=params.get("kind") or None,
+        project=params.get("project") or None,
+        run_id=params.get("run_id") or None,
+        newest_first=newest,
+        limit=limit,
+        cursor=params.get("cursor") or None,
+    )
+
+
+def list_item(req: DecisionRequest) -> dict[str, Any]:
+    """Compact list form: no subject, with the one-line summary (decision 12)."""
+    return {**req.to_dict(subject=False), "summary": service.summary(req), "stale": req.status is DecisionStatus.STALE}
+
+
+def list_payload(params: Mapping[str, str]) -> dict[str, Any]:
+    page = service.list_requests(parse_query(params))
+    return {"items": [list_item(r) for r in page.items], "next_cursor": page.next_cursor}
+
+
+def create_payload(body: Mapping[str, Any], actor: Actor, *, source: str | None = None) -> dict[str, Any]:
+    kind, subject = body.get("kind"), body.get("subject")
+    if not isinstance(kind, str) or not isinstance(subject, Mapping):
+        raise RequestInvalid(t("decisions.create_needs_kind_subject"))
+    project, context = body.get("project"), body.get("context")
+    if project is not None and not isinstance(project, str):
+        raise RequestInvalid(t("decisions.create_needs_kind_subject"))
+    if context is not None and not isinstance(context, Mapping):
+        raise RequestInvalid(t("decisions.context_invalid"))
+    req = service.create(kind, subject, actor=actor, source=source, project=project or None, context=context)
+    return {"id": req.id, "status": str(req.status)}
+
+
+def respond_payload(
+    request_id: str, body: Mapping[str, Any], actor: Actor, wake: service.Waker | None = None
+) -> dict[str, Any]:
+    req = service.respond(request_id, body.get("response"), body.get("note"), actor=actor, wake=wake)
+    return {"ok": True, "request": list_item(req)}
+
+
+def withdraw_payload(
+    request_id: str, body: Mapping[str, Any], actor: Actor, wake: service.Waker | None = None
+) -> dict[str, Any]:
+    reason = body.get("reason")
+    req = service.withdraw(request_id, actor=actor, wake=wake, reason=reason if isinstance(reason, str) else "")
+    return {"ok": True, "request": list_item(req)}

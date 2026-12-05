@@ -3,7 +3,7 @@
 Run, step, approval, usage and review result are immutable dataclasses with
 enums for all status values — independent of persistence. Allowed status transitions
 live in exactly one table per state machine (``RUN_TRANSITIONS``, ``STEP_TRANSITIONS``,
-``APPROVAL_TRANSITIONS``); :func:`check_transition` enforces them and raises
+``APPROVAL_TRANSITIONS``, ``DECISION_TRANSITIONS``); :func:`check_transition` enforces them and raises
 :class:`InvalidTransition`.
 """
 
@@ -63,6 +63,21 @@ class ApprovalReason(StrEnum):
     ESCALATION = "escalation"
 
 
+class DecisionStatus(StrEnum):
+    """State of a decision request (ADR proposal 0078, decision 1).
+
+    ``APPROVED`` and ``APPLIED`` are separate: an approved effect can still fail. ``STALE``: the subject no longer
+    applies; ``WITHDRAWN``: its source cancelled it."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    APPLIED = "applied"
+    FAILED = "failed"
+    STALE = "stale"
+    WITHDRAWN = "withdrawn"
+
+
 class FailureKind(StrEnum):
     """Class of a failed step/run (ADR 0035); determines the reaction, not the source."""
 
@@ -111,6 +126,18 @@ APPROVAL_TRANSITIONS: Mapping[ApprovalStatus, frozenset[ApprovalStatus]] = {
     _A.QUEUED: frozenset({_A.APPROVED, _A.REJECTED, _A.PENDING}),
     _A.APPROVED: frozenset(),
     _A.REJECTED: frozenset(),
+}
+
+_D = DecisionStatus
+# Allowed decision-request transitions. ``APPROVED → STALE``: the subject moved between approval and effect.
+DECISION_TRANSITIONS: Mapping[DecisionStatus, frozenset[DecisionStatus]] = {
+    _D.PENDING: frozenset({_D.APPROVED, _D.REJECTED, _D.STALE, _D.WITHDRAWN}),
+    _D.APPROVED: frozenset({_D.APPLIED, _D.FAILED, _D.STALE}),
+    _D.REJECTED: frozenset(),
+    _D.APPLIED: frozenset(),
+    _D.FAILED: frozenset(),
+    _D.STALE: frozenset(),
+    _D.WITHDRAWN: frozenset(),
 }
 
 TERMINAL_RUN_STATUSES = frozenset(s for s, targets in RUN_TRANSITIONS.items() if not targets)

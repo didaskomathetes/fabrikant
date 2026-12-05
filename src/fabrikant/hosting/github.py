@@ -32,8 +32,10 @@ from .base import (
     Issue,
     Provider,
     PullRequest,
+    PushCredential,
     RepoRef,
     Review,
+    SignedPush,
 )
 from .registry import register_provider
 
@@ -157,8 +159,21 @@ def _review_from(raw: dict) -> Review:
     )
 
 
-class GitHubProvider(Provider):
-    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers."""
+# What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+
+
+def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
+    """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
+    return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
+
+
+class GitHubProvider(Provider, SignedPush):
+    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
+
+    :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
+    minted per push, narrowed to the repository and :data:`PUSH_PERMISSIONS`; the commit is rebuilt through the
+    Git Data API, so GitHub signs it."""
 
     sends_dependency_summary = True
 
@@ -384,6 +399,28 @@ class GitHubProvider(Provider):
             self._api("PATCH", path, {"sha": sha, "force": False})
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp  # stdlib-only module, imported where used
+        from ..secrets import register_secret
+
+        try:
+            app = ghapp.AppIdentity.from_env(identity)
+        except LookupError as e:
+            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+        ref = self.parse_repo(repo)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        register_secret(token)  # masked in every log line from here on
+        return PushCredential(identity=identity, repo=ref.slug, token=token)
+
+    def push_commit(self, root, repo, branch, commit, *, base, create, credential):
+        from ..apicommit import ApiPusher  # apicommit imports the hosting package
+
+        if credential.repo != self.parse_repo(repo).slug:
+            raise HostingConfigError(f"credential for {credential.repo} used for {repo}")
+        pusher = ApiPusher(root, credential.repo, credential.token)
+        return pusher.push_commit(branch, commit, base=base, create=create).sha
 
 
 def _github_factory(repo: str | None, spec: dict, role: str) -> Provider:

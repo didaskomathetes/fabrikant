@@ -72,6 +72,28 @@
       "items": { "type": "string" },
       "description": "Branch names the loops must not touch (legacy, informational — the engine does not enforce it)."
     },
+    "protected_paths": {
+      "type": "array",
+      "description": "Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`.",
+      "items": {
+        "type": "object",
+        "required": ["paths", "action"],
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Globs relative to the repository root (`.github/workflows/`, `deploy/**`, `*.lock`)."
+          },
+          "action": { "type": "string", "enum": ["block", "decide"], "description": "`block` refuses, `decide` asks a human." }
+        }
+      }
+    },
+    "push_identity": {
+      "type": "string",
+      "description": "Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078)."
+    },
     "notify": {
       "type": "object",
       "description": "Alert channels for run events (run_failed, run_exhausted, run_passed).",

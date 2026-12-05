@@ -26,7 +26,11 @@ values are redacted.
 | `get_run_log` | always | Run log as plain text, bounded to the last `lines` lines (default 2000). |
 | `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval). |
 | `list_approvals` | always | Open approval requests: runs in status `needs_approval`, newest first. |
+| `list_decision_requests` | always | Decision requests (default: the open ones) without their subject, with a one-line summary each. |
+| `get_decision_request` | always | One decision request with its rendered review, the decision and its note (a human's note is data). |
 | `start_run` | unless `--read-only` | Start a loop run (mirrors `POST /api/runs`); queued if at the parallel limit. |
+| `create_decision_request` | unless `--read-only` | Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id. |
+| `withdraw_decision_request` | unless `--read-only` | Withdraw a pending request this MCP session created. |
 | `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). |
 | `reject_run` | with `--allow-approvals` | Reject a `needs_approval` run: ends the loop here (atomic, audited as actor 'mcp'). |
 | `propose_spec_change` | with `--allow-spec-write` | Propose a spec change for human approval; nothing is written until a human applies it. |
@@ -53,6 +57,11 @@ Anything returned to the agent (`get_run`, `list_runs`, `get_run_log`, `list_app
 secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, URLs with embedded credentials)
 are redacted in strings. This is best-effort pattern matching, not a guarantee.
 
-The web UI shows pending proposals too (ADR 0066): a badge on the project row opens a diff modal (loops
-added/changed/removed, red/green line diff, secrets masked, stale warning) where an operator can apply or
-reject (`GET /api/spec-proposals[/<id>]`, `POST /api/spec-proposals/<id>/apply|reject`; audited as `ui:<user>`).
+**Decision requests** (ADR proposal 0078): an MCP client is an agent. It can list and read requests, create one
+(`create_decision_request`, validated by its kind) and withdraw one it created; it can never respond. A human
+decides on the request's page in the approvals inbox or with `fabrikant requests approve|reject`.
+
+The web UI shows pending proposals too (ADR 0066), in the approvals inbox (header **Approvals**; a badge on the
+project row opens it filtered by the project). Its detail page shows the diff (loops added/changed/removed, red/green
+line diff, secrets masked, stale warning) where an operator can apply or reject (`GET /api/spec-proposals[/<id>]`,
+`POST /api/spec-proposals/<id>/apply|reject`; audited as `ui:<user>`).

@@ -13,8 +13,12 @@ from . import auth, config, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
+from .decisions import service as decisions
+from .decisions.model import Actor, DecisionError, DecisionRequest, DecisionsUnsupported, valid_request_id
+from .decisions.runlink import request_link, waiting_on
 from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
+from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import _validate_spec, load_projects, load_spec, spec_path
@@ -206,6 +210,7 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     run.setdefault("approved_by", None)
     run.setdefault("rejected_by", None)
     detail = _approval_detail(run.get("approval") or {})
+    request_id = waiting_on(run)
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
         # and retry-chain booking.
@@ -213,7 +218,13 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
             run = reject_run(project, run, actor, lambda msg: _append_run_log(project, run_id, msg))
         except PreconditionError as e:
             return t("chat.cannot_reject", run_id=run["id"], error=e), False
+        if request_id:
+            _withdraw_for_run(request_id, run_id)
         return t("chat.rejected", run_id=run["id"], detail=detail), False
+    if request_id:
+        # The run waits on a decision request (ADR proposal 0078): only the request's response wakes it, given on
+        # the request's page (or `fabrikant requests approve`), where what is decided is shown.
+        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
     with _resume_guard:
         already = run_id in _resume_workers
     if already:
@@ -240,15 +251,60 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     return t("chat.approval_resuming", run_id=run["id"], step=run.get("waiting_step", "?"), detail=detail), True
 
 
+def _arg(parts: list[str]) -> str:
+    """The first argument of a chat command ("" without one)."""
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _withdraw_for_run(request_id: str, run_id: str) -> None:
+    """The run that asked was rejected: its pending request is withdrawn (best effort, it may be decided)."""
+    with contextlib.suppress(DecisionError):
+        decisions.withdraw(request_id, actor=Actor.agent(f"run:{run_id}"), reason=t("chat.run_rejected_reason"))
+
+
+def wake_waiting_run(req: DecisionRequest) -> None:
+    """Waker of the server (ADR proposal 0078, decision 6): resume the run that waits on the decided ``req``.
+
+    No-op when no run waits on it any more (rejected meanwhile, or never paused)."""
+    if not req.run_id or not req.project or req.is_open:
+        return
+    run = get_run(req.run_id, req.project)
+    if run and waiting_on(run) == req.id:
+        _start_resume_worker(req.project, run)
+
+
+def _decided_request(request_id: str) -> bool:
+    """Whether the request has its final outcome (an ``approved`` one is still being applied or reconciled)."""
+    try:
+        req = decisions.get(request_id)
+    except DecisionError:
+        return False
+    return not req.is_open and req.status is not DecisionStatus.APPROVED
+
+
+def recover_decisions() -> list[str]:
+    """Reconcile decision requests whose effect a crash interrupted (server start, before
+    :func:`requeue_approved_runs`), waking each waiting run once. Returns the request ids."""
+    try:
+        return [req.id for req in decisions.recover(wake=wake_waiting_run)]
+    except DecisionsUnsupported:
+        return []
+
+
 def requeue_approved_runs() -> list[str]:
     """Starts resume workers for approved runs that are still waiting (server start).
 
     Without this, an approval that was still waiting for a run slot at restart
-    would be lost (the run would hang in needs_approval). Returns the run ids."""
+    would be lost (the run would hang in needs_approval). The same holds for a run whose decision request reached
+    its outcome just before a restart; a request still ``approved`` is left to :func:`recover_decisions`, which
+    settles it first (resuming into it would report a failure while the push may have happened). Returns the run
+    ids."""
     started = []
     for run in list_runs(limit=None):
         queued = run.get("status") == "needs_approval" and run.get("approval_queued")
-        if queued and _start_resume_worker(run["project"], run):
+        request_id = waiting_on(run)
+        decided = bool(request_id) and _decided_request(request_id)
+        if (queued or decided) and _start_resume_worker(run["project"], run):
             started.append(run["id"])
     return started
 
@@ -403,6 +459,9 @@ def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal
         if not f:
             return t("chat.log_not_found", run_id=rid)
         return "```\n" + "\n".join(f.read_text(encoding="utf-8").splitlines()[-40:]) + "\n```"
+    if low.startswith(("approve ", "freigeben ", "reject ", "ablehnen ")) and valid_request_id(rid := _arg(parts)):
+        # A decision request is never decided by a chat message (ADR proposal 0078, decision 5): link it.
+        return t("chat.request_needs_page", id=rid, link=request_link(rid))
     if low.startswith(("approve ", "freigeben ")):
         rid = parts[1] if len(parts) > 1 else ""
         run_rec = get_run(rid, None)

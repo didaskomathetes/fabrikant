@@ -42,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, gitops, netretry
+from . import config, gitops, netretry, pushpolicy
 from .failures import GitError, classify_exception, exit_code
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
@@ -216,6 +216,22 @@ class ApiPusher:
         self._sync_local(branch, result.sha)
         return result
 
+    def push_commit(self, branch: str, commit: str, *, base: str, create: bool) -> PushResult:
+        """Recreate the single local ``commit`` (parent ``base``) as a signed commit and move ``branch`` to it.
+
+        For an approved decision request (ADR proposal 0078): fast-forward only, never forced. ``create``: the
+        branch must not exist on GitHub yet; otherwise its head there must still be ``base``. The local branch is
+        not touched (the caller aligns it)."""
+        remote = self.remote_head(branch)
+        if (remote is not None) if create else (remote != base):
+            msg = t("apicommit.branch_moved", branch=branch, base=base[:12], remote=(remote or "-")[:12])
+            raise GitError(msg, msg)
+        result = PushResult(branch=branch, sha=commit)
+        result.sha = result.replaced[commit] = self._recreate(commit, result)
+        result.commits = 1
+        self._set_ref(branch, result.sha, exists=not create, force=False)
+        return result
+
     def _recreate(self, commit: str, result: PushResult) -> str:
         parents = self.git("rev-list", "--parents", "-n", "1", commit).split()[1:]
         if not parents:
@@ -299,7 +315,9 @@ def push_branch(
 ) -> str:
     """Push `branch` — via `git push origin` or (project `commit_via: api`) via the API. Returns a summary.
 
-    Protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are refused.
+    The shared push helper: protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are
+    refused, and the project's protected-path policy is checked first (:func:`fabrikant.pushpolicy.enforce`, ADR
+    proposal 0078): a `block` path raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed).
     `commit_via: api` is GitHub-specific (GitHub signs the API commits); on other
     hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
 
@@ -307,6 +325,7 @@ def push_branch(
     if branch == "HEAD" or branch in (protected or config.PROTECTED_DEFAULT):
         msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
         raise GitError(msg, msg)
+    pushpolicy.enforce(root, branch)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
         gitops._git_push(root, branch, force=force)
         return f"push {branch}"
