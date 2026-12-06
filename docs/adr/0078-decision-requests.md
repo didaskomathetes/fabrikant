@@ -1,7 +1,8 @@
 # ADR 0078: Decision requests — one mechanism for everything a human decides
 
-**Status:** Proposed (2026-12-04, revised 2026-12-05: from "typed change proposals" to decision requests; revised
-2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
+requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
+start variables are as trusted as whoever starts runs)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079

@@ -1,6 +1,6 @@
 # ADR 0079: Project memory — approved facts and decisions that runs recall
 
-**Status:** Proposed (2026-12-04)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04)
 **Relates to:** ADR 0078 (decision requests), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
 ADR 0064 (MCP server), ADR 0028 (agent state)
 

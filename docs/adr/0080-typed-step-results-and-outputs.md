@@ -1,6 +1,6 @@
 # ADR 0080: Typed step results with declared outputs
 
-**Status:** Proposed (2026-12-04)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04)
 **Relates to:** ADR 0034 (typed run model), ADR 0017 (`approval_when`), ADR 0078 (decision requests), ADR 0035 (failure classes), ADR 0061/0065
 (replay, golden runs), ADR 0054 (sandbox). Issue #92 (typed poll result and run record in the engine).
 
