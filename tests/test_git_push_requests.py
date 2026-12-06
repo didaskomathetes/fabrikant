@@ -8,15 +8,20 @@ respond. The code host is :class:`test_apicommit.FakeGitHub` on a bare repositor
 
 from __future__ import annotations
 
+import os
+import socket
 import subprocess
+import threading
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from test_apicommit import FakeGitHub
 
-from fabrikant import apicommit, gitops, pushpolicy, specs
-from fabrikant.decisions import git_push, service, store
+from fabrikant import apicommit, config, gitops, pushpolicy, specs
+from fabrikant.decisions import git_push, owner, service, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
+from fabrikant.decisions.owner import EffectOwner
 from fabrikant.engine import run_loop
 from fabrikant.hosting import GitHubProvider, PushCredential, RepoRef
 from fabrikant.relay.workspace import Workspace, branch_name
@@ -675,13 +680,17 @@ def test_a_non_blocking_request_does_not_wake_its_run(host, projects_dir):
 # ── crash between approval and outcome: startup reconciliation ───────────────
 
 
-def _approve_only(request_id: str):
+# The owner a crash leaves behind: this host and PID, an earlier process run (as after a container restart).
+CRASHED = str(EffectOwner(socket.gethostname(), os.getpid(), "crashed-boot"))
+
+
+def _approve_only(request_id: str, owner: str = CRASHED):
     """The request as a crash leaves it: approved, effect started, no outcome recorded."""
     ds = store.decision_store()
     ds.transition(
         request_id, S.APPROVED, expect=[S.PENDING], response="approve", decided_by="ann", decided_at=store.utc_now()
     )
-    return ds.mark_effect_started(request_id)
+    return ds.mark_effect_started(request_id, owner)
 
 
 def _counting_resume(woken: list[str]):
@@ -752,27 +761,196 @@ def test_crash_then_moved_remote_fails_with_the_reason(host, projects_dir):
     assert get_run(rec["id"], "dp")["status"] == "fail"
 
 
+class FakeClock:
+    """Injected clock and sleep of :func:`service.recover`: sleeping advances the clock."""
+
+    def __init__(self):
+        self.now = config.utcnow()
+        self.slept: list[float] = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
 @pytest.mark.usefixtures("runs_dir")
-def test_an_unreachable_host_at_recovery_leaves_the_outcome_to_a_human(host, projects_dir, monkeypatch):
+def test_an_unreachable_host_is_retried_with_backoff_until_the_deadline(host, projects_dir, monkeypatch):
     repo, _origin, _fake, minted = host
     _spec(projects_dir, repo)
     rec = run_loop("dp", "s")
     request_id = rec["approval"]["decision_request"]
     _approve_only(request_id)
-    calls: list[int] = []
+    calls: list[str] = []
 
     def unreachable(self, req):
-        calls.append(1)
+        calls.append(service.get(req.id).status)
         raise OSError("host unreachable")
 
     monkeypatch.setattr(git_push.GitPush, "find_applied", unreachable)
-    monkeypatch.setattr(service, "RECOVER_BACKOFF_S", 0)
+    clock = FakeClock()
+    woken: list[str] = []
+
+    service.recover(wake=lambda r: woken.append(r.id), clock=clock, sleep=clock.sleep)
+
+    req = service.get(request_id)
+    assert req.status is S.FAILED and "outcome unknown" in (req.result or "") and "unreachable" in (req.result or "")
+    assert set(calls[:-1]) == {S.APPROVED} and len(calls) > 3  # approved while retried, not failed at once
+    assert clock.slept[:3] == [5.0, 10.0, 20.0] and max(clock.slept) == service.RECOVER_RETRY_MAX_S
+    assert sum(clock.slept) >= service.RECOVER_DEADLINE_S
+    assert minted == [] and woken == [request_id]
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_an_outage_at_boot_ends_applied_once_the_host_is_back(host, projects_dir, monkeypatch):
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    real = git_push.GitPush.find_applied
+    outage = [OSError("host unreachable")] * 4
+
+    def flaky(self, req):
+        if outage:
+            raise outage.pop()
+        return real(self, req)
+
+    monkeypatch.setattr(git_push.GitPush, "find_applied", flaky)
+    clock = FakeClock()
+    woken: list[str] = []
+
+    service.recover(wake=_counting_resume(woken), clock=clock, sleep=clock.sleep)
+
+    req = service.get(request_id)
+    assert req.status is S.APPLIED and _git(origin, "rev-parse", "feat") in (req.result or "")
+    assert clock.slept == [5.0, 10.0, 20.0, 40.0] and minted == ["workflow_pusher"]
+    assert woken == [request_id] and get_run(rec["id"], "dp")["status"] == "pass"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_found_effect_is_recorded_without_applying_again(host, projects_dir, monkeypatch):
+    repo, origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    monkeypatch.setattr(git_push.GitPush, "find_applied", lambda self, req: "pushed abc (found after restart)")
+    monkeypatch.setattr(git_push.GitPush, "apply", lambda self, req: pytest.fail("applied again"))
+    monkeypatch.setattr(GitHubProvider, "push_commit", lambda *a, **k: pytest.fail("pushed again"))
 
     service.recover(wake=lambda r: None)
 
     req = service.get(request_id)
-    assert req.status is S.FAILED and "outcome unknown" in (req.result or "") and "unreachable" in (req.result or "")
-    assert len(calls) == service.RECOVER_ATTEMPTS and minted == []
+    assert req.status is S.APPLIED and req.result == "pushed abc (found after restart)"
+    assert _git(origin, "branch", "--list", "feat") == ""
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_an_effect_another_live_process_runs_is_left_to_it(host, projects_dir, monkeypatch):
+    repo, _origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id, owner=str(EffectOwner("other-node", 4242, "boot")))  # another host: only the lease
+    monkeypatch.setattr(git_push.GitPush, "find_applied", lambda self, req: pytest.fail("reconciled a live effect"))
+    clock = FakeClock()
+
+    def settle_meanwhile(seconds: float) -> None:  # the owner records its outcome while recovery waits
+        clock.sleep(seconds)
+        store.decision_store().transition(request_id, S.APPLIED, expect=[S.APPROVED], result="pushed by the owner")
+
+    woken: list[str] = []
+    assert service.recover(wake=lambda r: woken.append(r.id), clock=clock, sleep=settle_meanwhile) == []
+    assert clock.slept and clock.slept[0] > owner.EFFECT_LEASE_S - 5  # waited for the lease, no backoff spin
+    assert service.get(request_id).result == "pushed by the owner" and woken == [] and minted == []
+
+
+def test_effect_lease_and_owner():
+    started = store.utc_now()
+    now = owner.parse_time(started)
+    here = socket.gethostname()
+    assert owner.effect_live(started, str(EffectOwner.current()), now)  # this process: running
+    assert owner.effect_live(started, "other-node:1:b", now)  # another host: the lease
+    assert owner.effect_live(started, None, now)  # unknown owner: the lease
+    assert not owner.effect_live(started, f"{here}:{os.getpid()}:old-boot", now)  # this PID after a restart
+    assert not owner.effect_live(started, "other-node:1:b", now + timedelta(seconds=owner.EFFECT_LEASE_S))
+    assert not owner.effect_live(None, None, now)
+    assert EffectOwner.parse("bad") is None and EffectOwner.parse(str(EffectOwner.current())) == EffectOwner.current()
+
+
+# ── a wrong terminal `failed`: the effect happened although applying raised ──
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_push_whose_answer_was_lost_ends_applied(host, projects_dir, monkeypatch):
+    repo, origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    real = GitHubProvider.push_commit
+
+    def lost_answer(self, *a, **k):
+        real(self, *a, **k)  # GitHub accepted the push ...
+        raise OSError("connection reset by peer")  # ... and the answer never arrived
+
+    monkeypatch.setattr(GitHubProvider, "push_commit", lost_answer)
+
+    decided = service.respond(rec["approval"]["decision_request"], "approve", actor=OPERATOR, wake=_resume)
+
+    pushed = _git(origin, "rev-parse", "feat")
+    assert decided.status is S.APPLIED and pushed in (decided.result or ""), decided.result
+    assert get_run(rec["id"], "dp")["status"] == "pass"
+
+
+@pytest.mark.usefixtures("runs_dir")
+@pytest.mark.parametrize("lease_s", [0.0, owner.EFFECT_LEASE_S])
+def test_a_recovery_racing_a_live_approval_ends_applied_and_wakes_once(host, projects_dir, monkeypatch, lease_s):
+    """A CLI approval during server start: with the lease, recovery leaves the effect to the CLI; without it
+    (lease run out), both push, one fast-forward fails — and that one finds the other's commit."""
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    monkeypatch.setattr(owner, "EFFECT_LEASE_S", lease_s)
+    real = GitHubProvider.push_commit
+    in_flight, release = threading.Event(), threading.Event()
+
+    def paused_once(self, *a, **k):
+        if threading.current_thread().name == "cli":
+            in_flight.set()
+            assert release.wait(30)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(GitHubProvider, "push_commit", paused_once)
+    woken: list[str] = []
+    outcome = {}
+    cli = threading.Thread(
+        name="cli",
+        target=lambda: outcome.update(
+            req=service.respond(request_id, "approve", actor=OPERATOR, wake=lambda r: woken.append(r.id))
+        ),
+    )
+    cli.start()
+    assert in_flight.wait(30)
+    clock = FakeClock()
+
+    def sleep(seconds: float) -> None:
+        release.set()
+        cli.join(30)
+        clock.sleep(seconds)
+
+    service.recover(wake=lambda r: woken.append(r.id), clock=clock, sleep=sleep)
+    release.set()
+    cli.join(30)
+
+    final = service.get(request_id)
+    assert final.status is S.APPLIED and _git(origin, "rev-parse", "feat") in (final.result or "")
+    assert outcome["req"].status is S.APPLIED
+    assert woken == [request_id]  # exactly once, by whoever recorded the outcome
+    assert _git(origin, "rev-list", "--count", "main..feat") == "1"
+    assert minted == (["workflow_pusher"] * (2 if lease_s == 0 else 1))
 
 
 # ── the push identity only where the policy asks: block paths, protected branches, renames ──

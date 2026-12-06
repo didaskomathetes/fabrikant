@@ -45,10 +45,11 @@ _COLUMNS = (
     "applied_at",
     "blocks",
     "effect_started_at",
+    "effect_owner",
 )
 # Fields a transition may set besides the status (never subject, kind or source).
 _DECISION_FIELDS = frozenset(
-    {"response", "note", "result", "decided_by", "decided_at", "applied_at", "effect_started_at"}
+    {"response", "note", "result", "decided_by", "decided_at", "applied_at", "effect_started_at", "effect_owner"}
 )
 
 
@@ -191,16 +192,27 @@ class DecisionStore:
             row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
         return _decode(row)
 
-    def mark_effect_started(self, request_id: str) -> DecisionRequest:
-        """Record durably that the effect of an ``approved`` request starts now (before any external side effect);
-        :class:`RequestConflict` if the request is no longer ``approved``."""
+    def mark_effect_started(
+        self, request_id: str, owner: str = "", *, seen: DecisionRequest | None = None
+    ) -> DecisionRequest:
+        """Record durably that ``owner`` starts the effect of an ``approved`` request now (before any external side
+        effect); :class:`RequestConflict` if the request is no longer ``approved`` or — with ``seen`` — another
+        process claimed the effect since ``seen`` was read (compare-and-set on start time and owner)."""
         with self._sql.write_tx() as conn:
             row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
             if row is None:
                 raise RequestNotFound(t("decisions.not_found", id=request_id))
-            if row["status"] != str(DecisionStatus.APPROVED):
+            claimed = seen is not None and (row["effect_started_at"], row["effect_owner"]) != (
+                seen.effect_started_at,
+                seen.effect_owner,
+            )
+            if row["status"] != str(DecisionStatus.APPROVED) or claimed:
                 raise RequestConflict(t("decisions.conflict", id=request_id, status=row["status"]))
-            conn.execute(update(table).where(table.c.id == request_id).values(effect_started_at=utc_now()))
+            conn.execute(
+                update(table)
+                .where(table.c.id == request_id)
+                .values(effect_started_at=utc_now(), effect_owner=owner or None)
+            )
             row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
         return _decode(row)
 

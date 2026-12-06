@@ -147,6 +147,9 @@ class DecisionRequest:
     blocks: bool = False
     #: Set durably right before an approved request's effect runs (crash recovery tells "never started" apart).
     effect_started_at: str | None = None
+    #: The process that runs the effect (``host:pid:boot``, :mod:`fabrikant.decisions.owner`); internal, not in
+    #: :meth:`to_dict`.
+    effect_owner: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subject", _frozen(self.subject))
