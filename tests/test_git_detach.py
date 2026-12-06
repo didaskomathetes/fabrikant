@@ -115,6 +115,7 @@ def test_detach_validates(tmp_path):
         ({"detach": True}, "detach.*branch"),
         ({"branch": "b", "detach": True, "push": True}, "detach.*(commit|push)"),
         ({"branch": "b", "detach": True, "commit": {"message": "m"}}, "detach.*(commit|push)"),
+        ({"branch": "b", "detach": True, "track": False}, "detach.*track: false"),
     ],
 )
 @pytest.mark.parametrize("make_spec", [_spec, _nested_spec], ids=["step", "verify-check"])

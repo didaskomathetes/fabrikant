@@ -100,6 +100,7 @@ MESSAGES: dict[str, str] = {
     "scheduler.pr_updated_at_missing": "[fabrikant] {provider} setzt PullRequest.updated_at nicht: nur neue Commits zählen als Änderung, keine Kommentare, Labels oder Bearbeitungen; das Entfernen eines ausgeschlossenen Labels startet einen bereits gelaufenen PR also nicht neu (`reconcile: true` läuft ohnehin einmal je PR). Im Provider setzen",
     "specs.git_detach_needs_branch": "{where}: detach braucht einen branch",
     "specs.git_detach_no_commit_push": "{where}: detach checkt nur lesend aus — kein commit oder push",
+    "specs.git_detach_needs_track": "{where}: detach checkt den Commit des Branches auf origin aus — nicht mit track: false (track weglassen, oder detach weglassen für einen lokalen Branch)",
     "specs.loop_trigger_forks_only": "Loop {lname} Trigger {i}: forks nur für on_pr, true oder false (ist {forks!r})",
     "templates.project_name_invalid": "Projektname muss [A-Za-z0-9_-]+ sein (ist: {name})",
     "templates.file_exists_use_force": "{path} existiert bereits — zum Überschreiben --force nutzen",

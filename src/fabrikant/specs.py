@@ -620,6 +620,8 @@ def _validate_step_git(st: dict, where: str, spec: dict) -> list[str]:
     errs = [] if st.get("branch") else [_t("specs.git_detach_needs_branch", where=where)]
     if st.get("commit") or st.get("push"):
         errs.append(_t("specs.git_detach_no_commit_push", where=where))
+    if st.get("track") is False:  # detach reads the branch on origin; track: false means "not from origin"
+        errs.append(_t("specs.git_detach_needs_track", where=where))
     return errs
 
 

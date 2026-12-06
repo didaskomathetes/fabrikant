@@ -100,6 +100,7 @@ MESSAGES: dict[str, str] = {
     "scheduler.pr_updated_at_missing": "[fabrikant] {provider} does not set PullRequest.updated_at: only new commits count as a change, not comments, labels or edits, so removing an excluded label does not restart a PR that already ran (`reconcile: true` runs once per PR anyway). Set it in the provider",
     "specs.git_detach_needs_branch": "{where}: detach needs a branch",
     "specs.git_detach_no_commit_push": "{where}: detach checks out read-only — no commit or push",
+    "specs.git_detach_needs_track": "{where}: detach checks out the branch's commit on origin — not with track: false (drop track, or drop detach for a local branch)",
     "specs.loop_trigger_forks_only": "loop {lname} trigger {i}: forks only for on_pr, true or false (is {forks!r})",
     "templates.project_name_invalid": "project name must match [A-Za-z0-9_-]+ (got: {name})",
     "templates.file_exists_use_force": "{path} already exists — use --force to overwrite",
