@@ -569,3 +569,43 @@ def test_waiting_request_round_trips_and_migration_0009_keeps_permissions(sql, t
         assert "decision_requests" not in inspect(conn).get_table_names()
         assert conn.exec_driver_sql("SELECT count(*) FROM approval_permissions").scalar() == 1
     engine.dispose()
+
+
+def _seed_request(conn, request_id: str, run_id: str | None, status: str, branch: str, kind: str = "git_push"):
+    conn.execute(
+        text(
+            "INSERT INTO decision_requests (id, kind, project, source, run_id, subject, status, requested_by,"
+            " requested_at) VALUES (:id, :kind, 'p', 'agent', :run, :subject, :status, 'agent', '2026-12-06')"
+        ),
+        {"id": request_id, "kind": kind, "run": run_id, "subject": json.dumps({"branch": branch}), "status": status},
+    )
+
+
+def test_migration_0011_binds_runs_waiting_on_a_git_push_request(tmp_path):
+    """L1: a run that waits across the upgrade on a git_push request (pending, or approved with an interrupted
+    effect) is bound to the request's branch, so the request still applies; ambiguous or closed requests bind
+    nothing."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    migrate(engine, "0010")
+    with engine.begin() as conn:
+        for run_id in ("waits", "approved", "two", "closed", "other_kind", "none"):
+            _seed_run(conn, run_id, status="needs_approval")
+        _seed_request(conn, "dr1", "waits", "pending", "fab/7")
+        _seed_request(conn, "dr2", "approved", "approved", "fab/8")
+        _seed_request(conn, "dr3", "two", "pending", "fab/a")
+        _seed_request(conn, "dr4", "two", "pending", "fab/b")
+        _seed_request(conn, "dr5", "closed", "applied", "fab/9")
+        _seed_request(conn, "dr6", "other_kind", "pending", "fab/10", kind="spec_change")
+        _seed_request(conn, "dr7", None, "pending", "fab/11")
+    migrate(engine)
+    with engine.connect() as conn:
+        bound = dict(conn.exec_driver_sql("SELECT id, push_branch FROM runs").all())
+    assert bound == {
+        "waits": "fab/7",
+        "approved": "fab/8",
+        "two": None,
+        "closed": None,
+        "other_kind": None,
+        "none": None,
+    }
+    engine.dispose()
