@@ -40,6 +40,7 @@ def _no_agent_env(monkeypatch):
         _llm(driver="nope"),
         _llm(endpoint=""),
         _llm(driver="claude", model=""),
+        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model fehlt
     ],
 )
 def test_validate_rejects(conn):
@@ -50,6 +51,8 @@ def test_validate_rejects(conn):
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
     _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
+    # built-in opencode-Provider: kein Endpoint nötig, nur model
+    _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
 
 
 def test_from_payload_rejects_unknown_kind():

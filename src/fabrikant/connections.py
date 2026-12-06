@@ -36,6 +36,7 @@ SECRET_KEY_FILE = "secret.key"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
 DRIVER_HTTP = "http"  # LLM: OpenAI-compatible endpoint (counterpart to the CLI drivers)
+DRIVER_OPENCODE = "opencode"  # LLM: opencode's built-in provider (free models; no endpoint, agent-backend only)
 AGENT_STEP_TYPES = frozenset({"agent", "review", "pr_review"})
 
 
@@ -89,6 +90,9 @@ class Connection:
         elif self.driver in llm_cli.CLIS:
             if not self.model:
                 raise InvalidConnection(_t("connections.model_missing"))
+        elif self.driver == DRIVER_OPENCODE:
+            if not self.model:
+                raise InvalidConnection(_t("connections.opencode_builtin_needs_model"))
         elif self.driver == DRIVER_HTTP:
             if not (self.endpoint and self.model):
                 raise InvalidConnection(_t("connections.http_providers_need_endpoint_and"))

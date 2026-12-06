@@ -95,9 +95,10 @@ class OpenCodeConfig:
 
     provider: str
     model: str
-    base_url: str
+    base_url: str = ""
     api_key: str = field(default="", repr=False)
     permissions: dict[str, dict[str, str]] = field(default_factory=dict)
+    builtin: bool = False  # opencode's built-in provider (free models): no custom provider block
 
     @classmethod
     def from_connection(cls, model_ref: str, permissions: list | None = None) -> OpenCodeConfig:
@@ -109,6 +110,15 @@ class OpenCodeConfig:
             raise connections.InvalidConnection(
                 f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>. "
                 f"{_t('connections.llm_connection_not_visible')}"
+            )
+        if conn.driver == connections.DRIVER_OPENCODE:
+            # Built-in opencode provider (free models): opencode routes internally with
+            # `apiKey: "public"` — no custom provider block, no endpoint, no egress host check.
+            return cls(
+                provider=connections.DRIVER_OPENCODE,
+                model=model or conn.model,
+                permissions=permission_rules(permissions),
+                builtin=True,
             )
         if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
             raise connections.InvalidConnection(
@@ -136,6 +146,17 @@ class OpenCodeConfig:
 
     def content(self) -> str:
         """JSON for `OPENCODE_CONFIG_CONTENT`."""
+        if self.builtin:
+            # Built-in opencode provider: no custom provider block — opencode routes the
+            # `opencode/<model>` reference internally (free models use `apiKey: "public"`).
+            return json.dumps(
+                {
+                    "model": self.model_ref,
+                    "permission": self.permissions,
+                    "autoupdate": False,
+                    "share": "disabled",
+                }
+            )
         options = {"baseURL": self.base_url} | ({"apiKey": self.api_key} if self.api_key else {})
         provider = {
             "npm": OPENAI_COMPATIBLE_PACKAGE,
