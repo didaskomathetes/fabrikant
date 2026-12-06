@@ -1215,7 +1215,8 @@ def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
     system-lane work).
 
     The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
-    instead of submitting to a drained pool."""
+    instead of submitting to a drained pool. The dropped triggers leave the queue snapshot too: their key would
+    otherwise keep the same trigger from being queued again in this process."""
     global _launcher, _run_pool
     with _launcher_guard:
         launcher, _launcher = _launcher, None
@@ -1225,6 +1226,8 @@ def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
         pool.shutdown()  # workers stop after the queued work (the launcher no longer sees this pool)
     if launcher is not None and not launcher.shutdown(timeout):
         print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
+    with _queued_guard:  # queued, never started: dropped above (a started run removed its own key)
+        _queued_triggers.clear()
 
 
 def _system_lane(project: str, loop_name: str) -> bool:
