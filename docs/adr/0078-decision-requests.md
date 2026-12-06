@@ -56,8 +56,8 @@ flowchart LR
    note and the effect's result (e.g. the pushed SHA, 13).
    - **Status:** `pending → approved | rejected | answered → applied | failed`, plus `stale` (the subject no
      longer applies) and `withdrawn` (the source cancelled it). `approved` and `applied` are separate: an
-     approved push can still fail to apply, and an approved request whose reconciliation fails after a restart
-     ends as `failed` (13).
+     approved push can still fail to apply, and an approved request that cannot be re-applied after a restart, or
+     whose outcome stays unknown past the reconciliation deadline, ends as `failed` (13).
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
    - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
@@ -102,6 +102,10 @@ flowchart LR
      `base_hash`, for `memory_change` the new entry. Removing a secret, or leaving an existing one untouched, is
      never refused, so a hard-coded credential can be deleted through a request.
    - **Agent-written subjects stay data:** validated, rendered escaped, never interpreted.
+   - **A `git_push` touches only `decide` paths:** a request may change only paths matched by a `decide` rule
+     of the protected-path policy (8). A patch that touches a `block` path or a protected default branch is
+     refused when the request is validated, and again when it is applied. Rename and copy patches are refused;
+     the touched paths are derived from the tree the patch produces on `base_sha`, not from the patch headers.
    - **Context beyond the diff:** a change can be harmless in its hunks and harmful through what it does not
      show (a constant used differently elsewhere in the file, a caller that relies on the old behaviour). The
      review of a `git_push` can therefore expand every file to its full content — the file at `base_sha` with
@@ -150,8 +154,10 @@ flowchart LR
 
 6. **Waiting is one engine primitive.** A blocking request pauses its run (status `needs_approval`, the run
    references the request id); the response wakes it — no polling, no failure-and-retry loop. A run waits on
-   requests only, so the same primitive serves every blocking kind; a run is woken exactly once per response,
-   after the effect is `applied` or `failed` (13). Waiting on other events (a check run that completes) can
+   requests only, so the same primitive serves every blocking kind; a run is woken exactly once, when its request
+   reaches a final status: `rejected`, `applied`, `failed`, `stale` (the subject no longer applies, at the response
+   or when the effect runs) or `withdrawn` (the source cancelled it). A request that is still `approved` (its
+   effect running or being reconciled, 13) does not wake the run. Waiting on other events (a check run that completes) can
    reuse it later and is not decided here.
 
 7. **Policy is server configuration.** Which sources may create which kinds, limits per run or chat session
@@ -165,7 +171,9 @@ flowchart LR
 8. **Protected paths are a project policy, checked by the push service.** The project declares
    `protected_paths: [{paths: [<globs>], action: block | decide}]`. Every push fabrikant makes — from any step,
    the pr_review fixer, the relay — goes through one push service that checks it: `block` refuses, `decide`
-   turns the push into a `git_push` request. A path is protected if it or a parent directory matches; globs that
+   turns the push into a `git_push` request (stage 1: the relay and `python -m fabrikant.push` refuse a `decide`
+   push instead, see "Stages"). The request may touch only `decide` paths; `block` paths and protected default
+   branches are refused at validation and again at apply (3). A path is protected if it or a parent directory matches; globs that
    can never match a repository path fail validation. Exceptions need no hand-kept file: an approved `git_push`
    request is the exception. The guarantee has two strengths:
    - **Enforced by the code host** only for paths the step's credential cannot write at all (workflow files
@@ -210,14 +218,16 @@ flowchart LR
 
     ```
     POST /api/decision-requests          {kind, project?, subject, context?}  →  {id, status}
-    GET  /api/decision-requests          ?status=&kind=&project=              →  [{id, kind, project, source, run_id,
-                                                                                    requested_at, status, stale, summary}]
+    GET  /api/decision-requests          ?status=&kind=&project=&run_id=      →  {items: [{id, kind, project, source,
+                                         &order=&limit=&cursor=                       run_id, requested_at, status, stale,
+                                                                                      summary}], next_cursor}
     GET  /api/decision-requests/<id>                                          →  request + rendered review
     POST /api/decision-requests/<id>/respond   {response, note}               →  human principals only (5); note required to reject
     POST /api/decision-requests/<id>/withdraw                                 →  the source
     ```
 
-    In-process callers use the same store service; on Kubernetes the run orchestrator writes to the store
+    The list is keyset-paged: pending requests oldest first, decided ones newest first; `next_cursor` is `null`
+    on the last page. In-process callers use the same store service; on Kubernetes the run orchestrator writes to the store
     directly (ADR 0075). The chat copilot answers questions with read-only tools and creates `spec_change` or
     `memory_change` requests on a human's request; it never responds to one.
 
@@ -232,15 +242,22 @@ flowchart LR
       result hash. An external kind without them is a registration error, not a runtime fallback.
 
     An external effect writes a **durable effect-attempt record** before it starts. **Startup reconciliation**
-    asks the kind's reconciler, for every attempt without an outcome, whether the effect happened: "applied but
-    unrecorded" is completed (`applied`, result stored); "not applied" is applied under the same key, or becomes
-    `stale` if the subject no longer applies. Either way the waiting run is woken exactly once. Nothing is
-    re-applied blindly; a `git_push` is safe to repeat only because it is a fast-forward-only push against the
-    remote head it observed.
+    asks the kind's reconciler, for every request still `approved`, whether the effect happened:
+    - **Applied but unrecorded:** completed (`applied`, result stored).
+    - **Not applied:** applied again under the same key. If it can no longer be applied (the subject no longer
+      applies, the patch does not apply), the request ends as `failed` with the reason, for a human to check,
+      not as `stale`: after a restart nobody saw the effect fail, so a human decides what comes next. Before it
+      records `failed`, the reconciler is asked once more, because a concurrent effect may have landed meanwhile.
+    - **Reconciler error** (e.g. the host is unreachable): the outcome is unknown, and the request stays
+      `approved`. The server retries the reconciliation in the background with a growing backoff. Only after a
+      deadline (about 24 h) does it record `failed` with the reason "outcome unknown", for a human to check.
 
-    Only if reconciliation itself fails (e.g. the host stays unreachable after retries) does the request end as
-    `failed` with the reason, for a human to check. This is a defensive last resort, not the path for a kind
-    that lacks a reconciler.
+    The live effect path works the same way: when an effect raises, the reconciler is asked whether the effect
+    happened anyway before `failed` is recorded. A remote that moved before the effect makes the request `stale`.
+    In every case the waiting run is woken exactly once, when the request reaches its final status (6). Nothing
+    is re-applied blindly; a `git_push` is safe to repeat only because it is a fast-forward-only push against the
+    remote head it observed. `failed` is a defensive last resort, not the path for a kind that lacks a
+    reconciler.
 
 ## Mapping from today's mechanisms
 
@@ -264,7 +281,13 @@ flowchart LR
    - a `git_push` from a `pr_review` fix round is non-blocking (2); escalations, including `access`, stay on
      ADR 0059 until stage 2;
    - a waiting run receives the decision as flat `decision_*` run variables, aliases until ADR 0080's typed
-     `StepResult.decision` (#340).
+     `StepResult.decision` (#340);
+   - the server policy (7) is not implemented: there is no `self_approval` setting and no limit per source or
+     kind (#343);
+   - only pushes in the server process (`git` steps, the `pr_review` fixer) can become requests; the relay and
+     `python -m fabrikant.push` refuse a push that touches a `decide` path instead (8, #338);
+   - `SignedPush` (9) exists only for GitHub; on GitLab a `decide` rule fails validation (#344);
+   - the size cap of a `git_push` subject (3) is a constant, not configurable (#345).
 2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
    record of a run is replaced by a reference to its request (one migration of open approvals).
 3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
@@ -290,6 +313,10 @@ fails the run instead of continuing on a stale base (follow-up #339).
 - **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
 
 ## Not decided here
+
+- **Replay and `access_grant`:** how ADR 0061 replay treats ADR 0060 fetches and access profiles and the
+  `access_grant` requests of this ADR (proposed direction: reuse the recorded sources, never fetch or grant
+  during a replay) is follow-up #346.
 
 - **Spec snapshots** for replay: ADR 0075 stage 2 plans a per-run snapshot of the expanded spec and the files it
   references; `spec_change` uses the spec hash for its stale check and adopts that design when it lands.
