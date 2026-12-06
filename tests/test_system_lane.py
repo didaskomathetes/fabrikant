@@ -247,3 +247,22 @@ def test_system_lane_shell_steps_get_a_default_timeout():
     assert "timeout" not in lane_step_defaults({"worktree": False}, SHELL)  # default lane: shell's own default
     http = {"type": "http", "url": "https://example.invalid"}
     assert lane_step_defaults(loop, http) is http  # http already defaults to 30 s
+
+
+def test_shutdown_launcher_forgets_the_queued_triggers_it_dropped(monkeypatch):
+    """A trigger queued behind a busy pool is dropped at shutdown; its key must not keep it from being queued again
+    (several servers in one process, tests)."""
+    monkeypatch.setenv("FABRIKANT_WORKERS", "1")
+    monkeypatch.setattr(engine, "_launcher", None)
+    monkeypatch.setattr(engine, "_run_pool", None)
+    monkeypatch.setattr(engine, "_system_lane", lambda project, loop: False)
+    release, started, jobs = _blocking_jobs(1)
+    engine._get_launcher().submit(jobs[0])
+    assert started[0].wait(5)
+    engine._safe_run("p", "l", "cron")
+    assert [(q["project"], q["loop"]) for q in engine.queued_trigger_snapshot()] == [("p", "l")]
+
+    engine.shutdown_launcher(timeout=5)
+
+    release.set()
+    assert engine.queued_trigger_snapshot() == []
