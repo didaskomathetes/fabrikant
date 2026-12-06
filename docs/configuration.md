@@ -262,7 +262,10 @@ Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md
 4. The bundled examples in `projects/`
 
 **Paths:** `prompt_file` and `scripts/...` in shell commands are resolved relative to the spec file, then relative
-to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique).
+to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
+step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
+file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
+resolver leaves that spelling alone).
 
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other

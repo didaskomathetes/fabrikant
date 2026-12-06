@@ -23,7 +23,7 @@ vars:
   # Reasoning effort (opencode variant) for all builder steps; the model's default took too long (timeouts).
   builder_variant: medium
   # Lint/test gate of develop and refactor (single source). lint.sh: ruff + pyright + bandit (as in CI).
-  lint_cmd: bash scripts/lint.sh
+  lint_cmd: bash $PWD/scripts/lint.sh
   test_cmd: uv run pytest -m "not browser"
   # Cross-model reviewer (ADR 0001): ≠ builder. 2026-10-23: Copilot (gpt-5.6-luna) → 402
   # monthly quota; 2026-11-04: local Qwen via opencode (llama.cpp server, max_parallel: 1).
@@ -374,7 +374,7 @@ loops:
       # fix round (builder claude_code), which does not load AGENTS.md itself.
       review_context:
         - *agents_md
-        - {name: quality, cmd: "bash scripts/sonar-scan.sh --pr {pr_number} --post", trusted: true, timeout: 1800}
+        - {name: quality, cmd: "bash $PWD/scripts/sonar-scan.sh --pr {pr_number} --post", trusted: true, timeout: 1800}
     # Safeguard ADR numbers deterministically (ADR 0032): rename new ADRs whose number is
     # already taken on main (the new number also skips open PRs; their
     # collisions are caught by the merge-check gate), then verify. Before lint/test so the
@@ -384,7 +384,7 @@ loops:
         steps:
           - name: check-adr
             type: shell
-            cmd: uv run python scripts/check-adr-numbers.py fix && uv run python scripts/check-adr-numbers.py check
+            cmd: uv run python $PWD/scripts/check-adr-numbers.py fix && uv run python $PWD/scripts/check-adr-numbers.py check
             timeout: 300
 
   # ── 2b. Deps backfill (one-off, ADR 0031): backlog from before the dependency check was introduced ──
@@ -584,7 +584,7 @@ loops:
     steps:
       - name: scan
         type: shell
-        cmd: bash scripts/sonar-scan.sh
+        cmd: bash $PWD/scripts/sonar-scan.sh
         timeout: 900
         failure_kind: outcome  # quality gate/tests red (ADR 0035); the script reports server/setup errors via exit 75/78/127
       - name: report
@@ -609,7 +609,7 @@ loops:
         type: shell
         # Exit 1 WITH report = gate red → comment anyway (the gate step evaluates at the end);
         # exit 1 without report (tests red) and 75/78/127 abort here.
-        cmd: bash scripts/sonar-scan.sh || { rc=$?; [ "$rc" -eq 1 ] && [ -s .fabrikant/sonar/report.json ] || exit "$rc"; }
+        cmd: bash $PWD/scripts/sonar-scan.sh || { rc=$?; [ "$rc" -eq 1 ] && [ -s .fabrikant/sonar/report.json ] || exit "$rc"; }
         env:
           SONAR_PR_HEAD_REF: "{pr_head_ref}"  # untrusted → env (ADR 0008); checkout in the script
           SONAR_PR: "{pr_number}"
@@ -620,7 +620,7 @@ loops:
         failure_kind: outcome
       - name: post
         type: shell
-        cmd: bash scripts/gh-upsert-comment.sh "{repo}" {pr_number} "<!-- fabrikant-sonar -->" .fabrikant/sonar/comment.md
+        cmd: bash $PWD/scripts/gh-upsert-comment.sh "{repo}" {pr_number} "<!-- fabrikant-sonar -->" .fabrikant/sonar/comment.md
         timeout: 60
       - name: gate
         type: shell
