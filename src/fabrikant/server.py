@@ -53,8 +53,8 @@ from .chat import (
     _chat_resume,
     _finish_chat,
     _register_chat,
-    recover_decisions,
     requeue_approved_runs,
+    start_decision_recovery,
     wake_waiting_run,
 )
 from .decisions import api as decision_api
@@ -1835,8 +1835,7 @@ def serve(port: int | None = None, host: str | None = None):
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
-    for request_id in recover_decisions():  # settle interrupted effects first: they wake their runs themselves
-        print(t("server.decision_recovered", id=request_id))
+    start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():

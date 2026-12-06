@@ -221,10 +221,14 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
         if request_id:
             _withdraw_for_run(request_id, run_id)
         return t("chat.rejected", run_id=run["id"], detail=detail), False
-    if request_id:
+    if request_id and not _decided_request(request_id):
         # The run waits on a decision request (ADR proposal 0078): only the request's response wakes it, given on
         # the request's page (or `fabrikant requests approve`), where what is decided is shown.
         return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
+    if request_id:
+        # Decided, but the waker's resume worker was dropped (loop paused or disabled meanwhile, thread start
+        # failed): resume into the decision. No run approval is recorded — the request's response is the decision.
+        return _resume_decided(project, run, request_id)
     with _resume_guard:
         already = run_id in _resume_workers
     if already:
@@ -251,6 +255,16 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     return t("chat.approval_resuming", run_id=run["id"], step=run.get("waiting_step", "?"), detail=detail), True
 
 
+def _resume_decided(project: str, run: dict, request_id: str) -> tuple[str, bool]:
+    """Resume a run whose decision request is decided (its step reads the outcome); ``(reply, resumed)``."""
+    with _resume_guard:
+        if run["id"] in _resume_workers:
+            return t("chat.already_approved", run_id=run["id"], project=project), True
+    if not _start_resume_worker(project, run):
+        return t("chat.thread_start_failed", run_id=run["id"]), False
+    return t("chat.request_decided_resuming", run_id=run["id"], id=request_id), True
+
+
 def _arg(parts: list[str]) -> str:
     """The first argument of a chat command ("" without one)."""
     return parts[1] if len(parts) > 1 else ""
@@ -265,12 +279,14 @@ def _withdraw_for_run(request_id: str, run_id: str) -> None:
 def wake_waiting_run(req: DecisionRequest) -> None:
     """Waker of the server (ADR proposal 0078, decision 6): resume the run that waits on the decided ``req``.
 
-    No-op when no run waits on it any more (rejected meanwhile, or never paused)."""
+    No-op when no run waits on it any more (rejected meanwhile, or never paused). A worker that does not start
+    (one already runs, or the thread failed) is logged; the run stays ``needs_approval`` and approving it resumes it
+    (:func:`_chat_resume`)."""
     if not req.run_id or not req.project or req.is_open:
         return
     run = get_run(req.run_id, req.project)
-    if run and waiting_on(run) == req.id:
-        _start_resume_worker(req.project, run)
+    if run and waiting_on(run) == req.id and not _start_resume_worker(req.project, run):
+        print(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
 
 
 def _decided_request(request_id: str) -> bool:
@@ -283,12 +299,28 @@ def _decided_request(request_id: str) -> bool:
 
 
 def recover_decisions() -> list[str]:
-    """Reconcile decision requests whose effect a crash interrupted (server start, before
-    :func:`requeue_approved_runs`), waking each waiting run once. Returns the request ids."""
+    """Reconcile decision requests whose effect a crash interrupted, waking each waiting run once and logging each
+    settled request. Blocks until every request it found is settled (an unreachable host is retried, see
+    :func:`fabrikant.decisions.service.recover`). Returns the request ids."""
+
+    def settled(req: DecisionRequest) -> None:
+        print(t("server.decision_recovered", id=req.id))
+
     try:
-        return [req.id for req in decisions.recover(wake=wake_waiting_run)]
+        return [req.id for req in decisions.recover(wake=wake_waiting_run, on_settled=settled)]
     except DecisionsUnsupported:
         return []
+    except Exception as e:  # noqa: BLE001 — a background thread: report, the next start tries again
+        print(t("server.decision_recovery_failed", error=e))
+        return []
+
+
+def start_decision_recovery() -> threading.Thread:
+    """Run :func:`recover_decisions` in a background thread (server start): HTTP serves at once, while a request
+    whose host is unreachable stays ``approved`` and is retried."""
+    thread = threading.Thread(target=recover_decisions, daemon=True, name="fabrikant-decision-recovery")
+    thread.start()
+    return thread
 
 
 def requeue_approved_runs() -> list[str]:

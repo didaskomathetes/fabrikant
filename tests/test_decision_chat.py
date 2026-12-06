@@ -108,5 +108,55 @@ def test_restart_leaves_an_approved_request_to_reconciliation(waiting, monkeypat
     store.decision_store().transition(req.id, DecisionStatus.APPROVED, decided_by="ann", response="approve")
     assert chat.requeue_approved_runs() == []
     settled = req.evolve(status=DecisionStatus.APPLIED, blocks=True)
-    monkeypatch.setattr(chat.decisions, "recover", lambda wake: [chat.wake_waiting_run(settled) or settled])
+    monkeypatch.setattr(chat.decisions, "recover", lambda wake, **_: [chat.wake_waiting_run(settled) or settled])
     assert chat.recover_decisions() == [req.id] and started == [RUN_ID]
+
+
+@pytest.mark.parametrize("status", [DecisionStatus.APPLIED, DecisionStatus.REJECTED, DecisionStatus.FAILED])
+def test_approving_a_run_whose_request_is_decided_resumes_it(waiting, status):
+    """The waker's resume worker was dropped (loop paused meanwhile, thread start failed): approving the run
+    revives it instead of pointing at a request nobody can decide any more."""
+    req, started = waiting
+    if status is not DecisionStatus.REJECTED:
+        store.decision_store().transition(req.id, DecisionStatus.APPROVED, decided_by="ann", response="approve")
+    store.decision_store().transition(req.id, status, decided_by="ann", note="n")
+    reply, resumed = chat._chat_resume("p", RUN_ID, True, actor="ann")
+    assert resumed is True and started == [RUN_ID] and not reply.startswith("✖"), reply
+    assert mcp_server.approve_run("p", RUN_ID).ok is True
+
+
+def test_a_run_whose_request_is_still_being_applied_is_not_resumed(waiting):
+    req, started = waiting
+    store.decision_store().transition(req.id, DecisionStatus.APPROVED, decided_by="ann", response="approve")
+    reply, resumed = chat._chat_resume("p", RUN_ID, True, actor="ann")
+    assert resumed is False and started == [] and f"#/requests/{req.id}" in reply
+
+
+def test_a_waker_that_starts_no_worker_logs_and_leaves_the_run_resumable(waiting, monkeypatch, capsys):
+    req, _started = waiting
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: False)
+    decided = store.decision_store().transition(req.id, DecisionStatus.REJECTED, note="no", decided_by="ann")
+    chat.wake_waiting_run(decided)
+    assert RUN_ID in capsys.readouterr().out
+    started: list[str] = []
+    monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: started.append(run["id"]) or True)
+    assert chat._chat_resume("p", RUN_ID, True, actor="ann")[1] is True and started == [RUN_ID]
+
+
+def test_recovery_runs_in_the_background(monkeypatch):
+    """HTTP starts at once: recovery may wait on an unreachable host for a long time."""
+    import threading
+
+    gate, seen = threading.Event(), []
+
+    def slow_recover(wake, **kw):
+        gate.wait(10)
+        seen.append(1)
+        return []
+
+    monkeypatch.setattr(chat.decisions, "recover", slow_recover)
+    thread = chat.start_decision_recovery()
+    assert thread.is_alive() and seen == []
+    gate.set()
+    thread.join(10)
+    assert seen == [1]
