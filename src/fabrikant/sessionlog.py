@@ -8,13 +8,16 @@ Append-only event store: events, artifacts, checkpoints per run (session = run).
   (:class:`fabrikant.runstore_sql.SqlSessionLog`); status and times of the session
   are those of the run, ``set_status``/``finish_orphaned_run`` are dropped.
 
-Best effort: log errors fell no run (ADR 0002, invariant 5).
+Best effort: log errors never fail a run (ADR 0002, invariant 5). A failed SQL
+store write is logged as a warning and falls back to the local SQLite log so the
+record is not silently lost.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -33,6 +36,8 @@ if TYPE_CHECKING:
     from .runstore_sql import SqlSessionLog
 
 SCHEMA_VERSION = 1
+
+_log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -132,6 +137,14 @@ class SessionLog:
         self._seq = 0
 
     # -- interne helper
+    def _ensure_local_session(self) -> None:
+        """Create the local projection row so fallback writes satisfy the events FK."""
+        self._exec(
+            "INSERT OR IGNORE INTO sessions (session_id, project, loop, trigger, status, spec_hash, started_at) "
+            "VALUES (?, ?, ?, ?, 'running', ?, ?)",
+            (self.session_id, self.project, self.loop, self.trigger, self.spec_hash, _ts()),
+        )
+
     def _exec(self, sql: str, params: tuple = ()) -> None:
         try:
             c = connect()
@@ -151,15 +164,29 @@ class SessionLog:
 
     # -- public API
     def _sql(self, op: Callable[[SqlSessionLog], object]) -> bool:
-        """Execute ``op`` on the SQL session log if active (best effort); True = SQL store active."""
+        """Execute ``op`` on the SQL session log if active (best effort).
+
+        True means the SQL store is active and ``op`` succeeded. A failed write
+        is logged at warning level and returns False, so callers fall back to
+        the local SQLite log instead of silently dropping the record
+        (ADR 0002 invariant 5: a log error still never fails a run)."""
         try:
             log = _sql_log()
-        except Exception:
+        except Exception as e:
+            _log.warning(t("sessionlog.fabrikant_sessionlog_sql_write_failed", session_id=self.session_id, e=e))
+            self._ensure_local_session()
             return False
         if log is None:
             return False
-        with contextlib.suppress(Exception):  # best effort: no log error fells a run
+        try:
             op(log)
+        except Exception as e:
+            _log.warning(
+                t("sessionlog.fabrikant_sessionlog_sql_write_failed", session_id=self.session_id, e=e),
+                exc_info=True,
+            )
+            self._ensure_local_session()
+            return False
         return True
 
     def start(self) -> None:

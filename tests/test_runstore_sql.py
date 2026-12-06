@@ -4,6 +4,7 @@ strikte Record-Abbildung, Session-Log im Store, Backend-Auswahl.
 Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt in test_runstore.py."""
 
 import json
+import logging
 
 import pytest
 from alembic import command
@@ -376,10 +377,45 @@ def test_session_log_redacts_and_never_raises(sql, monkeypatch):
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
-    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → verschluckt
+    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → lokaler Fallback
     sessionlog.finish_orphaned_run("r1", "2026-01-01")  # entfällt im SQL-Store
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
+
+
+def test_session_log_sql_write_failure_warns_and_falls_back(sql, monkeypatch, caplog):
+    """A failed SQL write is diagnosable and the event lands in the local SQLite log instead of vanishing."""
+    sql.create("p", "r1", _rec())
+
+    def boom(*args, **kwargs):
+        raise RunStoreError("run_events insert failed")
+
+    monkeypatch.setattr(sql.session_log, "event", boom)
+    log = sessionlog.SessionLog("r1", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        log.event("message", text="kept")
+
+    assert "run_events insert failed" in caplog.text
+    with sql.engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM run_events")).scalar() == 0
+    rows = sessionlog.connect().execute("SELECT kind FROM events WHERE session_id='r1'").fetchall()
+    assert rows == [("message",)]
+
+
+def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, caplog):
+    """Even resolving the SQL log fails best-effort: warn and use SQLite instead of dropping the event."""
+
+    def boom():
+        raise RunStoreError("store unavailable")
+
+    monkeypatch.setattr(sessionlog, "_sql_log", boom)
+    log = sessionlog.SessionLog("offline", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        log.event("message", text="kept")
+
+    assert "store unavailable" in caplog.text
+    rows = sessionlog.connect().execute("SELECT kind FROM events WHERE session_id='offline'").fetchall()
+    assert rows == [("message",)]
 
 
 # ---------------------------------------------------------------- Engine Ende-zu-Ende auf dem SQL-Store

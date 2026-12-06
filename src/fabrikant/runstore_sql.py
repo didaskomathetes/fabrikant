@@ -56,6 +56,8 @@ from sqlalchemy import (
     tuple_,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
@@ -675,9 +677,13 @@ class SqlSessionLog:
             ).scalar_one()
         return int(seq)
 
-    def _insert(self, table: Table, **values: Any) -> None:
+    def _insert(self, table: Table, *, ignore_conflicts: bool = False, **values: Any) -> None:
         with self._store.write_tx() as conn:
-            conn.execute(insert(table).values(**values))
+            stmt = insert(table).values(**values)
+            if ignore_conflicts:
+                dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+                stmt = dialect_insert(table).values(**values).on_conflict_do_nothing()
+            conn.execute(stmt)
 
     def event(self, run_id: str, seq: int, ts: str, kind: str, step_name: str, step_type: str, status: str, data: str):
         """Append an event (``data``: opaque, redacted JSON text)."""
@@ -698,8 +704,16 @@ class SqlSessionLog:
         self._insert(run_artifacts, run_id=run_id, step_name=step_name, kind=kind, path=path, created_at=created_at)
 
     def checkpoint(self, run_id: str, step_idx: int, step_name: str, status: str, data: str) -> None:
-        """Append a checkpoint; a second one for the same step violates the primary key (append-only)."""
-        self._insert(run_checkpoints, run_id=run_id, step_idx=step_idx, step_name=step_name, status=status, data=data)
+        """Append a checkpoint; a second one for the same step is a no-op (append-only)."""
+        self._insert(
+            run_checkpoints,
+            ignore_conflicts=True,
+            run_id=run_id,
+            step_idx=step_idx,
+            step_name=step_name,
+            status=status,
+            data=data,
+        )
 
     def event_data(self, run_id: str, kind: str) -> list[str]:
         """``data`` of all events of ``kind`` of a run, in order."""

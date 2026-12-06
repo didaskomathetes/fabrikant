@@ -151,4 +151,5 @@ data: tokens + cost from the agent, no price table). Agent steps additionally la
 seen tool — with the call's arguments (capped), result size and start time — and one `step_finish` event per
 model call with its context tokens (the summed prompt tokens double-count the cache; the step summary shows the
 number of model calls next to the tokens). Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
-sessions win). Log errors never fail a run (best effort).
+sessions win). Log errors never fail a run (best effort). A failed write to the SQL session log is logged as a
+warning and the record falls back to the local SQLite log (`FABRIKANT_SESSIONLOG`) instead of being dropped.
