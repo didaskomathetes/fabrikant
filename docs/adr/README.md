@@ -62,7 +62,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0044](0044-acp-backend-observation.md) | ACP backend (OpenHands via SDK/ACP) — observe, do not adopt | Accepted (2026-11-13); references fixed 2026-11-26 |
 | [0045](0045-incident-roundtrip.md) | Incident roundtrip (Sentry/CloudWatch → triage → hotfix PR) | Accepted (2026-11-13); references fixed 2026-11-26 and 2026-12-02 |
 | [0046](0046-oidc-login.md) | OIDC login (generic client, optional extra `fabrikant[oidc]`) | Accepted (2026-11-13); references fixed 2026-12-02 |
-| [0047](0047-spec-sources-vars-templates.md) | Spec sources (`FABRIKANT_PROJECTS_PATH`, target repo), spec-relative paths, `vars`, loop templates | Accepted, addendum 2026-11-03 (worktrees outside the checkout) proposed; references fixed 2026-12-02 |
+| [0047](0047-spec-sources-vars-templates.md) | Spec sources (`FABRIKANT_PROJECTS_PATH`, target repo), spec-relative paths, `vars`, loop templates | Accepted, addendum 2026-11-03 (worktrees outside the checkout) proposed; addendum 2026-12-06 (host script rewrites stay trusted, worktree copies use `$PWD`); references fixed 2026-12-02 |
 | [0049](0049-ui-i18n.md) | UI language — message catalogs de/en, locale formatting | Accepted; references fixed 2026-12-02 |
 | [0050](0050-agent-env-allowlist.md) | Agent env allowlist — agent processes do not inherit `os.environ` | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — agent internet access only through the allowlist proxy | Accepted; references fixed 2026-12-02 |
