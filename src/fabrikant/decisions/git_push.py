@@ -50,6 +50,7 @@ from .kinds import EffectClass, Kind, SubjectStale, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
 
 KIND = "git_push"
+MERGED_MAX = 8  # published commits a request's change may have been merged with (an octopus beyond is refused)
 PATCH_MAX_CHARS = 200_000  # whole patch and message: larger requests are refused, never shown cut
 MESSAGE_MAX_CHARS = 10_000
 FILE_VIEW_MAX_BYTES = 2_000_000  # the expanded file view (not part of the request, so not under its cap)
@@ -276,19 +277,27 @@ class Project:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(name)
 
+    def patch_base(self, subject: Mapping[str, Any]) -> str:
+        """The tree the patch applies to: ``base_sha``, merged with the published ``merged`` commits if any
+        (:func:`~fabrikant.pushpolicy.own_base_tree` — the patch is the run's own change, not what it merged in)."""
+        return pushpolicy.own_base_tree(self.top, str(subject["base_sha"]), merged_of(subject))
+
     def apply_on_base(self, subject: Mapping[str, Any], env: Mapping[str, str], *, check: bool = False) -> None:
-        """Apply the patch on ``base_sha`` into the index ``env`` names; :class:`GitError` if it does not apply."""
-        git(self.top, "read-tree", str(subject["base_sha"]), env=env)
+        """Apply the patch on its base (:meth:`patch_base`) into the index ``env`` names; :class:`GitError` if it does
+        not apply."""
+        git(self.top, "read-tree", self.patch_base(subject), env=env)
         args = ["apply", "--cached", "--whitespace=nowarn", *(["--check"] if check else []), "-"]
         git(self.top, *args, stdin=str(subject["patch"]), env=env)
 
     def applied(self, subject: Mapping[str, Any]) -> Applied:
-        """The patch applied on ``base_sha`` (:class:`GitError` if it does not apply): its tree and what it changes."""
+        """The patch applied on its base (:class:`GitError` if it does not apply): its tree and what it changes."""
         self.ensure_base(str(subject["branch"]), str(subject["base_sha"]))
+        for sha in merged_of(subject):
+            self.ensure_base(str(subject["branch"]), sha)
         with self.temp_index() as env:
             self.apply_on_base(subject, env)
             tree = git(self.top, "write-tree", env=env).strip()
-            raw = git(self.top, "diff-index", "--cached", "--raw", "-z", *_DIFF_OPTS, str(subject["base_sha"]), env=env)
+            raw = git(self.top, "diff-index", "--cached", "--raw", "-z", *_DIFF_OPTS, self.patch_base(subject), env=env)
         return Applied(tree, _raw_changes(raw))
 
     def touched(self, subject: Mapping[str, Any]) -> set[str]:
@@ -317,6 +326,12 @@ def _raw_changes(raw: str) -> dict[str, frozenset[str]]:
             old, new = meta[1:].split(" ")[:2]
             out[path] = frozenset({old, new})
     return out
+
+
+def merged_of(subject: Mapping[str, Any]) -> list[str]:
+    """The published commits a request's change was merged with (``merged``; none for most requests)."""
+    merged = subject.get("merged")
+    return [str(sha) for sha in merged] if isinstance(merged, list) else []
 
 
 def push_context(proj: Project, run_id: str | None) -> pushpolicy.PushContext:
@@ -364,14 +379,17 @@ def subject_from_plan(needs: PushNeedsDecision) -> tuple[dict[str, Any], dict[st
         git(top, "merge-base", "--is-ancestor", plan.base, plan.head)
     except GitError as e:
         raise RequestInvalid(t("git_push.not_fast_forward", branch=plan.branch)) from e
-    patch = git(top, "diff", *_DIFF_OPTS, plan.base, plan.head, "--", ":/")
-    subject = {
+    # The run's own change: from what the remote has (the base merged with the published commits the run merged in).
+    patch = git(top, "diff", *_DIFF_OPTS, plan.own_base or plan.base, plan.head, "--", ":/")
+    subject: dict[str, Any] = {
         "branch": plan.branch,
         "base_sha": plan.base,
         "new_branch": plan.new_branch,
         "message": _message(top, plan.head),
         "patch": patch,
     }
+    if plan.merged:
+        subject["merged"] = list(plan.merged)
     context = {"head_sha": plan.head, "protected_paths": list(needs.paths), "commits": len(plan.commits)}
     return subject, context
 
@@ -427,7 +445,12 @@ class GitPush(Kind):
         new_branch = subject.get("new_branch", False)
         if not isinstance(new_branch, bool):
             raise RequestInvalid(t("git_push.field_required", key="new_branch"))
-        unknown = sorted(set(subject) - {"branch", "base_sha", "message", "patch", "new_branch"})
+        merged = subject.get("merged", [])
+        if not isinstance(merged, list) or not all(isinstance(m, str) and SHA_RE.match(m) for m in merged):
+            raise RequestInvalid(t("git_push.bad_sha", key="merged"))
+        if len(merged) > MERGED_MAX or len(set(merged)) != len(merged) or base in merged:
+            raise RequestInvalid(t("git_push.bad_merged", limit=MERGED_MAX))
+        unknown = sorted(set(subject) - {"branch", "base_sha", "message", "patch", "new_branch", "merged"})
         if unknown:
             raise RequestInvalid(t("git_push.unknown_fields", fields=", ".join(unknown)))
         size = len(patch) + len(message)
@@ -450,10 +473,19 @@ class GitPush(Kind):
             check_target(proj, branch, run_id)  # before any git work
         except GitError as e:
             raise RequestInvalid(str(e)) from e
-        stored = {"branch": branch, "base_sha": base, "new_branch": new_branch, "message": message, "patch": patch}
-        proj.ensure_base(branch, base)
-        if not proj.published(base):
-            raise RequestInvalid(t("git_push.base_not_published", base=base[:12]))
+        stored: dict[str, Any] = {
+            "branch": branch,
+            "base_sha": base,
+            "new_branch": new_branch,
+            "message": message,
+            "patch": patch,
+        }
+        if merged:
+            stored["merged"] = list(merged)
+        for sha in (base, *merged):
+            proj.ensure_base(branch, sha)
+            if not proj.published(sha):
+                raise RequestInvalid(t("git_push.base_not_published", base=sha[:12]))
         try:
             applied = proj.applied(stored)
         except GitError as e:
@@ -492,6 +524,7 @@ class GitPush(Kind):
         return {
             "branch": s["branch"],
             "base_sha": s["base_sha"],
+            "merged": merged_of(s),
             "new_branch": s["new_branch"],
             "message": s["message"],
             "files": rows,
@@ -511,6 +544,9 @@ class GitPush(Kind):
             proj.ensure_base(str(s["branch"]), str(s["base_sha"]))
             if s["new_branch"] and not proj.published(str(s["base_sha"])):
                 return t("git_push.base_not_published", base=str(s["base_sha"])[:12])
+            for sha in merged_of(s):
+                if not proj.published(sha):
+                    return t("git_push.base_not_published", base=sha[:12])
             with proj.temp_index() as env:
                 proj.apply_on_base(s, env, check=True)
         except GitError as e:
@@ -559,7 +595,8 @@ class GitPush(Kind):
         """After a restart: the result of an effect that already reached the remote, ``None`` if none did.
 
         Looks for the effect commit on the remote branch: a commit after ``base_sha`` whose parent is ``base_sha``
-        and whose ``Fabrikant-Decision`` trailer is this request's id. Raises if the remote cannot be asked."""
+        and whose ``Fabrikant-Decision`` trailer is this request's id (and whose further parents are the request's
+        ``merged`` commits). Raises if the remote cannot be asked."""
         s = req.subject
         branch, base = str(s["branch"]), str(s["base_sha"])
         proj = Project.load(req.project)
@@ -574,7 +611,7 @@ class GitPush(Kind):
         for entry in filter(None, (e.strip("\n") for e in out.split("\x1e"))):
             shas, _, trailers = entry.partition("\0")
             sha, *parents = shas.split()
-            if parents[:1] == [base] and req.id in {v.strip() for v in trailers.split(",")}:
+            if parents == [base, *merged_of(s)] and req.id in {v.strip() for v in trailers.split(",")}:
                 tree = git(proj.top, "rev-parse", f"{sha}^{{tree}}").strip()
                 self._align_local(proj, branch, sha, tree)
                 return t("git_push.pushed_found", sha=sha, branch=branch)
@@ -582,9 +619,10 @@ class GitPush(Kind):
 
     @staticmethod
     def _commit(proj: Project, subject: Mapping[str, Any], tree: str, request_id: str) -> str:
-        """The applied ``tree`` on ``base_sha`` as a local single-parent commit whose message carries the request
-        id as :data:`DECISION_TRAILER`."""
-        base = str(subject["base_sha"])
+        """The applied ``tree`` on ``base_sha`` as a local commit whose message carries the request id as
+        :data:`DECISION_TRAILER`; a request with ``merged`` commits becomes a merge of them (the merged-in content
+        stays theirs on the remote)."""
+        parents = [arg for sha in (str(subject["base_sha"]), *merged_of(subject)) for arg in ("-p", sha)]
         message = git(
             proj.top,
             "interpret-trailers",
@@ -592,7 +630,7 @@ class GitPush(Kind):
             f"{DECISION_TRAILER}: {request_id}",
             stdin=str(subject["message"]).rstrip("\n") + "\n",
         )
-        return git(proj.top, "commit-tree", tree, "-p", base, stdin=message, env=_LOCAL_AUTHOR).strip()
+        return git(proj.top, "commit-tree", tree, *parents, stdin=message, env=_LOCAL_AUTHOR).strip()
 
     @staticmethod
     def _align_local(proj: Project, branch: str, sha: str, tree: str) -> None:

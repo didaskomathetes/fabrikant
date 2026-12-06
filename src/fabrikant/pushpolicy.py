@@ -33,12 +33,16 @@ push path, steps without ref-write credentials). Pushes that bypass fabrikant (a
 token) stay covered only by the code host: the everyday identity has no right to push workflow files.
 
 What a push sends is what :class:`fabrikant.apicommit.ApiPusher` rebuilds: the branch head ``--not --remotes=origin``.
-The history is every path a pending commit touches (merges against each parent, conservative); the net patch is the
-diff from the push base to the head.
+Only the run's own change is judged, never content the run merged in from published commits (a ``pr-conflict`` loop
+merges the base branch into its PR branch, and a human's workflow change on ``main`` is not the run's): the net patch
+is the diff from the *own base* — the push base merged with every published commit the pending commits merge in
+(:attr:`PushPlan.merged`) — to the head; the history is every path a pending commit changes, a merge only with what
+differs from the automatic re-merge of its parents (its conflict resolution, ``git log --remerge-diff``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -54,7 +58,7 @@ from .gitauth import origin_url
 from .gitenv import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
-from .secrets import _redact
+from .secrets import _redact, secret_shapes
 
 PROTECTED_PATHS_KEY = "protected_paths"
 PUSH_IDENTITY_KEY = "push_identity"
@@ -270,8 +274,15 @@ def validate(spec: Mapping[str, object], *, remote: str | None = None) -> list[s
 # ── what a push sends ────────────────────────────────────────────────────────
 
 
-def git(root: Path, *args: str, stdin: str | None = None, env: Mapping[str, str] | None = None) -> str:
-    """``git -C root <args>`` → stdout (text); a non-zero exit raises :class:`GitError` with redacted output.
+def git(
+    root: Path,
+    *args: str,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
+    ok_codes: tuple[int, ...] = (0,),
+) -> str:
+    """``git -C root <args>`` → stdout (text); an exit code outside ``ok_codes`` raises :class:`GitError` with
+    redacted output.
 
     ``env``: additions to the process environment (e.g. ``GIT_INDEX_FILE``)."""
     p = subprocess.run(
@@ -283,7 +294,7 @@ def git(root: Path, *args: str, stdin: str | None = None, env: Mapping[str, str]
         timeout=GIT_TIMEOUT_S,
         env=hardened_git_env({**os.environ, **env} if env else None),
     )
-    if p.returncode != 0:
+    if p.returncode not in ok_codes:
         output = _redact((p.stderr or p.stdout).strip())
         raise GitError(f"git {args[0]}: {output}", output)
     return p.stdout
@@ -299,9 +310,11 @@ class PushPlan:
     """What a push of ``branch`` would send: ``commits`` (oldest first) from ``base`` to ``head``.
 
     ``base`` is a commit the remote has: the remote branch head (which must be an ancestor of ``head`` — otherwise
-    the push is not a fast-forward), or for a new branch the commit the pending ones start from. ``history``: every
-    path a pending commit changes; ``net``: the paths of the diff from ``base`` to ``head`` (what the push changes on
-    the remote); ``touched``: both."""
+    the push is not a fast-forward), or for a new branch the published commit the head's first-parent chain starts
+    from. ``merged``: further published commits the pending commits merge in (e.g. ``origin/main`` merged into a PR
+    branch), not reachable from ``base``. ``own_base``: the tree of ``base`` merged with ``merged`` — what the remote
+    already has, so the diff from it to the head is the run's own change. ``history``: every path a pending commit
+    changes (a merge: its conflict resolution); ``net``: the paths of the own change; ``touched``: both."""
 
     root: Path
     branch: str
@@ -311,26 +324,78 @@ class PushPlan:
     commits: tuple[str, ...] = ()
     history: tuple[str, ...] = ()
     net: tuple[str, ...] = ()
+    merged: tuple[str, ...] = ()
+    own_base: str = ""
 
     @property
     def touched(self) -> tuple[str, ...]:
         return tuple(sorted({*self.history, *self.net}))
 
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """The parents a single commit replacing the pending ones gets: the push base, then the merged commits."""
+        return (self.base, *self.merged)
 
-def _new_branch_base(root: Path, rev_args: list[str]) -> str:
-    boundaries = [ln[1:] for ln in git(root, "rev-list", "--boundary", *rev_args).split() if ln.startswith("-")]
-    if not boundaries:
-        return EMPTY_TREE
-    if len(boundaries) == 1:
-        return boundaries[0]
+
+def _new_branch_base(root: Path, head: str) -> str:
+    """The published commit the first-parent chain of ``head`` starts from (:data:`EMPTY_TREE`: none, a root)."""
+    chain = git(root, "rev-list", "--first-parent", head, "--not", f"--remotes={gitops.ORIGIN}").split()
+    if not chain:
+        return head
     try:
-        return git(root, "merge-base", "--octopus", *boundaries).strip() or EMPTY_TREE
+        return git(root, "rev-parse", "--verify", "--quiet", f"{chain[-1]}^1").strip() or EMPTY_TREE
     except GitError:
-        return EMPTY_TREE  # unrelated histories
+        return EMPTY_TREE  # the chain starts at a root commit
+
+
+def _merged_published(root: Path, rev_args: list[str], base: str) -> tuple[str, ...]:
+    """The published commits the pending commits merge in besides ``base``: the boundary commits of the pending range
+    that ``base`` does not contain, without those another of them contains (oldest first in topological order)."""
+    if base == EMPTY_TREE:
+        return ()
+    boundaries = [
+        ln[1:] for ln in git(root, "rev-list", "--boundary", "--topo-order", *rev_args).split() if ln[:1] == "-"
+    ]
+    others = [b for b in dict.fromkeys(boundaries) if b != base]
+    if not others:
+        return ()
+    independent = set(git(root, "merge-base", "--independent", base, *others).split())
+    return tuple(b for b in reversed(others) if b in independent)
+
+
+def own_base_tree(root: Path, base: str, merged: Iterable[str] = ()) -> str:
+    """The tree of ``base`` merged with the published ``merged`` commits (``git merge-tree``; a conflict leaves its
+    markers in the tree, so the run's resolution counts as its own change). Deterministic: the same inputs give the
+    same tree, so a ``git_push`` request can name its base as ``base_sha`` plus ``merged``."""
+    merged = list(merged)
+    if base == EMPTY_TREE:
+        return EMPTY_TREE
+    tree = git(root, "rev-parse", f"{base}^{{tree}}").strip()
+    current = base
+    for i, other in enumerate(merged):
+        out = git(root, "merge-tree", "--write-tree", "--no-messages", current, other, ok_codes=(0, 1))
+        tree = out.split()[0]
+        if i < len(merged) - 1:  # chain: merge-tree merges commits, so the intermediate result becomes one
+            current = git(
+                root, "commit-tree", tree, "-p", current, "-p", other, stdin="own base\n", env=_LOCAL_IDENTITY
+            )
+            current = current.strip()
+    return tree
+
+
+# Identity of throwaway local commits (an intermediate own base): never pushed.
+_LOCAL_IDENTITY = {
+    "GIT_AUTHOR_NAME": "fabrikant",
+    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
+    "GIT_COMMITTER_NAME": "fabrikant",
+    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
+    "GIT_AUTHOR_DATE": "@0 +0000",
+    "GIT_COMMITTER_DATE": "@0 +0000",
+}
 
 
 def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
-    """The commits ``branch`` would push (not on any ``origin`` ref) and the paths they touch.
+    """The commits ``branch`` would push (not on any ``origin`` ref) and the paths of the run's own change.
 
     ``tracked``: ``origin/<branch>`` exists and was just synced with the remote."""
     root = Path(root)
@@ -340,12 +405,17 @@ def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
     if tracked:
         base = git(root, "rev-parse", f"refs/remotes/{gitops.ORIGIN}/{branch}^{{commit}}").strip()
     else:
-        base = _new_branch_base(root, rev_args) if commits else head
+        base = _new_branch_base(root, head) if commits else head
     if not commits:
         return PushPlan(root, branch, head, base, new_branch=not tracked)
-    history = _names(git(root, "log", "-z", "--format=", "--name-only", "-m", "--no-renames", *rev_args))
-    net = _names(git(root, "diff", "-z", "--name-only", "--no-renames", base, head))  # git knows the empty tree
-    return PushPlan(root, branch, head, base, not tracked, commits, tuple(sorted(history)), tuple(sorted(net)))
+    merged = _merged_published(root, rev_args, base)
+    own = own_base_tree(root, base, merged)
+    log_args = ("log", "-z", "--format=", "--name-only", "--remerge-diff", "--no-renames", *rev_args)
+    history = _names(git(root, *log_args))
+    net = _names(git(root, "diff", "-z", "--name-only", "--no-renames", own, head))  # git knows the empty tree
+    return PushPlan(
+        root, branch, head, base, not tracked, commits, tuple(sorted(history)), tuple(sorted(net)), merged, own
+    )
 
 
 def _synced(root: Path, branch: str) -> bool:
@@ -466,10 +536,14 @@ def checkout_dir(top: Path, branch: str) -> Path | None:
 
 
 def squash(plan: PushPlan) -> str:
-    """Replace the pending commits of ``plan.branch`` by ONE commit: the head's tree on the push base, the subjects
-    of the squashed commits (oldest first) as its message, the head's author. Returns the new head.
+    """Replace the pending commits of ``plan.branch`` by ONE commit: the head's tree on the push base and the
+    published commits the pending ones merged in (:attr:`PushPlan.parents` — a merge stays a merge, so the remote
+    branch never presents the merged-in content as the run's own), the messages of the squashed commits (oldest
+    first) with their trailers deduplicated at the end (:func:`squash_message`), the head's author. Returns the new
+    head.
 
-    Where the branch is checked out, a soft reset moves it (same tree: index and working tree stay)."""
+    The branch moves by compare-and-set from ``plan.head`` (a commit made since the plan is never lost: the squash is
+    refused instead); where it is checked out, index and working tree already hold the same tree."""
     root = Path(plan.root)
     if plan.base == EMPTY_TREE:
         raise _refuse(t("pushpolicy.squash_without_base", branch=plan.branch))
@@ -477,18 +551,52 @@ def squash(plan: PushPlan) -> str:
         git(root, "merge-base", "--is-ancestor", plan.base, plan.head)
     except GitError as e:
         raise _refuse(t("pushpolicy.squash_not_fast_forward", branch=plan.branch)) from e
-    subjects = [git(root, "log", "-1", "--format=%s", c).strip() for c in plan.commits]
+    message = squash_message(root, plan.commits)
+    if found := secret_shapes(message):
+        raise _refuse(t("pushpolicy.squash_secret", branch=plan.branch, what=", ".join(found)))
     author = git(root, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", plan.head).strip().split("\0")
     env: dict[str, str] = dict(zip(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"), author, strict=False))
-    message = "\n".join(s for s in subjects if s) + "\n"
     tree = git(root, "rev-parse", f"{plan.head}^{{tree}}").strip()
-    new = git(root, "commit-tree", tree, "-p", plan.base, stdin=message, env=env).strip()
-    checkout = checkout_dir(root, plan.branch)
-    if checkout is not None:
-        git(checkout, "reset", "--soft", new)
-    else:
-        git(root, "update-ref", f"refs/heads/{plan.branch}", new, plan.head)
+    parents = [arg for parent in plan.parents for arg in ("-p", parent)]
+    new = git(root, "commit-tree", tree, *parents, stdin=message, env=env).strip()
+    try:
+        git(root, "update-ref", f"refs/heads/{plan.branch}", new, plan.head)  # CAS: only from the planned head
+    except GitError as e:
+        raise _refuse(t("pushpolicy.squash_branch_moved", branch=plan.branch, head=plan.head[:12])) from e
+    if (checkout := checkout_dir(root, plan.branch)) is not None:
+        with contextlib.suppress(GitError):  # same tree: only the index's stat data may be stale
+            git(checkout, "update-index", "-q", "--refresh")
     return new
+
+
+def _split_trailers(root: Path, commit: str) -> tuple[str, list[str]]:
+    """``(message without its trailer block, trailers)`` of ``commit``."""
+    message = git(root, "log", "-1", "--format=%B", commit).strip()
+    raw = git(root, "log", "-1", "--format=%(trailers:only,unfold)", commit)
+    trailers = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if trailers:
+        head, sep, last = message.rpartition("\n\n")
+        last_lines = [ln.strip() for ln in last.replace("\n ", " ").splitlines() if ln.strip()]
+        if sep and set(last_lines) <= set(trailers):
+            message = head.rstrip()
+    return message, trailers
+
+
+def squash_message(root: Path, commits: Iterable[str]) -> str:
+    """The message of a commit that replaces ``commits``: each one's message without trailers (oldest first,
+    separated by a blank line), then the trailers of all of them once each (``Co-authored-by`` keys compare
+    case-insensitively, as git does)."""
+    bodies: list[str] = []
+    trailers: dict[tuple[str, str], str] = {}
+    for commit in commits:
+        body, found = _split_trailers(Path(root), commit)
+        if body and body not in bodies:
+            bodies.append(body)
+        for line in found:
+            key, _, value = line.partition(":")
+            trailers.setdefault((key.strip().lower(), value.strip()), line)
+    parts = [*bodies, "\n".join(trailers.values())] if trailers else bodies
+    return "\n\n".join(p for p in parts if p) + "\n"
 
 
 def authorize(
