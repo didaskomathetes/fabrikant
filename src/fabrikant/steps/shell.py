@@ -63,7 +63,7 @@ from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env,
 from ..i18n import t
 from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
 from ..secrets import _redact, register_secret
-from ..spec_sources import resolve_script_paths
+from ..spec_sources import resolve_script_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
@@ -142,7 +142,19 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).
     worktree_first = workdir if sandboxed and not role else None
-    cmd = resolve_script_paths(_substitute(raw_cmd, ctx), ctx.get("spec_path"), worktree_first)
+    resolution = resolve_script_references(
+        _substitute(raw_cmd, ctx),
+        ctx.get("spec_path"),
+        workdir=workdir,
+        prefer_worktree=bool(worktree_first),
+    )
+    cmd = resolution.command
+    for rewrite in resolution.rewrites:
+        emit(f"  ↪ {t('steps.shell.script_path_rewritten', written=rewrite.written, resolved=rewrite.resolved)}")
+        if rewrite.worktree_differs:
+            emit(
+                f"  ⚠ {t('steps.shell.script_worktree_copy_differs', written=rewrite.written, worktree=rewrite.worktree)}"
+            )
     # Mounts come from the template only: substituted values (issue titles, agent output) must not
     # pick which host files the container sees.
     helpers: list[str] = []

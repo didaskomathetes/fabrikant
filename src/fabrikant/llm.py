@@ -115,6 +115,8 @@ def list_providers() -> list[dict]:
     merged = {p["name"]: p for p in env_providers()}
     try:
         for c in connections.db_connections(connections.ConnectionKind.LLM):
+            if c.driver == connections.DRIVER_OPENCODE:
+                continue  # built-in opencode provider: agent-backend only, not an llm-step target
             merged[c.name] = c.as_llm_provider()
     except Exception:  # DB not available → env providers remain usable
         log.warning(t("llm.ui_connections_unreadable_env_providers"), exc_info=True)

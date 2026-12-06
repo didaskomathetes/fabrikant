@@ -90,6 +90,8 @@ dev = [
     "psycopg[binary]>=3.2",
     "cogapp>=3.4",
     "kubernetes>=37",
+    # Transitive (torch/huggingface-hub): pin to the CVE-free release so pip-audit stays green.
+    "filelock>=4.3.0",
 ]
 
 [tool.sonar]
