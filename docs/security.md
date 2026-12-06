@@ -16,6 +16,12 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 - Pushing to a protected branch is refused by every push path: `main`/`master`, the repository's default branch, the
   project's `protected_branches` and branches GitHub rulesets restrict (the spec's `protected:` list is legacy and
   informational only). A run pushes only to its one bound branch, and a `git_push` request only to its run's
+  bound branch. The branch is bound at run start from the loop's branch template and the run's start variables, never
+  from what steps, LLMs or agents produced (also not when a paused run resumes). Start variables are only as trusted
+  as whoever can start runs: a manual, API or MCP start passes `initial_vars`, so anyone allowed to start a run of
+  the loop picks its branch within what the template allows (protected branches still apply)
+- The push policy judges the run's own change: content the run merged in from published commits (e.g. `main` merged
+  into a PR branch) is not checked against `protected_paths` and is never squashed into the run's commit
 - Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
 - Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`
   (`fabrikant.gitenv`): a hook the worktree's content can select would run with fabrikant's rights. Operator

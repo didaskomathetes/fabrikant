@@ -210,20 +210,31 @@ root); a glob that can never match a repository path fails validation.
   the run (`push_branch`, immutable): the branch of the loop's `git` steps (a `git` step with `push` pushes the
   branch of the last `git` step with a `branch`, up to itself), resolved with the trigger variables; for a
   `pr_review` fixer without such a step, or an `on_pr` loop without pushing steps, the pull request's head. A
-  push to another branch, or by a run whose template did not resolve, is refused. A loop whose pushing steps name
-  different branches fails validation.
+  push to another branch, or by a run whose template did not resolve, is refused. A resumed run never binds from
+  its variables (they hold step, LLM and agent outputs); only the pull request's head from the code host's answer
+  binds it then. A loop whose pushing steps name different branches fails validation, as does a pushing step
+  (`git` with `push`, `pr_review` with fix rounds) after a `detach: true` checkout: a detached HEAD has no branch.
+  A template whose variables one of the loop's triggers does not pass is warned about at load (runs that trigger
+  starts stay unbound). Start variables are as trusted as whoever starts runs: a manual, API or MCP start passes
+  `initial_vars` and so picks the branch within the template ([security](security.md)).
 - **Protected branches** are never pushed: `protected_branches` (project key, names or globs) ∪ the repository's
   default branch (asked from the code host, GitHub) ∪ `main`/`master` ∪ branches GitHub rulesets restrict
   (`pull_request` or `update` rules). The step-level `protected` key is deprecated and has no effect.
-- **The net patch decides:** the paths of the diff from the push base to the head count, not those of the single
-  commits. If only the pending history touches a protected path (changed, then reverted), the commits are squashed
-  into one (the head's tree on the push base, the commit subjects as message) and pushed as usual — no request
-  (the relay refuses instead: its commits are its session chain).
+- **The net patch decides:** the paths of the run's own change count, not those of the single commits. The own
+  change is the diff to the head from the push base merged with every published commit the pending commits merge in
+  — so `main` merged into a PR branch (a `pr-conflict` loop) is not the run's change, but a conflict resolution or
+  a reverted upstream change is. In the history, a merge counts only with what differs from the automatic re-merge
+  of its parents. If only the pending history touches a protected path (changed, then reverted), the commits are
+  squashed into one and pushed as usual — no request (the relay refuses instead: its commits are its session chain).
+  The squashed commit has the head's tree, the push base and the merged-in published commits as parents (a merge
+  stays a merge), the squashed commits' messages with their trailers once each, and is refused if that message
+  contains a secret-shaped value. The branch moves only from the planned head: a commit made meanwhile refuses the
+  squash instead of being lost.
 - **`block`:** the push is refused; nothing is pushed.
 - **`decide`:** nothing is pushed; a `git_push` decision request is made whose subject is the patch from the remote
   base — the push boundary: the remote branch head, or for a new branch the remote commit the pending commits start
-  from; it must be on the remote (reachable from one of its branch heads) and an ancestor of the run's head — to
-  the run's head,
+  from; it must be on the remote (reachable from one of its branch heads) and an ancestor of the run's head —
+  merged with the published commits the run merged in (`merged`, also published), to the run's head,
   with the head commit's message and a `Co-authored-by` for its author. A `git` step's run waits on it
   ([decision requests](runs.md#decision-requests-adr-proposal-0078)); `pr_review` fails its fix round naming the
   request (a non-blocking request: the run goes on, an approval still pushes); the relay and
@@ -238,13 +249,15 @@ root); a glob that can never match a repository path fails validation.
   identity is used only where the policy asks for a decision) — at creation and again before the push. Which
   files a patch touches — for the policy, the protected marks and the symlink check — is read from the tree the
   patch produces on its base, not from the patch headers.
-- **Approval:** the policy is checked again, then the patch is applied on its base and pushed as **one** commit through the code host as
+- **Approval:** the policy is checked again, then the patch is applied on its base and pushed as **one** commit (a
+  merge of the `merged` commits, if any) through the code host as
   `push_identity` (signed by the host), fast-forward only, never forced; the commit message gets the trailer
   `Fabrikant-Decision: <request id>`, which lets a server restart find a push it did not get to record. The result
   (`decision_result`, the request's `result`) names the pushed commit sha. If the result differs from the run's own
   commit the request fails, if the remote moved it becomes `stale`. Intermediate agent commits never reach the
   remote. The run's local branch then follows the pushed commit, and the resumed `git` step reports the result.
-  A rejection fails the step with the note.
+  A rejection fails the step with the note. If the code host does not answer (e.g. the protected-branch check), the
+  request stays `approved` and is retried in the background with backoff, then the run is woken.
 - **Requirements:** a `decide` rule needs `push_identity` and a code host that can push as a separate identity
   (GitHub; [configuration](configuration.md#github-identity-and-commits)); otherwise the spec fails when it is
   loaded. Decision requests need the SQL run store.

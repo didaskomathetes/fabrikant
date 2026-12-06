@@ -35,23 +35,34 @@ All notable changes to fabrikant are documented here. The format follows
     10-minute lease, cut short when the owner is provably gone) — for `git_push`, a commit with its trailer on the
     remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the observed
     head) or the request becomes `failed` with the reason — and its run is woken once. An unreachable host is
-    retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval.
+    retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval. A
+    code host that does not answer when an approval applies its effect (e.g. the protected-branch check, now a
+    `transient` failure for retry chains too) leaves the request `approved`: it is retried in the background, then
+    its run is woken.
     Database-only effects commit in the same transaction as `applied`. A kind with an external effect must declare
     a reconciler. Approving a run whose request is already decided resumes it (when the wake-up was dropped).
   - One push policy for every push path (`pushpolicy.evaluate`), from server-owned inputs:
     - **One branch per run:** the engine binds a run's push branch at start (from the loop's `git` branch template
-      and the trigger variables, or the pull request's head) and stores it on the run (`runs.push_branch`, run
-      store migration `0011`, immutable). The `git` step, `pr_review` fixes, `python -m fabrikant.push` and
+      and the run's start variables, or the pull request's head) and stores it on the run (`runs.push_branch`, run
+      store migration `0011`, immutable; a run waiting on a `git_push` request across the upgrade is bound to its
+      branch). A resumed run never binds from its variables (step, LLM and agent outputs). Start variables are as
+      trusted as whoever starts runs (manual, API, MCP `initial_vars`); a template using variables a trigger does
+      not pass is warned about at load. The `git` step, `pr_review` fixes, `python -m fabrikant.push` and
       `git_push` requests push only to it; a request must name its run (`run_id`, also over the API and MCP). A
-      loop whose pushing steps name different branches fails when the spec is loaded.
+      loop whose pushing steps name different branches fails when the spec is loaded, as does a pushing step after a
+      `detach: true` checkout.
     - **Protected branches:** new project key `protected_branches` (names or globs); the repository's default
       branch (new code-host port operation `default_branch`, GitHub; other hosts: a declared gap) and branches
       GitHub rulesets restrict (`branch_rules`, readable with `metadata: read`) are protected too, besides
       `main`/`master`. A host that fails to answer refuses the push. The step-level `protected` key is deprecated
       and has no effect (a warning at load).
-    - **The net patch decides:** a `block` or `decide` path counts when the diff from the push base to the head
-      touches it. Protected paths only in the pending history (changed, then reverted) squash the pending commits
-      into one commit, pushed as the builder without a request. A `git_push` request whose patch touches no
+    - **The net patch decides:** a `block` or `decide` path counts when the run's own change touches it — the diff
+      to the head from the push base merged with the published commits the run merged in, so a base branch merged
+      into a PR branch is not the run's change (a merge counts in the history only with its conflict resolution).
+      Protected paths only in the pending history (changed, then reverted) squash the pending commits into one
+      commit, pushed as the builder without a request; it keeps merged-in published commits as parents, the
+      squashed messages with deduplicated trailers (refused if the message holds a secret), and moves the branch
+      only from the planned head. A `git_push` request's patch is the own change too (`merged` in its subject). A `git_push` request whose patch touches no
       `decide` path is refused.
   - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
     request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
