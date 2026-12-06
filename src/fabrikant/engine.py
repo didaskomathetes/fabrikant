@@ -46,12 +46,14 @@ from .runs import (
     RunClaim,
     claim_run,
     get_run,
+    lane_step_defaults,
     list_runs,
     lock_key,
     loop_lock_key,
     loop_run_triggers,
     mark_priority_waiter,
     runs_dir_for,
+    uses_system_lane,
     uses_worktree,
 )
 from .runstore import STORE, PreconditionError, RunStoreError
@@ -805,7 +807,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 rn, sname, approval, _t("engine.decision_still_pending", id=approval.decision_request)
             )
         try:
-            outcome = _execute_step(rn, step, i)
+            outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
             rn.ctx.pop(DECISION_CTX, None)
         if outcome == "waiting":
@@ -1141,6 +1143,14 @@ class _WorkerPool:
         self._queue.put(work)
 
     def shutdown(self) -> None:
+        """Stop the workers after their running item; queued, not yet started items are dropped (server end:
+        no new runs once the step processes are about to be killed; a queued trigger has claimed nothing yet
+        and fires again after the restart)."""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         for _ in range(self._size):
             self._queue.put(None)
 
@@ -1241,6 +1251,32 @@ def pool_status() -> LauncherStatus:
     return _get_launcher().status()
 
 
+def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
+    """Server end: drain the launcher if one was built (drops queued work, waits up to ``timeout`` s for running
+    system-lane work).
+
+    The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
+    instead of submitting to a drained pool."""
+    global _launcher, _run_pool
+    with _launcher_guard:
+        launcher, _launcher = _launcher, None
+        with _run_pool_guard:
+            pool, _run_pool = _run_pool, None
+    if pool is not None:
+        pool.shutdown()  # workers stop after the queued work (the launcher no longer sees this pool)
+    if launcher is not None and not launcher.shutdown(timeout):
+        print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
+
+
+def _system_lane(project: str, loop_name: str) -> bool:
+    """Whether trigger runs of the loop use the system lane (``lane: system``); False if the spec is unreadable."""
+    try:
+        loop = (load_projects().get(project) or {}).get("loops", {}).get(loop_name)
+    except Exception:  # noqa: BLE001 - an unreadable spec must not stop the trigger; the run reports it
+        return False
+    return uses_system_lane(loop if isinstance(loop, dict) else None)
+
+
 def _safe_run(
     name: str,
     lname: str,
@@ -1297,7 +1333,10 @@ def _safe_run(
             claim.release()
 
     try:
-        launcher.submit(work)
+        if _system_lane(name, lname):
+            launcher.submit_system(work)  # bounded system lane: never queued behind long runs in the pool
+        else:
+            launcher.submit(work)
     except Exception:
         # Submit failed (e.g. invalid FABRIKANT_WORKERS when building the pool):
         # do not suppress the trigger permanently — remove the entry again.
