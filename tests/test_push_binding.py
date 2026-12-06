@@ -23,7 +23,15 @@ from fabrikant.decisions import service
 from fabrikant.decisions.model import Actor, RequestInvalid
 from fabrikant.engine import run_loop
 from fabrikant.failures import GitError
-from fabrikant.hosting import GitHubProvider, HostingNotSupported, PushCredential, RepoRef, spec_context
+from fabrikant.hosting import (
+    GitHubProvider,
+    HostingNotSupported,
+    Issue,
+    PullRequest,
+    PushCredential,
+    RepoRef,
+    spec_context,
+)
 from fabrikant.runmodel import DecisionStatus
 from fabrikant.runs import get_run
 from fabrikant.runstore import STORE, PreconditionError
@@ -595,14 +603,14 @@ def test_templates_whose_variables_are_provided_do_not_warn(loop, spec):
 
 
 def test_trigger_variables_match_what_the_triggers_pass():
-    from types import SimpleNamespace
-
     from fabrikant.issue_context import issue_vars
     from fabrikant.scheduler import pr_vars
     from fabrikant.slack import ALERT_VARS
 
-    pr = SimpleNamespace(number=1, title="", url="", head_ref="", head_sha="", updated_at="", body="")
-    issue = SimpleNamespace(number=1, title="", body="", labels=[])
+    pr = PullRequest(
+        number=1, title="", body="", state="open", labels=[], url="", head_ref="h", head_sha="s", base_ref="main"
+    )
+    issue = Issue(number=1, title="", body="", state="open", labels=[], url="")
     assert pushtarget.TRIGGER_VARS["on_pr"] == set(pr_vars(pr))
     assert pushtarget.TRIGGER_VARS["on_issue"] == set(issue_vars(issue))
     assert pushtarget.TRIGGER_VARS["on_slack"] == set(ALERT_VARS)
