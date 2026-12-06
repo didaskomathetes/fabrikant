@@ -531,9 +531,10 @@ class SignedPush(ABC):
     def push_commit(
         self, root: Path, repo: str, branch: str, commit: str, *, base: str, create: bool, credential: PushCredential
     ) -> str:
-        """Recreate the local single-parent ``commit`` (parent ``base``) on the host as the credential's identity,
-        so that the host signs it, and move ``branch`` to it: fast-forward only, never forced. ``create``: the
-        branch must not exist yet; otherwise its remote head must still be ``base``. Returns the new commit sha;
+        """Recreate the local ``commit`` (first parent ``base``; further parents are published commits it merges) on
+        the host as the credential's identity, so that the host signs it, and move ``branch`` to it: fast-forward
+        only, never forced. ``create``: the branch must not exist yet; otherwise its remote head must still be
+        ``base``. Returns the new commit sha;
         raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
 
 

@@ -217,7 +217,8 @@ class ApiPusher:
         return result
 
     def push_commit(self, branch: str, commit: str, *, base: str, create: bool) -> PushResult:
-        """Recreate the single local ``commit`` (parent ``base``) as a signed commit and move ``branch`` to it.
+        """Recreate the single local ``commit`` (first parent ``base``; a merge's further parents are on the remote
+        already) as a signed commit and move ``branch`` to it.
 
         For an approved decision request (ADR proposal 0078): fast-forward only, never forced. ``create``: the
         branch must not exist on GitHub yet; otherwise its head there must still be ``base``. The local branch is
