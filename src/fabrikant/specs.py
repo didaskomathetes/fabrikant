@@ -454,9 +454,12 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
 def identity_warnings(spec: dict) -> list[str]:
     """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
     ``sandboxed: true`` shell steps; and the deprecated step-level ``protected`` key (protected branches are a
-    project setting now: ``protected_branches``). Warnings only, never validation errors."""
+    project setting now: ``protected_branches``); push branch templates with variables a trigger does not provide
+    (:func:`fabrikant.pushtarget.template_warnings`). Warnings only, never validation errors."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
+        if isinstance(ldef, dict):
+            found += pushtarget.template_warnings(lname, ldef, spec)
         steps = ldef.get("steps") if isinstance(ldef, dict) else None
         for where, st in _walk_steps(steps, f"loop {lname} step"):
             exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)

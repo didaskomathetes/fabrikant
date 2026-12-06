@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from fabrikant.hosting import GitHubProvider, HostingNotSupported, PushCredentia
 from fabrikant.runmodel import DecisionStatus
 from fabrikant.runs import get_run
 from fabrikant.runstore import STORE, PreconditionError
+from fabrikant.specschema import SCHEMA_PATH
 
 OPERATOR = Actor.human("ann", "operator")
 S = DecisionStatus
@@ -345,7 +347,7 @@ def test_history_only_protected_paths_are_squashed_and_pushed_by_the_builder(hos
     assert _git(origin, "rev-list", "--count", f"main..{pushed}") == "1"
     assert _git(origin, "rev-parse", f"{pushed}^") == _git(repo, "rev-parse", "main")
     assert _git(origin, "rev-parse", f"{pushed}^{{tree}}") == head_tree
-    assert _git(origin, "log", "-1", "--format=%B", pushed).splitlines()[:2] == [f"touch {path}", "revert and app"]
+    assert _git(origin, "log", "-1", "--format=%B", pushed).split("\n\n")[:2] == [f"touch {path}", "revert and app"]
     assert _git(repo, "rev-parse", "feat") == pushed and minted == []
     assert _git(origin, "log", "--format=%H", f"main..{pushed}", "--", path) == ""  # never reaches the remote
 
@@ -500,3 +502,115 @@ def test_protected_branches_must_be_non_empty_names(projects_dir, tmp_path):
 
 def test_config_default_stays_the_builtin_set():
     assert config.PROTECTED_DEFAULT == ["main", "master"]
+
+
+# ── review findings: resume never binds (M2), detached pushes (L6), untriggered template variables ──────────
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_resumed_run_never_binds_from_its_variables():
+    """M2: on resume the ctx is rebuilt from the record, which holds step/LLM/agent outputs — never the branch."""
+    loop = _loop({"name": "g", "type": "git", "branch": "fab/{ticket}", "push": True})
+    run_id = _bound_run("dp", "")
+    target = pushtarget.start("dp", run_id, {}, loop, {"ticket": "chosen-by-an-agent"}, resuming=True)
+    assert target.branch == "" and pushtarget.run_branch("dp", run_id) == ""
+    target.bind_pr_head("feature/x")  # not the loop's target: still unbound
+    assert target.branch == ""
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_resumed_pr_loop_still_binds_the_hosts_pr_head():
+    loop = _loop({"name": "review", "type": "pr_review", "max_rounds": 1})
+    run_id = _bound_run("dp", "")
+    target = pushtarget.start("dp", run_id, {}, loop, {"pr_head_ref": "from-a-step"}, resuming=True)
+    assert target.branch == ""
+    target.bind_pr_head("feature/x")  # the code host's answer
+    assert pushtarget.run_branch("dp", run_id) == "feature/x"
+
+
+DETACH = {"name": "checkout", "type": "git", "branch": "{pr_head_ref}", "fetch": True, "detach": True}
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"name": "review", "type": "pr_review"},  # fix rounds by default
+        {"name": "review", "type": "pr_review", "max_rounds": 3},
+        {"name": "ship", "type": "git", "commit": {"message": "m"}, "push": True},
+    ],
+)
+def test_a_push_after_a_detached_checkout_fails_validation(later):
+    errors = pushtarget.validate_loop("l", _loop(DETACH, later))
+    assert any("detach" in e and later["name"] in e for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [DETACH, {"name": "review", "type": "pr_review", "max_rounds": 0}],
+        [DETACH, {"name": "co", "type": "git", "branch": "{pr_head_ref}"}, {"name": "review", "type": "pr_review"}],
+        [DETACH, {"name": "scan", "type": "shell", "cmd": "true"}],
+    ],
+    ids=["review-only", "checkout-again", "no-push"],
+)
+def test_a_detached_checkout_without_a_later_push_validates(steps):
+    assert pushtarget.validate_loop("l", _loop(*steps)) == []
+
+
+def test_spec_load_refuses_a_fix_round_after_a_detached_checkout(projects_dir, tmp_path):
+    (projects_dir / "dl.fabrikant.yaml").write_text(
+        f"name: dl\nroot: {tmp_path}\nloops:\n  r:\n    steps:\n"
+        "      - {name: co, type: git, branch: '{pr_head_ref}', fetch: true, detach: true}\n"
+        "      - {name: review, type: pr_review}\n"
+    )
+    with pytest.raises(ValueError, match="detached HEAD has no branch to push"):
+        specs.load_spec(projects_dir / "dl.fabrikant.yaml")
+
+
+def _pushing(branch: str, *triggers: dict) -> dict:
+    return _loop({"name": "g", "type": "git", "branch": branch, "push": True}, triggers=list(triggers) or None)
+
+
+def test_a_template_with_variables_no_trigger_provides_warns():
+    warnings = pushtarget.template_warnings("l", _pushing("fab/{ticket}", {"type": "cron", "cron": "0 * * * *"}), {})
+    assert len(warnings) == 1 and "ticket" in warnings[0] and "cron" in warnings[0]
+    issue = _pushing("fab/{pr_number}", {"type": "on_issue"})
+    assert "pr_number" in pushtarget.template_warnings("l", issue, {})[0]
+
+
+@pytest.mark.parametrize(
+    ("loop", "spec"),
+    [
+        (_pushing("fab/{issue_number}", {"type": "on_issue"}), {}),
+        (_pushing("{pr_head_ref}", {"type": "on_pr"}), {}),
+        (_pushing("fab/{ticket}", {"type": "on_webhook"}), {}),  # caller-chosen variables
+        (_pushing("fab/{ticket}"), {}),  # manual only: --var
+        (_pushing("fab/{team}-{run_id}", {"type": "cron", "cron": "0 * * * *"}), {"env": {"team": "x"}}),
+        (_loop({"name": "g", "type": "git", "branch": "fab/{ticket}"}, triggers=[{"type": "cron"}]), {}),  # no push
+    ],
+    ids=["issue", "pr", "webhook", "manual", "env-and-engine", "not-pushing"],
+)
+def test_templates_whose_variables_are_provided_do_not_warn(loop, spec):
+    assert pushtarget.template_warnings("l", loop, spec) == []
+
+
+def test_trigger_variables_match_what_the_triggers_pass():
+    from types import SimpleNamespace
+
+    from fabrikant.issue_context import issue_vars
+    from fabrikant.scheduler import pr_vars
+    from fabrikant.slack import ALERT_VARS
+
+    pr = SimpleNamespace(number=1, title="", url="", head_ref="", head_sha="", updated_at="", body="")
+    issue = SimpleNamespace(number=1, title="", body="", labels=[])
+    assert pushtarget.TRIGGER_VARS["on_pr"] == set(pr_vars(pr))
+    assert pushtarget.TRIGGER_VARS["on_issue"] == set(issue_vars(issue))
+    assert pushtarget.TRIGGER_VARS["on_slack"] == set(ALERT_VARS)
+    schema = json.loads(SCHEMA_PATH.read_text())
+    trigger_types = set(schema["$defs"]["trigger"]["properties"]["type"]["enum"])
+    assert set(pushtarget.TRIGGER_VARS) == trigger_types
+
+
+def test_load_warnings_name_an_untriggered_push_template(tmp_path):
+    spec = {"name": "p", "loops": {"l": _pushing("fab/{ticket}", {"type": "cron", "cron": "0 * * * *"})}}
+    assert any("ticket" in w for w in specs.identity_warnings(spec))

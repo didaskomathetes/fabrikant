@@ -11,10 +11,16 @@ Every pushing step of a loop names the same branch template (:func:`loop_templat
 A loop without pushing steps takes its last ``git`` ``branch`` template, else the pull request's head for an
 ``on_pr`` loop; agents pushing with ``python -m fabrikant.push`` push to it.
 
-The engine resolves the template with the run's start variables — trusted trigger data, before any step ran — and
-stores the result on the run record at once (:data:`PUSH_BRANCH_FIELD`; the run store refuses to change it once set).
-A template that does not resolve then leaves the run unbound (its pushes are refused), except for the pull request's
-head: the ``pr_review`` step binds it from the code host's answer (:meth:`RunTarget.bind_pr_head`).
+The engine resolves the template with the run's start variables — trigger data and ``initial_vars``, before any step
+ran — and stores the result on the run record at once (:data:`PUSH_BRANCH_FIELD`; the run store refuses to change it
+once set). A resumed run never resolves it: its variables include what steps, LLMs and agents produced, which must not
+choose the branch. A template that does not resolve at start leaves the run unbound (its pushes are refused), except
+for the pull request's head: the ``pr_review`` step binds it from the code host's answer
+(:meth:`RunTarget.bind_pr_head`), also after a resume.
+
+Start variables are only as trusted as whoever can start runs: a manual, API or MCP start passes ``initial_vars`` and
+so picks the branch within the template (protected branches still apply). :func:`template_warnings` names templates
+that use variables a loop's triggers do not provide.
 
 The push policy (:func:`fabrikant.pushpolicy.evaluate`) reads the binding by run id from the run record: in-process
 through :func:`bound_branch` (the engine names the running run with :func:`run_context`), for ``git_push`` requests
@@ -30,7 +36,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-from .context import _substitute, missing_vars
+from .context import _PLACEHOLDER_RE, _substitute, missing_vars
 from .failures import GitError
 from .i18n import t
 from .runmodel import PUSH_BRANCH_FIELD
@@ -53,22 +59,44 @@ def _fix_rounds(step: Mapping[str, object]) -> bool:
     return not (isinstance(rounds, str) and rounds.strip() == "0")
 
 
+def _steps(loop: Mapping[str, object]) -> list[tuple[str, Mapping[str, object]]]:
+    """``(step name, step)`` of every mapping step of ``loop``, in order."""
+    steps = loop.get("steps")
+    return [
+        (str(step.get("name") or f"step-{i}"), step)
+        for i, step in enumerate(steps if isinstance(steps, list) else [])
+        if isinstance(step, Mapping)
+    ]
+
+
+def _pushes(step: Mapping[str, object]) -> bool:
+    return (
+        bool(step.get("push")) if step.get("type") == "git" else step.get("type") == "pr_review" and _fix_rounds(step)
+    )
+
+
 def pushing_steps(loop: Mapping[str, object]) -> list[tuple[str, str]]:
     """``(step name, branch template)`` of every step of ``loop`` that pushes, in order."""
-    steps = loop.get("steps")
     out: list[tuple[str, str]] = []
     current: str | None = None
-    for i, step in enumerate(steps if isinstance(steps, list) else []):
-        if not isinstance(step, Mapping):
-            continue
-        name = str(step.get("name") or f"step-{i}")
-        if step.get("type") == "git":
-            if isinstance(step.get("branch"), str) and step["branch"].strip():
-                current = str(step["branch"]).strip()
-            if step.get("push"):
-                out.append((name, current or WORKDIR_TEMPLATE))
-        elif step.get("type") == "pr_review" and _fix_rounds(step):
-            out.append((name, current or PR_HEAD_TEMPLATE))
+    for name, step in _steps(loop):
+        if step.get("type") == "git" and isinstance(step.get("branch"), str) and str(step["branch"]).strip():
+            current = str(step["branch"]).strip()
+        if _pushes(step):
+            out.append((name, current or (WORKDIR_TEMPLATE if step.get("type") == "git" else PR_HEAD_TEMPLATE)))
+    return out
+
+
+def _detached_pushes(loop: Mapping[str, object]) -> list[tuple[str, str]]:
+    """``(pushing step, detach step)`` for every pushing step after a ``git`` ``detach: true`` checkout with no
+    checkout of a branch in between: it would push the detached HEAD, which has no branch."""
+    out: list[tuple[str, str]] = []
+    detached: str | None = None
+    for name, step in _steps(loop):
+        if step.get("type") == "git" and step.get("branch"):
+            detached = name if step.get("detach") else None
+        if detached and _pushes(step) and name != detached:
+            out.append((name, detached))
     return out
 
 
@@ -95,12 +123,54 @@ def loop_template(loop: Mapping[str, object]) -> str | None:
 
 
 def validate_loop(name: str, loop: Mapping[str, object]) -> list[str]:
-    """Error if the pushing steps of ``loop`` name different branch templates (a run pushes to one branch)."""
+    """Errors if the pushing steps of ``loop`` name different branch templates (a run pushes to one branch), or if a
+    step pushes after a detached checkout (``detach: true``: no branch to push)."""
+    errs = [t("pushtarget.detached_push", loop=name, step=s, detach=d) for s, d in _detached_pushes(loop)]
     steps = pushing_steps(loop)
-    if len({tpl for _step, tpl in steps}) <= 1:
+    if len({tpl for _step, tpl in steps}) > 1:
+        detail = ", ".join(f"{step} → {tpl}" for step, tpl in steps)
+        errs.append(t("pushtarget.several_branches", loop=name, steps=detail))
+    return errs
+
+
+# Variables the engine sets for every run before any step (engine._build_ctx), and those each trigger type passes.
+# ``None``: the trigger passes caller-chosen variables (any name). Kept in sync by tests/test_push_binding.py.
+ENGINE_VARS = frozenset(
+    {"project", "root", "spec_path", "workdir", "loop", "trigger", "note", "run_id", "fabrikant_home"}
+    | {"fabrikant_scripts", "branch", "head"}
+)
+TRIGGER_VARS: dict[str, frozenset[str] | None] = {
+    "cron": frozenset(),
+    "on_file": frozenset(),
+    "on_issue": frozenset({"issue_number", "issue_title", "issue_body", "issue_commit_type"}),
+    "on_pr": frozenset({"pr_number", "pr_title", "pr_url", "pr_head_ref", "pr_head_sha", "pr_updated_at", "pr_body"}),
+    "on_slack": frozenset({"alert_text", "alert_channel", "alert_ts"}),
+    "on_webhook": None,
+    "on_alert": None,
+    "manual": None,
+}
+
+
+def template_warnings(name: str, loop: Mapping[str, object], spec: Mapping[str, object]) -> list[str]:
+    """Warnings for a pushing loop whose branch template uses variables one of its triggers does not provide: runs
+    that trigger starts stay unbound (their pushes are refused). Not an error: a manual, API or MCP start may pass
+    them as ``initial_vars``."""
+    template = loop_template(loop)
+    if not template or not pushing_steps(loop):
         return []
-    detail = ", ".join(f"{step} → {tpl}" for step, tpl in steps)
-    return [t("pushtarget.several_branches", loop=name, steps=detail)]
+    env = spec.get("env")
+    known = ENGINE_VARS | (set(map(str, env)) if isinstance(env, Mapping) else set())
+    used = sorted(set(_PLACEHOLDER_RE.findall(template)) - known)
+    triggers = loop.get("triggers")
+    out = []
+    for trigger in triggers if isinstance(triggers, list) else []:
+        kind = str(trigger.get("type")) if isinstance(trigger, Mapping) else ""
+        provided = TRIGGER_VARS.get(kind)
+        if provided is not None and (missing := [v for v in used if v not in provided]):
+            out.append(
+                t("pushtarget.vars_not_triggered", loop=name, template=template, vars=", ".join(missing), trigger=kind)
+            )
+    return list(dict.fromkeys(out))
 
 
 def resolve(template: str | None, ctx: Mapping[str, object]) -> str:
@@ -152,10 +222,21 @@ class RunTarget:
             self.bind(branch)
 
 
-def start(project: str, run_id: str, record: dict, loop: Mapping[str, object], ctx: Mapping[str, object]) -> RunTarget:
-    """The run's target at run start or resume: the stored binding, else the loop template resolved with ``ctx``."""
+def start(
+    project: str,
+    run_id: str,
+    record: dict,
+    loop: Mapping[str, object],
+    ctx: Mapping[str, object],
+    *,
+    resuming: bool = False,
+) -> RunTarget:
+    """The run's target at run start or resume: the stored binding, else — at start only — the loop template resolved
+    with ``ctx``, the start variables. A resumed run's ``ctx`` is rebuilt from its record, which holds step, LLM and
+    agent outputs: an unbound run stays unbound then (only :meth:`RunTarget.bind_pr_head` binds it, from the code
+    host's answer)."""
     target = RunTarget(project, run_id, loop_template(loop), record)
-    if not target.branch and (branch := resolve(target.template, ctx)):
+    if not resuming and not target.branch and (branch := resolve(target.template, ctx)):
         target.bind(branch)
     return target
 

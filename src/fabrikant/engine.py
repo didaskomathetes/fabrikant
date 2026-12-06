@@ -993,8 +993,10 @@ def _run_loop(
         emit(line)
     try:
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
-        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran.
-        with pushtarget.run_context(pushtarget.start(project_name, run_id, record, loop, rn.ctx)):
+        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
+        # on resume, whose ctx holds step/LLM/agent outputs.
+        target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
+        with pushtarget.run_context(target):
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
