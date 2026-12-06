@@ -48,7 +48,7 @@ them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-a
   count as the local operator by convention: a local single-user convenience, **not** a boundary against an agent
   that has shell access on the same host (it could run the CLI itself; issue #341). Use `local` or `oidc` auth
   where agents run on the server host; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
-  a run that waits on a request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
+  a run that waits on an undecided request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
 - **Note:** a rejection needs one (it says why), an approval may carry one. It is stored with the decision and
   reaches a waiting run as the run variable `decision_note` (with `decision_status`, `decision_response` and
   `decision_result`), so a later step or a prompt (`{decision_note}`) can act on it; it is human input, entered as
@@ -57,14 +57,21 @@ them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-a
 - **Waiting:** whether a run waits is stored on the request (`blocks`; the kind gives the default — `git_push`
   blocks, but the `pr_review` fixer makes non-blocking ones). A run that made a blocking request pauses
   (`needs_approval`, `approval.decision_request`) until the response; the response wakes it (also after a server
-  restart). Rejecting the run withdraws its request.
+  restart). Rejecting the run withdraws its request. If the wake-up did not resume the run (its loop was paused or
+  disabled meanwhile, or the worker thread failed to start — logged), approving the run resumes it into the
+  decision once the request has its outcome.
 - **After a crash:** an approval runs the effect at once. An effect inside the database (or none) commits in the
-  same transaction as `applied`, so no crash can split them. An external effect (`git_push`) first records
-  `effect_started_at`; at the next server start every request still `approved` is reconciled: for `git_push` the
-  remote branch is searched for the commit with the request's `Fabrikant-Decision: <id>` trailer (then `applied`
-  with that commit), otherwise the patch is pushed again (safe: the push is fast-forward only against the head the
-  request saw), and if it no longer applies the request is `failed` with the reason. If the remote cannot be asked,
-  the outcome is unknown: `failed` with the reason, for a human. The waiting run is then woken once.
+  same transaction as `applied`, so no crash can split them. An external effect (`git_push`) is recorded as started
+  with the approval itself (`effect_started_at` and the process that runs it). If the effect raises — e.g. the host
+  accepted a push but the answer was lost — the reconciler is asked before `failed` or `stale` is recorded. At the
+  next server start every request still `approved` is reconciled in the background (HTTP serves at once): a request
+  whose effect another live process may still be running (a CLI approval during the start) is left alone for up to
+  10 minutes, unless that process is provably gone; then, for `git_push`, the remote branch is searched for the
+  commit with the request's `Fabrikant-Decision: <id>` trailer (then `applied` with that commit), otherwise the
+  patch is pushed again (safe: the push is fast-forward only against the head the request saw), and if it no longer
+  applies the request is `failed` with the reason. If the remote cannot be asked, the request stays `approved` and
+  is retried with exponential backoff (5 s doubling up to 5 min); only 24 hours after the approval is it `failed`
+  ("outcome unknown"), for a human. The waiting run is then woken once.
 - **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
   `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
   `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}`, `POST …/<id>/withdraw`.

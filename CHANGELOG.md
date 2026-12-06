@@ -19,18 +19,25 @@ All notable changes to fabrikant are documented here. The format follows
     or a parent directory matches; globs that never match a repository path, and a `decide` rule without a push
     identity or without a code host that can push as one (GitHub today), fail when the spec is loaded.
   - A patch is stored and shown whole or refused: over the size cap, binary or `.gitattributes`-made non-text
-    changes, symlink or submodule changes on protected paths, secret-shaped values in added lines or the message
-    (removing a hardcoded secret is allowed), or a patch that does not apply.
+    changes, symlink or submodule changes on protected paths, rename or copy headers, secret-shaped values in added
+    lines or the message (removing a hardcoded secret is allowed), or a patch that does not apply. Like every push,
+    a request (also one made over the API or MCP) is refused for a `block` path or a protected branch, at creation
+    and again before the push; the files a patch touches are read from the tree it produces, not its headers.
   - An approval applies the patch on its base and creates one commit through the code host as the push identity
     (a GitHub App whose token is minted per push for that repository, in memory only), fast-forward only; it fails
     if the result differs from the run's own commit, and becomes `stale` if the remote moved. The commit carries the
     trailer `Fabrikant-Decision: <id>`; the request's result names the pushed sha. The run's branch then follows the
     pushed commit.
-  - Crash recovery: an approved request's effect is recorded as started (`effect_started_at`) before an external
-    effect runs; at server start a request left `approved` is reconciled — for `git_push`, a commit with its trailer
-    on the remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the
-    observed head) or the request becomes `failed` with the reason — and its run is woken once. Database-only
-    effects commit in the same transaction as `applied`. A kind with an external effect must declare a reconciler.
+  - Crash recovery: an external effect is recorded as started with the approval (`effect_started_at`, and the
+    owning process in `effect_owner`, run store migration `0010`); an effect that raises is checked with the
+    reconciler before `failed` or `stale` is recorded (a push whose answer was lost ends `applied`). At server start,
+    in a background thread, a request left `approved` is reconciled once no live process still runs its effect (a
+    10-minute lease, cut short when the owner is provably gone) — for `git_push`, a commit with its trailer on the
+    remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the observed
+    head) or the request becomes `failed` with the reason — and its run is woken once. An unreachable host is
+    retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval.
+    Database-only effects commit in the same transaction as `applied`. A kind with an external effect must declare
+    a reconciler. Approving a run whose request is already decided resumes it (when the wake-up was dropped).
   - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
     request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
     non-blocking requests. A rejection needs a note, which reaches the run as the variable `decision_note` (with

@@ -218,8 +218,12 @@ Every push fabrikant makes is checked: `git` steps, the fix rounds of `pr_review
   (base + patch). A patch that cannot be shown whole and as text is refused: over 200,000 characters, a binary
   change or one that `.gitattributes` makes non-text, a symlink or submodule change on a protected path, a
   secret-shaped value in an added line or the commit message (refused, not masked; removing a hardcoded secret is
-  allowed) or a patch that does not apply on its base.
-- **Approval:** the patch is applied on its base and pushed as **one** commit through the code host as
+  allowed), a rename or copy header (pushes are diffed without renames) or a patch that does not apply on its base.
+  A request made over the API or MCP is refused like any push: a `block` path, or a protected branch (`main`,
+  `master`; the step's `protected` list does not apply to requests), at creation and again before the push. Which
+  files a patch touches — for the policy, the protected marks and the symlink check — is read from the tree the
+  patch produces on its base, not from the patch headers.
+- **Approval:** the policy is checked again, then the patch is applied on its base and pushed as **one** commit through the code host as
   `push_identity` (signed by the host), fast-forward only, never forced; the commit message gets the trailer
   `Fabrikant-Decision: <request id>`, which lets a server restart find a push it did not get to record. The result
   (`decision_result`, the request's `result`) names the pushed commit sha. If the result differs from the run's own
