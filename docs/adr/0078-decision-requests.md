@@ -1,6 +1,7 @@
 # ADR 0078: Decision requests — one mechanism for everything a human decides
 
-**Status:** Proposed (2026-12-04, revised 2026-12-05: from "typed change proposals" to decision requests)
+**Status:** Proposed (2026-12-04, revised 2026-12-05: from "typed change proposals" to decision requests; revised
+2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -102,10 +103,12 @@ flowchart LR
      `base_hash`, for `memory_change` the new entry. Removing a secret, or leaving an existing one untouched, is
      never refused, so a hard-coded credential can be deleted through a request.
    - **Agent-written subjects stay data:** validated, rendered escaped, never interpreted.
-   - **A `git_push` touches only `decide` paths:** a request may change only paths matched by a `decide` rule
-     of the protected-path policy (8). A patch that touches a `block` path or a protected default branch is
-     refused when the request is validated, and again when it is applied. Rename and copy patches are refused;
-     the touched paths are derived from the tree the patch produces on `base_sha`, not from the patch headers.
+   - **A `git_push` exists only where the policy asks for a decision:** its patch must touch a `decide` path of
+     the protected-path policy (8); a patch without one is refused, so the push identity is used only where a
+     human has to decide. A request names the run it pushes for, and its branch must be that run's bound branch
+     (8); a request without a run, for another branch, for a protected branch or touching a `block` path is
+     refused when it is validated, and again when it is applied. Rename and copy patches are refused; the
+     touched paths are derived from the tree the patch produces on `base_sha`, not from the patch headers.
    - **Context beyond the diff:** a change can be harmless in its hunks and harmful through what it does not
      show (a constant used differently elsewhere in the file, a caller that relies on the old behaviour). The
      review of a `git_push` can therefore expand every file to its full content — the file at `base_sha` with
@@ -114,7 +117,7 @@ flowchart LR
      the subject, so the expanded view is exactly as trustworthy as the diff; it is not stored with the request
      and does not count against the size cap. A `spec_change` shows the complete new spec beside the diff.
 
-4. **`git_push` applies the approved patch; history stays intact.**
+4. **`git_push` applies the approved patch; the subject decides, not the history.**
    - `base_sha` is the push boundary: the remote-published commit the pending commits start from. For an
      existing branch it is the remote branch head; for a new branch it is the merge-base of the pending commits
      with the remote, not the current head of the base branch (which would fold reversals of commits that
@@ -130,6 +133,13 @@ flowchart LR
    - Only the approved end state is published: intermediate agent commits never reach the remote. The agent's
      commit structure and authorship are not kept; the commit message can credit the builder
      (`Co-authored-by`), and develop branches are squash-merged anyway.
+   - **The net patch decides.** Whether a push needs a decision is read from the net patch (the diff from the
+     push base to the head), never from the per-commit history. If only the history touches a protected path
+     (changed, then reverted), the push service squashes the pending commits into one commit — the head's tree
+     on the push base, the squashed commits' subjects as its message — and pushes it as the builder: no request,
+     no push identity, and the protected change never reaches the remote. A `block` path is judged on the net
+     patch for the same reason: squashing removes it from the pushed history, so refusing on history would only
+     refuse pushes that cannot publish it.
 
 5. **Only humans decide, and only by a deterministic action.** Responding needs a human principal with the
    `operator` role (ADR 0030), through a UI control with a CSRF token or a CLI command. Agent actors — runs, MCP
@@ -168,20 +178,37 @@ flowchart LR
    would block every request; the server warns about it at start. Applying a change without a request
    (`direct`) is possible only for a human acting in the UI or CLI.
 
-8. **Protected paths are a project policy, checked by the push service.** The project declares
-   `protected_paths: [{paths: [<globs>], action: block | decide}]`. Every push fabrikant makes — from any step,
-   the pr_review fixer, the relay — goes through one push service that checks it: `block` refuses, `decide`
-   turns the push into a `git_push` request (stage 1: the relay and `python -m fabrikant.push` refuse a `decide`
-   push instead, see "Stages"). The request may touch only `decide` paths; `block` paths and protected default
-   branches are refused at validation and again at apply (3). A path is protected if it or a parent directory matches; globs that
-   can never match a repository path fail validation. Exceptions need no hand-kept file: an approved `git_push`
-   request is the exception. The guarantee has two strengths:
+8. **The push service's policy: one branch per run, protected branches, protected paths.** Every push fabrikant
+   makes — the `git` step, the pr_review fixer, `python -m fabrikant.push`, the relay, and the effect of an
+   approved `git_push` — is decided by one policy function of the push service, from server-owned inputs (the run
+   record, the project spec):
+   - **One bound push branch per run.** Each run has exactly one push target, bound by the engine at run start
+     and stored on the run, immutable afterwards. It comes from trusted sources only: the loop's `git` branch
+     template expanded with the run's start variables (trigger data, before any step ran), or the pull request's
+     head for PR loops (from the trigger, or from the code host's answer in the `pr_review` step). Every push and
+     every `git_push` request goes to that branch or is refused; a loop whose pushing steps name different branch
+     templates fails validation.
+   - **Protected branches** are never pushed: the project's `protected_branches` (names or globs) ∪ the
+     repository's default branch (asked from the code host, cached) ∪ `main`/`master` ∪ branches the host's
+     rulesets restrict (GitHub: readable with `metadata: read`; classic branch protection needs
+     `administration: read` and is not read). One resolver serves every push path; a host that cannot be asked
+     adds nothing, a host that fails to answer fails the check closed.
+   - **Protected paths:** the project declares `protected_paths: [{paths: [<globs>], action: block | decide}]`,
+     judged on the net patch (4): `block` refuses, `decide` turns the push into a `git_push` request (stage 1:
+     the relay and `python -m fabrikant.push` refuse a `decide` push instead, see "Stages"), protected paths only
+     in the history squash. A path is protected if it or a parent directory matches; globs that can never match
+     a repository path fail validation. Exceptions need no hand-kept file: an approved `git_push` request is the
+     exception.
+
+   The guarantee has two strengths:
    - **Enforced by the code host** only for paths the step's credential cannot write at all (workflow files
      without the `workflows` permission). A step that bypasses the push service cannot change them.
-   - **Cooperative for every other path** until there is one push path: a step that holds a ref-write
-     credential can push around the service. It becomes a boundary when steps hold no ref-write credential, the
-     push service alone writes refs, and the policy is resolved on the server from the spec, never from the
-     step's environment (follow-up #338).
+   - **Cooperative for every other path, and for the bound branch,** until there is one push path. In stage 1
+     the server-side paths (the `git` step, the fixer, the decision effect) apply the policy from server state;
+     child-side paths (`python -m fabrikant.push`, the relay) receive its inputs through their environment and
+     apply it cooperatively, and a step that holds a ref-write credential can push around it. It becomes a
+     boundary when steps hold no ref-write credential and the push service alone writes refs, with this same
+     policy function (follow-up #338).
 
 9. **Credentials come from the code host; effect and runtime credentials are separate contracts.**
    - **`SignedPush` is a server-side effect capability** (ADR 0076). The push identity's token is minted on
