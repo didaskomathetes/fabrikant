@@ -187,7 +187,10 @@ flowchart LR
      template expanded with the run's start variables (trigger data, before any step ran), or the pull request's
      head for PR loops (from the trigger, or from the code host's answer in the `pr_review` step). Every push and
      every `git_push` request goes to that branch or is refused; a loop whose pushing steps name different branch
-     templates fails validation.
+     templates fails validation. Start variables are only as trusted as whoever can start runs: a manual,
+     API or MCP start passes `initial_vars`, so anyone allowed to start a run of the loop chooses its branch
+     within what the template allows; protected branches still apply. Variables bound later (step, LLM and
+     agent outputs) never choose the branch, also not when a paused run resumes.
    - **Protected branches** are never pushed: the project's `protected_branches` (names or globs) ∪ the
      repository's default branch (asked from the code host, cached) ∪ `main`/`master` ∪ branches the host's
      rulesets restrict (GitHub: readable with `metadata: read`; classic branch protection needs
