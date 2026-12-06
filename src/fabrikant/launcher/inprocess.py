@@ -71,24 +71,44 @@ class SystemLane:
                 with self._lock:
                     self._busy -= 1
 
+    def _drop_queued(self) -> int:
+        """Remove every queued, not yet started item; returns how many. Runs after ``_closed``, so nothing
+        is added meanwhile."""
+        dropped = 0
+        while True:
+            try:
+                work = self._queue.get_nowait()
+            except queue.Empty:
+                return dropped
+            if work is not None:
+                dropped += 1
+
     @property
     def busy(self) -> int:
         return self._busy
 
     @property
     def waiting(self) -> int:
-        """Queued, not yet started work items (approximately, like `Queue.qsize`)."""
-        return self._queue.qsize()
+        """Queued, not yet started work items (approximately, like `Queue.qsize`); 0 once closed (queued work is
+        dropped, what is left are the workers' stop markers)."""
+        return 0 if self._closed else self._queue.qsize()
 
     def shutdown(self, timeout: float) -> bool:
-        """Refuse new work, run what is queued, wait up to ``timeout`` s. Idempotent; True if the lane is idle."""
+        """Refuse new work, drop what is queued, wait up to ``timeout`` s for the running work.
+
+        Queued items are dropped, not started: a shutdown must not begin new runs it then cannot wait for.
+        Dropping is safe because a queued trigger has not claimed anything yet (the claim happens inside the
+        work item); its trigger fires again after the restart. Idempotent; True if the lane is idle."""
         with self._lock:
             first = not self._closed
             self._closed = True
             threads = list(self._threads)
         if first:
+            dropped = self._drop_queued()
+            if dropped:
+                print(f"[fabrikant] system lane closed: {dropped} queued run(s) dropped, not started")
             for _ in threads:
-                self._queue.put(None)  # after the queued work: the workers finish it, then stop
+                self._queue.put(None)  # the workers finish their running item, then stop
         deadline = time.monotonic() + max(0.0, timeout)
         for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))

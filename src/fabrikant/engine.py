@@ -1102,6 +1102,14 @@ class _WorkerPool:
         self._queue.put(work)
 
     def shutdown(self) -> None:
+        """Stop the workers after their running item; queued, not yet started items are dropped (server end:
+        no new runs once the step processes are about to be killed; a queued trigger has claimed nothing yet
+        and fires again after the restart)."""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         for _ in range(self._size):
             self._queue.put(None)
 
@@ -1203,7 +1211,8 @@ def pool_status() -> LauncherStatus:
 
 
 def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
-    """Server end: drain the launcher if one was built (waits up to ``timeout`` s for system-lane work).
+    """Server end: drain the launcher if one was built (drops queued work, waits up to ``timeout`` s for running
+    system-lane work).
 
     The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
     instead of submitting to a drained pool."""

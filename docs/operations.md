@@ -76,8 +76,11 @@ default 2): beyond the cap, system-lane runs wait in the lane's queue. The cap i
 allowlist for `lane: system` only describes which loops belong there (specs are trusted operator config), it does
 not prove a loop is light. Shell steps in a system-lane loop default to a 120 s timeout instead of 600 s. The
 schedule view and MCP `queue_status` report the lane's cap and its running and queued runs (`system_workers`,
-`system_busy`, `system_queue`). At server end, fabrikant refuses new system-lane work and waits up to 30 s for
-the running and queued system-lane runs before it terminates step processes.
+`system_busy`, `system_queue`). At server end, fabrikant refuses new system-lane work, drops the queued (not yet
+started) system-lane runs, whose triggers fire again after the restart, and waits up to 20 s for the running ones;
+then it terminates all step process groups. A second SIGTERM/SIGHUP/Ctrl+C cuts the wait short, and the step
+processes are terminated anyway. The 20 s stay clearly below the Helm `terminationGracePeriodSeconds` (30 s); keep
+that margin if you lower the grace period.
 
 ## Parallel runs and worktrees (ADR 0028)
 

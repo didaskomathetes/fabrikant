@@ -77,7 +77,8 @@ class RunLauncher(Protocol):
         ...
 
     def shutdown(self, timeout: float = ...) -> bool:
-        """Drain the substrate (server end): refuse new system-lane work and wait
-        up to ``timeout`` s for the running and queued system-lane work. Returns
-        whether the system lane is idle. Idempotent, no-op if nothing is running."""
+        """Drain the substrate (server end): refuse new system-lane work, drop
+        the queued (not yet started) system-lane work and wait up to ``timeout`` s
+        for the running system-lane work. Returns whether the system lane is idle.
+        Idempotent, no-op if nothing is running."""
         ...

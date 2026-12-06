@@ -41,3 +41,35 @@ def test_serve_kills_process_groups_on_exit(monkeypatch):
     monkeypatch.setattr(procs, "kill_all", lambda: killed.append(True) or 2)
     server.serve(port=0, host="127.0.0.1")
     assert killed == [True]
+
+
+@pytest.mark.parametrize("interrupt", [SystemExit(128 + signal.SIGTERM), KeyboardInterrupt()])
+def test_kill_all_runs_when_the_drain_is_interrupted(monkeypatch, interrupt):
+    """A second SIGTERM/SIGHUP/Ctrl+C during the system-lane drain cuts it short, but the step process groups
+    are still killed (otherwise they keep running orphaned on the host)."""
+    killed = []
+
+    def interrupted_drain():
+        raise interrupt
+
+    monkeypatch.setattr(server, "shutdown_launcher", interrupted_drain)
+    monkeypatch.setattr(procs, "kill_all", lambda: killed.append(True) or 1)
+    with pytest.raises(type(interrupt)):
+        server._shutdown()
+    assert killed == [True]
+
+
+def test_kill_ignores_exit_signals_and_restores_the_handlers(monkeypatch):
+    """While the step process groups are killed, further exit signals are ignored; the handlers come back after."""
+    seen = {}
+
+    def kill_all():
+        seen.update({sig: signal.getsignal(sig) for sig in (*server.EXIT_SIGNALS, signal.SIGINT)})
+        return 0
+
+    before = {sig: signal.getsignal(sig) for sig in (*server.EXIT_SIGNALS, signal.SIGINT)}
+    monkeypatch.setattr(server, "shutdown_launcher", lambda: None)
+    monkeypatch.setattr(procs, "kill_all", kill_all)
+    server._shutdown()
+    assert set(seen.values()) == {signal.SIG_IGN}
+    assert {sig: signal.getsignal(sig) for sig in before} == before

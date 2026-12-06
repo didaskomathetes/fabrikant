@@ -385,7 +385,11 @@ def configured_workers() -> int:
 DEFAULT_SYSTEM_WORKERS = (
     2  # Concurrency cap of the system lane (`lane: system`), overridable via FABRIKANT_SYSTEM_WORKERS
 )
-SYSTEM_LANE_DRAIN_S = 30.0  # launcher shutdown: wait this long for running/queued system-lane work
+# Launcher shutdown: wait this long for running system-lane work (queued work is dropped). Clearly shorter than the
+# pod's grace period (Helm `terminationGracePeriodSeconds`, default 30 s) so killing the step process groups
+# afterwards still happens before SIGKILL; tests/test_system_lane.py checks the margin.
+SYSTEM_LANE_DRAIN_S = 20.0
+SHUTDOWN_KILL_MARGIN_S = 10.0  # grace period left after the drain for killing step processes and exiting
 SYSTEM_LANE_STEP_TIMEOUT_S = 120  # default timeout of shell steps in `lane: system` loops (shell default: 600)
 
 

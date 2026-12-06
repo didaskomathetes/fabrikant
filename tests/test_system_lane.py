@@ -166,7 +166,8 @@ def test_system_lane_cap_is_independent_of_the_worker_pool(monkeypatch):
         lau.shutdown(timeout=5)
 
 
-def test_shutdown_waits_for_running_and_queued_system_lane_work(lane_launcher):
+def test_shutdown_waits_for_running_but_drops_queued_system_lane_work(lane_launcher):
+    """Once the lane is closed, queued items are dropped, not started; only the running ones are awaited."""
     release, started, jobs = _blocking_jobs(3)
     finished = []
     for i, work in enumerate(jobs):
@@ -174,11 +175,36 @@ def test_shutdown_waits_for_running_and_queued_system_lane_work(lane_launcher):
     assert started[0].wait(5) and started[1].wait(5)
     # Busy lane, short deadline: shutdown reports it is not idle.
     assert lane_launcher.shutdown(timeout=0.1) is False
+    assert lane_launcher.status()["system_queue"] == 0  # the queued third item is gone
     with pytest.raises(RuntimeError, match="shut down"):
         lane_launcher.submit_system(lambda: None)  # refused once draining
     threading.Timer(0.2, release.set).start()
-    assert lane_launcher.shutdown(timeout=5) is True  # idempotent; waits for the queued item as well
-    assert sorted(finished) == [0, 1, 2]
+    assert lane_launcher.shutdown(timeout=5) is True  # idempotent; waits for the running items
+    assert sorted(finished) == [0, 1]
+    assert not started[2].is_set(), "a queued item was started during shutdown"
+
+
+def test_worker_pool_shutdown_drops_queued_work():
+    """The worker pool, too, starts no queued run once the server ends."""
+    pool = engine._WorkerPool(1)
+    release, started, jobs = _blocking_jobs(2)
+    pool.submit(jobs[0])
+    assert started[0].wait(5)
+    pool.submit(jobs[1])
+    pool.shutdown()
+    release.set()
+    assert _until(lambda: pool.busy == 0)
+    assert not started[1].wait(0.2), "a queued pool item was started after shutdown"
+
+
+def test_drain_timeout_leaves_the_pod_grace_period_for_the_kill():
+    """The drain must end clearly before Kubernetes sends SIGKILL, so the step process groups are still killed."""
+    import pathlib
+    import re
+
+    values = pathlib.Path(__file__).resolve().parents[1] / "deploy/helm/fabrikant/values.yaml"
+    grace = int(re.search(r"^terminationGracePeriodSeconds:\s*(\d+)", values.read_text(), re.M).group(1))
+    assert grace >= config.SYSTEM_LANE_DRAIN_S + config.SHUTDOWN_KILL_MARGIN_S
 
 
 def test_shutdown_without_lane_is_a_noop_and_refuses_later_work(lane_launcher):
