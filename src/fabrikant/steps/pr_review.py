@@ -92,13 +92,12 @@ import os
 import re
 import time
 
-from .. import config
 from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
-from ..pushpolicy import PushNeedsDecision
+from ..pushpolicy import PushNeedsDecision, is_protected_branch
 from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
@@ -691,10 +690,10 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     _git(ctx, base, "add", STAGE_ALL)
     _git(ctx, base, "commit", "-m", _substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx))
     branch = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-    if branch in (step.get("protected") or config.PROTECTED_DEFAULT) or branch == "HEAD":
+    if is_protected_branch(branch, step.get("protected")):
         return failed(t("steps.pr_review.pr_review_blocked_fix_push", branch=branch), FailureKind.ENVIRONMENT)
     try:
-        pushed = push_branch(base, branch, protected=step.get("protected") or config.PROTECTED_DEFAULT)
+        pushed = push_branch(base, branch, protected=step.get("protected"))
     except PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
         return request_push_decision(ctx, needs, wait=False)
     sha = _git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit

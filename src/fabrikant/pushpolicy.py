@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from . import gitops
+from . import config, gitops
 from .failures import GitError
 from .gitauth import origin_url
 from .gitenv import hardened_git_env
@@ -312,6 +312,27 @@ class PushNeedsDecision(GitError):
         self.policy = policy
 
 
+def is_protected_branch(branch: str, protected: Iterable[str] | None = None) -> bool:
+    """Whether fabrikant never pushes ``branch``: a protected branch (``protected``, default
+    :data:`fabrikant.config.PROTECTED_DEFAULT`) or a detached ``HEAD``."""
+    return branch == "HEAD" or branch in (list(protected or ()) or config.PROTECTED_DEFAULT)
+
+
+def refuse_protected_branch(branch: str, protected: Iterable[str] | None = None) -> None:
+    """:class:`GitError` if ``branch`` is protected (:func:`is_protected_branch`): the check of every push service
+    (:func:`fabrikant.apicommit.push_branch`, the ``git_push`` decision request)."""
+    if is_protected_branch(branch, protected):
+        msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
+        raise GitError(msg, msg)
+
+
+def refuse_blocked(policy: PushPolicy, branch: str, paths: Iterable[str]) -> None:
+    """:class:`PushBlocked` if one of ``paths`` is a ``block`` path of ``policy`` (block wins over decide)."""
+    if blocked := policy.matched(paths, PolicyAction.BLOCK):
+        msg = t("pushpolicy.blocked", branch=branch, paths=", ".join(blocked))
+        raise PushBlocked(msg, msg)
+
+
 def enforce(root: Path, branch: str, *, policy: PushPolicy | None = None) -> PushPlan | None:
     """Check a push of ``branch`` against the protected-path policy; returns the plan (``None`` without rules).
 
@@ -320,9 +341,7 @@ def enforce(root: Path, branch: str, *, policy: PushPolicy | None = None) -> Pus
     if not policy.active:
         return None
     plan = plan_push(root, branch, tracked=_synced(Path(root), branch))
-    if blocked := policy.matched(plan.touched, PolicyAction.BLOCK):
-        msg = t("pushpolicy.blocked", branch=branch, paths=", ".join(blocked))
-        raise PushBlocked(msg, msg)
+    refuse_blocked(policy, branch, plan.touched)
     if decide := policy.matched(plan.touched, PolicyAction.DECIDE):
         raise PushNeedsDecision(plan, decide, policy)
     return plan

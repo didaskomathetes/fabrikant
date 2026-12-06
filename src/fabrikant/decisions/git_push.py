@@ -8,9 +8,12 @@ Subject (immutable, the thing itself — what is shown is what is pushed)::
 start from. Either way it must be published on the remote (reachable from one of its branch heads) and, for a
 request made from a push, an ancestor of the run's head. The patch is ``git diff`` text from ``base_sha`` to the
 run's head: stored and shown whole. Refused, never cut or masked: over :data:`PATCH_MAX_CHARS`, a binary change
-(also one that only ``.gitattributes`` makes non-textual), a symlink or submodule change on a protected path, a
-secret-shaped value in an added line or the message (a removed secret may be removed: that is the fix), or a patch
-that does not apply on ``base_sha``.
+(also one that only ``.gitattributes`` makes non-textual), a rename or copy header, a secret-shaped value in an added
+line or the message (a removed secret may be removed: that is the fix), or a patch that does not apply on
+``base_sha``. Refused like every push service refuses them (:func:`check_policy`, at creation and again before the
+push): a protected branch, a ``block`` path, and a symlink or submodule change on a protected path. The paths policy,
+review and these checks look at are those ``git apply`` changes on ``base_sha`` (:meth:`Project.applied`), never
+the names in the patch headers.
 
 Effect of an approval (:meth:`GitPush.apply`): the patch is applied on ``base_sha`` in a temporary index of the
 project repository, the resulting tree is compared with the run's own commit where it is available (mismatch →
@@ -30,7 +33,7 @@ import contextlib
 import os
 import re
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,7 +62,9 @@ _LOCAL_AUTHOR = {
     "GIT_COMMITTER_NAME": "fabrikant",
     "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
 }
-_MODE_HEADERS = ("new file mode ", "deleted file mode ", "old mode ", "new mode ")
+# Headers of a rename or copy: the git step diffs with --no-renames, so they are never legitimate here, and the
+# header paths would differ from what `git apply` changes.
+_RENAME_HEADERS = ("rename from ", "rename to ", "copy from ", "copy to ")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 COAUTHOR_TRAILER = "Co-authored-by"
 DECISION_TRAILER = "Fabrikant-Decision"  # idempotency key of the effect commit: the request id
@@ -97,11 +102,9 @@ class FilePatch:
     def binary(self) -> bool:
         return any(ln.startswith(("Binary files ", "GIT binary patch")) for ln in self.header + self.body[:1])
 
-    @property
-    def modes(self) -> set[str]:
-        modes = {ln.rsplit(" ", 1)[-1] for ln in self.header if ln.startswith(_MODE_HEADERS)}
-        modes |= {ln.split(" ")[2] for ln in self.header if ln.startswith("index ") and ln.count(" ") == 2}
-        return modes
+    def renamed_paths(self) -> list[str]:
+        """Old and new paths of a rename or copy header (empty for a plain change)."""
+        return [_unquote(ln.split(" ", 2)[2]) for ln in self.header if ln.startswith(_RENAME_HEADERS)]
 
     @property
     def deleted(self) -> bool:
@@ -196,7 +199,8 @@ class Project:
             raise RequestInvalid(t("git_push.project_unusable", project=name, error=e)) from e
         return cls(name, spec, top, origin_url(top, push=True), PushPolicy.from_spec(spec))
 
-    def protected(self, paths: list[str]) -> set[str]:
+    def protected(self, paths: Iterable[str]) -> set[str]:
+        paths = list(paths)
         return set(self.policy.matched(paths, PolicyAction.DECIDE)) | set(
             self.policy.matched(paths, PolicyAction.BLOCK)
         )
@@ -276,6 +280,53 @@ class Project:
         git(self.top, "read-tree", str(subject["base_sha"]), env=env)
         args = ["apply", "--cached", "--whitespace=nowarn", *(["--check"] if check else []), "-"]
         git(self.top, *args, stdin=str(subject["patch"]), env=env)
+
+    def applied(self, subject: Mapping[str, Any]) -> Applied:
+        """The patch applied on ``base_sha`` (:class:`GitError` if it does not apply): its tree and what it changes."""
+        self.ensure_base(str(subject["branch"]), str(subject["base_sha"]))
+        with self.temp_index() as env:
+            self.apply_on_base(subject, env)
+            tree = git(self.top, "write-tree", env=env).strip()
+            raw = git(self.top, "diff-index", "--cached", "--raw", "-z", *_DIFF_OPTS, str(subject["base_sha"]), env=env)
+        return Applied(tree, _raw_changes(raw))
+
+    def touched(self, subject: Mapping[str, Any]) -> set[str]:
+        """Every path the patch changes, as ``git apply`` changes it on ``base_sha`` (not as its headers say)."""
+        return set(self.applied(subject).changes)
+
+
+@dataclass(frozen=True)
+class Applied:
+    """A patch applied on its base: the resulting ``tree`` and the ``changes`` (path → old and new mode)."""
+
+    tree: str
+    changes: Mapping[str, frozenset[str]]
+
+    def special(self, paths: Iterable[str]) -> list[str]:
+        """Those of ``paths`` that are or become a symlink or submodule."""
+        return sorted(p for p in paths if self.changes.get(p, frozenset()) & SPECIAL_MODES)
+
+
+def _raw_changes(raw: str) -> dict[str, frozenset[str]]:
+    """``path → {old mode, new mode}`` from ``git diff-index --raw -z --no-renames`` output."""
+    parts = raw.split("\0")
+    out: dict[str, frozenset[str]] = {}
+    for meta, path in zip(parts[::2], parts[1::2], strict=False):
+        if meta.startswith(":"):
+            old, new = meta[1:].split(" ")[:2]
+            out[path] = frozenset({old, new})
+    return out
+
+
+def check_policy(proj: Project, branch: str, applied: Applied) -> None:
+    """Refuse what the push identity never pushes (ADR proposal 0078, decision 8), as every push service does:
+    a protected branch (:func:`~fabrikant.pushpolicy.refuse_protected_branch`), a ``block`` path
+    (:func:`~fabrikant.pushpolicy.refuse_blocked`, :class:`GitError`) and a symlink or submodule on a protected path
+    (:class:`RequestInvalid`). Paths are those of the applied tree."""
+    pushpolicy.refuse_protected_branch(branch)
+    pushpolicy.refuse_blocked(proj.policy, branch, applied.changes)
+    if special := applied.special(proj.protected(applied.changes)):
+        raise RequestInvalid(t("git_push.special_mode", paths=", ".join(special)))
 
 
 # ── creating a request from a push ───────────────────────────────────────────
@@ -371,6 +422,8 @@ class GitPush(Kind):
         files = split_patch(patch)
         if not files:
             raise RequestInvalid(t("git_push.empty_patch"))
+        if renamed := sorted({p for f in files for p in f.renamed_paths()}):
+            raise RequestInvalid(t("git_push.rename", paths=", ".join(renamed)))
         # Only what the push adds is checked: a removed or unchanged line is already on the remote, and refusing
         # it would refuse the very change that removes a hardcoded secret.
         added = [ln for f in files for ln in f.added_lines()]
@@ -378,19 +431,23 @@ class GitPush(Kind):
             raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
         if binary := [f.path for f in files if f.binary]:
             raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
+        try:
+            pushpolicy.refuse_protected_branch(branch)  # before any git work
+        except GitError as e:
+            raise RequestInvalid(str(e)) from e
         proj = Project.load(project)
-        protected = proj.protected([f.path for f in files])
-        if special := [f.path for f in files if f.path in protected and f.modes & SPECIAL_MODES]:
-            raise RequestInvalid(t("git_push.special_mode", paths=", ".join(special)))
         stored = {"branch": branch, "base_sha": base, "new_branch": new_branch, "message": message, "patch": patch}
         proj.ensure_base(branch, base)
         if not proj.published(base):
             raise RequestInvalid(t("git_push.base_not_published", base=base[:12]))
-        with proj.temp_index() as env:
-            try:
-                proj.apply_on_base(stored, env, check=True)
-            except GitError as e:
-                raise RequestInvalid(t("git_push.does_not_apply", error=e)) from e
+        try:
+            applied = proj.applied(stored)
+        except GitError as e:
+            raise RequestInvalid(t("git_push.does_not_apply", error=e)) from e
+        try:
+            check_policy(proj, branch, applied)
+        except GitError as e:
+            raise RequestInvalid(str(e)) from e
         return stored
 
     def summary(self, req: DecisionRequest) -> str:
@@ -404,7 +461,8 @@ class GitPush(Kind):
         files = split_patch(str(s["patch"]))
         protected = set(req.context.get("protected_paths") or [])
         with contextlib.suppress(RequestInvalid, GitError):
-            protected |= Project.load(req.project).protected([f.path for f in files])
+            proj = Project.load(req.project)
+            protected |= proj.protected(proj.touched(s))  # what git apply changes, not what the headers say
         rows = [
             {
                 "path": f.path,
@@ -450,6 +508,7 @@ class GitPush(Kind):
 
         s = req.subject
         proj = Project.load(req.project)
+        pushpolicy.refuse_protected_branch(str(s["branch"]))  # again: the policy may have changed since creation
         if reason := self.stale_reason(req):
             raise SubjectStale(reason)
         host = signed_push_host(dict(proj.spec), proj.remote or None)
@@ -457,7 +516,9 @@ class GitPush(Kind):
             raise RuntimeError(t("pushpolicy.decide_needs_capability"))
         if not proj.policy.identity:
             raise RuntimeError(t("pushpolicy.decide_needs_identity", key=pushpolicy.PUSH_IDENTITY_KEY))
-        tree, local = self._commit(proj, s, req.id)
+        applied = proj.applied(s)
+        check_policy(proj, str(s["branch"]), applied)
+        tree, local = applied.tree, self._commit(proj, s, applied.tree, req.id)
         head = str(req.context.get("head_sha") or "")
         if head and proj.has_object(head):
             try:
@@ -506,13 +567,9 @@ class GitPush(Kind):
         return None
 
     @staticmethod
-    def _commit(proj: Project, subject: Mapping[str, Any], request_id: str) -> tuple[str, str]:
-        """``(tree, commit)``: the patch applied on ``base_sha`` as a local single-parent commit whose message
-        carries the request id as :data:`DECISION_TRAILER`."""
-        proj.ensure_base(str(subject["branch"]), str(subject["base_sha"]))
-        with proj.temp_index() as env:
-            proj.apply_on_base(subject, env)
-            tree = git(proj.top, "write-tree", env=env).strip()
+    def _commit(proj: Project, subject: Mapping[str, Any], tree: str, request_id: str) -> str:
+        """The applied ``tree`` on ``base_sha`` as a local single-parent commit whose message carries the request
+        id as :data:`DECISION_TRAILER`."""
         base = str(subject["base_sha"])
         message = git(
             proj.top,
@@ -521,8 +578,7 @@ class GitPush(Kind):
             f"{DECISION_TRAILER}: {request_id}",
             stdin=str(subject["message"]).rstrip("\n") + "\n",
         )
-        commit = git(proj.top, "commit-tree", tree, "-p", base, stdin=message, env=_LOCAL_AUTHOR)
-        return tree, commit.strip()
+        return git(proj.top, "commit-tree", tree, "-p", base, stdin=message, env=_LOCAL_AUTHOR).strip()
 
     @staticmethod
     def _align_local(proj: Project, branch: str, sha: str, tree: str) -> None:

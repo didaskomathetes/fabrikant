@@ -42,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, gitops, netretry, pushpolicy
+from . import gitops, netretry, pushpolicy
 from .failures import GitError, classify_exception, exit_code
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
@@ -322,9 +322,7 @@ def push_branch(
     hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
 
     root = Path(root)
-    if branch == "HEAD" or branch in (protected or config.PROTECTED_DEFAULT):
-        msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
-        raise GitError(msg, msg)
+    pushpolicy.refuse_protected_branch(branch, protected)
     pushpolicy.enforce(root, branch)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
         gitops._git_push(root, branch, force=force)

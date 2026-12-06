@@ -773,3 +773,79 @@ def test_an_unreachable_host_at_recovery_leaves_the_outcome_to_a_human(host, pro
     req = service.get(request_id)
     assert req.status is S.FAILED and "outcome unknown" in (req.result or "") and "unreachable" in (req.result or "")
     assert len(calls) == service.RECOVER_ATTEMPTS and minted == []
+
+
+# ── the push identity only where the policy asks: block paths, protected branches, renames ──
+
+
+def _forge(subject: dict, **kw):
+    """A stored request that never went through ``validate`` (an older version, or a store written directly)."""
+    from fabrikant.decisions.model import DecisionRequest, new_request_id
+
+    req = DecisionRequest(
+        id=new_request_id(),
+        kind="git_push",
+        source="mcp:s",
+        subject=subject,
+        requested_by="mcp:s",
+        requested_at=store.utc_now(),
+        project="dp",
+        **kw,
+    )
+    return store.decision_store().insert(req)
+
+
+def test_a_block_path_is_refused_at_creation(project):
+    with pytest.raises(RequestInvalid, match="secrets/key.txt"):
+        _create(_subject(project, _patch(project, "secrets/key.txt", "k\n"), new_branch=True))
+
+
+@pytest.mark.parametrize("branch", ["main", "master"])
+def test_a_protected_branch_is_refused_at_creation(project, branch):
+    with pytest.raises(RequestInvalid, match="protected branch"):
+        _create({**_subject(project, _patch(project, WORKFLOW, "on: push\n")), "branch": branch})
+
+
+def test_a_block_path_is_refused_again_at_approval(host, project):
+    _origin, minted = host[1], host[3]
+    req = _forge(_subject(project, _patch(project, "secrets/key.txt", "k\n"), new_branch=True))
+    decided = service.respond(req.id, "approve", actor=OPERATOR)
+    assert decided.status is S.FAILED and "secrets/key.txt" in (decided.result or "")
+    assert minted == [] and _git(host[1], "branch", "--list", "feat") == ""
+
+
+def test_a_protected_branch_is_refused_again_at_approval(host, project):
+    origin, minted = host[1], host[3]
+    main = _git(origin, "rev-parse", "main")
+    req = _forge({**_subject(project, _patch(project, WORKFLOW, "on: push\n")), "branch": "main", "new_branch": False})
+    decided = service.respond(req.id, "approve", actor=OPERATOR)
+    assert decided.status is S.FAILED and "protected branch" in (decided.result or "")
+    assert minted == [] and _git(origin, "rev-parse", "main") == main
+
+
+def _rename_patch(kind: str, old: str, new: str) -> str:
+    return f"diff --git a/{old} b/{new}\nsimilarity index 100%\n{kind} from {old}\n{kind} to {new}\n"
+
+
+@pytest.mark.parametrize(
+    ("kind", "old", "new"),
+    [("rename", "docs/x.yml", WORKFLOW), ("copy", "docs/x.yml", WORKFLOW), ("rename", WORKFLOW, "docs/x.yml")],
+)
+def test_rename_and_copy_patches_are_refused(project, kind, old, new):
+    _commit_main(project, old, "on: push\n")
+    with pytest.raises(RequestInvalid, match="rename or copy") as e:
+        _create(_subject(project, _rename_patch(kind, old, new), new_branch=True))
+    assert old in str(e.value) and new in str(e.value)
+
+
+def test_policy_paths_come_from_the_applied_tree_not_the_patch_headers(project):
+    """A header that names one file while ``git apply`` changes another is judged by what it changes."""
+    _commit_main(project, "docs/x.yml", "a\n")
+    hidden = (
+        "diff --git a/docs/x.yml b/secrets/x.yml\ndeleted file mode 100644\n"
+        "--- a/docs/x.yml\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+    )
+    proj = git_push.Project.load("dp")
+    assert proj.touched(_subject(project, hidden)) == {"docs/x.yml"}
+    rename = _rename_patch("rename", "docs/x.yml", "secrets/x.yml")
+    assert proj.touched(_subject(project, rename)) == {"docs/x.yml", "secrets/x.yml"}

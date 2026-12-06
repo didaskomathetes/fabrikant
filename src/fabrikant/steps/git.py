@@ -26,7 +26,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .. import config, netretry
+from .. import netretry
 from ..apicommit import push_branch
 from ..context import _substitute, missing_vars
 from ..decisions.model import Actor, DecisionError, DecisionRequest
@@ -36,7 +36,7 @@ from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..pushpolicy import PushNeedsDecision
+from ..pushpolicy import PushNeedsDecision, is_protected_branch
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -203,9 +203,9 @@ def _step_git(ctx: dict, step: dict) -> dict:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
             summary_parts.append("commit")
     if step.get("push"):
-        protected = step.get("protected") or config.PROTECTED_DEFAULT
+        protected = step.get("protected")
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-        if cur in protected or cur == "HEAD":
+        if is_protected_branch(cur, protected):
             return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
         validate_branch_name(cur)
         try:

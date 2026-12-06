@@ -855,6 +855,7 @@ MESSAGES: dict[str, str] = {
     "git_push.empty_patch": "git_push refused: the patch changes no file",
     "git_push.binary": "git_push refused: these changes cannot be reviewed as text (binary, or made non-textual by .gitattributes): {paths}",
     "git_push.special_mode": "git_push refused: symlink or submodule changes on protected paths: {paths}",
+    "git_push.rename": "git_push refused: a rename or copy (pushes are diffed without renames; these paths would differ from what is applied): {paths}",
     "git_push.does_not_apply": "git_push refused: the patch does not apply on base_sha: {error}",
     "git_push.summary": "push {branch}: {n} file(s) — {message}",
     "git_push.stale_branch_exists": "branch {branch} now exists on the remote ({remote}): the request was for a new branch",

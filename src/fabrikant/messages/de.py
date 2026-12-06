@@ -855,6 +855,7 @@ MESSAGES: dict[str, str] = {
     "git_push.empty_patch": "git_push abgelehnt: der Patch ändert keine Datei",
     "git_push.binary": "git_push abgelehnt: diese Änderungen lassen sich nicht als Text prüfen (binär oder per .gitattributes nicht-textuell): {paths}",
     "git_push.special_mode": "git_push abgelehnt: Symlink- oder Submodul-Änderungen auf geschützten Pfaden: {paths}",
+    "git_push.rename": "git_push abgelehnt: eine Umbenennung oder Kopie (Pushes werden ohne Umbenennungen gedifft; diese Pfade wichen von dem ab, was angewendet wird): {paths}",
     "git_push.does_not_apply": "git_push abgelehnt: der Patch lässt sich nicht auf base_sha anwenden: {error}",
     "git_push.summary": "Push {branch}: {n} Datei(en) — {message}",
     "git_push.stale_branch_exists": "Branch {branch} existiert jetzt auf dem Remote ({remote}): die Anfrage galt einem neuen Branch",
