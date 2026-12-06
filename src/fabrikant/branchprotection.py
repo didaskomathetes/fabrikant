@@ -11,7 +11,7 @@ it is a detached ``HEAD`` or matches the effective set:
 
 Host answers are cached per repository (and branch) for :data:`CACHE_TTL_S`. A host without these operations
 (:class:`~fabrikant.hosting.HostingNotSupported`, a documented gap) or without credentials adds nothing; a host
-that has them but fails to answer fails the check closed (:class:`~fabrikant.failures.GitError`), so a flaky API
+that has them but fails to answer fails the check closed (:class:`HostCheckFailed`, retryable), so a flaky API
 never lets a push to an undetected protected branch through.
 """
 
@@ -25,8 +25,9 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from . import config
-from .failures import GitError
+from .failures import Failure, GitError, classify_exception
 from .i18n import t
+from .runmodel import FailureKind
 
 PROTECTED_BRANCHES_KEY = "protected_branches"
 REPO_KEY = "github"  # the project's repository on its code host (owner/name, as for every provider step)
@@ -38,6 +39,17 @@ RESTRICTING_RULES = frozenset({"pull_request", "update"})
 _log = logging.getLogger(__name__)
 _cache: dict[tuple[str, ...], tuple[float, Any]] = {}
 _cache_lock = threading.Lock()
+
+
+class HostCheckFailed(GitError):
+    """The code host did not answer a protected-branch question: nothing is pushed now, but the failure is
+    ``transient`` (retry chains and the decision recovery try again) — unless the cause itself is classified as an
+    ``environment`` failure (missing rights, bad credentials), which a retry does not fix."""
+
+    def __init__(self, message: str, cause: BaseException):
+        super().__init__(message, message)
+        kind = classify_exception(cause).kind
+        self.failure = Failure(kind if kind is FailureKind.ENVIRONMENT else FailureKind.TRANSIENT)
 
 
 def configured(spec: Mapping[str, object] | None) -> tuple[str, ...]:
@@ -76,7 +88,7 @@ def _cached(key: tuple[str, ...], fetch: Callable[[], Any]) -> Any:
 
 def _ask_host(spec: Mapping[str, object], what: str, call: Callable[[Any, str], Any], *key: str) -> Any:
     """``call(provider, repo)`` for the project's repository; ``None`` if the project names none, the host lacks the
-    operation or has no credentials. Other failures raise :class:`GitError` (fail closed)."""
+    operation or has no credentials. Other failures raise :class:`HostCheckFailed` (fail closed, retryable)."""
     from .hosting import HostingNotSupported, get_provider
 
     repo = spec.get(REPO_KEY)
@@ -93,8 +105,7 @@ def _ask_host(spec: Mapping[str, object], what: str, call: Callable[[Any, str], 
         except HostingNotSupported:
             return None
         except Exception as e:  # noqa: BLE001 — any host failure: refuse rather than push unchecked
-            msg = t("branchprotection.host_failed", what=what, repo=repo, error=e)
-            raise GitError(msg, msg) from e
+            raise HostCheckFailed(t("branchprotection.host_failed", what=what, repo=repo, error=e), e) from e
 
     return _cached((what, repo, *key), fetch)
 

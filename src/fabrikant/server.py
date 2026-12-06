@@ -323,7 +323,11 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         payload = self._read_json()
         if payload is not None:
             actor = self._decision_actor
-            self._decision_response(lambda: decision_api.respond_payload(request_id, payload, actor, wake_waiting_run))
+            self._decision_response(
+                lambda: decision_api.respond_payload(
+                    request_id, payload, actor, wake_waiting_run, start_decision_recovery
+                )
+            )
 
     def _withdraw_decision(self, request_id: str) -> None:
         """POST /api/decision-requests/<id>/withdraw"""

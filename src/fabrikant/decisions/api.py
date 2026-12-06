@@ -90,9 +90,13 @@ def create_payload(body: Mapping[str, Any], actor: Actor, *, source: str | None 
 
 
 def respond_payload(
-    request_id: str, body: Mapping[str, Any], actor: Actor, wake: service.Waker | None = None
+    request_id: str,
+    body: Mapping[str, Any],
+    actor: Actor,
+    wake: service.Waker | None = None,
+    retry: service.Retry | None = None,
 ) -> dict[str, Any]:
-    req = service.respond(request_id, body.get("response"), body.get("note"), actor=actor, wake=wake)
+    req = service.respond(request_id, body.get("response"), body.get("note"), actor=actor, wake=wake, retry=retry)
     return {"ok": True, "request": list_item(req)}
 
 

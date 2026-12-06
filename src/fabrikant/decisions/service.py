@@ -2,7 +2,9 @@
 
 - :func:`create` — any actor (agents too) asks; the kind validates the subject;
 - :func:`respond` — only a human operator answers (decision 5); a rejection needs a note. An approval runs the
-  kind's effect at once (``approved → applied | failed``, or ``stale``), exactly once (compare-and-set);
+  kind's effect at once (``approved → applied | failed``, or ``stale``), exactly once (compare-and-set); a
+  ``transient`` failure of an ``external`` effect (the code host did not answer) leaves the request ``approved`` and
+  hands it to the caller's ``retry`` (the server runs :func:`recover` in the background, with backoff);
 - :func:`withdraw` — the source (or a human operator) cancels a pending request;
 - ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is resumed by the
   caller's waker (the server starts a resume worker, the CLI resumes synchronously) — no polling;
@@ -21,8 +23,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .. import config
+from ..failures import classify_exception
 from ..i18n import t
-from ..runmodel import DecisionStatus
+from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from . import store as _store
 from .kinds import EffectClass, Kind, SubjectStale, get_kind
@@ -44,6 +47,8 @@ RESULT_MAX_CHARS = 2_000
 
 #: Resumes the run a request blocks (called with the decided request).
 Waker = Callable[[DecisionRequest], None]
+#: Schedules a background recovery (:func:`recover`) for a request a transient failure left ``approved``.
+Retry = Callable[[], object]
 
 
 def create(
@@ -134,12 +139,20 @@ def _wake(req: DecisionRequest, wake: Waker | None) -> None:
 
 
 def respond(
-    request_id: str, response: object, note: object = None, *, actor: Actor, wake: Waker | None = None
+    request_id: str,
+    response: object,
+    note: object = None,
+    *,
+    actor: Actor,
+    wake: Waker | None = None,
+    retry: Retry | None = None,
 ) -> DecisionRequest:
     """Answer a pending request as ``actor`` (a human operator; agents never respond).
 
     ``reject`` needs a ``note``; ``approve`` may carry one. An approval first checks the subject is still current
-    (else ``stale``), then applies it: ``applied`` with the result, or ``failed`` with the reason."""
+    (else ``stale``), then applies it: ``applied`` with the result, or ``failed`` with the reason. A transient
+    failure leaves it ``approved``: ``retry`` is called (no run is woken until recovery settles it); without one,
+    the next server start recovers it."""
     if actor.kind is ActorKind.MACHINE:
         raise RequestForbidden(t("decisions.respond_machine", actor=actor.name))
     if not actor.may_respond:
@@ -169,6 +182,10 @@ def respond(
             req = _apply(ds, kind, req)
         except RequestConflict:
             return ds.require(req.id)  # settled by a concurrent recovery, which woke the run
+        if req.status is S.APPROVED:  # a transient failure: recovery settles it and wakes the run
+            if retry is not None:
+                retry()
+            return req
     _wake(req, wake)
     return req
 
@@ -180,7 +197,9 @@ def _apply(ds: _store.DecisionStore, kind: Kind, req: DecisionRequest) -> Decisi
     caller has recorded durably that the effect starts (:func:`_approve`, :func:`_recover_one`), so that
     :func:`recover` knows it may have happened. An ``external`` effect that raises may still have happened — the
     host accepted a push whose answer was lost, or a concurrent recovery pushed first: the kind's reconciler is
-    asked before ``stale`` or ``failed`` is recorded."""
+    asked before ``stale`` or ``failed`` is recorded. A ``transient`` failure of an ``external`` effect (the host
+    did not answer, e.g. the protected-branch check) records neither: the request stays ``approved``, its effect
+    claim released, for :func:`recover` to retry with backoff."""
     try:
         if kind.effect is EffectClass.INTERNAL:
             return ds.apply_internal(
@@ -194,8 +213,15 @@ def _apply(ds: _store.DecisionStore, kind: Kind, req: DecisionRequest) -> Decisi
             return _applied(ds, req, found)
         if isinstance(e, SubjectStale):
             return ds.transition(req.id, S.STALE, expect=[S.APPROVED], result=_short(e))
+        if kind.effect is EffectClass.EXTERNAL and _transient(e):
+            return ds.release_effect(req.id, seen=req, result=t("decisions.retrying", error=_short(e)))
         return ds.transition(req.id, S.FAILED, expect=[S.APPROVED], result=_short(e), applied_at=_store.utc_now())
     return _applied(ds, req, result)
+
+
+def _transient(error: BaseException) -> bool:
+    """Whether ``error`` is worth retrying later (:class:`~fabrikant.runmodel.FailureKind` ``transient``)."""
+    return classify_exception(error).kind is FailureKind.TRANSIENT
 
 
 def _found_after_error(kind: Kind, req: DecisionRequest) -> str | None:
@@ -333,6 +359,9 @@ def _recover_one(ds: _store.DecisionStore, req: DecisionRequest, now: datetime) 
             found = None
         if found is not None:
             return _applied(ds, req, found)
+        if _transient(e) and not past_deadline:  # the host did not answer: retried with backoff, claim released
+            ds.release_effect(req.id, seen=req, result=t("decisions.retrying", error=_short(e)))
+            return _Wait()
         return fail(t("decisions.recover_reapply_failed", error=_short(e)))
     return _applied(ds, req, result)
 

@@ -198,6 +198,15 @@ class DecisionStore:
         """Record durably that ``owner`` starts the effect of an ``approved`` request now (before any external side
         effect); :class:`RequestConflict` if the request is no longer ``approved`` or — with ``seen`` — another
         process claimed the effect since ``seen`` was read (compare-and-set on start time and owner)."""
+        return self._set_effect(request_id, seen, effect_started_at=utc_now(), effect_owner=owner or None)
+
+    def release_effect(self, request_id: str, *, seen: DecisionRequest, result: str = "") -> DecisionRequest:
+        """Give up the claim on the effect of an ``approved`` request after a transient failure, so that recovery
+        takes it over at once instead of after the owner's lease (it asks the host whether the effect happened
+        first); ``result`` notes why it is retried. Compare-and-set as :meth:`mark_effect_started`."""
+        return self._set_effect(request_id, seen, effect_started_at=None, effect_owner=None, result=result or None)
+
+    def _set_effect(self, request_id: str, seen: DecisionRequest | None, **values: Any) -> DecisionRequest:
         with self._sql.write_tx() as conn:
             row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
             if row is None:
@@ -208,11 +217,7 @@ class DecisionStore:
             )
             if row["status"] != str(DecisionStatus.APPROVED) or claimed:
                 raise RequestConflict(t("decisions.conflict", id=request_id, status=row["status"]))
-            conn.execute(
-                update(table)
-                .where(table.c.id == request_id)
-                .values(effect_started_at=utc_now(), effect_owner=owner or None)
-            )
+            conn.execute(update(table).where(table.c.id == request_id).values(**values))
             row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
         return _decode(row)
 

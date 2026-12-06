@@ -24,6 +24,7 @@ from fabrikant.decisions import git_push, owner, service, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
 from fabrikant.decisions.owner import EffectOwner
 from fabrikant.engine import run_loop
+from fabrikant.failures import GitError
 from fabrikant.hosting import GitHubProvider, PushCredential, RepoRef
 from fabrikant.relay.workspace import Workspace, branch_name
 from fabrikant.runmodel import DecisionStatus
@@ -1044,3 +1045,128 @@ def test_policy_paths_come_from_the_applied_tree_not_the_patch_headers(project):
     assert proj.touched(_subject(project, hidden)) == {"docs/x.yml"}
     rename = _rename_patch("rename", "docs/x.yml", "secrets/x.yml")
     assert proj.touched(_subject(project, rename)) == {"docs/x.yml", "secrets/x.yml"}
+
+
+# ── L2: a host that does not answer is retried, not failed ───────────────────
+
+
+def test_a_protected_branch_check_without_an_answer_is_transient(monkeypatch):
+    import urllib.error
+
+    from fabrikant import branchprotection
+    from fabrikant.failures import classify_exception
+    from fabrikant.hosting import HostingNotSupported
+    from fabrikant.runmodel import FailureKind
+
+    branchprotection.clear_cache()
+
+    class Down:
+        def has_credentials(self):
+            return True
+
+        def default_branch(self, repo):
+            raise ConnectionError("connection reset")
+
+    monkeypatch.setattr("fabrikant.hosting.get_provider", lambda *a, **k: Down())
+    with pytest.raises(branchprotection.HostCheckFailed) as caught:
+        branchprotection.default_branch({"github": "o/r"})
+    assert isinstance(caught.value, GitError)  # callers that catch GitError still refuse the push
+    assert classify_exception(caught.value).kind is FailureKind.TRANSIENT
+
+    class Forbidden(Down):
+        def default_branch(self, repo):
+            raise urllib.error.HTTPError("u", 401, "bad credentials", None, None)  # type: ignore[arg-type]
+
+    branchprotection.clear_cache()
+    monkeypatch.setattr("fabrikant.hosting.get_provider", lambda *a, **k: Forbidden())
+    with pytest.raises(branchprotection.HostCheckFailed) as caught:
+        branchprotection.default_branch({"github": "o/r"})
+    assert classify_exception(caught.value).kind is FailureKind.ENVIRONMENT  # a retry does not fix credentials
+
+    class Gap(Down):
+        def default_branch(self, repo):
+            raise HostingNotSupported("no such operation")
+
+    branchprotection.clear_cache()
+    monkeypatch.setattr("fabrikant.hosting.get_provider", lambda *a, **k: Gap())
+    assert branchprotection.default_branch({"github": "o/r"}) == ""
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_transient_host_error_at_approval_leaves_the_request_approved_for_recovery(host, projects_dir, monkeypatch):
+    from fabrikant import branchprotection
+
+    repo, origin, _fake, minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    outage = [1]
+
+    def flaky(branch, spec=None):
+        if outage:
+            outage.pop()
+            raise branchprotection.HostCheckFailed("protected branches: host down", ConnectionError("reset"))
+        return False
+
+    monkeypatch.setattr(branchprotection, "is_protected", flaky)
+    woken: list[str] = []
+    retries: list[str] = []
+
+    decided = service.respond(
+        request_id, "approve", actor=OPERATOR, wake=_counting_resume(woken), retry=lambda: retries.append("r")
+    )
+
+    assert decided.status is S.APPROVED and "retried" in (decided.result or "")
+    assert decided.effect_started_at is None and decided.effect_owner is None  # recovery may take it over at once
+    assert retries == ["r"] and woken == [] and minted == []
+    assert get_run(rec["id"], "dp")["status"] == "needs_approval"
+
+    recovered = service.recover(wake=_counting_resume(woken))
+
+    assert [r.id for r in recovered] == [request_id] and woken == [request_id]
+    req = service.get(request_id)
+    assert req.status is S.APPLIED and _git(origin, "rev-parse", "feat") in (req.result or "")
+    assert get_run(rec["id"], "dp")["status"] == "pass"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_transient_error_during_recovery_is_retried_not_failed(host, projects_dir, monkeypatch):
+    from fabrikant import branchprotection
+
+    repo, origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    _approve_only(request_id)
+    outage = [1, 1]
+
+    def flaky(branch, spec=None):
+        if outage:
+            outage.pop()
+            raise branchprotection.HostCheckFailed("protected branches: host down", ConnectionError("reset"))
+        return False
+
+    monkeypatch.setattr(branchprotection, "is_protected", flaky)
+    clock = FakeClock()
+
+    service.recover(wake=lambda r: None, clock=clock, sleep=clock.sleep)
+
+    req = service.get(request_id)
+    assert req.status is S.APPLIED, req.result
+    assert clock.slept[:2] == [5.0, 10.0]
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_permanent_error_at_approval_still_fails(host, projects_dir, monkeypatch):
+    repo, _origin, _fake, _minted = host
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    monkeypatch.setattr(
+        GitHubProvider, "scoped_push_credential", lambda *a: (_ for _ in ()).throw(ValueError("no app"))
+    )
+    retries: list[str] = []
+
+    decided = service.respond(request_id, "approve", actor=OPERATOR, wake=_resume, retry=lambda: retries.append("r"))
+
+    assert decided.status is S.FAILED and "no app" in (decided.result or "") and retries == []
