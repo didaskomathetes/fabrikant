@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import threading
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -153,9 +154,12 @@ def test_a_rule_covers_paths_below_a_directory_without_slash(path, covered):
 def test_policy_reaches_subprocesses_and_back():
     spec = {"protected_paths": [{"paths": ["a/"], "action": "decide"}]}
     env = pushpolicy.subprocess_env(spec)
-    assert pushpolicy.PushPolicy.from_env(env) == pushpolicy.PushPolicy.from_spec(spec)
+    handed = pushpolicy.PushContext.from_env(env)
+    assert handed.policy == pushpolicy.PushPolicy.from_spec(spec) and handed.run_branch is None  # not in a run
     assert pushpolicy.subprocess_env({}) == {}
-    assert pushpolicy.PushPolicy.from_env({pushpolicy.POLICY_ENV: "not json"}).active is False
+    assert pushpolicy.PushContext.from_env({pushpolicy.POLICY_ENV: "not json"}).policy.active is False
+    earlier = {pushpolicy.POLICY_ENV: '[{"paths": ["a/"], "action": "decide"}]'}  # the rules alone, as before
+    assert pushpolicy.PushContext.from_env(earlier).policy == pushpolicy.PushPolicy.from_spec(spec)
 
 
 # ── the one push service: every push path is checked ─────────────────────────
@@ -378,6 +382,7 @@ def test_tree_mismatch_with_the_run_commit_fails(host, projects_dir):
         req.subject,
         actor=Actor.agent("run:x"),
         project="dp",
+        run_id=rec["id"],
         context={"head_sha": _git(repo, "rev-parse", "HEAD")},
     )
 
@@ -451,18 +456,29 @@ def _patch(repo: Path, path: str, data: bytes | str) -> str:
 
 
 @pytest.fixture
-def project(host, projects_dir):
+def project(host, projects_dir, runs_dir):
     repo = host[0]
     _spec(projects_dir, repo)
     return repo
 
 
+def _bound_run(branch: str) -> str:
+    """A stored run of ``dp`` bound to push ``branch`` (a git_push request must name its run)."""
+    from fabrikant.runstore import STORE
+
+    run_id = f"20261206-{uuid.uuid4().hex[:6]}-s"
+    record = {"id": run_id, "loop": "s", "status": "running", "started": "t", "steps": [], "push_branch": branch}
+    STORE.create("dp", run_id, record)
+    return run_id
+
+
 def _create(subject: dict):
-    return service.create("git_push", subject, actor=Actor.agent("mcp:s"), project="dp")
+    run_id = _bound_run(str(subject.get("branch") or "feat"))
+    return service.create("git_push", subject, actor=Actor.agent("mcp:s"), project="dp", run_id=run_id)
 
 
 def test_a_valid_patch_is_stored_whole(project):
-    patch = _patch(project, "app.py", "hello\n")
+    patch = _patch(project, WORKFLOW, "hello\n")
     assert _create(_subject(project, patch)).subject["patch"] == patch
 
 
@@ -537,7 +553,7 @@ def test_git_step_fails_clearly_without_the_sql_store(host, monkeypatch, tmp_pat
 
 
 def test_withdraw_by_source_or_operator_only(project):
-    req = _create(_subject(project, _patch(project, "app.py", "w\n")))
+    req = _create(_subject(project, _patch(project, WORKFLOW, "w\n")))
     with pytest.raises(RequestForbidden):
         service.withdraw(req.id, actor=Actor.agent("mcp:other"))
     assert service.withdraw(req.id, actor=Actor.agent("mcp:s")).status is S.WITHDRAWN
@@ -608,7 +624,7 @@ def test_removing_a_hardcoded_token_is_allowed_adding_one_is_refused(project):
 def test_a_base_that_is_not_on_the_remote_is_refused(project):
     _git(project, "commit", "-q", "--allow-empty", "-m", "local only")
     local = _git(project, "rev-parse", "HEAD")  # same tree as main, so main's patch applies on it
-    patch = _patch(project, "app.py", "hello\n")
+    patch = _patch(project, WORKFLOW, "hello\n")
     with pytest.raises(RequestInvalid, match="not on the remote"):
         _create({**_subject(project, patch), "base_sha": local, "new_branch": True})
     published = _git(project, "rev-parse", "origin/main")
@@ -630,6 +646,7 @@ def test_a_base_that_is_not_an_ancestor_of_the_run_commit_fails(host, projects_d
         req.subject,
         actor=Actor.agent("run:x"),
         project="dp",
+        run_id=rec["id"],
         context={"head_sha": _git(repo, "rev-parse", "HEAD")},
     )
     decided = service.respond(forged.id, "approve", actor=OPERATOR)
@@ -968,7 +985,7 @@ def _forge(subject: dict, **kw):
         requested_by="mcp:s",
         requested_at=store.utc_now(),
         project="dp",
-        **kw,
+        **{"run_id": _bound_run(str(subject["branch"])), **kw},
     )
     return store.decision_store().insert(req)
 

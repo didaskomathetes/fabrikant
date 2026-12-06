@@ -530,9 +530,12 @@ def create_decision_request(
     kind: Annotated[str, Field(min_length=1, description="Request kind, e.g. git_push")],
     subject: Annotated[dict[str, Any], Field(description="The thing to decide on; its shape belongs to the kind")],
     project: _OptProject = None,
+    run_id: Annotated[
+        str | None, Field(description="The run the request is for; git_push requires it and pushes only its branch")
+    ] = None,
 ) -> dict[str, Any]:
     """Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id."""
-    body = {"kind": kind, "subject": subject, "project": project}
+    body = {"kind": kind, "subject": subject, "project": project, "run_id": run_id}
     return _decisions(lambda: decision_api.create_payload(body, _mcp_agent()))
 
 

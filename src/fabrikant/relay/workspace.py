@@ -238,15 +238,16 @@ class Workspace:
     def push(self, repo: str, token: str) -> None:
         """HEAD → `fabrikant/relay/<N>` as builder app; any other branch is refused.
 
-        The project's protected-path policy applies as to every push (ADR proposal 0078): `block` and `decide`
-        paths are refused here, the relay makes no decision requests. Project with `commit_via: api`:
+        The push policy applies as to every push (ADR proposal 0078, :func:`fabrikant.pushpolicy.authorize`): `block`
+        and `decide` paths are refused here (the relay makes no decision requests, and does not squash its session
+        chain). Project with `commit_via: api`:
         GitHub-signed API commits instead of `git push`."""
         branch = branch_name(self.issue)
         if self.current_branch() != branch:
             raise RuntimeError(
                 t("relay.workspace.push_refused_worktree_is_on", v1=self.current_branch(), branch=branch)
             )
-        pushpolicy.enforce(self.root, branch)
+        pushpolicy.authorize(self.root, branch, may_squash=False)  # the commits are the session chain
         if gitops.commit_via() == gitops.COMMIT_VIA_API:
 
             def fetch(name: str) -> None:

@@ -288,21 +288,11 @@ class ApiPusher:
     def _sync_local(self, branch: str, sha: str) -> None:
         """Set the local branch to the signed commits; index/working tree stay (same tree)."""
         self.fetch(branch)
-        checkout = self._checkout_dir(branch)
+        checkout = pushpolicy.checkout_dir(self.root, branch)
         if checkout:  # also another worktree: there the index/working tree stay consistent
             _git(checkout, "reset", "--soft", sha)
         else:
             self.git("update-ref", f"refs/heads/{branch}", sha)
-
-    def _checkout_dir(self, branch: str) -> Path | None:
-        """Worktree directory in which `branch` is checked out (None: nowhere)."""
-        current: Path | None = None
-        for line in self.git("worktree", "list", "--porcelain").splitlines():
-            if line.startswith("worktree "):
-                current = Path(line.removeprefix("worktree "))
-            elif line == f"branch refs/heads/{branch}":
-                return current
-        return None
 
 
 def push_branch(
@@ -311,19 +301,17 @@ def push_branch(
     *,
     force: bool = False,
     repo: str | None = None,
-    protected: list[str] | None = None,
 ) -> str:
     """Push `branch` — via `git push origin` or (project `commit_via: api`) via the API. Returns a summary.
 
-    The shared push helper: protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are
-    refused, and the project's protected-path policy is checked first (:func:`fabrikant.pushpolicy.enforce`, ADR
-    proposal 0078): a `block` path raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed).
-    `commit_via: api` is GitHub-specific (GitHub signs the API commits); on other
-    hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
+    The shared push helper. The push policy decides first (:func:`fabrikant.pushpolicy.authorize`, ADR proposal 0078):
+    only to the run's bound branch, never to a protected branch (`PushRefused`); a `block` path in the net patch
+    raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed); protected paths only in the pending
+    history squash the pending commits into one first. `commit_via: api` is GitHub-specific (GitHub signs the API
+    commits); on other hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
 
     root = Path(root)
-    pushpolicy.refuse_protected_branch(branch, protected)
-    pushpolicy.enforce(root, branch)
+    pushpolicy.authorize(root, branch)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
         gitops._git_push(root, branch, force=force)
         return f"push {branch}"

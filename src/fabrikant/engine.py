@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, retry_chains, run_lease
+from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
@@ -993,7 +993,9 @@ def _run_loop(
         emit(line)
     try:
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
-        paused = _run_steps(rn, loop, start_i, bool(resume_id))
+        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran.
+        with pushtarget.run_context(pushtarget.start(project_name, run_id, record, loop, rn.ctx)):
+            paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
             return paused

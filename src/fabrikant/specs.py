@@ -27,7 +27,19 @@ try:
 except ImportError:
     yaml = None
 
-from . import alerts, billing, branches, config, pushpolicy, slack, spec_sources, specschema, webhook
+from . import (
+    alerts,
+    billing,
+    branches,
+    branchprotection,
+    config,
+    pushpolicy,
+    pushtarget,
+    slack,
+    spec_sources,
+    specschema,
+    webhook,
+)
 from .backends import known_backends
 from .backends._oneshot import csv_arg
 from .failures import SPEC_FAILURE_KINDS
@@ -441,7 +453,8 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
 
 def identity_warnings(spec: dict) -> list[str]:
     """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
-    ``sandboxed: true`` shell steps. A warning only, never a validation error."""
+    ``sandboxed: true`` shell steps; and the deprecated step-level ``protected`` key (protected branches are a
+    project setting now: ``protected_branches``). Warnings only, never validation errors."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         steps = ldef.get("steps") if isinstance(ldef, dict) else None
@@ -449,6 +462,10 @@ def identity_warnings(spec: dict) -> list[str]:
             exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
             if exposed and st.get("github_identity"):
                 found.append(_t("specs.github_identity_token_readable", where=where))
+            if "protected" in st:
+                found.append(
+                    _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
+                )
     return found
 
 
@@ -693,6 +710,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     if extra_context.KEY in spec:
         errs += extra_context.validate(spec[extra_context.KEY], "projekt", allow_false=False)
     errs += _validate_push_policy(spec, check_root=check_root)
+    errs += branchprotection.validate(spec)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
@@ -719,6 +737,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                     continue
                 errs.extend(_validate_trigger(lname, i, trig, spec))
             errs += _validate_worktree(lname, ldef, steps)
+            errs += pushtarget.validate_loop(lname, ldef)  # a run pushes to one branch (ADR proposal 0078)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
             group = ldef.get("exclusive_group")

@@ -28,7 +28,7 @@ class NoteKind(kinds.Kind):
     name = "note_test"
     applied: list[str] = []
 
-    def validate(self, subject, *, project):
+    def validate(self, subject, *, project, run_id=None):
         if not isinstance(subject.get("text"), str) or not subject["text"]:
             raise RequestInvalid("text required")
         return {"text": subject["text"]}

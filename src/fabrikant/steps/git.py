@@ -1,4 +1,4 @@
-"""Step: git (fetch/branch/commit/push, protected branches).
+"""Step: git (fetch/branch/commit/push; the push policy applies).
 
 `commit` on a clean tree is a successful no-op
 ("nothing to commit") — idempotent re-runs/resumes do not abort.
@@ -9,9 +9,10 @@ remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetche
 else at the workdir's HEAD (the project branch).
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
-GitHub-signed API commits (`apicommit`). The project's protected-path policy applies (ADR proposal 0078): a push
-touching a `block` path fails; one touching a `decide` path becomes a `git_push` decision request and the run waits
-on it. The response wakes the run and re-executes this step, which then reports what the request's effect did (the
+GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
+the run's bound branch, never to a protected branch; a net patch touching a `block` path fails; one touching a
+`decide` path becomes a `git_push` decision request and the run waits on it; protected paths only in the pending
+history (changed, then reverted) squash the pending commits into one, pushed as usual. The response wakes the run and re-executes this step, which then reports what the request's effect did (the
 approved patch is pushed by the request, as the push identity, not by the step).
 
 `commit.add` are git pathspecs relative to the workdir (for monorepos the
@@ -28,6 +29,7 @@ from pathlib import Path
 
 from .. import netretry
 from ..apicommit import push_branch
+from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
 from ..decisions.model import Actor, DecisionError, DecisionRequest
 from ..decisions.runlink import DECISION_CTX
@@ -36,7 +38,7 @@ from ..gitauth import origin_url, remote_env
 from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..pushpolicy import PushNeedsDecision, is_protected_branch
+from ..pushpolicy import PushNeedsDecision, PushRefused
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -203,13 +205,13 @@ def _step_git(ctx: dict, step: dict) -> dict:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
             summary_parts.append("commit")
     if step.get("push"):
-        protected = step.get("protected")
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-        if is_protected_branch(cur, protected):
-            return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
-        validate_branch_name(cur)
+        if cur != DETACHED:
+            validate_branch_name(cur)
         try:
-            summary_parts.append(push_branch(base, cur, protected=protected))
+            summary_parts.append(push_branch(base, cur))
+        except PushRefused as e:  # another branch than the run's, or a protected one
+            return failed(str(e), FailureKind.ENVIRONMENT, output="")
         except PushNeedsDecision as needs:
             res = request_push_decision(ctx, needs, wait=True)
             res["summary"] = ", ".join([*summary_parts, res["summary"]])

@@ -10,8 +10,9 @@ request made from a push, an ancestor of the run's head. The patch is ``git diff
 run's head: stored and shown whole. Refused, never cut or masked: over :data:`PATCH_MAX_CHARS`, a binary change
 (also one that only ``.gitattributes`` makes non-textual), a rename or copy header, a secret-shaped value in an added
 line or the message (a removed secret may be removed: that is the fix), or a patch that does not apply on
-``base_sha``. Refused like every push service refuses them (:func:`check_policy`, at creation and again before the
-push): a protected branch, a ``block`` path, and a symlink or submodule change on a protected path. The paths policy,
+``base_sha``. Refused by the push policy every push service asks (:func:`check_policy`, at creation and again before
+the push): a request that names no run, or a branch other than its run's bound branch, a protected branch, a
+``block`` path, a patch that touches no ``decide`` path, and a symlink or submodule change on a protected path. The paths policy,
 review and these checks look at are those ``git apply`` changes on ``base_sha`` (:meth:`Project.applied`), never
 the names in the patch headers.
 
@@ -38,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .. import gitops, pushpolicy
+from .. import gitops, pushpolicy, pushtarget
 from ..failures import GitError
 from ..gitauth import origin_url
 from ..i18n import t
@@ -318,13 +319,26 @@ def _raw_changes(raw: str) -> dict[str, frozenset[str]]:
     return out
 
 
-def check_policy(proj: Project, branch: str, applied: Applied) -> None:
-    """Refuse what the push identity never pushes (ADR proposal 0078, decision 8), as every push service does:
-    a protected branch (:func:`~fabrikant.pushpolicy.refuse_protected_branch`), a ``block`` path
-    (:func:`~fabrikant.pushpolicy.refuse_blocked`, :class:`GitError`) and a symlink or submodule on a protected path
-    (:class:`RequestInvalid`). Paths are those of the applied tree."""
-    pushpolicy.refuse_protected_branch(branch)
-    pushpolicy.refuse_blocked(proj.policy, branch, applied.changes)
+def push_context(proj: Project, run_id: str | None) -> pushpolicy.PushContext:
+    """The push policy's inputs for a request of run ``run_id``: the project's rules and protected branches, the
+    run's bound branch (server state). A request must name its run: :class:`RequestInvalid` otherwise."""
+    if not run_id:
+        raise RequestInvalid(t("git_push.needs_run"))
+    return pushpolicy.PushContext(proj.policy, proj.spec, pushtarget.run_branch(proj.name, run_id))
+
+
+def check_target(proj: Project, branch: str, run_id: str | None) -> None:
+    """The branch half of the push policy, before any git work: the run's bound branch, not a protected one."""
+    pushpolicy.evaluate(push_context(proj, run_id), pushpolicy.PushSubject(branch))
+
+
+def check_policy(proj: Project, branch: str, applied: Applied, run_id: str | None) -> None:
+    """Refuse what the push identity never pushes (ADR proposal 0078, decision 8), with the policy every push service
+    asks (:func:`~fabrikant.pushpolicy.evaluate`, as a decision's push): another branch than the run's, a protected
+    branch, a ``block`` path, no ``decide`` path (:class:`GitError`) — and a symlink or submodule on a protected path
+    (:class:`RequestInvalid`). Paths are those of the applied tree: the net patch."""
+    context = push_context(proj, run_id)
+    pushpolicy.evaluate(context, pushpolicy.PushSubject(branch, frozenset(applied.changes)), as_decision=True)
     if special := applied.special(proj.protected(applied.changes)):
         raise RequestInvalid(t("git_push.special_mode", paths=", ".join(special)))
 
@@ -400,7 +414,7 @@ class GitPush(Kind):
     blocks = True  # default: a run that pushes waits; the pr_review fixer makes non-blocking requests
     effect = EffectClass.EXTERNAL  # reconciled by find_applied (the Fabrikant-Decision trailer)
 
-    def validate(self, subject: Mapping[str, Any], *, project: str | None) -> dict[str, Any]:
+    def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         branch = _require_str(subject, "branch")
         try:
             validate_branch_name(branch)
@@ -431,11 +445,11 @@ class GitPush(Kind):
             raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
         if binary := [f.path for f in files if f.binary]:
             raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
+        proj = Project.load(project)
         try:
-            pushpolicy.refuse_protected_branch(branch)  # before any git work
+            check_target(proj, branch, run_id)  # before any git work
         except GitError as e:
             raise RequestInvalid(str(e)) from e
-        proj = Project.load(project)
         stored = {"branch": branch, "base_sha": base, "new_branch": new_branch, "message": message, "patch": patch}
         proj.ensure_base(branch, base)
         if not proj.published(base):
@@ -445,7 +459,7 @@ class GitPush(Kind):
         except GitError as e:
             raise RequestInvalid(t("git_push.does_not_apply", error=e)) from e
         try:
-            check_policy(proj, branch, applied)
+            check_policy(proj, branch, applied, run_id)
         except GitError as e:
             raise RequestInvalid(str(e)) from e
         return stored
@@ -508,7 +522,7 @@ class GitPush(Kind):
 
         s = req.subject
         proj = Project.load(req.project)
-        pushpolicy.refuse_protected_branch(str(s["branch"]))  # again: the policy may have changed since creation
+        check_target(proj, str(s["branch"]), req.run_id)  # again: the policy may have changed since creation
         if reason := self.stale_reason(req):
             raise SubjectStale(reason)
         host = signed_push_host(dict(proj.spec), proj.remote or None)
@@ -517,7 +531,7 @@ class GitPush(Kind):
         if not proj.policy.identity:
             raise RuntimeError(t("pushpolicy.decide_needs_identity", key=pushpolicy.PUSH_IDENTITY_KEY))
         applied = proj.applied(s)
-        check_policy(proj, str(s["branch"]), applied)
+        check_policy(proj, str(s["branch"]), applied, req.run_id)
         tree, local = applied.tree, self._commit(proj, s, applied.tree, req.id)
         head = str(req.context.get("head_sha") or "")
         if head and proj.has_object(head):
@@ -592,7 +606,7 @@ class GitPush(Kind):
             git(proj.top, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
         except GitError:
             return
-        checkout = _checkout_dir(proj.top, branch)
+        checkout = pushpolicy.checkout_dir(proj.top, branch)
         with contextlib.suppress(GitError):
             if checkout is None:
                 git(proj.top, "update-ref", f"refs/heads/{branch}", sha)
@@ -624,17 +638,6 @@ class GitPush(Kind):
         if "\0" in content:
             raise RequestInvalid(t("git_push.file_not_text", path=path))
         return {"path": path, "deleted": False, "content": content, "changed_lines": changed}
-
-
-def _checkout_dir(top: Path, branch: str) -> Path | None:
-    """Worktree directory in which ``branch`` is checked out (``None``: nowhere)."""
-    current: Path | None = None
-    for line in git(top, "worktree", "list", "--porcelain").splitlines():
-        if line.startswith("worktree "):
-            current = Path(line.removeprefix("worktree "))
-        elif line == f"branch refs/heads/{branch}":
-            return current
-    return None
 
 
 register_kind(GitPush())

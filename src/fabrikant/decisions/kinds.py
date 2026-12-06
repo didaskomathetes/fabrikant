@@ -45,8 +45,10 @@ class Kind(ABC):
     effect: ClassVar[EffectClass] = EffectClass.INTERNAL
 
     @abstractmethod
-    def validate(self, subject: Mapping[str, Any], *, project: str | None) -> dict[str, Any]:
-        """The subject as stored, or :class:`RequestInvalid`: complete or refused, never cut (decision 3)."""
+    def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
+        """The subject as stored, or :class:`RequestInvalid`: complete or refused, never cut (decision 3).
+
+        ``run_id``: the run the request is made for (a kind may require one: ``git_push`` pushes only its branch)."""
 
     @abstractmethod
     def summary(self, req: DecisionRequest) -> str:

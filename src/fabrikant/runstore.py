@@ -61,6 +61,7 @@ from .i18n import t
 from .runmodel import (
     FAILED_RUN_STATUSES,
     FAILED_STEP_STATUSES,
+    PUSH_BRANCH_FIELD,
     RUN_TRANSITIONS,
     TERMINAL_RUN_STATUSES,
     TIER_APPROVAL_STEP,
@@ -303,6 +304,7 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         retry_after=_text(rec.get("retry_after")),
         retry_of=_text(rec.get("retry_of")),
         replay_of=_text(rec.get("replay_of")),
+        push_branch=_text(rec.get(PUSH_BRANCH_FIELD)),
         golden=_text(rec.get("golden")),
         attempt=attempt_of(rec),
         worktree_cleanup_error=_text(rec.get("worktree_cleanup_error")),
@@ -356,6 +358,17 @@ def _check_transition(raw: Mapping[str, Any], record: Mapping[str, Any], expect:
     same = target is current and current not in TERMINAL_RUN_STATUSES
     if not same and target not in RUN_TRANSITIONS[current]:
         raise PreconditionError(t("runstore.run_illegal_transition", run_id=run_id, v2=current.value, v3=target.value))
+
+
+def _keep_push_branch(raw: Mapping[str, Any], record: dict) -> None:
+    """A run's bound push branch is immutable once set (ADR proposal 0078, decision 8): a write that leaves it out
+    keeps it, one that changes it raises :class:`PreconditionError`."""
+    bound = raw.get(PUSH_BRANCH_FIELD)
+    if not isinstance(bound, str) or not bound:
+        return
+    new = record.setdefault(PUSH_BRANCH_FIELD, bound)
+    if new != bound:
+        raise PreconditionError(t("runstore.push_branch_immutable", run_id=raw.get("id") or "?", bound=bound, new=new))
 
 
 def _existing(raw: dict | None, run_id: str) -> dict:
@@ -457,6 +470,7 @@ class BaseRunStore(ABC):
                     raise PreconditionError(t("runstore.run_does_not_exist", run_id=run_id))
             else:
                 _check_transition(raw, record, expect)
+                _keep_push_branch(raw, record)
             return record
 
         return self._modify(project, run_id, mutate)
@@ -542,8 +556,9 @@ class BaseRunStore(ABC):
 
         def mutate(raw: dict | None) -> dict:
             raw = _existing(raw, run_id)
-            raw.update(fields)
-            return raw
+            updated = {**raw, **fields}
+            _keep_push_branch(raw, updated)
+            return updated
 
         return self._modify(project, run_id, mutate)
 

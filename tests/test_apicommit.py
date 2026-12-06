@@ -457,7 +457,7 @@ def test_git_step_pushes_via_push_branch(remote, monkeypatch):
 
     repo, _, _ = remote
     seen = {}
-    monkeypatch.setattr(git_step, "push_branch", lambda base, b, protected: seen.setdefault("b", b) and "push X")
+    monkeypatch.setattr(git_step, "push_branch", lambda base, b: seen.setdefault("b", b) and "push X")
     commit(repo, "one", **{"a.txt": "1\n"})
     res = git_step._step_git({"workdir": str(repo)}, {"push": True})
     assert res == {"ok": True, "summary": "push X"} and seen == {"b": "feat"}

@@ -360,6 +360,18 @@ class Provider(ABC):
         """Login of the account the credentials belong to. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")
 
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
+
+        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        built-in branches)."""
+        raise HostingNotSupported(f"{self.name}: default_branch")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        """Types of the host's rules that apply to ``branch`` (e.g. GitHub ruleset rules ``pull_request``,
+        ``update``). Default: not supported (a documented gap: GitHub only so far)."""
+        raise HostingNotSupported(f"{self.name}: branch_rules")
+
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
         """Remove ``label``; return ``False`` if it was already gone (idempotent)."""

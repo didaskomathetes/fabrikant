@@ -70,7 +70,12 @@
     "protected": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Branch names the loops must not touch (legacy, informational — the engine does not enforce it)."
+      "description": "Branch names the loops must not touch (legacy, informational — the engine does not enforce it; use `protected_branches`)."
+    },
+    "protected_branches": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host; GitHub), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests."
     },
     "protected_paths": {
       "type": "array",
@@ -394,7 +399,7 @@
         "fetch": { "x-types": ["git"], "type": "boolean", "description": "git: fetch before checkout." },
         "push": { "x-types": ["git"], "type": "boolean", "description": "git: push the branch after commit." },
         "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
-        "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
+        "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "deprecated": true, "description": "git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`." },
         "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
         "title": { "x-types": ["pr", "issue"], "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
         "body": { "x-types": ["pr", "http", "issue"], "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },

@@ -12,16 +12,29 @@ never match a repository path fail validation. ``block`` refuses the push (:clas
 with :class:`PushNeedsDecision`, which carries the :class:`PushPlan` from which a ``git_push`` decision request is
 made (:mod:`fabrikant.decisions.git_push`). When both match, ``block`` wins.
 
-:func:`enforce` is called by :func:`fabrikant.apicommit.push_branch` (git step, ``pr_review`` fixer,
-``python -m fabrikant.push``) and by the relay before its own push. Inside the server process (git step, fixer) the
-policy comes from the bound spec: that check is enforced. A subprocess (agent CLI, shell step, relay) gets it through
-:data:`POLICY_ENV` (:func:`subprocess_env`), which the subprocess itself can change or drop: there the check is
-cooperative — it stops honest mistakes, it is not an enforcement boundary against a step that holds a write-capable
-token (one push path for everything: issue #338). Pushes that bypass fabrikant (a shell ``git push`` with the
-builder token) stay covered only by the code host: the everyday identity has no right to push workflow files.
+:func:`evaluate` is THE push policy, one function every push path asks (a pure decision on server-owned inputs, so
+that it moves unchanged into the one push service of issue #338):
+
+1. **One branch per run:** the push must go to the run's bound branch (:mod:`fabrikant.pushtarget`), if in a run.
+2. **Protected branches:** never to one (:mod:`fabrikant.branchprotection`: configured ∪ default branch ∪
+   ``main``/``master`` ∪ host rulesets).
+3. **The subject decides, not the history:** a ``block`` path in the *net patch* refuses the push; a ``decide`` path in
+   it needs a ``git_push`` decision; a protected path only in the pending *history* (changed, then reverted) squashes
+   the pending commits into one (:data:`Verdict.SQUASH`), so it never reaches the remote. A push as the push identity
+   (an approved request) must touch a ``decide`` path: that identity is used only where the policy asks for a decision.
+
+:func:`authorize` applies it to a local branch (:func:`fabrikant.apicommit.push_branch`: git step, ``pr_review`` fixer,
+``python -m fabrikant.push``; the relay); the ``git_push`` kind applies it to its patch at creation and approval.
+Inside the server process (git step, fixer, decision effect) the inputs come from server state: the project spec
+and the run record (:class:`PushContext`). A subprocess (agent CLI, shell step, relay) gets them through
+:data:`POLICY_ENV` (:func:`subprocess_env`), which it can change or drop: there the check is cooperative — it stops
+honest mistakes, it is not an enforcement boundary against a step that holds a write-capable token (TODO(#338): one
+push path, steps without ref-write credentials). Pushes that bypass fabrikant (a shell ``git push`` with the builder
+token) stay covered only by the code host: the everyday identity has no right to push workflow files.
 
 What a push sends is what :class:`fabrikant.apicommit.ApiPusher` rebuilds: the branch head ``--not --remotes=origin``.
-The check takes every path a pending commit touches (merges against each parent, conservative) plus the net diff.
+The history is every path a pending commit touches (merges against each parent, conservative); the net patch is the
+diff from the push base to the head.
 """
 
 from __future__ import annotations
@@ -31,11 +44,11 @@ import os
 import re
 import subprocess
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from . import config, gitops
+from . import branchprotection, gitops
 from .failures import GitError
 from .gitauth import origin_url
 from .gitenv import hardened_git_env
@@ -92,20 +105,6 @@ class PushPolicy:
         identity = spec.get(PUSH_IDENTITY_KEY)
         return cls(tuple(rules), identity.strip() if isinstance(identity, str) else "")
 
-    @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> PushPolicy:
-        """The policy a run handed down to its subprocess (:func:`subprocess_env`); none if absent or unreadable.
-
-        Cooperative only: the subprocess controls its own environment (see the module docstring, #338)."""
-        raw = (os.environ if environ is None else environ).get(POLICY_ENV, "").strip()
-        if not raw:
-            return cls()
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return cls()
-        return cls.from_spec({PROTECTED_PATHS_KEY: data}) if isinstance(data, list) else cls()
-
     @property
     def active(self) -> bool:
         return bool(self.rules)
@@ -120,8 +119,8 @@ class PushPolicy:
         globs = [g for r in self.rules if r.action is action for g in r.paths]
         return tuple(sorted(p for p in paths if covered(p, globs))) if globs else ()
 
-    def to_env_value(self) -> str:
-        return json.dumps([{"paths": list(r.paths), "action": str(r.action)} for r in self.rules])
+    def to_json(self) -> list[dict[str, object]]:
+        return [{"paths": list(r.paths), "action": str(r.action)} for r in self.rules]
 
 
 def current_policy() -> PushPolicy:
@@ -129,17 +128,83 @@ def current_policy() -> PushPolicy:
     from .hosting import current_spec  # hosting imports gitops, which this module needs first
 
     spec = current_spec()
-    return PushPolicy.from_spec(spec) if spec else PushPolicy.from_env()
+    return PushPolicy.from_spec(spec) if spec else PushContext.from_env().policy
+
+
+@dataclass(frozen=True)
+class PushContext:
+    """The inputs of :func:`evaluate` besides the push itself — state the server owns.
+
+    ``policy`` and ``spec`` (protected branches) come from the project, ``run_branch`` from the run record: the run's
+    bound push branch, ``""`` for a run without one, ``None`` outside a run (nothing to bind)."""
+
+    policy: PushPolicy = PushPolicy()
+    spec: Mapping[str, object] = field(default_factory=dict)
+    run_branch: str | None = None
+
+    @classmethod
+    def current(cls) -> PushContext:
+        """In the server process: the bound run spec and the running run's record; in a subprocess of a run: what the
+        run handed down (:func:`subprocess_env`, cooperative); otherwise no policy and no binding."""
+        from . import pushtarget
+        from .hosting import current_spec
+
+        spec = current_spec()
+        if not spec:
+            handed = cls.from_env()
+            return cls(current_policy(), handed.spec, handed.run_branch)
+        return cls(current_policy(), spec, pushtarget.bound_branch())
+
+    def to_env_value(self) -> str:
+        payload: dict[str, object] = {"rules": self.policy.to_json(), "spec": dict(self.spec)}
+        if self.run_branch is not None:
+            payload["run_branch"] = self.run_branch
+        return json.dumps(payload)
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> PushContext:
+        """What a run handed to this subprocess (:data:`POLICY_ENV`); none if absent or unreadable.
+
+        Cooperative only: the subprocess controls its own environment (module docstring; TODO(#338))."""
+        raw = (os.environ if environ is None else environ).get(POLICY_ENV, "").strip()
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        if isinstance(data, list):  # the earlier form: the rules alone
+            data = {"rules": data}
+        if not isinstance(data, dict):
+            return cls()
+        raw_spec = data.get("spec")
+        spec: dict[str, object] = raw_spec if isinstance(raw_spec, dict) else {}
+        branch = data.get("run_branch")
+        return cls(
+            PushPolicy.from_spec({PROTECTED_PATHS_KEY: data.get("rules")}),
+            {k: v for k, v in spec.items() if k in _HANDED_DOWN},
+            branch if isinstance(branch, str) else None,
+        )
+
+
+# Spec keys a subprocess needs for the protected-branch check (branchprotection reads them).
+_HANDED_DOWN = ("protected_branches", "github", "hosting")
 
 
 def subprocess_env(spec: Mapping[str, object] | None = None) -> dict[str, str]:
-    """Environment addition that hands the policy to a subprocess (agent, shell step); empty without rules."""
+    """Environment addition that hands the push policy to a subprocess (agent, shell step) of a run: the rules, the
+    keys the protected-branch check needs, and the run's bound branch. Empty outside a run without rules."""
+    from . import pushtarget
+
     if spec is None:
         from .hosting import current_spec
 
         spec = current_spec()
+    in_run = pushtarget.current() is not None
     policy = PushPolicy.from_spec(spec)
-    return {POLICY_ENV: policy.to_env_value()} if policy.active else {}
+    if not policy.active and not in_run:
+        return {}
+    handed = {k: spec[k] for k in _HANDED_DOWN if k in spec}
+    context = PushContext(policy, handed, pushtarget.bound_branch() if in_run else None)
+    return {POLICY_ENV: context.to_env_value()}
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -234,8 +299,9 @@ class PushPlan:
     """What a push of ``branch`` would send: ``commits`` (oldest first) from ``base`` to ``head``.
 
     ``base`` is a commit the remote has: the remote branch head (which must be an ancestor of ``head`` — otherwise
-    the push is not a fast-forward), or for a new branch the commit the pending ones start from. ``touched``: every
-    path a pending commit changes, plus the net diff."""
+    the push is not a fast-forward), or for a new branch the commit the pending ones start from. ``history``: every
+    path a pending commit changes; ``net``: the paths of the diff from ``base`` to ``head`` (what the push changes on
+    the remote); ``touched``: both."""
 
     root: Path
     branch: str
@@ -243,7 +309,12 @@ class PushPlan:
     base: str
     new_branch: bool
     commits: tuple[str, ...] = ()
-    touched: tuple[str, ...] = ()
+    history: tuple[str, ...] = ()
+    net: tuple[str, ...] = ()
+
+    @property
+    def touched(self) -> tuple[str, ...]:
+        return tuple(sorted({*self.history, *self.net}))
 
 
 def _new_branch_base(root: Path, rev_args: list[str]) -> str:
@@ -272,10 +343,9 @@ def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
         base = _new_branch_base(root, rev_args) if commits else head
     if not commits:
         return PushPlan(root, branch, head, base, new_branch=not tracked)
-    touched = _names(git(root, "log", "-z", "--format=", "--name-only", "-m", "--no-renames", *rev_args))
-    if base != EMPTY_TREE:
-        touched |= _names(git(root, "diff", "-z", "--name-only", "--no-renames", base, head))
-    return PushPlan(root, branch, head, base, not tracked, commits, tuple(sorted(touched)))
+    history = _names(git(root, "log", "-z", "--format=", "--name-only", "-m", "--no-renames", *rev_args))
+    net = _names(git(root, "diff", "-z", "--name-only", "--no-renames", base, head))  # git knows the empty tree
+    return PushPlan(root, branch, head, base, not tracked, commits, tuple(sorted(history)), tuple(sorted(net)))
 
 
 def _synced(root: Path, branch: str) -> bool:
@@ -292,11 +362,16 @@ def _synced(root: Path, branch: str) -> bool:
         return gitops.sync_tracking_ref(root, branch)
 
 
-# ── enforcement ──────────────────────────────────────────────────────────────
+# ── the policy ───────────────────────────────────────────────────────────────
 
 
 class PushBlocked(GitError):
     """The push touches a ``block`` path: refused, nothing pushed."""
+
+
+class PushRefused(GitError):
+    """The push goes to another branch than the run's, to a protected branch, or is a push identity's push that
+    touches no ``decide`` path: refused, nothing pushed."""
 
 
 class PushNeedsDecision(GitError):
@@ -312,36 +387,132 @@ class PushNeedsDecision(GitError):
         self.policy = policy
 
 
-def is_protected_branch(branch: str, protected: Iterable[str] | None = None) -> bool:
-    """Whether fabrikant never pushes ``branch``: a protected branch (``protected``, default
-    :data:`fabrikant.config.PROTECTED_DEFAULT`) or a detached ``HEAD``."""
-    return branch == "HEAD" or branch in (list(protected or ()) or config.PROTECTED_DEFAULT)
+class PushNeedsSquash(GitError):
+    """The pending history touches protected paths the net patch does not, and the caller may not squash (the relay,
+    whose commits are its session chain): nothing pushed."""
 
 
-def refuse_protected_branch(branch: str, protected: Iterable[str] | None = None) -> None:
-    """:class:`GitError` if ``branch`` is protected (:func:`is_protected_branch`): the check of every push service
-    (:func:`fabrikant.apicommit.push_branch`, the ``git_push`` decision request)."""
-    if is_protected_branch(branch, protected):
-        msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
-        raise GitError(msg, msg)
+class Verdict(StrEnum):
+    """What :func:`evaluate` decides for a push it does not refuse."""
+
+    PUSH = "push"  # push as it is
+    SQUASH = "squash"  # squash the pending commits into one first: the history touches what the net patch does not
+    DECIDE = "decide"  # a human decides: a git_push request (the net patch touches a decide path)
 
 
-def refuse_blocked(policy: PushPolicy, branch: str, paths: Iterable[str]) -> None:
-    """:class:`PushBlocked` if one of ``paths`` is a ``block`` path of ``policy`` (block wins over decide)."""
-    if blocked := policy.matched(paths, PolicyAction.BLOCK):
+@dataclass(frozen=True)
+class PushSubject:
+    """What a push changes: ``branch``, the ``net`` patch's paths and the paths of the pending ``history``."""
+
+    branch: str
+    net: frozenset[str] = frozenset()
+    history: frozenset[str] = frozenset()
+
+
+def _refuse(msg: str) -> PushRefused:
+    return PushRefused(msg, msg)
+
+
+def evaluate(context: PushContext, subject: PushSubject, *, as_decision: bool = False) -> Verdict:
+    """THE push policy (ADR proposal 0078, decision 8): every push path asks it, with server-owned inputs.
+
+    Raises :class:`PushRefused` (another branch than the run's, a protected branch, a push identity's push without a
+    ``decide`` path) or :class:`PushBlocked` (a ``block`` path in the net patch). ``as_decision``: the push of an
+    approved ``git_push`` request, as the push identity (its ``decide`` paths are what the human approved)."""
+    branch, bound = subject.branch, context.run_branch
+    if bound is not None and branch != bound:
+        raise (
+            _refuse(t("pushtarget.other_branch", branch=branch, bound=bound))
+            if bound
+            else _refuse(t("pushtarget.unbound", branch=branch))
+        )
+    if branchprotection.is_protected(branch, context.spec):
+        raise _refuse(t("apicommit.blocked_push_to_protected_branch", branch=branch))
+    policy = context.policy
+    if blocked := policy.matched(subject.net, PolicyAction.BLOCK):
         msg = t("pushpolicy.blocked", branch=branch, paths=", ".join(blocked))
         raise PushBlocked(msg, msg)
+    decide = policy.matched(subject.net, PolicyAction.DECIDE)
+    if as_decision:
+        if not decide:
+            raise _refuse(t("pushpolicy.decision_without_decide_path", branch=branch))
+        return Verdict.PUSH  # one commit, the net patch: no history reaches the remote
+    if decide:
+        return Verdict.DECIDE
+    protected_history = set(policy.matched(subject.history, PolicyAction.BLOCK)) | set(
+        policy.matched(subject.history, PolicyAction.DECIDE)
+    )
+    return Verdict.SQUASH if protected_history else Verdict.PUSH
 
 
-def enforce(root: Path, branch: str, *, policy: PushPolicy | None = None) -> PushPlan | None:
-    """Check a push of ``branch`` against the protected-path policy; returns the plan (``None`` without rules).
+def protected_in_history(policy: PushPolicy, plan: PushPlan) -> tuple[str, ...]:
+    """The protected paths the pending history touches and the net patch does not (for messages)."""
+    paths = set(plan.history) - set(plan.net)
+    return tuple(sorted({*policy.matched(paths, PolicyAction.BLOCK), *policy.matched(paths, PolicyAction.DECIDE)}))
 
-    Raises :class:`PushBlocked` or :class:`PushNeedsDecision`."""
-    policy = current_policy() if policy is None else policy
-    if not policy.active:
+
+# ── applying it to a local branch ────────────────────────────────────────────
+
+
+def checkout_dir(top: Path, branch: str) -> Path | None:
+    """Worktree directory in which ``branch`` is checked out (``None``: nowhere)."""
+    current: Path | None = None
+    for line in git(top, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.removeprefix("worktree "))
+        elif line == f"branch refs/heads/{branch}":
+            return current
+    return None
+
+
+def squash(plan: PushPlan) -> str:
+    """Replace the pending commits of ``plan.branch`` by ONE commit: the head's tree on the push base, the subjects
+    of the squashed commits (oldest first) as its message, the head's author. Returns the new head.
+
+    Where the branch is checked out, a soft reset moves it (same tree: index and working tree stay)."""
+    root = Path(plan.root)
+    if plan.base == EMPTY_TREE:
+        raise _refuse(t("pushpolicy.squash_without_base", branch=plan.branch))
+    try:
+        git(root, "merge-base", "--is-ancestor", plan.base, plan.head)
+    except GitError as e:
+        raise _refuse(t("pushpolicy.squash_not_fast_forward", branch=plan.branch)) from e
+    subjects = [git(root, "log", "-1", "--format=%s", c).strip() for c in plan.commits]
+    author = git(root, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", plan.head).strip().split("\0")
+    env: dict[str, str] = dict(zip(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"), author, strict=False))
+    message = "\n".join(s for s in subjects if s) + "\n"
+    tree = git(root, "rev-parse", f"{plan.head}^{{tree}}").strip()
+    new = git(root, "commit-tree", tree, "-p", plan.base, stdin=message, env=env).strip()
+    checkout = checkout_dir(root, plan.branch)
+    if checkout is not None:
+        git(checkout, "reset", "--soft", new)
+    else:
+        git(root, "update-ref", f"refs/heads/{plan.branch}", new, plan.head)
+    return new
+
+
+def authorize(
+    root: Path, branch: str, *, context: PushContext | None = None, may_squash: bool = True
+) -> PushPlan | None:
+    """Apply :func:`evaluate` to a push of the local ``branch``; returns the plan (``None`` without path rules).
+
+    :data:`Verdict.DECIDE` raises :class:`PushNeedsDecision`; :data:`Verdict.SQUASH` squashes the pending commits
+    (:func:`squash`) — or, with ``may_squash=False``, raises :class:`PushNeedsSquash`. Refusals raise as
+    :func:`evaluate` does. ``context`` defaults to :meth:`PushContext.current`."""
+    context = PushContext.current() if context is None else context
+    if not context.policy.active:
+        evaluate(context, PushSubject(branch))
         return None
     plan = plan_push(root, branch, tracked=_synced(Path(root), branch))
-    refuse_blocked(policy, branch, plan.touched)
-    if decide := policy.matched(plan.touched, PolicyAction.DECIDE):
-        raise PushNeedsDecision(plan, decide, policy)
+    verdict = evaluate(context, PushSubject(branch, frozenset(plan.net), frozenset(plan.history)))
+    if verdict is Verdict.DECIDE:
+        raise PushNeedsDecision(plan, context.policy.matched(plan.net, PolicyAction.DECIDE), context.policy)
+    if verdict is Verdict.SQUASH:
+        paths = ", ".join(protected_in_history(context.policy, plan))
+        if not may_squash:
+            msg = t("pushpolicy.needs_squash", branch=branch, paths=paths)
+            raise PushNeedsSquash(msg, msg)
+        squash(plan)
+        plan = plan_push(root, branch, tracked=_synced(Path(root), branch))
+        evaluate(context, PushSubject(branch, frozenset(plan.net), frozenset(plan.history)))
     return plan

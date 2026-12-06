@@ -301,6 +301,10 @@ class Approval:
     tier: int | None = None
 
 
+#: Record field (and column) of a run's bound push branch (ADR proposal 0078, decision 8; :mod:`fabrikant.pushtarget`).
+PUSH_BRANCH_FIELD = "push_branch"
+
+
 @dataclass(frozen=True, slots=True)
 class Run:
     """A run. Timestamps are ISO strings as in the record (``""`` = not set)."""
@@ -327,6 +331,7 @@ class Run:
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     retry_of: str = ""  # Run id of the previous attempt (ADR 0036); "" = no retry
     replay_of: str = ""  # Run id of the original if this is a replay (ADR 0061); "" = no replay
+    push_branch: str = ""  # the one branch this run may push to, bound at start (ADR proposal 0078); "" = none
     golden: str = ""  # Golden name this run is the baseline of (ADR 0068); "" = not a golden
 
     attempt: int = 0  # 0-based attempt number (ADR 0036); 0 = first run

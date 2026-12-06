@@ -13,7 +13,9 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
   CLI. The API token `FABRIKANT_TOKEN` is a machine credential and never responds. With `FABRIKANT_AUTH=none` every
   local caller counts as the operator — a single-user convenience, not a boundary against an agent with shell
   access on the host (issue #341)
-- Pushing to `main`/`master` is hard-refused (the spec's `protected:` list is legacy and informational only)
+- Pushing to a protected branch is refused by every push path: `main`/`master`, the repository's default branch, the
+  project's `protected_branches` and branches GitHub rulesets restrict (the spec's `protected:` list is legacy and
+  informational only). A run pushes only to its one bound branch, and a `git_push` request only to its run's
 - Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
 - Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`
   (`fabrikant.gitenv`): a hook the worktree's content can select would run with fabrikant's rights. Operator

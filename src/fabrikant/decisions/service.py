@@ -62,7 +62,7 @@ def create(
     ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's)."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
-    stored = kind_def.validate(subject, project=project)
+    stored = kind_def.validate(subject, project=project, run_id=run_id)
     req = DecisionRequest(
         id=new_request_id(),
         kind=kind,

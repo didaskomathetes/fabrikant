@@ -78,12 +78,14 @@ def create_payload(body: Mapping[str, Any], actor: Actor, *, source: str | None 
     kind, subject = body.get("kind"), body.get("subject")
     if not isinstance(kind, str) or not isinstance(subject, Mapping):
         raise RequestInvalid(t("decisions.create_needs_kind_subject"))
-    project, context = body.get("project"), body.get("context")
-    if project is not None and not isinstance(project, str):
+    project, context, run_id = body.get("project"), body.get("context"), body.get("run_id")
+    if any(v is not None and not isinstance(v, str) for v in (project, run_id)):
         raise RequestInvalid(t("decisions.create_needs_kind_subject"))
     if context is not None and not isinstance(context, Mapping):
         raise RequestInvalid(t("decisions.context_invalid"))
-    req = service.create(kind, subject, actor=actor, source=source, project=project or None, context=context)
+    req = service.create(
+        kind, subject, actor=actor, source=source, project=project or None, run_id=run_id or None, context=context
+    )
     return {"id": req.id, "status": str(req.status)}
 
 

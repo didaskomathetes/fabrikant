@@ -115,6 +115,7 @@ runs = Table(
     Column("retry_after", Text),
     Column("retry_of", Text),
     Column("replay_of", Text),
+    Column("push_branch", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),

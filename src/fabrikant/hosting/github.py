@@ -318,6 +318,15 @@ class GitHubProvider(Provider, SignedPush):
     def authenticated_login(self) -> str:
         return str(self._api("GET", "/user").get("login", ""))
 
+    def default_branch(self, ref: str) -> str:
+        return str((self._api("GET", f"/repos/{ref}") or {}).get("default_branch") or "")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
+        # `administration: read`, which the builder app does not have).
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
+
     def compare(self, ref, base, head):
         res = self._api(
             "GET",

@@ -38,6 +38,21 @@ All notable changes to fabrikant are documented here. The format follows
     retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval.
     Database-only effects commit in the same transaction as `applied`. A kind with an external effect must declare
     a reconciler. Approving a run whose request is already decided resumes it (when the wake-up was dropped).
+  - One push policy for every push path (`pushpolicy.evaluate`), from server-owned inputs:
+    - **One branch per run:** the engine binds a run's push branch at start (from the loop's `git` branch template
+      and the trigger variables, or the pull request's head) and stores it on the run (`runs.push_branch`, run
+      store migration `0011`, immutable). The `git` step, `pr_review` fixes, `python -m fabrikant.push` and
+      `git_push` requests push only to it; a request must name its run (`run_id`, also over the API and MCP). A
+      loop whose pushing steps name different branches fails when the spec is loaded.
+    - **Protected branches:** new project key `protected_branches` (names or globs); the repository's default
+      branch (new code-host port operation `default_branch`, GitHub; other hosts: a declared gap) and branches
+      GitHub rulesets restrict (`branch_rules`, readable with `metadata: read`) are protected too, besides
+      `main`/`master`. A host that fails to answer refuses the push. The step-level `protected` key is deprecated
+      and has no effect (a warning at load).
+    - **The net patch decides:** a `block` or `decide` path counts when the diff from the push base to the head
+      touches it. Protected paths only in the pending history (changed, then reverted) squash the pending commits
+      into one commit, pushed as the builder without a request. A `git_push` request whose patch touches no
+      `decide` path is refused.
   - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
     request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
     non-blocking requests. A rejection needs a note, which reaches the run as the variable `decision_note` (with

@@ -29,7 +29,8 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `repo` | object | optional | Git repo of the project: every run gets a worktree detached on origin/<branch> (ADR 0028). |
 | `github_env_file` | string | optional | Absolute path to a KEY=VALUE file with GitHub tokens (GITHUB_TOKEN, GITHUB_REVIEWER_TOKEN). |
 | `commit_via` | `git` \| `api` | optional | How commits are made: local `git` (default) or signed commits via the GitHub API (ADR 0010 amendment). |
-| `protected` | list of string | optional | Branch names the loops must not touch (legacy, informational — the engine does not enforce it). |
+| `protected` | list of string | optional | Branch names the loops must not touch (legacy, informational — the engine does not enforce it; use `protected_branches`). |
+| `protected_branches` | list of string | optional | Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host; GitHub), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests. |
 | `protected_paths` | list of object | optional | Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`. |
 | `push_identity` | string | optional | Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078). |
 | `notify` | object | optional | Alert channels for run events (run_failed, run_exhausted, run_passed). |
@@ -80,7 +81,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fetch` | boolean | optional | git: fetch before checkout. |
 | `push` | boolean | optional | git: push the branch after commit. |
 | `track` | boolean | optional | git: track the branch. |
-| `protected` | boolean | optional | git/pr_review: refuse to touch protected branches. |
+| `protected` | boolean | optional | git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`. |
 | `repo` | string | optional | pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:). |
 | `title` | string | optional | pr: PR title. issue (create/edit): issue title. Templates allowed. |
 | `body` | string | optional | http: request body (template allowed). |
