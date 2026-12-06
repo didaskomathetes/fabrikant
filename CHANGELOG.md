@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
 - Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
   (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
   The first kind is `git_push`:
