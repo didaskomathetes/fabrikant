@@ -32,7 +32,7 @@ While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
 plus LLM connections from Settings, not agent connections and not the built-in `opencode` provider (the chat cannot
-call either); with none it links to Settings.
+call either); with none it links admins to Settings.
 
 ### CLI providers and the sandbox
 

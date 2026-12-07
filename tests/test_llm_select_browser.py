@@ -64,11 +64,12 @@ def _local_auth(monkeypatch, role=auth.ADMIN):
 
 @pytest.fixture
 def open_page(fabrikant_url):
-    """Factory: a Chromium page on the UI (logged in when auth is ``local``), with the chat open."""
+    """Factory: a Chromium page on the UI (logged in when auth is ``local``), with the chat open unless
+    ``open_chat=False``."""
     from playwright.sync_api import sync_playwright
 
     @contextmanager
-    def _open(lang="en-US", login=False):
+    def _open(lang="en-US", login=False, open_chat=True):
         with sync_playwright() as p:
             browser = p.chromium.launch()
             pg = browser.new_page(viewport={"width": 1280, "height": 800})
@@ -80,7 +81,8 @@ def open_page(fabrikant_url):
                 pg.fill("#login-pass", PASSWORD)
                 pg.click("#loginform button[type=submit]")
             pg.wait_for_selector("#projects .project")
-            pg.click("#chattoggle")
+            if open_chat:
+                pg.click("#chattoggle")
             yield pg
             browser.close()
 
@@ -106,12 +108,58 @@ def test_lists_env_provider_without_login(open_page, monkeypatch):
 
 def test_lists_env_provider_right_after_login(open_page, monkeypatch):
     """Regression: the dropdown was only filled at page load — with auth ``local`` the user was not signed in
-    then, so it stayed empty until a connection was saved in Settings (the only other refresh)."""
+    then, so it stayed empty until a connection was saved in Settings (the only other refresh).
+
+    Checked while the chat is still closed: opening it refreshes the list too and would hide the bug."""
     _local_auth(monkeypatch, auth.VIEWER)
+    _env_provider(monkeypatch)
+    with open_page(login=True, open_chat=False) as pg:
+        assert pg.is_hidden("#chatpanel")
+        _wait_options(pg, ["ollama"])
+        assert pg.eval_on_selector("#llmselect", "s => !s.disabled")
+        assert pg.is_hidden("#chatpanel")
+
+
+def test_logout_clears_the_dropdown(open_page, monkeypatch):
+    """Signing out empties the dropdown: the next user at the login screen does not see the previous list."""
+    _local_auth(monkeypatch)
     _env_provider(monkeypatch)
     with open_page(login=True) as pg:
         _wait_options(pg, ["ollama"])
-        assert pg.is_enabled("#llmselect")
+        pg.click("#logout")
+        pg.wait_for_selector("#loginform:not(.hidden)")
+        _wait_options(pg, [])
+        assert pg.eval_on_selector("#llmselect", "s => s.disabled")
+        assert pg.is_hidden("#llmhint")
+
+
+def test_only_the_latest_refresh_wins(open_page, monkeypatch):
+    """Two overlapping refreshes (chat open + switching the model): the older, slower answer arrives last and
+    must not overwrite the newer one."""
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    _env_provider(monkeypatch)
+    with open_page() as pg:
+        _wait_options(pg, ["ollama"])
+        pg.evaluate(
+            """() => {
+              const real = window.fetch;
+              let calls = 0;
+              const answer = (name) => new Response(JSON.stringify(
+                {providers: [{name, model: "m"}], active: name}), {headers: {"Content-Type": "application/json"}});
+              window.fetch = (path, opts) => {
+                if (path !== "/api/llm") return real(path, opts);
+                calls += 1;
+                return calls === 1
+                  ? new Promise((resolve) => setTimeout(() => resolve(answer("old")), 400))
+                  : Promise.resolve(answer("new"));
+              };
+              refreshLlm();
+              return refreshLlm();
+            }"""
+        )
+        _wait_options(pg, ["new"])
+        pg.wait_for_timeout(800)  # the delayed, older answer has arrived by now
+        assert pg.eval_on_selector_all("#llmselect option", "os => os.map(o => o.value)") == ["new"]
 
 
 def test_preselects_default_ui_connection_and_skips_what_the_chat_cannot_use(open_page, monkeypatch):
@@ -149,6 +197,15 @@ def test_without_chat_provider_points_to_settings(open_page, monkeypatch):
         assert "Einstellungen" in pg.get_attribute("#llmhint", "title")
         pg.click("#llmhint")
         pg.wait_for_selector("#settingspanel:not(.hidden)")
+
+
+def test_no_settings_hint_for_who_cannot_add_connections(open_page, monkeypatch):
+    """Connections are admin-only: a viewer without a chat provider gets the placeholder but no Settings hint."""
+    _local_auth(monkeypatch, auth.VIEWER)
+    with open_page(login=True) as pg:
+        pg.wait_for_function("document.querySelector('#llmselect option')?.textContent === 'no provider configured'")
+        assert pg.is_disabled("#llmselect")
+        assert pg.is_hidden("#llmhint")
 
 
 def test_follows_connection_changes(open_page, monkeypatch):
