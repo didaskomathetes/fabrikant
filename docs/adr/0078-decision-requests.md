@@ -377,7 +377,9 @@ to the kind.
      follow-up: it removes the label, grants the fresh budget of ADR 0059 §5 and posts a notification.
    - **Later runs on the item** get the latest answered `human_input` request of that item through a trusted
      channel. A run on an item is one whose trigger names it (`pr_number` for a PR, `issue_number` for an
-     issue), in the same project. This is decision 5's path for answers that go to later work. The answer
+     issue), in the same project. The item is repository, type and number: its repository is the run's trigger's
+     (the loop's `on_pr`/`on_issue` `repo`, else the project's `github`), so PR #7 of one repository never gets
+     the answer about PR #7 of another. This is decision 5's path for answers that go to later work. The answer
      never travels through a PR comment.
 
    The marker stays the asker's way to ask, because the asker is untrusted and has no store access. The request

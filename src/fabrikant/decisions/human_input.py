@@ -259,7 +259,9 @@ def _fetch_item(req: DecisionRequest) -> Any:
         )
 
 
-def _item_requests(project: str, item_type: str, number: int, statuses: tuple[DecisionStatus, ...] = ()) -> list:
+def _item_requests(
+    project: str, repo: str, item_type: str, number: int, statuses: tuple[DecisionStatus, ...] = ()
+) -> list:
     """``human_input`` requests of ``project`` about the item, newest first (a bounded scan)."""
     ds = _store.decision_store()
     found: list[DecisionRequest] = []
@@ -270,28 +272,31 @@ def _item_requests(project: str, item_type: str, number: int, statuses: tuple[De
                 statuses=statuses, kind=KIND, project=project, newest_first=True, limit=_store.MAX_PAGE, cursor=cursor
             )
         )
-        found += [r for r in page.items if is_about(r, item_type, number)]
+        found += [r for r in page.items if is_about(r, repo, item_type, number)]
         if not (cursor := page.next_cursor):
             break
     return found
 
 
-def is_about(req: DecisionRequest, item_type: str, number: int) -> bool:
+def is_about(req: DecisionRequest, repo: str, item_type: str, number: int) -> bool:
+    """Whether ``req`` is about the item: the same repository, type and number (PR #7 of one repository is not
+    PR #7 of another)."""
     item = req.subject.get("item") or {}
-    return item.get("type") == item_type and str(item.get("number")) == str(number)
+    same_item = item.get("type") == item_type and str(item.get("number")) == str(number)
+    return same_item and str(req.subject.get("repo") or "") == repo
 
 
-def open_requests(project: str, item_type: str, number: int) -> list[DecisionRequest]:
+def open_requests(project: str, repo: str, item_type: str, number: int) -> list[DecisionRequest]:
     """Pending ``human_input`` requests about the item (newest first)."""
-    return _item_requests(project, item_type, number, (DecisionStatus.PENDING,))
+    return _item_requests(project, repo, item_type, number, (DecisionStatus.PENDING,))
 
 
-def latest_answer(project: str, item_type: str, number: int) -> DecisionRequest | None:
+def latest_answer(project: str, repo: str, item_type: str, number: int) -> DecisionRequest | None:
     """The answer later runs on the item get: the item's newest ``human_input`` request, if it was answered.
 
-    A newer request that is open, given up or stale means there is no current answer (a given-up item is not worked
-    on; an open question is not yet answered)."""
-    found = _item_requests(project, item_type, number)
+    A newer request that is open, given up, withdrawn or stale means there is no current answer (a given-up item is
+    not worked on; an open question is not yet answered)."""
+    found = _item_requests(project, repo, item_type, number)
     newest = found[0] if found else None
     return newest if newest is not None and newest.status is DecisionStatus.APPLIED else None
 

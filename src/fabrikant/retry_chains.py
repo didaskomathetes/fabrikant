@@ -434,7 +434,7 @@ def trigger_key(spec: dict, loop_name: str, trigger: str) -> str | None:
     for regex, ttype, kind in ((_ISSUE_TRIGGER_RE, "on_issue", "issue"), (_PR_TRIGGER_RE, "on_pr", "pr")):
         m = regex.match(trigger or "")
         if m:
-            repo = _trigger_repo(spec, loop_name, ttype)
+            repo = trigger_repo(spec, loop_name, ttype)
             return f"{kind}:{repo}#{m.group(1)}" if repo else None
     return None
 
@@ -457,7 +457,7 @@ def _loop_triggers(spec: dict, loop_name: str, ttype: str) -> list[dict]:
     return [t for t in loop.get("triggers") or [] if isinstance(t, dict) and t.get("type") == ttype]
 
 
-def _trigger_repo(spec: dict, loop_name: str, ttype: str) -> str:
+def trigger_repo(spec: dict, loop_name: str, ttype: str) -> str:
     """Repo of the first ``ttype`` trigger (trigger ``repo`` before project ``github``)."""
     trigs = _loop_triggers(spec, loop_name, ttype)
     return str((trigs[0].get("repo") if trigs else None) or spec.get("github") or "")

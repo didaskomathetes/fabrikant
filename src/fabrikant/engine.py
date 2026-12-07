@@ -779,14 +779,16 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> bool:
     return True
 
 
-#: Trigger variables that name the item a run works on, with the item type of a ``human_input`` request.
-_ITEM_VARS = (("pr_number", "pr"), ("issue_number", "issue"))
+#: Trigger variables that name the item a run works on, with the item type of a ``human_input`` request and the
+#: trigger type whose ``repo`` the item belongs to.
+_ITEM_VARS = (("pr_number", "pr", "on_pr"), ("issue_number", "issue", "on_issue"))
 
 
 def _grant_human_answer(rn: _Run) -> None:
     """Hand a run on an item the human's latest answer about it (ADR 0078, "Stage 2: ``human_input``").
 
-    A run is on an item when its trigger names it (``pr_number``, ``issue_number``). If the item's newest
+    A run is on an item when its trigger names it (``pr_number``, ``issue_number``); the item's repository is its
+    trigger's (the loop's ``on_pr``/``on_issue`` ``repo``, else the project's ``github``). If the item's newest
     ``human_input`` request was answered, the run gets it as a trusted value: the request object under
     ``HUMAN_ANSWER_CTX`` (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
     variables (stage-1 aliases; a decision the run waits on later replaces them). Read from the store on every start
@@ -794,12 +796,13 @@ def _grant_human_answer(rn: _Run) -> None:
     from .decisions import human_input
 
     rn.ctx.pop(HUMAN_ANSWER_CTX, None)
-    for var, item_type in _ITEM_VARS:
+    for var, item_type, trigger_type in _ITEM_VARS:
         number = str(rn.ctx.get(var) or "").strip()
-        if not number.isdigit():
+        repo = retry_chains.trigger_repo(rn.spec, str(rn.ctx.get("loop") or ""), trigger_type)
+        if not number.isdigit() or not repo:
             continue
         try:
-            req = human_input.latest_answer(rn.project, item_type, int(number))
+            req = human_input.latest_answer(rn.project, repo, item_type, int(number))
         except DecisionsUnsupported:
             return
         except Exception as e:  # noqa: BLE001 — the answer is context: a failed lookup does not fail the run

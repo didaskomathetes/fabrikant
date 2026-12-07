@@ -250,7 +250,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
 
     project = str(ctx.get("project") or "")
     try:
-        open_reqs = _open_escalations(project, pull_request, number)
+        open_reqs = _open_escalations(project, repo, pull_request, number)
     except DecisionsUnsupported:
         return None
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
@@ -302,20 +302,19 @@ def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
     return approval
 
 
-def _open_escalations(project: str, pull_request: bool, number: int) -> list:
+def _open_escalations(project: str, repo: str, pull_request: bool, number: int) -> list:
     """The item's open `human_input` requests that fabrikant's escalation made (newest first); a question asked over
     the API or MCP is someone else's and has nothing to do with the label."""
     from ..decisions import human_input
 
-    return [
-        r for r in human_input.open_requests(project, _item_type(pull_request), number) if human_input.is_escalation(r)
-    ]
+    found = human_input.open_requests(project, repo, _item_type(pull_request), number)
+    return [r for r in found if human_input.is_escalation(r)]
 
 
-def _other_open(ctx: dict, number: int, pull_request: bool, decided_id: str) -> bool:
+def _other_open(ctx: dict, repo: str, number: int, pull_request: bool, decided_id: str) -> bool:
     """Whether another escalation of the item is still open (then its label stays: it belongs to that question)."""
     try:
-        reqs = _open_escalations(str(ctx.get("project") or ""), pull_request, number)
+        reqs = _open_escalations(str(ctx.get("project") or ""), repo, pull_request, number)
     except Exception:  # noqa: BLE001 — unknown: keep the label
         return True
     return any(r.id != decided_id for r in reqs)
@@ -332,7 +331,7 @@ def _after_decision(
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
         ctx[GRANT_ROUNDS_CTX] = granted
         removed = False
-        if not _other_open(ctx, number, pull_request, decided.id):
+        if not _other_open(ctx, repo, number, pull_request, decided.id):
             removed = _remove_label(provider, repo, number, label, pull_request=pull_request)
         _post(provider, repo, number, notice(decided.id, "answered"), pull_request=pull_request)
         state = t("escalation.label_removed", label=label) if removed else t("escalation.label_kept", label=label)
@@ -340,7 +339,7 @@ def _after_decision(
     if status is DecisionStatus.REJECTED:
         _post(provider, repo, number, notice(decided.id, "given-up"), pull_request=pull_request)
         return {"ok": True, "summary": t("escalation.given_up", number=number, id=decided.id, label=label)}
-    if not _other_open(ctx, number, pull_request, decided.id):
+    if not _other_open(ctx, repo, number, pull_request, decided.id):
         _remove_label(provider, repo, number, label, pull_request=pull_request)
     return {"ok": True, "summary": t("escalation.ended", number=number, id=decided.id, status=status)}
 

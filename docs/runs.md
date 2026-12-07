@@ -106,7 +106,8 @@ the state; the `needs human` label and a comment on the item are its notificatio
   transaction that stores it.
 - **The answer reaches the work as trusted input:** the escalation run resumes with `decision_response` and
   `decision_note`, removes the label, grants a fresh round budget and posts a notice (without the answer). Every
-  later run on the item — its trigger names it with `pr_number` or `issue_number` — gets the item's latest answer:
+  later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
+  loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables, and in agent and LLM prompts a `<human_decision>` block under a fixed header that
   frames it as the human's answer, apart from the `<untrusted>` PR and issue text. The block is rendered from the
   request in the store; the tag is neutralized everywhere else in the prompt. A newer open, given-up, withdrawn or

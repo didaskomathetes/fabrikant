@@ -36,7 +36,8 @@ def _english(monkeypatch):
 @pytest.fixture(autouse=True)
 def _project_repos(monkeypatch):
     """Project ``p`` has the repository ``o/r`` (the real lookup: test_the_repo_must_be_one_of_the_projects)."""
-    monkeypatch.setattr(human_input, "project_repos", lambda project: {"o/r"} if project in ("p", "q") else set())
+    repos = {"o/r", "o/other"}
+    monkeypatch.setattr(human_input, "project_repos", lambda project: repos if project in ("p", "q") else set())
 
 
 def _subject(**over) -> dict:
@@ -167,7 +168,7 @@ def test_free_text_reject_is_an_ordinary_answer_handed_on(runs_dir):
     req = _made()
     done = service.respond(req.id, "Reject", actor=OPERATOR)  # no note needed: it is an answer
     assert (done.status, done.response) == (S.APPLIED, "Reject")
-    assert human_input.latest_answer("p", "pr", 7).id == req.id
+    assert human_input.latest_answer("p", "o/r", "pr", 7).id == req.id
 
 
 def test_the_status_is_named_for_the_kind():
@@ -248,9 +249,9 @@ def test_the_stale_check_is_the_closed_item_and_an_unreachable_host_keeps_it_cur
 # ── the answer for later runs ────────────────────────────────────────────────
 
 
-def _made(number: int = 7, item_type: str = "pr") -> DecisionRequest:
+def _made(number: int = 7, item_type: str = "pr", repo: str = "o/r") -> DecisionRequest:
     item = {"type": item_type, "number": number}
-    return service.create("human_input", _subject(item=item), actor=AGENT, project="p", blocks=False)
+    return service.create("human_input", _subject(item=item, repo=repo), actor=AGENT, project="p", blocks=False)
 
 
 def _answer(req: DecisionRequest, text: str = "staging") -> DecisionRequest:
@@ -258,19 +259,22 @@ def _answer(req: DecisionRequest, text: str = "staging") -> DecisionRequest:
 
 
 def test_latest_answer_is_the_items_newest_request_if_it_was_answered(runs_dir):
-    assert human_input.latest_answer("p", "pr", 7) is None
+    assert human_input.latest_answer("p", "o/r", "pr", 7) is None
     first = _answer(_made())
     _answer(_made(number=8), "for another item")
     _answer(_made(item_type="issue"), "for the issue with the same number")
-    assert human_input.latest_answer("p", "pr", 7).id == first.id
-    assert human_input.latest_answer("q", "pr", 7) is None  # another project
+    assert human_input.latest_answer("p", "o/r", "pr", 7).id == first.id
+    assert human_input.latest_answer("q", "o/r", "pr", 7) is None  # another project
+    other_repo = _answer(_made(repo="o/other"), "for PR 7 of another repository")
+    assert human_input.latest_answer("p", "o/r", "pr", 7).id == first.id  # the item is repo + type + number
+    assert human_input.latest_answer("p", "o/other", "pr", 7).id == other_repo.id
 
     newer = _made()
-    assert human_input.latest_answer("p", "pr", 7) is None  # a new question is open: no current answer
+    assert human_input.latest_answer("p", "o/r", "pr", 7) is None  # a new question is open: no current answer
     service.respond(newer.id, None, "not now", actor=OPERATOR, give_up=True)
-    assert human_input.latest_answer("p", "pr", 7) is None  # given up: not handed on
+    assert human_input.latest_answer("p", "o/r", "pr", 7) is None  # given up: not handed on
     second = _answer(_made(), "fixture shop")
-    assert human_input.latest_answer("p", "pr", 7).id == second.id
+    assert human_input.latest_answer("p", "o/r", "pr", 7).id == second.id
 
 
 def test_give_up_needs_a_note(runs_dir):
@@ -312,9 +316,12 @@ def test_the_tag_is_neutralized_like_untrusted_and_context():
     )
 
 
+SPEC = {"github": "o/r", "loops": {"b": {"triggers": [{"type": "on_pr", "repo": "o/other"}]}, "m": {}}}
+
+
 class _Rn:
-    def __init__(self, ctx):
-        self.project, self.ctx, self.lines = "p", ctx, []
+    def __init__(self, ctx, loop="m"):
+        self.project, self.ctx, self.lines, self.spec = "p", {"loop": loop, **ctx}, [], SPEC
 
     def emit(self, line):
         self.lines.append(line)
@@ -330,6 +337,22 @@ def test_the_engine_hands_a_run_on_the_item_its_answer(runs_dir):
     other = _Rn({"pr_number": "5", runlink.HUMAN_ANSWER_CTX: "stale object"})
     engine._grant_human_answer(other)  # type: ignore[arg-type]
     assert runlink.HUMAN_ANSWER_CTX not in other.ctx and "decision_response" not in other.ctx
+
+
+def test_the_item_of_a_run_is_in_its_triggers_repository(runs_dir):
+    """M2: PR #7 of the run's trigger repository, not PR #7 of any repository of the project."""
+    in_github = _answer(_made(), "for o/r")
+    in_trigger_repo = _answer(_made(repo="o/other"), "for o/other")
+    manual = _Rn({"pr_number": "7"})  # no on_pr trigger: the project's github
+    engine._grant_human_answer(manual)  # type: ignore[arg-type]
+    assert manual.ctx[runlink.HUMAN_ANSWER_CTX].id == in_github.id
+    triggered = _Rn({"pr_number": "7"}, loop="b")  # the on_pr trigger's repo
+    engine._grant_human_answer(triggered)  # type: ignore[arg-type]
+    assert triggered.ctx[runlink.HUMAN_ANSWER_CTX].id == in_trigger_repo.id
+    nowhere = _Rn({"pr_number": "7"})
+    nowhere.spec = {"loops": {}}  # no repository at all: no answer
+    engine._grant_human_answer(nowhere)  # type: ignore[arg-type]
+    assert runlink.HUMAN_ANSWER_CTX not in nowhere.ctx
 
 
 @pytest.mark.run_stores(config.RUN_STORE_JSON)

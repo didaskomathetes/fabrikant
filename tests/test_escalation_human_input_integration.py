@@ -41,6 +41,7 @@ from fabrikant.steps import escalation
 
 PROJECT = "hi"
 REPO = "o/r"
+OTHER_REPO = "o/other"
 LABEL = "needs human"
 OPERATOR = Actor.human("ann", "operator")
 S = DecisionStatus
@@ -151,6 +152,7 @@ def host(monkeypatch, runs_dir, projects_dir, tmp_path):
         f"""name: {PROJECT}
 root: {root}
 hosting: fakehost
+github: {REPO}
 loops:
   escalation:
     worktree: false
@@ -161,6 +163,13 @@ loops:
       - name: build
         type: agent
         prompt: "Work on PR {{pr_number}}. PR text: {{pr_body}}"
+        cmd: 'cat "{{prompt_file}}"'
+  other-builder:
+    triggers: [{{type: on_pr, repo: {OTHER_REPO}}}]
+    steps:
+      - name: build
+        type: agent
+        prompt: "Work on PR {{pr_number}} of {OTHER_REPO}."
         cmd: 'cat "{{prompt_file}}"'
 """
     )
@@ -184,8 +193,8 @@ def _escalation_run(number: int = 7) -> dict:
     return run_loop(PROJECT, "escalation", trigger=f"on_pr:#{number}", initial_vars={"pr_number": str(number)})
 
 
-def _builder_run(number: int = 7, pr_body: str = "") -> dict:
-    return run_loop(PROJECT, "builder", initial_vars={"pr_number": str(number), "pr_body": pr_body})
+def _builder_run(number: int = 7, pr_body: str = "", loop: str = "builder", **extra: str) -> dict:
+    return run_loop(PROJECT, loop, initial_vars={"pr_number": str(number), "pr_body": pr_body, **extra})
 
 
 def _requests() -> list:
@@ -424,7 +433,7 @@ def test_g_a_label_removed_by_hand_withdraws_the_request_and_ends_the_waiting_ru
     assert host.notices(7, "asked") and len(host.bodies(7)) == 2  # the marker and the asked notice: nothing new
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == "pass" and "withdrawn" in final["steps"][0]["summary"]
-    assert human_input.latest_answer(PROJECT, "pr", 7) is None  # no answer for later work
+    assert human_input.latest_answer(PROJECT, REPO, "pr", 7) is None  # no answer for later work
     assert "<human_decision" not in _builder_run()["vars"]["last_agent_output"]
     assert escalation.reconcile_open_requests(load_projects()) == []
     with pytest.raises(RequestConflict):  # too late to answer: the question was resolved outside fabrikant
@@ -456,7 +465,7 @@ def test_g_an_answer_racing_the_reconcile_wins_and_the_label_is_not_set_again(ho
 
     assert service.get(request_id).status is S.APPLIED
     assert LABEL not in host.prs[7].labels and not host.notices(7, "label-restored")
-    assert human_input.latest_answer(PROJECT, "pr", 7).id == request_id
+    assert human_input.latest_answer(PROJECT, REPO, "pr", 7).id == request_id
     assert get_run(rec["id"], PROJECT)["status"] == "pass"
 
 
@@ -489,7 +498,7 @@ def test_g_a_closed_item_makes_the_request_stale_and_ends_the_waiting_run(host):
     assert req.status is S.STALE and "closed" in (req.result or "")
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == "pass" and "stale" in final["steps"][0]["summary"]
-    assert human_input.latest_answer(PROJECT, "pr", 7) is None
+    assert human_input.latest_answer(PROJECT, REPO, "pr", 7) is None
 
 
 # ── the subject is immutable: a newer marker is a new request ───────────────
@@ -567,3 +576,15 @@ def test_h_the_label_comes_from_the_projects_escalation_config(host):
     assert req.context == {human_input.ESCALATION_CONTEXT: {"marker": req.subject["links"][0]}}
     assert escalation.escalation_label(load_projects()[PROJECT], REPO) == LABEL
     assert escalation.escalation_label(load_projects()[PROJECT], "o/other") == config.HUMAN_LABEL
+
+
+# ── i. the item is repo + type + number ─────────────────────────────────────
+
+
+def test_i_an_answer_about_pr_7_of_another_repo_reaches_only_runs_on_that_repo(host):
+    request_id = _api_question(7, repo=OTHER_REPO)
+    decision_api.respond_payload(request_id, {"response": "for the other repository"}, OPERATOR, _wake_sync)
+
+    assert "<human_decision" not in _builder_run()["vars"]["last_agent_output"]  # PR 7 of o/r: not this item
+    other = _builder_run(loop="other-builder")["vars"]["last_agent_output"]
+    assert f'name="{request_id}"' in other and "for the other repository" in other
