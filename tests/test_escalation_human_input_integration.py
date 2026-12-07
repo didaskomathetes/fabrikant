@@ -634,3 +634,27 @@ def test_j_a_resume_does_not_keep_stale_decision_variables(host):
     assert resumed["status"] == "pass", resumed
     assert not any(k.startswith("decision_") for k in resumed["vars"]), resumed["vars"]
     assert "<human_decision" not in resumed["vars"]["last_agent_output"]
+
+
+# ── k. a re-label without a new marker is the human's own block ─────────────
+
+
+def test_k_a_relabel_after_an_answer_asks_a_fresh_manual_question_and_keeps_the_answer(host):
+    _rec, answered_id = _waiting(host)
+    decision_api.respond_payload(answered_id, {"response": ANSWER}, OPERATOR, _wake_sync)
+    assert LABEL not in host.prs[7].labels
+    host.add_labels(REPO, 7, [LABEL])  # set by hand again; the builder left no new marker
+
+    rerun = _escalation_run()
+
+    new_id = rerun["approval"]["decision_request"]
+    assert rerun["status"] == "needs_approval" and new_id != answered_id
+    new = service.get(new_id)
+    assert new.subject["kind"] == escalation.MANUAL_KIND and "set by hand" in new.subject["why"]
+    assert "staging access" not in new.subject["why"]  # not the old builder question again
+    assert escalation._marker(new) == "" and not any("#issuecomment-" in u for u in new.subject["links"])
+    old = service.get(answered_id)
+    assert (old.status, old.response) == (S.APPLIED, ANSWER)  # the earlier answer is untouched
+    again = _escalation_run()  # one waiting run per item, also for a manual question
+    assert again["status"] == "pass" and "already waiting" in again["steps"][0]["summary"]
+    assert [r.id for r in _requests() if r.is_open] == [new_id]

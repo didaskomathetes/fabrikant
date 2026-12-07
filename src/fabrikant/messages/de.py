@@ -980,6 +980,7 @@ MESSAGES: dict[str, str] = {
     "escalation.item_closed": "das Item wurde geschlossen oder gemergt",
     "escalation.withdrawn_by_hand": "außerhalb von fabrikant erledigt: das Label '{label}' wurde von Hand entfernt (von wem, ist nicht bekannt)",
     "escalation.withdrawn": "[fabrikant] human_input {id}: zurückgezogen, Label '{label}' auf #{number} von Hand entfernt",
+    "escalation.relabeled": "Label von Hand erneut gesetzt, nachdem die letzte Eskalation entschieden war ({id}); kein neuer fabrikant-escalate-Kommentar",
     "escalation.reconcile_failed": "⚠ human_input {id}: Abgleich fehlgeschlagen: {error}",
     "runstore.run_approval_taken": "Run {run_id} wartet schon auf eine Anfrage oder wurde freigegeben",
     "server.escalation_migrated": "[fabrikant] Eskalations-Run {run_id} wartet jetzt auf eine human_input-Anfrage",

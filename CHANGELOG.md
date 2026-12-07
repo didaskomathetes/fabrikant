@@ -33,7 +33,8 @@ All notable changes to fabrikant are documented here. The format follows
   - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
     the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
     escalation run notice it, re-read the request first and never set the label again. A closed item makes its
-    request `stale`. Escalation runs paused on a run approval before this release
+    request `stale`. A label set again by hand after the latest marker was decided asks a fresh manual question
+    instead of the old builder question; the earlier answer stays. Escalation runs paused on a run approval before this release
     are migrated to a request at server start. With the JSON run store the step keeps the run approval.
   - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
     transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were

@@ -261,7 +261,7 @@ def _fetch_item(req: DecisionRequest) -> Any:
         )
 
 
-def _item_requests(
+def item_requests(
     project: str, repo: str, item_type: str, number: int, statuses: tuple[DecisionStatus, ...] = ()
 ) -> list:
     """``human_input`` requests of ``project`` about the item, newest first (a bounded scan)."""
@@ -290,7 +290,7 @@ def is_about(req: DecisionRequest, repo: str, item_type: str, number: int) -> bo
 
 def open_requests(project: str, repo: str, item_type: str, number: int) -> list[DecisionRequest]:
     """Pending ``human_input`` requests about the item (newest first)."""
-    return _item_requests(project, repo, item_type, number, (DecisionStatus.PENDING,))
+    return item_requests(project, repo, item_type, number, (DecisionStatus.PENDING,))
 
 
 def latest_answer(project: str, repo: str, item_type: str, number: int) -> DecisionRequest | None:
@@ -298,7 +298,7 @@ def latest_answer(project: str, repo: str, item_type: str, number: int) -> Decis
 
     A newer request that is open, given up, withdrawn or stale means there is no current answer (a given-up item is
     not worked on; an open question is not yet answered)."""
-    found = _item_requests(project, repo, item_type, number)
+    found = item_requests(project, repo, item_type, number)
     newest = found[0] if found else None
     return newest if newest is not None and newest.status is DecisionStatus.APPLIED else None
 

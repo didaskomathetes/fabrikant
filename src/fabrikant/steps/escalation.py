@@ -259,14 +259,17 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
             withdraw_by_hand(req, label, by=f"run:{ctx.get('run_id') or ''}")
         return {"ok": True, "done": True, "summary": t("escalation.no_label", number=number, label=label)}
     esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
+    if decided := _decided_with_marker(project, repo, pull_request, number, esc.url):
+        # The latest marker was already asked and decided: a re-label without a new marker is the human's own block,
+        # a fresh manual question. The old builder question is not asked again; its answer stays as it is.
+        esc = Escalation(MANUAL_KIND, t("escalation.relabeled", id=decided.id))
     run_id = str(ctx.get("run_id") or "")
     actor = Actor.agent(f"run:{run_id}")
     approval = _legacy_approval(esc, item, pull_request)
     for req in open_reqs:
         if req.run_id == run_id:  # this run's own request (a re-executed step): keep waiting on it
             return _wait_on(req, approval, emit)
-        same_marker = esc.url and esc.url in (req.subject.get("links") or [])
-        if same_marker and _waits_on(req):
+        if _marker(req) == esc.url and _waits_on(req):  # the same question (a manual one has no marker)
             return {"ok": True, "done": True, "summary": t("escalation.already_waiting", id=req.id, run=req.run_id)}
     try:
         req = service.create(
@@ -300,6 +303,23 @@ def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
     if pull_request or getattr(item, "is_pr", False):
         approval["pr_title"] = item.title
     return approval
+
+
+def _marker(req) -> str:
+    """URL of the marker comment an escalation request was made from ("" for a manual block or a migrated run)."""
+    from ..decisions import human_input
+
+    return str((req.context.get(human_input.ESCALATION_CONTEXT) or {}).get("marker") or "")
+
+
+def _decided_with_marker(project: str, repo: str, pull_request: bool, number: int, marker: str):
+    """The item's decided escalation that was made from ``marker`` (``None`` for no marker or none)."""
+    from ..decisions import human_input
+
+    if not marker:
+        return None
+    found = human_input.item_requests(project, repo, _item_type(pull_request), number)
+    return next((r for r in found if human_input.is_escalation(r) and not r.is_open and _marker(r) == marker), None)
 
 
 def _open_escalations(project: str, repo: str, pull_request: bool, number: int) -> list:

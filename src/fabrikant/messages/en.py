@@ -980,6 +980,7 @@ MESSAGES: dict[str, str] = {
     "escalation.item_closed": "the item was closed or merged",
     "escalation.withdrawn_by_hand": "resolved outside fabrikant: the label '{label}' was removed by hand (who removed it is not known)",
     "escalation.withdrawn": "[fabrikant] human_input {id}: withdrawn, label '{label}' removed by hand on #{number}",
+    "escalation.relabeled": "Label set by hand again after the latest escalation was decided ({id}); no new fabrikant-escalate comment",
     "escalation.reconcile_failed": "⚠ human_input {id}: reconcile failed: {error}",
     "runstore.run_approval_taken": "run {run_id} already waits on a request or was approved",
     "server.escalation_migrated": "[fabrikant] escalation run {run_id} now waits on a human_input request",

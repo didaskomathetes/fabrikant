@@ -400,6 +400,10 @@ to the kind.
    - Validated, complete or refused (decision 3).
    - Immutable: a newer marker while a request is still open means a new request. The old one becomes `stale`,
      and the run that waited on it ends.
+   - A re-label without a new marker is not a new question from the asker: when a decided request already carries
+     the item's latest marker, the label was set by hand, and the escalation run asks a fresh manual question
+     (kind `blocked`, "label set by hand"). It does not ask the old question again, and the earlier request and
+     its answer stay as they are.
 3. **The response** is an answer: one of the `choices` or free text (at most 4000 characters), plus an optional
    note. `{"response": <choice or text>, "note"?}` on the same `respond` endpoint. Only a human operator answers
    (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer goes from `pending` straight to
