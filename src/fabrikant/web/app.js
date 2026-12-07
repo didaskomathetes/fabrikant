@@ -464,7 +464,8 @@ const INBOX_PROPOSAL = "spec_proposal";
 const INBOX_RUN_GATE = "run_gate";
 const RUN_PREFIX = "run:";
 const PROPOSAL_PREFIX = "proposal:";
-const INBOX_KINDS = ["git_push", INBOX_RUN_GATE, INBOX_PROPOSAL];
+const HUMAN_INPUT = "human_input";
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, INBOX_RUN_GATE, INBOX_PROPOSAL];
 const INBOX_OPEN = "open";
 const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
 const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
@@ -736,11 +737,15 @@ function requestDecisionHtml(d) {
         row(t("inbox.col.status"), badge(t(`inbox.status.${d.status}`), d.status)),
         d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
         d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
+        d.kind === HUMAN_INPUT && d.status === "applied" ? row(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
         d.note ? row(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
         d.result ? row(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
       ].join("")}</div>`;
-  const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {}) : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
-  const actions = pending && canDecideApprovals() ? `<div class="drrespond">
+  const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
+    : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
+    : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
+  const canAct = pending && canDecideApprovals();
+  const actions = canAct && d.kind === HUMAN_INPUT ? humanInputActionsHtml(d) : canAct ? `<div class="drrespond">
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
       <div class="propactions">
@@ -753,6 +758,41 @@ function requestDecisionHtml(d) {
     <div class="runapproval">${meta.join("")}</div>
     ${decision}${review}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
+}
+
+// human_input review (ADR 0078 stage 2): the question, why it is asked, the options, the item and links. The
+// subject is partly agent-made (the escalation's reason): every value is escaped, links only as http(s).
+function humanInputReviewHtml(rv) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
+  const item = rv.item || {};
+  const itemText = `${item.type === "pr" ? "PR" : t("inbox.issue")} #${item.number ?? ""}${item.title ? ` — ${item.title}` : ""}`;
+  return `<div class="runapproval hiquestion">
+      <div class="appr-title hiq">${esc(rv.question || "")}</div>
+      ${row(t("approval.kind"), badge(rv.kind || "", "hikind"))}
+      ${row(t("inbox.item"), link(item.url || "", itemText))}
+      ${rv.repo ? row(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
+      ${rv.why ? row(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? row(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.links || []).length ? row(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
+    </div>`;
+}
+
+// Answer controls of a human_input request: one button per choice, a free-text answer, a note, and give up
+// (reject with a note). The answer is sent as {response, note}; the server checks everything again.
+function humanInputActionsHtml(d) {
+  const choices = (d.review?.choices || []).map((c) =>
+    `<button class="run hichoice" data-act="dr-choice" data-choice="${esc(c)}"${d.stale_reason ? " disabled" : ""}>${esc(c)}</button>`).join("");
+  return `<div class="drrespond hirespond">
+      ${choices ? `<div class="propactions hichoices"><span class="appr-k">${esc(t("inbox.choices"))}</span>${choices}</div>` : ""}
+      <label for="dr-answer">${esc(t("inbox.answerLabel"))}</label>
+      <textarea id="dr-answer" rows="3" placeholder="${esc(t("inbox.answerPlaceholder"))}"></textarea>
+      <label for="dr-note">${esc(t("inbox.answerNoteLabel"))}</label>
+      <textarea id="dr-note" rows="2" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
+      <div class="propactions">
+        <button class="run" data-act="dr-answer"${d.stale_reason ? " disabled" : ""}>${esc(t("inbox.answerSend"))}</button>
+        <button class="ghost" data-act="dr-reject">${esc(t("inbox.giveUp"))}</button>
+      </div></div>`;
 }
 
 // git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
@@ -819,9 +859,11 @@ function renderInboxDetail() {
   else if (isRequestId(r.id)) body = requestDecisionHtml(d);
   else if (r.id.startsWith(PROPOSAL_PREFIX)) body = `<h2>${esc(t("proposals.title"))}</h2>${proposalHtml(d, inbox.actionError)}`;
   else body = runDecisionHtml(d);
-  const note = $("#dr-note")?.value || ""; // keep a note being typed across re-renders
+  const note = $("#dr-note")?.value || ""; // keep a note (and an answer) being typed across re-renders
+  const answer = $("#dr-answer")?.value || "";
   $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
   if (note && $("#dr-note")) $("#dr-note").value = note;
+  if (answer && $("#dr-answer")) $("#dr-answer").value = answer;
 }
 
 const postJson = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -837,9 +879,31 @@ async function respondRequest(approve) {
     $("#dr-note")?.focus();
     return;
   }
-  if (!confirm(t(approve ? "inbox.confirmApprove" : "inbox.confirmReject", { id: d.id }))) return;
+  const giveUp = !approve && d.kind === HUMAN_INPUT;
+  const question = giveUp ? t("inbox.confirmGiveUp", { id: d.id })
+    : approve ? t("inbox.confirmApprove", { id: d.id }) : t("inbox.confirmReject", { id: d.id });
+  if (!confirm(question)) return;
+  await sendResponse(d, approve ? "approve" : "reject", note);
+}
+
+// Answer a human_input request with a choice (button) or the free text; the note is optional.
+async function answerRequest(choice) {
+  const d = inbox.detail;
+  if (!d) return;
+  const answer = (choice ?? $("#dr-answer")?.value ?? "").trim();
+  if (!answer) {
+    inbox.actionError = t("inbox.answerRequired");
+    renderInboxDetail();
+    $("#dr-answer")?.focus();
+    return;
+  }
+  if (!confirm(t("inbox.confirmAnswer", { id: d.id, answer }))) return;
+  await sendResponse(d, answer, ($("#dr-note")?.value || "").trim());
+}
+
+async function sendResponse(d, response, note) {
   try {
-    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, { response: approve ? "approve" : "reject", note });
+    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, { response, note });
     inbox.decided.add(d.id);
     inbox.actionError = "";
     inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));
@@ -883,6 +947,8 @@ function onInboxClick(e) {
     case "inbox-reject": case "prop-reject": inboxDecide(false); break;
     case "dr-approve": respondRequest(true); break;
     case "dr-reject": respondRequest(false); break;
+    case "dr-answer": answerRequest(null); break;
+    case "dr-choice": answerRequest(el.dataset.choice); break;
     case "pd-file": e.preventDefault(); toggleFullFile(el.dataset.path); break;
     case "inbox-run": openRun(el.dataset.run, el.dataset.project || undefined); break;
   }

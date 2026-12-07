@@ -8,15 +8,25 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar
 
 from ..i18n import t
-from .model import DecisionRequest, RequestInvalid
+from .model import DecisionRequest, RequestInvalid, Response
 
 
 class SubjectStale(Exception):
     """The subject no longer applies (raised by an effect that finds the world moved): the request becomes stale."""
+
+
+@dataclass(frozen=True)
+class ParsedResponse:
+    """A human's response as its kind reads it: the value stored as the request's ``response`` and whether it
+    rejects (``reject`` needs a note; otherwise the stale check and the effect follow)."""
+
+    value: str
+    reject: bool = False
 
 
 class EffectClass(StrEnum):
@@ -49,6 +59,15 @@ class Kind(ABC):
         """The subject as stored, or :class:`RequestInvalid`: complete or refused, never cut (decision 3).
 
         ``run_id``: the run the request is made for (a kind may require one: ``git_push`` pushes only its branch)."""
+
+    def parse_response(self, req: DecisionRequest, response: object) -> ParsedResponse:
+        """Read a human's ``response`` (:class:`RequestInvalid` if it is none this kind accepts). Default:
+        approve/reject (:class:`~fabrikant.decisions.model.Response`); ``human_input`` takes an answer instead."""
+        try:
+            answer = Response(response)
+        except ValueError:
+            raise RequestInvalid(t("decisions.bad_response", responses=", ".join(Response))) from None
+        return ParsedResponse(str(answer), reject=answer is Response.REJECT)
 
     @abstractmethod
     def summary(self, req: DecisionRequest) -> str:
@@ -112,4 +131,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push  # noqa: F401
+    from . import git_push, human_input  # noqa: F401

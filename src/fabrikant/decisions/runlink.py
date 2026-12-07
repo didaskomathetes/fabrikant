@@ -19,6 +19,9 @@ from .model import DecisionRequest
 REQUEST_ROUTE = "#/requests/"
 #: ctx key of the decided request handed to the resumed step (only ever a DecisionRequest).
 DECISION_CTX = "_decision_request"
+#: ctx key of the answered ``human_input`` request of the run's item (ADR 0078, "Stage 2: ``human_input``"): set by
+#: the engine at run start and resume, from the store; only ever a DecisionRequest, never persisted.
+HUMAN_ANSWER_CTX = "_human_answer"
 #: Run variables a resumed run gets: the request id, its status, the response, the human's note, the effect result.
 DECISION_VARS = ("decision_request", "decision_status", "decision_response", "decision_note", "decision_result")
 
@@ -41,3 +44,13 @@ def request_link(request_id: str) -> str:
     from ..relay.config import fabrikant_url  # the one place that reads FABRIKANT_URL
 
     return f"{fabrikant_url()}/{REQUEST_ROUTE}{request_id}"
+
+
+def public_request_link(request_id: str) -> str:
+    """Link to a request's page for places outside fabrikant (a PR comment): only when a base URL is configured
+    (``FABRIKANT_URL``), since the loopback default would lead nowhere there; "" otherwise."""
+    import os
+
+    from ..relay.config import FABRIKANT_URL_ENV
+
+    return request_link(request_id) if os.environ.get(FABRIKANT_URL_ENV, "").strip() else ""

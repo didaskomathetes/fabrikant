@@ -38,7 +38,8 @@ proposals use the endpoints above, decision requests `POST /api/decision-request
 A decision request is the one record of something a human decides: kind, subject (the thing itself, immutable),
 status (`pending` → `approved` | `rejected` → `applied` | `failed`, plus `stale` and `withdrawn`), who asked and who
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
-them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)).
+them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)) and
+`human_input` ([escalations](#escalations-human_input-requests)).
 
 - **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
   or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
@@ -74,8 +75,42 @@ them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-a
   ("outcome unknown"), for a human. The waiting run is then woken once.
 - **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
   `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
-  `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}`, `POST …/<id>/withdraw`.
-  CLI `fabrikant requests list|show|approve|reject`; MCP tools in [mcp.md](mcp.md).
+  `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}` (`human_input`: `{response:
+  <choice or text>|reject, note}`), `POST …/<id>/withdraw`. CLI `fabrikant requests list|show|approve|reject|answer`;
+  MCP tools in [mcp.md](mcp.md).
+
+### Escalations: `human_input` requests
+
+An escalation to a human (ADR 0059) is a `human_input` request (ADR 0078, "Stage 2: `human_input`"). The request is
+the state; the `needs human` label and a comment on the item are its notification.
+
+- **Asking:** the builder or the host's `escalation-check` leaves a `fabrikant-escalate` marker comment and the
+  label (`pr-status.py escalate`); the asker is untrusted and has no store access. The item's `escalation` run (the
+  [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
+  kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
+  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. One waiting run per item; a newer marker
+  replaces an older open request (`stale`). The run that asks does not wait: it is a script inside a step, may work
+  on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts).
+- **Answering:** on the request's page — a choice (button) or a free-text answer, plus an optional note — or
+  `fabrikant requests answer <id> --response TEXT [--note …]`. Only a human operator answers; agents, MCP sessions
+  and `FABRIKANT_TOKEN` never do. A PR or issue comment is never an answer. `reject` with a note gives up: the label
+  stays and no loop picks the item up; fabrikant closes nothing.
+- **The answer reaches the work as trusted input:** the escalation run resumes with `decision_response` and
+  `decision_note`, removes the label, grants a fresh round budget and posts a notice (without the answer). Every
+  later run on the item — its trigger names it with `pr_number` or `issue_number` — gets the item's latest answer:
+  the same `decision_*` variables, and in agent and LLM prompts a `<human_decision>` block under a fixed header that
+  frames it as the human's answer, apart from the `<untrusted>` PR and issue text. The block is rendered from the
+  request in the store; the tag is neutralized everywhere else in the prompt. A newer open, given-up or stale
+  request about the item means no answer is handed on. A run that works on several items at once (no item variable)
+  gets none.
+- **The label:** fabrikant keeps it in step with the request. If a human removes it without answering, the server's
+  reconcile (about every two minutes) sets it again with one comment pointing to the request: agents and scripts
+  read the label, so it must say what the request says. An item closed meanwhile makes the request `stale`, which
+  ends the waiting run.
+- **Migration:** at server start, an escalation run paused on a run approval from before (`reason: escalation`, no
+  request) gets a request built from its approval and waits on it; a run already approved resumes as before.
+  Labelled items without a waiting run get their request from the next escalation run. With the JSON run store the
+  escalation step keeps the run approval of ADR 0059.
 
 ## Failure classes (ADR 0035)
 

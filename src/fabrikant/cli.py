@@ -593,7 +593,9 @@ def _print_request(detail: dict) -> None:
 
 
 def cmd_requests(args):
-    """Decision requests (ADR proposal 0078): list / show / approve / reject, as the local human operator."""
+    """Decision requests (ADR proposal 0078): list / show / approve / reject / answer, as the local human operator.
+
+    ``answer --response TEXT`` answers a ``human_input`` request; ``reject --note`` gives it up."""
     actor = Actor.human(_cli_actor(), auth.OPERATOR)
     try:
         if args.action == "list":
@@ -610,7 +612,13 @@ def cmd_requests(args):
         if args.action == "show":
             _print_request(decision_service.detail(args.id))
             return
-        response = "approve" if args.action == "approve" else "reject"
+        if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
+            if not (args.response or "").strip():
+                print(t("cli.request_answer_required"))
+                sys.exit(2)
+            response = args.response
+        else:
+            response = "approve" if args.action == "approve" else "reject"
         req = decision_service.respond(args.id, response, args.note, actor=actor, wake=_wake_sync)
         print(t("cli.request_decided", id=req.id, status=req.status, result=req.result or ""))
     except (DecisionError, ValueError) as e:
@@ -915,9 +923,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_proposals)
 
     p = sub.add_parser("requests", help=t("cli.help.requests"))
-    p.add_argument("action", choices=["list", "show", "approve", "reject"])
+    p.add_argument("action", choices=["list", "show", "approve", "reject", "answer"])
     p.add_argument("id", nargs="?", default="")
     p.add_argument("--note", default=None, help=t("cli.help.requests_note"))
+    p.add_argument("--response", default=None, help=t("cli.help.requests_response"))
     p.add_argument("--status", default=None, help=t("cli.help.requests_status"))
     p.add_argument("--project", default=None)
     p.add_argument("--kind", default=None)

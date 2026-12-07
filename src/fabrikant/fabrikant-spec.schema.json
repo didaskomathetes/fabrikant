@@ -604,7 +604,7 @@
         "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
         "item": { "x-types": ["escalation"], "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
         "label": { "x-types": ["escalation"], "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
-        "grant_rounds": { "x-types": ["escalation"], "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted on approval (integer >= 0)." }
+        "grant_rounds": { "x-types": ["escalation"], "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted when a human answers (integer >= 0)." }
       },
       "allOf": [
         {

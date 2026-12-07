@@ -86,6 +86,7 @@ from .runs import (
 from .scheduler import Scheduler
 from .spec_expand import _load_template
 from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
+from .steps.escalation import migrate_waiting_runs
 
 # Parameters that switch GET /api/runs into the paginated search mode.
 _RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
@@ -1716,7 +1717,8 @@ ROUTES: tuple[Route, ...] = (
         _H._respond_decision,
         "Answer a pending request: human operators only — a logged-in user, or the local operator without auth; "
         "never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval "
-        "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run",
+        "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run. `human_input`: "
+        "`response` is the answer (one of the subject's `choices` or a text), `reject` gives up",
         body='{"response","note"?}',
     ),
     Route(
@@ -1839,6 +1841,8 @@ def serve(port: int | None = None, host: str | None = None):
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
+    for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
+        print(t("server.escalation_migrated", run_id=rid))
     start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))

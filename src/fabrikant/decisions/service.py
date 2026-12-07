@@ -36,7 +36,6 @@ from .model import (
     RequestConflict,
     RequestForbidden,
     RequestInvalid,
-    Response,
     new_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
@@ -149,7 +148,9 @@ def respond(
 ) -> DecisionRequest:
     """Answer a pending request as ``actor`` (a human operator; agents never respond).
 
-    ``reject`` needs a ``note``; ``approve`` may carry one. An approval first checks the subject is still current
+    The kind reads ``response`` (:meth:`~fabrikant.decisions.kinds.Kind.parse_response`): approve/reject, or for
+    ``human_input`` an answer (a choice or free text) or ``reject`` to give up. ``reject`` needs a ``note``; an
+    approval or an answer may carry one. An approval first checks the subject is still current
     (else ``stale``), then applies it: ``applied`` with the result, or ``failed`` with the reason. A transient
     failure leaves it ``approved``: ``retry`` is called (no run is woken until recovery settles it); without one,
     the next server start recovers it."""
@@ -157,20 +158,17 @@ def respond(
         raise RequestForbidden(t("decisions.respond_machine", actor=actor.name))
     if not actor.may_respond:
         raise RequestForbidden(t("decisions.respond_forbidden", actor=actor.name))
-    try:
-        answer = Response(response)
-    except ValueError:
-        raise RequestInvalid(t("decisions.bad_response", responses=", ".join(Response))) from None
-    text = _clean_note(note)
-    if answer is Response.REJECT and not text:
-        raise RequestInvalid(t("decisions.note_required"))
     ds = _store.decision_store()
     req = ds.require(request_id)
+    kind = get_kind(req.kind)
+    answer = kind.parse_response(req, response)  # approve/reject; an answer for human_input
+    text = _clean_note(note)
+    if answer.reject and not text:
+        raise RequestInvalid(t("decisions.note_required"))
     if not req.is_open:
         raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
-    kind = get_kind(req.kind)
-    decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": str(answer), "note": text or None}
-    if answer is Response.REJECT:
+    decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": answer.value, "note": text or None}
+    if answer.reject:
         req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
     elif reason := kind.stale_reason(req):
         req = ds.transition(req.id, S.STALE, expect=[S.PENDING], result=reason, **decided)

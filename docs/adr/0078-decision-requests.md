@@ -388,8 +388,9 @@ to the kind.
 3. **The response** is an answer: one of the `choices` or free text (at most 4000 characters), plus an optional
    note. `{"response": <choice or text>, "note"?}` on the same `respond` endpoint. Only a human operator answers
    (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer is `approved` and then `applied`
-   in the effect's transaction, with no effect beyond waking the run (13). The answer reaches runs as trusted
-   human input:
+   in the effect's transaction, with no effect beyond waking the run (13). The `answered` status of decision 1 is
+   not introduced: it would only be visible in the crash gap that recovery closes, and the stored response tells an
+   answer from an approval. The answer reaches runs as trusted human input:
    - **Variables:** `decision_response` is the answer and `decision_note` the note, the stage-1 aliases of
      decision 6. They are set for the waiting run and for later runs on the item.
    - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block with the question, the
@@ -398,7 +399,9 @@ to the kind.
      neutralized inside every other text, so untrusted content cannot open or close one.
 4. **Give up.** `reject` (note required) is a reserved response that gives up. The request is `rejected`, the
    label stays and no loop picks the item up (as today). fabrikant posts a notification and closes nothing;
-   closing the PR is left to the human. A given-up answer is not handed to later runs.
+   closing the PR is left to the human, as the escalation step did before (ADR 0059 §5 says the PR is closed).
+   A given-up answer is not handed to later runs. ADR 0059 §5's "resume note posted as a PR comment" ends: the
+   answer goes to later runs through the trusted channel of 1.
 5. **The label and the comment are notifications.**
    - fabrikant owns the label. The packaged helper sets it with the marker. The escalation run sets it again if
      it is missing when the request is created. It is removed after an answer, a withdrawal or a stale request.

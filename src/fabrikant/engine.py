@@ -26,8 +26,8 @@ from . import agent_state, config, connections, hosting, pause, pushtarget, retr
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
-from .decisions.model import DecisionError
-from .decisions.runlink import DECISION_CTX, run_vars
+from .decisions.model import DecisionError, DecisionsUnsupported
+from .decisions.runlink import DECISION_CTX, HUMAN_ANSWER_CTX, run_vars
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
@@ -779,6 +779,39 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> bool:
     return True
 
 
+#: Trigger variables that name the item a run works on, with the item type of a ``human_input`` request.
+_ITEM_VARS = (("pr_number", "pr"), ("issue_number", "issue"))
+
+
+def _grant_human_answer(rn: _Run) -> None:
+    """Hand a run on an item the human's latest answer about it (ADR 0078, "Stage 2: ``human_input``").
+
+    A run is on an item when its trigger names it (``pr_number``, ``issue_number``). If the item's newest
+    ``human_input`` request was answered, the run gets it as a trusted value: the request object under
+    ``HUMAN_ANSWER_CTX`` (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
+    variables (stage-1 aliases; a decision the run waits on later replaces them). Read from the store on every start
+    and resume; best effort — without the SQL store, or if the lookup fails, the run goes on without it."""
+    from .decisions import human_input
+
+    rn.ctx.pop(HUMAN_ANSWER_CTX, None)
+    for var, item_type in _ITEM_VARS:
+        number = str(rn.ctx.get(var) or "").strip()
+        if not number.isdigit():
+            continue
+        try:
+            req = human_input.latest_answer(rn.project, item_type, int(number))
+        except DecisionsUnsupported:
+            return
+        except Exception as e:  # noqa: BLE001 — the answer is context: a failed lookup does not fail the run
+            rn.emit(_t("engine.human_answer_unreadable", error=e))
+            return
+        if req is not None:
+            rn.ctx[HUMAN_ANSWER_CTX] = req
+            rn.ctx.update(run_vars(req))
+            rn.emit(_t("engine.human_answer_received", id=req.id, by=req.decided_by or "-"))
+            return
+
+
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
@@ -995,6 +1028,7 @@ def _run_loop(
         emit(line)
     try:
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
+        _grant_human_answer(rn)
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
         # on resume, whose ctx holds step/LLM/agent outputs.
         target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))

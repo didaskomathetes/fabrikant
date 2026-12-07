@@ -490,7 +490,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH`",
         "`127.0.0.1`",
     ),
-    EnvVar("FABRIKANT_URL", _S, "Base URL of the running API, used by the relay dispatcher", "`http://127.0.0.1:8321`"),
+    EnvVar(
+        "FABRIKANT_URL",
+        _S,
+        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
+        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "`http://127.0.0.1:8321`",
+    ),
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
     EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),

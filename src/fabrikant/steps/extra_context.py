@@ -30,11 +30,14 @@ order; what no longer fits is truncated or omitted, the log warns).
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..context import _cap, _substitute, prompt_block, step_workdir, untrusted_blocks
+from ..decisions.model import DecisionRequest
+from ..decisions.runlink import HUMAN_ANSWER_CTX
 from ..gitops import process_env
 from ..i18n import t as _t
 from ..secrets import _redact
@@ -194,3 +197,21 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
     if as_context:
         out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in as_context)
     return out + untrusted_blocks(untrusted)
+
+
+# A `<human_decision>` tag anywhere in a prompt before the engine appends the real block (trigger text substituted
+# into a template, an agent's output carried on): neutralized, so only the engine's block reads as the human's answer.
+_HUMAN_DECISION_TAG_RE = re.compile(r"<(?=\s*/?\s*human_decision\b)", re.IGNORECASE)
+
+
+def with_human_decision(prompt: str, ctx: dict) -> str:
+    """``prompt`` with the trusted answer of the run's item appended (ADR 0078, "Stage 2: ``human_input``").
+
+    The engine puts the decided request under ``HUMAN_ANSWER_CTX`` (an object: run variables cannot forge it); the
+    block is rendered from it, never from ``decision_*`` variables. Any ``<human_decision>`` tag already in
+    ``prompt`` is neutralized first."""
+    from ..decisions.human_input import answer_block  # the kind module registers itself: load it only here
+
+    prompt = _HUMAN_DECISION_TAG_RE.sub("&lt;", prompt)
+    req = ctx.get(HUMAN_ANSWER_CTX)
+    return prompt + answer_block(req) if isinstance(req, DecisionRequest) else prompt

@@ -168,7 +168,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |
 | `label` | string | optional | escalation: label to apply (default: needs human, ADR 0059). |
-| `grant_rounds` | → `numeric` | optional | escalation: fix rounds granted on approval (integer >= 0). |
+| `grant_rounds` | → `numeric` | optional | escalation: fix rounds granted when a human answers (integer >= 0). |
 
 ## Trigger
 

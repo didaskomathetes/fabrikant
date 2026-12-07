@@ -34,7 +34,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 |---|---|---|
 | `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
 | `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
-| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id |
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |

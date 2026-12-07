@@ -83,6 +83,7 @@ def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
 # ── Step ──
 
 
+@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
 def test_step_pauses_with_escalation_request(monkeypatch):
     item = {"labels": [LABEL], "html_url": PR_URL, "title": "Fix X", "pull_request": {}}
     _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
@@ -94,6 +95,7 @@ def test_step_pauses_with_escalation_request(monkeypatch):
     assert (approval.pr, approval.pr_title, approval.issue) == (PR_URL, "Fix X", "")
 
 
+@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
 def test_step_on_issue_links_issue(monkeypatch):
     item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9"}
     _fake_github(monkeypatch, item, [])
@@ -101,6 +103,7 @@ def test_step_on_issue_links_issue(monkeypatch):
     assert res["approval"]["issue"].endswith("/issues/9") and "pr" not in res["approval"]
 
 
+@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
 def test_step_without_label_is_done(monkeypatch):
     calls = _fake_github(monkeypatch, {"labels": []}, [])
     res = escalation._step_escalation(_ctx(), {"repo": "o/r"}, lambda _: None)
@@ -158,7 +161,7 @@ def test_comments_are_paginated(monkeypatch):
     assert [c["id"] for c in escalation._comments(get_provider("o/r"), "o/r", 7)] == [1, 2, 3]
 
 
-@pytest.mark.run_stores
+@pytest.mark.run_stores(config.RUN_STORE_JSON)  # with the SQL store: test_escalation_human_input_integration
 def test_engine_pauses_and_resume_continues(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Durch die Engine: Pause mit kind im Record, Resume entfernt das Label."""
     from fabrikant import engine
@@ -242,5 +245,10 @@ def test_constants_match_pr_status_script():
     assert script.HUMAN_LABEL == config.HUMAN_LABEL
     assert script.ESCALATION_KINDS == config.ESCALATION_KINDS
     assert script.ESCALATE_MARKER_RE.pattern == escalation.ESCALATE_MARKER_RE.pattern
+    notice = escalation.notice("dr_" + "a" * 24, "asked", kind="blocked", question="q?")
+    assert all(
+        script.HUMAN_INPUT_NOTICE_RE.search(escalation.notice("dr_" + "a" * 24, e)) for e in escalation.NOTICE_EVENTS
+    )
+    assert script.HUMAN_INPUT_NOTICE_RE.search(notice)
     assert set(script.BUILDER_ESCALATION_KINDS) <= set(config.ESCALATION_KINDS)
     assert "escalation" in config.STEP_TYPES

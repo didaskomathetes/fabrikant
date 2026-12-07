@@ -1,28 +1,33 @@
-"""Step: escalation — waiting gate run for an item escalated to a human (ADR 0059).
+"""Step: escalation — the item's waiting run for an escalation to a human (ADR 0059; ADR 0078, "Stage 2:
+``human_input``").
 
-The label (`needs human`, spec field `label`) is set by the packaged helper `pr-status.py` (`escalate` /
-`escalation-check --escalate`) together with a marker comment. This step makes the
-escalation visible and actionable in the fabrikant UI:
+The label (`needs human`, spec field `label`) and a marker comment are set by the packaged helper `pr-status.py`
+(`escalate` / `escalation-check --escalate`) — the asker is untrusted and has no store access, so the marker is how
+it asks. This step turns the marker into a `human_input` decision request and waits on it; the request is the
+state, the label and the comment are its notification:
 
-1. First run: reads the item (PR or issue) and the latest `fabrikant-escalate` marker,
-   pauses the run with ``ApprovalRequest(reason="escalation", kind=…, why=…)``.
-   If the item no longer carries the label, the step ends without pausing (``done``).
-2. Approve = **resume**: remove the label; review-pr/pr-reply/develop pick the item up again.
-   The approval also grants the run a fresh round budget
-   (``grant_rounds``, default ``DEFAULT_GRANT_ROUNDS``) as the ctx variable
-   ``GRANT_ROUNDS_CTX`` — so a resumed run does not immediately exhaust its budget and
-   escalate again (ADR 0059; consumed by pr_review and the lapsed
-   ``exhausted`` path). **Re-scope** is the same, after the human has adjusted the ACs/PR body
-   and said so in a PR comment (regular input for pr-reply).
-3. Reject = **give up**: the run ends, the label stays — loops leave the item alone;
-   closing the PR is left to the human.
+1. First run: reads the item (PR or issue). Without the label and without an open request: ``done``. With an open
+   request whose run still waits on it (same marker): ``done`` too — one waiting run per item. Otherwise a
+   `human_input` request is made from the latest `fabrikant-escalate` marker (an older open request is replaced:
+   it becomes ``stale``), the label is set if it is missing, one notification comment with the request link is
+   posted, and the run waits on the request (``needs_approval``, ``approval.decision_request``).
+2. Woken by the response (the request object under ``DECISION_CTX``, never from comments):
+   - **answered** (``applied``): label removed, fresh round budget (``grant_rounds``, ctx ``GRANT_ROUNDS_CTX``),
+     a notification without the answer. The answer reaches later runs on the item as a trusted value (engine).
+   - **given up** (``rejected``): the label stays, no loop picks the item up; a notification. Closing the PR is
+     left to the human.
+   - ``stale``/``withdrawn``/``failed``: the label is removed unless another request about the item is open.
+3. Compatibility: with the JSON run store (no decision requests) the step pauses on a run approval as before
+   (``reason: escalation``; approve = resume, reject = give up), and a run approved that way still resumes.
+   Open runs from before stage 2 are migrated at server start (:func:`migrate_waiting_runs`); the server's
+   reconcile (:func:`reconcile_open_requests`) sets a label a human removed by hand again.
 
 Step-Def:
     type: escalation
     repo: owner/name
     item: "{pr_number}"   # optional; default: ctx pr_number, else issue_number
     label: needs human    # optional; Default config.HUMAN_LABEL
-    grant_rounds: 2       # optional; fresh round budget per approval (ADR 0059)
+    grant_rounds: 2       # optional; fresh round budget per answer (ADR 0059)
 """
 
 from __future__ import annotations
@@ -32,8 +37,11 @@ from dataclasses import dataclass
 
 from .. import config
 from ..context import _substitute
+from ..decisions.model import DecisionRequest
+from ..decisions.runlink import DECISION_CTX
 from ..failures import ConfigError
 from ..hosting import Provider, get_provider
+from ..i18n import t
 
 COMMENTS_PER_PAGE = 100
 MAX_WHY_CHARS = 1500  # keep the reason in the gate short; the link leads to the full comment
@@ -112,6 +120,225 @@ def _remove_label(provider: Provider, repo: str, number: int, label: str, *, pul
     return remove(repo, number, label)
 
 
+def _add_label(provider: Provider, repo: str, number: int, label: str, *, pull_request: bool = False) -> None:
+    add = provider.add_pr_labels if pull_request else provider.add_labels
+    add(repo, number, [label])
+
+
+def _post(provider: Provider, repo: str, number: int, body: str, *, pull_request: bool = False) -> None:
+    post = provider.create_pr_comment if pull_request else provider.create_comment
+    post(repo, number, body)
+
+
+# ── human_input notifications (ADR 0078, "Stage 2: human_input") ─────────────
+
+#: Marker of fabrikant's notification comments about a request: kept out of the builder's new comments
+#: (pr-status.py), and how the reconcile sees that it already said the label was restored.
+NOTICE_MARKER = "<!-- fabrikant-human-input id={id} event={event} -->"
+NOTICE_EVENTS = ("asked", "answered", "given-up", "label-restored")
+
+
+def _notice_marker(request_id: str, event: str) -> str:
+    return NOTICE_MARKER.format(id=request_id, event=event)
+
+
+def _where(request_id: str) -> str:
+    """Where to answer: the request's page when a public base URL is configured, otherwise its id."""
+    from ..decisions.runlink import public_request_link
+
+    link = public_request_link(request_id)
+    return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+
+
+def notice(request_id: str, event: str, *, kind: str = "", question: str = "") -> str:
+    """Text of a notification comment (never the answer: a PR comment is not the channel for it)."""
+    where = _where(request_id)
+    texts = {
+        "asked": lambda: t("escalation.notice_asked", kind=kind, question=question, where=where),
+        "answered": lambda: t("escalation.notice_answered", where=where),
+        "given-up": lambda: t("escalation.notice_given_up", where=where),
+        "label-restored": lambda: t("escalation.notice_label_restored", question=question, where=where),
+    }
+    return f"{texts[event]()}\n\n{_notice_marker(request_id, event)}"
+
+
+def question(kind: str) -> str:
+    """The question an escalation of ``kind`` asks (a ``human_input`` kind)."""
+    texts = {
+        "blocked": lambda: t("escalation.question_blocked"),
+        "stalled": lambda: t("escalation.question_stalled"),
+        "exhausted": lambda: t("escalation.question_exhausted"),
+        "scope": lambda: t("escalation.question_scope"),
+    }
+    return texts[kind]()
+
+
+def _item_type(pull_request: bool) -> str:
+    return "pr" if pull_request else "issue"
+
+
+def _subject(esc: Escalation, *, repo: str, number: int, pull_request: bool, item) -> dict:
+    from ..decisions import human_input
+
+    kind = esc.kind if esc.kind in human_input.KINDS else MANUAL_KIND
+    links = [u for u in dict.fromkeys([esc.url, item.url]) if u]
+    return {
+        "question": question(kind),
+        "why": esc.why,
+        "what": t("escalation.what"),
+        "kind": kind,
+        "item": {"type": _item_type(pull_request), "number": number, "url": item.url or "", "title": item.title or ""},
+        "repo": repo,
+        "links": links,
+    }
+
+
+def _waits_on(req) -> bool:
+    """Whether ``req``'s run still waits on it (so it is that run's question, not an orphan)."""
+    from ..decisions.runlink import waiting_on
+    from ..runs import get_run
+
+    run = get_run(req.run_id, req.project) if req.run_id and req.project else None
+    return bool(run) and waiting_on(run) == req.id
+
+
+def _wait_on(req, approval: dict, emit) -> dict:
+    emit(t("escalation.waits", id=req.id))
+    return {
+        "ok": True,
+        "needs_approval": True,
+        "approval": {**approval, "decision_request": req.id},
+        "summary": t("escalation.waits_summary", id=req.id, kind=req.subject["kind"]),
+    }
+
+
+def _replace(old, new_id: str, actor) -> None:
+    """An older open request about the item becomes ``stale`` (its subject is immutable: a new question is a new
+    request); the run that waited on it is woken and ends without touching the label."""
+    from ..decisions import store
+    from ..decisions.model import DecisionError
+    from ..runmodel import DecisionStatus
+
+    try:
+        req = store.decision_store().transition(
+            old.id,
+            DecisionStatus.STALE,
+            expect=[DecisionStatus.PENDING],
+            decided_by=actor.name,
+            decided_at=store.utc_now(),
+            result=t("escalation.replaced", id=new_id),
+        )
+    except DecisionError:
+        return  # decided meanwhile
+    _wake(req)
+
+
+def _wake(req) -> None:
+    """Best effort: resume the run waiting on ``req`` in the server (a CLI process leaves it to the next start,
+    which resumes runs whose request is decided)."""
+    try:
+        from ..chat import wake_waiting_run
+
+        wake_waiting_run(req)
+    except Exception as e:  # noqa: BLE001 — the run is resumed at the next server start
+        print(t("escalation.wake_failed", id=req.id, error=e))
+
+
+def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: int, label: str, pull_request: bool):
+    """First run with decision requests: make the item's `human_input` request (or find it) and wait on it.
+
+    Returns the step result, or ``None`` when the run store has no decision requests (legacy run approval)."""
+    from ..decisions import human_input, service
+    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+
+    project = str(ctx.get("project") or "")
+    try:
+        open_reqs = human_input.open_requests(project, _item_type(pull_request), number)
+    except DecisionsUnsupported:
+        return None
+    item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
+    if label not in item.labels and not open_reqs:
+        return {"ok": True, "done": True, "summary": t("escalation.no_label", number=number, label=label)}
+    esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
+    run_id = str(ctx.get("run_id") or "")
+    actor = Actor.agent(f"run:{run_id}")
+    approval = _legacy_approval(esc, item, pull_request)
+    for req in open_reqs:
+        if req.run_id == run_id:  # this run's own request (a re-executed step): keep waiting on it
+            return _wait_on(req, approval, emit)
+        same_marker = esc.url and esc.url in (req.subject.get("links") or [])
+        if same_marker and _waits_on(req):
+            return {"ok": True, "done": True, "summary": t("escalation.already_waiting", id=req.id, run=req.run_id)}
+    try:
+        req = service.create(
+            human_input.KIND,
+            _subject(esc, repo=repo, number=number, pull_request=pull_request, item=item),
+            actor=actor,
+            source=actor.name,
+            project=project or None,
+            run_id=run_id or None,
+            context={"label": label},
+            blocks=True,
+        )
+    except DecisionError as e:
+        raise ConfigError(t("escalation.request_refused", error=e)) from e
+    for old in open_reqs:
+        _replace(old, req.id, actor)
+    if label not in item.labels:
+        _add_label(provider, repo, number, label, pull_request=pull_request)
+    _post(
+        provider,
+        repo,
+        number,
+        notice(req.id, "asked", kind=req.subject["kind"], question=req.subject["question"]),
+        pull_request=pull_request,
+    )
+    emit(f"  ⚠ escalated ({esc.kind}): {esc.url or item.url}")
+    return _wait_on(req, approval, emit)
+
+
+def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
+    approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
+    approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = item.url
+    if pull_request or getattr(item, "is_pr", False):
+        approval["pr_title"] = item.title
+    return approval
+
+
+def _other_open(ctx: dict, number: int, pull_request: bool, decided_id: str) -> bool:
+    from ..decisions import human_input
+
+    try:
+        reqs = human_input.open_requests(str(ctx.get("project") or ""), _item_type(pull_request), number)
+    except Exception:  # noqa: BLE001 — unknown: keep the label (it is re-checked by the reconcile)
+        return True
+    return any(r.id != decided_id for r in reqs)
+
+
+def _after_decision(
+    ctx: dict, step: dict, decided, *, provider: Provider, repo: str, number: int, label: str, pull_request: bool
+) -> dict:
+    """Woken by the response to the item's `human_input` request: the follow-up of the answer."""
+    from ..runmodel import DecisionStatus
+
+    status = decided.status
+    if status is DecisionStatus.APPLIED:
+        granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
+        ctx[GRANT_ROUNDS_CTX] = granted
+        removed = False
+        if not _other_open(ctx, number, pull_request, decided.id):
+            removed = _remove_label(provider, repo, number, label, pull_request=pull_request)
+        _post(provider, repo, number, notice(decided.id, "answered"), pull_request=pull_request)
+        state = t("escalation.label_removed", label=label) if removed else t("escalation.label_kept", label=label)
+        return {"ok": True, "summary": t("escalation.answered", number=number, id=decided.id, state=state, n=granted)}
+    if status is DecisionStatus.REJECTED:
+        _post(provider, repo, number, notice(decided.id, "given-up"), pull_request=pull_request)
+        return {"ok": True, "summary": t("escalation.given_up", number=number, id=decided.id, label=label)}
+    if not _other_open(ctx, number, pull_request, decided.id):
+        _remove_label(provider, repo, number, label, pull_request=pull_request)
+    return {"ok": True, "summary": t("escalation.ended", number=number, id=decided.id, status=status)}
+
+
 def _step_escalation(ctx: dict, step: dict, emit) -> dict:
     repo = str(step.get("repo") or "").strip()
     if not repo:
@@ -120,8 +347,14 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
     number = _item_number(ctx, step)
     pull_request = _is_pull_request(ctx, number)
     provider = get_provider(repo)
+    where = {"provider": provider, "repo": repo, "number": number, "label": label, "pull_request": pull_request}
+
+    decided = ctx.get(DECISION_CTX)
+    if isinstance(decided, DecisionRequest):
+        return _after_decision(ctx, step, decided, **where)
 
     if str(ctx.get(RESUME_FLAG, "")) == "true":
+        # A run approval (JSON run store, or a run approved before the stage-2 migration): resume as before.
         # ADR 0059: approval = fresh round budget (hook for pr_review and the lapsed
         # `exhausted` path), not just a resume with the old budget.
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
@@ -133,6 +366,11 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
             "summary": f"escalation: #{number} resumed — label '{label}' {state}, +{granted} rounds",
         }
 
+    asked = _ask(ctx, step, emit, **where)
+    if asked is not None:
+        return asked
+
+    # No decision requests (JSON run store): the run approval of ADR 0059.
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
     if label not in item.labels:
         return {
@@ -143,15 +381,201 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
 
     esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
     ctx[RESUME_FLAG] = "true"  # set before the pause: persisted with record["vars"]
-    link = item.url
-    approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
-    approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = link
-    if pull_request or getattr(item, "is_pr", False):
-        approval["pr_title"] = item.title
-    emit(f"  ⚠ eskaliert ({esc.kind}): {esc.url or link}")
+    emit(f"  ⚠ eskaliert ({esc.kind}): {esc.url or item.url}")
     return {
         "ok": True,
         "needs_approval": True,
-        "approval": approval,
+        "approval": _legacy_approval(esc, item, pull_request),
         "summary": f"escalation: #{number} ({esc.kind}) is waiting for a human",
     }
+
+
+# ── server: migration of open escalation runs, reconcile of open requests ────
+
+
+def _waiting_step(spec: dict, record: dict) -> dict:
+    loop = (spec.get("loops") or {}).get(str(record.get("loop") or "")) or {}
+    name = record.get("waiting_step")
+    for i, step in enumerate(loop.get("steps") or [], 1):
+        if step.get("name", f"step-{i}") == name and step.get("type") == "escalation":
+            return step
+    return {}
+
+
+def _migrated_subject(approval, step: dict, run_vars: dict) -> tuple[dict, str, bool] | None:
+    """The `human_input` subject of a pre-stage-2 escalation run, from its run approval (kind, reason and links were
+    read from the latest marker when the run paused); ``(subject, repo, pull_request)`` or ``None``."""
+    from ..decisions import human_input
+
+    repo = _substitute(str(step.get("repo") or ""), run_vars).strip()
+    try:
+        number = _item_number(run_vars, step)
+    except ConfigError:
+        return None
+    if not repo:
+        return None
+    pull_request = _is_pull_request(run_vars, number) or bool(approval.pr)
+    kind = approval.kind if approval.kind in human_input.KINDS else MANUAL_KIND
+    url = approval.pr if pull_request else approval.issue
+    subject = {
+        "question": question(kind),
+        "why": approval.why[: human_input.WHY_MAX_CHARS],
+        "what": t("escalation.what"),
+        "kind": kind,
+        "item": {"type": _item_type(pull_request), "number": number, "url": url, "title": approval.pr_title},
+        "repo": repo,
+        "links": [url] if url else [],
+    }
+    return subject, repo, pull_request
+
+
+def migrate_waiting_runs() -> list[str]:
+    """Server start (ADR 0078, "Stage 2: ``human_input``", 6): an escalation run paused on a run approval — made
+    before stage 2, no decision request — gets a `human_input` request built from its approval, and waits on it from
+    now on (nothing is resumed). Idempotent: a run that already waits on a request, or whose approval was already
+    given (its resume is pending), is left alone. Returns the migrated run ids; without the SQL store, none."""
+    from ..approval import ApprovalRequest
+    from ..decisions import human_input, service
+    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+    from ..gitops import project_github
+    from ..hosting import spec_context
+    from ..runmodel import RunStatus
+    from ..runstore import STORE, PreconditionError, RunStoreError
+    from ..specs import load_projects
+
+    if config.run_store_backend() != config.RUN_STORE_SQL:
+        return []
+    projects = load_projects()
+    migrated: list[str] = []
+    for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):
+        approval = ApprovalRequest.from_dict(record.get("approval"))
+        if approval.reason != "escalation" or approval.decision_request:
+            continue
+        if record.get("approved_by") or record.get("approval_queued"):
+            continue
+        project, run_id = str(record.get("project") or ""), str(record.get("id") or "")
+        spec = projects.get(project) or {}
+        step = _waiting_step(spec, record)
+        found = _migrated_subject(approval, step, {k: str(v) for k, v in (record.get("vars") or {}).items()})
+        if not step or found is None:
+            print(t("escalation.migrate_skipped", run_id=run_id))
+            continue
+        subject, repo, pull_request = found
+        actor = Actor.agent(f"run:{run_id}")
+        label = str(step.get("label") or config.HUMAN_LABEL)
+        try:
+            req = service.create(
+                human_input.KIND,
+                subject,
+                actor=actor,
+                source=actor.name,
+                project=project,
+                run_id=run_id,
+                context={"label": label, "migrated": True},
+                blocks=True,
+            )
+        except DecisionsUnsupported:
+            return migrated
+        except DecisionError as e:
+            print(t("escalation.migrate_failed", run_id=run_id, error=e))
+            continue
+        try:
+            STORE.attach_decision_request(project, run_id, req.id)
+        except (PreconditionError, RunStoreError) as e:  # approved or rejected meanwhile: no orphan request
+            service.withdraw(req.id, actor=actor, reason=str(e))
+            continue
+        migrated.append(run_id)
+        try:
+            with project_github(spec), spec_context(spec):
+                provider = get_provider(repo, spec)
+                body = notice(req.id, "asked", kind=subject["kind"], question=subject["question"])
+                _post(provider, repo, int(subject["item"]["number"]), body, pull_request=pull_request)
+        except Exception as e:  # noqa: BLE001 — the notification is best effort, the request is what counts
+            print(t("escalation.notify_failed", id=req.id, error=e))
+    return migrated
+
+
+def _pending_human_input() -> list:
+    from ..decisions import human_input, store
+    from ..runmodel import DecisionStatus
+
+    ds = store.decision_store()
+    out, cursor = [], None
+    while True:
+        page = ds.list(
+            store.Query(statuses=[DecisionStatus.PENDING], kind=human_input.KIND, limit=store.MAX_PAGE, cursor=cursor)
+        )
+        out += page.items
+        if not (cursor := page.next_cursor):
+            return out
+
+
+def _said(provider: Provider, repo: str, number: int, marker: str, *, pull_request: bool) -> bool:
+    return any(marker in str(c.get("body") or "") for c in _comments(provider, repo, number, pull_request=pull_request))
+
+
+def reconcile_open_requests(projects: dict) -> list[str]:
+    """Keep the label in step with the open `human_input` requests (ADR 0078, "Stage 2: ``human_input``", 5): the
+    server calls it every few minutes.
+
+    - The item was closed or merged: the request becomes ``stale`` (its subject no longer applies) and its waiting
+      run is woken, which ends it.
+    - The label is missing (a human removed it without answering): it is set again, with one comment that points
+      to the request. Removing the label is not an answer; the loops read the label, so it must say what the
+      request says.
+
+    Returns the ids of the requests it acted on. Errors are logged per request."""
+    from ..decisions import store
+    from ..decisions.model import DecisionError, DecisionsUnsupported
+    from ..gitops import project_github
+    from ..hosting import spec_context
+    from ..runmodel import DecisionStatus
+
+    try:
+        pending = _pending_human_input()
+    except DecisionsUnsupported:
+        return []
+    acted: list[str] = []
+    for req in pending:
+        spec = projects.get(req.project or "")
+        if not spec or spec.get("_error"):
+            continue
+        s = req.subject
+        repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
+        label = str(req.context.get("label") or config.HUMAN_LABEL)
+        try:
+            with project_github(spec), spec_context(spec):
+                provider = get_provider(repo, spec)
+                item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
+                if str(item.state or "").lower() in ("closed", "merged"):
+                    try:
+                        done = store.decision_store().transition(
+                            req.id,
+                            DecisionStatus.STALE,
+                            expect=[DecisionStatus.PENDING],
+                            decided_by="system:reconcile",
+                            decided_at=store.utc_now(),
+                            result=t("escalation.item_closed"),
+                        )
+                    except DecisionError:
+                        continue
+                    acted.append(req.id)
+                    _wake(done)
+                    continue
+                if label in item.labels:
+                    continue
+                _add_label(provider, repo, number, label, pull_request=pull_request)
+                marker = _notice_marker(req.id, "label-restored")
+                if not _said(provider, repo, number, marker, pull_request=pull_request):
+                    _post(
+                        provider,
+                        repo,
+                        number,
+                        notice(req.id, "label-restored", question=s["question"]),
+                        pull_request=pull_request,
+                    )
+                acted.append(req.id)
+                print(t("escalation.label_restored", id=req.id, number=number, label=label))
+        except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
+            print(t("escalation.reconcile_failed", id=req.id, error=e))
+    return acted
