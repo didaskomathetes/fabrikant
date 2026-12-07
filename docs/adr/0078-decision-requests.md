@@ -408,7 +408,10 @@ to the kind.
    choices cannot be `approve`, `reject` or `give up`/`give_up`: those are actions. The answer reaches runs as
    trusted human input:
    - **Variables:** `decision_response` is the answer and `decision_note` the note, the stage-1 aliases of
-     decision 6. They are set for the waiting run and for later runs on the item.
+     decision 6. They are set for the waiting run and for later runs on the item. Only the engine sets
+     `decision_*` variables, from the store: start variables with that prefix (a manual, API or MCP start) are
+     dropped, and on every start and resume all of them are cleared before the item's answer is granted, so a
+     resumed run never keeps an answer that was replaced meanwhile.
    - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block with the question, the
      answer and the note. A fixed header frames it as the human's answer, distinct from the `<untrusted>` PR and
      issue content. It is rendered from the request in the store, never from run variables. The tag is

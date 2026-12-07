@@ -25,7 +25,8 @@ All notable changes to fabrikant are documented here. The format follows
     the statuses for the kind: "answered" (`applied`), "given up" (`rejected`).
   - The answer reaches the work as trusted input: the escalation run resumes with `decision_response`/
     `decision_note`, removes the label and grants a fresh round budget; later runs on the item (`pr_number`,
-    `issue_number`, in the trigger's repository: an item is repository, type and number) get the latest answer as the same variables and, in agent and LLM prompts, as a framed
+    `issue_number`, in the trigger's repository: an item is repository, type and number) get the latest answer as the same variables (set by the engine only: `decision_*` start
+    variables are dropped and a resume clears stale ones) and, in agent and LLM prompts, as a framed
     `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text).
   - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
     the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the

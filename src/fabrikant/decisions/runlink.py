@@ -24,6 +24,8 @@ DECISION_CTX = "_decision_request"
 HUMAN_ANSWER_CTX = "_human_answer"
 #: Run variables a resumed run gets: the request id, its status, the response, the human's note, the effect result.
 DECISION_VARS = ("decision_request", "decision_status", "decision_response", "decision_note", "decision_result")
+#: Prefix of the decision run variables: only the engine sets them (start variables with it are dropped).
+DECISION_VAR_PREFIX = "decision_"
 
 
 def run_vars(req: DecisionRequest) -> dict[str, str]:

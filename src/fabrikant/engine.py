@@ -27,7 +27,7 @@ from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions.model import DecisionError, DecisionsUnsupported
-from .decisions.runlink import DECISION_CTX, HUMAN_ANSWER_CTX, run_vars
+from .decisions.runlink import DECISION_CTX, DECISION_VAR_PREFIX, HUMAN_ANSWER_CTX, run_vars
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
@@ -486,7 +486,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             _runtime_secrets.append(sv)
     ctx["root"] = str(spec["root"])
     if initial_vars:
-        ctx.update({k: str(v) for k, v in initial_vars.items()})
+        # `decision_*` are set by the engine only, from the store (_grant_decision, _grant_human_answer): a caller's
+        # start variables (manual, API, MCP, a queued run) cannot forge them.
+        ctx.update({k: str(v) for k, v in initial_vars.items() if not k.startswith(DECISION_VAR_PREFIX)})
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
     if spec.get("repo") and rn.worktree:
@@ -792,10 +794,14 @@ def _grant_human_answer(rn: _Run) -> None:
     ``human_input`` request was answered, the run gets it as a trusted value: the request object under
     ``HUMAN_ANSWER_CTX`` (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
     variables (stage-1 aliases; a decision the run waits on later replaces them). Read from the store on every start
-    and resume; best effort — without the SQL store, or if the lookup fails, the run goes on without it."""
+    and resume; best effort — without the SQL store, or if the lookup fails, the run goes on without it. Every
+    ``decision_*`` variable is cleared first: on a resume the record's values may be stale (the answer was replaced
+    meanwhile), and the step a run waited at gets its own decision again from ``_grant_decision``."""
     from .decisions import human_input
 
     rn.ctx.pop(HUMAN_ANSWER_CTX, None)
+    for name in [k for k in rn.ctx if k.startswith(DECISION_VAR_PREFIX)]:  # stale ones from the record (resume)
+        del rn.ctx[name]
     for var, item_type, trigger_type in _ITEM_VARS:
         number = str(rn.ctx.get(var) or "").strip()
         repo = retry_chains.trigger_repo(rn.spec, str(rn.ctx.get("loop") or ""), trigger_type)
