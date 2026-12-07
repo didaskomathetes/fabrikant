@@ -36,8 +36,8 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/schedule` | GET | — | viewer | Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; `queue` = the actual queue (running/waiting/approvals, worker pool, slot context) |
 | `/api/schedule/onetime` | POST | `{"project","loop","when","note"?}` | operator | Schedule a one-time run (`when`: `15:05` · `in 10 min` · ISO-8601); replaces an existing entry per loop; the scheduler fires it (disabled → dropped, paused → runs) |
 | `/api/schedule/onetime` | DELETE | `{"project","loop"}` | operator | Remove a scheduled one-time run |
-| `/api/approve` | POST | `{"project","run_id"}` | operator | Pass an approval gate; the response contains `resumed` (bool) |
-| `/api/reject` | POST | `{"project","run_id"}` | operator | Reject an approval gate; the response contains `resumed` (bool) |
+| `/api/approve` | POST | `{"project","run_id","note"?}` | operator | Pass a run gate: approves the `step_run` decision request the run waits on (ADR 0078); human principals only (`403` for `FABRIKANT_TOKEN`), `409` if the run waits on a request of another kind; the response contains `resumed` (bool) |
+| `/api/reject` | POST | `{"project","run_id","note"}` | operator | Reject a run gate: rejects the run's `step_run` decision request, which ends the run; `note` (why) is required (`400` without), human principals only (`403`); the response contains `resumed` (bool) |
 | `/api/retry-chains?project=&state=` | GET | — | viewer | Retry chains (ADR 0036), e.g. the shelved ones |
 | `/api/retry-chains/dismiss` | POST | `{"project","loop","trigger_key"}` | operator | Dismiss a retry chain |
 | `/api/retry-chains/retry-now` | POST | `{"project","loop","trigger_key"}` | operator | Start an exhausted retry chain again with a full budget |

@@ -61,7 +61,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
-| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Truthy: the MCP server offers approve and reject |
+| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
 | `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
 
 ### Agent backends

@@ -94,7 +94,7 @@ Boundaries that matter, in order of how much they carry:
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
 | Chat copilot: tools only for logged-in users (no tools with auth `none`, the API token or `fabrikant chat`); one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, RBAC per tool checked in the registry, acting as `chat:<user>` that never responds; CLI providers only in the sandbox, behind a chat egress profile of their own (Docker network + proxy; Kubernetes chat pods + chat proxy + NetworkPolicies, verified by the isolation gate and `helm test`), reaching the tools on a listener of their own (only `POST /api/chat/mcp`) with a token per chat request bound to the user (memory only, hash in the server, expiry, call budget); at most two chat CLI executions per user; HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot", ADR 0064 "Profiles" | Docker and Kubernetes |
 | Spec changes are `spec_change` decision requests (ADR 0078 stage 3): complete subject, stale `base_hash` and introduced secrets refused, only a human operator decides (a projects-directory spec: written on approval with a compare-and-set on its hash; a target-repository spec: its pull request's merge decides); the old JSON proposals and their endpoints are gone | 2, 3 | ADR 0078 | Stage 3 |
-| MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and `spec_change` requests (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only as requests a human decides. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
+| MCP server: stdio only; `--read-only` wins over every opt-in; no approve/reject tools at all (run gates are decision requests only humans decide, ADR 0078; `--allow-approvals` has no effect); `spec_change` requests (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only as requests a human decides. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
 
@@ -111,8 +111,9 @@ Ordered by how much damage they allow.
      `operator` start/approve/reject, `admin` the rest), the real identity in the audit
      actor instead of the constant `mcp`, and a refusal to start without auth.
    - *Today:* only the local profile exists for general MCP clients; the chat copilot's tools are a narrow hosted
-     profile (authentication required, a token per chat request bound to the user, roles). Approve/reject
-     are opt-in (`--allow-approvals`), and spec changes go through proposals a human applies.
+     profile (authentication required, a token per chat request bound to the user, roles). MCP cannot approve
+     or reject at all (ADR 0078: run gates are `step_run` decision requests, decided by a human
+     principal only), and spec changes go through proposals a human applies.
 2. **The chat copilot reads text that others wrote.** Specs, run logs and decision requests carry issue text,
    agent output and PR titles; a model that follows injected instructions in them can at worst read more
    fabrikant data through its tools — masked, size-limited, the same the user could read in the UI — and answer
@@ -202,8 +203,8 @@ not touched — the chat writes no refs (`spec_change` of a target repository op
 ## 8. Open questions for the owner
 
 - ~~Single-user or shared MCP?~~ Decided: it depends on the profile — no auth locally,
-  authentication + identity + RBAC when hosted (rule 8). Approve/reject ship disabled by
-  default in the local profile (opt-in `--allow-approvals`).
+  authentication + identity + RBAC when hosted (rule 8). Approve/reject are not offered over
+  MCP at all since ADR 0078 stage 2 (`--allow-approvals` has no effect).
 - Should replay/eval default to recorded I/O with live re-execution as an explicit mode?
 - Where should the budget cap live (per run, per project, per day), and what happens at
   the cap (stop, queue, ask)?

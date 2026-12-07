@@ -155,7 +155,7 @@ def test_chat_resume_reject(runs_dir, monkeypatch, tmp_path):
     scratch = tmp_path / "scratch" / "r1"
     scratch.mkdir(parents=True)
     monkeypatch.setattr(config, "SCRATCH_DIR", scratch.parent)
-    out, resumed = chat._chat_resume("p", "r1", False)
+    out, resumed = chat._chat_resume("p", "r1", False, note="nicht jetzt")
     assert "abgelehnt" in out
     assert resumed is False
     assert stored_run("r1", "p")["status"] == "rejected"
@@ -169,7 +169,7 @@ def test_chat_resume_reject_updates_retry_chain(runs_dir, monkeypatch):
     monkeypatch.setattr(
         engine.retry_chains, "record_run_end", lambda project, run: ended.append((project, run["status"]))
     )
-    chat._chat_resume("p", "r1", False)
+    chat._chat_resume("p", "r1", False, note="nicht jetzt")
     assert ended == [("p", "rejected")]
 
 
@@ -177,7 +177,7 @@ def test_chat_resume_reject_logs_scratch_cleanup_failure(runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
 
     monkeypatch.setattr(engine, "_cleanup_scratch", lambda _run_id, emit: emit("Scratch-Cleanup fehlgeschlagen"))
-    out, resumed = chat._chat_resume("p", "r1", False)
+    out, resumed = chat._chat_resume("p", "r1", False, note="nicht jetzt")
 
     assert "abgelehnt" in out
     assert resumed is False
@@ -310,7 +310,7 @@ def test_chat_resume_queued_then_rejected_does_not_resume(runs_dir, monkeypatch)
     calls = []
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True)
-    chat._chat_resume("p", "r1", False)
+    chat._chat_resume("p", "r1", False, note="nicht jetzt")
     lock.release()
     deadline = time.time() + 5
     while "r1" in chat._resume_workers and time.time() < deadline:
@@ -327,7 +327,7 @@ def test_chat_resume_queued_approval_with_actor_can_be_rejected(runs_dir, monkey
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True, actor="ann")
     assert stored_run("r1", "p")["approved_by"] == "ann"
-    out, _ = chat._chat_resume("p", "r1", False, actor="bob")
+    out, _ = chat._chat_resume("p", "r1", False, actor="bob", note="nicht jetzt")
     assert "abgelehnt" in out
     lock.release()
     deadline = time.time() + 5
@@ -352,7 +352,7 @@ def test_chat_resume_blocked_worker_revokes_approval(runs_dir, monkeypatch):
     rec = stored_run("r1", "p")
     assert rec["status"] == "needs_approval" and rec["approved_by"] is None and "approval_queued" not in rec
     assert chat.requeue_approved_runs() == []
-    out, _ = chat._chat_resume("p", "r1", False, actor="bob")
+    out, _ = chat._chat_resume("p", "r1", False, actor="bob", note="nicht jetzt")
     assert "abgelehnt" in out
 
 

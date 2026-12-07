@@ -410,11 +410,23 @@ class Scheduler(threading.Thread):
                 except Exception as e:
                     print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
+    @staticmethod
+    def _wake_decided(key: str) -> None:
+        """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
+        from .chat import wake_decided_runs
+
+        project, _, loop = key.partition("/")
+        try:
+            wake_decided_runs(project, loop or None)
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; "Resume" or a restart wakes them
+            print(_t("scheduler.wake_decided_failed", key=key, e=e))
+
     def tick(self):
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
-        pause.resume_expired()
+        for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
+            self._wake_decided(key)
         now = config.utcnow()
         local = datetime.now()
         # The one-time store (schedule view) must not block cron/file/issue/PR.

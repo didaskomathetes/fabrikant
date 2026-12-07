@@ -24,7 +24,6 @@ from __future__ import annotations
 import contextlib
 import difflib
 import hashlib
-import html
 import os
 import re
 import subprocess
@@ -36,7 +35,7 @@ from typing import Any
 import yaml
 
 from .. import config
-from ..context import prompt_block, untrusted_blocks
+from ..context import untrusted_blocks
 from ..gitenv import hardened_git_env
 from ..i18n import t
 from ..runmodel import DecisionStatus
@@ -55,6 +54,7 @@ from ..specs import (
 from . import store as _store
 from .kinds import EffectClass, Kind, SubjectStale, register_kind
 from .model import DecisionRequest, RequestInvalid
+from .runlink import human_decision_block
 
 KIND = "spec_change"
 SOURCE_PROJECTS_DIR = "projects_dir"
@@ -400,6 +400,10 @@ class SpecChange(Kind):
         """A target-repository request opens its pull request (the decision happens there)."""
         return {CONTEXT_PR: ensure_pull_request(req)} if _is_target(req) else None
 
+    def prompt_block(self, req: DecisionRequest, nonce: str) -> str:
+        """The decision for the chat copilot's next suggestion (``Kind.prompt_block`` of stage 2)."""
+        return decision_block(req, nonce)
+
     @staticmethod
     def _result(req: DecisionRequest, path: Path) -> str:
         return t("spec_change.written", path=path.name, hash=str(req.subject["result_hash"])[:12])
@@ -519,7 +523,6 @@ def _mirror_one(ds: _store.DecisionStore, req: DecisionRequest) -> DecisionReque
 # --------------------------------------------------------------------------- decisions for later suggestions
 
 
-PROMPT_TAG = "human_decision"
 RECENT_DECISIONS = 3
 _DECIDED = (DecisionStatus.APPLIED, DecisionStatus.REJECTED)
 
@@ -532,17 +535,15 @@ def recent_decisions(project: str, limit: int = RECENT_DECISIONS) -> list[Decisi
 
 def decision_block(req: DecisionRequest, nonce: str) -> str:
     """A human's decision on an earlier spec change as a trusted prompt block (the ``<human_decision>`` channel of
-    stage 2): the request id, the outcome, the note — only what the human decided and wrote. The change's reason was
-    written by an agent and follows as untrusted context."""
+    stage 2, :func:`~fabrikant.decisions.runlink.human_decision_block`): the request id, the outcome, the note — only
+    what the human decided and wrote. The change's reason was written by an agent and follows as untrusted context."""
     lines = [
         t("spec_change.prompt_outcome", outcome=str(req.status), changes=", ".join(req.subject.get("changes") or []))
     ]
     if req.note:
         lines.append(t("spec_change.prompt_note", note=req.note))
     lines.append(t("spec_change.prompt_by", by=req.decided_by or "-", at=req.decided_at or "-"))
-    block = prompt_block(PROMPT_TAG, req.id, "\n".join(lines)).replace(
-        f'<{PROMPT_TAG} name="', f'<{PROMPT_TAG} nonce="{html.escape(nonce, quote=True)}" name="', 1
-    )
+    block = human_decision_block(req.id, nonce, "\n".join(lines))
     reason = req.subject.get("reason") or ""
     return block + (untrusted_blocks([(f"{req.id} reason", reason)]) if reason else "")
 

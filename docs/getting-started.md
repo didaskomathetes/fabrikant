@@ -53,7 +53,8 @@ loops:
           - {name: merge-approval, type: shell, approval: true, cmd: "true"}
 ```
 
-Approve with `fabrikant approve <run_id> --project <name>` or in the UI. Also protect the base branch on your code
+Approve with `fabrikant approve <run_id> --project <name>` or in the approvals inbox of the UI (rejecting needs a
+note: `fabrikant reject <run_id> --project <name> --note …`). Also protect the base branch on your code
 host; `pr_merge` relies on that for required reviews.
 
 ### API token or login

@@ -402,7 +402,7 @@ def test_approve_records_approved_by(runs_dir, monkeypatch):
 def test_reject_records_rejected_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(engine, "cleanup_rejected_run", lambda *a, **k: {})
-    chat._chat_resume("p", "r1", False, actor="anna")
+    chat._chat_resume("p", "r1", False, actor="anna", note="not now")
     rec = runs.get_run("r1", "p")
     assert rec["status"] == "rejected" and rec["rejected_by"] == "anna"
 

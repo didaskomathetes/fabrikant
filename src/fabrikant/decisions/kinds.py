@@ -57,6 +57,11 @@ class Kind(ABC):
     #: ``context`` keys only fabrikant itself sets (:func:`~fabrikant.decisions.service.create`'s
     #: ``server_context``): a creator's own values for them (API, MCP) are dropped, so they cannot be forged.
     server_context: ClassVar[frozenset[str]] = frozenset()
+    #: Whether clients (the API, MCP) may create requests of this kind; ``step_run`` is made by the engine only.
+    client_creatable: ClassVar[bool] = True
+    #: Whether a human operator may withdraw a request of this kind; a ``step_run`` withdrawal would end its run like
+    #: a rejection without a note, so a human rejects it instead (with a note). Its source may always withdraw.
+    human_withdraw: ClassVar[bool] = True
 
     @abstractmethod
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
@@ -116,6 +121,11 @@ class Kind(ABC):
         through it, so they commit or roll back with the transition to ``applied``). Default: :meth:`apply`."""
         return self.apply(req)
 
+    def prompt_block(self, req: DecisionRequest, nonce: str) -> str:
+        """The decided request as a trusted ``<human_decision>`` prompt block for a run that gets it (with the run's
+        ``nonce``); "" for a kind whose decision does not reach prompts."""
+        return ""
+
     def find_applied(self, req: DecisionRequest) -> str | None:
         """Reconciler of an ``external`` kind: after a restart, the result of ``req``'s effect if it already happened
         (e.g. the pushed commit), ``None`` if it did not — then the effect is applied again, so it must be safe to
@@ -155,4 +165,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push, human_input, spec_change  # noqa: F401
+    from . import git_push, human_input, spec_change, step_run  # noqa: F401

@@ -7,6 +7,9 @@ or via the LLM copilot.
 `runs [project]`, `log <run_id>`, `approve <run_id>`, `reject <run_id>`, `pause|resume|disable <project> [loop]`,
 `alert test [project]`
 
+`approve`/`reject` decide nothing (ADR 0078 decision 5): they answer with the link to the page where the run's gate
+(or any other decision request, `approve dr_…`) is decided, approve or reject with a note.
+
 ## LLM copilot
 
 Everything that isn't a command goes to the **active** LLM provider (OpenAI-compatible). Providers are
@@ -30,7 +33,9 @@ makes a `spec_change` decision request ([below](#spec-changes)); nothing is writ
 output (`reasoning_content`/`reasoning` or `<think>…</think>` in the answer) is kept out of the visible answer.
 While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
-background, a CLI is killed. The model dropdown sits in the chat's title bar.
+background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
+plus LLM connections from Settings, not agent connections and not the built-in `opencode` provider (the chat cannot
+call either); with none it links admins to Settings.
 
 ### Tools
 

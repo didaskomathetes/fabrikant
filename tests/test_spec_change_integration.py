@@ -595,3 +595,22 @@ def _mcp_post(url: str, token: str, message: dict) -> tuple[int, dict]:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+
+
+def test_stage_2_conventions_hold_for_spec_change(project):
+    """The conventions #361 set for every kind: a rejection without a note is NoteRequired (400), a secret-shaped note
+    is refused, the decision reaches prompts through the kind's prompt_block, and a human may withdraw (no run ends)."""
+    from fabrikant.decisions.kinds import get_kind
+    from fabrikant.decisions.model import NoteRequired
+
+    req = service.get(_ask("p", {"loops": LINT})["id"])
+    with pytest.raises(NoteRequired) as e:
+        service.respond(req.id, "reject", " ", actor=OPERATOR)
+    assert e.value.status == 400
+    with pytest.raises(RequestInvalid, match="secret"):
+        service.respond(req.id, "reject", f"token {NEW_TOKEN}", actor=OPERATOR)
+    decided = service.respond(req.id, "reject", "CI lints already", actor=OPERATOR)
+    block = get_kind("spec_change").prompt_block(decided, "n0nce")
+    assert block.startswith('<human_decision nonce="n0nce"') and "CI lints already" in block
+    other = service.get(_ask("p", {"description": "x"})["id"])
+    assert service.withdraw(other.id, actor=OPERATOR).status is S.WITHDRAWN

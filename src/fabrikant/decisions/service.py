@@ -29,13 +29,14 @@ from .. import config
 from ..failures import classify_exception
 from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
-from ..secrets import _redact
+from ..secrets import _redact, secret_shapes
 from . import store as _store
 from .kinds import EffectClass, Kind, SubjectStale, get_kind
 from .model import (
     Actor,
     ActorKind,
     DecisionRequest,
+    NoteRequired,
     RequestConflict,
     RequestForbidden,
     RequestInvalid,
@@ -129,12 +130,23 @@ def detail(request_id: str) -> dict[str, Any]:
     out["review"] = kind.review(req)
     out["stale_reason"] = ""
     out["response_refused"] = kind.response_refused(req) if req.is_open else ""
+    # Decided, but its run still waits on it: the wake was dropped (loop disabled, worker not started) — "Resume".
+    out["run_waits"] = bool(req.status is S.APPLIED and req.blocks and _run_waits_on(req))
     if req.is_open:
         try:
             out["stale_reason"] = kind.stale_reason(req)
         except Exception as e:  # noqa: BLE001 — a failed check is shown, not hidden
             out["stale_reason"] = t("decisions.stale_check_failed", error=_redact(str(e)))
     return out
+
+
+def _run_waits_on(req: DecisionRequest) -> bool:
+    """Whether ``req``'s run still waits on it (``needs_approval`` with it as its request)."""
+    from ..runs import get_run
+    from .runlink import waiting_on
+
+    run = get_run(req.run_id, req.project) if req.run_id and req.project else None
+    return bool(run) and waiting_on(run) == req.id
 
 
 def file_view(request_id: str, path: str) -> dict[str, Any]:
@@ -154,6 +166,10 @@ def _clean_note(note: object) -> str:
     note = note.strip()
     if len(note) > NOTE_MAX_CHARS:
         raise RequestInvalid(t("decisions.note_too_long", limit=NOTE_MAX_CHARS))
+    # A note reaches agents (the waiting run; a run gate's rejection the next attempt) and the inbox: refused, not
+    # masked, like a subject (decision 3).
+    if found := secret_shapes(note):
+        raise RequestInvalid(t("decisions.note_secret", what=", ".join(found)))
     return note
 
 
@@ -192,7 +208,7 @@ def respond(
     answer = kind.parse_response(req, response, give_up=give_up)  # approve/reject; an answer for human_input
     text = _clean_note(note)
     if answer.reject and not text:
-        raise RequestInvalid(t("decisions.note_required"))
+        raise NoteRequired(t("decisions.note_required"))
     if not req.is_open:
         raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
     if refused := kind.response_refused(req):
@@ -425,11 +441,17 @@ def _short(value: object) -> str:
 
 
 def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason: str = "") -> DecisionRequest:
-    """Cancel a pending request: its source may (agents too), and a human operator."""
+    """Cancel a pending request: its source may (an agent or the API token whose name is the source, e.g.
+    ``run:<id>``, ``api:token``), and a human operator — unless its kind ends a run on withdrawal (``step_run``): a
+    human rejects it instead, with a note. A human is never a source by name: a user called ``run:<id>`` is not the
+    run (user names are free text; agent and machine names are fabrikant's)."""
     ds = _store.decision_store()
     req = ds.require(request_id)
-    if actor.name != req.source and not actor.may_respond:
+    is_source = actor.kind is not ActorKind.HUMAN and actor.name == req.source
+    if not is_source and not actor.may_respond:
         raise RequestForbidden(t("decisions.withdraw_forbidden", actor=actor.name))
+    if not is_source and not get_kind(req.kind).human_withdraw:
+        raise RequestForbidden(t("decisions.withdraw_reject_instead", kind=req.kind))
     req = ds.transition(
         req.id,
         S.WITHDRAWN,

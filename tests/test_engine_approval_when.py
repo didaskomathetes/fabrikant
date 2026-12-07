@@ -8,6 +8,7 @@ Resume führt den gepausten Step aus, ohne erneut zu gaten.
 from __future__ import annotations
 
 import pytest
+from helpers import approve_gate, gate_context
 
 from fabrikant.engine import _approval_condition, run_loop
 
@@ -60,9 +61,10 @@ def test_condition_met_pauses_and_resume_runs_step(runs_dir, projects_dir, tmp_p
     rec = run_loop("aw_pause", "s", initial_vars={"label": "close"})
     assert rec["status"] == "needs_approval"
     assert rec["waiting_step"] == "gated"
-    assert rec["approval"]["condition"] == "label = close"
+    assert gate_context(rec)["condition"] == "label = close"
     assert [s["status"] for s in rec["steps"]] == ["waiting"]
 
+    approve_gate("aw_pause", rec["id"])
     rec2 = run_loop("aw_pause", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     assert [(s["name"], s["status"]) for s in rec2["steps"]] == [("gated", "pass"), ("after", "pass")]

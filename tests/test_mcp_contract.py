@@ -81,8 +81,8 @@ def test_initialize_and_tool_list_with_annotations(env):
 
 
 def test_flags_reveal_and_hide_tools(env):
-    approvals = _run(_params(env, "--allow-approvals"), _names)
-    assert {"approve_run", "reject_run"} <= approvals
+    approvals = _run(_params(env, "--allow-approvals"), _names)  # accepted, offers nothing (ADR 0078)
+    assert not approvals & {"approve_run", "reject_run", "propose_spec_change", "list_spec_proposals"}
     read_only = _run(_params(env, "--read-only", "--allow-approvals", "--allow-spec-write"), _names)
     assert "start_run" not in read_only and not read_only & {"approve_run", "create_decision_request"}
 

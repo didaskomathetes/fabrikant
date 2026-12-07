@@ -34,8 +34,6 @@ values are redacted.
 | `start_run` | unless `--read-only` | Start a loop run (mirrors `POST /api/runs`); queued if at the parallel limit. |
 | `create_decision_request` | unless `--read-only` | Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id. |
 | `withdraw_decision_request` | unless `--read-only` | Withdraw a pending request this MCP session created. |
-| `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). |
-| `reject_run` | with `--allow-approvals` | Reject a `needs_approval` run: ends the loop here (atomic, audited as actor 'mcp'). |
 
 <!-- [[[end]]] -->
 
@@ -44,7 +42,7 @@ Risky tools are opt-in (not even listed otherwise); `--read-only` wins over all 
 | Flag (env) | Adds |
 |---|---|
 | `--read-only` (`FABRIKANT_MCP_READONLY=1`) | removes `start_run` and every opt-in tool |
-| `--allow-approvals` (`FABRIKANT_MCP_ALLOW_APPROVALS=1`) | `approve_run`, `reject_run` |
+| `--allow-approvals` (`FABRIKANT_MCP_ALLOW_APPROVALS=1`) | nothing any more: accepted with a warning (see below) |
 | `--allow-spec-write` (`FABRIKANT_MCP_ALLOW_SPEC_WRITE=1`) | `create_decision_request` may create `spec_change` requests |
 
 Spec changes are **`spec_change` decision requests** (ADR 0078, stage 3): the agent calls
@@ -65,6 +63,11 @@ are redacted in strings. This is best-effort pattern matching, not a guarantee.
 **Decision requests** (ADR proposal 0078): an MCP client is an agent. It can list and read requests, create one
 (`create_decision_request`, validated by its kind) and withdraw one it created; it can never respond. A human
 decides on the request's page in the approvals inbox or with `fabrikant requests approve|reject`.
+
+**Run gates** are `step_run` decision requests (ADR 0078, "Stage 2: `step_run`"), so an MCP client never approves
+or rejects a run either: the former opt-in tools `approve_run`/`reject_run` are removed. `--allow-approvals` and
+`FABRIKANT_MCP_ALLOW_APPROVALS` are still accepted, so existing launch configurations keep working, and only print a
+warning. `list_approvals` and `get_decision_request` show what a run waits on.
 
 The approvals inbox shows a `spec_change` with the whole diff of the spec file and the complete new spec beside it
 (secret values it keeps are masked); a badge on the project row opens it filtered by the project.

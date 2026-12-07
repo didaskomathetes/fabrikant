@@ -314,7 +314,7 @@ def test_cmd_approve_found(runs_dir, projects_dir, tmp_path, monkeypatch, capsys
         "run_loop",
         lambda *a, **k: {"status": "pass", "loop": "l", "steps": []},
     )
-    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p"})())
+    cli.cmd_approve(type("A", (), {"run_id": "r1", "project": "p", "note": None})())
     assert "PASS" in capsys.readouterr().out
 
 
