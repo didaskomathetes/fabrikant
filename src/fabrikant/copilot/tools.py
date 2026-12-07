@@ -25,9 +25,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .. import auth, mcp_server, schedule
+from .. import auth, mcp_server, runs, schedule
 from ..i18n import t
-from ..secrets import contains_masked_value, redact_for_agent
+from ..secrets import contains_masked_value, redact_for_agent, redact_text
 from ..specs import SpecConflict, SpecUpdate, load_projects, save_spec
 from . import scope as _scope
 
@@ -43,6 +43,8 @@ DEFAULT_LIST_RUNS = 20
 MAX_LOG_LINES = 200
 DEFAULT_LOG_LINES = 80
 MAX_LOG_CHARS = 16_000
+#: Characters of a run log read before masking: pattern masking runs over this much at most (whole lines only).
+MAX_LOG_SCAN_CHARS = 1_000_000
 #: What ``list_runs`` shows of a run (``get_run`` has the whole record).
 RUN_SUMMARY_FIELDS = ("id", "project", "loop", "status", "trigger", "started", "finished", "failure_kind", "note")
 
@@ -143,15 +145,35 @@ def get_run(run_id: _RunId, project: _OptProject = None) -> dict[str, Any]:
     return _bounded(mcp_server.get_run_tool(run_id, project))
 
 
+def _whole_lines_tail(text: str, limit: int) -> tuple[str, bool]:
+    """The last whole lines of ``text`` within ``limit`` characters (a single longer last line: its end)."""
+    if len(text) <= limit:
+        return text, False
+    tail = text[-limit:]
+    newline = tail.find("\n")
+    return (tail[newline + 1 :] if 0 <= newline < len(tail) - 1 else tail), True
+
+
+def masked_log_tail(text: str, lines: int) -> tuple[str, bool]:
+    """``(tail, truncated)``: the last ``lines`` lines of a log, masked, within :data:`MAX_LOG_CHARS`.
+
+    The input is cut to :data:`MAX_LOG_SCAN_CHARS` first, at a line boundary, so pattern masking never runs over an
+    unbounded log and never sees half a line (a secret cut in two would not match its pattern and its suffix would
+    leak). Masking comes before every later cut, which also keeps to whole lines."""
+    scanned, truncated = _whole_lines_tail(text, MAX_LOG_SCAN_CHARS)
+    all_lines = redact_text(scanned).splitlines()
+    tail = "\n".join(all_lines[-lines:])
+    tail, cut = _whole_lines_tail(tail, MAX_LOG_CHARS)
+    return tail, truncated or cut or len(all_lines) > lines
+
+
 def get_run_log(run_id: _RunId, project: _OptProject = None, lines: _LogLines = DEFAULT_LOG_LINES) -> dict[str, Any]:
     """The tail of a run's log (masked; at most the last 200 lines and 16 000 characters)."""
-    log = _model(mcp_server.get_run_log_tool(run_id, project, lines))
-    text = log["log"]
-    if len(text) > MAX_LOG_CHARS:
-        text = text[-MAX_LOG_CHARS:]
-        log["truncated"] = True
-    log["log"] = text
-    return _bounded(log)
+    text = runs.get_run_log(run_id, project or None)
+    if text is None:
+        raise ToolError(t("copilot.no_run_log", run_id=run_id))
+    tail, truncated = masked_log_tail(text, lines)
+    return _bounded({"run_id": run_id, "log": tail, "truncated": truncated})
 
 
 def list_decision_requests(

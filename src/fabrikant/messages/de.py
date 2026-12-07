@@ -1005,6 +1005,7 @@ MESSAGES: dict[str, str] = {
     "chat.summary_requests": "Offene Entscheidungsanfragen: {count}",
     "chat.cli_refused": "✖ Der Chat führt den CLI-Provider '{name}' nur in der Sandbox aus, mit seinen Nur-Lese-Tools: {reason}. Wähle einen HTTP-Provider oder richte die Sandbox ein (docs/chat.md).",
     "chat.proposal_masked": "\n\n⚠ Vorschlag für `{name}` enthält einen maskierten Secret-Wert (`***redacted***`) — nicht übernommen: Anwenden würde das Secret überschreiben. Secret-Werte weglassen oder die Zeilen der Spec unverändert lassen.",
+    "copilot.no_run_log": "kein Log für Lauf '{run_id}'",
     "copilot.result_too_large": "Ergebnis zu groß ({size} Zeichen, Grenze {limit}): Abfrage eingrenzen (project, status, limit, lines)",
     "copilot.masked_in_patch": "der Patch enthält einen maskierten Wert (***redacted***): nur die geänderten Felder senden und Secret-Werte weglassen",
     "copilot.unknown_project": "unbekanntes Projekt: '{project}'",
