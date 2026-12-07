@@ -55,6 +55,10 @@ _URL_RE = re.compile(r"https?://\S+")
 PROMPT_TAG = "human_decision"
 #: Scan depth when looking up an item's requests (newest first).
 LOOKUP_PAGES = 5
+#: ``context`` key of a request the escalation step made (``{"marker": <url of the marker comment>}``): only such a
+#: request gets host side effects — the label and the notices. Set by fabrikant (``server_context``), never by the
+#: creator: a request made over the API or MCP never touches the code host.
+ESCALATION_CONTEXT = "escalation"
 
 
 def _text(subject: Mapping[str, Any], key: str, limit: int, *, required: bool = False) -> str:
@@ -111,12 +115,47 @@ def _string_list(raw: object, key: str, *, limit: int, max_chars: int) -> list[s
     return out
 
 
+def project_repos(project: str | None) -> set[str]:
+    """The repositories of ``project``: its ``github``, its triggers' ``repo`` and its escalation steps' ``repo``."""
+    from ..specs import load_projects, with_default_repo
+
+    spec = load_projects().get(project or "") or {}
+    repos = {str(spec["github"])} if spec.get("github") else set()
+    for loop in (spec.get("loops") or {}).values():
+        for trig in (loop or {}).get("triggers") or []:
+            if isinstance(trig, Mapping) and trig.get("repo"):
+                repos.add(str(trig["repo"]))
+        for step in (loop or {}).get("steps") or []:
+            if isinstance(step, Mapping) and step.get("type") == "escalation":
+                repo = with_default_repo(spec, dict(step)).get("repo")
+                if repo:
+                    repos.add(str(repo))
+    return repos
+
+
+def _repo(subject: Mapping[str, Any], project: str | None) -> str:
+    """``repo``: one of the project's repositories (a question about another repository is refused)."""
+    repo = _text(subject, "repo", REPO_MAX_CHARS, required=True)
+    if repo not in project_repos(project):
+        raise RequestInvalid(t("human_input.foreign_repo", repo=repo, project=project or "-"))
+    return repo
+
+
+def is_escalation(req: DecisionRequest) -> bool:
+    """Whether the escalation step made ``req`` (:data:`ESCALATION_CONTEXT`): only then fabrikant handles the label
+    and posts notices on the item."""
+    return isinstance(req.context.get(ESCALATION_CONTEXT), Mapping)
+
+
 class HumanInput(Kind):
     """A question to a human (an ADR 0059 escalation); the answer is the effect."""
 
     name = KIND
     blocks = True  # the escalation run waits on it (decision 6)
     effect = EffectClass.INTERNAL  # nothing but the stored answer and the woken run (decision 13)
+    # The escalation marker is fabrikant's; a creator's `label` is ignored too (the label comes from the project's
+    # escalation config, and only for fabrikant's own escalations).
+    server_context = frozenset({ESCALATION_CONTEXT, "label"})
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         if unknown := sorted(set(subject) - FIELDS):
@@ -130,7 +169,7 @@ class HumanInput(Kind):
             "what": _text(subject, "what", WHAT_MAX_CHARS),
             "kind": kind,
             "item": _item(subject.get("item")),
-            "repo": _text(subject, "repo", REPO_MAX_CHARS, required=True),
+            "repo": _repo(subject, project),
             "links": [
                 _url(u, "links") for u in _string_list(subject.get("links"), "links", limit=LINKS_MAX, max_chars=500)
             ],

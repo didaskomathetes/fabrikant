@@ -935,6 +935,7 @@ MESSAGES: dict[str, str] = {
     "human_input.bad_list": "human_input: {key} must be a list of at most {limit} non-empty, short texts",
     "human_input.duplicate": "human_input: {key} contains duplicates",
     "human_input.bad_kind": "human_input: kind {kind!r} is not one of {known}",
+    "human_input.foreign_repo": "human_input: {repo!r} is not a repository of project {project} (its github, triggers or escalation steps)",
     "human_input.reserved_choice": "human_input: {word!r} cannot be a choice (approve, reject and give up are actions, not answers)",
     "human_input.secret": "human_input refused: the question contains a secret-shaped value ({what}); masking it would hide part of what is asked",
     "human_input.answer_required": "an answer is required: one of the choices or a text (or the give-up action, with a note)",

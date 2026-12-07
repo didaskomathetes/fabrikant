@@ -33,6 +33,12 @@ def _english(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
 
 
+@pytest.fixture(autouse=True)
+def _project_repos(monkeypatch):
+    """Project ``p`` has the repository ``o/r`` (the real lookup: test_the_repo_must_be_one_of_the_projects)."""
+    monkeypatch.setattr(human_input, "project_repos", lambda project: {"o/r"} if project in ("p", "q") else set())
+
+
 def _subject(**over) -> dict:
     base = {
         "question": "  Which environment?  ",
@@ -47,6 +53,7 @@ def _subject(**over) -> dict:
 
 
 KIND = human_input.HumanInput()
+REAL_PROJECT_REPOS = human_input.project_repos
 KIND_REGISTERED = kinds.get_kind("human_input")
 
 
@@ -92,6 +99,29 @@ def test_a_valid_subject_is_stored_trimmed_and_registered_as_a_blocking_internal
 def test_a_subject_is_complete_or_refused(over, match):
     with pytest.raises(RequestInvalid, match=match):
         KIND.validate(_subject(**over), project="p")
+
+
+def test_the_repo_must_be_one_of_the_projects(monkeypatch, projects_dir):
+    monkeypatch.setattr(human_input, "project_repos", REAL_PROJECT_REPOS)  # the real lookup, from the spec
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        """name: p
+root: /tmp
+github: o/main
+loops:
+  builder:
+    triggers: [{type: on_pr, repo: o/prs}]
+    steps: [{name: s, type: shell, cmd: "true"}]
+  escalation:
+    steps: [{name: e, type: escalation, repo: o/esc}]
+"""
+    )
+    assert human_input.project_repos("p") == {"o/main", "o/prs", "o/esc"}
+    for repo in ("o/main", "o/prs", "o/esc"):
+        assert KIND.validate(_subject(repo=repo), project="p")["repo"] == repo
+    with pytest.raises(RequestInvalid, match="not a repository of project p"):
+        KIND.validate(_subject(repo="other/repo"), project="p")
+    with pytest.raises(RequestInvalid, match="not a repository"):
+        KIND.validate(_subject(), project=None)  # a question without a project has no repository
 
 
 # ── the response ─────────────────────────────────────────────────────────────

@@ -63,13 +63,19 @@ def create(
     run_id: str | None = None,
     context: Mapping[str, Any] | None = None,
     blocks: bool | None = None,
+    server_context: Mapping[str, Any] | None = None,
 ) -> DecisionRequest:
     """Validate ``subject`` with its kind and store a pending request; ``source`` defaults to the actor.
 
-    ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's)."""
+    ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's). ``context`` is the creator's
+    (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) are dropped
+    from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the escalation step's marker);
+    the API and MCP never do."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
     stored = kind_def.validate(subject, project=project, run_id=run_id)
+    reserved = kind_def.server_context
+    context = {k: v for k, v in (context or {}).items() if k not in reserved} | dict(server_context or {})
     req = DecisionRequest(
         id=new_request_id(),
         kind=kind,
@@ -79,7 +85,7 @@ def create(
         requested_at=_store.utc_now(),
         project=project,
         run_id=run_id,
-        context=dict(context or {}),
+        context=context,
         blocks=kind_def.blocks if blocks is None else blocks,
     )
     return ds.insert(req)

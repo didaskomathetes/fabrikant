@@ -383,10 +383,15 @@ to the kind.
    The marker stays the asker's way to ask, because the asker is untrusted and has no store access. The request
    is the state. The `escalation` loop is where markers enter the store and where the run waits. Steps that can
    create a request themselves may still create `human_input` directly through the API or MCP (`blocks` per
-   decision 2).
+   decision 2). Such a request never has a side effect on the code host: no label, no comment. Only a request the
+   escalation step made carries the escalation marker in its `context`, which fabrikant sets and a creator cannot
+   (a creator's `escalation` and `label` keys are dropped), and only such a request gets the label and notice
+   handling of 5.
 2. **The subject** is `{question, why, what, kind, item: {type: pr|issue, number, url, title}, repo, links,
    choices?}`:
    - `kind` is one of `blocked`, `stalled`, `exhausted`, `scope`. `access` is `access_grant` (decision 2).
+   - `repo` must be one of the project's repositories (its `github`, its triggers' and its escalation steps'
+     `repo`); a request about another repository is refused.
    - `question` is what the human answers; for an escalation it is derived from `kind`. `why` is the marker
      comment's text. `what` names the options. `links` are the marker comment and the item. `choices` is an
      optional list of up to 10 short answers that the inbox offers as buttons.
@@ -413,7 +418,9 @@ to the kind.
    is closed). A given-up request is not handed to later runs. ADR 0059 §5's "resume note posted as a PR comment" ends: the
    answer goes to later runs through the trusted channel of 1.
 5. **The label and the comment are notifications.**
-   - fabrikant owns the label. The packaged helper sets it with the marker. The escalation run sets it again if
+   - fabrikant owns the label, and only for its own escalations (the marker of 1). The label is the one the
+     project's escalation step configures (`label`), never a value from the request. The packaged helper sets it
+     with the marker. The escalation run sets it again if
      it is missing when the request is created. It is removed after an answer, a withdrawal or a stale request.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
      configured, otherwise the request id. Its marker keeps it out of the builder's new comments.

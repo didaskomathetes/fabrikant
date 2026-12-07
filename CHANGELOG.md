@@ -12,7 +12,10 @@ All notable changes to fabrikant are documented here. The format follows
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
   `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
   is the state, the `needs human` label and one comment with the request link (`FABRIKANT_URL` when set) are its
-  notification.
+  notification. Only requests the escalation step made (a marker fabrikant sets in `context`) touch the label or
+  post comments; a `human_input` request made over the API or MCP has no host side effects, its `repo` must be one
+  of the project's repositories, and a creator's `context.label` is ignored (the label comes from the project's
+  escalation step).
   - Answer on the request's page (choices as buttons, a free-text answer, a note) or with
     `fabrikant requests answer <id> --response TEXT`; `respond` takes `{"response": <choice or text>, "note"?}`.
     Every text is an answer, `reject` in any letter case included; choices cannot be `approve`, `reject` or

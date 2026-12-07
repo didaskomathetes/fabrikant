@@ -253,7 +253,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
 
     project = str(ctx.get("project") or "")
     try:
-        open_reqs = human_input.open_requests(project, _item_type(pull_request), number)
+        open_reqs = _open_escalations(project, pull_request, number)
     except DecisionsUnsupported:
         return None
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
@@ -277,8 +277,8 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
             source=actor.name,
             project=project or None,
             run_id=run_id or None,
-            context={"label": label},
             blocks=True,
+            server_context={human_input.ESCALATION_CONTEXT: {"marker": esc.url}},
         )
     except DecisionError as e:
         raise ConfigError(t("escalation.request_refused", error=e)) from e
@@ -305,12 +305,21 @@ def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
     return approval
 
 
-def _other_open(ctx: dict, number: int, pull_request: bool, decided_id: str) -> bool:
+def _open_escalations(project: str, pull_request: bool, number: int) -> list:
+    """The item's open `human_input` requests that fabrikant's escalation made (newest first); a question asked over
+    the API or MCP is someone else's and has nothing to do with the label."""
     from ..decisions import human_input
 
+    return [
+        r for r in human_input.open_requests(project, _item_type(pull_request), number) if human_input.is_escalation(r)
+    ]
+
+
+def _other_open(ctx: dict, number: int, pull_request: bool, decided_id: str) -> bool:
+    """Whether another escalation of the item is still open (then its label stays: it belongs to that question)."""
     try:
-        reqs = human_input.open_requests(str(ctx.get("project") or ""), _item_type(pull_request), number)
-    except Exception:  # noqa: BLE001 — unknown: keep the label (it is re-checked by the reconcile)
+        reqs = _open_escalations(str(ctx.get("project") or ""), pull_request, number)
+    except Exception:  # noqa: BLE001 — unknown: keep the label
         return True
     return any(r.id != decided_id for r in reqs)
 
@@ -462,7 +471,6 @@ def migrate_waiting_runs() -> list[str]:
             continue
         subject, repo, pull_request = found
         actor = Actor.agent(f"run:{run_id}")
-        label = str(step.get("label") or config.HUMAN_LABEL)
         try:
             req = service.create(
                 human_input.KIND,
@@ -471,8 +479,8 @@ def migrate_waiting_runs() -> list[str]:
                 source=actor.name,
                 project=project,
                 run_id=run_id,
-                context={"label": label, "migrated": True},
                 blocks=True,
+                server_context={human_input.ESCALATION_CONTEXT: {"marker": "", "migrated": True}},
             )
         except DecisionsUnsupported:
             return migrated
@@ -493,6 +501,19 @@ def migrate_waiting_runs() -> list[str]:
         except Exception as e:  # noqa: BLE001 — the notification is best effort, the request is what counts
             print(t("escalation.notify_failed", id=req.id, error=e))
     return migrated
+
+
+def escalation_label(spec: dict, repo: str) -> str:
+    """The label of the project's escalation step for ``repo`` (its ``label``, else the default): the label comes
+    from the project's configuration, never from a request."""
+    from ..specs import with_default_repo
+
+    for loop in (spec.get("loops") or {}).values():
+        for step in (loop or {}).get("steps") or []:
+            is_step = isinstance(step, dict) and step.get("type") == "escalation"
+            if is_step and str(with_default_repo(spec, step).get("repo") or "") == repo:
+                return str(step.get("label") or config.HUMAN_LABEL)
+    return config.HUMAN_LABEL
 
 
 def _pending_human_input() -> list:
@@ -525,7 +546,7 @@ def reconcile_open_requests(projects: dict) -> list[str]:
       request says.
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
-    from ..decisions import store
+    from ..decisions import human_input, store
     from ..decisions.model import DecisionError, DecisionsUnsupported
     from ..gitops import project_github
     from ..hosting import spec_context
@@ -538,11 +559,11 @@ def reconcile_open_requests(projects: dict) -> list[str]:
     acted: list[str] = []
     for req in pending:
         spec = projects.get(req.project or "")
-        if not spec or spec.get("_error"):
-            continue
+        if not spec or spec.get("_error") or not human_input.is_escalation(req):
+            continue  # a question asked over the API or MCP: no host side effects
         s = req.subject
         repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
-        label = str(req.context.get("label") or config.HUMAN_LABEL)
+        label = escalation_label(spec, repo)
         try:
             with project_github(spec), spec_context(spec):
                 provider = get_provider(repo, spec)

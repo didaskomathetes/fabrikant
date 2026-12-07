@@ -92,7 +92,10 @@ the state; the `needs human` label and a comment on the item are its notificatio
   [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
   (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. One waiting run per item; a newer marker
-  replaces an older open request (`stale`). The run that asks does not wait: it is a script inside a step, may work
+  replaces an older open request (`stale`). Only such a request (fabrikant marks it in its `context`; a creator
+  cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
+  host, and its `repo` must be one of the project's repositories (`github`, trigger or escalation step `repo`). The
+  label is the one the project's escalation step configures. The run that asks does not wait: it is a script inside a step, may work
   on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts).
 - **Answering:** on the request's page — a choice (button) or a free-text answer, plus an optional note — or
   `fabrikant requests answer <id> --response TEXT [--note …]`. Only a human operator answers; agents, MCP sessions

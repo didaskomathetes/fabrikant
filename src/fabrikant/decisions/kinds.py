@@ -54,6 +54,9 @@ class Kind(ABC):
     #: Where the effect acts (:class:`EffectClass`): ``internal`` effects run in the transaction that records
     #: ``applied``; ``external`` ones need :meth:`find_applied` (checked at registration).
     effect: ClassVar[EffectClass] = EffectClass.INTERNAL
+    #: ``context`` keys only fabrikant itself sets (:func:`~fabrikant.decisions.service.create`'s
+    #: ``server_context``): a creator's own values for them (API, MCP) are dropped, so they cannot be forged.
+    server_context: ClassVar[frozenset[str]] = frozenset()
 
     @abstractmethod
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:

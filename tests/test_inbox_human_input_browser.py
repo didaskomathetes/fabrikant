@@ -27,6 +27,7 @@ S = DecisionStatus
 def question(fabrikant_home, monkeypatch) -> DecisionRequest:
     monkeypatch.setenv("FABRIKANT_LANG", "en")  # server texts (the effect's result); UI labels are checked via t()
     monkeypatch.setattr(human_input.HumanInput, "stale_reason", lambda self, req: "")
+    monkeypatch.setattr(human_input, "project_repos", lambda project: {"o/r"})  # the project's repository
     subject = human_input.HumanInput().validate(
         {
             "question": "Which environment should the fix be verified against?",

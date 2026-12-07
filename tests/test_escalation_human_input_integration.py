@@ -455,3 +455,60 @@ def test_a_newer_marker_replaces_the_open_request_and_the_old_run_ends_without_t
     ended = get_run(old_run["id"], PROJECT)
     assert ended["status"] == "pass" and "stale" in ended["steps"][0]["summary"]
     assert LABEL in host.prs[7].labels  # the new question is still open
+
+
+# ── h. only fabrikant's own escalations touch the code host ─────────────────
+
+
+def _api_question(number: int, **over) -> str:
+    subject = {
+        "question": "Which environment?",
+        "kind": "blocked",
+        "item": {"type": "pr", "number": number, "url": f"https://host.example/o/r/pull/{number}"},
+        "repo": REPO,
+        **over,
+    }
+    body = {"kind": "human_input", "project": PROJECT, "subject": subject}
+    body |= {"context": {"label": "merge-now", human_input.ESCALATION_CONTEXT: {"marker": "forged"}, "reason": "r"}}
+    return decision_api.create_payload(body, Actor.agent("mcp:session"))["id"]
+
+
+def test_h_a_question_about_a_foreign_repo_is_refused(host):
+    with pytest.raises(RequestInvalid, match="not a repository of project"):
+        _api_question(7, repo="someone/else")
+    assert _requests() == []
+
+
+def test_h_an_api_question_never_touches_the_label_or_comments(host):
+    host.add_pr(9, labels=["merge-now"])
+    request_id = _api_question(9)
+
+    req = service.get(request_id)
+    assert req.context == {"reason": "r"}  # the escalation marker and a label are fabrikant's, not the creator's
+    assert not human_input.is_escalation(req)
+    host.prs[9].labels.remove("merge-now")
+    assert escalation.reconcile_open_requests(load_projects()) == []  # not an escalation: nothing to keep in step
+    assert host.prs[9].labels == [] and host.bodies(9) == []
+    assert service.get(request_id).status is S.PENDING
+
+    decision_api.respond_payload(request_id, {"response": "staging"}, OPERATOR, _wake_sync)
+
+    assert host.prs[9].labels == [] and host.bodies(9) == []
+
+
+def test_h_an_api_question_does_not_keep_an_escalations_label(host):
+    """`_other_open` counts only escalations: an open API question about the item is not a reason to keep the label."""
+    rec, request_id = _waiting(host)
+    _api_question(7)
+
+    decision_api.respond_payload(request_id, {"response": ANSWER}, OPERATOR, _wake_sync)
+
+    assert get_run(rec["id"], PROJECT)["status"] == "pass" and LABEL not in host.prs[7].labels
+
+
+def test_h_the_label_comes_from_the_projects_escalation_config(host):
+    rec, request_id = _waiting(host)
+    req = service.get(request_id)
+    assert req.context == {human_input.ESCALATION_CONTEXT: {"marker": req.subject["links"][0]}}
+    assert escalation.escalation_label(load_projects()[PROJECT], REPO) == LABEL
+    assert escalation.escalation_label(load_projects()[PROJECT], "o/other") == config.HUMAN_LABEL
