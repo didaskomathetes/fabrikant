@@ -145,6 +145,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
+  carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
+  fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
+  passwords on a page with a certificate error.
 - Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
   has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
   developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs

@@ -28,8 +28,8 @@
 <div id="loginview" class="hidden">
   <form id="loginform">
     <h2 data-i18n="login.title">Sign in</h2>
-    <input id="login-user" autocomplete="username" placeholder="User" data-i18n-ph="login.user" required>
-    <input id="login-pass" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
+    <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" data-i18n-ph="login.user" required>
+    <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
     <button type="submit" data-i18n="login.submit">login</button>
     <div id="login-error" class="error"></div>
   </form>
