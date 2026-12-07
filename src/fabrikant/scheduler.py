@@ -31,8 +31,11 @@ from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
-from .steps import _notify
+from .steps import _notify, escalation
 from .steps.notify import alert_summary
+
+#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2).
+HUMAN_INPUT_RECONCILE_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -423,6 +426,8 @@ class Scheduler(threading.Thread):
                 continue
             with project_github(spec):  # Polls with the project's tokens
                 self._tick_project(name, spec, now, local)
+        if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
+            self._reconcile_human_input(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
         try:
@@ -430,6 +435,14 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError) as e:  # z. B. defekter Ketten-Store: Trigger laufen weiter
             print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
+
+    def _reconcile_human_input(self, projects: dict) -> None:
+        """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
+        item makes it stale. Never stops the tick."""
+        try:
+            escalation.reconcile_open_requests(projects)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.human_input_reconcile_failed", e=e))
 
     def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, minute: str, local: datetime) -> None:
         """Cron trigger: at most one fire per minute.

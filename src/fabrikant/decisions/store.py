@@ -222,17 +222,31 @@ class DecisionStore:
         return _decode(row)
 
     def apply_internal(
-        self, request_id: str, effect: Callable[[Any, DecisionRequest], str], *, applied_at: str
+        self,
+        request_id: str,
+        effect: Callable[[Any, DecisionRequest], str],
+        *,
+        applied_at: str,
+        expect: Iterable[DecisionStatus] = (DecisionStatus.APPROVED,),
+        **fields: Any,
     ) -> DecisionRequest:
-        """Run the ``internal`` ``effect(conn, request)`` of an ``approved`` request and record ``applied`` with its
-        result in ONE write transaction: both happen or neither (an exception rolls the effect back and propagates;
-        the request stays ``approved``). :class:`RequestConflict` if the request is no longer ``approved``."""
+        """Record the decision ``fields``, run the ``internal`` ``effect(conn, request)`` and record ``applied`` with
+        its result in ONE write transaction: all happen or none (an exception rolls everything back and propagates;
+        the request keeps its status). ``expect``: the states it may be in — ``pending`` for a response (an
+        internal kind goes from ``pending`` straight to ``applied``), ``approved`` for a row recovery completes.
+        :class:`RequestConflict` if it is in another state."""
+        unknown = set(fields) - _DECISION_FIELDS
+        if unknown:
+            raise ValueError(f"not a decision field: {sorted(unknown)}")
         with self._sql.write_tx() as conn:
             row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
             if row is None:
                 raise RequestNotFound(t("decisions.not_found", id=request_id))
-            if row["status"] != str(DecisionStatus.APPROVED):
+            if row["status"] not in {str(s) for s in expect}:
                 raise RequestConflict(t("decisions.conflict", id=request_id, status=row["status"]))
+            if fields:
+                conn.execute(update(table).where(table.c.id == request_id).values(**fields))
+                row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
             result = effect(conn, _decode(row))
             conn.execute(
                 update(table)

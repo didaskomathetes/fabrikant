@@ -8,23 +8,34 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, ClassVar
 
 from ..i18n import t
-from .model import DecisionRequest, RequestInvalid
+from ..runmodel import DecisionStatus
+from .model import DecisionRequest, RequestInvalid, Response
 
 
 class SubjectStale(Exception):
     """The subject no longer applies (raised by an effect that finds the world moved): the request becomes stale."""
 
 
+@dataclass(frozen=True)
+class ParsedResponse:
+    """A human's response as its kind reads it: the value stored as the request's ``response`` and whether it
+    rejects (``reject`` needs a note; otherwise the stale check and the effect follow)."""
+
+    value: str
+    reject: bool = False
+
+
 class EffectClass(StrEnum):
     """Where an approved request's effect acts, and so how a crash between approval and outcome is recovered.
 
     - ``internal``: in the run-store database only, or no effect beyond waking the run. :meth:`Kind.apply_internal`
-      runs in the same transaction as the transition to ``applied``: there is no gap a crash could fall into, and an
-      ``approved`` request found at startup is simply completed.
+      runs in the transaction that records the response and ``applied`` (``pending → applied``, no ``approved`` in
+      between): there is no gap a crash could fall into. An ``approved`` row from before is simply completed.
     - ``external``: outside fabrikant (a push to the code host). The kind must implement :meth:`Kind.find_applied`
       (its reconciler); registering one without it fails."""
 
@@ -43,12 +54,33 @@ class Kind(ABC):
     #: Where the effect acts (:class:`EffectClass`): ``internal`` effects run in the transaction that records
     #: ``applied``; ``external`` ones need :meth:`find_applied` (checked at registration).
     effect: ClassVar[EffectClass] = EffectClass.INTERNAL
+    #: ``context`` keys only fabrikant itself sets (:func:`~fabrikant.decisions.service.create`'s
+    #: ``server_context``): a creator's own values for them (API, MCP) are dropped, so they cannot be forged.
+    server_context: ClassVar[frozenset[str]] = frozenset()
 
     @abstractmethod
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         """The subject as stored, or :class:`RequestInvalid`: complete or refused, never cut (decision 3).
 
         ``run_id``: the run the request is made for (a kind may require one: ``git_push`` pushes only its branch)."""
+
+    def parse_response(self, req: DecisionRequest, response: object, *, give_up: bool = False) -> ParsedResponse:
+        """Read a human's ``response`` (:class:`RequestInvalid` if it is none this kind accepts). Default:
+        approve/reject (:class:`~fabrikant.decisions.model.Response`); ``human_input`` takes an answer instead.
+        ``give_up``: the explicit rejection (API ``{"action": "give_up"}``, CLI ``reject``), whatever ``response``
+        says."""
+        if give_up:
+            return ParsedResponse(str(Response.REJECT), reject=True)
+        try:
+            answer = Response(response)
+        except ValueError:
+            raise RequestInvalid(t("decisions.bad_response", responses=", ".join(Response))) from None
+        return ParsedResponse(str(answer), reject=answer is Response.REJECT)
+
+    def status_label(self, status: DecisionStatus) -> str:
+        """How this kind names ``status`` for people (API ``status_label``, CLI); default: the status itself.
+        ``human_input`` says "answered" for ``applied`` and "given up" for ``rejected``."""
+        return str(status)
 
     @abstractmethod
     def summary(self, req: DecisionRequest) -> str:
@@ -112,4 +144,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push  # noqa: F401
+    from . import git_push, human_input  # noqa: F401

@@ -1,6 +1,8 @@
-# Loop template `escalation` (ADR 0059): items with the label `needs human` → waiting gate run in the
-# fabrikant UI/CLI. Approve = resume (label removed, loops continue), reject = give up
-# (label stays). The label is set by the packaged `pr-status.py` (`escalate`, `escalation-check --escalate`).
+# Loop template `escalation` (ADR 0059, ADR 0078 stage 2): items with the label `needs human` → a `human_input`
+# decision request made from the latest escalation marker, which the run waits on. Answer (approvals inbox or
+# `fabrikant requests answer`) = the label is removed and later runs on the item get the answer as trusted input;
+# reject = give up (label stays). The label is set by the packaged `pr-status.py` (`escalate`,
+# `escalation-check --escalate`).
 # Usage (ADR 0047):  escalation: {use: escalation}
 params:
   repo: null  # GitHub or GitLab repository, owner/name
@@ -8,7 +10,7 @@ params:
   human_label: needs human  # items with this label wait for a human
   poll: 60  # seconds between two polls of the trigger
 loop:
-  description: "Escalation (ADR 0059): PR with '{human_label}' → pause with reasoning → human resumes or gives up"
+  description: "Escalation (ADR 0059): PR with '{human_label}' → human_input request → a human answers or gives up"
   tier: 1
   worktree: false  # GitHub API only (ADR 0020)
   triggers:

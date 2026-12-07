@@ -131,7 +131,9 @@ APPROVAL_TRANSITIONS: Mapping[ApprovalStatus, frozenset[ApprovalStatus]] = {
 _D = DecisionStatus
 # Allowed decision-request transitions. ``APPROVED → STALE``: the subject moved between approval and effect.
 DECISION_TRANSITIONS: Mapping[DecisionStatus, frozenset[DecisionStatus]] = {
-    _D.PENDING: frozenset({_D.APPROVED, _D.REJECTED, _D.STALE, _D.WITHDRAWN}),
+    # An internal-effect kind goes from `pending` straight to `applied` (or `failed`) in one transaction (ADR 0078,
+    # decisions 1 and 13); `approved` is the recorded start of an external effect.
+    _D.PENDING: frozenset({_D.APPROVED, _D.APPLIED, _D.FAILED, _D.REJECTED, _D.STALE, _D.WITHDRAWN}),
     _D.APPROVED: frozenset({_D.APPLIED, _D.FAILED, _D.STALE}),
     _D.REJECTED: frozenset(),
     _D.APPLIED: frozenset(),

@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 import fabrikant
-from fabrikant import retry_chains, scheduler
+from fabrikant import config, retry_chains, scheduler
 from fabrikant.hosting.gitlab import GitLabProvider
 from fabrikant.steps import human_gate, issue, pr_merge, pr_review
 from fabrikant.steps import pr as pr_step
@@ -257,6 +257,9 @@ def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider,
     assert any("fine" in note for note in notes), notes
 
 
+@pytest.mark.run_stores(
+    config.RUN_STORE_JSON
+)  # the run approval; human_input requests: test_escalation_human_input_integration
 def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo, monkeypatch):
     from fabrikant.steps import escalation
 
@@ -508,6 +511,9 @@ def _pr_status(instance: Instance, *args: str) -> dict:
     return json.loads(done.stdout)
 
 
+@pytest.mark.run_stores(
+    config.RUN_STORE_JSON
+)  # the run approval; human_input requests: test_escalation_human_input_integration
 def test_review_pr_escalation_check_then_escalation_step(instance, provider, project, repo, monkeypatch):
     """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop pauses and resumes."""
     from fabrikant.steps import escalation

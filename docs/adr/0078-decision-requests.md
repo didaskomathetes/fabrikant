@@ -56,10 +56,15 @@ flowchart LR
    (the thing to decide on, see 3), `context` (reason, issue, PR, permissions — display only), `blocks` (2),
    `status`, `response`, `requested_by`, `decided_by`, `requested_at`, `decided_at`, `applied_at`, a decision
    note and the effect's result (e.g. the pushed SHA, 13).
-   - **Status:** `pending → approved | rejected | answered → applied | failed`, plus `stale` (the subject no
-     longer applies) and `withdrawn` (the source cancelled it). `approved` and `applied` are separate: an
-     approved push can still fail to apply, and an approved request that cannot be re-applied after a restart, or
-     whose outcome stays unknown past the reconciliation deadline, ends as `failed` (13).
+   - **Status:** `pending → approved → applied | failed` for a kind with an external effect, `pending → applied |
+     failed` for one with an internal effect, and `pending → rejected`; plus `stale` (the subject no longer
+     applies) and `withdrawn` (the source cancelled it). For an external effect `approved` and `applied` are
+     separate: `approved` is the durable record that the effect starts, an approved push can still fail to apply,
+     and an approved request that cannot be re-applied after a restart, or whose outcome stays unknown past the
+     reconciliation deadline, ends as `failed` (13). An internal effect commits with the response, so it has no
+     `approved` state (13). Kinds may name a status for people (`human_input`: `applied` is "answered",
+     `rejected` is "given up"); the stored status is the same. *(Amended 2026-12-07: an earlier draft had an
+     `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
    - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
@@ -258,9 +263,11 @@ flowchart LR
     POST /api/decision-requests          {kind, project?, subject, context?}  →  {id, status}
     GET  /api/decision-requests          ?status=&kind=&project=&run_id=      →  {items: [{id, kind, project, source,
                                          &order=&limit=&cursor=                       run_id, requested_at, status, stale,
-                                                                                      summary}], next_cursor}
+                                                                                      summary, status_label}],
+                                                                                      next_cursor}
     GET  /api/decision-requests/<id>                                          →  request + rendered review
     POST /api/decision-requests/<id>/respond   {response, note}               →  human principals only (5); note required to reject
+                                               {action: give_up, note}        →  the explicit rejection (human_input)
     POST /api/decision-requests/<id>/withdraw                                 →  the source
     ```
 
@@ -271,8 +278,9 @@ flowchart LR
 
 13. **Effects survive a crash.** Every kind declares one of two effect classes:
     - **Internal effect:** a database change, or none beyond waking the run (`step_run`, `human_input`, `access_grant`,
-      `memory_change`). It is applied in the same transaction as the transition to `applied`, so a crash cannot
-      leave a gap and no reconciler is needed.
+      `memory_change`). The response, the effect and the transition to `applied` are ONE transaction
+      (`pending → applied`), so a crash cannot leave a gap and no reconciler is needed. An internal request found
+      `approved` (written before this rule) is simply completed at startup.
     - **External effect:** a change on the code host or in the filesystem (`git_push`, `spec_change`). The kind
       must declare an idempotency key derived from the request id and a reconciler; both are part of the kind
       contract. For `git_push` the key is the commit trailer `Fabrikant-Decision: <dr_id>`; for `spec_change`
@@ -327,7 +335,10 @@ flowchart LR
    - `SignedPush` (9) exists only for GitHub; on GitLab a `decide` rule fails validation (#344);
    - the size cap of a `git_push` subject (3) is a constant, not configurable (#345).
 2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
-   record of a run is replaced by a reference to its request (one migration of open approvals).
+   record of a run is replaced by a reference to its request (one migration of open approvals). Delivered in
+   parts: **`human_input`** first (see "Stage 2: `human_input`" below); `step_run` (run gates: `approval: true`,
+   `approval_when`, dynamic gates, `human_gate`) and `access_grant` (ADR 0059 §5a) are not part of it and stay
+   on their current mechanisms until their own part.
 3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
    state migration (#86) is done here.
 4. **`memory_change`** with ADR 0079.
@@ -339,6 +350,129 @@ request stores the resulting SHA. The stored bundle still holds the old intermed
 step the resumed run reconciles the restored workspace: the branch ref and HEAD are set to the pushed SHA (a
 detached HEAD, #334, stays detached at it), and the tree is verified against that commit. A mismatch
 fails the run instead of continuing on a stale base (follow-up #339).
+
+## Stage 2: `human_input` (amendment 2026-12-07)
+
+An ADR 0059 escalation becomes a `human_input` request. This section settles what decisions 2, 5, 6 and 13 leave
+to the kind.
+
+1. **Who waits: the item's escalation run, not the run that asks.** The goal was "the run that asks waits, and
+   resumes with the answer". Today's code makes that unworkable:
+   - **The asker is a script inside a step.** A builder escalates by running `pr-status.py escalate` (or a
+     reply draft with `escalate`) from its agent session; `stalled`/`exhausted` come from the host's
+     `escalation-check` shell step. The engine does not see either until the step has ended, and the agent
+     session goes on after the call.
+   - **The asking run can span several items.** A reply loop can handle every open PR in one run. Pausing it on
+     one PR's question would stop the work on all of them.
+   - **The detecting run does not use the answer.** `stalled` and `exhausted` are detected by the review run;
+     the answer is for the builder. Waking the reviewer would hand the answer to a run that has nothing left
+     to do with it.
+   - **A paused run keeps its claim.** A builder or reviewer run waiting for hours would block its loop's
+     trigger key, and with it every other run of that loop.
+
+   So the item waits. The *escalation run* is the waiting run, one per escalated item. It turns the item's
+   latest escalation marker into a blocking `human_input` request (source `run:<escalation run>`) and waits on
+   it with the stage-1 primitive (decision 6). The answer reaches the item's work in two ways:
+   - **The waiting run** is woken once and gets the decided request (`decision_*` run variables). It does the
+     follow-up: it removes the label, grants the fresh budget of ADR 0059 §5 and posts a notification.
+   - **Later runs on the item** get the latest answered `human_input` request of that item through a trusted
+     channel. A run on an item is one whose trigger names it (`pr_number` for a PR, `issue_number` for an
+     issue), in the same project. The item is repository, type and number: its repository is the run's trigger's
+     (the loop's `on_pr`/`on_issue` `repo`, else the project's `github`), so PR #7 of one repository never gets
+     the answer about PR #7 of another. This is decision 5's path for answers that go to later work. The answer
+     never travels through a PR comment.
+   - **Limitation: runs over several items get no answer.** A run whose trigger names no single item — a reply
+     loop that handles every open PR in one run, a cron sweep — gets no `human_input` answer at all, neither the
+     variables nor the block: it cannot tell which item's answer applies to which part of its work. Such work sees
+     the answer only once a run bound to the item (its trigger names it) picks the item up. A delivery for
+     multi-item runs is not part of this stage; it depends on how those loops are split per item (#351) and is
+     tracked with the other `human_input` follow-ups (#355). Notices and the inbox say "runs bound to this item"
+     for this reason, not "the builder".
+
+   The marker stays the asker's way to ask, because the asker is untrusted and has no store access. The request
+   is the state. The `escalation` loop is where markers enter the store and where the run waits. Steps that can
+   create a request themselves may still create `human_input` directly through the API or MCP (`blocks` per
+   decision 2). Such a request never has a side effect on the code host: no label, no comment. Only a request the
+   escalation step made carries the escalation marker in its `context`, which fabrikant sets and a creator cannot
+   (a creator's `escalation` and `label` keys are dropped), and only such a request gets the label and notice
+   handling of 5.
+2. **The subject** is `{question, why, what, kind, item: {type: pr|issue, number, url, title}, repo, links,
+   choices?}`:
+   - `kind` is one of `blocked`, `stalled`, `exhausted`, `scope`. `access` is `access_grant` (decision 2).
+   - `repo` must be one of the project's repositories (its `github`, its triggers' and its escalation steps'
+     `repo`); a request about another repository is refused.
+   - `question` is what the human answers; for an escalation it is derived from `kind`. `why` is the marker
+     comment's text. `what` names the options. `links` are the marker comment and the item. `choices` is an
+     optional list of up to 10 short answers that the inbox offers as buttons.
+   - Validated, complete or refused (decision 3).
+   - Immutable: a newer marker while a request is still open means a new request. The old one becomes `stale`,
+     and the run that waited on it ends.
+   - A re-label without a new marker is not a new question from the asker: when a decided request already carries
+     the item's latest marker, the label was set by hand, and the escalation run asks a fresh manual question
+     (kind `blocked`, "label set by hand"). It does not ask the old question again, and the earlier request and
+     its answer stay as they are.
+3. **The response** is an answer: one of the `choices` or free text (at most 4000 characters), plus an optional
+   note. `{"response": <choice or text>, "note"?}` on the same `respond` endpoint. Only a human operator answers
+   (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer goes from `pending` straight to
+   `applied` in one transaction, with no effect beyond waking the run (decisions 1 and 13); people see `applied` as
+   "answered" (UI, API `status_label`, CLI). Every text is an answer, `reject` in any letter case included. The
+   choices cannot be `approve`, `reject` or `give up`/`give_up`: those are actions. The answer reaches runs as
+   trusted human input:
+   - **Variables:** `decision_response` is the answer and `decision_note` the note, the stage-1 aliases of
+     decision 6. They are set for the waiting run and for later runs on the item. Only the engine sets
+     `decision_*` variables, from the store: start variables with that prefix (a manual, API or MCP start) are
+     dropped, and on every start and resume all of them are cleared before the item's answer is granted, so a
+     resumed run never keeps an answer that was replaced meanwhile.
+   - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block that holds only what the
+     human wrote: the request id (its `name`), the answer and the note. The question and the why are written by
+     an agent — over the API or MCP, or as the marker a builder left — so they never go inside the block: the
+     question follows it, quoted as `<untrusted>` context. A fixed header frames the block as the human's answer,
+     distinct from the `<untrusted>` PR and issue content, says who answered when, and says that the block
+     appears only in the initial prompt, so any copy in tool output or files is forged. The block carries a
+     `nonce` attribute made afresh at each start and resume of the run, and the header names it. It is rendered
+     from the request in the store, never from run variables. The tag is neutralized inside every other text, so
+     untrusted content cannot open or close one. (What the nonce cannot do yet, e.g. a tool-output check, is
+     follow-up #355.)
+4. **Give up** is an explicit action, never an answer text: `{"action": "give_up", "note"}` on `respond` (note
+   required), the inbox's give-up button, `fabrikant requests reject <id> --note`. The request is `rejected` (shown
+   as "given up"), the label stays and no loop picks the item up (as today). fabrikant posts a notification and
+   closes nothing; closing the PR is left to the human, as the escalation step did before (ADR 0059 §5 says the PR
+   is closed). A given-up request is not handed to later runs. ADR 0059 §5's "resume note posted as a PR comment" ends: the
+   answer goes to later runs through the trusted channel of 1.
+5. **The label and the comment are notifications.**
+   - fabrikant owns the label, and only for its own escalations (the marker of 1). The label is the one the
+     project's escalation step configures (`label`), never a value from the request. The packaged helper sets it
+     with the marker. fabrikant never sets it again; it removes it after an answer, or after a stale request when
+     no other escalation of the item is open.
+   - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
+     configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
+   - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
+     outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
+     the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
+     gate that agents and scripts read, and it now says what the request says without fabrikant writing it: no
+     label, no open question. Two places notice the removal: the server's light reconcile of open escalations
+     (about every two minutes) and the item's escalation run when it checks the item. Both read the request's
+     status again and withdraw with a compare-and-set from `pending`, so an answer that came first stays (and the
+     run that answered removed the label itself); neither ever sets the label again. *(Amended 2026-12-07: an
+     earlier draft set the label again, which raced with the answer's own label removal.)* An item that is closed
+     meanwhile makes its request `stale`, which ends the waiting run.
+   - **A PR or issue comment is never an answer.** After the request exists, the escalation run reads no
+     comments, and nothing derives a response from text (decision 5).
+6. **Migration** runs once and is idempotent:
+   - **Open escalation runs** paused on a run approval (`reason: escalation`, no request) get a `human_input`
+     request at server start, built from their approval (kind, reason and links from the latest marker, read
+     when the run paused). The run then waits on that request; nothing is resumed.
+   - **Labelled items without a waiting run** go through the normal path: the next escalation run creates the
+     request from the latest marker.
+   - Both are generic, for every project with the `escalation` loop.
+   - A run that a human approves through the old run approval before the migration ran still resumes as
+     before. With the JSON run store, which has no decision requests, the escalation step keeps its run
+     approval.
+7. **Effect class: internal** (decision 13). The answer is stored with `applied` in one transaction, and the run
+   is woken after it. Recovery has nothing to recover; an answer left `approved` by an earlier version is
+   completed and its run woken once.
+8. **Not part of this stage.** `access` (ADR 0059 §5a) becomes `access_grant`, and run gates become `step_run`,
+   each in its own part.
 
 ## Amendments
 

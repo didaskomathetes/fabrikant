@@ -104,7 +104,7 @@ from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
-from .extra_context import render_extra_context
+from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
 from .review import (
     _REVIEW_TEMPLATE,
@@ -174,7 +174,7 @@ REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|cha
 # Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
 # fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
 COMMENT_EVENT = "COMMENT"  # own PRs (the host allows only comment reviews there) and `comment_only`
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -622,6 +622,7 @@ def _review_diff(
         + _requirements(ctx)
         + render_extra_context(ctx, step, emit)
     )
+    prompt = with_human_decision(prompt, ctx)
     backend = _resolve_backend(step)
     review_step = _reviewer_step(step, backend)  # read-only by default
     res: dict = {}
@@ -677,6 +678,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
         + _requirements(ctx)
         + render_extra_context(ctx, step, emit)
     )
+    prompt = with_human_decision(prompt, ctx)
     fix_step = _fix_step(ctx, step)
     res = _step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
     if not res.get("ok"):

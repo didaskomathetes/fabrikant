@@ -28,7 +28,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec change proposals made by agents |
-| `requests list\|show\|approve\|reject [<id>] [--note <NOTE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note |
+| `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `approve <run_id> [--project <PROJECT>]` | Approve a needs_approval run (resumes it) |
 | `reject <run_id> [--project <PROJECT>]` | Reject a needs_approval run (ends it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
@@ -76,6 +76,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `mcp` | `--allow-spec-write` | Offer propose_spec_change and list_spec_proposals (opt-in; a human applies via `fabrikant proposals apply`) |
 | `proposals` | `--yes` | Apply without showing the patch first |
 | `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
+| `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text) |
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |

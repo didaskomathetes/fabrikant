@@ -546,6 +546,24 @@ class BaseRunStore(ABC):
 
         return self._modify(project, run_id, mutate)
 
+    def attach_decision_request(self, project: str, run_id: str, request_id: str) -> dict:
+        """Let a paused run wait on a decision request (the one migration of open run approvals, ADR 0078 stage 2):
+        set ``approval.decision_request`` (read-modify-write). Only from ``needs_approval``, only for a run that
+        waits on no request and whose approval was not given yet (``approved_by``/``approval_queued``: its resume
+        is pending) — otherwise :class:`PreconditionError`."""
+
+        def mutate(raw: dict | None) -> dict:
+            raw = _existing(raw, run_id)
+            _require_status(raw, run_id, RunStatus.NEEDS_APPROVAL)
+            stored = raw.get("approval")
+            approval: dict = stored if isinstance(stored, dict) else {}
+            if approval.get("decision_request") or raw.get("approved_by") or raw.get("approval_queued"):
+                raise PreconditionError(t("runstore.run_approval_taken", run_id=run_id))
+            raw["approval"] = {**approval, "decision_request": request_id}
+            return raw
+
+        return self._modify(project, run_id, mutate)
+
     def update_fields(self, project: str, run_id: str, fields: dict) -> dict:
         """Complement an existing record with ``fields`` (read-modify-write).
 

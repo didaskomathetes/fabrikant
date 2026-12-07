@@ -8,6 +8,39 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
+  `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
+  `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
+  is the state, the `needs human` label and one comment with the request link (`FABRIKANT_URL` when set) are its
+  notification. Only requests the escalation step made (a marker fabrikant sets in `context`) touch the label or
+  post comments; a `human_input` request made over the API or MCP has no host side effects, its `repo` must be one
+  of the project's repositories, and a creator's `context.label` is ignored (the label comes from the project's
+  escalation step).
+  - Answer on the request's page (choices as buttons, a free-text answer, a note) or with
+    `fabrikant requests answer <id> --response TEXT`; `respond` takes `{"response": <choice or text>, "note"?}`.
+    Every text is an answer, `reject` in any letter case included; choices cannot be `approve`, `reject` or
+    `give up`. Giving up is an explicit action with a note — `{"action": "give_up", "note"}`, the give-up button,
+    `fabrikant requests reject <id> --note` — and the label stays. Only human operators answer; agents, MCP and
+    `FABRIKANT_TOKEN` get `403`. A PR comment is never an answer. The UI, the API (`status_label`) and the CLI name
+    the statuses for the kind: "answered" (`applied`), "given up" (`rejected`).
+  - The answer reaches the work as trusted input: the escalation run resumes with `decision_response`/
+    `decision_note`, removes the label and grants a fresh round budget; later runs on the item (`pr_number`,
+    `issue_number`, in the trigger's repository: an item is repository, type and number) get the latest answer as the same variables (set by the engine only: `decision_*` start
+    variables are dropped and a resume clears stale ones) and, in agent and LLM prompts, as a framed
+    `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text). The block
+    holds only what the human wrote — the request id, the answer and the note — and carries a per-run `nonce`; its
+    header says it appears only in the initial prompt. The agent-written question follows it as untrusted context.
+    A run over several items at once (no item variable) gets no answer; the notices say "runs bound to this item".
+  - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
+    the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
+    escalation run notice it, re-read the request first and never set the label again. A closed item makes its
+    request `stale`. A label set again by hand after the latest marker was decided asks a fresh manual question
+    instead of the old builder question; the earlier answer stays. Escalation runs paused on a run approval before this release
+    are migrated to a request at server start. With the JSON run store the step keeps the run approval.
+  - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
+    transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were
+    two transactions), so recovery has nothing to recover; a row left `approved` by an earlier version is completed
+    at the next start and wakes the run once. The packaged `pr-status.py` keeps fabrikant's notices out of the builder's new comments.
 - git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
 - `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher refuses new system-lane work, drops queued (not yet started) system-lane runs, whose triggers fire again after the restart, waits up to 20 s for the running ones, and then terminates every step process group.
 - Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
