@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import config
 from .decisions import service as decisions
+from .decisions import store as decision_store
 from .decisions.model import Actor, DecisionError
 from .filelock import locked
 from .i18n import t
@@ -36,6 +37,8 @@ PROPOSALS_SUBDIR = "spec-proposals"
 PROPOSAL_SUFFIX = ".json"
 DECIDED_SUBDIR = "decided"
 MIGRATION_ACTOR = "migration"
+#: ``context`` key of a migrated request: the proposal it was made of.
+MIGRATED_FROM = "migrated_from"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -127,8 +130,33 @@ def migrate_pending() -> list[Migrated]:
     return out
 
 
+def _migrated_request(proposal: SpecProposal) -> str:
+    """The request an earlier start already made of ``proposal`` (``context.migrated_from``), ``""`` if none: a crash
+    between creating it and archiving the file must not make a second one."""
+    query = decision_store.Query(kind="spec_change", project=proposal.project, limit=decision_store.MAX_PAGE)
+    while True:
+        page = decisions.list_requests(query)
+        for req in page.items:
+            if req.context.get(MIGRATED_FROM) == proposal.id:
+                return req.id
+        if not page.next_cursor:
+            return ""
+        query = decision_store.Query(
+            kind="spec_change", project=proposal.project, limit=decision_store.MAX_PAGE, cursor=page.next_cursor
+        )
+
+
 def _migrate_one(path: Path, proposal: SpecProposal) -> Migrated:
     now = config.utcnow().isoformat()
+    if done := _migrated_request(proposal):
+        proposal.status, proposal.decided_by, proposal.decided, proposal.request_id = (
+            ProposalStatus.MIGRATED,
+            MIGRATION_ACTOR,
+            now,
+            done,
+        )
+        _archive(path, proposal)
+        return Migrated(proposal.id, request_id=done)
     try:
         req = decisions.create(
             "spec_change",
@@ -139,7 +167,7 @@ def _migrate_one(path: Path, proposal: SpecProposal) -> Migrated:
             },
             actor=Actor.agent(proposal.proposed_by or "mcp"),
             project=proposal.project,
-            server_context={"migrated_from": proposal.id},
+            server_context={MIGRATED_FROM: proposal.id},
         )
     except DecisionError as e:
         if e.status == 501:  # the JSON run store holds no requests: leave the proposal for a later start

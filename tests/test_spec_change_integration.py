@@ -493,6 +493,25 @@ def test_old_proposals_become_requests_once(project):
     assert [r.id for r in page.items] == [req.id]
 
 
+def test_a_crash_between_creating_and_archiving_makes_no_second_request(project, monkeypatch):
+    """The request was created, then the process died before the proposal file was archived: the next start finds
+    the request by `context.migrated_from` and only archives the file."""
+    path = _old_proposal("20260101T000000Z-dddddddddddd", specs.spec_hash(project), {"loops": LINT})
+    archive = spec_proposals._archive
+    monkeypatch.setattr(spec_proposals, "_archive", lambda *a: (_ for _ in ()).throw(OSError("crash")))
+    with pytest.raises(OSError):
+        spec_proposals.migrate_pending()
+    assert path.exists()
+    first = service.list_requests(store.Query(kind="spec_change")).items
+    monkeypatch.setattr(spec_proposals, "_archive", archive)  # the next start
+
+    done = spec_proposals.migrate_pending()
+
+    assert [r.id for r in service.list_requests(store.Query(kind="spec_change")).items] == [r.id for r in first]
+    assert [(m.proposal_id, m.request_id) for m in done] == [("20260101T000000Z-dddddddddddd", first[0].id)]
+    assert not path.exists()
+
+
 # ---------------------------------------------------------------- helpers: a stub LLM, HTTP
 
 
