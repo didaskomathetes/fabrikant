@@ -791,7 +791,8 @@ function humanInputActionsHtml(d) {
   return `<div class="drrespond hirespond">
       ${choices ? `<div class="propactions hichoices"><span class="appr-k">${esc(t("inbox.choices"))}</span>${choices}</div>` : ""}
       <label for="dr-answer">${esc(t("inbox.answerLabel"))}</label>
-      <textarea id="dr-answer" rows="3" placeholder="${esc(t("inbox.answerPlaceholder"))}"></textarea>
+      ${d.review?.posted ? `<p class="hipublic">${esc(t("inbox.answerPublic"))}</p>` : ""}
+      <textarea id="dr-answer" rows="3" placeholder="${esc(t(d.review?.posted ? "inbox.answerPlaceholderPosted" : "inbox.answerPlaceholder"))}"></textarea>
       <label for="dr-note">${esc(t("inbox.answerNoteLabel"))}</label>
       <textarea id="dr-note" rows="2" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
       <div class="propactions">

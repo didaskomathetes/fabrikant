@@ -76,7 +76,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `mcp` | `--allow-spec-write` | Offer propose_spec_change and list_spec_proposals (opt-in; a human applies via `fabrikant proposals apply`) |
 | `proposals` | `--yes` | Apply without showing the patch first |
 | `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
-| `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text) |
+| `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text); an escalation's answer is quoted as a comment on its PR or issue (public on a public repository), the --note stays internal |
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |

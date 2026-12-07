@@ -664,6 +664,7 @@ a { color: var(--run); }
 .hiquestion .hiq { font-size: 1.05em; }
 .hirespond .hichoices { flex-wrap: wrap; align-items: center; gap: 6px; }
 .hirespond textarea { width: 100%; box-sizing: border-box; }
+.hirespond .hipublic { color: var(--warn); font-size: 0.85em; margin: 2px 0 4px; }
 .drmessage { color: var(--text); }
 .drrespond { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; max-width: 760px; }
 .drrespond textarea { font-family: var(--mono); font-size: 12px; background: var(--panel2); color: var(--text); border: 1px solid var(--line); padding: 6px; }

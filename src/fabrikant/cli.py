@@ -25,6 +25,7 @@ from . import (
 )
 from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
 from .decisions import api as decision_api
+from .decisions import human_input
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import waiting_on
@@ -624,6 +625,8 @@ def cmd_requests(args):
         req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_wake_sync)
         status = decision_service.status_label(req)
         print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
+        if args.action == "answer" and human_input.is_escalation(req):
+            print(t("cli.request_answer_posted"))
     except (DecisionError, ValueError) as e:
         print(t("cli.error", error=e))
         sys.exit(1)
