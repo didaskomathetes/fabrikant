@@ -15,10 +15,16 @@ exchange needs a git worktree, so every call gets its own empty throwaway reposi
 nothing in it reaches a run worktree. The container sees neither the host's CLI login nor host files:
 auth has to come from the environment, and the system prompt travels inside that repository.
 
-opencode has no "no tools" switch: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
-opencode's coding prompt and whose permissions deny every action (a tool call ends the run as failed, it is
-never executed). On the host every call gets a fresh empty workdir and an empty opencode config directory, so
-neither a project nor the user's global opencode config (AGENTS.md, plugins, MCP servers) is loaded.
+opencode has no "no tools" flag: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
+opencode's coding prompt and whose permissions deny every action on every resource. With that rule last,
+opencode offers the model no tools at all (a tool whose last matching rule is a `*` deny is dropped from the
+request), and Code Mode and subagents are off with them. Should a model still emit a tool call, opencode blocks
+it before execution and returns the denial to the model as the tool's output; the run goes on and ends with
+exit 0. opencode still adds its own system parts: today's date, an `<env>` block (working directory, workspace
+root, platform, opencode's temp directory), a short model-identity block and a one-line worktree hint. The
+session (prompt and answer) is stored in opencode's database in its data directory. On the host every call gets
+a fresh empty workdir and an empty opencode config directory, so neither a project nor the user's global
+opencode config (AGENTS.md, plugins, MCP servers) is loaded.
 """
 
 from __future__ import annotations
@@ -37,7 +43,12 @@ from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import CopilotBackend
-from .backends.opencode_cli import CONFIG_CONTENT_VAR, ISOLATION_ENV, OpenCodeCliBackend
+from .backends.opencode_cli import (
+    CONFIG_CONTENT_VAR,
+    ISOLATION_ENV,
+    OpenCodeCliBackend,
+    opencode_model_ref,
+)
 from .failures import StepFailure, classify_agent_output, from_result
 from .i18n import t
 from .runmodel import FailureKind
@@ -85,18 +96,15 @@ class _CopilotChat(CopilotBackend):
 
 
 OPENCODE = "opencode"
-# opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
-OPENCODE_BUILTIN_PROVIDER = "opencode"
 OPENCODE_CHAT_AGENT = "fabrikant-chat"
+# opencode's built-in agent that names each new session with a second model request (session/title.ts).
+OPENCODE_TITLE_AGENT = "title"
 OPENCODE_CONFIG_DIR_VAR = "OPENCODE_CONFIG_DIR"
 # opencode 2.x permission rules (last match wins): deny every action on every resource.
 OPENCODE_DENY_ALL = ({"action": "*", "resource": "*", "effect": "deny"},)
-
-
-def opencode_model_ref(model: str) -> str:
-    """Model of an opencode provider → `provider/model`; a bare name is a model of the built-in provider."""
-    model = model.strip()
-    return model if "/" in model else f"{OPENCODE_BUILTIN_PROVIDER}/{model}"
+# An empty or blank system prompt would make opencode fall back to its coding prompt (an agent `system` of "" counts
+# as unset, and `{file:…}` substitutes the trimmed content), so a call without one gets this.
+OPENCODE_DEFAULT_SYSTEM = "You are a helpful assistant. Answer in plain text."
 
 
 def opencode_chat_config(model_ref: str, system_ref: str) -> str:
@@ -104,7 +112,12 @@ def opencode_chat_config(model_ref: str, system_ref: str) -> str:
 
     The system prompt is not inlined: opencode substitutes ``{file:…}`` with the file's content (escaped,
     relative paths against the cwd) and does not substitute again inside it, so a ``{env:…}``/``{file:…}``
-    in the prompt stays text and the prompt has no size limit of an environment variable."""
+    in the prompt stays text and the prompt has no size limit of an environment variable. The substitution
+    runs on the raw text before JSON parsing, so the path is written unescaped (``ensure_ascii=False``): a
+    ``\\u00fc`` escape would name a file that does not exist, and opencode substitutes a missing file with "".
+
+    The title agent is disabled (one model request per call, not a second one for the session title), and
+    sharing is off."""
     return json.dumps(
         {
             "model": model_ref,
@@ -114,12 +127,15 @@ def opencode_chat_config(model_ref: str, system_ref: str) -> str:
                     "mode": "primary",
                     "system": f"{{file:{system_ref}}}",
                     "permissions": list(OPENCODE_DENY_ALL),
-                }
+                },
+                OPENCODE_TITLE_AGENT: {"disabled": True},
             },
             "permissions": list(OPENCODE_DENY_ALL),
             "snapshots": False,
+            "share": "disabled",
             "update": "disable",
-        }
+        },
+        ensure_ascii=False,
     )
 
 
@@ -190,7 +206,10 @@ class _OpenCodeDirs(NamedTuple):
 def _opencode_dirs(system: str, sandboxed: bool) -> Iterator[_OpenCodeDirs]:
     """Directories of one opencode call. Sandbox: the throwaway repository as for the other CLIs. Host: a fresh
     temporary directory per call with an empty workdir, an empty config directory and the system prompt beside
-    them (outside the workdir); all removed afterwards."""
+    them (outside the workdir); all removed afterwards. A blank system prompt becomes
+    :data:`OPENCODE_DEFAULT_SYSTEM`."""
+    if not system.strip():
+        system = OPENCODE_DEFAULT_SYSTEM
     if sandboxed:
         with _workdir(True) as workdir, _system_file(system, workdir, True) as system_ref:
             yield _OpenCodeDirs(workdir, system_ref, None)

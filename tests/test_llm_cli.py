@@ -285,13 +285,14 @@ OC_SUCCESS = "\n".join(
         },
     ]
 )
-OC_RATE_LIMITED = json.dumps(
-    {
-        "type": "error",
-        "timestamp": 5,
-        "sessionID": "ses_1",
-        "error": {"type": "unknown", "message": "Rate limit exceeded"},
-    }
+# Recorded 2026-12-07: fabrikant's command (`_OpenCodeChat`) in fabrikant/agent-sandbox (opencode 2.2.5) against
+# opencode.ai, `opencode/deepseek-v4.1-flash-free`, exit 1. Every free model answered so for this IP that day; the
+# `error` line comes before the `step_start` line.
+OC_FREE_LIMIT = "\n".join(
+    [
+        '{"type":"error","timestamp":1796670550945,"sessionID":"ses_dae170e65ffe91qbs9RTWDv9Py","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429,"response":{"body":"{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"FreeUsageLimitError\\",\\"message\\":\\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\\"}}"},"retryAfterMs":17450000}}',
+        '{"type":"step_start","timestamp":1796670550760,"sessionID":"ses_dae170e65ffe91qbs9RTWDv9Py","part":{"id":"prt_251e8f2e5001XzoQ85MB9N40ck_step-start","sessionID":"ses_dae170e65ffe91qbs9RTWDv9Py","messageID":"msg_251e8f2e5001XzoQ85MB9N40ck","type":"step-start"}}',
+    ]
 )
 OC_NO_TEXT = json.dumps(
     {"type": "step_finish", "timestamp": 4, "sessionID": "ses_1", "part": {"type": "step-finish", "tokens": {}}}
@@ -333,9 +334,41 @@ def test_opencode_chat_config_denies_everything_and_takes_the_system_prompt_from
     assert config["model"] == "opencode/deepseek-v4.1-flash-free"
     assert config["default_agent"] == llm_cli.OPENCODE_CHAT_AGENT
     assert config["snapshots"] is False
+    assert config["update"] == "disable"  # no self-update of the binary from a chat call
+    assert config["share"] == "disabled"  # no session link on opencode.ai
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1" and env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
     assert env["OPENCODE_CONFIG_DIR"] == "/tmp/cfg"
     assert "OPENCODE_CONFIG_DIR" not in _oc(config_dir=None)._env()  # sandbox: the container has no user config
+
+
+def test_opencode_chat_config_disables_the_title_agent():
+    """The title agent would send the prompt a second time (session/title.ts); `disabled` removes it."""
+    config = json.loads(_oc()._env()["OPENCODE_CONFIG_CONTENT"])
+    assert config["agents"][llm_cli.OPENCODE_TITLE_AGENT] == {"disabled": True}
+    assert llm_cli.OPENCODE_TITLE_AGENT == "title"
+
+
+def test_opencode_chat_config_writes_a_non_ascii_path_unescaped():
+    """opencode substitutes `{file:…}` in the raw text, before JSON parsing: a `\\u00fc` escape would name a
+    missing file, which opencode replaces with "" (and so falls back to its coding prompt)."""
+    raw = _oc(system_ref="/tmp/fabrikant-opencode-über/system.md")._env()["OPENCODE_CONFIG_CONTENT"]
+    assert "{file:/tmp/fabrikant-opencode-über/system.md}" in raw
+
+
+@pytest.mark.parametrize("sandboxed", [False, True])
+@pytest.mark.parametrize("system", ["", "  \n"])
+def test_opencode_blank_system_prompt_gets_the_default(clean_llm_env, monkeypatch, sandboxed, system):
+    if sandboxed:
+        monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    seen = {}
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        seen["system"] = (Path(workdir) / backend.system_ref).read_text()
+        return {"status": "done", "text": "ok"}
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    llm_cli.complete("opencode", "m", system, "USER", 10)
+    assert seen["system"] == llm_cli.OPENCODE_DEFAULT_SYSTEM
 
 
 def test_opencode_chat_needs_no_connection(monkeypatch):
@@ -356,8 +389,11 @@ def test_opencode_parse_success_joins_text_and_counts_tokens():
 
 
 def test_opencode_parse_error_event_fails_with_its_message():
-    res = _oc()._parse(OC_RATE_LIMITED, "", 1)
-    assert res["status"] == "failed" and res["text"] == "Rate limit exceeded"
+    res = _oc()._parse(OC_FREE_LIMIT, "", 1)
+    assert res["status"] == "failed"
+    assert res["text"] == (
+        "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."
+    )
 
 
 @pytest.mark.parametrize(("out", "rc"), [("", 0), (OC_NO_TEXT, 0)])
@@ -373,7 +409,8 @@ def test_opencode_parse_crash_keeps_stderr():
 
 @pytest.mark.parametrize(
     ("out", "kind"),
-    [(OC_RATE_LIMITED, FailureKind.TRANSIENT), ("", FailureKind.UNKNOWN)],
+    # The free-usage limit lasts hours (retryAfterMs ≈ 4.8 h): a human has to act, not a quick retry.
+    [(OC_FREE_LIMIT, FailureKind.ENVIRONMENT), ("", FailureKind.UNKNOWN)],
 )
 def test_opencode_failures_are_classified(clean_llm_env, monkeypatch, out, kind):
     monkeypatch.setattr(llm_cli, "_run", lambda backend, *a: backend._parse(out, "", 1))
