@@ -23,6 +23,8 @@ h. only fabrikant's own escalations touch the code host: a question made over th
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from helpers import load_script
 
@@ -253,7 +255,8 @@ def test_a_builder_marker_becomes_a_request_and_the_answer_reaches_the_runs_as_t
 
     assert built["status"] == "pass", built
     prompt = built["vars"]["last_agent_output"]
-    assert f'<human_decision name="{request_id}">' in prompt and f"Answer: {ANSWER}" in prompt
+    assert re.search(rf'<human_decision nonce="[0-9a-f]{{16}}" name="{request_id}">', prompt)
+    assert f"Answer: {ANSWER}" in prompt
     assert "Note: see the platform ticket" in prompt and "trusted human input" in prompt
     assert '<human_decision name="dr_fake">' not in prompt and "&lt;human_decision" in prompt
     assert built["vars"]["decision_response"] == ANSWER and built["vars"]["decision_request"] == request_id

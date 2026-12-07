@@ -11,6 +11,7 @@ import hashlib
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -27,7 +28,7 @@ from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions.model import DecisionError, DecisionsUnsupported
-from .decisions.runlink import DECISION_CTX, DECISION_VAR_PREFIX, HUMAN_ANSWER_CTX, run_vars
+from .decisions.runlink import DECISION_CTX, DECISION_VAR_PREFIX, HUMAN_ANSWER_CTX, HumanAnswer, run_vars
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
@@ -792,7 +793,7 @@ def _grant_human_answer(rn: _Run) -> None:
     A run is on an item when its trigger names it (``pr_number``, ``issue_number``); the item's repository is its
     trigger's (the loop's ``on_pr``/``on_issue`` ``repo``, else the project's ``github``). If the item's newest
     ``human_input`` request was answered, the run gets it as a trusted value: the request object under
-    ``HUMAN_ANSWER_CTX`` (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
+    ``HUMAN_ANSWER_CTX`` with a fresh nonce (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
     variables (stage-1 aliases; a decision the run waits on later replaces them). Read from the store on every start
     and resume; best effort — without the SQL store, or if the lookup fails, the run goes on without it. Every
     ``decision_*`` variable is cleared first: on a resume the record's values may be stale (the answer was replaced
@@ -815,7 +816,7 @@ def _grant_human_answer(rn: _Run) -> None:
             rn.emit(_t("engine.human_answer_unreadable", error=e))
             return
         if req is not None:
-            rn.ctx[HUMAN_ANSWER_CTX] = req
+            rn.ctx[HUMAN_ANSWER_CTX] = HumanAnswer(req, secrets.token_hex(8))
             rn.ctx.update(run_vars(req))
             rn.emit(_t("engine.human_answer_received", id=req.id, by=req.decided_by or "-"))
             return

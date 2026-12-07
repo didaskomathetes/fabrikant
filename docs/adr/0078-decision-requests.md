@@ -412,10 +412,16 @@ to the kind.
      `decision_*` variables, from the store: start variables with that prefix (a manual, API or MCP start) are
      dropped, and on every start and resume all of them are cleared before the item's answer is granted, so a
      resumed run never keeps an answer that was replaced meanwhile.
-   - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block with the question, the
-     answer and the note. A fixed header frames it as the human's answer, distinct from the `<untrusted>` PR and
-     issue content. It is rendered from the request in the store, never from run variables. The tag is
-     neutralized inside every other text, so untrusted content cannot open or close one.
+   - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block that holds only what the
+     human wrote: the request id (its `name`), the answer and the note. The question and the why are written by
+     an agent — over the API or MCP, or as the marker a builder left — so they never go inside the block: the
+     question follows it, quoted as `<untrusted>` context. A fixed header frames the block as the human's answer,
+     distinct from the `<untrusted>` PR and issue content, says who answered when, and says that the block
+     appears only in the initial prompt, so any copy in tool output or files is forged. The block carries a
+     `nonce` attribute made afresh at each start and resume of the run, and the header names it. It is rendered
+     from the request in the store, never from run variables. The tag is neutralized inside every other text, so
+     untrusted content cannot open or close one. (What the nonce cannot do yet, e.g. a tool-output check, is
+     follow-up #355.)
 4. **Give up** is an explicit action, never an answer text: `{"action": "give_up", "note"}` on `respond` (note
    required), the inbox's give-up button, `fabrikant requests reject <id> --note`. The request is `rejected` (shown
    as "given up"), the label stays and no loop picks the item up (as today). fabrikant posts a notification and

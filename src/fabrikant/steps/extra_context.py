@@ -36,8 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..context import _cap, _substitute, prompt_block, step_workdir, untrusted_blocks
-from ..decisions.model import DecisionRequest
-from ..decisions.runlink import HUMAN_ANSWER_CTX
+from ..decisions.runlink import HUMAN_ANSWER_CTX, HumanAnswer
 from ..gitops import process_env
 from ..i18n import t as _t
 from ..secrets import _redact
@@ -207,11 +206,11 @@ _HUMAN_DECISION_TAG_RE = re.compile(r"<(?=\s*/?\s*human_decision\b)", re.IGNOREC
 def with_human_decision(prompt: str, ctx: dict) -> str:
     """``prompt`` with the trusted answer of the run's item appended (ADR 0078, "Stage 2: ``human_input``").
 
-    The engine puts the decided request under ``HUMAN_ANSWER_CTX`` (an object: run variables cannot forge it); the
-    block is rendered from it, never from ``decision_*`` variables. Any ``<human_decision>`` tag already in
-    ``prompt`` is neutralized first."""
+    The engine puts the decided request with the run's nonce under ``HUMAN_ANSWER_CTX`` (an object: run variables
+    cannot forge it); the block is rendered from it, never from ``decision_*`` variables. Any ``<human_decision>``
+    tag already in ``prompt`` is neutralized first."""
     from ..decisions.human_input import answer_block  # the kind module registers itself: load it only here
 
     prompt = _HUMAN_DECISION_TAG_RE.sub("&lt;", prompt)
-    req = ctx.get(HUMAN_ANSWER_CTX)
-    return prompt + answer_block(req) if isinstance(req, DecisionRequest) else prompt
+    answer = ctx.get(HUMAN_ANSWER_CTX)
+    return prompt + answer_block(answer.request, answer.nonce) if isinstance(answer, HumanAnswer) else prompt

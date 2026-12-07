@@ -10,6 +10,7 @@ and agent prompts can read the decision as data — e.g. ``{decision_note}`` in 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from ..approval import ApprovalRequest
 from ..runmodel import RunStatus
@@ -20,12 +21,22 @@ REQUEST_ROUTE = "#/requests/"
 #: ctx key of the decided request handed to the resumed step (only ever a DecisionRequest).
 DECISION_CTX = "_decision_request"
 #: ctx key of the answered ``human_input`` request of the run's item (ADR 0078, "Stage 2: ``human_input``"): set by
-#: the engine at run start and resume, from the store; only ever a DecisionRequest, never persisted.
+#: the engine at run start and resume, from the store; only ever a :class:`HumanAnswer`, never persisted.
 HUMAN_ANSWER_CTX = "_human_answer"
 #: Run variables a resumed run gets: the request id, its status, the response, the human's note, the effect result.
 DECISION_VARS = ("decision_request", "decision_status", "decision_response", "decision_note", "decision_result")
 #: Prefix of the decision run variables: only the engine sets them (start variables with it are dropped).
 DECISION_VAR_PREFIX = "decision_"
+
+
+@dataclass(frozen=True)
+class HumanAnswer:
+    """The item's answered request as the engine hands it to a run, with the run's ``nonce``: a random value made at
+    each start and resume and put on the prompt's ``<human_decision>`` block, so that a copy of a block from another
+    run (in a file, in tool output) does not carry it. An object: run variables cannot forge it."""
+
+    request: DecisionRequest
+    nonce: str
 
 
 def run_vars(req: DecisionRequest) -> dict[str, str]:

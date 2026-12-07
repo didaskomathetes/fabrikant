@@ -27,7 +27,9 @@ All notable changes to fabrikant are documented here. The format follows
     `decision_note`, removes the label and grants a fresh round budget; later runs on the item (`pr_number`,
     `issue_number`, in the trigger's repository: an item is repository, type and number) get the latest answer as the same variables (set by the engine only: `decision_*` start
     variables are dropped and a resume clears stale ones) and, in agent and LLM prompts, as a framed
-    `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text).
+    `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text). The block
+    holds only what the human wrote — the request id, the answer and the note — and carries a per-run `nonce`; its
+    header says it appears only in the initial prompt. The agent-written question follows it as untrusted context.
   - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
     the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
     escalation run notice it, re-read the request first and never set the label again. A closed item makes its

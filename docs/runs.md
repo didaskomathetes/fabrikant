@@ -109,9 +109,12 @@ the state; the `needs human` label and a comment on the item are its notificatio
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and
-  a resumed run gets them afresh from the store), and in agent and LLM prompts a `<human_decision>` block under a fixed header that
-  frames it as the human's answer, apart from the `<untrusted>` PR and issue text. The block is rendered from the
-  request in the store; the tag is neutralized everywhere else in the prompt. A newer open, given-up, withdrawn or
+  a resumed run gets them afresh from the store), and in agent and LLM prompts a `<human_decision>` block under a
+  fixed header that frames it as the human's answer, apart from the `<untrusted>` PR and issue text. The block
+  holds only what the human wrote (the request id, the answer, the note) and a per-run `nonce`; the header says it
+  appears only in the initial prompt, so a copy in tool output or files is forged. The question, written by an
+  agent, follows the block as `<untrusted>` context. The block is rendered from the request in the store; the tag
+  is neutralized everywhere else in the prompt. A newer open, given-up, withdrawn or
   stale request about the item means no answer is handed on. A run that works on several items at once (no item
   variable) gets none.
 - **The label:** fabrikant removes it after an answer and never sets it again. If a human removes it without

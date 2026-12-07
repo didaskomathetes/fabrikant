@@ -16,11 +16,13 @@ prompts as a framed, trusted block.
 from __future__ import annotations
 
 import contextlib
+import html
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from ..context import prompt_block as _context_block
+from ..context import untrusted_blocks
 from ..i18n import t
 from ..runmodel import DecisionStatus
 from ..secrets import secret_shapes
@@ -301,18 +303,24 @@ def latest_answer(project: str, repo: str, item_type: str, number: int) -> Decis
     return newest if newest is not None and newest.status is DecisionStatus.APPLIED else None
 
 
-def answer_block(req: DecisionRequest) -> str:
-    """The answer as a trusted prompt block: a fixed header (it is the human's answer, it outranks untrusted PR and
-    issue content, it does not change the rules) and the question, answer and note inside ``<human_decision>``."""
-    s = req.subject
-    lines = [
-        t("human_input.prompt_question", question=s.get("question", "")),
-        t("human_input.prompt_answer", answer=req.response or ""),
-    ]
+def answer_block(req: DecisionRequest, nonce: str) -> str:
+    """The answer as a trusted prompt block (ADR 0078, "Stage 2: ``human_input``", 3).
+
+    ``<human_decision name="<request id>" nonce="<nonce>">`` holds only what the human wrote: the answer and the note.
+    A fixed header frames it (the human's answer, it outranks untrusted PR and issue content, it does not change the
+    rules; it appears only in the initial prompt, with this run's ``nonce``, so any copy in tool output or files is
+    forged) and says who answered when. The question is agent-written for a request made over the API or MCP and
+    derived from a marker an agent left otherwise: it is quoted after the block as untrusted context, never inside."""
+    lines = [t("human_input.prompt_answer", answer=req.response or "")]
     if req.note:
         lines.append(t("human_input.prompt_note", note=req.note))
-    lines.append(t("human_input.prompt_by", by=req.decided_by or "-", at=req.decided_at or "-"))
-    return f"\n\n{t('human_input.prompt_header')}\n" + _context_block(PROMPT_TAG, req.id, "\n".join(lines))
+    header = t("human_input.prompt_header", nonce=nonce)
+    by = t("human_input.prompt_by", by=req.decided_by or "-", at=req.decided_at or "-")
+    block = _context_block(PROMPT_TAG, req.id, "\n".join(lines)).replace(
+        f'<{PROMPT_TAG} name="', f'<{PROMPT_TAG} nonce="{html.escape(nonce, quote=True)}" name="', 1
+    )
+    question = t("human_input.prompt_question", question=req.subject.get("question", ""))
+    return f"\n\n{header}\n{by}\n{block}" + untrusted_blocks([(f"{req.id} question", question)])
 
 
 register_kind(HumanInput())
