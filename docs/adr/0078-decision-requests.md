@@ -510,55 +510,77 @@ stage 3 (the one write tool); until then the copilot only reads.
    - **Principal.** Every call acts as the chat agent `chat:<user>` (`Actor.agent`): it may read and — with
      stage 3 — create requests, never respond (decision 5).
 
-2. **CLI providers (`claude`, `copilot`, and later CLIs) reach the tools as an MCP server over HTTP.** The
-   fabrikant server serves the registry at `POST /api/chat/mcp` with the official MCP SDK (ADR 0064's
-   transport decision): its streamable-HTTP app in stateless JSON mode, called from the HTTP server through a
-   small ASGI bridge, so handshake, versions and errors stay the SDK's.
-   - **A token per chat request.** When a chat request goes to a CLI provider, the server mints a token: 256 random
-     bits, kept only as a hash in the server's memory, bound to the principal of 1 and to the tool set, valid for
-     the chat's timeout plus a margin, revoked when the request ends or is cancelled, and capped at a number of
-     tool calls. It authenticates only this path: every other route ignores it, and this path accepts nothing else
-     (no session, no `FABRIKANT_TOKEN`). The path takes no session cookie and checks no CSRF token, because it is
-     not a browser endpoint; requests through the tunnel host are refused.
-   - **Into the sandbox only in memory.** The token reaches the container through the existing credential path
-     (an environment variable of the `docker` client process, passed as `-e NAME` without a value, ADR 0054). In
-     the container a shell built-in writes the CLI's MCP configuration (URL and `Authorization` header) into the
-     container's `HOME`, a tmpfs; the token is never in an argument vector, the exchange repository or a host
-     file.
-   - **Address.** `FABRIKANT_CHAT_MCP_URL` is the server's base URL as the sandbox reaches it (e.g.
-     `http://host.docker.internal:8765`); without it a CLI provider is refused for chat (4).
-   - **Egress of its own.** A chat container does not use the agents' network. It runs on an internal network of
-     its own (`fabrikant-chat-sandbox`) whose only way out is a second allowlist proxy
-     (`fabrikant-chat-egress-proxy`, started by `fabrikant egress start` beside the agents' proxy). Its allowlist
-     is the API hosts of the chat CLIs (`api.anthropic.com`; the Copilot API hosts) and the host of
-     `FABRIKANT_CHAT_MCP_URL`, plus `FABRIKANT_CHAT_EGRESS_ALLOWLIST`; nothing from the agents' allowlist. This is
-     implemented for the Docker runtime. The Kubernetes runtime has no per-execution egress profile yet, so it
-     refuses chat executions (follow-up), and chat on Kubernetes uses HTTP providers.
+2. **Tools only for logged-in users (ADR 0064 "Profiles").** An MCP endpoint over HTTP is a hosted profile, which
+   ADR 0064 says must refuse to run without authentication, name the user in the audit and apply the ADR 0030
+   roles. So: with `FABRIKANT_AUTH=none`, with the API token (`FABRIKANT_TOKEN`) and from `fabrikant chat` the copilot
+   has no tools at all — no function calling, no MCP endpoint, no write tool; it answers from the summary of 6 and
+   says that tools need a login. The server refuses to start when `FABRIKANT_CHAT_MCP_URL` or
+   `FABRIKANT_CHAT_MCP_LISTEN` is set while authentication is off, and the listener answers 404 if it is turned off
+   later. A tool scope exists only for a session user; it carries the user's name and role, and every call acts as
+   `chat:<user>` (also the `source` of what it creates) and is logged with the user.
+   - **RBAC in the registry.** Each tool names the least role (ADR 0030) that may call it: read tools `viewer`, the
+     write tool of stage 3 `operator`. The registry checks it on every call — function calling and MCP alike — and
+     lists only what the role may call. (The chat endpoint itself already needs `operator`.)
 
-3. **HTTP (OpenAI-compatible) providers get the same tools as function calling.** The server sends the
+3. **CLI providers (`claude`, `copilot`, and later CLIs) reach the tools as an MCP server over HTTP,** with the
+   official MCP SDK (ADR 0064's transport decision): its streamable-HTTP app in stateless JSON mode, called through a
+   small ASGI bridge, so handshake, versions and errors stay the SDK's.
+   - **A listener of its own.** The endpoint is not part of the HTTP API: it is served on a separate listener
+     (`FABRIKANT_CHAT_MCP_LISTEN=host:port`) meant only for the chat containers' network, which serves only
+     `POST /api/chat/mcp` and accepts only chat tokens. The main server never has to bind beyond loopback for it.
+     Docker: bind it to the address the chat proxy reaches (e.g. the `docker0` gateway) and set
+     `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:<port>`. Kubernetes: the server chart's `chatMcp` opens a
+     port, a Service and a NetworkPolicy that admits the port only from the step namespace's chat proxy.
+   - **A token per chat request, bound to the user.** Minted only for a session user's chat request: 256 random bits,
+     kept only as a hash in the server's memory, bound to the scope of 2 (user, role, tools), valid for the chat's
+     timeout plus a margin, revoked when the request ends or is cancelled, capped at 64 tool calls. It authenticates
+     only this listener; the listener accepts nothing else.
+   - **Into the sandbox only in memory.** Docker: an environment variable of the `docker` client process, passed as
+     `-e NAME` without a value (ADR 0054). Kubernetes: the memory-only environment file of ADR 0075 (only the key is
+     in the client's argv, never in the pod spec, a Secret or the API). In the container a shell built-in writes the
+     CLI's MCP configuration into the container's `HOME` (memory), mode 0600, and unsets the variable; the token is
+     never in an argument vector, the exchange repository or a host file. The CLIs get no other tool: `claude` with
+     no built-in tools, `--strict-mcp-config` and only `mcp__fabrikant` allowed; `copilot` without built-in MCPs and
+     with `shell`, `write`, `read`, `url` and `memory` denied.
+   - **Egress of its own.** A chat execution never uses the agents' network or proxy. Docker: an internal network
+     of its own (`fabrikant-chat-sandbox`) behind a second proxy (`fabrikant-chat-egress-proxy`, started by
+     `fabrikant egress start`). Kubernetes: chat pods carry the component `chat-sandbox`; the step chart's `chat`
+     values add a chat proxy (its own Deployment and Service) and NetworkPolicies: chat pods reach only the chat
+     proxy, the chat proxy accepts only chat pods and reaches DNS, the public internet on 80/443 and the server's
+     chat listener port. Step pods cannot reach the chat proxy or the listener (their proxy has no route to private
+     ranges and no allowlist entry for it). One proxy per profile rather than one proxy with per-client allowlists:
+     tinyproxy has one filter per instance, and two policies are easier to read and to test than one with client
+     rules. The chat allowlist is the chat CLIs' API hosts, the listener's host and
+     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`. A chat pod's isolation gate also proves the step proxy unreachable and the
+     listener reachable through the chat proxy (it answers 401 without a token); `helm test` runs the same checks.
+   - **One user cannot churn the runtime:** at most two chat CLI executions per user at a time.
+
+4. **HTTP (OpenAI-compatible) providers get the same tools as function calling.** The server sends the
    registry's tools (name, description, the JSON schema the SDK derives) with each completion and executes the
    calls the model returns in-process, as the same principal, with the same masking and limits. The model only
    ever returns text or tool calls; nothing runs on its behalf except these tools. HTTP providers therefore need
-   no sandbox. A provider without function calling answers from the summary of 5.
+   no sandbox. A provider without function calling answers from the summary of 6.
    - **Loop limits.** At most 8 rounds of tool calls and 8 calls per round; the whole chat request stays within the
      chat timeout (180 s), and the cancel button (`POST /api/chat/cancel`) is checked before every completion and
      every tool call. When the rounds are used up, one last completion without tools asks for the answer. The CLI
      providers run their own tool loop; the server bounds it with the same timeout and cancel (the container is
      killed) and with the token's call cap.
 
-4. **Chat with a CLI provider always runs in the sandbox.** Without a configured sandbox (`FABRIKANT_SANDBOX`,
-   the Docker runtime, `FABRIKANT_CHAT_MCP_URL`) the chat refuses a CLI provider with a message naming what is
-   missing, instead of running it on the host. `llm` steps are not part of this: they keep their behaviour.
+5. **Chat with a CLI provider always runs in the sandbox,** with or without tools: without `FABRIKANT_SANDBOX` and
+   a runtime with a chat profile (Docker, or Kubernetes with the chat proxy) the chat refuses a CLI provider with a
+   message naming what is missing, instead of running it on the host; with tools it also needs the listener and
+   its URL. `llm` steps are not part of this: they keep their behaviour.
 
-5. **The prompt gets a summary, not the data.** The injected context shrinks to a short summary — the projects,
+6. **The prompt gets a summary, not the data.** The injected context shrinks to a short summary — the projects,
    their loops and the latest status of each loop, the number of open decision requests — and the copilot reads
    specs, runs, logs and requests through the tools. Specs no longer reach the prompt unmasked.
 
-6. **Prompt injection.** Specs, run logs and requests contain text that others wrote (issue text in logs, agent
+7. **Prompt injection.** Specs, run logs and requests contain text that others wrote (issue text in logs, agent
    output, PR titles). A model that follows such text can at worst read more fabrikant data through these tools —
    masked, size-limited, the same data the user could read in the UI — and, with stage 3, create a `spec_change`
    request that a human reviews in the inbox. It cannot start, stop or decide anything, cannot read secrets or
-   connections, and a sandboxed CLI cannot reach any host except its LLM API and this endpoint. What the model
+   connections, and a sandboxed CLI cannot reach any host except its LLM API and the listener. The whole design is
+   reviewed in the threat model ("Chat copilot"). What the model
    reads also goes to the LLM provider; that is the provider's trust, unchanged by this section. Until stage 3
    replaces it, the old proposal path stays: a fenced YAML spec in the answer waits for `apply <project>` (admin
    only), and a proposal that contains a masked value is refused, because the tools now show specs masked.
@@ -571,8 +593,8 @@ stage 3 (the one write tool); until then the copilot only reads.
   `access` escalation (§5a) is an `access_grant` request; appending URLs to an open request becomes a new
   request that replaces it.
 - **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5). The chat copilot's tools are
-  served over HTTP at one path, for one principal, with a token per chat request ("Chat copilot"); this is not
-  the hosted profile, which stays open.
+  served over HTTP on a listener of its own, only to logged-in users, with a token per chat request bound to the
+  user and the ADR 0030 roles ("Chat copilot", 2 and 3): the hosted profile, built for this one scope.
 - **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
 
 ## Not decided here

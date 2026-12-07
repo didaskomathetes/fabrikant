@@ -92,7 +92,7 @@ Boundaries that matter, in order of how much they carry:
 | Egress default-deny via allowlist proxy; internal sandbox network | 1 | ADR 0051 | Accepted, implemented |
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
-| Chat copilot: one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, acting as the agent `chat:<user>` that never responds; CLI providers only in the sandbox, on their own network behind their own egress proxy (allowlist: the chat CLIs' API hosts and the MCP endpoint), reaching the tools over `POST /api/chat/mcp` with a token per chat request (memory only, hash in the server, expiry, call budget, this path only); HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot" | Docker runtime only (Kubernetes refuses chat CLIs) |
+| Chat copilot: tools only for logged-in users (no tools with auth `none`, the API token or `fabrikant chat`); one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, RBAC per tool checked in the registry, acting as `chat:<user>` that never responds; CLI providers only in the sandbox, behind a chat egress profile of their own (Docker network + proxy; Kubernetes chat pods + chat proxy + NetworkPolicies, verified by the isolation gate and `helm test`), reaching the tools on a listener of their own (only `POST /api/chat/mcp`) with a token per chat request bound to the user (memory only, hash in the server, expiry, call budget); at most two chat CLI executions per user; HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot", ADR 0064 "Profiles" | Docker and Kubernetes |
 | MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and spec-write proposals (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only via human-applied proposals. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
@@ -109,7 +109,8 @@ Ordered by how much damage they allow.
      identity per client, RBAC reusing the ADR 0030 roles (`viewer` read tools,
      `operator` start/approve/reject, `admin` the rest), the real identity in the audit
      actor instead of the constant `mcp`, and a refusal to start without auth.
-   - *Today:* only the local profile exists; the hosted profile is not built. Approve/reject
+   - *Today:* only the local profile exists for general MCP clients; the chat copilot's tools are a narrow hosted
+     profile (authentication required, a token per chat request bound to the user, roles). Approve/reject
      are opt-in (`--allow-approvals`), and spec changes go through proposals a human applies.
 2. **The chat copilot reads text that others wrote.** Specs, run logs and decision requests carry issue text,
    agent output and PR titles; a model that follows injected instructions in them can at worst read more
@@ -119,8 +120,9 @@ Ordered by how much damage they allow.
    provider (as before, when the server pasted specs into the prompt — now masked). Residual: masking is
    pattern-based; a secret under an innocuous key in free text can pass. The old proposal path (a yaml block in
    the answer, `apply <project>`, admin only) stays until `spec_change` requests replace it; a proposal with a
-   masked value is refused. The chat MCP endpoint is not the hosted MCP profile of gap 1: one path, one principal,
-   one token per chat request.
+   masked value is refused. The chat MCP endpoint is a narrow hosted MCP profile (gap 1): only with authentication,
+   one path on a listener of its own, a token per chat request bound to the user, ADR 0030 roles. See the review
+   below.
 3. **Auth mode defaults to `none`.** Safe only while bound to loopback and used by one
    person. Any shared deployment must set `local`/`oidc`.
 4. **Fetcher auto-approves URLs that came from search results.** The search engine is
@@ -139,6 +141,52 @@ Ordered by how much damage they allow.
    recorded.
 10. **Versioning is undefined** for specs and golden files; a migrated spec against an
    old golden reads as a spurious regression.
+
+### Chat copilot: architecture and security review (ADR 0078 "Chat copilot", #363)
+
+**Trust boundaries.** (1) Browser → server: `POST /api/chat` needs a session with `operator` and CSRF; only then does
+the request get a tool scope. (2) Server → chat container/pod: the prompt over stdin, the system prompt in the
+throwaway exchange repository (a summary, no spec text), the token in memory (Docker `-e NAME`; Kubernetes the
+memory-only env file). (3) Container → LLM provider through the chat proxy: the provider sees the prompt and every
+tool result (masked), as it saw the unmasked specs before. (4) LLM → MCP → server: the listener takes only a live
+token; the registry checks the role on every call; 64 calls per token.
+
+**The token.** Lifetime ≤ the chat timeout + 30 s, revoked at the end of the request, usable only on the listener,
+only for that user's role. Inside the container it is the CLI's credential, so whoever controls the CLI can replay it
+until it expires; the model cannot read it because the CLIs get no tool besides MCP (`claude`: no built-in tools,
+strict MCP config; `copilot`: shell, write, read, url and memory denied) — taken from the CLIs' documentation, not yet
+checked against pinned real CLIs (#370). On the network it travels in clear text between the chat proxy and the
+listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
+
+**Prompt injection** (issue text in run logs, agent output, spec comments). The worst case: the model reads more
+fabrikant data (masked, the same the user sees in the UI) and answers the user with it, or — with `spec_change`
+(#364) and an `operator` — creates a request that a human must approve in the inbox, where the whole diff is shown.
+It cannot start, stop or decide anything, read secrets or connections, or reach any host but its API and the
+listener. Residual: masking is pattern-based; a reviewer can approve their own chat's request (`self_approval`,
+#343); a human who approves without reading can accept a harmful spec (shell steps).
+
+**Exfiltration paths.** The LLM provider (by design; choose the provider as you would for the data). The chat proxy
+allowlist: only API hosts that accept nothing an attacker can read back, and the listener. MCP responses go only to
+the container. DNS: none on Kubernetes; on Docker the embedded resolver is a defence-in-depth gap (#368). The answer
+itself goes only to the user who asked.
+
+**RBAC.** Read tools `viewer`, `create_spec_change` `operator` (#364); the chat endpoint itself needs `operator`, so
+`viewer` matters for callers of the registry, not the web chat. Roles are global: no per-project scoping (#367).
+
+**Denial of service.** Per token 64 calls; per request 8 rounds, 8 calls per round, the chat timeout; per user two
+chat CLI executions. No global cap on chat sandboxes or concurrent HTTP-provider loops, no rate limit (#366).
+
+**The dedicated listener.** It serves one path, plain HTTP, only chat tokens, and 404 while authentication is off;
+the main server stays on loopback. Docker: bind it to an address only the chat proxy reaches (agents' proxy has no
+allowlist entry for it; agent containers have no route). Kubernetes: a port, a Service and a NetworkPolicy that admit
+only the chat proxy; the step proxy cannot reach private ranges — verified on a Calico kind cluster (#371 automates
+it).
+
+**Interactions.** ADR 0075 stage 3: chat pods are created by the server's client process like step pods; when the
+run orchestrator creates pods, the chat profile and the memory-only token channel go with it. #338 (one push path):
+not touched — the chat writes no refs (`spec_change` of a target repository opens a PR through the code host, #364).
+#341: auth `none` is the local-operator convention, and there the chat has no tools at all; with authentication on,
+`fabrikant chat` (the CLI) gets no tools either, so a host shell user is never a chat principal.
 
 ## 7. Where truth lives
 

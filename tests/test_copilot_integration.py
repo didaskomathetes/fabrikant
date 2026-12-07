@@ -23,7 +23,7 @@ from helpers import not_none, put_run
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from fabrikant import chat, llm, llm_cli, sandbox
+from fabrikant import auth, chat, llm, llm_cli, sandbox
 from fabrikant.copilot import fncall, mcp_http, tools
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.decisions import service as decisions
@@ -100,9 +100,33 @@ def stub_llm(monkeypatch, tmp_path):
     stub.close()
 
 
+PASSWORD = "correct-horse-battery-staple"
+OPERATOR = auth.Principal("oper", auth.OPERATOR)
+
+
+@pytest.fixture(autouse=True)
+def logged_in(monkeypatch):
+    """Authentication on, with one user per role (ADR 0030): the copilot's tools exist only for logged-in users."""
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")
+    monkeypatch.delenv(mcp_http.LISTEN_VAR, raising=False)
+    monkeypatch.delenv("FABRIKANT_CHAT_MCP_URL", raising=False)
+    auth._sessions.clear()
+    for role in auth.ROLES:
+        auth.add_user(role, PASSWORD, role)
+
+
 @pytest.fixture
 def server_url(live_server, clean_token):
     return live_server()
+
+
+@pytest.fixture
+def listener():
+    """The chat MCP endpoint's own listener on a free loopback port → its base URL."""
+    server = not_none(mcp_http.start_listener(("127.0.0.1", 0)))
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
 
 
 def _post(url, body, headers=None):
@@ -117,6 +141,18 @@ def _post(url, body, headers=None):
             return r.status, r.read().decode(), dict(r.headers)
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode(), dict(e.headers)
+
+
+def _session(url: str, user: str) -> dict[str, str]:
+    status, body, headers = _post(url + "/api/login", {"user": user, "password": PASSWORD})
+    assert status == 200, body
+    return {"Cookie": headers["Set-Cookie"].split(";")[0], auth.CSRF_HEADER: json.loads(body)["csrf"]}
+
+
+def _chat(url: str, message: str, user: str = auth.OPERATOR) -> str:
+    status, body, _ = _post(f"{url}/api/chat", {"message": message}, _session(url, user))
+    assert status == 200, body
+    return json.loads(body)["reply"]
 
 
 def _call(name: str, args: dict, call_id: str = "c1") -> dict:
@@ -136,10 +172,8 @@ def test_http_provider_reads_through_tools_and_answers(stub_llm, project, server
         lambda messages: {"content": "description: " + _tool_results(messages)[0]["description"]},
     ]
 
-    status, body, _ = _post(f"{server_url}/api/chat", {"message": "what does p do?"})
+    assert _chat(server_url, "what does p do?") == "description: the demo project"
 
-    assert status == 200
-    assert json.loads(body)["reply"] == "description: the demo project"
     first, second = stub_llm.requests
     assert {t["function"]["name"] for t in first["tools"]} == tools.TOOL_NAMES
     assert SECRET not in json.dumps(first)  # the summary holds no spec text
@@ -155,11 +189,60 @@ def test_tool_errors_go_back_to_the_model(stub_llm, project, server_url):
         lambda messages: {"content": json.dumps(_tool_results(messages))},
     ]
 
-    _, body, _ = _post(f"{server_url}/api/chat", {"message": "start it"})
-
-    errors = json.loads(json.loads(body)["reply"])
+    errors = json.loads(_chat(server_url, "start it"))
     assert "start_run" in errors[0]["error"]
     assert "error" in errors[1]
+
+
+# ---------------------------------------------------------------- no tools without a login (ADR 0064 "Profiles")
+
+
+def test_auth_none_means_no_tools(stub_llm, project, server_url, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    stub_llm.script = [{"content": "from the summary"}]
+
+    status, body, _ = _post(f"{server_url}/api/chat", {"message": "what does p do?"})
+
+    reply = json.loads(body)["reply"]
+    assert status == 200 and reply.startswith("from the summary") and "FABRIKANT_AUTH" in reply
+    assert "tools" not in stub_llm.requests[0]
+    assert "p: build (fail)" in stub_llm.requests[0]["messages"][0]["content"]
+
+
+def test_the_api_token_gets_no_tools(stub_llm, project, server_url, monkeypatch):
+    """A tool scope (and a chat token) exists only for a logged-in session, never for the shared API token."""
+    monkeypatch.setenv("FABRIKANT_TOKEN", "the-api-token")
+    minted = []
+    monkeypatch.setattr(copilot_scope, "mint", lambda scope: minted.append(scope) or "x")
+    stub_llm.script = [{"content": "from the summary"}]
+
+    status, body, _ = _post(f"{server_url}/api/chat", {"message": "hi"}, {"Authorization": "Bearer the-api-token"})
+
+    assert status == 200 and "FABRIKANT_AUTH" in json.loads(body)["reply"]
+    assert "tools" not in stub_llm.requests[0] and minted == []
+
+
+def test_the_cli_chat_gets_no_tools(stub_llm, project):
+    stub_llm.script = [{"content": "from the summary"}]
+    reply = chat._chat("hi", who=auth.Principal("cli:me", auth.ADMIN))  # `fabrikant chat`: no session
+    assert reply.startswith("from the summary") and "tools" not in stub_llm.requests[0]
+
+
+@pytest.mark.parametrize("role", [auth.OPERATOR, auth.ADMIN])
+def test_the_session_users_role_decides_the_tools(stub_llm, project, server_url, role):
+    stub_llm.script = [{"content": "ok"}]
+    assert _chat(server_url, "hi", role) == "ok"
+    offered = {t["function"]["name"] for t in stub_llm.requests[0]["tools"]}
+    assert offered == tools.tools_for(role) and {"get_spec", "list_runs"} <= offered
+
+
+def test_a_viewer_cannot_post_to_the_chat_but_reads_with_tools_in_the_registry(stub_llm, project, server_url):
+    status, _, _ = _post(f"{server_url}/api/chat", {"message": "hi"}, _session(server_url, auth.VIEWER))
+    assert status == 403  # the chat endpoint itself needs `operator` (ADR 0030)
+    stub_llm.script = [{"content": "ok"}]
+    assert chat._chat("hi", tool_user=auth.Principal("vera", auth.VIEWER)) == "ok"
+    offered = {t["function"]["name"] for t in stub_llm.requests[0]["tools"]}
+    assert offered == tools.tools_for(auth.VIEWER)
 
 
 def test_rounds_are_limited_then_an_answer_without_tools(stub_llm, project, monkeypatch):
@@ -167,7 +250,7 @@ def test_rounds_are_limited_then_an_answer_without_tools(stub_llm, project, monk
     stub_llm.script = [{"content": "", "tool_calls": [_call("list_projects", {})]} for _ in range(3)]
     stub_llm.script.append({"content": "final"})
 
-    assert chat._chat("loop forever") == "final"
+    assert chat._chat("loop forever", tool_user=OPERATOR) == "final"
     assert len(stub_llm.requests) == 4
     assert stub_llm.requests[-1]["tool_choice"] == "none"
 
@@ -179,7 +262,7 @@ def test_calls_per_round_are_limited(stub_llm, project, monkeypatch):
         lambda messages: {"content": json.dumps(["error" in r for r in _tool_results(messages)])},
     ]
 
-    assert json.loads(chat._chat("many")) == [False, False, True, True]
+    assert json.loads(chat._chat("many", tool_user=OPERATOR)) == [False, False, True, True]
 
 
 def test_cancel_stops_the_tool_loop(stub_llm, project):
@@ -191,7 +274,7 @@ def test_cancel_stops_the_tool_loop(stub_llm, project):
 
     stub_llm.script = [cancel_then_call, {"content": "never"}]
 
-    assert chat._llm_chat("hi", cancel, "r1") == chat.t("chat.cancelled")
+    assert chat._llm_chat("hi", cancel, "r1", OPERATOR) == chat.t("chat.cancelled")
     assert len(stub_llm.requests) == 1
 
 
@@ -209,7 +292,7 @@ def test_provider_without_function_calling_answers_from_the_summary(stub_llm, pr
     stub_llm.status = 400  # refuses the tools parameter
     stub_llm.script = [{"content": "from the summary"}]
 
-    assert chat._chat("hi") == "from the summary"
+    assert chat._chat("hi", tool_user=OPERATOR) == "from the summary"
     assert "tools" not in stub_llm.requests[-1]
     assert "p: build (fail)" in stub_llm.requests[-1]["messages"][0]["content"]
 
@@ -218,13 +301,13 @@ def test_old_proposal_path_refuses_masked_values(stub_llm, project):
     masked_spec = project.read_text().replace(SECRET, MASKED_VALUE)
     stub_llm.script = [{"content": f"here:\n```yaml\n{masked_spec}```"}]
 
-    reply = chat._chat("change it")
+    reply = chat._chat("change it", tool_user=OPERATOR)
 
     assert "redacted" in reply
     assert "p" not in chat._pending_specs
 
 
-# ---------------------------------------------------------------- CLI providers: MCP over HTTP
+# ---------------------------------------------------------------- CLI providers: MCP on its own listener
 
 
 def _mcp(url: str, token: str | None, action):
@@ -240,14 +323,14 @@ def _mcp(url: str, token: str | None, action):
     return asyncio.run(go())
 
 
-def _scope(**kw) -> copilot_scope.ChatScope:
-    return copilot_scope.ChatScope(user="ada", chat_id="c", tools=tools.TOOL_NAMES, **kw)
+def _scope(role: str = auth.OPERATOR, **kw) -> copilot_scope.ChatScope:
+    return copilot_scope.ChatScope(user="ada", chat_id="c", tools=tools.tools_for(role), role=role, **kw)
 
 
-def test_mcp_with_the_chat_token(project, server_url):
+def test_mcp_with_the_chat_token(project, listener):
     with copilot_scope.minted(_scope()) as token:
-        listed = _mcp(server_url, token, lambda c: c.list_tools())
-        result = _mcp(server_url, token, lambda c: c.call_tool("get_spec", {"project": "p"}))
+        listed = _mcp(listener, token, lambda c: c.list_tools())
+        result = _mcp(listener, token, lambda c: c.call_tool("get_spec", {"project": "p"}))
 
     assert {t.name for t in listed.tools} == tools.TOOL_NAMES
     assert all(t.annotations.read_only_hint for t in listed.tools)
@@ -257,10 +340,10 @@ def test_mcp_with_the_chat_token(project, server_url):
 
 
 @pytest.mark.parametrize("token", [None, "wrong-token"])
-def test_mcp_refuses_without_or_with_a_wrong_token(project, server_url, token):
+def test_mcp_refuses_without_or_with_a_wrong_token(project, listener, token):
     with copilot_scope.minted(_scope()):
         status, body, headers = _post(
-            server_url + mcp_http.PATH,
+            listener + mcp_http.PATH,
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             {"Authorization": f"Bearer {token}"} if token else {},
         )
@@ -269,25 +352,44 @@ def test_mcp_refuses_without_or_with_a_wrong_token(project, server_url, token):
     assert json.loads(body)["error"]["code"] == -32001
 
 
-def test_mcp_refuses_a_revoked_or_expired_token(project, server_url):
+def test_mcp_refuses_a_revoked_or_expired_token(project, listener):
     with copilot_scope.minted(_scope()) as revoked:
         pass
     expired = copilot_scope.mint(_scope(expires_at=time.monotonic() - 1))
     for token in (revoked, expired):
         status, _, _ = _post(
-            server_url + mcp_http.PATH,
+            listener + mcp_http.PATH,
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             {"Authorization": f"Bearer {token}"},
         )
         assert status == 401
 
 
-def test_mcp_token_authenticates_nothing_else(project, server_url, monkeypatch):
+def test_the_listener_serves_only_the_mcp_path(project, listener, server_url):
+    with copilot_scope.minted(_scope()) as token:
+        bearer = {"Authorization": f"Bearer {token}"}
+        for path in ("/api/projects", "/api/chat", "/", mcp_http.PATH + "x"):
+            assert _post(listener + path, {}, bearer)[0] == 404
+        assert urllib_status(listener + mcp_http.PATH, "GET", bearer) == 404
+        assert urllib_status(listener + "/api/projects", "GET", bearer) == 404
+        # ... and the main server does not serve the endpoint at all.
+        assert _post(server_url + mcp_http.PATH, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, bearer)[0] != 200
+
+
+def urllib_status(url: str, method: str, headers: dict) -> int:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=headers)) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def test_mcp_token_authenticates_nothing_else(project, listener, server_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "the-api-token")
     with copilot_scope.minted(_scope()) as token:
         # The API token is not a chat token, and the chat token is not an API token.
         status, _, _ = _post(
-            server_url + mcp_http.PATH,
+            listener + mcp_http.PATH,
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             {"Authorization": "Bearer the-api-token"},
         )
@@ -298,11 +400,38 @@ def test_mcp_token_authenticates_nothing_else(project, server_url, monkeypatch):
         assert status in (401, 403)
 
 
+def test_auth_none_refuses_the_endpoint(project, listener, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    with copilot_scope.minted(_scope()) as token:
+        status, _, _ = _post(
+            listener + mcp_http.PATH,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"Authorization": f"Bearer {token}"},
+        )
+    assert status == 404
+    with pytest.raises(auth.AuthError):
+        mcp_http.start_listener(("127.0.0.1", 0))
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://host.docker.internal:8766")
+    with pytest.raises(auth.AuthError, match="FABRIKANT_CHAT_MCP_URL"):
+        mcp_http.check_config()
+
+
+def test_listen_address_parsing(monkeypatch):
+    monkeypatch.setenv(mcp_http.LISTEN_VAR, "172.17.0.1:8766")
+    assert mcp_http.listen_address() == ("172.17.0.1", 8766)
+    monkeypatch.setenv(mcp_http.LISTEN_VAR, "[::1]:9")
+    assert mcp_http.listen_address() == ("::1", 9)
+    for bad in ("8766", "host:", "host:99999", ":1"):
+        monkeypatch.setenv(mcp_http.LISTEN_VAR, bad)
+        with pytest.raises(ValueError):
+            mcp_http.listen_address()
+
+
 @pytest.mark.parametrize("tool", ["start_run", "respond_decision_request", "approve_run", "create_decision_request"])
-def test_mcp_refuses_tools_outside_the_set(project, server_url, tool):
+def test_mcp_refuses_tools_outside_the_set(project, listener, tool):
     with copilot_scope.minted(_scope()) as token:
         status, body, _ = _post(
-            server_url + mcp_http.PATH,
+            listener + mcp_http.PATH,
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}},
             {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
         )
@@ -310,23 +439,36 @@ def test_mcp_refuses_tools_outside_the_set(project, server_url, tool):
     assert tool in json.loads(body)["error"]["message"]
 
 
-def test_mcp_never_responds_to_a_decision_request(project, server_url):
+def test_mcp_role_narrows_the_tools(project, listener):
+    """RBAC in the registry: a scope whose role does not allow a tool cannot call it, even if it is in its set."""
+    unknown = copilot_scope.ChatScope(user="x", chat_id="c", tools=tools.TOOL_NAMES, role="nobody")
+    with copilot_scope.minted(unknown) as token:
+        listed = _mcp(listener, token, lambda c: c.list_tools())
+        status, _, _ = _post(
+            listener + mcp_http.PATH,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}},
+            {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+        )
+    assert listed.tools == [] and status == 403
+
+
+def test_mcp_never_responds_to_a_decision_request(project, listener):
     """No tool of the set decides anything, and the chat agent's principal could not respond anyway (decision 5)."""
     from fabrikant.decisions.model import RequestForbidden
 
-    with copilot_scope.minted(_scope()) as token:
-        listed = _mcp(server_url, token, lambda c: c.list_tools())
+    with copilot_scope.minted(_scope(auth.ADMIN)) as token:
+        listed = _mcp(listener, token, lambda c: c.list_tools())
     names = {t.name for t in listed.tools}
     assert not {n for n in names if any(word in n for word in ("respond", "approve", "reject", "withdraw", "start"))}
     with pytest.raises(RequestForbidden):
-        decisions.respond("dr_" + "0" * 24, "approve", actor=_scope().actor)
+        decisions.respond("dr_" + "0" * 24, "approve", actor=_scope(auth.ADMIN).actor)
 
 
-def test_mcp_call_budget(project, server_url):
+def test_mcp_call_budget(project, listener):
     with copilot_scope.minted(_scope(max_calls=1)) as token:
-        first = _mcp(server_url, token, lambda c: c.call_tool("list_projects", {}))
+        first = _mcp(listener, token, lambda c: c.call_tool("list_projects", {}))
         status, body, _ = _post(
-            server_url + mcp_http.PATH,
+            listener + mcp_http.PATH,
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}},
             {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
         )
@@ -351,41 +493,93 @@ def test_cli_provider_is_refused_without_the_sandbox(cli_provider, project, monk
     called = []
     monkeypatch.setattr(llm_cli, "complete", lambda *a, **k: called.append(a))
 
-    reply = chat._chat("hi")
-
-    assert reply.startswith("✖") and sandbox.ENABLE_VAR in reply
-    assert called == []  # never on the host
+    for user in (OPERATOR, None):  # with or without tools: never on the host
+        reply = chat._chat("hi", tool_user=user)
+        assert reply.startswith("✖") and sandbox.ENABLE_VAR in reply
+    assert called == []
 
 
 @pytest.mark.parametrize(
     ("env", "missing"),
-    [({}, "FABRIKANT_CHAT_MCP_URL"), ({"FABRIKANT_SANDBOX_RUNTIME": "kubernetes"}, "kubernetes")],
+    [
+        ({}, mcp_http.LISTEN_VAR),
+        ({mcp_http.LISTEN_VAR: "127.0.0.1:8766"}, "FABRIKANT_CHAT_MCP_URL"),
+        ({"FABRIKANT_SANDBOX_RUNTIME": "kubernetes-nope"}, "kubernetes-nope"),
+    ],
 )
-def test_cli_provider_is_refused_without_the_chat_egress_or_endpoint(cli_provider, project, monkeypatch, env, missing):
+def test_cli_provider_with_tools_needs_the_listener_and_its_url(cli_provider, project, monkeypatch, env, missing):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
-    monkeypatch.delenv("FABRIKANT_CHAT_MCP_URL", raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-        monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://host.docker.internal:8765")
     monkeypatch.setattr(llm_cli, "complete", lambda *a, **k: pytest.fail("must not run"))
 
-    assert missing in chat._chat("hi")
+    assert missing in chat._chat("hi", tool_user=OPERATOR)
 
 
-def test_cli_provider_reaches_the_tools_with_its_own_token(cli_provider, project, server_url, monkeypatch):
-    """A stand-in CLI (in place of the sandboxed one) uses the MCP access the chat handed it; after the chat request
-    the token is gone."""
+def test_cli_provider_without_a_login_runs_sandboxed_without_tools(cli_provider, project, monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
-    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", server_url)
+    seen = {}
+
+    def stand_in(cli, model, system, user, timeout, cancel_event=None, **kw):
+        seen.update(kw)
+        return "from the summary", {}
+
+    monkeypatch.setattr(llm_cli, "complete", stand_in)
+
+    reply = chat._chat("hi")
+    assert reply.startswith("from the summary") and "FABRIKANT_AUTH" in reply
+    assert seen == {"chat": True}  # the chat sandbox and egress, no MCP access
+
+
+def test_cli_provider_reaches_the_tools_with_its_users_token(cli_provider, project, listener, monkeypatch):
+    """A stand-in CLI (in place of the sandboxed one) uses the MCP access the chat handed it: the token carries the
+    logged-in user and their role; after the chat request it is gone."""
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(mcp_http.LISTEN_VAR, "127.0.0.1:1")  # configured; the test's listener stands in for it
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", listener)
     seen = {}
 
     def stand_in(cli, model, system, user, timeout, cancel_event=None, *, mcp=None):
         seen["access"] = mcp
-        assert mcp.url == server_url + mcp_http.PATH
-        result = _mcp(server_url, mcp.token, lambda c: c.call_tool("get_spec", {"project": "p"}))
+        seen["scope"] = copilot_scope.resolve(mcp.token)
+        assert mcp.url == listener + mcp_http.PATH
+        result = _mcp(listener, mcp.token, lambda c: c.call_tool("get_spec", {"project": "p"}))
         return "the description is " + result.structured_content["description"], {}
 
     monkeypatch.setattr(llm_cli, "complete", stand_in)
 
-    assert chat._chat("what is p?", who=None) == "the description is the demo project"
+    viewer = auth.Principal("vera", auth.VIEWER)
+    assert chat._chat("what is p?", tool_user=viewer) == "the description is the demo project"
+    assert (seen["scope"].principal, seen["scope"].role) == ("chat:vera", auth.VIEWER)
+    assert seen["scope"].tools == tools.tools_for(auth.VIEWER)
     assert copilot_scope.resolve(seen["access"].token) is None  # revoked when the request ended
+
+
+def test_one_user_cannot_churn_chat_sandboxes(cli_provider, project, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setattr(chat, "CLI_CHATS_PER_USER", 1)
+    inner = []
+
+    def stand_in(cli, model, system, user, timeout, cancel_event=None, **kw):
+        inner.append(chat._chat("again"))  # a second request while the first one runs
+        return "first", {}
+
+    monkeypatch.setattr(llm_cli, "complete", stand_in)
+
+    assert chat._chat("hi").startswith("first")
+    assert inner[0].startswith("✖") and "1" in inner[0]
+    assert chat._cli_chats[""] == 0  # the slot is given back
+
+
+def test_the_listener_takes_the_absolute_form_a_proxy_forwards(project, listener):
+    """Found on a real cluster: tinyproxy forwards `POST http://host:port/api/chat/mcp`; that is still the path."""
+    import http.client
+
+    port = int(listener.rsplit(":", 1)[1])
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request(
+        "POST", f"http://fab-chat-mcp.srv.svc:{port}{mcp_http.PATH}", body=b"{}", headers={"Content-Length": "2"}
+    )
+    response = conn.getresponse()
+    assert response.status == 401 and "fabrikant-chat-mcp" in response.getheader("Server", "")
+    conn.close()

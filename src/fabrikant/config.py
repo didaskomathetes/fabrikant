@@ -578,7 +578,14 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_CHAT_MCP_URL",
         _L,
-        "The server's base URL as the chat sandbox reaches it; needed for CLI providers in the chat (their tools)",
+        "Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs "
+        "authentication)",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_LISTEN",
+        _L,
+        "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
+        "network; needs authentication",
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
@@ -599,6 +606,23 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
         "`required`",
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_UNREACHABLE",
+        _X,
+        "Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_MCP",
+        _X,
+        "Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_CHAT_PROXY_URL",
+        _X,
+        "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
     ),
     EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
     EnvVar(

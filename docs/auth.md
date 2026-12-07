@@ -17,6 +17,12 @@ fabrikant user role anna admin
 
 Run records contain `started_by`, `approved_by`, `rejected_by`.
 
+**The chat copilot's tools need a login** (ADR 0078 "Chat copilot", ADR 0064 "Profiles"): only a session user's
+chat request gets them, as `chat:<user>` with the user's role — read tools need `viewer`, a tool that asks for a
+change `operator`, checked on every call. With `FABRIKANT_AUTH=none`, the API token or `fabrikant chat` the copilot
+has no tools. The chat MCP listener (`FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_MCP_URL`) is refused at start
+without `local` or `oidc`, and accepts only the per-request tokens of logged-in users ([chat](chat.md#tools)).
+
 ## OIDC login (`FABRIKANT_AUTH=oidc`, ADR 0046)
 
 Sign-in via a central IdP (authorization code flow + PKCE, `state`/`nonce`, ID token validation via JWKS). Needs

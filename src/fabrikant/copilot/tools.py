@@ -13,6 +13,7 @@ calling (:mod:`.fncall`) alike. :func:`call` runs one tool in-process as a :clas
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,11 +25,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .. import mcp_server, schedule
+from .. import auth, mcp_server, schedule
 from ..i18n import t
 from ..secrets import contains_masked_value, redact_for_agent
 from ..specs import SpecConflict, SpecUpdate, load_projects, save_spec
 from . import scope as _scope
+
+log = logging.getLogger("fabrikant.copilot")
 
 SERVER_NAME = "fabrikant-chat"
 #: Characters of JSON one tool result may have (after masking).
@@ -182,11 +185,13 @@ def get_schedule(project: _OptProject = None) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class CopilotTool:
-    """One tool of the registry. ``read_only``: it changes nothing (every tool of stage 1 of this registry)."""
+    """One tool of the registry. ``read_only``: it changes nothing. ``min_role``: the ADR 0030 role a user needs to
+    call it through the chat (read tools: ``viewer``; a tool that asks a human for a change: ``operator``)."""
 
     name: str
     fn: Callable[..., Any]
     read_only: bool = True
+    min_role: str = auth.VIEWER
 
 
 TOOLS: tuple[CopilotTool, ...] = (
@@ -201,6 +206,21 @@ TOOLS: tuple[CopilotTool, ...] = (
     CopilotTool("get_schedule", get_schedule),
 )
 TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
+_BY_NAME = {tool.name: tool for tool in TOOLS}
+
+
+def tools_for(role: str) -> frozenset[str]:
+    """The tools a user with ``role`` may call (RBAC, ADR 0030); none for an unknown role."""
+    if role not in auth.ROLES:
+        return frozenset()
+    user = auth.Principal("-", role)
+    return frozenset(tool.name for tool in TOOLS if user.allows(tool.min_role))
+
+
+def permitted(scope: _scope.ChatScope, name: str) -> bool:
+    """Whether ``scope`` may call ``name``: a registry tool, in the scope, and allowed for the scope's role."""
+    return name in _BY_NAME and scope.allows(name) and name in tools_for(scope.role)
+
 
 _server: MCPServer | None = None
 _server_guard = threading.Lock()
@@ -230,7 +250,7 @@ def specs(scope: _scope.ChatScope) -> list[dict[str, Any]]:
     return [
         {"name": tool.name, "description": tool.description or "", "parameters": tool.input_schema}
         for tool in tools
-        if scope.allows(tool.name)
+        if permitted(scope, tool.name)
     ]
 
 
@@ -247,10 +267,12 @@ def call(name: str, arguments: object, scope: _scope.ChatScope) -> CallResult:
 
     A tool ``scope`` does not allow, arguments that are not an object or fail the tool's schema, and every tool
     error come back as an error result for the model, never as an exception."""
-    if not scope.allows(name) or name not in TOOL_NAMES:
-        return CallResult(t("copilot.tool_not_allowed", tool=name, allowed=", ".join(sorted(scope.tools))), error=True)
+    if not permitted(scope, name):
+        allowed = ", ".join(sorted(scope.tools & tools_for(scope.role)))
+        return CallResult(t("copilot.tool_not_allowed", tool=name, allowed=allowed), error=True)
     if not isinstance(arguments, dict):
         return CallResult(t("copilot.arguments_not_object", tool=name), error=True)
+    log.info("chat tool %s by %s (%s)", name, scope.principal, scope.role)  # the audit names the user
     with _scope.acting(scope):
         try:
             result = anyio.run(server().call_tool, name, arguments)

@@ -22,6 +22,10 @@ RUNTIME_CLASS_VAR = "FABRIKANT_K8S_RUNTIME_CLASS"
 PULL_POLICY_VAR = "FABRIKANT_K8S_PULL_POLICY"
 ISOLATION_VAR = "FABRIKANT_K8S_NETWORK_ISOLATION"
 GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
+#: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
+CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
+#: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
+CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -57,6 +61,8 @@ class K8sSettings:
     pull_policy: str = DEFAULT_PULL_POLICY
     isolation: str = ISOLATION_REQUIRED  # "off" only for clusters without a policy-enforcing network plugin
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
+    chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
+    chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
 
     @property
     def isolated(self) -> bool:
@@ -87,7 +93,12 @@ class K8sSettings:
                 if not value:
                     raise SettingsError(t("k8s.settings.isolation_needs", var=var, isolation_var=ISOLATION_VAR))
             proxy_address(proxy_url)  # validates the form
+        chat_proxy_url = env.get(CHAT_PROXY_URL_VAR, "").strip()
+        if chat_proxy_url:
+            proxy_address(chat_proxy_url, CHAT_PROXY_URL_VAR)
         return cls(
+            chat_proxy_url=chat_proxy_url,
+            chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             proxy_url=proxy_url,
@@ -108,20 +119,36 @@ class K8sSettings:
 
         Raises:
             SettingsError: the host name does not resolve."""
-        if not self.proxy_url:
+        proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
+        if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
             return self
-        host, port = proxy_address(self.proxy_url)
-        try:
-            ipaddress.ip_address(host)
-            return self
-        except ValueError:
-            pass
-        try:
-            ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
-        except OSError as e:
-            raise SettingsError(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
-        literal = f"[{ip}]" if ":" in str(ip) else str(ip)
-        return replace(self, proxy_url=f"http://{literal}:{port}")
+        return replace(self, proxy_url=proxy_url, chat_proxy_url=chat_proxy_url)
+
+    def profile_proxy(self, profile: str) -> str:
+        """The proxy URL of an execution of egress ``profile`` (the chat proxy for chat pods)."""
+        return self.chat_proxy_url if profile == PROFILE_CHAT else self.proxy_url
+
+
+#: Egress profile of chat executions (``sandbox.EGRESS_CHAT``).
+PROFILE_CHAT = "chat"
+
+
+def _with_ip(url: str) -> str:
+    """``url`` with its host resolved here (pods have no DNS); empty stays empty."""
+    if not url:
+        return url
+    host, port = proxy_address(url)
+    try:
+        ipaddress.ip_address(host)
+        return url
+    except ValueError:
+        pass
+    try:
+        ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+    except OSError as e:
+        raise SettingsError(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+    literal = f"[{ip}]" if ":" in str(ip) else str(ip)
+    return f"http://{literal}:{port}"
 
 
 def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
@@ -169,8 +196,8 @@ class ClientProcessEnv:
         return cls(client=client, execution=execution)
 
 
-def proxy_address(url: str) -> tuple[str, int]:
-    """Host and port of an ``http://host:port`` proxy URL.
+def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
+    """Host and port of an ``http://host:port`` proxy URL (``var`` names the setting in the error).
 
     Raises:
         SettingsError: not of that form."""
@@ -180,5 +207,5 @@ def proxy_address(url: str) -> tuple[str, int]:
     except ValueError:
         host, port, scheme = None, None, ""
     if scheme != "http" or not host or not port:
-        raise SettingsError(t("k8s.settings.invalid_value", var=PROXY_URL_VAR, value=url))
+        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=url))
     return host, port

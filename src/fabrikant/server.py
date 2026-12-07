@@ -846,12 +846,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
         reply: str | None = None
         who = self._who
+        # The copilot's tools only for a logged-in user (ADR 0064 "Profiles", ADR 0078 "Chat copilot"): a session,
+        # never auth mode `none`, never the shared API token.
+        tool_user = who if auth.mode() != auth.MODE_NONE and not self._via_token else None
         done = threading.Event()
 
         def work():
             nonlocal reply
             try:
-                reply = _chat(msg, project, req_id=req_id, who=who)
+                reply = _chat(msg, project, req_id=req_id, who=who, tool_user=tool_user)
             except Exception as e:
                 reply = f"✖ {e}"
             finally:
@@ -866,30 +869,6 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 self._json({"reply": t("chat.cancelled"), "req_id": req_id})
                 return
         self._json({"reply": reply, "req_id": req_id})
-
-    def _post_chat_mcp(self, path: str) -> None:
-        """POST /api/chat/mcp: the chat copilot's read-only tools over MCP (ADR 0078, "Chat copilot").
-
-        Authenticates itself: only the bearer token of one running chat request (no session, CSRF or
-        ``FABRIKANT_TOKEN``); never through the tunnel host."""
-        from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
-
-        if path != mcp_http.PATH or self._tunnel_blocked(path):
-            self._json({"error": t("api.unknown_route")}, 404)
-            return
-        try:
-            length = webhook.parse_content_length(self.headers.get("Content-Length"))
-        except webhook.WebhookError as e:
-            self._json({"error": str(e)}, e.status)
-            return
-        resp = mcp_http.handle(dict(self.headers.items()), self.rfile.read(length) if length else b"")
-        self.send_response(resp.status)
-        for name, value in resp.headers.items():
-            self.send_header(name, value)
-        self.send_header("Content-Length", str(len(resp.body)))
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(resp.body)
 
     def _post_chat_cancel(self) -> None:
         """POST /api/chat/cancel"""
@@ -1762,16 +1741,6 @@ ROUTES: tuple[Route, ...] = (
         _H._get_metrics,
         "Prometheus text format: server metrics and the KPIs as `fabrikant_kpi_*{project,loop}` gauges",
     ),
-    # The chat copilot's tools for a sandboxed CLI (ADR 0078, "Chat copilot")
-    Route(
-        "POST",
-        "/api/chat/mcp",
-        _H._post_chat_mcp,
-        "The chat copilot's read-only tools as an MCP server (streamable HTTP, stateless JSON); only with the "
-        "bearer token of a running chat request ([chat](chat.md#tools))",
-        body="JSON-RPC",
-        signed=True,
-    ),
     # Intake from other servers
     Route(
         "POST",
@@ -1828,10 +1797,16 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
+
+    mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
+    if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
+        host_port = listener.server_address[:2]
+        print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run

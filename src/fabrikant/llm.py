@@ -213,6 +213,7 @@ def complete(
     cancel_event: threading.Event | None = None,
     session_id: str | None = None,
     mcp: llm_cli.McpAccess | None = None,
+    chat_sandbox: bool = False,
 ) -> dict:
     """One chat-completion call against ``prov`` (HTTP or CLI).
 
@@ -227,11 +228,14 @@ def complete(
     opencode.ai endpoints (required by OpenCode Go for routing and prompt
     caching); without it a fresh ID is generated per call.
     ``mcp``: a CLI provider gets the chat copilot's MCP endpoint (ADR 0078, "Chat copilot") and runs only in
-    the sandbox, behind the chat egress proxy.
+    the sandbox, behind the chat egress proxy. ``chat_sandbox``: the same sandbox without tools (a chat request
+    without a login).
     """
     model = model or prov["model"]
     if prov.get("cli"):
-        extra = {"mcp": mcp} if mcp is not None else {}
+        extra: dict[str, Any] = {"mcp": mcp} if mcp is not None else {}
+        if chat_sandbox:
+            extra["chat"] = True
         text, tokens = llm_cli.complete(prov["cli"], model, system, user, timeout, cancel_event, **extra)
         answer, reasoning = _split_reasoning(text, None)
         return {

@@ -247,3 +247,14 @@ def test_token_is_masked_as_a_secret():
 
     with copilot_scope.minted(copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset())) as token:
         assert token not in redact_for_agent(f"the token is {token}")
+
+
+def test_rbac_in_the_registry():
+    from fabrikant import auth
+
+    for role in auth.ROLES:
+        assert {"get_spec", "list_runs", "get_run_log"} <= tools.tools_for(role)
+    assert tools.tools_for("nobody") == frozenset()
+    scope = copilot_scope.ChatScope(user="x", chat_id="c", tools=tools.TOOL_NAMES, role="nobody")
+    assert not tools.permitted(scope, "get_spec")
+    assert tools.call("get_spec", {"project": "p"}, scope).error

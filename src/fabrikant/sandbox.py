@@ -275,6 +275,8 @@ class SandboxConfig:
     proxy_url: str = ""
     # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
     helper_scripts: tuple[str, ...] = ()
+    # Egress profile (`EGRESS_AGENT`/`EGRESS_CHAT`, `for_egress`): runtimes without a network name (Kubernetes) read it.
+    egress: str = "agent"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -308,6 +310,7 @@ class SandboxConfig:
             raise SandboxError(t("sandbox.unknown_egress_profile", profile=profile))
         return replace(
             self,
+            egress=EGRESS_CHAT,
             network=os.environ.get(CHAT_NETWORK_VAR, "") or egress.CHAT_SANDBOX_NET,
             proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
         )

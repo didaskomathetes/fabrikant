@@ -29,9 +29,8 @@ class Route:
     #: Query string and JSON body as shown in the docs; they describe, the handler reads.
     query: str = ""
     body: str = ""
-    #: The route authenticates itself (an HMAC over the raw body, or the chat copilot's per-request token): no
-    #: session, origin or tunnel-host check. It takes every path below its fixed prefix, so a malformed one is
-    #: answered like a bad signature.
+    #: The route authenticates the raw body itself (HMAC): no session, origin or tunnel-host check. It takes
+    #: every path below its fixed prefix, so a malformed one is answered like a bad signature.
     signed: bool = False
     _pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
 

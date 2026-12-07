@@ -5,9 +5,9 @@ Amendment 2026-11-22: scope clarified as the *local* profile; hardening and opt-
 hosted profile deferred to a future ADR.
 Amendment 2026-11-23: the transport is the official MCP Python SDK instead of hand-rolled JSON-RPC
 (reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in); references fixed 2026-12-02.
-Amendment 2026-12-07 (ADR 0078, "Chat copilot"): the chat copilot's read-only tool set is also served over HTTP
-(`POST /api/chat/mcp`, the SDK's streamable-HTTP app) for one principal with a token per chat request; the hosted
-profile below stays open.
+Amendment 2026-12-07 (ADR 0078, "Chat copilot"): the hosted profile below is partly built, for the chat copilot
+only — its tool set over HTTP (`POST /api/chat/mcp`, the SDK's streamable-HTTP app) on a listener of its own, only
+with authentication, a token per chat request bound to the logged-in user, and the ADR 0030 roles.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
@@ -88,6 +88,13 @@ the rest). It must refuse to start without authentication, as `auth.check_bind` 
 HTTP server. The hosted profile is out of scope here. The official MCP SDK, now also used for the local profile,
 is the basis for it (it provides both transports and an OAuth 2.1 resource-server integration).
 See `docs/threat-model.md`.
+
+*Amendment 2026-12-07 (ADR 0078, "Chat copilot"):* a first, narrow hosted profile exists — the chat copilot's
+tools. It follows the rules above: it refuses to run without authentication (the server does not start with
+`FABRIKANT_CHAT_MCP_URL`/`FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_AUTH=none`), the audit actor is `chat:<user>`,
+and the tools follow the ADR 0030 roles (read tools `viewer`, writes `operator`), checked on every call. Its
+credential is not a client login but a token per chat request, minted for a logged-in user's session and valid only
+on the endpoint's own listener. A general hosted profile (any MCP client, its own login) is still open.
 
 ### Protocol handling
 

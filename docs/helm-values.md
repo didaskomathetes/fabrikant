@@ -24,6 +24,8 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `serviceAccount` | object |  | type `"object"` | The server's ServiceAccount. Its token is mounted only when the Kubernetes sandbox runtime is on. |
 | `sandbox` | object |  | type `"object"` | Kubernetes sandbox runtime (stage 1 of the Kubernetes execution ADR (0075)): agents and `sandboxed: true` shell steps run in their own pods in a step namespace prepared with the chart deploy/helm/fabrikant-steps; bind this server's ServiceAccount there with its `executor.serviceAccounts`. Needs an image with the `k8s` extra. Unmarked shell steps still run in this pod. |
 | `sandbox.kubernetes` | object |  | type `"object"` | — |
+| `chatMcp` | object |  | type `"object"` | The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release. |
+| `chatMcp.chatProxyPodSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | The step namespace's chat proxy pods, the only peers of the listener. |
 | `service` | object |  | — | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
@@ -69,6 +71,10 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `sandbox.kubernetes.gateImage` | string | `""` | type `"string"` | Image with python3 for the isolation gate (FABRIKANT_K8S_GATE_IMAGE). Empty: this chart's image. |
 | `sandbox.kubernetes.networkIsolation` | string | `"required"` | one of `"required"`, `"off"` | `required` (default) or `off` for clusters whose network plugin does not enforce NetworkPolicies. |
 | `sandbox.kubernetes.startupTimeoutSeconds` | integer | `300` | type `"integer"`; min `1` | How long an execution pod may take to start (seconds) before the step fails. |
+| `sandbox.kubernetes.chatProxyUrl` | string | `""` | type `"string"`; pattern `^(http://[^/]+:[0-9]+)?$` | FABRIKANT_K8S_CHAT_PROXY_URL (with `chatMcp.enabled`). Empty: the chat proxy Service of a fabrikant-steps release named `steps`. |
+| `chatMcp.enabled` | boolean | `false` | type `"boolean"` | Open the listener, its Service and the NetworkPolicy that lets only the chat proxy reach it. |
+| `chatMcp.port` | integer | `8766` | type `"integer"`; min `1`; max `65535` | Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service. |
+| `chatMcp.chatProxyPodSelector.fabrikant\.dev/component` | string | `"chat-egress-proxy"` | — | The step namespace's chat proxy pods, the only peers of the listener. |
 | `env` | object | `{}` | type `"object"`; additionalProperties `{"type": "string"}` | Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`. |
 | `containerPort` | integer | `8321` | type `"integer"`; min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | Kubernetes Service type. |
@@ -119,6 +125,12 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `networkPolicy.dns` | object |  | — | Where the proxy resolves names (the cluster DNS). |
 | `networkPolicy.dns.namespaceSelector` | object |  | — | — |
 | `networkPolicy.dns.podSelector` | object |  | — | — |
+| `chat` | object |  | — | The chat copilot's CLI pods (ADR 0078 "Chat copilot"): a profile of their own. Chat pods (component `chat-sandbox`) reach only the chat egress proxy, whose allowlist is the chat CLIs' API hosts and the server's chat MCP listener — nothing of the steps' allowlist; step pods cannot reach the chat proxy or the listener. |
+| `chat.mcpNamespaceSelector` | object |  | — | Where the listener runs: the server pods (NetworkPolicy peer of the chat proxy's egress). |
+| `chat.mcpPodSelector` | object |  | — | Labels of the server pods. |
+| `chat.resources` | object |  | — | Requests and limits of the chat proxy pod. |
+| `chat.resources.requests` | object |  | — | — |
+| `chat.resources.limits` | object |  | — | — |
 | `executor` | object |  | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods and pods/exec in this namespace. |
 | `installation` | string | `"default"` | — | FABRIKANT_K8S_INSTALLATION of the server: the label that tells its pods apart. |
 | `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | — | The fabrikant image: renders the proxy's filter rules (fabrikant.egress) and runs `helm test`. Pin it by digest. |
@@ -138,6 +150,15 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `networkPolicy.dns.podSelector.k8s-app` | string | `"kube-dns"` | — | Where the proxy resolves names (the cluster DNS). |
 | `networkPolicy.blockedCidrs` | list | `["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"]` | — | The proxy may reach the internet on 80/443, except these ranges (private, link-local/metadata, benchmarking, multicast, reserved). |
 | `networkPolicy.proxyExtraEgress` | list | `[]` | — | Further egress rules of the proxy (NetworkPolicyEgressRule), e.g. for a model server in your network. |
+| `chat.enabled` | boolean | `false` | — | Deploy the chat egress proxy and the chat NetworkPolicies. |
+| `chat.mcpUrl` | string | `""` | — | The chat MCP listener as the chat proxy reaches it (FABRIKANT_CHAT_MCP_URL of the server), e.g. http://fabrikant-chat-mcp.fabrikant.svc:8766. Required when enabled. |
+| `chat.mcpNamespaceSelector.kubernetes\.io/metadata\.name` | string | `"fabrikant"` | — | Where the listener runs: the server pods (NetworkPolicy peer of the chat proxy's egress). |
+| `chat.mcpPodSelector.app\.kubernetes\.io/name` | string | `"fabrikant"` | — | Labels of the server pods. |
+| `chat.mcpPort` | integer | `8766` | — | Port of the listener (the server chart's chatMcp.port). |
+| `chat.allowlist` | list | `[]` | — | Domains in addition to the chat CLIs' API hosts (e.g. your Copilot plan's host). |
+| `chat.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the chat proxy pod. |
+| `chat.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the chat proxy pod. |
+| `chat.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the chat proxy pod. |
 | `executor.serviceAccounts` | list | `[]` | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods and pods/exec in this namespace. |
 
 <!-- [[[end]]] -->

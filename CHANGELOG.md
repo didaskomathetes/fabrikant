@@ -16,11 +16,22 @@ All notable changes to fabrikant are documented here. The format follows
   calls per round, the chat timeout, cancel before every completion and call); CLI providers get them as an MCP
   server over HTTP, `POST /api/chat/mcp` (the SDK's streamable-HTTP app), with a token per chat request that
   reaches the sandbox only in memory and authenticates nothing else.
-  - Chat with a CLI provider always runs in the sandbox, on its own network behind a second egress proxy
-    (`fabrikant-chat-egress-proxy`, started by `fabrikant egress start` when `FABRIKANT_CHAT_MCP_URL` is set) whose
-    allowlist is the chat CLIs' API hosts, the MCP host and `FABRIKANT_CHAT_EGRESS_ALLOWLIST`. Docker runtime only.
-  - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_SANDBOX_NETWORK`, `FABRIKANT_CHAT_SANDBOX_SUBNET`,
-    `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`, `FABRIKANT_CHAT_EGRESS_ALLOWLIST`.
+  - **Tools only for logged-in users** (ADR 0064 "Profiles" amended): with `FABRIKANT_AUTH=none`, the API token or
+    `fabrikant chat` the copilot has no tools and says so; the token carries the session user and role, every call
+    acts as `chat:<user>`, and the registry checks the ADR 0030 role per tool. The server refuses to start with
+    `FABRIKANT_CHAT_MCP_URL`/`FABRIKANT_CHAT_MCP_LISTEN` while authentication is off.
+  - The MCP endpoint has a **listener of its own** (`FABRIKANT_CHAT_MCP_LISTEN`): only `POST /api/chat/mcp`, only
+    chat tokens; the main server never serves it and need not bind beyond loopback.
+  - Chat with a CLI provider always runs in the sandbox, behind a chat egress profile of its own. Docker: its own
+    network and a second proxy (`fabrikant-chat-egress-proxy`, started by `fabrikant egress start` when
+    `FABRIKANT_CHAT_MCP_URL` is set). Kubernetes: chat pods (`chat-sandbox`) reach only the step chart's chat proxy
+    (`chat.enabled`), whose allowlist is the chat CLIs' API hosts and the listener; the server chart's `chatMcp`
+    adds the listener port, a Service and a NetworkPolicy admitting only the chat proxy; the isolation gate and
+    `helm test` check the chat profile. At most two chat CLI executions per user.
+  - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_SANDBOX_NETWORK`,
+    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
+    `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
+    `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
 
 - Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
@@ -273,9 +284,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- **The chat refuses a CLI provider without the sandbox** (`FABRIKANT_SANDBOX=1`, the docker runtime and
-  `FABRIKANT_CHAT_MCP_URL`) instead of running it on the host; choose an HTTP provider or set the sandbox up. `llm`
-  steps are unchanged.
+- **The chat refuses a CLI provider without the sandbox** (`FABRIKANT_SANDBOX=1` and a runtime with a chat profile;
+  with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or set the
+  sandbox up. `llm` steps are unchanged.
+- **The chat copilot has no tools without a login** (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
 - The copilot's prompt holds a summary (projects, loops with their latest run status, open decision requests)
   instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked. A yaml proposal
   that contains a masked secret value is refused.

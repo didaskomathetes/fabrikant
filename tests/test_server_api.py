@@ -554,7 +554,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 def test_post_chat(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None: "antwort")
+    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
     assert status == 200
     assert json.loads(body)["reply"] == "antwort"

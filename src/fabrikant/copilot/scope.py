@@ -1,7 +1,8 @@
 """The principal of one chat request and its token (ADR 0078, "Chat copilot", 1 and 2).
 
-A chat request acts as the chat agent ``chat:<user>`` (an agent actor: it reads and creates requests, never
-responds). For a CLI provider the server mints a token for the request: 256 random bits, kept only as a hash in
+Only a logged-in user's chat request gets tools (ADR 0064 "Profiles": no hosted MCP without authentication): the
+scope carries that user's name and role (ADR 0030), and the tools the role allows. A chat request acts as the chat
+agent ``chat:<user>`` (an agent actor: it reads and creates requests, never responds). For a CLI provider the server mints a token for the request: 256 random bits, kept only as a hash in
 this process, bound to the scope (principal, tools, expiry, call budget) and revoked when the request ends. The
 token is registered as a secret, so redaction masks it wherever it would appear.
 """
@@ -17,6 +18,7 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from ..auth import VIEWER, Principal
 from ..decisions.model import Actor
 from ..secrets import register_secret
 
@@ -37,6 +39,8 @@ class ChatScope:
     user: str
     chat_id: str
     tools: frozenset[str]
+    #: The logged-in user's role (ADR 0030): which tools the registry lets this scope call.
+    role: str = VIEWER
     expires_at: float = float("inf")
     max_calls: int = MAX_CALLS
 
@@ -51,6 +55,12 @@ class ChatScope:
 
     def allows(self, tool: str) -> bool:
         return tool in self.tools
+
+
+def for_user(user: Principal, chat_id: str, tools: frozenset[str], expires_at: float) -> ChatScope:
+    """The scope of a logged-in user's chat request: their name and role; ``tools`` already narrowed to the role
+    (:func:`fabrikant.copilot.tools.tools_for`)."""
+    return ChatScope(user=user.name, chat_id=chat_id, tools=tools, role=user.role, expires_at=expires_at)
 
 
 @dataclass

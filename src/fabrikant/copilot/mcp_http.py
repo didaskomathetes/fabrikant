@@ -1,5 +1,10 @@
 """The copilot's tools as an MCP server over HTTP (ADR 0078, "Chat copilot", 2): ``POST /api/chat/mcp``.
 
+It is served on a listener of its own (:func:`start_listener`, ``FABRIKANT_CHAT_MCP_LISTEN``), meant only for the
+chat containers' network: that listener serves this one path and nothing of the HTTP API, so the main server never
+has to bind beyond loopback. It exists only with authentication on (ADR 0064 "Profiles": a hosted MCP profile
+refuses to run without it); each token belongs to one logged-in user's chat request and carries their role.
+
 The protocol is the official SDK's (ADR 0064): its streamable-HTTP app in stateless JSON mode. The fabrikant
 server is a threading stdlib HTTP server, so a small ASGI bridge hands each request to the app, which runs on one
 event loop in a daemon thread (:class:`_Bridge`). Before the app sees a request, :func:`handle` authenticates it:
@@ -10,17 +15,21 @@ as that request's chat agent, and each counts against the token's call budget.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Message
 
-from .. import egress, sandbox
+from .. import auth, egress, sandbox
 from ..execution import registry as execution_registry
 from ..i18n import t
 from . import scope as _scope
@@ -38,6 +47,8 @@ _UNAUTHORIZED = -32001
 _BUDGET = -32002
 _FORBIDDEN = -32003
 _INVALID_REQUEST = -32600
+
+log = logging.getLogger("fabrikant.copilot")
 
 # The SDK logs every stateless exchange at INFO; the server's log stays for warnings.
 for _name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
@@ -163,8 +174,8 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
     if len(body) > MAX_BODY_BYTES:
         return _error(413, _INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
     called = _tool_calls(body)
-    if refused := [name for name in called if not scope.allows(name)]:
-        allowed = ", ".join(sorted(scope.tools))
+    if refused := [name for name in called if not tools.permitted(scope, name)]:
+        allowed = ", ".join(sorted(scope.tools & tools.tools_for(scope.role)))
         return _error(403, _FORBIDDEN, t("copilot.tool_not_allowed", tool=", ".join(refused), allowed=allowed))
     for _ in called:
         if not _scope.charge(token):
@@ -175,7 +186,21 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
         if k.lower() not in ("authorization", "cookie", "host")
     ]
     forwarded.append((b"host", b"fabrikant"))
-    return _app().request(scope, forwarded, body)
+    resp = _app().request(scope, forwarded, body)
+    return _only_permitted_tools(resp, scope)
+
+
+def _only_permitted_tools(resp: HttpResponse, scope: _scope.ChatScope) -> HttpResponse:
+    """``tools/list`` names only what the scope's role may call (the calls themselves are refused above)."""
+    try:
+        message = json.loads(resp.body)
+    except ValueError:
+        return resp
+    result = message.get("result") if isinstance(message, dict) else None
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return resp
+    result["tools"] = [tool for tool in result["tools"] if tools.permitted(scope, str(tool.get("name", "")))]
+    return HttpResponse(resp.status, json.dumps(message).encode(), resp.headers)
 
 
 def endpoint_url() -> str:
@@ -185,13 +210,97 @@ def endpoint_url() -> str:
     return f"{base}{PATH}" if base else ""
 
 
-def cli_unavailable_reason() -> str:
-    """Why a CLI provider cannot answer in the chat ("" if it can): the chat runs a CLI only in the sandbox, on
-    a runtime with the chat egress profile, with the MCP endpoint configured (ADR 0078, "Chat copilot", 4)."""
+def cli_unavailable_reason(*, with_tools: bool) -> str:
+    """Why a CLI provider cannot answer in the chat ("" if it can): the chat runs a CLI only in the sandbox, on a
+    runtime with the chat egress profile (ADR 0078, "Chat copilot", 4); with tools also with the endpoint's own
+    listener and its URL configured."""
     if not sandbox.sandbox_enabled():
         return t("copilot.cli_needs_sandbox", var=sandbox.ENABLE_VAR)
-    if (runtime := execution_registry.configured_runtime()) != execution_registry.DEFAULT_RUNTIME:
+    if (runtime := execution_registry.configured_runtime()) not in CHAT_RUNTIMES:
         return t("copilot.cli_runtime_unsupported", runtime=runtime)
-    if not endpoint_url():
+    if with_tools and not listen_address():
+        return t("copilot.cli_needs_listener", var=LISTEN_VAR)
+    if with_tools and not endpoint_url():
         return t("copilot.cli_needs_mcp_url", var=egress.CHAT_MCP_URL_VAR)
     return ""
+
+
+# --------------------------------------------------------------------------- the dedicated listener
+
+#: Sandbox runtimes with a chat egress profile (Docker: own network and proxy; Kubernetes: the step chart's chat
+#: proxy and NetworkPolicy).
+CHAT_RUNTIMES = ("docker", "kubernetes")
+
+#: ``host:port`` of the endpoint's own listener (for the chat containers' network, e.g. the Docker bridge address).
+LISTEN_VAR = "FABRIKANT_CHAT_MCP_LISTEN"
+
+
+def listen_address() -> tuple[str, int] | None:
+    """``FABRIKANT_CHAT_MCP_LISTEN`` as ``(host, port)``; ``None`` when unset. Malformed → ``ValueError``."""
+    raw = os.environ.get(LISTEN_VAR, "").strip()
+    if not raw:
+        return None
+    host, sep, port = raw.rpartition(":")
+    if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError(t("copilot.bad_listen", var=LISTEN_VAR, value=raw))
+    return host.strip("[]"), int(port)
+
+
+def check_config() -> None:
+    """Refuse a chat MCP endpoint without authentication (ADR 0064 "Profiles"): with ``FABRIKANT_AUTH=none`` neither
+    ``FABRIKANT_CHAT_MCP_URL`` nor ``FABRIKANT_CHAT_MCP_LISTEN`` may be set. Raises ``AuthError``."""
+    configured = [v for v in (egress.CHAT_MCP_URL_VAR, LISTEN_VAR) if os.environ.get(v, "").strip()]
+    if configured and auth.mode() == auth.MODE_NONE:
+        raise auth.AuthError(t("copilot.mcp_needs_auth", vars=", ".join(configured)))
+
+
+class _ListenerHandler(BaseHTTPRequestHandler):
+    """Serves ``POST /api/chat/mcp`` and nothing else (every other method and path: 404)."""
+
+    server_version = "fabrikant-chat-mcp"
+
+    def _send(self, resp: HttpResponse) -> None:
+        self.send_response(resp.status)
+        for name, value in resp.headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(resp.body)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(resp.body)
+
+    def _not_found(self) -> None:
+        self._send(_error(404, _INVALID_REQUEST, t("api.unknown_route")))
+
+    def do_POST(self) -> None:  # noqa: N802 — http.server's name
+        # A proxy may forward the absolute form (`POST http://host:port/api/chat/mcp`): compare the path only.
+        if urlsplit(self.path).path != PATH or auth.mode() == auth.MODE_NONE:
+            self._not_found()
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send(_error(413, _INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES)))
+            return
+        self._send(handle(dict(self.headers.items()), self.rfile.read(length) if length else b""))
+
+    do_GET = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _not_found  # noqa: N815
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — http.server's signature
+        log.debug("chat mcp: " + format, *args)
+
+
+def start_listener(address: tuple[str, int] | None = None) -> ThreadingHTTPServer | None:
+    """Start the endpoint's own listener in a daemon thread (``FABRIKANT_CHAT_MCP_LISTEN`` unless ``address``);
+    ``None`` when none is configured. Refuses without authentication (:func:`check_config`)."""
+    check_config()
+    address = address or listen_address()
+    if address is None:
+        return None
+    if auth.mode() == auth.MODE_NONE:
+        raise auth.AuthError(t("copilot.mcp_needs_auth", vars=LISTEN_VAR))
+    listener = ThreadingHTTPServer(address, _ListenerHandler)
+    listener.daemon_threads = True
+    threading.Thread(target=listener.serve_forever, daemon=True, name="fabrikant-chat-mcp-listener").start()
+    return listener

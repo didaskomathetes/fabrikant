@@ -100,6 +100,20 @@ sandbox:
     networkIsolation: required
     # How long an execution pod may take to start (seconds) before the step fails.
     startupTimeoutSeconds: 300
+    # FABRIKANT_K8S_CHAT_PROXY_URL (with `chatMcp.enabled`). Empty: the chat proxy Service of a fabrikant-steps release
+    # named `steps`.
+    chatProxyUrl: ""
+
+# The chat copilot's MCP listener for CLI providers in chat pods (ADR 0078 "Chat copilot"): a port of its own that
+# serves only POST /api/chat/mcp with per-request tokens of logged-in users. Needs `auth.mode` local or oidc, the
+# Kubernetes sandbox runtime and `chat.enabled` in the fabrikant-steps release.
+chatMcp:
+  # Open the listener, its Service and the NetworkPolicy that lets only the chat proxy reach it.
+  enabled: false
+  # Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service.
+  port: 8766
+  # The step namespace's chat proxy pods, the only peers of the listener.
+  chatProxyPodSelector: {fabrikant.dev/component: chat-egress-proxy}
 
 # Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
 env: {}

@@ -843,10 +843,13 @@ def test_for_egress_unknown_profile_fails():
         sandbox.SandboxConfig().for_egress("everything")
 
 
-def test_kubernetes_runtime_refuses_the_chat_profile():
+def test_kubernetes_runtime_needs_the_chat_proxy_for_chat():
     from fabrikant.execution.port import ExecutionRequest
     from fabrikant.k8s.runtime import KubernetesRuntime
+    from fabrikant.k8s.settings import K8sSettings
 
-    runtime = KubernetesRuntime.__new__(KubernetesRuntime)  # no cluster settings needed to refuse
-    with pytest.raises(sandbox.SandboxError, match="chat"):
+    runtime = KubernetesRuntime(K8sSettings(namespace="ns", proxy_url="http://10.0.0.1:8888", gate_image="g"))
+    with pytest.raises(sandbox.SandboxError, match="FABRIKANT_K8S_CHAT_PROXY_URL"):
         runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress=sandbox.EGRESS_CHAT))
+    with pytest.raises(sandbox.SandboxError, match="everything"):
+        runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress="everything"))

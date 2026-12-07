@@ -78,7 +78,7 @@ EXPECTED_ACCESS = {
         "PUT /api/connections/<name>",
         "DELETE /api/connections/<name>",
     ],
-    SIGNED: ["POST /api/chat/mcp", "POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
+    SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
 }
 
 
@@ -98,9 +98,13 @@ def test_every_route_has_the_expected_access():
     assert len(actual) == len(ROUTES), "a route is listed twice"
 
 
-def test_exactly_the_intake_routes_and_the_chat_mcp_endpoint_skip_the_auth_checks():
-    # The chat copilot's MCP endpoint authenticates itself with the token of one chat request (ADR 0078).
-    assert sorted(r.prefix for r in ROUTES if r.signed) == sorted((*INTAKE_PATH_PREFIXES, mcp_http.PATH))
+def test_exactly_the_intake_routes_skip_the_auth_checks():
+    assert sorted(r.prefix for r in ROUTES if r.signed) == sorted(INTAKE_PATH_PREFIXES)
+
+
+def test_the_chat_mcp_endpoint_is_not_on_the_main_server():
+    # It has its own listener (ADR 0078 "Chat copilot"): the HTTP API never serves it.
+    assert find_route(ROUTES, "POST", mcp_http.PATH) is None
 
 
 @pytest.mark.parametrize("route", ROUTES, ids=_key)

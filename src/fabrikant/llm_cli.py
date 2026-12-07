@@ -137,7 +137,9 @@ class _CopilotChat(CopilotBackend):
         if self.mcp is None:
             return cmd + ["--available-tools", ""]
         cmd += ["--additional-mcp-config", f"@{MCP_CONFIG_PATH}", "--allow-tool", MCP_SERVER_NAME]
-        cmd += ["--deny-tool", "shell", "--deny-tool", "write"]
+        # Only the MCP server: no shell, no file reads or writes (the token file lives in HOME), no fetches.
+        for kind in ("shell", "write", "read", "url", "memory"):
+            cmd += ["--deny-tool", kind]
         return self.mcp.wrap(_COPILOT_MCP_FORMAT, cmd)
 
 
@@ -189,10 +191,11 @@ def _run(
         time.sleep(_POLL_INTERVAL_S)
 
 
-def _with_mcp(backend: OneShotCliBackend, mcp: McpAccess | None) -> OneShotCliBackend:
-    """A chat call with tools: the token in the session's environment, the chat egress profile."""
+def _with_mcp(backend: OneShotCliBackend, mcp: McpAccess | None, chat: bool) -> OneShotCliBackend:
+    """A chat call: the chat egress profile; with tools also the token in the session's environment."""
     if mcp is not None:
         backend.extra_env[MCP_TOKEN_ENV] = mcp.token
+    if mcp is not None or chat:
         backend.egress = sandbox.EGRESS_CHAT
     return backend
 
@@ -205,18 +208,21 @@ def _call(
     timeout: int,
     cancel_event: threading.Event | None,
     mcp: McpAccess | None = None,
+    chat: bool = False,
 ) -> dict:
     """One call of a known CLI → the adapter's final poll result."""
     sandboxed = sandbox.sandbox_enabled()
-    if mcp is not None and not sandboxed:
+    if (mcp is not None or chat) and not sandboxed:
         # The copilot's tools only ever reach a sandboxed CLI (ADR 0078, "Chat copilot", 4).
         raise LlmCliError(t("llm_cli.mcp_needs_sandbox", var=sandbox.ENABLE_VAR), FailureKind.ENVIRONMENT)
     with _workdir(sandboxed) as workdir:
         if cli == "claude":
             with _system_file(system, workdir, sandboxed) as system_file:
-                return _run(_with_mcp(_ClaudeChat(model, system_file, mcp), mcp), user, workdir, timeout, cancel_event)
+                return _run(
+                    _with_mcp(_ClaudeChat(model, system_file, mcp), mcp, chat), user, workdir, timeout, cancel_event
+                )
         prompt = f"{system}\n\n---\n\n{user}"  # copilot has no system prompt option
-        return _run(_with_mcp(_CopilotChat(model=model, mcp=mcp), mcp), prompt, workdir, timeout, cancel_event)
+        return _run(_with_mcp(_CopilotChat(model=model, mcp=mcp), mcp, chat), prompt, workdir, timeout, cancel_event)
 
 
 def complete(
@@ -228,12 +234,14 @@ def complete(
     cancel_event: threading.Event | None = None,
     *,
     mcp: McpAccess | None = None,
+    chat: bool = False,
 ) -> tuple[str, dict]:
-    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``. ``mcp``: see :class:`McpAccess`."""
+    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``. ``mcp``: see :class:`McpAccess`; ``chat``:
+    a chat call without tools — also only in the sandbox, behind the chat egress proxy."""
     if cli not in CLIS:
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)
     try:
-        res = _call(cli, model, system, user, timeout, cancel_event, mcp)
+        res = _call(cli, model, system, user, timeout, cancel_event, mcp, chat)
     except (sandbox.SandboxError, OSError) as e:  # container or CLI could not be started
         raise LlmCliError(f"{cli}: {e}", FailureKind.ENVIRONMENT) from e
     if res["status"] != "done":

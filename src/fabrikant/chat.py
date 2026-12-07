@@ -6,6 +6,7 @@ import contextlib
 import re
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -373,8 +374,6 @@ def _chat_alert_test(project: str | None) -> str:
 
 #: Runs per project the context summary looks at for the latest status of each loop.
 _SUMMARY_RUNS = 30
-#: Principal name of chat requests without a login (auth mode ``none``).
-LOCAL_USER = "local"
 
 
 def _context_summary(specs: dict[str, dict]) -> str:
@@ -404,28 +403,24 @@ def _cancelled(cancel_event: threading.Event | None) -> bool:
 
 
 def _ask_copilot(
-    prov: dict, sys_prompt: str, message: str, scope: ChatScope, cancel_event: threading.Event | None
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
 ) -> tuple[str | None, str]:
-    """The copilot's answer with its read-only tools → ``(text, finish_reason)``.
+    """The copilot's answer → ``(text, finish_reason)``; with ``scope`` (a logged-in user) with its tools.
 
-    A CLI provider runs only in the sandbox and reaches the tools over MCP with a token for this request; an HTTP
-    provider gets them as function calling, run in-process as the same principal (ADR 0078, "Chat copilot")."""
+    A CLI provider runs only in the sandbox, behind the chat egress proxy; with tools it reaches them over MCP with a
+    token for this request. An HTTP provider gets them as function calling, run in-process as the same principal
+    (ADR 0078, "Chat copilot"). Without ``scope`` there are no tools at all (ADR 0064 "Profiles")."""
     from .copilot import fncall, mcp_http  # local: the tools read through mcp_server, which imports this module
-    from .copilot import scope as copilot_scope
 
     if prov.get("cli"):
-        if reason := mcp_http.cli_unavailable_reason():
+        if reason := mcp_http.cli_unavailable_reason(with_tools=scope is not None):
             raise CopilotRefused(t("chat.cli_refused", name=prov["name"], reason=reason))
-        with copilot_scope.minted(scope) as token:
-            res = llm_registry.complete(
-                prov,
-                sys_prompt,
-                message,
-                max_tokens=_CHAT_MAX_TOKENS,
-                timeout=_CHAT_TIMEOUT_S,
-                cancel_event=cancel_event,
-                mcp=llm_cli.McpAccess(mcp_http.endpoint_url(), token),
-            )
+        with _cli_slot(scope.user if scope else ""):
+            return _ask_cli(prov, sys_prompt, message, scope, cancel_event)
+    if scope is None:
+        res = llm_registry.complete(
+            prov, sys_prompt, message, max_tokens=_CHAT_MAX_TOKENS, timeout=_CHAT_TIMEOUT_S, cancel_event=cancel_event
+        )
         return res["text"], res["finish_reason"]
     try:
         ans = fncall.answer(
@@ -442,15 +437,57 @@ def _ask_copilot(
     return ans.text, ans.finish_reason
 
 
+#: Chat CLI executions (containers or pods) one user may have at once; more are refused, so one session cannot
+#: churn the sandbox runtime.
+CLI_CHATS_PER_USER = 2
+_cli_chats: dict[str, int] = {}
+_cli_chats_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _cli_slot(user: str) -> Iterator[None]:
+    """A slot for one chat CLI execution of ``user`` (``""``: chats without a login share one budget)."""
+    with _cli_chats_guard:
+        if _cli_chats.get(user, 0) >= CLI_CHATS_PER_USER:
+            raise CopilotRefused(t("chat.cli_busy", limit=CLI_CHATS_PER_USER))
+        _cli_chats[user] = _cli_chats.get(user, 0) + 1
+    try:
+        yield
+    finally:
+        with _cli_chats_guard:
+            _cli_chats[user] -= 1
+
+
+def _ask_cli(
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+) -> tuple[str | None, str]:
+    """A CLI provider in the chat sandbox; with ``scope`` it reaches the tools over MCP with a token for this
+    request, revoked when it ends."""
+    from .copilot import mcp_http
+    from .copilot import scope as copilot_scope
+
+    common = {"max_tokens": _CHAT_MAX_TOKENS, "timeout": _CHAT_TIMEOUT_S, "cancel_event": cancel_event}
+    if scope is None:
+        res = llm_registry.complete(prov, sys_prompt, message, chat_sandbox=True, **common)
+        return res["text"], res["finish_reason"]
+    with copilot_scope.minted(scope) as token:
+        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token)
+        res = llm_registry.complete(prov, sys_prompt, message, mcp=access, **common)
+    return res["text"], res["finish_reason"]
+
+
 class CopilotRefused(Exception):
     """The copilot does not answer (a CLI provider without the sandbox, a cancelled request): the message says why."""
 
 
 def _llm_chat(
-    message: str, cancel_event: threading.Event | None = None, req_id: str = "", who: Principal | None = None
+    message: str, cancel_event: threading.Event | None = None, req_id: str = "", tool_user: Principal | None = None
 ) -> str | None:
-    """The copilot (active provider) answers ``message`` with its read-only tools. Without a provider → None.
+    """The copilot (active provider) answers ``message``. Without a provider → None.
 
+    ``tool_user``: the logged-in user of a session (never auth mode ``none``, never the API token). Only then does the
+    copilot get its tools, narrowed to the user's role (ADR 0030) and acting as ``chat:<user>``; otherwise it answers
+    from the summary and the reply says that tools need a login.
     ``cancel_event``: if set → '⊘ cancelled' is returned (an HTTP call ends in the background, a CLI is killed)."""
     from .copilot import scope as copilot_scope
     from .copilot import tools as copilot_tools
@@ -461,12 +498,14 @@ def _llm_chat(
     sys_prompt = f"{t('chat.sys_prompt')}\n\n{t('chat.sys_summary_header')}\n{_context_summary(load_projects())}"
     if _cancelled(cancel_event):
         return t("chat.cancelled")
-    scope = copilot_scope.ChatScope(
-        user=who.name if who else LOCAL_USER,
-        chat_id=req_id,
-        tools=copilot_tools.TOOL_NAMES,
-        expires_at=time.monotonic() + _CHAT_TIMEOUT_S + copilot_scope.TTL_MARGIN_S,
-    )
+    scope = None
+    if tool_user is not None and auth.mode() != auth.MODE_NONE and tool_user.role in auth.ROLES:
+        scope = copilot_scope.for_user(
+            tool_user,
+            req_id,
+            copilot_tools.tools_for(tool_user.role),
+            time.monotonic() + _CHAT_TIMEOUT_S + copilot_scope.TTL_MARGIN_S,
+        )
     try:
         text, finish_reason = _ask_copilot(prov, sys_prompt, message, scope, cancel_event)
     except CopilotRefused as e:
@@ -477,7 +516,7 @@ def _llm_chat(
         return t("chat.llm_failed", error=e)
     if not text:
         return t("chat.llm_empty", reason=finish_reason)
-    text = text.strip()
+    text = text.strip() + ("" if scope is not None else t("chat.tools_need_login"))
     # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
     # at the end is a truncation that can still yield a complete, usable YAML.
     m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
@@ -513,7 +552,15 @@ def _llm_chat(
     return text
 
 
-def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal | None = None) -> str:
+def _chat(
+    message: str,
+    project_hint: str = "",
+    req_id: str = "",
+    who: Principal | None = None,
+    tool_user: Principal | None = None,
+) -> str:
+    """A chat message: a command, or the copilot. ``who`` audits commands; ``tool_user`` is the logged-in user whose
+    session gives the copilot its tools (see :func:`_llm_chat`)."""
     m = message.strip()
     low = m.lower()
     parts = m.split()
@@ -599,7 +646,7 @@ def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal
         req_id = config.now_id()
     cancel_event = _register_chat(req_id)
     try:
-        ans = _llm_chat(message, cancel_event, req_id, who)
+        ans = _llm_chat(message, cancel_event, req_id, tool_user)
     finally:
         _finish_chat(req_id)
     if ans is None:
