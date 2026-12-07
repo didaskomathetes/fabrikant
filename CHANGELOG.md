@@ -145,6 +145,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `human_input` notice on an escalated PR or issue now shows what is asked: the question, why and the options
+  (`what`, numbered `choices`) quoted under "Question", with a link to the marker comment; the answered notice
+  quotes the answer (not the note). Quoted text is cut at 3000 characters ("full text in the inbox"), `@mentions`
+  get a zero-width space so they do not ping, and HTML tags and comments (forged markers, `<human_decision>`) are
+  escaped. The notice keeps its marker, so builders still skip it.
 - Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
   has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
   developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs
