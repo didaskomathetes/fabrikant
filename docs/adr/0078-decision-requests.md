@@ -125,7 +125,8 @@ flowchart LR
      landed after the run branched into the patch). The server validates that `base_sha` is an object on the
      remote and an ancestor of the pending commits. The push is a fast-forward, never a force push; if the
      remote branch moved (or, for a new branch, now exists), the request is `stale`.
-   - The effect applies the patch on `base_sha` and creates one commit through the code host as the push
+   - The effect applies the patch on `base_sha` (merged with the request's `merged` commits, if any) and creates
+     one commit through the code host as the push
      identity, so it is signed. The commit carries the trailer `Fabrikant-Decision: <dr_id>` (the idempotency
      key, 13). Where the run's own commit is available (shared repository), the resulting tree must equal it,
      otherwise the effect fails.
@@ -141,6 +142,12 @@ flowchart LR
      no push identity, and the protected change never reaches the remote. A `block` path is judged on the net
      patch for the same reason: squashing removes it from the pushed history, so refusing on history would only
      refuse pushes that cannot publish it.
+   - **Merged-in published commits are not the run's change.** When the run merged published commits into its
+     branch (typically the base branch, to resolve conflicts), the net patch and the history are judged against
+     the push base merged with those commits: only the run's own change — including its conflict resolution —
+     counts. The request names those commits (`merged`); the reviewed patch is only the run's own change, and
+     the effect (or a squash) creates a merge commit whose parents are the push base and the merged commits, so
+     the remote branch never presents the base branch's changes as the run's own.
 
 5. **Only humans decide, and only by a deterministic action.** Responding needs a human principal with the
    `operator` role (ADR 0030), through a UI control with a CSRF token or a CLI command. Agent actors — runs, MCP
