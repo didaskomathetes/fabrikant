@@ -227,7 +227,9 @@ def notice(req: DecisionRequest, event: str) -> str:
         if answer := str(req.response or "").strip():
             # The comment is public on a public repository: a secret-shaped answer stays in the inbox.
             withheld = bool(secret_shapes(answer))
-            text += "\n\n" + (t("escalation.notice_answer_withheld") if withheld else _quoted(t("escalation.notice_answer"), answer))
+            text += "\n\n" + (
+                t("escalation.notice_answer_withheld") if withheld else _quoted(t("escalation.notice_answer"), answer)
+            )
     elif event == "given-up":
         text = t("escalation.notice_given_up", where=where)
     else:
