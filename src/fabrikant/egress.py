@@ -82,6 +82,11 @@ CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
 CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
 CHAT_SANDBOX_SUBNET = "172.29.0.0/16"
 CHAT_SANDBOX_SUBNET_VAR = "FABRIKANT_CHAT_SANDBOX_SUBNET"
+# The chat proxy's own bridge to the outside: the host side of this bridge (its gateway, the first address) is the
+# only place besides loopback where the chat MCP listener needs to listen, and only the chat proxy sits on it.
+CHAT_EGRESS_NET = "fabrikant-chat-egress"
+CHAT_EGRESS_SUBNET = "172.30.0.0/16"
+CHAT_EGRESS_SUBNET_VAR = "FABRIKANT_CHAT_EGRESS_SUBNET"
 CHAT_PORT_VAR = "FABRIKANT_CHAT_EGRESS_PORT"
 CHAT_DEFAULT_PORT = 8898
 CHAT_ALLOWLIST_VAR = "FABRIKANT_CHAT_EGRESS_ALLOWLIST"
@@ -116,8 +121,13 @@ class ProxyProfile:
     conf_subdir: str
     builtin_allowlist: tuple[str, ...]
     allowlist_var: str
+    #: The bridge with internet the proxy lives on, and its subnet.
+    egress_net: str = EGRESS_NET
+    egress_subnet: str = EGRESS_SUBNET
+    egress_subnet_var: str = EGRESS_SUBNET_VAR
     allowlist_file_var: str = ""
-    #: The proxy resolves `host.docker.internal` to the host (the chat MCP endpoint usually lives there).
+    #: The proxy resolves `host.docker.internal` to the host side of its own bridge (the gateway of
+    #: ``egress_subnet``): the chat MCP listener binds there, not on `docker0`, so no other container reaches it.
     host_gateway: bool = False
 
 
@@ -145,6 +155,9 @@ CHAT_PROFILE = ProxyProfile(
     conf_subdir="egress-chat",
     builtin_allowlist=CHAT_BUILTIN_ALLOWLIST,
     allowlist_var=CHAT_ALLOWLIST_VAR,
+    egress_net=CHAT_EGRESS_NET,
+    egress_subnet=CHAT_EGRESS_SUBNET,
+    egress_subnet_var=CHAT_EGRESS_SUBNET_VAR,
     host_gateway=True,
 )
 
@@ -189,13 +202,17 @@ class EgressConfig:
             port=port,
             image=env.get(IMAGE_VAR, "") or DEFAULT_IMAGE,
             allowlist=tuple(load_allowlist(env, profile)),
-            egress_subnet=_validated_subnet(EGRESS_SUBNET_VAR, env.get(EGRESS_SUBNET_VAR, "") or EGRESS_SUBNET),
+            egress_subnet=_validated_subnet(
+                profile.egress_subnet_var, env.get(profile.egress_subnet_var, "") or profile.egress_subnet
+            ),
             sandbox_subnet=_validated_subnet(profile.sandbox_subnet_var, sandbox_subnet),
             conf_dir=config.STATE_DIR / profile.conf_subdir,
             profile=profile,
         )
         if ipaddress.ip_network(cfg.egress_subnet).overlaps(ipaddress.ip_network(cfg.sandbox_subnet)):
-            raise RuntimeError(t("egress.and_must_not_overlap", v1=EGRESS_SUBNET_VAR, v2=profile.sandbox_subnet_var))
+            raise RuntimeError(
+                t("egress.and_must_not_overlap", v1=profile.egress_subnet_var, v2=profile.sandbox_subnet_var)
+            )
         return cfg
 
     @property
@@ -209,6 +226,11 @@ class EgressConfig:
     def agent_proxy_url(self) -> str:
         """Proxy URL from the clients' point of view (name in the sandbox network, container port)."""
         return proxy_url(self.profile)
+
+    @property
+    def host_gateway_ip(self) -> str:
+        """The host's address on the proxy's bridge (the first address of ``egress_subnet``)."""
+        return str(next(ipaddress.ip_network(self.egress_subnet).hosts()))
 
     @property
     def log_path(self) -> Path:
@@ -441,7 +463,7 @@ def ensure_networks(cfg: EgressConfig) -> None:
     Subnets are PINNED — the `Allow` lines in the proxy config reference
     exactly these values (without a pin Docker allocates from the default pool, and
     rendered `Allow` lines would never hit the real container IPs)."""
-    _ensure_network(EGRESS_NET, cfg.egress_subnet, internal=False)
+    _ensure_network(cfg.profile.egress_net, cfg.egress_subnet, internal=False)
     _ensure_network(cfg.profile.sandbox_net, cfg.sandbox_subnet, internal=True)
 
 
@@ -451,7 +473,7 @@ def start(cfg: EgressConfig) -> str:
     conf, flt, log_dir = write_proxy_config(cfg)
     name, sandbox_net = cfg.profile.container, cfg.profile.sandbox_net
     _docker("rm", "-f", name)  # idempotent
-    hosts = ["--add-host", "host.docker.internal:host-gateway"] if cfg.profile.host_gateway else []
+    hosts = ["--add-host", f"host.docker.internal:{cfg.host_gateway_ip}"] if cfg.profile.host_gateway else []
     r = _docker(
         "run",
         "-d",
@@ -475,7 +497,7 @@ def start(cfg: EgressConfig) -> str:
         "--pids-limit",
         str(PROXY_PIDS_LIMIT),
         "--network",
-        EGRESS_NET,
+        cfg.profile.egress_net,
         *hosts,
         "-p",
         f"127.0.0.1:{cfg.port}:{PROXY_PORT_IN_CONTAINER}",
@@ -544,7 +566,7 @@ def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
             "egress.running_on_127_0_0",
             v1=profile.container,
             v2=cfg.port,
-            v3=EGRESS_NET,
+            v3=profile.egress_net,
             v4=profile.sandbox_net,
             v5=len(cfg.allowlist),
         )

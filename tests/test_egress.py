@@ -429,6 +429,12 @@ def test_chat_config_from_env(monkeypatch, tmp_path):
     cfg = egress.EgressConfig.from_env(env, profile=egress.CHAT_PROFILE)
     assert cfg.port == 9001
     assert cfg.sandbox_subnet == egress.CHAT_SANDBOX_SUBNET
+    assert cfg.egress_subnet == egress.CHAT_EGRESS_SUBNET and cfg.host_gateway_ip == "172.30.0.1"
+    own = egress.EgressConfig.from_env(
+        {**env, egress.CHAT_EGRESS_SUBNET_VAR: "10.9.0.0/24"}, profile=egress.CHAT_PROFILE
+    )
+    assert own.host_gateway_ip == "10.9.0.1"
+    assert egress.EgressConfig.from_env(env).egress_subnet == egress.EGRESS_SUBNET  # the agents' bridge is unchanged
     assert cfg.conf_dir.name == "egress-chat"
     assert cfg.agent_proxy_url == f"http://{egress.CHAT_PROXY_CONTAINER}:{egress.PROXY_PORT_IN_CONTAINER}"
 
@@ -440,6 +446,7 @@ def test_start_chat_proxy_on_its_own_network(tmp_path, monkeypatch):
     cfg = egress.EgressConfig(
         conf_dir=tmp_path,
         profile=egress.CHAT_PROFILE,
+        egress_subnet=egress.CHAT_EGRESS_SUBNET,
         sandbox_subnet=egress.CHAT_SANDBOX_SUBNET,
         port=egress.CHAT_DEFAULT_PORT,
         allowlist=("api.anthropic.com", "host.docker.internal"),
@@ -455,7 +462,10 @@ def test_start_chat_proxy_on_its_own_network(tmp_path, monkeypatch):
     ]
     run = calls[3]
     assert run[run.index("--name") + 1] == egress.CHAT_PROXY_CONTAINER
-    assert run[run.index("--add-host") + 1] == "host.docker.internal:host-gateway"
+    # Its own bridge, and `host.docker.internal` is the host side of that bridge, not docker0's host-gateway.
+    assert calls[0] == ["network", "create", "--subnet", egress.CHAT_EGRESS_SUBNET, egress.CHAT_EGRESS_NET]
+    assert run[run.index("--network") + 1] == egress.CHAT_EGRESS_NET != egress.EGRESS_NET
+    assert run[run.index("--add-host") + 1] == "host.docker.internal:172.30.0.1"
     assert f"127.0.0.1:{egress.CHAT_DEFAULT_PORT}:{egress.PROXY_PORT_IN_CONTAINER}" in run
     assert calls[4] == ["network", "connect", egress.CHAT_SANDBOX_NET, egress.CHAT_PROXY_CONTAINER]
     assert (tmp_path / "filter.txt").read_text().count("\n") == 2

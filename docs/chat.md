@@ -92,10 +92,18 @@ needs `FABRIKANT_SANDBOX=1` and a runtime with a chat egress profile; for tools 
 it. Both need authentication: with `FABRIKANT_AUTH=none` the server refuses to start while either is set. The main
 server (`FABRIKANT_HOST`) stays where it is, loopback included: never expose it for the chat.
 
-- **Docker:** bind the listener to an address the chat proxy reaches, e.g. the `docker0` gateway
-  (`FABRIKANT_CHAT_MCP_LISTEN=172.17.0.1:8766`, `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:8766`; the chat
-  proxy resolves `host.docker.internal` to the host). `fabrikant egress start` starts the chat proxy beside the
-  agents' proxy once `FABRIKANT_CHAT_MCP_URL` is set. Chat containers run on their own internal network
+- **Docker:** the chat proxy has a bridge of its own to the outside, `fabrikant-chat-egress`
+  (`FABRIKANT_CHAT_EGRESS_SUBNET`, default `172.30.0.0/16`); no other container is on it, and the proxy resolves
+  `host.docker.internal` to the host side of that bridge, its first address. Bind the listener there and nowhere
+  else: `FABRIKANT_CHAT_MCP_LISTEN=172.30.0.1:8766`, `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:8766`. Run
+  `fabrikant egress start` (it starts the chat proxy beside the agents' proxy once `FABRIKANT_CHAT_MCP_URL` is set,
+  and creates the bridge) before the server, which binds the listener at start. Do not bind it on `docker0`
+  (`172.17.0.1`): every container on the default bridge reaches that address. This works where the bridge's
+  gateway is an address of the host (Linux, rootful Docker or Podman). With rootless Docker or Podman, or Docker
+  Desktop, the bridge lives in a namespace or VM of its own: there the listener needs an address the VM or
+  namespace forwards to, which other containers may reach as well — the residual risk is that they reach the
+  listener, which still requires a live chat token (minted per request, revoked when it ends).
+  Chat containers run on their own internal network
   (`fabrikant-chat-sandbox`) behind their own proxy, whose allowlist is only the chat CLIs' API hosts
   (`api.anthropic.com`, `api.githubcopilot.com`, `api.individual.githubcopilot.com`, `opencode.ai`), the listener's host and
   `FABRIKANT_CHAT_EGRESS_ALLOWLIST` (e.g. your Copilot plan's host). Nothing of the agents' allowlist applies; the
