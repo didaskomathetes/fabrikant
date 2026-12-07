@@ -5,6 +5,9 @@ Amendment 2026-11-22: scope clarified as the *local* profile; hardening and opt-
 hosted profile deferred to a future ADR.
 Amendment 2026-11-23: the transport is the official MCP Python SDK instead of hand-rolled JSON-RPC
 (reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in); references fixed 2026-12-02.
+Amendment 2026-12-07 (ADR 0078, "Chat copilot"): the chat copilot's read-only tool set is also served over HTTP
+(`POST /api/chat/mcp`, the SDK's streamable-HTTP app) for one principal with a token per chat request; the hosted
+profile below stays open.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
