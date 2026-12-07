@@ -19,7 +19,7 @@ All notable changes to fabrikant are documented here. The format follows
   - A target-repository spec (`.fabrikant/fabrikant.yaml`) gets a branch `fabrikant/spec-change/<id>` and a pull
     request when the request is created; the server's reconcile mirrors a merge as `applied` and a close as
     `rejected`, and fabrikant refuses a response.
-  - The chat copilot's one write tool, `create_spec_change`; its prompt carries the latest decisions on each
+  - The chat copilot's one write tool, `create_spec_change` (logged-in `operator` and up, as `chat:<user>`); its prompt carries the latest decisions on each
     project's spec changes as trusted `<human_decision>` blocks, so a rejection's note steers the next suggestion.
     MCP clients use `create_decision_request` with `kind: spec_change` (only with `--allow-spec-write`).
   - Pending JSON proposals become requests at server start (stale ones are closed with the reason).

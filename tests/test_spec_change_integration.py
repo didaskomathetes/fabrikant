@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +29,7 @@ from pathlib import Path
 import pytest
 from helpers import not_none
 
-from fabrikant import chat, config, llm, spec_proposals, specs
+from fabrikant import auth, chat, config, llm, spec_proposals, specs
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.copilot import tools
 from fabrikant.decisions import service, spec_change, store
@@ -49,7 +50,20 @@ LINT = {"lint": {"steps": [{"type": "shell", "cmd": "ruff check"}]}}
 @pytest.fixture(autouse=True)
 def _english(monkeypatch):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")  # the copilot's tools exist only for logged-in users
     monkeypatch.delenv(spec_change.KUBERNETES_ENV, raising=False)
+
+
+ANN = auth.Principal("ann", auth.OPERATOR)
+
+
+def test_a_viewer_cannot_ask_for_a_change_an_operator_can(project):
+    """RBAC in the registry (ADR 0030): create_spec_change needs operator; the request names the session user."""
+    refused = _ask("p", {"loops": LINT}, role=auth.VIEWER)
+    assert "create_spec_change" in refused["error"]
+    assert service.list_requests(store.Query(kind="spec_change")).items == []
+    req = service.get(_ask("p", {"loops": LINT}, role=auth.OPERATOR)["id"])
+    assert (req.source, req.requested_by) == ("chat:ada", "chat:ada")
 
 
 # ---------------------------------------------------------------- fixtures
@@ -68,16 +82,23 @@ def project(projects_dir, tmp_path) -> Path:
     return spec
 
 
-def _scope(user: str = "ada") -> copilot_scope.ChatScope:
-    return copilot_scope.ChatScope(user=user, chat_id="c", tools=tools.TOOL_NAMES)
+def _scope(user: str = "ada", role: str = auth.OPERATOR) -> copilot_scope.ChatScope:
+    """A logged-in user's chat scope, as the chat builds it (tools narrowed to the role)."""
+    return copilot_scope.for_user(auth.Principal(user, role), "c", tools.tools_for(role), float("inf"))
 
 
-def _ask(project: str, patch: dict, *, base_hash: str | None = None, reason: str = "lint before build") -> dict:
-    """The copilot's tool, as function calling runs it."""
-    h = base_hash or json.loads(tools.call("get_spec", {"project": project}, _scope()).text)["_hash"]
-    result = tools.call(
-        "create_spec_change", {"project": project, "base_hash": h, "patch": patch, "reason": reason}, _scope()
-    )
+def _ask(
+    project: str,
+    patch: dict,
+    *,
+    base_hash: str | None = None,
+    reason: str = "lint before build",
+    role: str = auth.OPERATOR,
+) -> dict:
+    """The copilot's tool, as function calling runs it for a logged-in user with ``role``."""
+    h = base_hash or json.loads(tools.call("get_spec", {"project": project}, _scope(role=role)).text)["_hash"]
+    args = {"project": project, "base_hash": h, "patch": patch, "reason": reason}
+    result = tools.call("create_spec_change", args, _scope(role=role))
     return {"error": result.text} if result.error else json.loads(result.text)
 
 
@@ -115,7 +136,7 @@ def test_reject_needs_a_note_and_the_note_steers_the_next_suggestion(project, st
     service.respond(req.id, "reject", "keep lint out of p, CI runs it", actor=OPERATOR)
     stub_llm.script = [{"content": "understood"}]
 
-    assert chat._chat("add a lint loop to p") == "understood"
+    assert chat._chat("add a lint loop to p", tool_user=ANN) == "understood"
 
     system = stub_llm.requests[0]["messages"][0]["content"]
     assert f'name="{req.id}"' in system and "<human_decision nonce=" in system
@@ -134,7 +155,8 @@ def test_agents_never_respond(project):
     assert service.get(req.id).status is S.PENDING
 
 
-def test_the_api_creates_and_a_human_decides(project, live_server, clean_token):
+def test_the_api_creates_and_a_human_decides(project, live_server, clean_token, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")  # the local operator (ADR 0078 decision 5): the API, not the chat
     url = live_server()
     h = specs.spec_hash(project)
     body = {"kind": "spec_change", "project": "p", "subject": {"base_hash": h, "patch": {"description": "via API"}}}
@@ -508,11 +530,11 @@ def test_the_copilot_asks_through_function_calling(project, stub_llm):
         {"content": "asked a human"},
     ]
 
-    assert chat._chat("add a lint loop to p") == "asked a human"
+    assert chat._chat("add a lint loop to p", tool_user=ANN) == "asked a human"
 
     created = json.loads(stub_llm.requests[2]["messages"][-1]["content"])
     req = service.get(created["id"])
-    assert (req.kind, req.status, req.requested_by) == ("spec_change", S.PENDING, "chat:local")
+    assert (req.kind, req.status, req.requested_by, req.source) == ("spec_change", S.PENDING, "chat:ann", "chat:ann")
     assert created["link"].endswith(f"#/requests/{req.id}")
     assert "lint" not in project.read_text()
 
@@ -526,3 +548,50 @@ def _post(url: str, body: dict) -> dict:
     )
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
+
+
+def test_over_mcp_the_role_decides_and_the_request_names_the_user(project):
+    """The same RBAC on the MCP listener: a viewer's token neither lists nor calls create_spec_change; an operator's
+    creates a request whose source and requester are the session user."""
+    from fabrikant.copilot import mcp_http
+
+    listener = not_none(mcp_http.start_listener(("127.0.0.1", 0)))
+    url = f"http://127.0.0.1:{listener.server_address[1]}{mcp_http.PATH}"
+    h = specs.spec_hash(project)
+    call = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "create_spec_change",
+            "arguments": {"project": "p", "base_hash": h, "patch": {"description": "via MCP"}, "reason": "clearer"},
+        },
+    }
+    try:
+        with copilot_scope.minted(_scope("vera", auth.VIEWER)) as token:
+            listed = _mcp_post(url, token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            assert "create_spec_change" not in {t["name"] for t in listed[1]["result"]["tools"]}
+            assert _mcp_post(url, token, call)[0] == 403
+        with copilot_scope.minted(_scope("olga", auth.OPERATOR)) as token:
+            status, body = _mcp_post(url, token, call)
+    finally:
+        listener.shutdown()
+        listener.server_close()
+    assert status == 200 and not body["result"]["isError"]
+    req = service.get(body["result"]["structuredContent"]["id"])
+    assert (req.source, req.requested_by, req.status) == ("chat:olga", "chat:olga", S.PENDING)
+
+
+def _mcp_post(url: str, token: str, message: dict) -> tuple[int, dict]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    req = urllib.request.Request(url, data=json.dumps(message).encode(), method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")

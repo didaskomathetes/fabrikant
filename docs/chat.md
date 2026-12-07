@@ -52,7 +52,7 @@ The copilot reads fabrikant through one read-only tool set (ADR 0078, "Chat copi
 | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
 | `list_decision_requests`, `get_decision_request` | decision requests, one with its rendered review |
 | `get_schedule` | the cron outlook: next times, last run, state, one-time overrides |
-| `create_spec_change` | the one write: a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
+| `create_spec_change` | the one write (`operator` and up): a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
 
 Nothing in the set starts, pauses, cancels or decides anything, or reaches connections, providers or secrets.
 Results are masked like everything fabrikant hands to an agent (secret-looking keys, secret patterns, known secret
@@ -76,7 +76,8 @@ call, for function calling and MCP alike.
 `create_spec_change` takes the project, the `_hash` from `get_spec`, a patch (`loops` merged per loop,
 `remove_loops`, `description`, `max_parallel`) and a reason. fabrikant renders the complete new spec, validates it,
 refuses a stale hash and secret values the change introduces (a masked value sent back keeps the spec's own), and
-stores a `spec_change` request (ADR 0078, stage 3) as the chat agent `chat:<user>`. The copilot answers with the
+stores a `spec_change` request (ADR 0078, stage 3) as the chat agent `chat:<user>` of the logged-in user (its
+`source` and requester); a `viewer` cannot call it. The copilot answers with the
 request's link. A human decides in the approvals inbox, where the review shows the whole diff and the complete new
 spec; a spec in the projects directory is written on approval, a spec in a target repository gets a pull request
 whose merge or close decides. A rejection needs a note, and the copilot's next prompt carries the latest decisions

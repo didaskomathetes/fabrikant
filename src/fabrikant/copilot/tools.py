@@ -201,7 +201,9 @@ def create_spec_change(
     if chat is None:
         raise ToolError(t("copilot.no_principal"))
     if not permitted(chat, "create_spec_change"):  # also when reached through the MCP app (RBAC in the registry)
-        raise ToolError(t("copilot.tool_not_allowed", tool="create_spec_change", allowed=", ".join(sorted(tools_for(chat.role)))))
+        raise ToolError(
+            t("copilot.tool_not_allowed", tool="create_spec_change", allowed=", ".join(sorted(tools_for(chat.role))))
+        )
     subject = {"base_hash": base_hash, "patch": patch.to_payload(), "reason": reason}
     try:
         req = decision_service.create("spec_change", subject, actor=chat.actor, project=project)

@@ -23,7 +23,7 @@ SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 @pytest.fixture
 def chat_scope() -> copilot_scope.ChatScope:
-    return copilot_scope.ChatScope(user="ada", chat_id="c1", tools=tools.TOOL_NAMES)
+    return copilot_scope.ChatScope(user="ada", chat_id="c1", tools=tools.TOOL_NAMES, role="operator")
 
 
 @pytest.fixture
@@ -258,6 +258,10 @@ def test_rbac_in_the_registry():
 
     for role in auth.ROLES:
         assert {"get_spec", "list_runs", "get_run_log"} <= tools.tools_for(role)
+    assert "create_spec_change" not in tools.tools_for(auth.VIEWER)
+    assert "create_spec_change" in tools.tools_for(auth.OPERATOR) and "create_spec_change" in tools.tools_for(
+        auth.ADMIN
+    )
     assert tools.tools_for("nobody") == frozenset()
     scope = copilot_scope.ChatScope(user="x", chat_id="c", tools=tools.TOOL_NAMES, role="nobody")
     assert not tools.permitted(scope, "get_spec")

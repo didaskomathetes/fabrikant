@@ -643,7 +643,8 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
    `apply <project>` and its yaml proposals, `/api/spec-proposals*`, the proposal path of the inbox,
    `fabrikant proposals`, and the MCP tools `propose_spec_change`/`list_spec_proposals`. MCP clients create a
    `spec_change` with `create_decision_request`, still only with `--allow-spec-write`; the chat copilot with its one
-   write tool, `create_spec_change` ("Chat copilot", 1).
+   write tool, `create_spec_change` ("Chat copilot", 1), only for a logged-in `operator` (or `admin`), as
+   `chat:<user>` — the request's `source` and requester name the session user ("Chat copilot", 2).
 7. **Not part of this stage:** the server policy of decision 7 (limits per source, `self_approval`, #343) — the
    chat's requests are bounded by its token's call budget only; specs managed in the database (decision 11).
 
