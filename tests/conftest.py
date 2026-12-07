@@ -41,7 +41,7 @@ SERVER_POLL_INTERVAL_S = 0.01
 # Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
 # The stand-in agent CLIs in STUB_DIR (also in the stub image).
-STUB_CLIS = ("claude", "copilot")
+STUB_CLIS = ("claude", "copilot", "opencode")
 
 
 def path_without(programs: tuple[str, ...]) -> str:

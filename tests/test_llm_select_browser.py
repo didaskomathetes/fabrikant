@@ -1,7 +1,8 @@
 """Browser tests (Playwright/Chromium) for the chat's model dropdown (``#llmselect``).
 
 The dropdown lists exactly what the chat can switch between: ``GET /api/llm``, i.e. env LLM providers plus
-UI LLM connections (ADR 0052), without agent connections and without the built-in opencode provider. It is
+UI LLM connections (ADR 0052), without agent connections. The built-in opencode connection is listed but never
+active by fallback: with no active provider a "choose a model" entry comes first. It is
 filled as soon as the UI is usable (also right after a login), follows connection changes and, with
 nothing selectable, says so and points to Settings.
 """
@@ -163,7 +164,7 @@ def test_only_the_latest_refresh_wins(open_page, monkeypatch):
 
 
 def test_preselects_default_ui_connection_and_skips_what_the_chat_cannot_use(open_page, monkeypatch):
-    """Env agent backend and the built-in opencode provider are no chat models: they are not listed."""
+    """The env agent backend is no chat model: not listed. The built-in opencode connection is listed."""
     monkeypatch.setenv("FABRIKANT_AUTH", "none")
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
     _env_provider(monkeypatch)
@@ -177,8 +178,26 @@ def test_preselects_default_ui_connection_and_skips_what_the_chat_cannot_use(ope
         )
     )
     with open_page() as pg:
-        _wait_options(pg, ["ollama", "hetzner"])
+        _wait_options(pg, ["ollama", "hetzner", "opencode"])
         assert pg.eval_on_selector("#llmselect", "s => s.value") == "hetzner"
+
+
+def test_builtin_opencode_alone_is_listed_but_must_be_chosen(open_page, monkeypatch):
+    """Only the built-in opencode connection: not active by fallback, so the dropdown asks for a choice
+    instead of showing a provider the chat would not use; choosing it makes it active."""
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    connections.save_connection(
+        connections.Connection(
+            "opencode", connections.ConnectionKind.LLM, driver=connections.DRIVER_OPENCODE, model="free-model"
+        )
+    )
+    with open_page() as pg:
+        _wait_options(pg, ["", "opencode"])
+        assert pg.eval_on_selector("#llmselect", "s => s.value") == ""
+        assert pg.is_enabled("#llmselect") and pg.is_hidden("#llmhint")
+        pg.select_option("#llmselect", "opencode")
+        _wait_options(pg, ["opencode"])
+        assert pg.eval_on_selector("#llmselect", "s => s.value") == "opencode"
 
 
 def test_without_chat_provider_points_to_settings(open_page, monkeypatch):

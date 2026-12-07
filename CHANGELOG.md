@@ -32,7 +32,17 @@ All notable changes to fabrikant are documented here. The format follows
     `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
     `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
-
+- `opencode` is an LLM CLI provider for chat and `llm` steps, next to `claude` and `copilot`: the built-in
+  `opencode` connection (free models) now appears in the chat's model dropdown (`GET /api/llm`) and can be selected
+  as an LLM driver in the settings, and `FABRIKANT_LLM_<NAME>_CLI=opencode` works as an env provider. Each call runs
+  `opencode run --standalone --format json` with an own agent: the system prompt replaces opencode's coding prompt
+  and every permission is denied; on the host in a fresh empty directory without the user's opencode config. The
+  agent-backend use of the connection is unchanged ([chat](docs/chat.md#opencode-as-llm-provider)). The built-in
+  connection never becomes the active chat/`llm` provider by fallback (as the only LLM connection, or through its
+  default flag, which picks the agent steps' connection): chat and `llm` steps use it only when it is chosen in the
+  model dropdown or pinned by an `llm` step's `provider:`, so repo content does not go to opencode.ai's free models
+  unasked. A built-in connection's model now reads the same on both paths: a bare name is `opencode/<model>`,
+  `provider/model` stays as it is (agent steps used to make it `opencode/provider/model`).
 - Run gates are `step_run` decision requests (ADR 0078, "Stage 2: `step_run`"): `approval: true`, `approval_when`,
   a gate a step sets at runtime (`human_gate` among them) and the tier gate. The engine makes the request when the
   run reaches the gate and the run waits on it; its approval record keeps only the reference
