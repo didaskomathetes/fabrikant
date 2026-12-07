@@ -381,6 +381,13 @@ to the kind.
      (the loop's `on_pr`/`on_issue` `repo`, else the project's `github`), so PR #7 of one repository never gets
      the answer about PR #7 of another. This is decision 5's path for answers that go to later work. The answer
      never travels through a PR comment.
+   - **Limitation: runs over several items get no answer.** A run whose trigger names no single item — a reply
+     loop that handles every open PR in one run, a cron sweep — gets no `human_input` answer at all, neither the
+     variables nor the block: it cannot tell which item's answer applies to which part of its work. Such work sees
+     the answer only once a run bound to the item (its trigger names it) picks the item up. A delivery for
+     multi-item runs is not part of this stage; it depends on how those loops are split per item (#351) and is
+     tracked with the other `human_input` follow-ups (#355). Notices and the inbox say "runs bound to this item"
+     for this reason, not "the builder".
 
    The marker stays the asker's way to ask, because the asker is untrusted and has no store access. The request
    is the state. The `escalation` loop is where markers enter the store and where the run waits. Steps that can

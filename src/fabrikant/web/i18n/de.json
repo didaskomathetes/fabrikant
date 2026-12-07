@@ -379,7 +379,7 @@
   "inbox.kind.human_input": "Frage",
   "inbox.answer": "Antwort",
   "inbox.answerLabel": "Antwort (freier Text, oder oben eine Auswahl wählen)",
-  "inbox.answerPlaceholder": "Was soll der Builder tun? Er erhält das als vertrauenswürdige Eingabe.",
+  "inbox.answerPlaceholder": "Wie soll es weitergehen? An dieses Item gebundene Runs erhalten das als vertrauenswürdige Eingabe.",
   "inbox.answerNoteLabel": "Notiz (optional; Pflicht beim Aufgeben)",
   "inbox.answerSend": "Antworten",
   "inbox.giveUp": "Aufgeben",

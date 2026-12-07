@@ -30,6 +30,7 @@ All notable changes to fabrikant are documented here. The format follows
     `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text). The block
     holds only what the human wrote — the request id, the answer and the note — and carries a per-run `nonce`; its
     header says it appears only in the initial prompt. The agent-written question follows it as untrusted context.
+    A run over several items at once (no item variable) gets no answer; the notices say "runs bound to this item".
   - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
     the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
     escalation run notice it, re-read the request first and never set the label again. A closed item makes its

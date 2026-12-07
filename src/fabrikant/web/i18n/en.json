@@ -379,7 +379,7 @@
   "inbox.kind.human_input": "question",
   "inbox.answer": "answer",
   "inbox.answerLabel": "Answer (free text, or pick a choice above)",
-  "inbox.answerPlaceholder": "What should the builder do? It receives this as trusted input.",
+  "inbox.answerPlaceholder": "What should happen next? Runs bound to this item receive it as trusted input.",
   "inbox.answerNoteLabel": "Note (optional; required to give up)",
   "inbox.answerSend": "Answer",
   "inbox.giveUp": "Give up",

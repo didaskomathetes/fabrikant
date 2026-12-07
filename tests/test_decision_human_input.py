@@ -403,6 +403,16 @@ def test_notices_carry_their_marker_and_the_script_keeps_them_out_of_new_comment
     assert [i["key"] for i in script.new_comments([item, human])] == ["7-2"]
 
 
+@pytest.mark.parametrize("lang", ["en", "de"])
+def test_the_answered_notice_says_which_runs_get_the_answer(monkeypatch, lang):
+    """H3: a run over several items gets no answer, so the notice names the runs bound to the item, not "the
+    builder" unconditionally."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    text = escalation.notice("dr_" + "e" * 24, "answered")
+    assert ("bound to this item" if lang == "en" else "an dieses Item gebunden") in text
+    assert "builder" not in text.lower()
+
+
 def test_an_access_marker_is_asked_as_blocked():
     esc = escalation.Escalation("access", "needs a URL", "https://host.example/c/1")
     item = SimpleNamespace(url="https://host.example/o/r/pull/7", title="t")

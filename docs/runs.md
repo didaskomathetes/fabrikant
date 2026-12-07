@@ -117,7 +117,8 @@ the state; the `needs human` label and a comment on the item are its notificatio
   agent, follows the block as `<untrusted>` context. The block is rendered from the request in the store; the tag
   is neutralized everywhere else in the prompt. A newer open, given-up, withdrawn or
   stale request about the item means no answer is handed on. A run that works on several items at once (no item
-  variable) gets none.
+  variable, e.g. a reply loop over every open PR) gets none; it sees the answer only through a run bound to the
+  item (ADR 0078 stage 2, limitation; #351, #355).
 - **The label:** fabrikant removes it after an answer and never sets it again. If a human removes it without
   answering, the question was resolved outside fabrikant: the request becomes `withdrawn`, the waiting run ends and
   later runs get no answer. The server's reconcile (about every two minutes) and the item's escalation run notice
