@@ -135,7 +135,8 @@ In the gate of the fabrikant UI/CLI, with the same operation as approvals:
 | **Give up** (= reject) | PR closed with a reasoning comment. The issue stays open, `needs human` stays on the issue, so `develop` does not pick it up again. |
 
 If the human resolves the problem directly on GitHub (removes the label manually), the
-escalation run ends on its own as done at the next reconcile.
+escalation run ends on its own as done at the next reconcile. (Since ADR 0078 stage 2 the open `human_input`
+request is then `withdrawn`, "resolved outside fabrikant", and no answer is handed to later runs.)
 
 ### 5a. Special case `access` (addendum 2026-11-16, ADR 0060)
 

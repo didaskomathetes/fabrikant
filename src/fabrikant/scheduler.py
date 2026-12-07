@@ -437,8 +437,8 @@ class Scheduler(threading.Thread):
         self._first_tick = False
 
     def _reconcile_human_input(self, projects: dict) -> None:
-        """Open `human_input` requests (ADR 0078 stage 2): a label a human removed is set again, a closed item makes
-        its request stale. Never stops the tick."""
+        """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
+        item makes it stale. Never stops the tick."""
         try:
             escalation.reconcile_open_requests(projects)
         except Exception as e:  # noqa: BLE001 — the triggers keep running

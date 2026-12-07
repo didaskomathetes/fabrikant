@@ -14,8 +14,11 @@ d. a PR comment does not answer, and a second escalation run does not ask twice;
 e. an escalation run paused before stage 2 is migrated to a request at server start (once), and answering it wakes it;
 f. a restart while waiting wakes nothing; a crash between the answer and ``applied`` is completed by recovery, which
    wakes the run once;
-g. a human removes the label without answering: the request stays open, the reconcile sets the label again with one
-   comment; a closed item makes the request stale and ends the waiting run.
+g. a human removes the label without answering: the request is withdrawn (resolved outside fabrikant), the waiting
+   run ends, later runs get no answer and the label is never set again — also when an answer races the reconcile;
+   a closed item makes the request stale and ends the waiting run;
+h. only fabrikant's own escalations touch the code host: a question made over the API or MCP gets no label and no
+   comment, a foreign repository is refused, and the label comes from the project's escalation step.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from fabrikant import chat, config
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import human_input, service, store
-from fabrikant.decisions.model import Actor, RequestForbidden, RequestInvalid
+from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
 from fabrikant.engine import run_loop
 from fabrikant.hosting import registry
 from fabrikant.hosting.base import BaseProvider, Comment, Issue, PullRequest, RepoRef
@@ -408,20 +411,72 @@ def test_f_a_restart_while_waiting_wakes_nothing_and_a_crash_after_the_answer_wa
 # ── g. the label removed by hand ────────────────────────────────────────────
 
 
-def test_g_a_label_removed_by_hand_is_set_again_with_one_comment_and_the_question_stays_open(host):
+def test_g_a_label_removed_by_hand_withdraws_the_request_and_ends_the_waiting_run(host):
     rec, request_id = _waiting(host)
     host.remove_label(REPO, 7, LABEL)
 
     acted = escalation.reconcile_open_requests(load_projects())
 
-    assert acted == [request_id] and LABEL in host.prs[7].labels
-    assert len(host.notices(7, "label-restored")) == 1
-    assert escalation.reconcile_open_requests(load_projects()) == []  # in step: nothing to do
+    req = service.get(request_id)
+    assert acted == [request_id] and req.status is S.WITHDRAWN
+    assert "resolved outside fabrikant" in (req.result or "") and req.decided_by == "system:reconcile"
+    assert LABEL not in host.prs[7].labels  # never set again
+    assert host.notices(7, "asked") and len(host.bodies(7)) == 2  # the marker and the asked notice: nothing new
+    final = get_run(rec["id"], PROJECT)
+    assert final["status"] == "pass" and "withdrawn" in final["steps"][0]["summary"]
+    assert human_input.latest_answer(PROJECT, "pr", 7) is None  # no answer for later work
+    assert "<human_decision" not in _builder_run()["vars"]["last_agent_output"]
+    assert escalation.reconcile_open_requests(load_projects()) == []
+    with pytest.raises(RequestConflict):  # too late to answer: the question was resolved outside fabrikant
+        decision_api.respond_payload(request_id, {"response": ANSWER}, OPERATOR, _wake_sync)
+
+
+def test_g_the_escalation_runs_own_check_withdraws_a_request_whose_label_is_gone(host):
+    rec, request_id = _waiting(host)
     host.remove_label(REPO, 7, LABEL)
-    escalation.reconcile_open_requests(load_projects())
-    assert LABEL in host.prs[7].labels and len(host.notices(7, "label-restored")) == 1  # said once
-    assert service.get(request_id).status is S.PENDING
-    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
+
+    again = _escalation_run()
+
+    assert again["status"] == "pass" and "nothing to do" in again["steps"][0]["summary"]
+    assert service.get(request_id).status is S.WITHDRAWN
+    assert get_run(rec["id"], PROJECT)["status"] == "pass"
+    assert LABEL not in host.prs[7].labels
+
+
+def test_g_an_answer_racing_the_reconcile_wins_and_the_label_is_not_set_again(host, monkeypatch):
+    """The reconcile read the open requests, then the human answered (the run removed the label) before it looked at
+    the item: it reads the status again and leaves the answer alone."""
+    rec, request_id = _waiting(host)
+    seen = escalation._pending_human_input()  # the reconcile's snapshot: still pending
+    decision_api.respond_payload(request_id, {"response": ANSWER}, OPERATOR, _wake_sync)
+    assert LABEL not in host.prs[7].labels  # removed by the woken run after the answer
+    monkeypatch.setattr(escalation, "_pending_human_input", lambda: seen)
+
+    assert escalation.reconcile_open_requests(load_projects()) == []
+
+    assert service.get(request_id).status is S.APPLIED
+    assert LABEL not in host.prs[7].labels and not host.notices(7, "label-restored")
+    assert human_input.latest_answer(PROJECT, "pr", 7).id == request_id
+    assert get_run(rec["id"], PROJECT)["status"] == "pass"
+
+
+def test_g_an_answer_between_the_reread_and_the_withdrawal_wins(host, monkeypatch):
+    """The reconcile saw the label gone and re-read the request (still pending); the human answers before it
+    withdraws: the compare-and-set from `pending` fails, the answer stays and the label is not set again."""
+    rec, request_id = _waiting(host)
+    host.remove_label(REPO, 7, LABEL)
+    real_get = store.DecisionStore.get
+
+    def answered_meanwhile(self, rid):  # the reconcile re-reads: still pending; then the human answers
+        found = real_get(self, rid)
+        monkeypatch.setattr(store.DecisionStore, "get", real_get)
+        decision_api.respond_payload(rid, {"response": ANSWER}, OPERATOR, _wake_sync)
+        return found
+
+    monkeypatch.setattr(store.DecisionStore, "get", answered_meanwhile)
+    assert escalation.reconcile_open_requests(load_projects()) == []  # the answer won the compare-and-set
+    assert service.get(request_id).status is S.APPLIED
+    assert LABEL not in host.prs[7].labels
 
 
 def test_g_a_closed_item_makes_the_request_stale_and_ends_the_waiting_run(host):

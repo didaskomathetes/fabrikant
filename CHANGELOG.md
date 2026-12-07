@@ -27,8 +27,10 @@ All notable changes to fabrikant are documented here. The format follows
     `decision_note`, removes the label and grants a fresh round budget; later runs on the item (`pr_number`,
     `issue_number`) get the latest answer as the same variables and, in agent and LLM prompts, as a framed
     `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text).
-  - A label removed by hand without an answer is set again by the server (about every two minutes) with one
-    comment; a closed item makes its request `stale`. Escalation runs paused on a run approval before this release
+  - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
+    the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
+    escalation run notice it, re-read the request first and never set the label again. A closed item makes its
+    request `stale`. Escalation runs paused on a run approval before this release
     are migrated to a request at server start. With the JSON run store the step keeps the run approval.
   - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
     transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were

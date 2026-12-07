@@ -6,11 +6,13 @@ The label (`needs human`, spec field `label`) and a marker comment are set by th
 it asks. This step turns the marker into a `human_input` decision request and waits on it; the request is the
 state, the label and the comment are its notification:
 
-1. First run: reads the item (PR or issue). Without the label and without an open request: ``done``. With an open
-   request whose run still waits on it (same marker): ``done`` too — one waiting run per item. Otherwise a
-   `human_input` request is made from the latest `fabrikant-escalate` marker (an older open request is replaced:
-   it becomes ``stale``), the label is set if it is missing, one notification comment with the request link is
-   posted, and the run waits on the request (``needs_approval``, ``approval.decision_request``).
+1. First run: reads the item (PR or issue). Without the label: ``done`` — and an open escalation of the item was
+   resolved outside fabrikant (the label was removed by hand): it becomes ``withdrawn``. With an open escalation
+   whose run still waits on it (same marker): ``done`` too — one waiting run per item. Otherwise a `human_input`
+   request is made from the latest `fabrikant-escalate` marker (an older open escalation is replaced: it becomes
+   ``stale``), one notification comment with the request link is posted, and the run waits on the request
+   (``needs_approval``, ``approval.decision_request``). Only requests this step makes carry the escalation marker
+   (``context.escalation``, set by fabrikant) and get label and notice handling; API/MCP questions never do.
 2. Woken by the response (the request object under ``DECISION_CTX``, never from comments):
    - **answered** (``applied``): label removed, fresh round budget (``grant_rounds``, ctx ``GRANT_ROUNDS_CTX``),
      a notification without the answer. The answer reaches later runs on the item as a trusted value (engine).
@@ -19,8 +21,9 @@ state, the label and the comment are its notification:
    - ``stale``/``withdrawn``/``failed``: the label is removed unless another request about the item is open.
 3. Compatibility: with the JSON run store (no decision requests) the step pauses on a run approval as before
    (``reason: escalation``; approve = resume, reject = give up), and a run approved that way still resumes.
-   Open runs from before stage 2 are migrated at server start (:func:`migrate_waiting_runs`); the server's
-   reconcile (:func:`reconcile_open_requests`) sets a label a human removed by hand again.
+   Open runs from before stage 2 are migrated at server start (:func:`migrate_waiting_runs`). The server's reconcile
+   (:func:`reconcile_open_requests`) ends an open escalation whose item was closed (``stale``) or whose label a human
+   removed (``withdrawn``); it never sets the label again.
 
 Step-Def:
     type: escalation
@@ -120,11 +123,6 @@ def _remove_label(provider: Provider, repo: str, number: int, label: str, *, pul
     return remove(repo, number, label)
 
 
-def _add_label(provider: Provider, repo: str, number: int, label: str, *, pull_request: bool = False) -> None:
-    add = provider.add_pr_labels if pull_request else provider.add_labels
-    add(repo, number, [label])
-
-
 def _post(provider: Provider, repo: str, number: int, body: str, *, pull_request: bool = False) -> None:
     post = provider.create_pr_comment if pull_request else provider.create_comment
     post(repo, number, body)
@@ -133,9 +131,9 @@ def _post(provider: Provider, repo: str, number: int, body: str, *, pull_request
 # ── human_input notifications (ADR 0078, "Stage 2: human_input") ─────────────
 
 #: Marker of fabrikant's notification comments about a request: kept out of the builder's new comments
-#: (pr-status.py), and how the reconcile sees that it already said the label was restored.
+#: (pr-status.py).
 NOTICE_MARKER = "<!-- fabrikant-human-input id={id} event={event} -->"
-NOTICE_EVENTS = ("asked", "answered", "given-up", "label-restored")
+NOTICE_EVENTS = ("asked", "answered", "given-up")
 
 
 def _notice_marker(request_id: str, event: str) -> str:
@@ -157,7 +155,6 @@ def notice(request_id: str, event: str, *, kind: str = "", question: str = "") -
         "asked": lambda: t("escalation.notice_asked", kind=kind, question=question, where=where),
         "answered": lambda: t("escalation.notice_answered", where=where),
         "given-up": lambda: t("escalation.notice_given_up", where=where),
-        "label-restored": lambda: t("escalation.notice_label_restored", question=question, where=where),
     }
     return f"{texts[event]()}\n\n{_notice_marker(request_id, event)}"
 
@@ -257,7 +254,9 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
     except DecisionsUnsupported:
         return None
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-    if label not in item.labels and not open_reqs:
+    if label not in item.labels:  # removed by hand while a question was open: resolved outside fabrikant
+        for req in open_reqs:
+            withdraw_by_hand(req, label, by=f"run:{ctx.get('run_id') or ''}")
         return {"ok": True, "done": True, "summary": t("escalation.no_label", number=number, label=label)}
     esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
     run_id = str(ctx.get("run_id") or "")
@@ -284,8 +283,6 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
         raise ConfigError(t("escalation.request_refused", error=e)) from e
     for old in open_reqs:
         _replace(old, req.id, actor)
-    if label not in item.labels:
-        _add_label(provider, repo, number, label, pull_request=pull_request)
     _post(
         provider,
         repo,
@@ -531,19 +528,45 @@ def _pending_human_input() -> list:
             return out
 
 
-def _said(provider: Provider, repo: str, number: int, marker: str, *, pull_request: bool) -> bool:
-    return any(marker in str(c.get("body") or "") for c in _comments(provider, repo, number, pull_request=pull_request))
+def withdraw_by_hand(req, label: str, *, by: str):
+    """A human removed the item's label while ``req`` was open (ADR 0078, "Stage 2: ``human_input``", 5; ADR 0059 §5):
+    the question was resolved outside fabrikant. ``req`` becomes ``withdrawn`` and its waiting run is woken, which
+    ends it; no answer exists for later work. The status is read again first and the transition is a compare-and-set
+    from ``pending``: an answer that won the race stays, and nothing ever sets the label again. Returns the withdrawn
+    request, or ``None`` if it was decided meanwhile."""
+    from ..decisions import store
+    from ..decisions.model import DecisionError
+    from ..runmodel import DecisionStatus
+
+    ds = store.decision_store()
+    current = ds.get(req.id)
+    if current is None or current.status is not DecisionStatus.PENDING:
+        return None
+    try:
+        done = ds.transition(
+            req.id,
+            DecisionStatus.WITHDRAWN,
+            expect=[DecisionStatus.PENDING],
+            decided_by=by,
+            decided_at=store.utc_now(),
+            result=t("escalation.withdrawn_by_hand", label=label),
+        )
+    except DecisionError:
+        return None  # answered (or replaced) meanwhile
+    print(t("escalation.withdrawn", id=req.id, number=req.subject["item"]["number"], label=label))
+    _wake(done)
+    return done
 
 
 def reconcile_open_requests(projects: dict) -> list[str]:
-    """Keep the label in step with the open `human_input` requests (ADR 0078, "Stage 2: ``human_input``", 5): the
-    server calls it every few minutes.
+    """Check the items of fabrikant's open escalations (ADR 0078, "Stage 2: ``human_input``", 5): the server calls it
+    every few minutes. Requests made over the API or MCP are not looked at (no host side effects).
 
     - The item was closed or merged: the request becomes ``stale`` (its subject no longer applies) and its waiting
       run is woken, which ends it.
-    - The label is missing (a human removed it without answering): it is set again, with one comment that points
-      to the request. Removing the label is not an answer; the loops read the label, so it must say what the
-      request says.
+    - The label is gone (a human removed it without answering): the question was resolved outside fabrikant — the
+      request becomes ``withdrawn`` (:func:`withdraw_by_hand`) and its waiting run ends. The label is never set
+      again.
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
     from ..decisions import human_input, store
@@ -568,35 +591,22 @@ def reconcile_open_requests(projects: dict) -> list[str]:
             with project_github(spec), spec_context(spec):
                 provider = get_provider(repo, spec)
                 item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-                if str(item.state or "").lower() in ("closed", "merged"):
-                    try:
-                        done = store.decision_store().transition(
-                            req.id,
-                            DecisionStatus.STALE,
-                            expect=[DecisionStatus.PENDING],
-                            decided_by="system:reconcile",
-                            decided_at=store.utc_now(),
-                            result=t("escalation.item_closed"),
-                        )
-                    except DecisionError:
-                        continue
-                    acted.append(req.id)
-                    _wake(done)
-                    continue
-                if label in item.labels:
-                    continue
-                _add_label(provider, repo, number, label, pull_request=pull_request)
-                marker = _notice_marker(req.id, "label-restored")
-                if not _said(provider, repo, number, marker, pull_request=pull_request):
-                    _post(
-                        provider,
-                        repo,
-                        number,
-                        notice(req.id, "label-restored", question=s["question"]),
-                        pull_request=pull_request,
+            if str(item.state or "").lower() in ("closed", "merged"):
+                try:
+                    done = store.decision_store().transition(
+                        req.id,
+                        DecisionStatus.STALE,
+                        expect=[DecisionStatus.PENDING],
+                        decided_by="system:reconcile",
+                        decided_at=store.utc_now(),
+                        result=t("escalation.item_closed"),
                     )
+                except DecisionError:
+                    continue
                 acted.append(req.id)
-                print(t("escalation.label_restored", id=req.id, number=number, label=label))
+                _wake(done)
+            elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
+                acted.append(req.id)
         except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
             print(t("escalation.reconcile_failed", id=req.id, error=e))
     return acted

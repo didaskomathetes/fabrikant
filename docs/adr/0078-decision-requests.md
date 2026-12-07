@@ -420,16 +420,20 @@ to the kind.
 5. **The label and the comment are notifications.**
    - fabrikant owns the label, and only for its own escalations (the marker of 1). The label is the one the
      project's escalation step configures (`label`), never a value from the request. The packaged helper sets it
-     with the marker. The escalation run sets it again if
-     it is missing when the request is created. It is removed after an answer, a withdrawal or a stale request.
+     with the marker. fabrikant never sets it again; it removes it after an answer, or after a stale request when
+     no other escalation of the item is open.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
      configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
-   - **A human removes the label without answering:** the request stays open and fabrikant sets the label
-     again, with one comment pointing to the request. The label is the gate that agents and scripts can read
-     (they have no store access); a missing label would let loops work on an item whose question is still
-     open, and the answer would then reach work that has moved on. A server reconcile checks the items of open
-     requests about every two minutes. An item that is closed meanwhile makes its request `stale`, which ends
-     the waiting run.
+   - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
+     outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
+     the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
+     gate that agents and scripts read, and it now says what the request says without fabrikant writing it: no
+     label, no open question. Two places notice the removal: the server's light reconcile of open escalations
+     (about every two minutes) and the item's escalation run when it checks the item. Both read the request's
+     status again and withdraw with a compare-and-set from `pending`, so an answer that came first stays (and the
+     run that answered removed the label itself); neither ever sets the label again. *(Amended 2026-12-07: an
+     earlier draft set the label again, which raced with the answer's own label removal.)* An item that is closed
+     meanwhile makes its request `stale`, which ends the waiting run.
    - **A PR or issue comment is never an answer.** After the request exists, the escalation run reads no
      comments, and nothing derives a response from text (decision 5).
 6. **Migration** runs once and is idempotent:

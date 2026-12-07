@@ -109,13 +109,14 @@ the state; the `needs human` label and a comment on the item are its notificatio
   later run on the item — its trigger names it with `pr_number` or `issue_number` — gets the item's latest answer:
   the same `decision_*` variables, and in agent and LLM prompts a `<human_decision>` block under a fixed header that
   frames it as the human's answer, apart from the `<untrusted>` PR and issue text. The block is rendered from the
-  request in the store; the tag is neutralized everywhere else in the prompt. A newer open, given-up or stale
-  request about the item means no answer is handed on. A run that works on several items at once (no item variable)
-  gets none.
-- **The label:** fabrikant keeps it in step with the request. If a human removes it without answering, the server's
-  reconcile (about every two minutes) sets it again with one comment pointing to the request: agents and scripts
-  read the label, so it must say what the request says. An item closed meanwhile makes the request `stale`, which
-  ends the waiting run.
+  request in the store; the tag is neutralized everywhere else in the prompt. A newer open, given-up, withdrawn or
+  stale request about the item means no answer is handed on. A run that works on several items at once (no item
+  variable) gets none.
+- **The label:** fabrikant removes it after an answer and never sets it again. If a human removes it without
+  answering, the question was resolved outside fabrikant: the request becomes `withdrawn`, the waiting run ends and
+  later runs get no answer. The server's reconcile (about every two minutes) and the item's escalation run notice
+  it; both re-read the request first, so an answer that came first stays. An item closed meanwhile makes the
+  request `stale`, which ends the waiting run.
 - **Migration:** at server start, an escalation run paused on a run approval from before (`reason: escalation`, no
   request) gets a request built from its approval and waits on it; a run already approved resumes as before.
   Labelled items without a waiting run get their request from the next escalation run. With the JSON run store the
