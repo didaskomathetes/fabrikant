@@ -39,7 +39,7 @@ from ..context import untrusted_blocks
 from ..gitenv import hardened_git_env
 from ..i18n import t
 from ..runmodel import DecisionStatus
-from ..secrets import MASKED_VALUE, is_secret_key, redact_text, secret_shapes
+from ..secrets import MASKED_VALUE, REDACTED, is_secret_key, redact_for_agent, redact_text, secret_shapes
 from ..spec_sources import TARGET_SPEC_DIR_NAMES
 from ..specs import (
     SpecConflict,
@@ -139,20 +139,72 @@ def _source_revision(source: SpecSource) -> str:
 # --------------------------------------------------------------------------- building the subject
 
 
+#: What agents read in place of a secret: a secret key's whole value, and a secret pattern inside a text.
+MASKS = (MASKED_VALUE, REDACTED)
+
+
+def _has_mask(node: Any) -> bool:
+    """Whether a mask is anywhere in ``node`` (also inside a longer text: ``Bearer [REDACTED]``)."""
+    if isinstance(node, dict):
+        return any(_has_mask(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_mask(v) for v in node)
+    return isinstance(node, str) and any(mask in node for mask in MASKS)
+
+
 def _unmask(patch: Any, base: Any) -> Any:
-    """``patch`` with every masked value (``***redacted***``, as agents read specs) replaced by the base's value at
-    the same place: a secret the creator left untouched stays as it is. A mask without a base value is refused."""
+    """``patch`` with every masked value the creator echoed back replaced by the base's value (agents read specs
+    masked: ``***redacted***`` for a secret key's value, ``[REDACTED]`` for a secret pattern in a text). A value is
+    restored only from the same item of the base — the same key, the list element with the same ``name``, or the
+    one element that is equal once masked — and only where it is exactly what the creator read there. A mask
+    anywhere else (a changed text around it, an element that moved, a base without that value) is refused: writing
+    it would overwrite the secret with the mask."""
     if isinstance(patch, dict):
         base_map = base if isinstance(base, dict) else {}
-        return {k: _unmask(v, base_map.get(k)) for k, v in patch.items()}
+        out = {}
+        for key, value in patch.items():
+            if value == MASKED_VALUE and is_secret_key(key):
+                if base_map.get(key) is None:
+                    raise RequestInvalid(t("spec_change.masked_without_base"))
+                out[key] = base_map[key]
+            else:
+                out[key] = _unmask(value, base_map.get(key))
+        return out
     if isinstance(patch, list):
         base_list = base if isinstance(base, list) else []
-        return [_unmask(v, base_list[i] if i < len(base_list) else None) for i, v in enumerate(patch)]
-    if patch == MASKED_VALUE:
-        if base is None or base == MASKED_VALUE:
-            raise RequestInvalid(t("spec_change.masked_without_base"))
+        return [_unmask_item(item, base_list) for item in patch]
+    if not _has_mask(patch):
+        return patch
+    if base is None:
+        raise RequestInvalid(t("spec_change.masked_without_base"))
+    if redact_for_agent(base) == patch:
         return base
-    return patch
+    raise RequestInvalid(t("spec_change.masked_moved"))
+
+
+def _unmask_item(item: Any, base_list: list) -> Any:
+    """One list element of a patch: unmasked against the same element of the base (see :func:`_unmask`)."""
+    if not _has_mask(item):
+        return item
+    if isinstance(item, dict) and item.get("name") is not None:
+        named = [b for b in base_list if isinstance(b, dict) and b.get("name") == item["name"]]
+        if len(named) == 1:
+            return _unmask(item, named[0])
+    same = [b for b in base_list if redact_for_agent(b) == item]
+    if same and all(b == same[0] for b in same):
+        return same[0]
+    raise RequestInvalid(t("spec_change.masked_moved"))
+
+
+def masked_lines(base_text: str, new_text: str) -> list[str]:
+    """The lines the change adds or changes that hold a mask (``***redacted***``, ``[REDACTED]``): written, the mask
+    would replace the secret the base has there."""
+    added = (
+        ln[1:]
+        for ln in difflib.unified_diff(base_text.splitlines(), new_text.splitlines(), lineterm="", n=0)
+        if ln.startswith("+") and not ln.startswith("+++")
+    )
+    return [ln for ln in added if any(mask in ln for mask in MASKS)]
 
 
 def _leaves(node: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
@@ -169,7 +221,7 @@ def _leaves(node: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, 
 def introduced_secrets(base_text: str, new_text: str) -> list[str]:
     """What looks like a secret among the values the change adds or changes (decision 3): a secret-shaped string
     anywhere (a token, a key, a password in a URL — also in comments: the added lines count), and any literal under a
-    secret-looking key. A reference (``${NAME}``) is not a secret; an unchanged or removed one never counts."""
+    secret-looking key. A reference (``${NAME}``) is not a secret; an unchanged, moved or removed one never counts."""
     found: list[str] = []
     added = [
         ln[1:]
@@ -178,8 +230,10 @@ def introduced_secrets(base_text: str, new_text: str) -> list[str]:
     ]
     found += secret_shapes("\n".join(added))
     base = dict(_leaves(yaml.safe_load(base_text) or {}))
+    # A value the spec already holds is not introduced, wherever it moves (reordered steps keep their secrets).
+    kept = {value for value in base.values() if isinstance(value, str)}
     for path, value in _leaves(yaml.safe_load(new_text) or {}):
-        if base.get(path) == value or value in (None, "", MASKED_VALUE) or isinstance(value, bool):
+        if base.get(path) == value or value in kept or value in (None, "", MASKED_VALUE) or isinstance(value, bool):
             continue
         if any(is_secret_key(part) for part in path) and not (isinstance(value, str) and _REFERENCE_RE.match(value)):
             found.append(t("spec_change.secret_under_key", key=".".join(path)))
@@ -227,9 +281,7 @@ def _render(project: str, subject: Mapping[str, Any], source: SpecSource) -> tup
         if not isinstance(patch, Mapping):
             raise RequestInvalid(t("spec_change.patch_or_content"))
         base_doc = yaml.safe_load(source.path.read_text(encoding="utf-8")) or {}
-        unmasked = dict(patch)
-        if "loops" in unmasked:
-            unmasked["loops"] = _unmask(unmasked["loops"], base_doc.get("loops"))
+        unmasked = {key: _unmask(value, base_doc.get(key)) for key, value in patch.items()}
         rendered = render_update(project, SpecUpdate.from_payload(unmasked), base_hash=base_hash)
     except SpecConflict as e:
         raise RequestInvalid(t("spec_change.stale_base")) from e
@@ -248,6 +300,8 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None) -> dict[st
     base_text, base_hash, new_text = _render(project, subject, source)
     if new_text == base_text:
         raise RequestInvalid(t("spec_change.no_change"))
+    if masked_lines(base_text, new_text):
+        raise RequestInvalid(t("spec_change.masked_in_content"))
     if len(new_text.encode("utf-8")) > MAX_CONTENT_BYTES:
         raise RequestInvalid(t("spec_change.too_large", limit=MAX_CONTENT_BYTES))
     if (yaml.safe_load(new_text) or {}).get("name", project) != project:
@@ -294,12 +348,35 @@ def mask_text(text: str) -> str:
     return "\n".join(mask_line(ln) for ln in text.splitlines())
 
 
+_RAW_TAG = "\x00"
+
+
+def _diff_view(text: str) -> list[str]:
+    """The masked lines of ``text``; a line masking changed carries a fingerprint of its raw text behind
+    :data:`_RAW_TAG`, so two lines that differ only in a secret do not compare equal."""
+    out = []
+    for raw in text.splitlines():
+        shown = mask_line(raw)
+        out.append(shown if shown == raw else f"{shown}{_RAW_TAG}{_mask_marker(raw)}")
+    return out
+
+
 def diff_lines(base_text: str, new_text: str) -> list[str]:
-    """The unified diff of the file (masked), without the ``---``/``+++`` headers."""
-    lines = difflib.unified_diff(
-        mask_text(base_text).splitlines(), mask_text(new_text).splitlines(), lineterm="", n=DIFF_CONTEXT_LINES
-    )
-    return [ln for ln in lines if not ln.startswith(("---", "+++"))]
+    """The unified diff of the file (masked), without the ``---``/``+++`` headers. A line whose raw text changed
+    while its masked text stayed the same (a secret value changed) is marked, so the diff never hides it."""
+    lines = [
+        ln
+        for ln in difflib.unified_diff(_diff_view(base_text), _diff_view(new_text), lineterm="", n=DIFF_CONTEXT_LINES)
+        if not ln.startswith(("---", "+++"))
+    ]
+    removed = {ln[1:].split(_RAW_TAG)[0] for ln in lines if ln.startswith("-") and _RAW_TAG in ln}
+    out = []
+    for ln in lines:
+        shown = ln.split(_RAW_TAG)[0]
+        if ln.startswith("+") and _RAW_TAG in ln and shown[1:] in removed:
+            shown += t("spec_change.secret_value_changed")
+        out.append(shown)
+    return out
 
 
 # --------------------------------------------------------------------------- the kind

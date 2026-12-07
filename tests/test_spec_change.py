@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 
 from fabrikant import config, specs
 from fabrikant.decisions import kinds, spec_change
 from fabrikant.decisions.kinds import EffectClass
 from fabrikant.decisions.model import RequestInvalid
-from fabrikant.secrets import MASKED_VALUE
+from fabrikant.secrets import MASKED_VALUE, REDACTED, redact_for_agent
 
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
@@ -55,6 +56,129 @@ def test_unmask_takes_the_base_value_and_refuses_a_mask_without_one():
     assert spec_change._unmask({"l": {"env": {"TOKEN": MASKED_VALUE}}}, base) == {"l": {"env": {"TOKEN": "s3cret"}}}
     with pytest.raises(RequestInvalid):
         spec_change._unmask({"l": {"env": {"NEW": MASKED_VALUE}}}, base)
+
+
+# A bearer token of no known prefix: only the `Bearer …` pattern masks it, to `Bearer [REDACTED]`.
+BEARER = "Zx9" + "q7" * 12
+OTHER_BEARER = "Yw8" + "p6" * 12
+
+
+@pytest.fixture
+def curl_project(projects_dir, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir(exist_ok=True)
+    path = projects_dir / "p.fabrikant.yaml"
+    path.write_text(
+        f"name: p\nroot: {root}\nloops:\n  build:\n    steps:\n"
+        f"      - type: shell\n        cmd: \"curl -H 'Authorization: Bearer {BEARER}' https://hooks.example/x\"\n"
+        "      - {type: shell, cmd: make}\n"
+    )
+    return path
+
+
+def _as_read(path):
+    """The spec as the copilot reads it (get_spec raw, masked for agents)."""
+    return redact_for_agent(yaml.safe_load(path.read_text()))
+
+
+def test_a_pattern_masked_value_echoed_back_keeps_the_secret(curl_project):
+    """H1 (curl reproduction): the copilot sends the loop it read, the masked header included, plus a new step. The
+    unchanged command keeps its token; the mask is never written."""
+    loops = _as_read(curl_project)["loops"]
+    read_cmd = loops["build"]["steps"][0]["cmd"]
+    assert REDACTED in read_cmd and BEARER not in read_cmd
+    loops["build"]["steps"].append({"type": "shell", "cmd": "make test"})
+
+    subject = spec_change.build_subject(
+        {"base_hash": specs.spec_hash(curl_project), "patch": {"loops": loops}}, project="p"
+    )
+    assert f"Bearer {BEARER}" in subject["content"] and REDACTED not in subject["content"]
+    assert "make test" in subject["content"]
+
+
+def test_a_masked_value_in_a_changed_text_is_refused(curl_project):
+    """The copilot changes the URL of the command that holds the masked token: the token cannot be put back."""
+    loops = _as_read(curl_project)["loops"]
+    loops["build"]["steps"][0]["cmd"] = loops["build"]["steps"][0]["cmd"].replace("/x", "/y")
+    with pytest.raises(RequestInvalid, match="re-enter"):
+        spec_change.build_subject({"base_hash": specs.spec_hash(curl_project), "patch": {"loops": loops}}, project="p")
+
+
+def test_a_pattern_mask_on_a_changed_line_of_the_content_is_refused(curl_project):
+    base = curl_project.read_text()
+    content = base.replace(BEARER, REDACTED).replace("cmd: make}", "cmd: make all}")
+    with pytest.raises(RequestInvalid, match="masked value"):
+        spec_change.build_subject({"base_hash": specs.spec_hash(curl_project), "content": content}, project="p")
+
+
+def test_the_review_diff_marks_a_secret_that_changed_behind_its_mask():
+    """Both sides mask to `Bearer [REDACTED]`: the diff still shows the line, marked."""
+    base = f"cmd: curl -H 'Authorization: Bearer {BEARER}'\nother: 1\n"
+    new = f"cmd: curl -H 'Authorization: Bearer {OTHER_BEARER}'\nother: 1\n"
+    diff = spec_change.diff_lines(base, new)
+    changed = [ln for ln in diff if ln.startswith(("-", "+"))]
+    shown = spec_change.mask_line(base.splitlines()[0])
+    assert shown == spec_change.mask_line(new.splitlines()[0]) and REDACTED in shown
+    assert changed == ["-" + shown, "+" + shown + "  ⚠ secret value changed"]
+    assert not any(BEARER in ln or OTHER_BEARER in ln or "\x00" in ln for ln in diff)
+    assert spec_change.diff_lines(base, base) == []
+
+
+def _two_deploys(named: bool) -> dict:
+    steps = [
+        {"type": "shell", "cmd": "deploy", "env": {"TOKEN": "tok-aaaaaaaaaaaa"}},
+        {"type": "shell", "cmd": "deploy", "env": {"TOKEN": "tok-bbbbbbbbbbbb"}},
+    ]
+    if named:
+        steps[0]["name"], steps[1]["name"] = "eu", "us"
+    return {"build": {"steps": steps}}
+
+
+def test_unmask_matches_list_items_not_positions():
+    """H2: steps swapped keep their own secrets (by `name`, or as the one element equal once masked)."""
+    base = {
+        "build": {
+            "steps": [
+                {"type": "shell", "cmd": "deploy eu", "env": {"TOKEN": "tok-aaaaaaaaaaaa"}},
+                {"type": "shell", "cmd": "deploy us", "env": {"TOKEN": "tok-bbbbbbbbbbbb"}},
+            ]
+        }
+    }
+    read = redact_for_agent(base)
+    swapped = {"build": {"steps": list(reversed(read["build"]["steps"]))}}
+    assert spec_change._unmask(swapped, base) == {"build": {"steps": list(reversed(base["build"]["steps"]))}}
+
+    named = _two_deploys(named=True)
+    read = redact_for_agent(named)
+    swapped = {"build": {"steps": list(reversed(read["build"]["steps"]))}}
+    assert spec_change._unmask(swapped, named) == {"build": {"steps": list(reversed(named["build"]["steps"]))}}
+
+
+def test_unmask_refuses_a_masked_value_that_moved():
+    """Two steps that read the same once masked, swapped: which secret belongs where is unknown — refused."""
+    base = _two_deploys(named=False)
+    read = redact_for_agent(base)
+    swapped = {"build": {"steps": list(reversed(read["build"]["steps"]))}}
+    with pytest.raises(RequestInvalid, match="re-enter"):
+        spec_change._unmask(swapped, base)
+    moved = {"build": {"steps": [{**read["build"]["steps"][0], "cmd": "deploy everywhere"}]}}
+    with pytest.raises(RequestInvalid, match="re-enter"):
+        spec_change._unmask(moved, base)
+
+
+def test_swapped_steps_with_different_tokens_keep_them_in_the_written_spec(projects_dir, tmp_path):
+    """H2 end to end: the copilot reorders two steps that carry different tokens."""
+    root = tmp_path / "root"
+    root.mkdir()
+    path = projects_dir / "p.fabrikant.yaml"
+    doc = {"name": "p", "root": str(root), "loops": _two_deploys(named=True)}
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    loops = _as_read(path)["loops"]
+    loops["build"]["steps"].reverse()
+
+    subject = spec_change.build_subject({"base_hash": specs.spec_hash(path), "patch": {"loops": loops}}, project="p")
+    steps = yaml.safe_load(subject["content"])["loops"]["build"]["steps"]
+    assert [(s["name"], s["env"]["TOKEN"]) for s in steps] == [("us", "tok-bbbbbbbbbbbb"), ("eu", "tok-aaaaaaaaaaaa")]
 
 
 def test_mask_line_fingerprints_secret_keys_and_keeps_references():

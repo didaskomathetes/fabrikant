@@ -94,7 +94,9 @@ copilot (`create_spec_change`), an MCP client (`create_decision_request`, with `
 creator sends `{base_hash, patch | content, reason?}`; fabrikant renders the complete new spec from the file at that
 hash, validates exactly those bytes and stores the spec's identity and source, the source revision, `base_hash`, the
 base text, the complete new text and its hash. Refused: a stale `base_hash`, an invalid spec, a renamed project, more
-than 256 KiB, a masked value without a value in the spec, and secret values the change adds or changes (a token, a
+than 256 KiB, a masked value (`***redacted***`, `[REDACTED]`) that is not exactly what was read at the same item of
+the spec (the same key, the step with the same `name` or the one equal once masked; a changed text or a moved step
+must re-enter it), and secret values the change adds or changes (a token, a
 key, a literal under a secret-looking key, also in comments; `${NAME}` references, kept and removed secrets are fine).
 
 - **Review:** the whole diff of the file and the complete new spec beside it; values of secret-looking keys the spec

@@ -201,12 +201,15 @@ def test_a_new_secret_is_refused_a_kept_masked_one_is_not(project):
     in_a_comment = _ask("p", {"description": f"token {NEW_TOKEN}"})
     assert "secret" in in_a_comment["error"]
 
-    # The copilot read the spec masked and sends the loop back with the mask: the spec's own value is kept.
-    kept = _ask(
-        "p", {"loops": {"build": {"steps": [{"type": "shell", "cmd": "make -j4", "env": {"API_TOKEN": MASKED_VALUE}}]}}}
-    )
+    # The copilot read the spec masked and sends the step back with the mask, unchanged, beside a new one: the spec's
+    # own value is kept.
+    step = {"type": "shell", "cmd": "make", "env": {"API_TOKEN": MASKED_VALUE}}
+    kept = _ask("p", {"loops": {"build": {"steps": [step, {"type": "shell", "cmd": "make -j4"}]}}})
     req = service.get(kept["id"])
     assert SECRET in req.subject["content"] and "make -j4" in req.subject["content"]
+    # An unnamed step whose other fields changed is not provably the same step: its mask is refused, not guessed.
+    edited = _ask("p", {"loops": {"build": {"steps": [{**step, "cmd": "make -j4"}]}}})
+    assert "re-enter" in edited["error"]
     reference = _ask(
         "p", {"loops": {"build": {"steps": [{"type": "shell", "cmd": "make", "env": {"API_TOKEN": "${API_TOKEN}"}}]}}}
     )

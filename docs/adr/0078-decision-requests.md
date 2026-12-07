@@ -675,9 +675,12 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
      complete new spec from the file at `base_hash` (the round-trip merge keeps comments and order), validates
      exactly those bytes (the full spec validation) and stores them. Complete or refused (decision 3): a stale
      `base_hash`, an invalid spec, a renamed project, no change, more than 256 KiB.
-   - **Masked values.** Agents read specs masked (ADR 0064). A patch value that is the mask takes the spec's own value
-     at the same place (a kept secret stays as it is); a mask where the spec has no value is refused. A complete
-     text with the mask in it is refused.
+   - **Masked values.** Agents read specs masked (ADR 0064): `***redacted***` for a secret key's value, `[REDACTED]`
+     for a secret pattern inside a text. A patch value that is exactly what the creator read takes the spec's own
+     value — from the same item only: the same key, the list element with the same `name`, or the one element that
+     is equal once masked (never by position: reordered steps keep their own secrets). A mask anywhere else (in a
+     changed text, in an element that moved, where the spec has no value) is refused with "re-enter it". A line the
+     change adds or changes that still holds a mask is refused, for a patch and a complete text alike.
    - **Secrets (decision 3).** Refused: secret-shaped strings in the lines the change adds (comments included), and a
      literal value the change adds or changes under a secret-looking key. A reference (`${NAME}`) holds no secret;
      removing or keeping one is never refused.
@@ -687,7 +690,7 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
    from the subject. Values of secret-looking keys are shown as a fingerprinted mask (ADR 0066), secret patterns
    redacted. *Deviation from "shown whole":* the masked values are only ones the change keeps or removes — an added
    or changed one is refused — so the mask never hides part of the change; it hides an existing secret from the
-   page. The subject itself is stored whole, secrets the spec already holds included (they are in the spec file
+   page. A line whose text changed while its masked text stayed the same is marked "secret value changed". The subject itself is stored whole, secrets the spec already holds included (they are in the spec file
    anyway).
 3. **Projects directory: the response decides, an external effect with a reconciler (decision 13).** Reject needs a
    note (decision 5). An approval records `approved`, then writes under the spec's write lock with a compare-and-set
