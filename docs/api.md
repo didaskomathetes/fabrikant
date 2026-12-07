@@ -32,6 +32,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/run/<id>/stream?project=&offset=` | GET | — | viewer | Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` (byte offset); secrets redacted (ADR 0038) |
 | `/api/run/<id>/transcript?project=&after=&limit=` | GET | — | viewer | Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038) |
 | `/api/run/<id>/events?project=` | GET | — | viewer | Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON string); works for legacy JSON and SQL runs. Backs the web UI trace view |
+| `/api/approvals?project=&kind=&status=&limit=&cursor=` | GET | — | viewer | Approvals inbox (ADR proposal 0078): open decision requests, run gates and spec proposals across projects, longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`, `proposal:<id>`), each item has `kind`, `project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result` |
 | `/api/schedule` | GET | — | viewer | Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; `queue` = the actual queue (running/waiting/approvals, worker pool, slot context) |
 | `/api/schedule/onetime` | POST | `{"project","loop","when","note"?}` | operator | Schedule a one-time run (`when`: `15:05` · `in 10 min` · ISO-8601); replaces an existing entry per loop; the scheduler fires it (disabled → dropped, paused → runs) |
 | `/api/schedule/onetime` | DELETE | `{"project","loop"}` | operator | Remove a scheduled one-time run |
@@ -47,6 +48,12 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/connections` | GET | — | viewer | Named connections without their secrets, plus the selectable drivers (ADR 0052) |
 | `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it |
 | `/api/connections/<name>` | DELETE | — | admin | Delete a connection |
+| `/api/decision-requests?status=&kind=&project=&run_id=&order=&limit=&cursor=` | GET | — | viewer | Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; `all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` overrides); keyset-paged → `{items, next_cursor}` |
+| `/api/decision-requests` | POST | `{"kind","subject","project"?,"context"?}` | operator | Create a decision request; the kind validates the subject (complete or refused) → `{id, status}` |
+| `/api/decision-requests/<id>` | GET | — | viewer | One request with its rendered review and, while pending, `stale_reason` |
+| `/api/decision-requests/<id>/file?path=` | GET | — | viewer | `git_push`: the full file at `base_sha` with the patch applied and `changed_lines`, derived on demand |
+| `/api/decision-requests/<id>/respond` | POST | `{"response","note"?}` | operator | Answer a pending request: human operators only — a logged-in user, or the local operator without auth; never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run |
+| `/api/decision-requests/<id>/withdraw` | POST | `{"reason"?}` | operator | Withdraw a pending request (its source or an operator); wakes the waiting run |
 | `/api/spec-proposals?project=&status=` | GET | — | viewer | Spec-change proposals made by MCP agents (metadata; default status `pending`) |
 | `/api/spec-proposals/<id>` | GET | — | viewer | One proposal with its diff |
 | `/api/spec-proposals/<id>/apply` | POST | — | operator | Apply a proposal, like `fabrikant proposals` ([MCP](mcp.md)) |
@@ -66,7 +73,9 @@ Except for the `signature` routes:
 - **Login off** (default): `POST`, `PUT` and `DELETE` check the origin (own host) and, if `FABRIKANT_TOKEN` is set,
   the bearer token; otherwise `403`. The roles above do not apply.
 - **Login on:** routes under `/api/` that are not `public` need a session or the token (`401`) with a sufficient role
-  (`403`). `FABRIKANT_TOKEN` as bearer token acts as `admin`. Writing with a session also needs the CSRF header
+  (`403`). `FABRIKANT_TOKEN` as bearer token acts as `admin`, except that it is a machine credential for decision
+  requests: it may create, read and withdraw its own, never respond (`403`, in every auth mode). Writing with a
+  session also needs the CSRF header
   `X-CSRF-Token`; writing without the token needs a matching origin.
 - Requests through the webhook tunnel host reach only the `signature` routes (`404`).
 

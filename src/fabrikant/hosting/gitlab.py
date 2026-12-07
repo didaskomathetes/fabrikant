@@ -19,6 +19,8 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
+- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
+  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
 """
 
 from __future__ import annotations

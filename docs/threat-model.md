@@ -85,6 +85,7 @@ Boundaries that matter, in order of how much they carry:
 |---|---|---|---|
 | Untrusted values reach shell steps via `env:`, not inline substitution | 2 | ADR 0008 | Accepted |
 | Dual identity: builder ≠ reviewer | 2 | ADR 0010 | Accepted |
+| Protected paths: pushes in the server process (`git` step, `pr_review` fixer) are checked (child processes get the policy through their environment: cooperative only, #338); `decide` paths become a `git_push` decision request a human operator approves on the rendered patch (agents and the `FABRIKANT_TOKEN` machine credential never respond; auth `none` trusts every local caller as the operator, #341), pushed as one commit by a separate host-only identity (`contents`+`workflows`, one repo), so the builder never holds `workflows` | 2 | ADR proposal 0078 | Stage 1 (GitHub) |
 | Pattern-based secret redaction in alert log tails | 1 | ADR 0026 | Accepted |
 | Local users, roles (`viewer`/`operator`/`admin`), CSRF, loopback bind, audit fields | 3 | ADR 0030 | Accepted; default mode `none` |
 | Agent env allowlist — agents do not inherit `os.environ` | 1 | ADR 0050 | shipped (`agentenv.build_agent_env`, used by the one-shot backends) |

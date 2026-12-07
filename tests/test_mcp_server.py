@@ -64,8 +64,11 @@ READ_TOOLS = {
     "get_run_log",
     "queue_status",
     "list_approvals",
+    "list_decision_requests",
+    "get_decision_request",
 }
-DEFAULT_TOOLS = READ_TOOLS | {"start_run"}
+# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078).
+DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request"}
 APPROVAL_TOOLS = {"approve_run", "reject_run"}
 SPEC_WRITE_TOOLS = {"propose_spec_change", "list_spec_proposals"}
 

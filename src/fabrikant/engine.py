@@ -22,9 +22,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, retry_chains, run_lease
+from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
+from .decisions import service as decisions
+from .decisions.model import DecisionError
+from .decisions.runlink import DECISION_CTX, run_vars
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
@@ -750,6 +753,32 @@ def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
         rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
 
 
+def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> bool:
+    """Hand the resumed step the decision request its run waited on (ADR proposal 0078, decision 6).
+
+    Only the engine sets it, from the run record, and only for the step the run waited at: the step gets the
+    decided request under ``DECISION_CTX`` (an object: run variables cannot forge it), and the run variables
+    ``decision_*`` carry the response and the human's note to later steps and prompts. Returns False while the
+    request is still pending (the run must keep waiting: only the response wakes it)."""
+    rn.ctx.pop(DECISION_CTX, None)
+    if not resumed or rn.record.get("waiting_step") != sname:
+        return True
+    request_id = ApprovalRequest.from_dict(rn.record.get("approval")).decision_request
+    if not request_id:
+        return True
+    try:
+        req = decisions.get(request_id)
+    except DecisionError as e:
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        return True
+    if req.is_open:
+        return False
+    rn.ctx[DECISION_CTX] = req
+    rn.ctx.update(run_vars(req))
+    rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
+    return True
+
+
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
@@ -772,7 +801,15 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 condition=condition,
             )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
-        outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
+        if not _grant_decision(rn, sname, resumed=resuming and i == start_i + 1):
+            approval = ApprovalRequest.from_dict(record.get("approval"))
+            return _pause_for_approval(
+                rn, sname, approval, _t("engine.decision_still_pending", id=approval.decision_request)
+            )
+        try:
+            outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
+        finally:
+            rn.ctx.pop(DECISION_CTX, None)
         if outcome == "waiting":
             return record
         if outcome == "done":
@@ -958,7 +995,11 @@ def _run_loop(
         emit(line)
     try:
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
-        paused = _run_steps(rn, loop, start_i, bool(resume_id))
+        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
+        # on resume, whose ctx holds step/LLM/agent outputs.
+        target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
+        with pushtarget.run_context(target):
+            paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
             return paused

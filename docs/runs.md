@@ -22,6 +22,61 @@ run (e.g. after an approval gate); `false` if the run is already running or fini
 `resumed` defensively (`if (r && r.resumed)`) — older clients without the field stay compatible (additive API
 change).
 
+Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
+open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
+`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`), runs waiting at a run gate
+(`run:<id>`) and spec proposals (`proposal:<id>`). A run that waits on a decision request is listed as that request.
+The badges on a project row open the inbox filtered by that project; the run modal of a waiting run links its entry.
+
+The status filter (default **open**) also shows past decisions of decision requests — approved, rejected, applied,
+failed, stale, withdrawn or all —, newest first with who decided when, the note and the result, paged with "load
+more". The list comes from `GET /api/approvals` (`?status=` with `next_cursor` for past decisions); run gates and
+proposals use the endpoints above, decision requests `POST /api/decision-requests/<id>/respond`.
+
+### Decision requests (ADR proposal 0078)
+
+A decision request is the one record of something a human decides: kind, subject (the thing itself, immutable),
+status (`pending` → `approved` | `rejected` → `applied` | `failed`, plus `stale` and `withdrawn`), who asked and who
+decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
+them. The first kind is `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)).
+
+- **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
+  or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
+  not the HTTP API). Runs, MCP sessions and the chat copilot create and withdraw requests, never respond. The API
+  token `FABRIKANT_TOKEN` is a machine credential: it creates, reads and withdraws its own requests, and `respond`
+  answers it with `403` — a shared token proves no human presence. With `FABRIKANT_AUTH=none` the UI and the CLI
+  count as the local operator by convention: a local single-user convenience, **not** a boundary against an agent
+  that has shell access on the same host (it could run the CLI itself; issue #341). Use `local` or `oidc` auth
+  where agents run on the server host; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
+  a run that waits on an undecided request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
+- **Note:** a rejection needs one (it says why), an approval may carry one. It is stored with the decision and
+  reaches a waiting run as the run variable `decision_note` (with `decision_status`, `decision_response` and
+  `decision_result`), so a later step or a prompt (`{decision_note}`) can act on it; it is human input, entered as
+  data. These flat `decision_*` names are stage-1 aliases scheduled for removal once typed step results land
+  (ADR proposal 0080; issue #340).
+- **Waiting:** whether a run waits is stored on the request (`blocks`; the kind gives the default — `git_push`
+  blocks, but the `pr_review` fixer makes non-blocking ones). A run that made a blocking request pauses
+  (`needs_approval`, `approval.decision_request`) until the response; the response wakes it (also after a server
+  restart). Rejecting the run withdraws its request. If the wake-up did not resume the run (its loop was paused or
+  disabled meanwhile, or the worker thread failed to start — logged), approving the run resumes it into the
+  decision once the request has its outcome.
+- **After a crash:** an approval runs the effect at once. An effect inside the database (or none) commits in the
+  same transaction as `applied`, so no crash can split them. An external effect (`git_push`) is recorded as started
+  with the approval itself (`effect_started_at` and the process that runs it). If the effect raises — e.g. the host
+  accepted a push but the answer was lost — the reconciler is asked before `failed` or `stale` is recorded. At the
+  next server start every request still `approved` is reconciled in the background (HTTP serves at once): a request
+  whose effect another live process may still be running (a CLI approval during the start) is left alone for up to
+  10 minutes, unless that process is provably gone; then, for `git_push`, the remote branch is searched for the
+  commit with the request's `Fabrikant-Decision: <id>` trailer (then `applied` with that commit), otherwise the
+  patch is pushed again (safe: the push is fast-forward only against the head the request saw), and if it no longer
+  applies the request is `failed` with the reason. If the remote cannot be asked, the request stays `approved` and
+  is retried with exponential backoff (5 s doubling up to 5 min); only 24 hours after the approval is it `failed`
+  ("outcome unknown"), for a human. The waiting run is then woken once.
+- **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
+  `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
+  `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}`, `POST …/<id>/withdraw`.
+  CLI `fabrikant requests list|show|approve|reject`; MCP tools in [mcp.md](mcp.md).
+
 ## Failure classes (ADR 0035)
 
 Failed runs (`fail`/`error`) and steps carry `failure_kind`; the UI shows it as a badge (loop list, history, run

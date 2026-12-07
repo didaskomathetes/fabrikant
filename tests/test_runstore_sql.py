@@ -91,7 +91,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0008"
+    assert version == "0011"
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -540,4 +540,72 @@ def test_golden_mark_round_trips_and_migration_0006_to_0007_keeps_rows(sql, tmp_
     with engine.connect() as conn:
         assert "golden" not in {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT count(*) FROM runs").scalar() == 1
+    engine.dispose()
+
+
+def test_waiting_request_round_trips_and_migration_0009_keeps_permissions(sql, tmp_path):
+    """ADR proposal 0078: the approval references the request it waits on; 0008 → 0009 → 0008 keeps approvals and
+    their permission rows (a table rebuild in the downgrade would cascade-delete them)."""
+    approval = {"reason": "gate", "step": "push", "decision_request": "dr_" + "a" * 24}
+    sql.create("p", "pg", _rec(id="pg", status="needs_approval", approval=approval))
+    assert runs.get_run("pg", "p")["approval"] == approval
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'pg.db'}")
+    migrate(engine, "0008")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO approvals (run_id, status, reason) VALUES ('r1', 'pending', 'gate')"))
+        conn.execute(text("INSERT INTO approval_permissions (run_id, seq, permission) VALUES ('r1', 0, 'push')"))
+    migrate(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT decision_request FROM approvals").scalar() is None
+        assert conn.exec_driver_sql("SELECT count(*) FROM decision_requests").scalar() == 0
+    with engine.begin() as conn:
+        cfg = alembic_config()
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0008")
+    with engine.connect() as conn:
+        assert "decision_request" not in {c["name"] for c in inspect(conn).get_columns("approvals")}
+        assert "decision_requests" not in inspect(conn).get_table_names()
+        assert conn.exec_driver_sql("SELECT count(*) FROM approval_permissions").scalar() == 1
+    engine.dispose()
+
+
+def _seed_request(conn, request_id: str, run_id: str | None, status: str, branch: str, kind: str = "git_push"):
+    conn.execute(
+        text(
+            "INSERT INTO decision_requests (id, kind, project, source, run_id, subject, status, requested_by,"
+            " requested_at) VALUES (:id, :kind, 'p', 'agent', :run, :subject, :status, 'agent', '2026-12-06')"
+        ),
+        {"id": request_id, "kind": kind, "run": run_id, "subject": json.dumps({"branch": branch}), "status": status},
+    )
+
+
+def test_migration_0011_binds_runs_waiting_on_a_git_push_request(tmp_path):
+    """L1: a run that waits across the upgrade on a git_push request (pending, or approved with an interrupted
+    effect) is bound to the request's branch, so the request still applies; ambiguous or closed requests bind
+    nothing."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    migrate(engine, "0010")
+    with engine.begin() as conn:
+        for run_id in ("waits", "approved", "two", "closed", "other_kind", "none"):
+            _seed_run(conn, run_id, status="needs_approval")
+        _seed_request(conn, "dr1", "waits", "pending", "fab/7")
+        _seed_request(conn, "dr2", "approved", "approved", "fab/8")
+        _seed_request(conn, "dr3", "two", "pending", "fab/a")
+        _seed_request(conn, "dr4", "two", "pending", "fab/b")
+        _seed_request(conn, "dr5", "closed", "applied", "fab/9")
+        _seed_request(conn, "dr6", "other_kind", "pending", "fab/10", kind="spec_change")
+        _seed_request(conn, "dr7", None, "pending", "fab/11")
+    migrate(engine)
+    with engine.connect() as conn:
+        bound = dict(conn.exec_driver_sql("SELECT id, push_branch FROM runs").all())
+    assert bound == {
+        "waits": "fab/7",
+        "approved": "fab/8",
+        "two": None,
+        "closed": None,
+        "other_kind": None,
+        "none": None,
+    }
     engine.dispose()

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -359,6 +360,18 @@ class Provider(ABC):
         """Login of the account the credentials belong to. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")
 
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
+
+        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        built-in branches)."""
+        raise HostingNotSupported(f"{self.name}: default_branch")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        """Types of the host's rules that apply to ``branch`` (e.g. GitHub ruleset rules ``pull_request``,
+        ``update``). Default: not supported (a documented gap: GitHub only so far)."""
+        raise HostingNotSupported(f"{self.name}: branch_rules")
+
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
         """Remove ``label``; return ``False`` if it was already gone (idempotent)."""
@@ -487,6 +500,42 @@ class Provider(ABC):
         The default returns ``None`` (provider does not emit fabrikant webhooks).
         """
         return None
+
+
+@dataclass(frozen=True)
+class PushCredential:
+    """A short-lived credential of a push identity, narrowed to one repository (ADR proposal 0078, decision 9).
+
+    It lives in the server process only: never in a file, an environment variable, a sandboxed step or an agent.
+    ``token`` is left out of ``repr`` so that a log line cannot print it."""
+
+    identity: str
+    repo: str
+    token: str = field(repr=False)
+
+
+class SignedPush(ABC):
+    """Code-host capability: push one reviewed commit as a separate push identity (ADR proposal 0078).
+
+    An optional interface (ADR 0076, decision 3): an adapter that implements it inherits from it. A project whose
+    ``protected_paths`` contain a ``decide`` rule needs it; without it the spec fails when it is loaded, not after
+    a human has reviewed."""
+
+    @abstractmethod
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        """Mint a credential for the configured push ``identity`` that may write the contents of ``repo`` (CI
+        configuration included) and nothing else. Raises :class:`HostingConfigError` naming what is missing when
+        the identity is not configured."""
+
+    @abstractmethod
+    def push_commit(
+        self, root: Path, repo: str, branch: str, commit: str, *, base: str, create: bool, credential: PushCredential
+    ) -> str:
+        """Recreate the local ``commit`` (first parent ``base``; further parents are published commits it merges) on
+        the host as the credential's identity, so that the host signs it, and move ``branch`` to it: fast-forward
+        only, never forced. ``create``: the branch must not exist yet; otherwise its remote head must still be
+        ``base``. Returns the new commit sha;
+        raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
 
 
 class BaseProvider(Provider):

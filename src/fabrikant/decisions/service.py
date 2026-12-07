@@ -1,0 +1,388 @@
+"""Decision-request operations: what the HTTP API, the CLI, MCP and the engine call (ADR proposal 0078).
+
+- :func:`create` — any actor (agents too) asks; the kind validates the subject;
+- :func:`respond` — only a human operator answers (decision 5); a rejection needs a note. An approval runs the
+  kind's effect at once (``approved → applied | failed``, or ``stale``), exactly once (compare-and-set); a
+  ``transient`` failure of an ``external`` effect (the code host did not answer) leaves the request ``approved`` and
+  hands it to the caller's ``retry`` (the server runs :func:`recover` in the background, with backoff);
+- :func:`withdraw` — the source (or a human operator) cancels a pending request;
+- ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is resumed by the
+  caller's waker (the server starts a resume worker, the CLI resumes synchronously) — no polling;
+- :func:`recover` — at server start (in the background), an ``approved`` request whose effect was interrupted is
+  settled: an ``internal`` effect is completed; an ``external`` one is reconciled once no live process still runs
+  it (its kind finds the effect already applied, or applies it again; ``failed`` only if that is impossible, or if
+  the outcome still cannot be determined a day after the approval); then its run is woken once.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from .. import config
+from ..failures import classify_exception
+from ..i18n import t
+from ..runmodel import DecisionStatus, FailureKind
+from ..secrets import _redact
+from . import store as _store
+from .kinds import EffectClass, Kind, SubjectStale, get_kind
+from .model import (
+    Actor,
+    ActorKind,
+    DecisionRequest,
+    RequestConflict,
+    RequestForbidden,
+    RequestInvalid,
+    Response,
+    new_request_id,
+)
+from .owner import EffectOwner, effect_live, lease_end, parse_time
+
+S = DecisionStatus
+NOTE_MAX_CHARS = 4_000
+RESULT_MAX_CHARS = 2_000
+
+#: Resumes the run a request blocks (called with the decided request).
+Waker = Callable[[DecisionRequest], None]
+#: Schedules a background recovery (:func:`recover`) for a request a transient failure left ``approved``.
+Retry = Callable[[], object]
+
+
+def create(
+    kind: str,
+    subject: Mapping[str, Any],
+    *,
+    actor: Actor,
+    source: str | None = None,
+    project: str | None = None,
+    run_id: str | None = None,
+    context: Mapping[str, Any] | None = None,
+    blocks: bool | None = None,
+) -> DecisionRequest:
+    """Validate ``subject`` with its kind and store a pending request; ``source`` defaults to the actor.
+
+    ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's)."""
+    ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
+    kind_def = get_kind(kind)
+    stored = kind_def.validate(subject, project=project, run_id=run_id)
+    req = DecisionRequest(
+        id=new_request_id(),
+        kind=kind,
+        source=source or actor.name,
+        subject=stored,
+        requested_by=actor.name,
+        requested_at=_store.utc_now(),
+        project=project,
+        run_id=run_id,
+        context=dict(context or {}),
+        blocks=kind_def.blocks if blocks is None else blocks,
+    )
+    return ds.insert(req)
+
+
+def get(request_id: str) -> DecisionRequest:
+    """The request or :class:`~fabrikant.decisions.model.RequestNotFound`."""
+    return _store.decision_store().require(request_id)
+
+
+def list_requests(query: _store.Query) -> _store.Page:
+    return _store.decision_store().list(query)
+
+
+def summary(req: DecisionRequest) -> str:
+    return get_kind(req.kind).summary(req)
+
+
+def detail(request_id: str) -> dict[str, Any]:
+    """The request with its rendered review, its summary and — while pending — whether it went stale."""
+    req = get(request_id)
+    kind = get_kind(req.kind)
+    out = req.to_dict()
+    out["summary"] = kind.summary(req)
+    out["review"] = kind.review(req)
+    out["stale_reason"] = ""
+    if req.is_open:
+        try:
+            out["stale_reason"] = kind.stale_reason(req)
+        except Exception as e:  # noqa: BLE001 — a failed check is shown, not hidden
+            out["stale_reason"] = t("decisions.stale_check_failed", error=_redact(str(e)))
+    return out
+
+
+def file_view(request_id: str, path: str) -> dict[str, Any]:
+    """Full file of a ``git_push`` request with the patch applied (decision 3); other kinds have none."""
+    req = get(request_id)
+    view = getattr(get_kind(req.kind), "file_view", None)
+    if view is None:
+        raise RequestInvalid(t("decisions.no_file_view", kind=req.kind))
+    return view(req, path)
+
+
+def _clean_note(note: object) -> str:
+    if note is None:
+        return ""
+    if not isinstance(note, str):
+        raise RequestInvalid(t("decisions.note_invalid"))
+    note = note.strip()
+    if len(note) > NOTE_MAX_CHARS:
+        raise RequestInvalid(t("decisions.note_too_long", limit=NOTE_MAX_CHARS))
+    return note
+
+
+def _wake(req: DecisionRequest, wake: Waker | None) -> None:
+    """Resume the run that waits on ``req`` — only if the request blocks it (a non-blocking request's run went on)."""
+    if wake is not None and req.run_id and req.blocks:
+        wake(req)
+
+
+def respond(
+    request_id: str,
+    response: object,
+    note: object = None,
+    *,
+    actor: Actor,
+    wake: Waker | None = None,
+    retry: Retry | None = None,
+) -> DecisionRequest:
+    """Answer a pending request as ``actor`` (a human operator; agents never respond).
+
+    ``reject`` needs a ``note``; ``approve`` may carry one. An approval first checks the subject is still current
+    (else ``stale``), then applies it: ``applied`` with the result, or ``failed`` with the reason. A transient
+    failure leaves it ``approved``: ``retry`` is called (no run is woken until recovery settles it); without one,
+    the next server start recovers it."""
+    if actor.kind is ActorKind.MACHINE:
+        raise RequestForbidden(t("decisions.respond_machine", actor=actor.name))
+    if not actor.may_respond:
+        raise RequestForbidden(t("decisions.respond_forbidden", actor=actor.name))
+    try:
+        answer = Response(response)
+    except ValueError:
+        raise RequestInvalid(t("decisions.bad_response", responses=", ".join(Response))) from None
+    text = _clean_note(note)
+    if answer is Response.REJECT and not text:
+        raise RequestInvalid(t("decisions.note_required"))
+    ds = _store.decision_store()
+    req = ds.require(request_id)
+    if not req.is_open:
+        raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
+    kind = get_kind(req.kind)
+    decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": str(answer), "note": text or None}
+    if answer is Response.REJECT:
+        req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
+    elif reason := kind.stale_reason(req):
+        req = ds.transition(req.id, S.STALE, expect=[S.PENDING], result=reason, **decided)
+    else:
+        if kind.effect is EffectClass.EXTERNAL:  # marked with the approval: no gap a recovery could fall into
+            decided |= {"effect_started_at": _store.utc_now(), "effect_owner": str(EffectOwner.current())}
+        req = ds.transition(req.id, S.APPROVED, expect=[S.PENDING], **decided)
+        try:
+            req = _apply(ds, kind, req)
+        except RequestConflict:
+            return ds.require(req.id)  # settled by a concurrent recovery, which woke the run
+        if req.status is S.APPROVED:  # a transient failure: recovery settles it and wakes the run
+            if retry is not None:
+                retry()
+            return req
+    _wake(req, wake)
+    return req
+
+
+def _apply(ds: _store.DecisionStore, kind: Kind, req: DecisionRequest) -> DecisionRequest:
+    """Run the effect of an ``approved`` request: ``applied`` with the result, ``stale`` or ``failed``.
+
+    ``internal`` kinds apply in the transaction that records ``applied`` (no crash gap); for ``external`` ones the
+    caller has recorded durably that the effect starts (:func:`_approve`, :func:`_recover_one`), so that
+    :func:`recover` knows it may have happened. An ``external`` effect that raises may still have happened — the
+    host accepted a push whose answer was lost, or a concurrent recovery pushed first: the kind's reconciler is
+    asked before ``stale`` or ``failed`` is recorded. A ``transient`` failure of an ``external`` effect (the host
+    did not answer, e.g. the protected-branch check) records neither: the request stays ``approved``, its effect
+    claim released, for :func:`recover` to retry with backoff."""
+    try:
+        if kind.effect is EffectClass.INTERNAL:
+            return ds.apply_internal(
+                req.id, lambda conn, r: _short(kind.apply_internal(r, conn)), applied_at=_store.utc_now()
+            )
+        result = kind.apply(req)
+    except RequestConflict:
+        raise
+    except Exception as e:  # noqa: BLE001 — every effect error is recorded as the reason of `stale` or `failed`
+        if kind.effect is EffectClass.EXTERNAL and (found := _found_after_error(kind, req)) is not None:
+            return _applied(ds, req, found)
+        if isinstance(e, SubjectStale):
+            return ds.transition(req.id, S.STALE, expect=[S.APPROVED], result=_short(e))
+        if kind.effect is EffectClass.EXTERNAL and _transient(e):
+            return ds.release_effect(req.id, seen=req, result=t("decisions.retrying", error=_short(e)))
+        return ds.transition(req.id, S.FAILED, expect=[S.APPROVED], result=_short(e), applied_at=_store.utc_now())
+    return _applied(ds, req, result)
+
+
+def _transient(error: BaseException) -> bool:
+    """Whether ``error`` is worth retrying later (:class:`~fabrikant.runmodel.FailureKind` ``transient``)."""
+    return classify_exception(error).kind is FailureKind.TRANSIENT
+
+
+def _found_after_error(kind: Kind, req: DecisionRequest) -> str | None:
+    """The result of ``req``'s effect if it happened although applying raised; ``None`` if not or unknown."""
+    try:
+        return kind.find_applied(req)
+    except Exception:  # noqa: BLE001 — unknown: the original error is recorded
+        return None
+
+
+def _applied(ds: _store.DecisionStore, req: DecisionRequest, result: object) -> DecisionRequest:
+    return ds.transition(req.id, S.APPLIED, expect=[S.APPROVED], result=_short(result), applied_at=_store.utc_now())
+
+
+# ── startup reconciliation ───────────────────────────────────────────────────
+
+#: Backoff between reconciler attempts on one request: doubles from the first value up to the cap.
+RECOVER_RETRY_FIRST_S = 5.0
+RECOVER_RETRY_MAX_S = 300.0
+#: How long after the approval an effect whose outcome cannot be determined stays ``approved`` (and is retried)
+#: before it is recorded ``failed`` ("outcome unknown") for a human.
+RECOVER_DEADLINE_S = 24 * 3600.0
+
+Clock = Callable[[], datetime]
+Sleep = Callable[[float], None]
+
+
+@dataclass
+class _Retry:
+    """A request recovery leaves ``approved`` for now: retried at ``at``."""
+
+    at: datetime
+    attempt: int = 0
+
+
+def recover(
+    wake: Waker | None = None,
+    *,
+    on_settled: Callable[[DecisionRequest], None] | None = None,
+    clock: Clock = config.utcnow,
+    sleep: Sleep = time.sleep,
+) -> list[DecisionRequest]:
+    """Reconcile ``approved`` requests left by a crash between approval and outcome (server start, in a
+    background thread: it returns only when every request it found is settled).
+
+    ``internal`` kinds: the effect never ran (it commits with ``applied``), so the request is simply completed.
+    ``external`` kinds: a request whose effect another live process may still be running
+    (:func:`~fabrikant.decisions.owner.effect_live`) is left alone until that ends. Otherwise the kind's reconciler
+    looks for the effect; one that already happened is recorded (``applied``), otherwise the effect is applied again
+    (``applied``), and if it no longer can, the request is ``failed`` with the reason. If the reconciler itself errors
+    (host unreachable), the request stays ``approved`` and is retried with exponential backoff
+    (:data:`RECOVER_RETRY_FIRST_S` … :data:`RECOVER_RETRY_MAX_S`); only :data:`RECOVER_DEADLINE_S` after the approval
+    is it ``failed`` ("outcome unknown"), for a human. A request settled elsewhere meanwhile is dropped (its settler
+    wakes the run). Each request recovery settles wakes its run once and is passed to ``on_settled``."""
+    ds = _store.decision_store()
+    retries = {req.id: _Retry(clock()) for req in _approved(ds)}
+    done: list[DecisionRequest] = []
+    while retries:
+        now = clock()
+        for request_id, retry in sorted(retries.items()):
+            if retry.at > now:
+                continue
+            req = ds.get(request_id)
+            if req is None or req.status is not S.APPROVED:
+                del retries[request_id]
+                continue
+            try:
+                settled = _recover_one(ds, req, now)
+            except RequestConflict:
+                del retries[request_id]  # decided meanwhile by another process: its waker wakes the run
+                continue
+            if isinstance(settled, _Wait):
+                retry.at = settled.until or now + timedelta(seconds=_backoff(retry.attempt))
+                retry.attempt += 0 if settled.until else 1
+                continue
+            del retries[request_id]
+            _wake(settled, wake)
+            if on_settled is not None:
+                on_settled(settled)
+            done.append(settled)
+        if retries:
+            sleep(max(0.0, (min(r.at for r in retries.values()) - clock()).total_seconds()))
+    return done
+
+
+def _approved(ds: _store.DecisionStore) -> list[DecisionRequest]:
+    approved: list[DecisionRequest] = []
+    cursor = None
+    while True:
+        page = ds.list(_store.Query(statuses=[S.APPROVED], limit=_store.MAX_PAGE, cursor=cursor))
+        approved += page.items
+        if not (cursor := page.next_cursor):
+            return approved
+
+
+def _backoff(attempt: int) -> float:
+    return min(RECOVER_RETRY_FIRST_S * 2**attempt, RECOVER_RETRY_MAX_S)
+
+
+@dataclass(frozen=True)
+class _Wait:
+    """Not settled now: ``until`` the effect's lease ends, or (``None``) after the next backoff."""
+
+    until: datetime | None = None
+
+
+def _recover_one(ds: _store.DecisionStore, req: DecisionRequest, now: datetime) -> DecisionRequest | _Wait:
+    def fail(reason: str) -> DecisionRequest:
+        return ds.transition(req.id, S.FAILED, expect=[S.APPROVED], result=_short(reason), applied_at=_store.utc_now())
+
+    try:
+        kind = get_kind(req.kind)
+    except RequestInvalid as e:
+        return fail(t("decisions.recover_unknown", error=e))
+    if kind.effect is EffectClass.INTERNAL:
+        return _apply(ds, kind, req)
+    if effect_live(req.effect_started_at, req.effect_owner, now):
+        return _Wait(lease_end(str(req.effect_started_at)))
+    past_deadline = (now - parse_time(req.decided_at or _store.utc_now())).total_seconds() >= RECOVER_DEADLINE_S
+    try:
+        found = kind.find_applied(req)
+    except Exception as e:  # noqa: BLE001 — the outcome cannot be determined yet: retried, a human after the deadline
+        return fail(t("decisions.recover_check_failed", error=_short(e))) if past_deadline else _Wait()
+    if found is not None:
+        return _applied(ds, req, found)
+    req = ds.mark_effect_started(req.id, str(EffectOwner.current()), seen=req)  # CAS: one process takes over
+    try:
+        result = kind.apply(req)
+    except Exception as e:  # noqa: BLE001 — stale or failed: after a restart both need a human
+        try:
+            found = kind.find_applied(req)  # a concurrent effect, or a push whose answer was lost
+        except Exception:  # noqa: BLE001 — unknown again: retried until the deadline
+            if not past_deadline:
+                return _Wait()
+            found = None
+        if found is not None:
+            return _applied(ds, req, found)
+        if _transient(e) and not past_deadline:  # the host did not answer: retried with backoff, claim released
+            ds.release_effect(req.id, seen=req, result=t("decisions.retrying", error=_short(e)))
+            return _Wait()
+        return fail(t("decisions.recover_reapply_failed", error=_short(e)))
+    return _applied(ds, req, result)
+
+
+def _short(value: object) -> str:
+    return _redact(str(value))[:RESULT_MAX_CHARS]
+
+
+def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason: str = "") -> DecisionRequest:
+    """Cancel a pending request: its source may (agents too), and a human operator."""
+    ds = _store.decision_store()
+    req = ds.require(request_id)
+    if actor.name != req.source and not actor.may_respond:
+        raise RequestForbidden(t("decisions.withdraw_forbidden", actor=actor.name))
+    req = ds.transition(
+        req.id,
+        S.WITHDRAWN,
+        expect=[S.PENDING],
+        decided_by=actor.name,
+        decided_at=_store.utc_now(),
+        result=reason or None,
+    )
+    _wake(req, wake)
+    return req

@@ -10,6 +10,82 @@ All notable changes to fabrikant are documented here. The format follows
 
 - git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
 - `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher refuses new system-lane work, drops queued (not yet started) system-lane runs, whose triggers fire again after the restart, waits up to 20 s for the running ones, and then terminates every step process group.
+- Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
+  (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
+  The first kind is `git_push`:
+  - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Pushes
+    fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) are checked: `block` refuses,
+    `decide` turns the push into a request whose subject is the patch from the remote base (the push boundary, which
+    must be a published remote commit and an ancestor of the run's head). The check is enforced in the server
+    process; child processes get the policy through their environment, where it is cooperative only (#338). A path is protected if it
+    or a parent directory matches; globs that never match a repository path, and a `decide` rule without a push
+    identity or without a code host that can push as one (GitHub today), fail when the spec is loaded.
+  - A patch is stored and shown whole or refused: over the size cap, binary or `.gitattributes`-made non-text
+    changes, symlink or submodule changes on protected paths, rename or copy headers, secret-shaped values in added
+    lines or the message (removing a hardcoded secret is allowed), or a patch that does not apply. Like every push,
+    a request (also one made over the API or MCP) is refused for a `block` path or a protected branch, at creation
+    and again before the push; the files a patch touches are read from the tree it produces, not its headers.
+  - An approval applies the patch on its base and creates one commit through the code host as the push identity
+    (a GitHub App whose token is minted per push for that repository, in memory only), fast-forward only; it fails
+    if the result differs from the run's own commit, and becomes `stale` if the remote moved. The commit carries the
+    trailer `Fabrikant-Decision: <id>`; the request's result names the pushed sha. The run's branch then follows the
+    pushed commit.
+  - Crash recovery: an external effect is recorded as started with the approval (`effect_started_at`, and the
+    owning process in `effect_owner`, run store migration `0010`); an effect that raises is checked with the
+    reconciler before `failed` or `stale` is recorded (a push whose answer was lost ends `applied`). At server start,
+    in a background thread, a request left `approved` is reconciled once no live process still runs its effect (a
+    10-minute lease, cut short when the owner is provably gone) — for `git_push`, a commit with its trailer on the
+    remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the observed
+    head) or the request becomes `failed` with the reason — and its run is woken once. An unreachable host is
+    retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval. A
+    code host that does not answer when an approval applies its effect (e.g. the protected-branch check, now a
+    `transient` failure for retry chains too) leaves the request `approved`: it is retried in the background, then
+    its run is woken.
+    Database-only effects commit in the same transaction as `applied`. A kind with an external effect must declare
+    a reconciler. Approving a run whose request is already decided resumes it (when the wake-up was dropped).
+  - One push policy for every push path (`pushpolicy.evaluate`), from server-owned inputs:
+    - **One branch per run:** the engine binds a run's push branch at start (from the loop's `git` branch template
+      and the run's start variables, or the pull request's head) and stores it on the run (`runs.push_branch`, run
+      store migration `0011`, immutable; a run waiting on a `git_push` request across the upgrade is bound to its
+      branch). A resumed run never binds from its variables (step, LLM and agent outputs). Start variables are as
+      trusted as whoever starts runs (manual, API, MCP `initial_vars`); a template using variables a trigger does
+      not pass is warned about at load. The `git` step, `pr_review` fixes, `python -m fabrikant.push` and
+      `git_push` requests push only to it; a request must name its run (`run_id`, also over the API and MCP). A
+      loop whose pushing steps name different branches fails when the spec is loaded, as does a pushing step after a
+      `detach: true` checkout.
+    - **Protected branches:** new project key `protected_branches` (names or globs); the repository's default
+      branch (new code-host port operation `default_branch`, GitHub; other hosts: a declared gap) and branches
+      GitHub rulesets restrict (`branch_rules`, readable with `metadata: read`) are protected too, besides
+      `main`/`master`. A host that fails to answer refuses the push. The step-level `protected` key is deprecated
+      and has no effect (a warning at load).
+    - **The net patch decides:** a `block` or `decide` path counts when the run's own change touches it — the diff
+      to the head from the push base merged with the published commits the run merged in, so a base branch merged
+      into a PR branch is not the run's change (a merge counts in the history only with its conflict resolution).
+      Protected paths only in the pending history (changed, then reverted) squash the pending commits into one
+      commit, pushed as the builder without a request; it keeps merged-in published commits as parents, the
+      squashed messages with deduplicated trailers (refused if the message holds a secret), and moves the branch
+      only from the planned head. A `git_push` request's patch is the own change too (`merged` in its subject). A `git_push` request whose patch touches no
+      `decide` path is refused.
+  - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
+    request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
+    non-blocking requests. A rejection needs a note, which reaches the run as the variable `decision_note` (with
+    `decision_status`, `decision_response`, `decision_result`; stage-1 aliases, to be replaced by typed step results,
+    #340).
+  - Only a human with the operator role responds, in the web UI (logged in, with CSRF) or with
+    `fabrikant requests list|show|approve|reject --note` (the local operator; the CLI calls the store directly);
+    runs, MCP sessions and the chat copilot can create and withdraw requests, never respond. The API token
+    `FABRIKANT_TOKEN` is a machine credential: it creates, reads and withdraws, and `respond` refuses it with `403`.
+    `FABRIKANT_AUTH=none` treats every local caller as the operator — a single-user convenience, not a boundary
+    against agents with shell access on the host (#341). Chat answers "approve dr_…" with a link.
+  - API: `GET/POST /api/decision-requests`, `GET …/<id>`, `GET …/<id>/file?path=` (the full file with the patch
+    applied), `POST …/<id>/respond`, `POST …/<id>/withdraw`; MCP tools `list_decision_requests`,
+    `get_decision_request`, `create_decision_request`, `withdraw_decision_request`.
+- Approvals inbox: one top-level page (**Approvals** in the header, `#/requests`) for every decision of the instance:
+  decision requests, run gates and spec proposals side by side, filterable by project, kind and status. A request's
+  page shows the patch per file (protected files first, each expandable to the full file) with approve/reject and a
+  note box; past decisions (status filter) list who decided when, the note and the result. The run modal links the
+  request a run waits on; project badges open the inbox filtered by the project. It replaces the per-project
+  approval list and the spec-proposal modal.
 - LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
   `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
   for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.

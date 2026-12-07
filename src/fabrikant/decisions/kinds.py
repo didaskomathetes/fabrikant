@@ -1,0 +1,115 @@
+"""Kinds of decision requests, registered like steps (ADR proposal 0078, decision 2).
+
+A kind module defines what a request of its kind is: the subject's validation, the rendered review, the stale
+check, the effect of an approval and whether the request blocks its run. New kinds add a module, not a mechanism.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from enum import StrEnum
+from typing import Any, ClassVar
+
+from ..i18n import t
+from .model import DecisionRequest, RequestInvalid
+
+
+class SubjectStale(Exception):
+    """The subject no longer applies (raised by an effect that finds the world moved): the request becomes stale."""
+
+
+class EffectClass(StrEnum):
+    """Where an approved request's effect acts, and so how a crash between approval and outcome is recovered.
+
+    - ``internal``: in the run-store database only, or no effect beyond waking the run. :meth:`Kind.apply_internal`
+      runs in the same transaction as the transition to ``applied``: there is no gap a crash could fall into, and an
+      ``approved`` request found at startup is simply completed.
+    - ``external``: outside fabrikant (a push to the code host). The kind must implement :meth:`Kind.find_applied`
+      (its reconciler); registering one without it fails."""
+
+    INTERNAL = "internal"
+    EXTERNAL = "external"
+
+
+class Kind(ABC):
+    """One kind of decision request."""
+
+    #: Name stored with each request (``git_push``).
+    name: ClassVar[str]
+    #: Default of a request's ``blocks``: a request created by a run pauses that run until the response (decision
+    #: 6). The creator may override it per request (:func:`~fabrikant.decisions.service.create`).
+    blocks: ClassVar[bool] = False
+    #: Where the effect acts (:class:`EffectClass`): ``internal`` effects run in the transaction that records
+    #: ``applied``; ``external`` ones need :meth:`find_applied` (checked at registration).
+    effect: ClassVar[EffectClass] = EffectClass.INTERNAL
+
+    @abstractmethod
+    def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
+        """The subject as stored, or :class:`RequestInvalid`: complete or refused, never cut (decision 3).
+
+        ``run_id``: the run the request is made for (a kind may require one: ``git_push`` pushes only its branch)."""
+
+    @abstractmethod
+    def summary(self, req: DecisionRequest) -> str:
+        """One line for lists, notifications and the CLI (agent-made parts are data: clients escape them)."""
+
+    @abstractmethod
+    def review(self, req: DecisionRequest) -> dict[str, Any]:
+        """What the human sees, rendered from the subject alone (display == effect)."""
+
+    @abstractmethod
+    def stale_reason(self, req: DecisionRequest) -> str:
+        """Why the subject no longer applies ("" if it still does)."""
+
+    @abstractmethod
+    def apply(self, req: DecisionRequest) -> str:
+        """Apply an approved request exactly as its subject says; returns the result (e.g. the pushed commit).
+
+        Raises :class:`SubjectStale` if the world moved, any other exception if the effect failed."""
+
+    def apply_internal(self, req: DecisionRequest, conn: Any) -> str:
+        """The effect of an ``internal`` kind inside the store's write transaction ``conn`` (database writes go
+        through it, so they commit or roll back with the transition to ``applied``). Default: :meth:`apply`."""
+        return self.apply(req)
+
+    def find_applied(self, req: DecisionRequest) -> str | None:
+        """Reconciler of an ``external`` kind: after a restart, the result of ``req``'s effect if it already happened
+        (e.g. the pushed commit), ``None`` if it did not — then the effect is applied again, so it must be safe to
+        repeat (compare-and-set). Raises if the outcome cannot be determined."""
+        raise NotImplementedError
+
+
+_KINDS: dict[str, Kind] = {}
+
+
+def register_kind(kind: Kind, *, replace: bool = False) -> None:
+    """Register ``kind`` under its name."""
+    if kind.name in _KINDS and not replace:
+        raise ValueError(f"decision request kind {kind.name!r} is already registered")
+    if kind.effect is EffectClass.EXTERNAL and type(kind).find_applied is Kind.find_applied:
+        raise ValueError(
+            f"decision request kind {kind.name!r} has an external effect but no reconciler (find_applied): "
+            "a crash between approval and outcome could not be recovered"
+        )
+    _KINDS[kind.name] = kind
+
+
+def get_kind(name: str) -> Kind:
+    """The registered kind ``name``; :class:`RequestInvalid` for an unknown one."""
+    _load_builtin()
+    try:
+        return _KINDS[name]
+    except KeyError:
+        raise RequestInvalid(t("decisions.unknown_kind", kind=name, known=", ".join(sorted(_KINDS)))) from None
+
+
+def kind_names() -> list[str]:
+    """Names of all registered kinds (sorted)."""
+    _load_builtin()
+    return sorted(_KINDS)
+
+
+def _load_builtin() -> None:
+    """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
+    from . import git_push  # noqa: F401

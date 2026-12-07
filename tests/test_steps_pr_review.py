@@ -77,7 +77,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
     monkeypatch.setattr(pr_review, "_git", _git)
     # Push läuft über apicommit.push_branch (git oder API je Projekt) — hier als git-Call protokolliert.
     monkeypatch.setattr(
-        pr_review, "push_branch", lambda base, branch, protected: calls["git"].append(("push", "origin", branch)) or ""
+        pr_review, "push_branch", lambda base, branch: calls["git"].append(("push", "origin", branch)) or ""
     )
     return calls
 

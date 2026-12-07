@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openApprovals: null, openProposals: null, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
 // Last loaded run record of the open panel — basis for the log toggle
 // (formatted view ↔ raw log) and for the refresh after approve/reject.
 let runPanelRec = null;
@@ -87,6 +87,9 @@ function i18nApply() {
     renderDetail(state.selected);
   }
   if (state.online !== undefined) setHealth(state.online);
+  renderInboxCount();
+  if (inbox.route && inbox.route.id) renderInboxDetail();
+  else if (inbox.route) renderInbox();
   if (runPanelRec) {
     // Re-label status badge + actions; log/transcript tab (live stream,
     // content) stays untouched — only the overview gets re-rendered.
@@ -160,8 +163,12 @@ async function initSession() {
   } catch (e) {
     /* server offline — the health indicator shows that */
   }
-  if (sessionReady()) refresh();
-  else showLogin();
+  if (sessionReady()) {
+    refresh();
+    applyRoute(); // also after a login: a deep link opened before it is loaded now
+  } else {
+    showLogin();
+  }
 }
 
 async function doLogin(ev) {
@@ -206,10 +213,7 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project": selectProject(d.name); break;
-    case "toggle-approvals": toggleApprovals(d.name); break;
-    case "open-run": openRun(d.run); break;
-    case "toggle-proposals": toggleProposals(d.name); break;
-    case "open-proposal": openProposal(d.id); break;
+    case "nav": break; // a link (badge → approvals inbox): the browser follows it
     case "toggle-shelved": toggleShelved(d.name); break;
     case "shelved-retry":
     case "shelved-dismiss":
@@ -348,6 +352,7 @@ async function refresh(opts = {}) {
   }
   setHealth(true);
   renderProjects();
+  refreshInbox();
   // Re-render the detail view only if no loop spec is open and no graph is open
   // — otherwise
   // the auto-refresh (5 s) would discard the open spec. The
@@ -371,8 +376,6 @@ function renderProjects() {
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
-      ${approvalList(p)}
-      ${proposalList(p)}
       ${shelvedList(p)}
     </div>`;
   }).join("");
@@ -392,63 +395,28 @@ function loopSummary(p) {
   }).join("") + `</div>`;
 }
 
-// Open approval requests (needs_approval): badge with count in the project view.
-// Click (stopPropagation: the project is NOT selected) expands the list.
+// Open decisions in the project view: badges with counts. They are secondary entries into the
+// approvals inbox (top-level page, see below), filtered by the project — the inbox replaced the
+// per-project lists and the spec-proposal modal.
+function inboxBadge(p, n, cls, title, icon, kind) {
+  if (!n) return "";
+  return `<a class="apprbadge ${cls}" href="${esc(inboxHash({ project: p.name, kind }))}" data-act="nav"
+      title="${esc(title)}">${icon} ${n}</a>`;
+}
+
 function approvalBadge(p) {
   const n = (p.pending_approvals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge" title="${esc(t("approvals.badgeTitle", { n }))}"
-      data-act="toggle-approvals" data-name="${esc(p.name)}">⏸ ${n}</span>`;
+  return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
 }
-
-// Expanded list of open approvals (newest first). Clicking an
-// entry opens the run-log modal — the approval context (what/why) is
-// rendered there as usual (formatRun → formatApproval).
-function approvalList(p) {
-  const appr = p.pending_approvals || [];
-  if (!appr.length || state.openApprovals !== p.name) return "";
-  return `<div class="applist">` + appr.map((a) => {
-    const ap = a.approval || {};
-    const what = [ap.condition, ap.why || ap.pr_title || ap.what || ap.reason].filter(Boolean).join(" · ");
-    return `<div class="apprline" title="${esc(t("approvals.openRun"))}" data-act="open-run" data-run="${esc(a.id)}">
-      <span class="apprloop">${esc(a.loop)}</span>
-      <span class="apprtime">${esc(fmtDateTime(a.started))}</span>
-      <span class="apprwhat">${esc(what)}</span>
-    </div>`;
-  }).join("") + `</div>`;
-}
-
-function toggleApprovals(name) {
-  state.openApprovals = state.openApprovals === name ? null : name;
-  renderProjects();
-}
-
-// Spec change proposals (ADR 0066): badge with count, expandable list, diff modal
-// with apply/reject. The server computes the diff (GET /api/spec-proposals/<id>).
-const PROPOSALS_API = "/api/spec-proposals";
-const proposalUi = { diff: null, error: "" };
 
 function proposalBadge(p) {
   const n = (p.pending_proposals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge propbadge" title="${esc(t("proposals.badgeTitle", { n }))}"
-      data-act="toggle-proposals" data-name="${esc(p.name)}">✎ ${n}</span>`;
+  return inboxBadge(p, n, "propbadge", t("proposals.badgeTitle", { n }), "✎", INBOX_PROPOSAL);
 }
 
-function proposalList(p) {
-  const list = p.pending_proposals || [];
-  if (!list.length || state.openProposals !== p.name) return "";
-  return `<div class="applist">` + list.map((pr) => `<div class="apprline" data-act="open-proposal" data-id="${esc(pr.id)}">
-      <span class="apprloop">${esc(pr.proposed_by)}</span>
-      <span class="apprtime">${esc(fmtDateTime(pr.created))}</span>
-      <span class="apprwhat">${esc(pr.changes.join(", "))}</span>
-    </div>`).join("") + `</div>`;
-}
-
-function toggleProposals(name) {
-  state.openProposals = state.openProposals === name ? null : name;
-  renderProjects();
-}
+// Spec change proposals (ADR 0066): diff with apply/reject, shown on the inbox detail page.
+// The server computes the diff (GET /api/spec-proposals/<id>).
+const PROPOSALS_API = "/api/spec-proposals";
 
 // Line diff (unified) in red/green; `@@` headers dimmed.
 function diffHtml(lines) {
@@ -464,8 +432,9 @@ function loopChangeHtml(c) {
   return `<details class="proploop"><summary><span class="propkind ${esc(c.kind)}">${esc(t(`proposals.kind.${c.kind}`))}</span> ${esc(c.name)}</summary>${body}</details>`;
 }
 
-function proposalHtml(d) {
-  const canDecide = d.status === "pending" && !d.error && auth.role !== "viewer";
+// One proposal with its diff; `error` = the last failed decision.
+function proposalHtml(d, error = "") {
+  const canDecide = d.status === "pending" && !d.error && canDecideApprovals();
   const n = d.counts || {};
   const fields = d.fields.map((f) => `<div class="propfield"><b>${esc(f.name)}</b> ${esc(f.before || "–")} → ${esc(f.after || "–")}</div>`).join("");
   return `<div class="propmeta">${esc(d.project)} · ${esc(t("proposals.by", { who: d.proposed_by }))} · ${esc(fmtDateTime(d.created))}
@@ -474,51 +443,459 @@ function proposalHtml(d) {
     ${d.error ? `<div class="proposal-warn">${esc(d.error)}</div>` : ""}
     ${d.status === "pending" && !d.error ? `<div class="propsummary">${esc(t("proposals.summary", { added: n.added, changed: n.changed, removed: n.removed }))}</div>` : ""}
     ${fields}${d.loops.map(loopChangeHtml).join("")}
-    <div class="proposal-err">${esc(proposalUi.error)}</div>
+    <div class="proposal-err">${esc(error)}</div>
     ${canDecide ? `<div class="propactions">
       <button class="run" data-act="prop-apply"${d.stale ? " disabled" : ""}>${esc(t("proposals.apply"))}</button>
       <button class="ghost" data-act="prop-reject">${esc(t("proposals.reject"))}</button></div>` : ""}`;
 }
 
-function renderProposal() {
-  $("#proposalbody").innerHTML = proposalUi.diff ? proposalHtml(proposalUi.diff) : `<div class="proposal-err">${esc(proposalUi.error)}</div>`;
+// ---- Approvals inbox (ADR proposal 0078): every decision of the instance on one page ----
+// A top-level view next to the project view (header nav "Approvals (n)"). Hash routes:
+// #/requests[?project=&kind=&status=] = list, #/requests/<id>[?project=] = one item; ids are namespaced:
+// dr_… (a decision request), run:<id> (a run gate), proposal:<id> (a spec proposal). #/approvals… (older
+// links) still work. The list (GET /api/approvals) is compact; the detail loads the request with its rendered
+// review, the run, or the proposal diff. Past decisions (status ≠ open) exist for decision requests and page by
+// cursor ("load more").
+const INBOX_API = "/api/approvals";
+const DECISIONS_API = "/api/decision-requests";
+const INBOX_ROUTE = "#/requests";
+const INBOX_LEGACY_ROUTE = "#/approvals";
+const INBOX_PROPOSAL = "spec_proposal";
+const INBOX_RUN_GATE = "run_gate";
+const RUN_PREFIX = "run:";
+const PROPOSAL_PREFIX = "proposal:";
+const INBOX_KINDS = ["git_push", INBOX_RUN_GATE, INBOX_PROPOSAL];
+const INBOX_OPEN = "open";
+const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
+const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
+const INBOX_PAST_COLUMNS = ["kind", "project", "what", "status", "decidedBy", "decidedAt", "note"];
+const INBOX_PAGE = 50;
+const RUN_PENDING = "needs_approval";
+const MS_MIN = 60e3;
+const MS_HOUR = 60 * MS_MIN;
+const AGE_HOURS_MAX = 48; // up to 48 h the age reads in hours, then in days
+const tsOf = (iso) => Date.parse(iso) || 0;
+const byAge = (a, b) => tsOf(a.requested_at) - tsOf(b.requested_at);
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const INBOX_SORTS = {
+  oldest: byAge,
+  newest: (a, b) => byAge(b, a),
+  project: (a, b) => byText(a.project || "", b.project || "") || byAge(a, b),
+  kind: (a, b) => INBOX_KINDS.indexOf(a.kind) - INBOX_KINDS.indexOf(b.kind) || byAge(a, b),
+};
+// items: open items (null = not loaded yet). past: decided requests of the current filter, with next cursor.
+// decided: ids decided here — hidden until the server stops listing them (a resumed run leaves needs_approval
+// only shortly after the POST).
+const inbox = {
+  items: null, error: "", sort: "oldest", route: null, listHash: INBOX_ROUTE,
+  past: null, pastCursor: null, pastKey: "", pastError: "",
+  detail: null, detailError: "", actionError: "", detailSeq: 0, decided: new Set(), files: {},
+};
+
+// Viewers see decisions but cannot take them (the server enforces it too).
+const canDecideApprovals = () => auth.role !== "viewer";
+const inboxKindLabel = (kind) => tOr(`inbox.kind.${kind}`, kind);
+const isRequestId = (id) => /^dr_[0-9a-f]+$/.test(id);
+
+function inboxHash({ project = "", kind = "", id = "", status = "" } = {}) {
+  const qs = new URLSearchParams();
+  if (project) qs.set("project", project);
+  if (kind && !id) qs.set("kind", kind);
+  if (status && status !== INBOX_OPEN && !id) qs.set("status", status);
+  // The namespace colon (run:…, proposal:…) stays readable; everything else is escaped.
+  const path = id ? `${INBOX_ROUTE}/${encodeURIComponent(id).replace(/%3A/g, ":")}` : INBOX_ROUTE;
+  const q = qs.toString();
+  return q ? `${path}?${q}` : path;
 }
 
-async function openProposal(id) {
-  Object.assign(proposalUi, { diff: null, error: "" });
-  $("#proposalbackdrop").classList.remove("hidden");
-  $("#proposalpanel").classList.remove("hidden");
+// Inbox route of `hash` ({id, project, kind, status}; id "" = the list) or null (project view).
+function parseRoute(hash) {
+  const [path, query = ""] = hash.split("?");
+  const base = [INBOX_ROUTE, INBOX_LEGACY_ROUTE].find((b) => path === b || path.startsWith(`${b}/`));
+  if (!base) return null;
+  const qs = new URLSearchParams(query);
+  let parts;
   try {
-    proposalUi.diff = await api(`${PROPOSALS_API}/${encodeURIComponent(id)}`);
-  } catch (e) {
-    proposalUi.error = e.detail || e.message;
+    parts = path.slice(base.length + 1).split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    parts = []; // malformed escape → the list
   }
-  renderProposal();
+  // Older links: #/approvals/<kind>/<id>.
+  let id = parts.length > 1 ? (parts[0] === INBOX_PROPOSAL ? PROPOSAL_PREFIX : RUN_PREFIX) + parts[1] : parts[0] || "";
+  if (base === INBOX_LEGACY_ROUTE && parts.length === 1) id = "";
+  const status = INBOX_STATUSES.includes(qs.get("status")) ? qs.get("status") : INBOX_OPEN;
+  return { id, project: qs.get("project") || "", kind: id ? "" : qs.get("kind") || "", status };
 }
 
-function closeProposal() {
-  $("#proposalbackdrop").classList.add("hidden");
-  $("#proposalpanel").classList.add("hidden");
+// "12 min" / "5 h" / "3 d" since `iso`.
+function fmtAge(iso) {
+  const ms = Date.now() - tsOf(iso);
+  if (!tsOf(iso) || ms < 0) return "";
+  if (ms < MS_HOUR) return t("inbox.age.min", { n: Math.floor(ms / MS_MIN) });
+  const h = Math.floor(ms / MS_HOUR);
+  return h < AGE_HOURS_MAX ? t("inbox.age.hours", { n: h }) : t("inbox.age.days", { n: Math.floor(h / 24) });
 }
 
-async function decideProposal(action) {
-  const d = proposalUi.diff;
-  if (!d || !confirm(t(`proposals.confirm.${action}`, { project: d.project }))) return;
+function applyRoute() {
+  const r = parseRoute(location.hash);
+  inbox.route = r;
+  inbox.actionError = "";
+  $("#inbox").classList.toggle("hidden", !r);
+  $("#projects").classList.toggle("hidden", !!r);
+  $("#detail").classList.toggle("hidden", !!r);
+  $("#navprojects").classList.toggle("active", !r);
+  $("#inboxlink").classList.toggle("active", !!r);
+  if (!r) return;
+  if (r.id) {
+    loadInboxDetail(r);
+  } else {
+    inbox.listHash = location.hash;
+    renderInbox();
+    if (r.status === INBOX_OPEN) refreshInbox();
+    else loadPast(true);
+  }
+}
+
+async function refreshInbox() {
   try {
-    await api(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    closeProposal();
-    await refresh({ force: true });
+    const data = await api(INBOX_API);
+    inbox.items = data.items || [];
+    inbox.error = "";
+    const listed = new Set(inbox.items.map((i) => i.id));
+    for (const k of inbox.decided) if (!listed.has(k)) inbox.decided.delete(k);
   } catch (e) {
-    proposalUi.error = e.detail || e.message;
-    renderProposal();
+    inbox.error = e.detail || e.message;
+  }
+  renderInboxCount();
+  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) renderInboxRows();
+}
+
+// Past decisions of the current filter; `reset` starts at the first page, else the next page is appended.
+async function loadPast(reset) {
+  const r = inbox.route;
+  const key = `${r.status}|${r.project}|${r.kind}`;
+  if (reset || inbox.pastKey !== key) Object.assign(inbox, { past: null, pastCursor: null, pastKey: key, pastError: "" });
+  const qs = new URLSearchParams({ status: r.status, limit: String(INBOX_PAGE) });
+  if (r.project) qs.set("project", r.project);
+  if (r.kind) qs.set("kind", r.kind);
+  if (inbox.pastCursor) qs.set("cursor", inbox.pastCursor);
+  try {
+    const data = await api(`${INBOX_API}?${qs}`);
+    if (inbox.pastKey !== key) return; // the filter changed meanwhile
+    inbox.past = (inbox.past || []).concat(data.items || []);
+    inbox.pastCursor = data.next_cursor || null;
+  } catch (e) {
+    inbox.pastError = e.detail || e.message;
+  }
+  renderInboxRows();
+}
+
+const visibleInboxItems = () => (inbox.items || []).filter((i) => !inbox.decided.has(i.id));
+
+function renderInboxCount() {
+  const n = visibleInboxItems().length;
+  const el = $("#inboxcount");
+  el.textContent = String(n);
+  el.classList.toggle("hidden", !n);
+  $("#inboxlink").title = t("inbox.navTitle", { n });
+}
+
+function inboxSelect(id, label, value, options) {
+  const opts = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
+  return `<label>${esc(label)} <select id="${id}">${opts}</select></label>`;
+}
+
+// List page: the filter bar is rendered per route (an auto-refresh must not close an open
+// select), the rows on every refresh.
+function renderInbox() {
+  const r = inbox.route;
+  const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
+  for (const i of inbox.items || []) if (i.project) names.add(i.project);
+  if (r.project) names.add(r.project);
+  const kinds = new Set(INBOX_KINDS);
+  for (const i of inbox.items || []) kinds.add(i.kind);
+  if (r.kind) kinds.add(r.kind);
+  const all = [["", t("inbox.all")]];
+  const open = r.status === INBOX_OPEN;
+  $("#inbox").innerHTML = `<div class="inboxhead"><h2>${esc(t(open ? "inbox.title" : "inbox.titlePast"))}</h2></div>
+    <div class="histfilters inboxfilters">
+      ${inboxSelect("inbox-status", t("inbox.filter.status"), r.status, INBOX_STATUSES.map((s) => [s, t(`inbox.status.${s}`)]))}
+      ${inboxSelect("inbox-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
+      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, all.concat([...kinds].map((k) => [k, inboxKindLabel(k)])))}
+      ${open ? inboxSelect("inbox-sort", t("inbox.sort"), inbox.sort, Object.keys(INBOX_SORTS).map((s) => [s, t(`inbox.sortBy.${s}`)])) : ""}
+    </div>
+    <div id="inbox-rows"></div>`;
+  renderInboxRows();
+}
+
+function renderInboxRows() {
+  const el = $("#inbox-rows");
+  if (!el) return;
+  const r = inbox.route;
+  if (r.status !== INBOX_OPEN) {
+    el.innerHTML = pastRowsHtml();
+    return;
+  }
+  const items = visibleInboxItems()
+    .filter((i) => (!r.project || i.project === r.project) && (!r.kind || i.kind === r.kind))
+    .sort(INBOX_SORTS[inbox.sort]);
+  if (inbox.error) el.innerHTML = `<div class="proposal-err">${esc(inbox.error)}</div>`;
+  else if (inbox.items === null) el.innerHTML = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (!items.length) el.innerHTML = `<div class="histempty">${esc(t("inbox.empty"))}</div>`;
+  else el.innerHTML = `<table class="inboxtable"><thead><tr>${INBOX_COLUMNS.map((c) => `<th>${esc(t(`inbox.col.${c}`))}</th>`).join("")}</tr></thead>
+    <tbody>${items.map(inboxRowHtml).join("")}</tbody></table>`;
+}
+
+function inboxRowHtml(i) {
+  const source = i.run_id ? `${i.loop ? `${i.loop} · ` : ""}${i.run_id}` : i.id;
+  const flags = (i.stale ? badge(t("inbox.stale"), "stale") : "") + (i.queued ? badge(t("inbox.queued"), "queued") : "");
+  const href = inboxHash({ id: i.id, project: i.project || "" });
+  return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}">
+    <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
+    <td>${esc(i.project || t("inbox.global"))}</td>
+    <td class="inboxsrc">${esc(source)}</td>
+    <td>${esc(i.step)}${i.reason ? ` <span class="inboxdim">(${esc(i.reason)})</span>` : ""}</td>
+    <td class="inboxwhat">${esc(i.summary)} ${flags}</td>
+    <td>${esc(i.requested_by)}</td>
+    <td class="inboxage" title="${esc(fmtDateTime(i.requested_at))}">${esc(fmtAge(i.requested_at))}</td>
+  </tr>`;
+}
+
+function pastRowsHtml() {
+  if (inbox.pastError) return `<div class="proposal-err">${esc(inbox.pastError)}</div>`;
+  if (inbox.past === null) return `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  if (!inbox.past.length) return `<div class="histempty">${esc(t("inbox.emptyPast"))}</div>`;
+  const rows = inbox.past.map((i) => {
+    const href = inboxHash({ id: i.id, project: i.project || "" });
+    const why = [i.note, i.result].filter(Boolean).join(" — ");
+    return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-id="${esc(i.id)}">
+      <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
+      <td>${esc(i.project || t("inbox.global"))}</td>
+      <td class="inboxwhat">${esc(i.summary)}</td>
+      <td>${badge(t(`inbox.status.${i.status}`), i.status)}</td>
+      <td class="inboxby">${esc(i.decided_by || "")}</td>
+      <td class="inboxage">${esc(i.decided_at ? fmtDateTime(i.decided_at) : "")}</td>
+      <td class="inboxnote">${esc(why)}</td>
+    </tr>`;
+  }).join("");
+  const more = inbox.pastCursor ? `<button class="ghost" data-act="inbox-more">${esc(t("inbox.more"))}</button>` : "";
+  return `<table class="inboxtable inboxpast"><thead><tr>${INBOX_PAST_COLUMNS.map((c) => `<th>${esc(t(`inbox.col.${c}`))}</th>`).join("")}</tr></thead>
+    <tbody>${rows}</tbody></table>${more}`;
+}
+
+async function loadInboxDetail(r) {
+  Object.assign(inbox, { detail: null, detailError: "", files: {} });
+  const seq = ++inbox.detailSeq;
+  renderInboxDetail();
+  try {
+    let data;
+    if (isRequestId(r.id)) data = await api(`${DECISIONS_API}/${encodeURIComponent(r.id)}`);
+    else if (r.id.startsWith(PROPOSAL_PREFIX)) data = await api(`${PROPOSALS_API}/${encodeURIComponent(r.id.slice(PROPOSAL_PREFIX.length))}`);
+    else if (r.id.startsWith(RUN_PREFIX)) {
+      const qs = r.project ? `?project=${encodeURIComponent(r.project)}` : "";
+      data = await api(`/api/run/${encodeURIComponent(r.id.slice(RUN_PREFIX.length))}${qs}`);
+    } else throw new Error(t("inbox.unknownKind", { kind: r.id }));
+    if (seq === inbox.detailSeq) inbox.detail = data;
+  } catch (e) {
+    if (seq === inbox.detailSeq) inbox.detailError = e.detail || e.message;
+  }
+  if (seq === inbox.detailSeq) renderInboxDetail();
+}
+
+// Run gate: the run's approval context, its issue/PR, approve/reject and a way into the full run log.
+function runDecisionHtml(rec) {
+  const pending = rec.status === RUN_PENDING;
+  const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
+  const waitsOn = rec.approval?.decision_request;
+  const buttons = pending && !waitsOn && canDecideApprovals()
+    ? `<button class="run" data-act="inbox-approve">${esc(t("history.approve"))}</button>
+       <button class="ghost" data-act="inbox-reject">${esc(t("history.reject"))}</button>` : "";
+  return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
+    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
+    ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
+    ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
+    ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval) : ""}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>
+    <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("inbox.openRun"))}</button></div>`;
+}
+
+// A decision request: what is decided (rendered by the server from the subject), its decision once taken, and —
+// while pending — approve/reject with a note (required to reject).
+function requestDecisionHtml(d) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const pending = d.status === "pending";
+  const meta = [
+    row(t("inbox.col.by"), esc(d.requested_by)),
+    row(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
+  ];
+  if (d.run_id) {
+    meta.push(row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
+  }
+  const decision = pending ? "" : `<div class="runapproval drdecision"><div class="appr-title">${esc(t("inbox.decision"))}</div>
+      ${[
+        row(t("inbox.col.status"), badge(t(`inbox.status.${d.status}`), d.status)),
+        d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
+        d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
+        d.note ? row(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
+        d.result ? row(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
+      ].join("")}</div>`;
+  const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {}) : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
+  const actions = pending && canDecideApprovals() ? `<div class="drrespond">
+      <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
+      <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
+      <div class="propactions">
+        <button class="run" data-act="dr-approve"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
+        <button class="ghost" data-act="dr-reject">${esc(t("history.reject"))}</button>
+      </div></div>` : "";
+  return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
+    <div class="runmeta">${esc(d.id)} · ${badge(t(`inbox.status.${d.status}`), d.status)} · ${esc(d.summary || "")}</div>
+    ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
+    <div class="runapproval">${meta.join("")}</div>
+    ${decision}${review}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
+}
+
+// git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
+// per file — protected ones open, the rest closed — each expandable to the full file (base + patch, changed lines
+// marked). All of it is agent-made text: escaped by esc/diffHtml.
+function gitPushReviewHtml(rv) {
+  const files = rv.files || [];
+  const anyProtected = files.some((f) => f.protected);
+  const mark = (f) => (f.protected ? `<span class="pdprot">${esc(t("approval.protected"))}</span> ` : "");
+  const stat = (f) => `<span class="pdadd">+${f.additions}</span> <span class="pddel">−${f.deletions}</span>`;
+  const overview = files.length > 1 ? `<ul class="pdlist">${files.map((f, i) =>
+    `<li><a href="javascript:void 0" data-act="pd-jump" data-i="${i}">${mark(f)}<code>${esc(f.path)}</code></a> ${stat(f)}</li>`).join("")}</ul>` : "";
+  const body = (f) => {
+    const full = inbox.files[f.path];
+    if (!full) return diffHtml(f.patch.split("\n").filter((ln) => !/^(diff --git|index |--- |\+\+\+ )/.test(ln)));
+    if (full.error) return `<div class="proposal-err">${esc(full.error)}</div>`;
+    if (full.loading) return `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+    return fullFileHtml(full);
+  };
+  const sections = files.map((f, i) => `<details class="pdfile" data-i="${i}" data-path="${esc(f.path)}"${!anyProtected || f.protected ? " open" : ""}>
+      <summary>${mark(f)}<code>${esc(f.path)}</code> ${stat(f)}
+        ${f.deleted ? "" : `<button type="button" class="ghost pdexpand" data-act="pd-file" data-path="${esc(f.path)}">${esc(t(inbox.files[f.path] ? "inbox.showDiff" : "inbox.fullFile"))}</button>`}</summary>
+      ${body(f)}</details>`).join("");
+  const branch = `${esc(rv.branch || "")}${rv.new_branch ? ` <span class="inboxdim">(${esc(t("inbox.newBranch"))})</span>` : ""}`;
+  return `<div class="appr-diffwrap"><div class="pdbar"><span class="appr-k">${esc(t("approval.diff"))} · ${esc(t("approval.files", { n: files.length }))}</span>
+      <button type="button" class="pdfull" data-act="appr-diff-full" title="${esc(t("approval.diffFull"))}">⤢</button></div>
+    <div class="appr-row"><span class="appr-k">${esc(t("inbox.branch"))}</span><span class="appr-v">${branch} · ${esc(t("inbox.base"))} <code>${esc((rv.base_sha || "").slice(0, 12))}</code></span></div>
+    <pre class="pdhead drmessage">${esc(rv.message || "")}</pre>${overview}${sections}</div>`;
+}
+
+// Full file with the changed lines marked (line numbers 1-based).
+function fullFileHtml(full) {
+  const changed = new Set(full.changed_lines || []);
+  const lines = full.content.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return `<pre class="propdiff pdfullfile">${lines.map((ln, i) =>
+    `<span class="${changed.has(i + 1) ? "add" : ""}"><span class="lineno">${i + 1}</span>${esc(ln)}\n</span>`).join("")}</pre>`;
+}
+
+async function toggleFullFile(path) {
+  const d = inbox.detail;
+  if (!d) return;
+  if (inbox.files[path]) {
+    delete inbox.files[path];
+    renderInboxDetail();
+    return;
+  }
+  inbox.files[path] = { loading: true };
+  renderInboxDetail();
+  try {
+    inbox.files[path] = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}/file?path=${encodeURIComponent(path)}`);
+  } catch (e) {
+    inbox.files[path] = { error: e.detail || e.message };
+  }
+  renderInboxDetail();
+}
+
+function renderInboxDetail() {
+  const r = inbox.route;
+  const d = inbox.detail;
+  let body;
+  if (inbox.detailError) body = `<div class="proposal-err">${esc(inbox.detailError)}</div>`;
+  else if (!d) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (isRequestId(r.id)) body = requestDecisionHtml(d);
+  else if (r.id.startsWith(PROPOSAL_PREFIX)) body = `<h2>${esc(t("proposals.title"))}</h2>${proposalHtml(d, inbox.actionError)}`;
+  else body = runDecisionHtml(d);
+  const note = $("#dr-note")?.value || ""; // keep a note being typed across re-renders
+  $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
+  if (note && $("#dr-note")) $("#dr-note").value = note;
+}
+
+const postJson = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+// Answer a decision request: reject needs a note (the server checks it too), approve may carry one.
+async function respondRequest(approve) {
+  const d = inbox.detail;
+  if (!d) return;
+  const note = ($("#dr-note")?.value || "").trim();
+  if (!approve && !note) {
+    inbox.actionError = t("inbox.noteRequired");
+    renderInboxDetail();
+    $("#dr-note")?.focus();
+    return;
+  }
+  if (!confirm(t(approve ? "inbox.confirmApprove" : "inbox.confirmReject", { id: d.id }))) return;
+  try {
+    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, { response: approve ? "approve" : "reject", note });
+    inbox.decided.add(d.id);
+    inbox.actionError = "";
+    inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));
+  } catch (e) {
+    inbox.actionError = e.detail || e.message;
+  }
+  renderInboxDetail();
+  refresh();
+}
+
+// Approve/apply (ok) or reject a run gate or proposal via their endpoints, then back to the list.
+async function inboxDecide(ok) {
+  const r = inbox.route;
+  const d = inbox.detail;
+  if (!r?.id || !d) return;
+  const isProposal = r.id.startsWith(PROPOSAL_PREFIX);
+  const question = isProposal
+    ? t(ok ? "proposals.confirm.apply" : "proposals.confirm.reject", { project: d.project })
+    : t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") });
+  if (!confirm(question)) return;
+  try {
+    if (isProposal) await postJson(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${ok ? "apply" : "reject"}`, {});
+    else await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id });
+  } catch (e) {
+    inbox.actionError = e.detail || e.message;
+    renderInboxDetail();
+    return;
+  }
+  inbox.decided.add(r.id);
+  location.hash = inbox.listHash; // hashchange → the list is rendered and reloaded
+  refresh();
+}
+
+function onInboxClick(e) {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  switch (el.dataset.act) {
+    case "inbox-open": location.hash = el.dataset.href; break;
+    case "inbox-more": loadPast(false); break;
+    case "inbox-approve": case "prop-apply": inboxDecide(true); break;
+    case "inbox-reject": case "prop-reject": inboxDecide(false); break;
+    case "dr-approve": respondRequest(true); break;
+    case "dr-reject": respondRequest(false); break;
+    case "pd-file": e.preventDefault(); toggleFullFile(el.dataset.path); break;
+    case "inbox-run": openRun(el.dataset.run, el.dataset.project || undefined); break;
   }
 }
 
-function onProposalClick(e) {
-  const act = e.target.closest("[data-act]")?.dataset.act;
-  if (act === "prop-apply") decideProposal("apply");
-  else if (act === "prop-reject") decideProposal("reject");
-  else if (act === "prop-close") closeProposal();
+function onInboxChange(e) {
+  const id = e.target.id;
+  if (id === "inbox-sort") {
+    inbox.sort = e.target.value;
+    renderInboxRows();
+  } else if (["inbox-project", "inbox-kind", "inbox-status"].includes(id)) {
+    location.hash = inboxHash({ project: $("#inbox-project").value, kind: $("#inbox-kind").value, status: $("#inbox-status").value });
+  }
 }
 
 // Exhausted retry chains ("shelved", ADR 0036, decision 6): like
@@ -2344,9 +2721,26 @@ function formatApproval(ctx) {
   if (ctx.issue) rows.push(row(t("approval.issue"), link(ctx.issue, ctx.issue)));
   if (ctx.pr) rows.push(row(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
   if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
+  if (ctx.decision_request) {
+    rows.push(row(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
+  }
   if (!rows.length) return "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;
 }
+
+document.addEventListener("click", (e) => {
+  const jump = e.target.closest("[data-act='pd-jump']");
+  if (jump) {
+    e.preventDefault();
+    const sec = jump.closest(".appr-diffwrap").querySelector(`.pdfile[data-i="${jump.dataset.i}"]`);
+    if (sec) { sec.open = true; sec.scrollIntoView({ block: "start", behavior: "smooth" }); }
+  }
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act='appr-diff-full']");
+  if (btn) btn.closest(".appr-diffwrap").classList.toggle("full");
+});
 
 // Issue/PR of the run with links (rec.meta comes from the server, see runmeta.py).
 function formatRunMeta(meta) {
@@ -2425,6 +2819,10 @@ function formatRun(rec) {
   if (rec.status === "needs_approval") {
     if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
     out += formatApproval(rec.approval);
+    // The decision lives in the approvals inbox: link the run's entry there — the decision request it waits on,
+    // else its run gate.
+    const target = rec.approval?.decision_request || `${RUN_PREFIX}${rec.id}`;
+    out += `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: target }))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
   for (const s of rec.steps || []) {
     out += `<div class="runstep ${esc(s.status)}">
@@ -3420,8 +3818,7 @@ document.querySelectorAll("#runtabs button").forEach((b) => {
 });
 $("#runbackdrop").addEventListener("click", closeRun);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("#proposalpanel").classList.contains("hidden")) closeProposal();
-  else if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
+  if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
 });
 $("#loginform").addEventListener("submit", doLogin);
@@ -3433,8 +3830,11 @@ $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
 $("#runactions").addEventListener("click", onRunActionsClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
-$("#proposalpanel").addEventListener("click", onProposalClick);
-$("#proposalbackdrop").addEventListener("click", closeProposal);
+$("#inbox").addEventListener("click", onInboxClick);
+$("#inbox").addEventListener("change", onInboxChange);
+window.addEventListener("hashchange", applyRoute);
+// Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
+document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and
 // apply it (static + dynamic views). The chat greeting is content —
