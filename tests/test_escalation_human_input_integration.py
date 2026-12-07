@@ -623,7 +623,6 @@ def test_j_forged_decision_start_variables_are_dropped(host):
 def test_j_a_resume_does_not_keep_stale_decision_variables(host):
     """A run started while an answer was current pauses; meanwhile a new question replaces it. On resume the
     record's decision_* values are stale: they are cleared, and the run gets no answer."""
-    from fabrikant.runstore import STORE
 
     _rec, first = _waiting(host)
     decision_api.respond_payload(first, {"response": ANSWER}, OPERATOR, _wake_sync)
@@ -631,11 +630,14 @@ def test_j_a_resume_does_not_keep_stale_decision_variables(host):
     assert paused["status"] == "needs_approval" and paused["vars"]["decision_response"] == ANSWER
     _waiting(host)  # a new escalation of the item: an open question, no current answer
 
-    STORE.approve(PROJECT, paused["id"], get_run(paused["id"], PROJECT), "ann")
+    gate = service.get(paused["approval"]["decision_request"])  # the run's gate is a step_run request
+    service.respond(gate.id, "approve", actor=OPERATOR)
     resumed = run_loop(PROJECT, "gated-builder", resume_id=paused["id"])
 
     assert resumed["status"] == "pass", resumed
-    assert not any(k.startswith("decision_") for k in resumed["vars"]), resumed["vars"]
+    # The stale answer is gone; what remains is the run's own gate decision (step_run), not a human_input answer.
+    assert resumed["vars"]["decision_request"] == gate.id and resumed["vars"]["decision_status"] == "applied"
+    assert resumed["vars"]["decision_response"] == "approve"
     assert "<human_decision" not in resumed["vars"]["last_agent_output"]
 
 

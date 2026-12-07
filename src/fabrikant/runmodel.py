@@ -100,7 +100,8 @@ _A = ApprovalStatus
 # Allowed run transitions (ADR 0034 no. 2). Terminal: pass, fail, error, rejected.
 RUN_TRANSITIONS: Mapping[RunStatus, frozenset[RunStatus]] = {
     _S.QUEUED: frozenset({_S.RUNNING, _S.ERROR}),  # ERROR: start failed (unknown loop, worker start)
-    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR}),  # ERROR also: reaper, stale check
+    # ERROR also: reaper, stale check. REJECTED: a resumed run finds its gate's request rejected (ADR 0078 step_run).
+    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR, _S.REJECTED}),
     _S.NEEDS_APPROVAL: frozenset({_S.RUNNING, _S.REJECTED, _S.ERROR}),  # RUNNING = resume after approve
     _S.PASS: frozenset(),
     _S.FAIL: frozenset(),
@@ -301,6 +302,8 @@ class Approval:
     condition: str = ""
     why: str = ""
     tier: int | None = None
+    #: The decision request the run waits on (ADR 0078): it holds what is decided; "" for a run approval of its own.
+    decision_request: str = ""
 
 
 #: Record field (and column) of a run's bound push branch (ADR proposal 0078, decision 8; :mod:`fabrikant.pushtarget`).

@@ -19,7 +19,6 @@ ausblendbar, falls kein Chromium installiert ist.
 from __future__ import annotations
 
 import json
-import threading
 
 import pytest
 from helpers import put_run, stored_run
@@ -262,7 +261,9 @@ def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
     page.click("#inbox [data-act=inbox-run]")
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    assert page.locator("#runactions button:has-text('freigeben')").count() == 1
+    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2).
+    assert page.locator("#runactions button").count() == 0
+    assert page.locator("#runactions a[data-act=run-to-inbox]").count() == 1
 
 
 def test_inbox_list_survives_refresh(page):
@@ -493,82 +494,19 @@ def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 0
 
 
-def test_reject_updates_modal_and_removes_buttons(page):
-    """Ablehnen aktualisiert das Modal: Status → rejected, Buttons verschwinden.
-
-    Regression (Issue #50): Nach dem Klick auf "ablehnen" blieb das Modal
-    unverändert (beide Buttons "freigeben"/"ablehnen" sichtbar), obwohl der
-    Run bereits abgelehnt war.
-    """
+def test_run_modal_links_the_gate_instead_of_deciding_it(page):
+    """A waiting run's modal has no approve or reject button (ADR 0078, "Stage 2: ``step_run``", 5): its action is the
+    link to the gate's page in the inbox, where a rejection needs a note."""
     _select_project(page)
     _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    # needs_approval → beide Buttons sind sichtbar.
-    assert page.locator("#runactions button:has-text('freigeben')").count() == 1
-    assert page.locator("#runactions button:has-text('ablehnen')").count() == 1
-    # Ablehnen.
-    page.click("#runactions button:has-text('ablehnen')")
-    # Modal wird aktualisiert: Status rejected, keine Buttons mehr.
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'rejected'")
+    page.wait_for_selector("#runpanel:not(.hidden) #runactions a")
     assert page.locator("#runactions button").count() == 0
-
-
-def test_approve_follows_run_through_resume_race(page, monkeypatch):
-    """Approve: Panel folgt dem Run durch das Resume-Race (needs_approval → running → pass).
-
-    Regression: Nach "freigeben" schrieb der Resume-Worker "running" erst
-    kurz NACH dem POST-Response → das UI-GET sah noch needs_approval, das
-    Polling stoppte, und das Panel fror auf needs_approval ein, obwohl der
-    Run längst lief. Der Server meldet jetzt `resumed: true`, und das UI
-    pollt bedingungslos (mit needs_approval-Grace).
-    """
-    import fabrikant.server as srv
-
-    def fake_resume(proj, rid, approve, actor=None):
-        # Simuliert das Race: der Worker schreibt "running" erst verzögert.
-        def flip():
-            import time
-
-            rec = stored_run(RUN_ID_APPROVAL, "uitest")
-            time.sleep(1.0)
-            rec["status"] = "running"
-            put_run("uitest", rec)
-            time.sleep(1.0)
-            rec["status"] = "pass"
-            rec["finished"] = "2026-01-02T00:00:10Z"
-            put_run("uitest", rec)
-
-        threading.Thread(target=flip, daemon=True).start()
-        return "▶ Approval — setzt fort", True
-
-    monkeypatch.setattr(srv, "_chat_resume", fake_resume)
-    _select_project(page)
-    _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    page.click("#runactions button:has-text('freigeben')")
-    # Panel muss den Run bis pass verfolgen (nicht auf needs_approval einfrieren).
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'pass'", timeout=10000)
-    assert page.locator("#runactions button").count() == 0
-
-
-def test_approve_lock_busy_does_not_poll(page, monkeypatch):
-    """Approve bei belegtem Projekt-Lock: Panel bleibt needs_approval, kein Polling.
-
-    Der Server meldet `resumed: false` → das UI startet kein Polling (der Run
-    wird erst fortgesetzt, wenn das andere Run fertig ist) und zeigt die
-    Begründung aus der Antwort im Chat.
-    """
-    import fabrikant.server as srv
-
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
-    _select_project(page)
-    _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    page.click("#runactions button:has-text('freigeben')")
-    # Status bleibt needs_approval (Run nicht fortgesetzt) …
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    # … und das UI pollt nicht (kein offener Timer).
-    assert page.evaluate("state.runTimer") is None
+    link = page.locator("#runactions a[data-act=run-to-inbox]")
+    assert link.get_attribute("href") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
+    link.click()
+    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-reject]")
+    assert page.is_hidden("#runpanel")
+    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
 
 
 def _opacity(page, sel):
@@ -813,19 +751,16 @@ def test_resume_updates_detail_while_loop_spec_open(page):
     assert "hidden" not in page.get_attribute("#loopspec-lint", "class")
 
 
-def test_history_reject_from_list_with_confirmation(page):
-    """needs_approval-Run lässt sich aus der Historie ablehnen — erst nach Bestätigung."""
+def test_history_list_links_a_waiting_run_to_its_gate_without_a_one_click_decision(page):
+    """A needs_approval run in the history has no approve/reject buttons, only the link to its gate's page."""
     _open_history(page)
     row = page.locator(f".histrow[data-run='{RUN_ID_APPROVAL}']")
-    assert page.locator(".histrow button").count() == 4  # nur die zwei needs_approval-Runs haben Aktionen
-    page.once("dialog", lambda dlg: dlg.dismiss())
-    row.locator("button:has-text('ablehnen')").click()
-    page.wait_for_timeout(300)
+    assert page.locator(".histrow button").count() == 0
+    assert page.locator(".histrow a[data-act=decide]").count() == 2  # the two needs_approval runs
+    row.locator("a[data-act=decide]").click()
+    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-reject]")
+    assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
     assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
-    page.once("dialog", lambda dlg: dlg.accept())
-    row.locator("button:has-text('ablehnen')").click()
-    page.wait_for_function("document.querySelectorAll('.histrow button').length === 2")
-    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "rejected"
 
 
 def test_history_row_attributes_survive_quotes(page, fabrikant_home):

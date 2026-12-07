@@ -7,6 +7,9 @@ or via the LLM copilot.
 `runs [project]`, `log <run_id>`, `approve <run_id>`, `reject <run_id>`, `pause|resume|disable <project> [loop]`,
 `alert test [project]`, `apply <project>`
 
+`approve`/`reject` decide nothing (ADR 0078 decision 5): they answer with the link to the page where the run's gate
+(or any other decision request, `approve dr_…`) is decided, approve or reject with a note.
+
 ## LLM copilot
 
 Everything that isn't a command goes to the **active** LLM provider (OpenAI-compatible). Providers are
