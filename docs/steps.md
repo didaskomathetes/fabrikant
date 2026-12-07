@@ -36,7 +36,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | Type | Required | Optional |
 |---|---|---|
 | `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `sandboxed`, `workdir` |
-| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `protected`, `base` |
+| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `detach`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
 | `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `github_identity`, `workdir`, `permissions`, `retries`, `stale_after` |
 | `report` | — | `text`, `write` |

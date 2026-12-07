@@ -535,6 +535,8 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
                 errs += _validate_step_pr_review(chk, cwhere, spec)
             elif t == "verify":  # nested verify: validate its checks recursively
                 errs += _validate_step_verify(chk, cwhere, spec)
+            elif t == "git":  # nested git: same rules as a top-level git step (detach)
+                errs += _validate_step_git(chk, cwhere, spec)
     return errs
 
 
@@ -612,12 +614,24 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_step_git(st: dict, where: str, spec: dict) -> list[str]:
+    if not st.get("detach"):
+        return []
+    errs = [] if st.get("branch") else [_t("specs.git_detach_needs_branch", where=where)]
+    if st.get("commit") or st.get("push"):
+        errs.append(_t("specs.git_detach_no_commit_push", where=where))
+    if st.get("track") is False:  # detach reads the branch on origin; track: false means "not from origin"
+        errs.append(_t("specs.git_detach_needs_track", where=where))
+    return errs
+
+
 # Step type → validation helper (error list). New step types attach
 # an entry + helper here — `_validate_spec` itself does not grow any further.
 # `spec` is the whole project def (for step types that need context,
 # e.g. `alert_route` checks the route chain across all loops).
 _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "shell": _validate_step_shell,
+    "git": _validate_step_git,
     "http": _validate_step_http,
     "llm": _validate_step_llm,
     "state": _validate_step_state,
