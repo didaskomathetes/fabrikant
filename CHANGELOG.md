@@ -29,7 +29,8 @@ All notable changes to fabrikant are documented here. The format follows
     adds the listener port, a Service and a NetworkPolicy admitting only the chat proxy; the isolation gate and
     `helm test` check the chat profile. At most two chat CLI executions per user.
   - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_SANDBOX_NETWORK`,
-    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
+    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_SUBNET` (the chat proxy's own bridge, whose host side is
+    where the listener binds on Docker), `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
     `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
   - Every CLI is narrowed to the same tools: `claude` by `--strict-mcp-config`, `copilot` by the allowlist
@@ -203,6 +204,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- **Breaking:** the chat refuses a CLI provider without the sandbox (`FABRIKANT_SANDBOX=1` and a runtime with a chat
+  profile; with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or
+  set the sandbox up. `llm` steps are unchanged.
+- **Breaking:** the chat copilot has no tools without a login (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
+- **Breaking:** the copilot's prompt holds a summary (projects, loops with their latest run status, open decision
+  requests) instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked. A yaml
+  proposal that contains a masked secret value is refused.
 - **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
   (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
   now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
@@ -348,13 +356,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- **The chat refuses a CLI provider without the sandbox** (`FABRIKANT_SANDBOX=1` and a runtime with a chat profile;
-  with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or set the
-  sandbox up. `llm` steps are unchanged.
-- **The chat copilot has no tools without a login** (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
-- The copilot's prompt holds a summary (projects, loops with their latest run status, open decision requests)
-  instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked. A yaml proposal
-  that contains a masked secret value is refused.
 - Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
   of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
   **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should
