@@ -145,6 +145,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
+  load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
+  chat opens (the newest answer wins), is emptied on logout, and with no LLM provider it shows a hint that opens
+  Settings to whoever can add a connection there. It lists only LLM providers: the chat
+  cannot use agent connections or the built-in opencode provider.
 - The `human_input` notice on an escalated PR or issue now shows what is asked: the question, why and the options
   (`what`, numbered `choices`) quoted under "Question", with a link to the marker comment; the answered notice
   quotes the answer (not the note; an answer that looks like a secret is not quoted: "answer given, see the fabrikant
