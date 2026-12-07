@@ -118,6 +118,13 @@ class RequestInvalid(DecisionError):
     status = 422
 
 
+class NoteRequired(RequestInvalid):
+    """A rejection without a note (decision 5: a rejection says why): a request the caller must complete, so ``400``
+    for every caller and every kind."""
+
+    status = 400
+
+
 def _frozen(data: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return MappingProxyType(dict(data or {}))
 

@@ -17,6 +17,7 @@ import pytest
 from helpers import not_none, stored_run
 
 from fabrikant import chat, cli, config, engine, golden, mcp_server, replay, retry_chains, runmigrate, runs
+from fabrikant.decisions.model import Actor
 from fabrikant.retry_chains import ChainState, ChainStore
 
 pytestmark = pytest.mark.run_stores
@@ -98,7 +99,8 @@ def test_pause_approve_resumes_with_the_stored_variables(projects_dir, tmp_path,
     assert [r["id"] for r in runs.pending_approvals(PROJECT)] == [paused["id"]]
     assert mcp_server.list_approvals(PROJECT).approvals[0].id == paused["id"]
 
-    _, resumed = chat._chat_resume(PROJECT, paused["id"], True, actor="anna")
+    # The run gate is a step_run decision request (ADR 0078): approving it wakes the run.
+    _, resumed = chat.decide_run_gate(PROJECT, paused["id"], True, None, actor=Actor.human("anna", "operator"))
     assert resumed is True
     _wait_for(lambda: stored_run(paused["id"])["status"] == "pass", "the resumed run to pass")
     _wait_for(lambda: paused["id"] not in chat._resume_workers, "the resume worker to end")
@@ -116,7 +118,7 @@ def test_pause_reject_ends_the_run(projects_dir, tmp_path):
     _spec(projects_dir, tmp_path, _shell("deploy", f"touch {marker}", approval=True))
     paused = engine.run_loop(PROJECT, "t")
 
-    _, resumed = chat._chat_resume(PROJECT, paused["id"], False, actor="bob")
+    _, resumed = chat.decide_run_gate(PROJECT, paused["id"], False, "not today", actor=Actor.human("bob", "operator"))
 
     assert resumed is False
     final = stored_run(paused["id"], PROJECT)
@@ -124,7 +126,7 @@ def test_pause_reject_ends_the_run(projects_dir, tmp_path):
     assert runs.pending_approvals(PROJECT) == []
     assert not marker.exists()
     # A decided run cannot be approved afterwards.
-    assert chat._chat_resume(PROJECT, paused["id"], True)[1] is False
+    assert chat.decide_run_gate(PROJECT, paused["id"], True, None, actor=Actor.human("bob", "operator"))[1] is False
 
 
 class _InlinePool:

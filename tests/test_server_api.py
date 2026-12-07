@@ -610,7 +610,7 @@ def test_post_chat_cancel_missing(fabrikant_url):
 def test_post_approve(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("ok-resume", True))
+    monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     data = json.loads(body)
@@ -622,7 +622,9 @@ def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
+    monkeypatch.setattr(
+        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
+    )
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     assert json.loads(body)["resumed"] is False
@@ -636,12 +638,20 @@ def test_post_reject_missing(fabrikant_url):
 def test_post_reject(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⊘ abgelehnt", False))
-    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", {"project": "uitest", "run_id": RUN_ID})
+    seen = {}
+
+    def decide(proj, rid, approve, note, actor):
+        seen.update(approve=approve, note=note, actor=actor.name)
+        return "⊘ abgelehnt", False
+
+    monkeypatch.setattr(srv, "decide_run_gate", decide)
+    body = {"project": "uitest", "run_id": RUN_ID, "note": "nicht jetzt"}
+    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", body)
     assert status == 200
     data = json.loads(body)
     assert data["reply"] == "⊘ abgelehnt"
     assert data["resumed"] is False
+    assert seen == {"approve": False, "note": "nicht jetzt", "actor": "api:127.0.0.1"}
 
 
 def test_post_llm_missing_provider(fabrikant_url):

@@ -16,7 +16,8 @@ from typing import Any
 from ..i18n import t
 from ..runmodel import DecisionStatus
 from . import service
-from .model import Actor, DecisionRequest, RequestInvalid
+from .kinds import get_kind
+from .model import Actor, DecisionRequest, RequestForbidden, RequestInvalid
 from .store import DEFAULT_PAGE, Query
 
 STATUS_OPEN = "open"
@@ -91,6 +92,8 @@ def create_payload(body: Mapping[str, Any], actor: Actor, *, source: str | None 
         raise RequestInvalid(t("decisions.create_needs_kind_subject"))
     if context is not None and not isinstance(context, Mapping):
         raise RequestInvalid(t("decisions.context_invalid"))
+    if not get_kind(kind).client_creatable:
+        raise RequestForbidden(t("decisions.create_engine_only", kind=kind))
     req = service.create(
         kind, subject, actor=actor, source=source, project=project or None, run_id=run_id or None, context=context
     )

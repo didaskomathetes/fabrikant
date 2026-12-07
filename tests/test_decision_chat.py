@@ -1,8 +1,8 @@
 """Runs waiting on a decision request in chat, MCP and the run-gate endpoints (ADR proposal 0078, decision 5).
 
 The run's own approve path never resumes it: only the request's response does, given where the change is shown.
-Chat answers a request id with a link; rejecting the run withdraws its request; the server's waker resumes a run
-whose request was decided, also after a restart.
+Chat answers a request id with a link; rejecting the run decides nothing either (it links the request); MCP has no
+approve or reject tool; the server's waker resumes a run whose request was decided, also after a restart.
 """
 
 from __future__ import annotations
@@ -62,11 +62,10 @@ def test_run_approve_is_refused_and_links_the_request(waiting):
     assert f"#/requests/{req.id}" in reply
 
 
-def test_mcp_approve_run_is_refused_too(waiting):
-    req, started = waiting
-    with pytest.raises(mcp_server.ToolError, match=req.id):
-        mcp_server.approve_run("p", RUN_ID)
-    assert started == []
+def test_mcp_offers_no_approve_or_reject_tool():
+    """ADR 0078 decision 5 (and the ADR 0064 amendment): an MCP client never decides a run gate."""
+    names = {tool.name for tool in mcp_server.TOOLS}
+    assert "approve_run" not in names and "reject_run" not in names
 
 
 @pytest.mark.parametrize("verb", ["approve", "freigeben", "reject"])
@@ -77,10 +76,16 @@ def test_chat_never_decides_a_request_by_text(waiting, verb):
     assert store.decision_store().require(req.id).status is DecisionStatus.PENDING
 
 
-def test_rejecting_the_run_withdraws_its_request(waiting):
-    req, _started = waiting
-    chat._chat_resume("p", RUN_ID, False, actor="ann")
-    assert store.decision_store().require(req.id).status is DecisionStatus.WITHDRAWN
+def test_rejecting_the_run_decides_nothing_and_links_its_request(waiting):
+    """A run that waits on a request of another kind is decided on that request's page, with its rendering; the
+    run-gate endpoints answer 409 with the link (ADR 0078, "Stage 2: ``step_run``", 7)."""
+    req, started = waiting
+    reply, resumed = chat._chat_resume("p", RUN_ID, False, actor="ann", note="no")
+    assert resumed is False and f"#/requests/{req.id}" in reply
+    with pytest.raises(model.RequestConflict, match=req.id) as conflict:
+        chat.decide_run_gate("p", RUN_ID, False, "no", actor=model.Actor.human("ann", "operator"))
+    assert conflict.value.status == 409
+    assert store.decision_store().require(req.id).status is DecisionStatus.PENDING and started == []
 
 
 def test_waker_resumes_only_the_run_waiting_on_that_decided_request(waiting):
@@ -122,7 +127,6 @@ def test_approving_a_run_whose_request_is_decided_resumes_it(waiting, status):
     store.decision_store().transition(req.id, status, decided_by="ann", note="n")
     reply, resumed = chat._chat_resume("p", RUN_ID, True, actor="ann")
     assert resumed is True and started == [RUN_ID] and not reply.startswith("✖"), reply
-    assert mcp_server.approve_run("p", RUN_ID).ok is True
 
 
 def test_a_run_whose_request_is_still_being_applied_is_not_resumed(waiting):
