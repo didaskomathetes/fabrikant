@@ -91,6 +91,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+| `FABRIKANT_CHAT_MCP_URL` | — | The server's base URL as the chat sandbox reaches it; needed for CLI providers in the chat (their tools) |
 
 ### Agent sandbox and egress proxy
 
@@ -123,6 +124,11 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
+| `FABRIKANT_CHAT_SANDBOX_NETWORK` | `fabrikant-chat-sandbox` | Docker network of the chat copilot's CLI containers |
+| `FABRIKANT_CHAT_SANDBOX_SUBNET` | `172.29.0.0/16` | Subnet of the chat sandbox network |
+| `FABRIKANT_CHAT_EGRESS_PORT` | `8898` | Host port of the chat egress proxy |
+| `FABRIKANT_CHAT_EGRESS_PROXY_URL` | the fabrikant chat egress proxy | Proxy URL as the chat containers see it |
+| `FABRIKANT_CHAT_EGRESS_ALLOWLIST` | — | Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host |
 
 ### Code hosting
 
@@ -141,6 +147,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 |---|---|
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |

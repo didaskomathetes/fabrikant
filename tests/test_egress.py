@@ -225,7 +225,7 @@ def test_start_fails_loud_and_removes_container_when_proxy_dead(tmp_path, monkey
 
 def test_start_fails_when_container_exited(tmp_path, monkeypatch):
     monkeypatch.setattr(egress, "_port_open", lambda port: True)
-    monkeypatch.setattr(egress, "is_running", lambda: False)
+    monkeypatch.setattr(egress, "is_running", lambda *_: False)
     _capture(monkeypatch)
     with pytest.raises(RuntimeError, match="nicht erreichbar"):
         egress.start(egress.EgressConfig(conf_dir=tmp_path))
@@ -233,7 +233,7 @@ def test_start_fails_when_container_exited(tmp_path, monkeypatch):
 
 def test_wait_ready_polls_until_port_opens(monkeypatch):
     answers = iter([False, False, True])
-    monkeypatch.setattr(egress, "is_running", lambda: True)
+    monkeypatch.setattr(egress, "is_running", lambda *_: True)
     monkeypatch.setattr(egress, "_port_open", lambda port: next(answers))
     monkeypatch.setattr(egress, "READY_POLL_INTERVAL", 0)
     egress._wait_ready(egress.EgressConfig())
@@ -400,3 +400,60 @@ def test_docker_rootless_detection(monkeypatch):
 
     monkeypatch.setattr(egress.subprocess, "run", missing)
     assert egress._docker_rootless() is False
+
+
+# ---------------------------------------------------------------- chat profile (ADR 0078, "Chat copilot")
+def test_chat_allowlist_is_the_chat_clis_and_the_mcp_host_only(tmp_path):
+    f = tmp_path / "allow.txt"
+    f.write_text("huggingface.co\n")
+    env = {
+        egress.CHAT_MCP_URL_VAR: "http://host.docker.internal:8765",
+        egress.CHAT_ALLOWLIST_VAR: "api.business.githubcopilot.com",
+        egress.ALLOWLIST_VAR: "example.org",  # the agents' list does not reach chat containers
+        egress.ALLOWLIST_FILE_VAR: str(f),
+    }
+    hosts = egress.load_allowlist(env, egress.CHAT_PROFILE)
+    assert hosts == [*egress.CHAT_BUILTIN_ALLOWLIST, "host.docker.internal", "api.business.githubcopilot.com"]
+    assert "github.com" not in hosts
+
+
+def test_chat_proxy_is_wanted_only_with_an_mcp_url():
+    assert egress.chat_proxy_wanted({egress.CHAT_MCP_URL_VAR: "https://fabrikant.example:8443"})
+    assert not egress.chat_proxy_wanted({})
+
+
+def test_chat_config_from_env(monkeypatch, tmp_path):
+    env = {egress.CHAT_MCP_URL_VAR: "http://host.docker.internal:8765", egress.CHAT_PORT_VAR: "9001"}
+    cfg = egress.EgressConfig.from_env(env, profile=egress.CHAT_PROFILE)
+    assert cfg.port == 9001
+    assert cfg.sandbox_subnet == egress.CHAT_SANDBOX_SUBNET
+    assert cfg.conf_dir.name == "egress-chat"
+    assert cfg.agent_proxy_url == f"http://{egress.CHAT_PROXY_CONTAINER}:{egress.PROXY_PORT_IN_CONTAINER}"
+
+
+def test_start_chat_proxy_on_its_own_network(tmp_path, monkeypatch):
+    calls = _capture(monkeypatch)
+    monkeypatch.setattr(egress, "_docker_rootless", lambda: False)
+    monkeypatch.setattr(egress, "_port_open", lambda port: True)
+    cfg = egress.EgressConfig(
+        conf_dir=tmp_path,
+        profile=egress.CHAT_PROFILE,
+        sandbox_subnet=egress.CHAT_SANDBOX_SUBNET,
+        port=egress.CHAT_DEFAULT_PORT,
+        allowlist=("api.anthropic.com", "host.docker.internal"),
+    )
+    assert egress.start(cfg) == egress.CHAT_PROXY_CONTAINER
+    assert calls[1] == [
+        "network",
+        "create",
+        "--internal",
+        "--subnet",
+        egress.CHAT_SANDBOX_SUBNET,
+        egress.CHAT_SANDBOX_NET,
+    ]
+    run = calls[3]
+    assert run[run.index("--name") + 1] == egress.CHAT_PROXY_CONTAINER
+    assert run[run.index("--add-host") + 1] == "host.docker.internal:host-gateway"
+    assert f"127.0.0.1:{egress.CHAT_DEFAULT_PORT}:{egress.PROXY_PORT_IN_CONTAINER}" in run
+    assert calls[4] == ["network", "connect", egress.CHAT_SANDBOX_NET, egress.CHAT_PROXY_CONTAINER]
+    assert (tmp_path / "filter.txt").read_text().count("\n") == 2

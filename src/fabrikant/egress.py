@@ -9,6 +9,10 @@ default-deny domain filter. Every denied request is logged and is an
 injection signal → alert (see `collect_denied`).
 
 Deployment: `fabrikant egress start` creates the networks and starts the proxy.
+
+Two profiles (:class:`ProxyProfile`): the agents' proxy, and — when the chat copilot's MCP endpoint is configured
+(`FABRIKANT_CHAT_MCP_URL`, ADR 0078 "Chat copilot") — a second one for chat containers, on a network of its own,
+whose allowlist holds only the chat CLIs' API hosts and the MCP endpoint's host.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import config
 from .i18n import t
@@ -39,6 +44,7 @@ PROXY_PIDS_LIMIT = 128
 EGRESS_SUBNET = "172.27.0.0/16"  # bridge: host clients via a published port come from this network
 SANDBOX_SUBNET = "172.28.0.0/16"  # internal: Agent-Container
 
+
 # Tinyproxy-Konfiguration (Pfade im Proxy-Container; linuxserver-Bild-Konvention /log).
 CONF_PATH = "/etc/tinyproxy/tinyproxy.conf"
 FILTER_PATH = "/etc/tinyproxy/filter.txt"
@@ -53,6 +59,15 @@ BUILTIN_ALLOWLIST: tuple[str, ...] = (
     "api.openai.com",  # codex
 )
 
+# Chat containers (ADR 0078, "Chat copilot"): their CLIs' API hosts and nothing of the agents' list. The MCP
+# endpoint's host is added from `FABRIKANT_CHAT_MCP_URL`.
+CHAT_BUILTIN_ALLOWLIST: tuple[str, ...] = (
+    "api.anthropic.com",  # claude
+    "api.githubcopilot.com",  # copilot (business/enterprise plans: add their host via the env list)
+    "api.individual.githubcopilot.com",
+)
+CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
+
 PORT_VAR = "FABRIKANT_EGRESS_PORT"
 IMAGE_VAR = "FABRIKANT_EGRESS_IMAGE"
 ALLOWLIST_VAR = "FABRIKANT_EGRESS_ALLOWLIST"
@@ -60,6 +75,13 @@ ALLOWLIST_FILE_VAR = "FABRIKANT_EGRESS_ALLOWLIST_FILE"
 EGRESS_SUBNET_VAR = "FABRIKANT_EGRESS_SUBNET"
 SANDBOX_SUBNET_VAR = "FABRIKANT_SANDBOX_SUBNET"
 DEFAULT_PORT = 8899
+CHAT_PROXY_CONTAINER = "fabrikant-chat-egress-proxy"
+CHAT_SANDBOX_NET = "fabrikant-chat-sandbox"  # internal: chat CLI containers only
+CHAT_SANDBOX_SUBNET = "172.29.0.0/16"
+CHAT_SANDBOX_SUBNET_VAR = "FABRIKANT_CHAT_SANDBOX_SUBNET"
+CHAT_PORT_VAR = "FABRIKANT_CHAT_EGRESS_PORT"
+CHAT_DEFAULT_PORT = 8898
+CHAT_ALLOWLIST_VAR = "FABRIKANT_CHAT_EGRESS_ALLOWLIST"
 # Pinned by digest (tinyproxy 1.11.0; config directives are version-dependent, and the
 # proxy is security-critical). New digest = deliberate update including a test with a real proxy.
 DEFAULT_IMAGE = "vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c"
@@ -74,6 +96,54 @@ _REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d
 _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class ProxyProfile:
+    """One egress proxy: its container, the internal network its clients live in, and where its settings come
+    from. ``AGENT`` serves agent and shell containers; ``CHAT`` serves the chat copilot's CLI containers."""
+
+    name: str
+    container: str
+    sandbox_net: str
+    sandbox_subnet: str
+    sandbox_subnet_var: str
+    port: int
+    port_var: str
+    conf_subdir: str
+    builtin_allowlist: tuple[str, ...]
+    allowlist_var: str
+    allowlist_file_var: str = ""
+    #: The proxy resolves `host.docker.internal` to the host (the chat MCP endpoint usually lives there).
+    host_gateway: bool = False
+
+
+AGENT_PROFILE = ProxyProfile(
+    name="agent",
+    container=PROXY_CONTAINER,
+    sandbox_net=SANDBOX_NET,
+    sandbox_subnet=SANDBOX_SUBNET,
+    sandbox_subnet_var=SANDBOX_SUBNET_VAR,
+    port=DEFAULT_PORT,
+    port_var=PORT_VAR,
+    conf_subdir="egress",
+    builtin_allowlist=BUILTIN_ALLOWLIST,
+    allowlist_var=ALLOWLIST_VAR,
+    allowlist_file_var=ALLOWLIST_FILE_VAR,
+)
+CHAT_PROFILE = ProxyProfile(
+    name="chat",
+    container=CHAT_PROXY_CONTAINER,
+    sandbox_net=CHAT_SANDBOX_NET,
+    sandbox_subnet=CHAT_SANDBOX_SUBNET,
+    sandbox_subnet_var=CHAT_SANDBOX_SUBNET_VAR,
+    port=CHAT_DEFAULT_PORT,
+    port_var=CHAT_PORT_VAR,
+    conf_subdir="egress-chat",
+    builtin_allowlist=CHAT_BUILTIN_ALLOWLIST,
+    allowlist_var=CHAT_ALLOWLIST_VAR,
+    host_gateway=True,
+)
 
 # Hostname: at least two LDH labels, TLD starts with a letter (excludes IP literals and
 # TLD-only entries like `com` — those would allow entire TLDs).
@@ -91,7 +161,7 @@ class DeniedEvent:
 
 @dataclass
 class EgressConfig:
-    """Proxy configuration (env overrides in `from_env`)."""
+    """Proxy configuration (env overrides in `from_env`); ``profile`` says which proxy (:class:`ProxyProfile`)."""
 
     port: int = DEFAULT_PORT
     image: str = DEFAULT_IMAGE
@@ -99,26 +169,30 @@ class EgressConfig:
     egress_subnet: str = EGRESS_SUBNET
     sandbox_subnet: str = SANDBOX_SUBNET
     conf_dir: Path = field(default_factory=lambda: config.STATE_DIR / "egress")
+    profile: ProxyProfile = AGENT_PROFILE
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> EgressConfig:
+    def from_env(cls, env: Mapping[str, str] | None = None, profile: ProxyProfile = AGENT_PROFILE) -> EgressConfig:
         env = os.environ if env is None else env
-        raw_port = env.get(PORT_VAR, "") or str(DEFAULT_PORT)
+        raw_port = env.get(profile.port_var, "") or str(profile.port)
         try:
             port = int(raw_port)
         except ValueError:
-            raise RuntimeError(t("egress.must_be_a_number_currently", v1=PORT_VAR, raw_port=raw_port)) from None
+            raise RuntimeError(t("egress.must_be_a_number_currently", v1=profile.port_var, raw_port=raw_port)) from None
         if not 1 <= port <= 65535:
-            raise RuntimeError(t("egress.outside_1_65535_currently", v1=PORT_VAR, port=port))
+            raise RuntimeError(t("egress.outside_1_65535_currently", v1=profile.port_var, port=port))
+        sandbox_subnet = env.get(profile.sandbox_subnet_var, "") or profile.sandbox_subnet
         cfg = cls(
             port=port,
             image=env.get(IMAGE_VAR, "") or DEFAULT_IMAGE,
-            allowlist=tuple(load_allowlist(env)),
+            allowlist=tuple(load_allowlist(env, profile)),
             egress_subnet=_validated_subnet(EGRESS_SUBNET_VAR, env.get(EGRESS_SUBNET_VAR, "") or EGRESS_SUBNET),
-            sandbox_subnet=_validated_subnet(SANDBOX_SUBNET_VAR, env.get(SANDBOX_SUBNET_VAR, "") or SANDBOX_SUBNET),
+            sandbox_subnet=_validated_subnet(profile.sandbox_subnet_var, sandbox_subnet),
+            conf_dir=config.STATE_DIR / profile.conf_subdir,
+            profile=profile,
         )
         if ipaddress.ip_network(cfg.egress_subnet).overlaps(ipaddress.ip_network(cfg.sandbox_subnet)):
-            raise RuntimeError(t("egress.and_must_not_overlap", v1=EGRESS_SUBNET_VAR, v2=SANDBOX_SUBNET_VAR))
+            raise RuntimeError(t("egress.and_must_not_overlap", v1=EGRESS_SUBNET_VAR, v2=profile.sandbox_subnet_var))
         return cfg
 
     @property
@@ -130,17 +204,28 @@ class EgressConfig:
 
     @property
     def agent_proxy_url(self) -> str:
-        """Proxy URL from the agent containers' point of view (name in the sandbox network, container port)."""
-        return agent_proxy_url()
+        """Proxy URL from the clients' point of view (name in the sandbox network, container port)."""
+        return proxy_url(self.profile)
 
     @property
     def log_path(self) -> Path:
         return self.conf_dir / "log" / "tinyproxy.log"
 
 
+def proxy_url(profile: ProxyProfile) -> str:
+    """`HTTP(S)_PROXY` for the containers of ``profile``: its proxy container in its sandbox network."""
+    return f"http://{profile.container}:{PROXY_PORT_IN_CONTAINER}"
+
+
 def agent_proxy_url() -> str:
     """`HTTP(S)_PROXY` for agent containers: the proxy container in the sandbox network."""
-    return f"http://{PROXY_CONTAINER}:{PROXY_PORT_IN_CONTAINER}"
+    return proxy_url(AGENT_PROFILE)
+
+
+def chat_mcp_host(env: Mapping[str, str] | None = None) -> str:
+    """Host of `FABRIKANT_CHAT_MCP_URL` ("" when unset): the chat proxy lets its containers reach it."""
+    env = os.environ if env is None else env
+    return (urlsplit(env.get(CHAT_MCP_URL_VAR, "").strip()).hostname or "").lower()
 
 
 def _validated_subnet(var: str, value: str) -> str:
@@ -174,10 +259,13 @@ def parse_allowlist(text: str) -> list[str]:
     return out
 
 
-def load_allowlist(env: Mapping[str, str] | None = None) -> list[str]:
+def load_allowlist(env: Mapping[str, str] | None = None, profile: ProxyProfile = AGENT_PROFILE) -> list[str]:
     """Base allowlist + file (`FABRIKANT_EGRESS_ALLOWLIST_FILE`, optional; template:
     `deploy/egress-allowlist.txt`) + env (`FABRIKANT_EGRESS_ALLOWLIST`, comma-separated).
-    All entries are validated (`normalize_domain`)."""
+    All entries are validated (`normalize_domain`).
+
+    The chat profile: its CLIs' API hosts, the host of `FABRIKANT_CHAT_MCP_URL` and
+    `FABRIKANT_CHAT_EGRESS_ALLOWLIST` — nothing of the agents' list."""
     env = os.environ if env is None else env
     hosts: list[str] = []
     seen: set[str] = set()
@@ -190,16 +278,18 @@ def load_allowlist(env: Mapping[str, str] | None = None) -> list[str]:
             seen.add(h)
             hosts.append(h)
 
-    for h in BUILTIN_ALLOWLIST:
+    for h in profile.builtin_allowlist:
         add(h)
-    file = env.get(ALLOWLIST_FILE_VAR, "")
+    file = env.get(profile.allowlist_file_var, "") if profile.allowlist_file_var else ""
     if file:
         p = Path(file)
         if not p.is_file():
-            raise RuntimeError(t("egress.is_not_a_file", v1=ALLOWLIST_FILE_VAR, file=file))
+            raise RuntimeError(t("egress.is_not_a_file", v1=profile.allowlist_file_var, file=file))
         for h in parse_allowlist(p.read_text()):
             add(h)
-    for h in env.get(ALLOWLIST_VAR, "").split(","):
+    if profile is CHAT_PROFILE:
+        add(chat_mcp_host(env))
+    for h in env.get(profile.allowlist_var, "").split(","):
         add(h)
     return hosts
 
@@ -349,19 +439,21 @@ def ensure_networks(cfg: EgressConfig) -> None:
     exactly these values (without a pin Docker allocates from the default pool, and
     rendered `Allow` lines would never hit the real container IPs)."""
     _ensure_network(EGRESS_NET, cfg.egress_subnet, internal=False)
-    _ensure_network(SANDBOX_NET, cfg.sandbox_subnet, internal=True)
+    _ensure_network(cfg.profile.sandbox_net, cfg.sandbox_subnet, internal=True)
 
 
 def start(cfg: EgressConfig) -> str:
     """Proxy-Container starten (bestehenden ersetzen) → Container-Name."""
     ensure_networks(cfg)
     conf, flt, log_dir = write_proxy_config(cfg)
-    _docker("rm", "-f", PROXY_CONTAINER)  # idempotent
+    name, sandbox_net = cfg.profile.container, cfg.profile.sandbox_net
+    _docker("rm", "-f", name)  # idempotent
+    hosts = ["--add-host", "host.docker.internal:host-gateway"] if cfg.profile.host_gateway else []
     r = _docker(
         "run",
         "-d",
         "--name",
-        PROXY_CONTAINER,
+        name,
         "--restart",
         "unless-stopped",
         # The proxy processes untrusted traffic: same hardening as the agent containers;
@@ -381,6 +473,7 @@ def start(cfg: EgressConfig) -> str:
         str(PROXY_PIDS_LIMIT),
         "--network",
         EGRESS_NET,
+        *hosts,
         "-p",
         f"127.0.0.1:{cfg.port}:{PROXY_PORT_IN_CONTAINER}",
         "-v",
@@ -392,14 +485,14 @@ def start(cfg: EgressConfig) -> str:
         cfg.image,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"docker run {PROXY_CONTAINER} fehlgeschlagen: {r.stderr.strip()}")
+        raise RuntimeError(f"docker run {name} fehlgeschlagen: {r.stderr.strip()}")
     # Second network afterwards (`docker run` takes only one --network): the proxy also listens in the sandbox network.
-    r = _docker("network", "connect", SANDBOX_NET, PROXY_CONTAINER)
+    r = _docker("network", "connect", sandbox_net, name)
     if r.returncode != 0:
-        _docker("rm", "-f", PROXY_CONTAINER)
-        raise RuntimeError(f"docker network connect {SANDBOX_NET} fehlgeschlagen: {r.stderr.strip()}")
+        _docker("rm", "-f", name)
+        raise RuntimeError(f"docker network connect {sandbox_net} fehlgeschlagen: {r.stderr.strip()}")
     _wait_ready(cfg)
-    return PROXY_CONTAINER
+    return name
 
 
 def _port_open(port: int) -> bool:
@@ -417,43 +510,47 @@ def _wait_ready(cfg: EgressConfig) -> None:
     silently count as "egress active"."""
     deadline = time.monotonic() + READY_TIMEOUT
     while True:
-        if not is_running():
+        if not is_running(cfg.profile):
             break
         if _port_open(cfg.port):
             return
         if time.monotonic() >= deadline:
             break
         time.sleep(READY_POLL_INTERVAL)
-    logs = _docker("logs", "--tail", "20", PROXY_CONTAINER)
+    name = cfg.profile.container
+    logs = _docker("logs", "--tail", "20", name)
     detail = (logs.stdout + logs.stderr).strip()
-    _docker("rm", "-f", PROXY_CONTAINER)
-    raise RuntimeError(
-        t("egress.not_reachable_on_127_0", v1=PROXY_CONTAINER, v2=cfg.port, v3=detail or t("egress.no_log"))
-    )
+    _docker("rm", "-f", name)
+    raise RuntimeError(t("egress.not_reachable_on_127_0", v1=name, v2=cfg.port, v3=detail or t("egress.no_log")))
 
 
-def stop() -> None:
-    _docker("rm", "-f", PROXY_CONTAINER)  # idempotent
+def stop(profile: ProxyProfile = AGENT_PROFILE) -> None:
+    _docker("rm", "-f", profile.container)  # idempotent
 
 
-def is_running() -> bool:
-    r = _docker("inspect", "-f", "{{.State.Running}}", PROXY_CONTAINER)
+def is_running(profile: ProxyProfile = AGENT_PROFILE) -> bool:
+    r = _docker("inspect", "-f", "{{.State.Running}}", profile.container)
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
-def status() -> str:
+def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
     """Menschenlesbarer Status (CLI `fabrikant egress status`)."""
-    if is_running():
-        cfg = EgressConfig.from_env()
+    if is_running(profile):
+        cfg = EgressConfig.from_env(profile=profile)
         return t(
             "egress.running_on_127_0_0",
-            v1=PROXY_CONTAINER,
+            v1=profile.container,
             v2=cfg.port,
             v3=EGRESS_NET,
-            v4=SANDBOX_NET,
+            v4=profile.sandbox_net,
             v5=len(cfg.allowlist),
         )
-    return t("egress.is_not_running_fabrikant_egress", v1=PROXY_CONTAINER)
+    return t("egress.is_not_running_fabrikant_egress", v1=profile.container)
+
+
+def chat_proxy_wanted(env: Mapping[str, str] | None = None) -> bool:
+    """Whether the chat copilot's proxy belongs to this deployment (`FABRIKANT_CHAT_MCP_URL` is set)."""
+    return bool(chat_mcp_host(env))
 
 
 # ------------------------------------------------------------- Denied-Log

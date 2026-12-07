@@ -5,7 +5,7 @@ a control changes, and link the ADR that made the change. Individual decisions s
 ADRs; this page is the map that connects them.
 
 **Reviewed against:** ADRs 0008, 0010, 0026, 0030, 0050, 0051, 0054, 0060 (incl. its
-stage-C amendment), 0064, 0065, 0066. Items marked *(verify)* were derived from ADR text
+stage-C amendment), 0064, 0065, 0066, 0078 (chat copilot amendment). Items marked *(verify)* were derived from ADR text
 and not checked against the code.
 
 ## 1. What is being protected
@@ -92,6 +92,7 @@ Boundaries that matter, in order of how much they carry:
 | Egress default-deny via allowlist proxy; internal sandbox network | 1 | ADR 0051 | Accepted, implemented |
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
+| Chat copilot: one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, acting as the agent `chat:<user>` that never responds; CLI providers only in the sandbox, on their own network behind their own egress proxy (allowlist: the chat CLIs' API hosts and the MCP endpoint), reaching the tools over `POST /api/chat/mcp` with a token per chat request (memory only, hash in the server, expiry, call budget, this path only); HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot" | Docker runtime only (Kubernetes refuses chat CLIs) |
 | MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and spec-write proposals (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only via human-applied proposals. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
@@ -110,23 +111,33 @@ Ordered by how much damage they allow.
      actor instead of the constant `mcp`, and a refusal to start without auth.
    - *Today:* only the local profile exists; the hosted profile is not built. Approve/reject
      are opt-in (`--allow-approvals`), and spec changes go through proposals a human applies.
-2. **Auth mode defaults to `none`.** Safe only while bound to loopback and used by one
+2. **The chat copilot reads text that others wrote.** Specs, run logs and decision requests carry issue text,
+   agent output and PR titles; a model that follows injected instructions in them can at worst read more
+   fabrikant data through its tools — masked, size-limited, the same the user could read in the UI — and answer
+   with it to the user who asked. It cannot start, stop or decide anything, cannot reach connections or secrets,
+   and a sandboxed CLI reaches only its LLM API and the MCP endpoint. What the tools return also goes to the LLM
+   provider (as before, when the server pasted specs into the prompt — now masked). Residual: masking is
+   pattern-based; a secret under an innocuous key in free text can pass. The old proposal path (a yaml block in
+   the answer, `apply <project>`, admin only) stays until `spec_change` requests replace it; a proposal with a
+   masked value is refused. The chat MCP endpoint is not the hosted MCP profile of gap 1: one path, one principal,
+   one token per chat request.
+3. **Auth mode defaults to `none`.** Safe only while bound to loopback and used by one
    person. Any shared deployment must set `local`/`oidc`.
-3. **Fetcher auto-approves URLs that came from search results.** The search engine is
+4. **Fetcher auto-approves URLs that came from search results.** The search engine is
    therefore part of the attack surface (SEO'd page → approved fetch). Read-only egress
    plus an injected page still permits exfiltration through URLs and queries (accepted
    residual in ADR 0060). *Needed:* approve for the fetch only, never for links followed
    from fetched content; per-session byte/rate caps on outbound traffic.
-4. **Replay and eval re-execute real side effects.** There is no dry-run or recorded-I/O
+5. **Replay and eval re-execute real side effects.** There is no dry-run or recorded-I/O
    mode, so an eval can comment on PRs or notify. Gated only by a confirmation prompt.
-5. **Goldens sit next to the spec.** A change to the pipeline can re-baseline its own
+6. **Goldens sit next to the spec.** A change to the pipeline can re-baseline its own
    evaluator in the same PR.
-6. **No budget enforcement yet** (issue [#75](https://github.com/didaskomathetes/fabrikant/issues/75)). Re-executing features can multiply spend.
-7. **Several security ADRs are still Proposed or Draft** although the features ship, so
+7. **No budget enforcement yet** (issue [#75](https://github.com/didaskomathetes/fabrikant/issues/75)). Re-executing features can multiply spend.
+8. **Several security ADRs are still Proposed or Draft** although the features ship, so
    later ADRs rely on foundations whose status says otherwise.
-8. **Secret lineage is not tracked** — which run touched which credential is not
+9. **Secret lineage is not tracked** — which run touched which credential is not
    recorded.
-9. **Versioning is undefined** for specs and golden files; a migrated spec against an
+10. **Versioning is undefined** for specs and golden files; a migrated spec against an
    old golden reads as a spurious regression.
 
 ## 7. Where truth lives

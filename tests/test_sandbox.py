@@ -817,3 +817,36 @@ def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Pat
     (tmp_path / "shortcut").symlink_to(repo)  # the operator's link, not part of any repository
     for workdir in (f"{repo}/alias", f"{tmp_path}/shortcut", f"{tmp_path}/shortcut/alias", f"{repo}/pkg/.."):
         sandbox.reject_escaping_symlinks(workdir)
+
+
+# ---------------------------------------------------------------- egress profiles (ADR 0078, "Chat copilot")
+def test_for_egress_agent_keeps_the_configuration():
+    cfg = sandbox.SandboxConfig(network="n", proxy_url="http://p:1")
+    assert cfg.for_egress(sandbox.EGRESS_AGENT) is cfg
+    assert cfg.for_egress("") is cfg
+
+
+def test_for_egress_chat_uses_the_chat_network_and_proxy(monkeypatch):
+    monkeypatch.delenv(sandbox.CHAT_NETWORK_VAR, raising=False)
+    monkeypatch.delenv(sandbox.CHAT_PROXY_URL_VAR, raising=False)
+    cfg = sandbox.SandboxConfig(network="fabrikant-sandbox", proxy_url="http://agents:8888", memory="1g")
+    chat = cfg.for_egress(sandbox.EGRESS_CHAT)
+    assert chat.network == egress.CHAT_SANDBOX_NET
+    assert chat.proxy_url == egress.proxy_url(egress.CHAT_PROFILE)
+    assert chat.memory == "1g"
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")
+    assert cfg.for_egress(sandbox.EGRESS_CHAT).network == "none"
+
+
+def test_for_egress_unknown_profile_fails():
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.SandboxConfig().for_egress("everything")
+
+
+def test_kubernetes_runtime_refuses_the_chat_profile():
+    from fabrikant.execution.port import ExecutionRequest
+    from fabrikant.k8s.runtime import KubernetesRuntime
+
+    runtime = KubernetesRuntime.__new__(KubernetesRuntime)  # no cluster settings needed to refuse
+    with pytest.raises(sandbox.SandboxError, match="chat"):
+        runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress=sandbox.EGRESS_CHAT))

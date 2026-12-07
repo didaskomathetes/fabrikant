@@ -112,6 +112,8 @@ class OneShotCliBackend:
         self.model = model
         self.stale_after = stale_after
         self.extra_env: dict[str, str] = {}
+        # Egress profile of an isolated session (`sandbox.EGRESS_AGENT`; the chat copilot sets `EGRESS_CHAT`).
+        self.egress = sandbox.EGRESS_AGENT
         self._sessions: dict[str, dict] = {}
 
     # ------------------------------------------------------------------ Hooks
@@ -185,7 +187,9 @@ class OneShotCliBackend:
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back
         # in poll() (no mount of the worktree).
         runtime = runtime_for(sandbox.sandbox_enabled())
-        request = ExecutionRequest(session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env)
+        request = ExecutionRequest(
+            session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env, egress=self.egress
+        )
         execution = runtime.start(request)
         kwargs.update(cwd=execution.cwd, env=execution.env)
         try:

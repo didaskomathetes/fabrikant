@@ -867,6 +867,30 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 return
         self._json({"reply": reply, "req_id": req_id})
 
+    def _post_chat_mcp(self, path: str) -> None:
+        """POST /api/chat/mcp: the chat copilot's read-only tools over MCP (ADR 0078, "Chat copilot").
+
+        Authenticates itself: only the bearer token of one running chat request (no session, CSRF or
+        ``FABRIKANT_TOKEN``); never through the tunnel host."""
+        from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
+
+        if path != mcp_http.PATH or self._tunnel_blocked(path):
+            self._json({"error": t("api.unknown_route")}, 404)
+            return
+        try:
+            length = webhook.parse_content_length(self.headers.get("Content-Length"))
+        except webhook.WebhookError as e:
+            self._json({"error": str(e)}, e.status)
+            return
+        resp = mcp_http.handle(dict(self.headers.items()), self.rfile.read(length) if length else b"")
+        self.send_response(resp.status)
+        for name, value in resp.headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(resp.body)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(resp.body)
+
     def _post_chat_cancel(self) -> None:
         """POST /api/chat/cancel"""
         payload = self._read_json()
@@ -1429,48 +1453,11 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         }
 
     def _schedule_payload(self) -> dict:
-        """GET /api/schedule: cron outlook + one-time overrides (schedule view).
-
-        `loops` = all loops with a cron trigger: next fire times (cron semantics
-        like the scheduler), last run, effective state, scheduled one-time.
-        Sorted by next run; `onetime` = all scheduled overrides."""
-        now_local = datetime.now()
-        onetime = schedule.list_onetimes()
-        onetime_by_loop = {(e["project"], e["loop"]): e for e in onetime}
+        """GET /api/schedule: cron outlook + one-time overrides (schedule view, :func:`schedule.outlook`), plus the
+        run queue."""
         specs = load_projects()
         records = load_records()
-        by_project: dict[str, list[dict]] = {}
-        for rec in records:
-            by_project.setdefault(str(rec.get("project") or ""), []).append(rec)
-        loops: list[dict] = []
-        for name, spec in specs.items():
-            if spec.get("_error"):
-                continue
-            last = last_run_per_loop(parse_runs(by_project.get(name, []), name))
-            for lname, ldef in spec.get("loops", {}).items():
-                cron = next((str(t.get("cron", "")) for t in ldef.get("triggers") or [] if t.get("type") == "cron"), "")
-                if not cron:
-                    continue
-                loops.append(
-                    {
-                        "project": name,
-                        "loop": lname,
-                        "cron": cron,
-                        "next": [d.isoformat(timespec="seconds") for d in schedule.next_cron_times(cron, now_local, 5)],
-                        "last": last.get(lname),
-                        "effective_state": pause.effective_state(name, lname),
-                        "onetime": onetime_by_loop.get((name, lname)),
-                    }
-                )
-        loops.sort(
-            key=lambda loop: (loop["next"][0] if loop["next"] else "9999-12-31T23:59:59", loop["project"], loop["loop"])
-        )
-        return {
-            "now": now_local.isoformat(timespec="seconds"),
-            "loops": loops,
-            "onetime": onetime,
-            "queue": self._queue_payload(records, specs),
-        }
+        return {**schedule.outlook(specs, records), "queue": self._queue_payload(records, specs)}
 
 
 _H = FabrikantHandler
@@ -1774,6 +1761,16 @@ ROUTES: tuple[Route, ...] = (
         "/api/metrics",
         _H._get_metrics,
         "Prometheus text format: server metrics and the KPIs as `fabrikant_kpi_*{project,loop}` gauges",
+    ),
+    # The chat copilot's tools for a sandboxed CLI (ADR 0078, "Chat copilot")
+    Route(
+        "POST",
+        "/api/chat/mcp",
+        _H._post_chat_mcp,
+        "The chat copilot's read-only tools as an MCP server (streamable HTTP, stateless JSON); only with the "
+        "bearer token of a running chat request ([chat](chat.md#tools))",
+        body="JSON-RPC",
+        signed=True,
     ),
     # Intake from other servers
     Route(

@@ -13,6 +13,12 @@ With the agent sandbox on (ADR 0054) the CLI runs in the agent container like an
 exchange needs a git worktree, so every call gets its own empty throwaway repository, removed afterwards;
 nothing in it reaches a run worktree. The container sees neither the host's CLI login nor host files:
 auth has to come from the environment, and the system prompt travels inside that repository.
+
+The chat copilot (ADR 0078, "Chat copilot") passes :class:`McpAccess`: the CLI then gets the copilot's read-only
+tools as an MCP server over HTTP and no other tool. Such a call runs only in the sandbox, on the chat network
+behind the chat egress proxy. The token reaches the container as an environment variable (``docker run -e NAME``
+without a value); a shell built-in writes the CLI's MCP configuration into the container's ``HOME`` (a tmpfs),
+so the token is never in an argument vector or a host file.
 """
 
 from __future__ import annotations
@@ -23,6 +29,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
@@ -41,15 +49,60 @@ class LlmCliError(StepFailure, RuntimeError):
     """CLI call failed, aborted or timed out; carries the failure class (ADR 0035)."""
 
 
-class _ClaudeChat(ClaudeCodeBackend):
-    """`claude -p` without tools; system prompt via file (no ARG_MAX)."""
+#: Environment variable that carries the chat token into the container (never an argument).
+MCP_TOKEN_ENV = "FABRIKANT_CHAT_MCP_TOKEN"
+#: The MCP server's name in the CLIs' configuration (claude's tool names become ``mcp__fabrikant__<tool>``).
+MCP_SERVER_NAME = "fabrikant"
+#: Where the configuration is written in the container: its HOME, a tmpfs (``sandbox.SANDBOX_ENV_OVERRIDES``).
+MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
+_MCP_URL_SCHEMES = ("http", "https")
+# printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
+_CLAUDE_MCP_FORMAT = (
+    '{"mcpServers":{"' + MCP_SERVER_NAME + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}'
+)
+_COPILOT_MCP_FORMAT = (
+    '{"mcpServers":{"'
+    + MCP_SERVER_NAME
+    + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"},"tools":["*"]}}}'
+)
+# Writes the configuration (umask 077), drops the token from the environment and starts the CLI ("$@").
+_MCP_WRAPPER = (
+    'umask 077 && printf "$1" "$2" "$'
+    + MCP_TOKEN_ENV
+    + '" > "$3" && unset '
+    + MCP_TOKEN_ENV
+    + ' && shift 3 && exec "$@"'
+)
 
-    def __init__(self, model: str, system_file: str):
+
+@dataclass(frozen=True)
+class McpAccess:
+    """The chat copilot's MCP endpoint for one call: ``url`` as the sandbox reaches it, and the chat token."""
+
+    url: str
+    token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        parts = urlsplit(self.url)
+        if parts.scheme not in _MCP_URL_SCHEMES or not parts.hostname or any(c in self.url for c in '"%\\ \n'):
+            raise LlmCliError(t("llm_cli.bad_mcp_url", url=self.url), FailureKind.ENVIRONMENT)
+
+    def wrap(self, fmt: str, cmd: list[str]) -> list[str]:
+        """``cmd`` started by the wrapper that first writes the MCP configuration (``fmt``) into the container."""
+        return ["sh", "-c", _MCP_WRAPPER, "fabrikant-chat-mcp", fmt, self.url, MCP_CONFIG_PATH, *cmd]
+
+
+class _ClaudeChat(ClaudeCodeBackend):
+    """`claude -p` without built-in tools; system prompt via file (no ARG_MAX). With ``mcp``: the copilot's MCP
+    tools, and only those (``--strict-mcp-config``, allowed by server name)."""
+
+    def __init__(self, model: str, system_file: str, mcp: McpAccess | None = None):
         super().__init__(model=model)
         self.system_file = system_file
+        self.mcp = mcp
 
     def _build_cmd(self) -> list[str]:
-        return [
+        cmd = [
             "claude",
             "-p",
             "--output-format",
@@ -62,16 +115,30 @@ class _ClaudeChat(ClaudeCodeBackend):
             "--system-prompt-file",
             self.system_file,
         ]
+        if self.mcp is None:
+            return cmd
+        cmd += ["--mcp-config", MCP_CONFIG_PATH, "--strict-mcp-config", "--allowedTools", f"mcp__{MCP_SERVER_NAME}"]
+        return self.mcp.wrap(_CLAUDE_MCP_FORMAT, cmd)
 
 
 class _CopilotChat(CopilotBackend):
-    """`copilot` without tools/MCP/custom instructions (system prompt via stdin)."""
+    """`copilot` without tools/MCP/custom instructions (system prompt via stdin). With ``mcp``: the copilot's MCP
+    server instead, its tools allowed by server name, shell and file writes denied."""
+
+    def __init__(self, model: str = "", mcp: McpAccess | None = None):
+        super().__init__(model=model)
+        self.mcp = mcp
 
     def _build_cmd(self) -> list[str]:
         cmd = ["copilot", "--output-format", "json", "--no-ask-user"]
         if self.model:
             cmd += ["--model", self.model]
-        return cmd + ["--available-tools", "", "--disable-builtin-mcps", "--no-custom-instructions"]
+        cmd += ["--disable-builtin-mcps", "--no-custom-instructions"]
+        if self.mcp is None:
+            return cmd + ["--available-tools", ""]
+        cmd += ["--additional-mcp-config", f"@{MCP_CONFIG_PATH}", "--allow-tool", MCP_SERVER_NAME]
+        cmd += ["--deny-tool", "shell", "--deny-tool", "write"]
+        return self.mcp.wrap(_COPILOT_MCP_FORMAT, cmd)
 
 
 CLIS = ("claude", "copilot")
@@ -122,25 +189,51 @@ def _run(
         time.sleep(_POLL_INTERVAL_S)
 
 
-def _call(cli: str, model: str, system: str, user: str, timeout: int, cancel_event: threading.Event | None) -> dict:
+def _with_mcp(backend: OneShotCliBackend, mcp: McpAccess | None) -> OneShotCliBackend:
+    """A chat call with tools: the token in the session's environment, the chat egress profile."""
+    if mcp is not None:
+        backend.extra_env[MCP_TOKEN_ENV] = mcp.token
+        backend.egress = sandbox.EGRESS_CHAT
+    return backend
+
+
+def _call(
+    cli: str,
+    model: str,
+    system: str,
+    user: str,
+    timeout: int,
+    cancel_event: threading.Event | None,
+    mcp: McpAccess | None = None,
+) -> dict:
     """One call of a known CLI → the adapter's final poll result."""
     sandboxed = sandbox.sandbox_enabled()
+    if mcp is not None and not sandboxed:
+        # The copilot's tools only ever reach a sandboxed CLI (ADR 0078, "Chat copilot", 4).
+        raise LlmCliError(t("llm_cli.mcp_needs_sandbox", var=sandbox.ENABLE_VAR), FailureKind.ENVIRONMENT)
     with _workdir(sandboxed) as workdir:
         if cli == "claude":
             with _system_file(system, workdir, sandboxed) as system_file:
-                return _run(_ClaudeChat(model, system_file), user, workdir, timeout, cancel_event)
+                return _run(_with_mcp(_ClaudeChat(model, system_file, mcp), mcp), user, workdir, timeout, cancel_event)
         prompt = f"{system}\n\n---\n\n{user}"  # copilot has no system prompt option
-        return _run(_CopilotChat(model=model), prompt, workdir, timeout, cancel_event)
+        return _run(_with_mcp(_CopilotChat(model=model, mcp=mcp), mcp), prompt, workdir, timeout, cancel_event)
 
 
 def complete(
-    cli: str, model: str, system: str, user: str, timeout: int, cancel_event: threading.Event | None = None
+    cli: str,
+    model: str,
+    system: str,
+    user: str,
+    timeout: int,
+    cancel_event: threading.Event | None = None,
+    *,
+    mcp: McpAccess | None = None,
 ) -> tuple[str, dict]:
-    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``."""
+    """→ ``(text, {"input": n, "output": n})``. Wirft ``LlmCliError``. ``mcp``: see :class:`McpAccess`."""
     if cli not in CLIS:
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)
     try:
-        res = _call(cli, model, system, user, timeout, cancel_event)
+        res = _call(cli, model, system, user, timeout, cancel_event, mcp)
     except (sandbox.SandboxError, OSError) as e:  # container or CLI could not be started
         raise LlmCliError(f"{cli}: {e}", FailureKind.ENVIRONMENT) from e
     if res["status"] != "done":

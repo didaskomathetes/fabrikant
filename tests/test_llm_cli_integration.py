@@ -6,12 +6,14 @@ Real process handling and, in the ``docker`` runtime, a real agent container; on
 
 from __future__ import annotations
 
+import base64
+import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from fabrikant import llm, llm_cli
+from fabrikant import llm, llm_cli, sandbox
 
 CONTAINER_CWD = "cwd=/work/repo"
 
@@ -49,3 +51,40 @@ def test_concurrent_calls_do_not_share_anything(agent_runtime, temp_root):
     for user, answer in zip(users, answers, strict=True):
         assert f"user={user} " in answer
     assert list(temp_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("cli", llm_cli.CLIS)
+def test_chat_tools_reach_the_cli_only_in_memory(agent_runtime, temp_root, monkeypatch, cli):
+    """ADR 0078, "Chat copilot", 2: the token travels as an environment variable, a shell built-in writes the
+    MCP configuration into the container's HOME (0600), the variable is gone before the CLI starts, and the token
+    is in no argument."""
+    if agent_runtime == "host":
+        pytest.skip("the copilot's tools reach a CLI only in the sandbox (see the next test)")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")  # the stand-ins need no network
+    token = "tok-" + "a" * 40
+    provider = {"name": cli, "url": "", "cli": cli, "model": "m", "key": ""}
+    access = llm_cli.McpAccess("http://host.docker.internal:8765/api/chat/mcp", token)
+
+    if agent_runtime == "kubernetes":  # no per-execution egress profile there yet: refused, never on the agents' egress
+        with pytest.raises(llm_cli.LlmCliError, match="egress"):
+            llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)
+        return
+    answer = llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)["text"]
+
+    fields = dict(part.split("=", 1) for part in answer.split())
+    config = json.loads(base64.b64decode(fields["mcp"]))
+    server = config["mcpServers"][llm_cli.MCP_SERVER_NAME]
+    assert server == {**server, "type": "http", "url": access.url, "headers": {"Authorization": f"Bearer {token}"}}
+    assert fields["env"] == "unset"
+    if cli == "claude":
+        assert fields["args"] == "no"
+        assert fields["mode"] == "600"
+    assert list(temp_root.iterdir()) == []
+
+
+def test_chat_tools_never_reach_a_cli_on_the_host(monkeypatch, temp_root):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    provider = {"name": "claude", "url": "", "cli": "claude", "model": "m", "key": ""}
+
+    with pytest.raises(llm_cli.LlmCliError, match=sandbox.ENABLE_VAR):
+        llm.complete(provider, "s", "u", timeout=5, mcp=llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t"))

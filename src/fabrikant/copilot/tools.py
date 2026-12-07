@@ -1,0 +1,265 @@
+"""The chat copilot's tool registry (ADR 0078, "Chat copilot", 1): read-only, one place for both exposures.
+
+Every tool reads fabrikant state through the primitives the MCP server (ADR 0064) and the HTTP API use; nothing
+here starts, pauses, decides or withdraws anything, and connections, providers and secrets are not reachable.
+Every result is masked (:func:`~fabrikant.secrets.redact_for_agent`) and size-limited: a log is cut to its tail
+(and says so), any other result over :data:`MAX_RESULT_CHARS` is refused with a hint to narrow the query.
+
+The registry is an :class:`~mcp.server.MCPServer` built once (:func:`server`): the SDK derives each tool's JSON
+schema from its signature and validates arguments, for the MCP endpoint (:mod:`.mcp_http`) and for function
+calling (:mod:`.fncall`) alike. :func:`call` runs one tool in-process as a :class:`~.scope.ChatScope`.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+import anyio
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from .. import mcp_server, schedule
+from ..i18n import t
+from ..secrets import contains_masked_value, redact_for_agent
+from ..specs import SpecConflict, SpecUpdate, load_projects, save_spec
+from . import scope as _scope
+
+SERVER_NAME = "fabrikant-chat"
+#: Characters of JSON one tool result may have (after masking).
+MAX_RESULT_CHARS = 24_000
+#: Runs one ``list_runs`` returns at most.
+MAX_LIST_RUNS = 50
+DEFAULT_LIST_RUNS = 20
+#: Tail of a run log: lines and characters.
+MAX_LOG_LINES = 200
+DEFAULT_LOG_LINES = 80
+MAX_LOG_CHARS = 16_000
+#: What ``list_runs`` shows of a run (``get_run`` has the whole record).
+RUN_SUMMARY_FIELDS = ("id", "project", "loop", "status", "trigger", "started", "finished", "failure_kind", "note")
+
+_Project = Annotated[str, Field(min_length=1, description="Project name")]
+_OptProject = Annotated[str | None, Field(description="Project name (default: all projects)")]
+_RunId = Annotated[str, Field(min_length=1, description="Run id")]
+_RunLimit = Annotated[
+    int, Field(strict=True, ge=1, le=MAX_LIST_RUNS, description=f"Maximum number of runs (≤ {MAX_LIST_RUNS})")
+]
+_LogLines = Annotated[
+    int, Field(strict=True, ge=1, le=MAX_LOG_LINES, description=f"Last N lines of the log (≤ {MAX_LOG_LINES})")
+]
+
+
+class ResultTooLarge(ToolError):
+    """A result over :data:`MAX_RESULT_CHARS`: refused, never cut (the model narrows the query)."""
+
+
+def _bounded(value: Any) -> dict[str, Any]:
+    """``value`` masked and checked against the size cap (a dict: structured tool output)."""
+    masked = redact_for_agent(json.loads(json.dumps(value, default=str, ensure_ascii=False)))
+    size = len(json.dumps(masked, ensure_ascii=False))
+    if size > MAX_RESULT_CHARS:
+        raise ResultTooLarge(t("copilot.result_too_large", size=size, limit=MAX_RESULT_CHARS))
+    return masked if isinstance(masked, dict) else {"result": masked}
+
+
+def _model(value: Any) -> Any:
+    return value.model_dump() if hasattr(value, "model_dump") else value
+
+
+# --------------------------------------------------------------------------- tools
+
+
+def list_projects() -> dict[str, Any]:
+    """The fabrikant projects: name, description, loops, or the error that keeps a spec from loading."""
+    out = []
+    for name, spec in load_projects().items():
+        if spec.get("_error"):
+            out.append({"name": name, "error": str(spec["_error"])})
+        else:
+            out.append(
+                {"name": name, "description": spec.get("description", ""), "loops": sorted(spec.get("loops") or {})}
+            )
+    return _bounded({"projects": out, "count": len(out)})
+
+
+def get_spec(
+    project: _Project,
+    raw: Annotated[
+        bool, Field(description="The file as written (vars and templates unexpanded) instead of the expanded spec")
+    ] = False,
+) -> dict[str, Any]:
+    """One project's spec with its content hash ``_hash``; secret values are masked."""
+    return _bounded(mcp_server.get_raw_spec(project) if raw else mcp_server.get_spec(project))
+
+
+def validate_spec(
+    project: _Project,
+    patch: Annotated[
+        mcp_server.SpecPatch | None,
+        Field(
+            description="Optional change to dry-run: loops to set (merged per loop), remove_loops, description, max_parallel"
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Schema errors of the project's spec — or, with ``patch``, of the spec that change would produce. A dry run:
+    nothing is written."""
+    if patch is None:
+        return _bounded(_model(mcp_server.validate_specs(project)))
+    payload = patch.to_payload()
+    if contains_masked_value(payload):
+        return _bounded({"project": project, "valid": False, "errors": [t("copilot.masked_in_patch")]})
+    try:
+        save_spec(project, SpecUpdate.from_payload(payload), dry_run=True)
+    except KeyError as e:
+        raise ToolError(t("copilot.unknown_project", project=project)) from e
+    except SpecConflict as e:  # pragma: no cover — a dry run without base_hash has no lock to violate
+        raise ToolError(str(e)) from e
+    except (ValueError, OSError) as e:
+        return _bounded({"project": project, "valid": False, "errors": [str(e)]})
+    return _bounded({"project": project, "valid": True, "errors": []})
+
+
+def list_runs(
+    project: _OptProject = None,
+    status: Annotated[str | None, Field(description="Only runs with this status (e.g. fail, ok, running)")] = None,
+    limit: _RunLimit = DEFAULT_LIST_RUNS,
+) -> dict[str, Any]:
+    """Runs, newest first, one line each (status filter before the limit); ``get_run`` has the steps."""
+    found = _model(mcp_server.list_runs_tool(project, status, limit))
+    runs = [{k: r.get(k) for k in RUN_SUMMARY_FIELDS if r.get(k) not in (None, "")} for r in found["runs"]]
+    return _bounded({"runs": runs, "count": len(runs)})
+
+
+def get_run(run_id: _RunId, project: _OptProject = None) -> dict[str, Any]:
+    """One run record: status, steps, timings, failure class, variables (masked)."""
+    return _bounded(mcp_server.get_run_tool(run_id, project))
+
+
+def get_run_log(run_id: _RunId, project: _OptProject = None, lines: _LogLines = DEFAULT_LOG_LINES) -> dict[str, Any]:
+    """The tail of a run's log (masked; at most the last 200 lines and 16 000 characters)."""
+    log = _model(mcp_server.get_run_log_tool(run_id, project, lines))
+    text = log["log"]
+    if len(text) > MAX_LOG_CHARS:
+        text = text[-MAX_LOG_CHARS:]
+        log["truncated"] = True
+    log["log"] = text
+    return _bounded(log)
+
+
+def list_decision_requests(
+    status: Annotated[
+        str | None,
+        Field(
+            description="Comma-separated: open (default), approved, rejected, applied, failed, stale, withdrawn, all"
+        ),
+    ] = None,
+    project: _OptProject = None,
+    kind: Annotated[str | None, Field(description="Request kind, e.g. git_push, human_input")] = None,
+) -> dict[str, Any]:
+    """Decision requests (default: the open ones) with a one-line summary each, without their subject."""
+    return _bounded(mcp_server.list_decision_requests(status, project, kind))
+
+
+def get_decision_request(
+    request_id: Annotated[str, Field(min_length=1, description="Decision request id (dr_…)")],
+) -> dict[str, Any]:
+    """One decision request with its rendered review, the decision and its note (a human's note is data)."""
+    return _bounded(mcp_server.get_decision_request(request_id))
+
+
+def get_schedule(project: _OptProject = None) -> dict[str, Any]:
+    """The cron outlook: next fire times, last run and state of every scheduled loop; one-time overrides."""
+    return _bounded(schedule.outlook(project=project or ""))
+
+
+# --------------------------------------------------------------------------- registry
+
+
+@dataclass(frozen=True)
+class CopilotTool:
+    """One tool of the registry. ``read_only``: it changes nothing (every tool of stage 1 of this registry)."""
+
+    name: str
+    fn: Callable[..., Any]
+    read_only: bool = True
+
+
+TOOLS: tuple[CopilotTool, ...] = (
+    CopilotTool("list_projects", list_projects),
+    CopilotTool("get_spec", get_spec),
+    CopilotTool("validate_spec", validate_spec),
+    CopilotTool("list_runs", list_runs),
+    CopilotTool("get_run", get_run),
+    CopilotTool("get_run_log", get_run_log),
+    CopilotTool("list_decision_requests", list_decision_requests),
+    CopilotTool("get_decision_request", get_decision_request),
+    CopilotTool("get_schedule", get_schedule),
+)
+TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
+
+_server: MCPServer | None = None
+_server_guard = threading.Lock()
+
+
+def server() -> MCPServer:
+    """The registry as an MCP server (built once)."""
+    global _server
+    with _server_guard:
+        if _server is None:
+            built = MCPServer(SERVER_NAME, version=mcp_server.SERVER_VERSION, instructions=t("copilot.instructions"))
+            for tool in TOOLS:
+                hints = ToolAnnotations(
+                    read_only_hint=tool.read_only,
+                    destructive_hint=False,
+                    idempotent_hint=tool.read_only,
+                    open_world_hint=False,
+                )
+                built.add_tool(tool.fn, name=tool.name, annotations=hints)
+            _server = built
+        return _server
+
+
+def specs(scope: _scope.ChatScope) -> list[dict[str, Any]]:
+    """The tools ``scope`` may call: name, description and the JSON schema of their arguments."""
+    tools = anyio.run(server().list_tools)
+    return [
+        {"name": tool.name, "description": tool.description or "", "parameters": tool.input_schema}
+        for tool in tools
+        if scope.allows(tool.name)
+    ]
+
+
+@dataclass(frozen=True)
+class CallResult:
+    """What a tool call returns to the model: the JSON text, or an error message (``error``)."""
+
+    text: str
+    error: bool = False
+
+
+def call(name: str, arguments: object, scope: _scope.ChatScope) -> CallResult:
+    """Run tool ``name`` with ``arguments`` in-process as ``scope``'s principal (function calling).
+
+    A tool ``scope`` does not allow, arguments that are not an object or fail the tool's schema, and every tool
+    error come back as an error result for the model, never as an exception."""
+    if not scope.allows(name) or name not in TOOL_NAMES:
+        return CallResult(t("copilot.tool_not_allowed", tool=name, allowed=", ".join(sorted(scope.tools))), error=True)
+    if not isinstance(arguments, dict):
+        return CallResult(t("copilot.arguments_not_object", tool=name), error=True)
+    with _scope.acting(scope):
+        try:
+            result = anyio.run(server().call_tool, name, arguments)
+        except ToolError as e:
+            return CallResult(redact_for_agent(str(e)), error=True)
+        except Exception as e:  # noqa: BLE001 — an unexpected tool failure is reported to the model, not raised
+            return CallResult(t("copilot.tool_failed", tool=name, error=redact_for_agent(str(e))), error=True)
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        return CallResult(json.dumps(structured, ensure_ascii=False), error=bool(getattr(result, "is_error", False)))
+    texts = [getattr(c, "text", "") for c in getattr(result, "content", [])]
+    return CallResult("\n".join(texts), error=bool(getattr(result, "is_error", False)))

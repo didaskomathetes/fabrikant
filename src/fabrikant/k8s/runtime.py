@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from .. import config
 from ..execution import exchange
 from ..i18n import t
-from ..sandbox import SandboxError
+from ..sandbox import EGRESS_AGENT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest
 from .settings import ISOLATION_VAR, ClientProcessEnv, K8sSettings, SettingsError, client_env
@@ -59,6 +59,9 @@ class KubernetesRuntime:
             raise SandboxError(str(e)) from e
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
+        if request.egress not in ("", EGRESS_AGENT):
+            # The pods share one NetworkPolicy and proxy: no per-execution egress profile yet (ADR 0078, "Chat copilot").
+            raise SandboxError(t("k8s.runtime.no_egress_profile", profile=request.egress))
         return exchange.start(self, request)
 
     def command(

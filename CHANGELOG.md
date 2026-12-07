@@ -8,6 +8,20 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The chat copilot reads fabrikant through read-only tools (ADR 0078, "Chat copilot"; ADR 0064 amended):
+  `list_projects`, `get_spec` (expanded or `raw`), `validate_spec` (also a dry run of a patch), `list_runs`,
+  `get_run`, `get_run_log`, `list_decision_requests`, `get_decision_request`, `get_schedule` — one registry, masked
+  results, capped at 24 000 characters (logs cut to their tail, anything else refused with a hint), acting as the
+  agent `chat:<user>`, which never responds to a request. HTTP providers get them as function calling (8 rounds, 8
+  calls per round, the chat timeout, cancel before every completion and call); CLI providers get them as an MCP
+  server over HTTP, `POST /api/chat/mcp` (the SDK's streamable-HTTP app), with a token per chat request that
+  reaches the sandbox only in memory and authenticates nothing else.
+  - Chat with a CLI provider always runs in the sandbox, on its own network behind a second egress proxy
+    (`fabrikant-chat-egress-proxy`, started by `fabrikant egress start` when `FABRIKANT_CHAT_MCP_URL` is set) whose
+    allowlist is the chat CLIs' API hosts, the MCP host and `FABRIKANT_CHAT_EGRESS_ALLOWLIST`. Docker runtime only.
+  - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_SANDBOX_NETWORK`, `FABRIKANT_CHAT_SANDBOX_SUBNET`,
+    `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`, `FABRIKANT_CHAT_EGRESS_ALLOWLIST`.
+
 - Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
   `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
@@ -259,6 +273,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- **The chat refuses a CLI provider without the sandbox** (`FABRIKANT_SANDBOX=1`, the docker runtime and
+  `FABRIKANT_CHAT_MCP_URL`) instead of running it on the host; choose an HTTP provider or set the sandbox up. `llm`
+  steps are unchanged.
+- The copilot's prompt holds a summary (projects, loops with their latest run status, open decision requests)
+  instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked. A yaml proposal
+  that contains a masked secret value is refused.
 - Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
   of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
   **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should

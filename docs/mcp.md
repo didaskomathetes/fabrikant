@@ -1,5 +1,8 @@
 # MCP server (ADR 0064)
 
+> The chat copilot's read-only tools are also served over HTTP, at `POST /api/chat/mcp`, for the sandboxed CLI of
+> one chat request and only with its token; that endpoint is described in [chat](chat.md#tools), not here.
+
 `fabrikant mcp` (or `fabrikant-mcp`) is a local stdio [MCP](https://modelcontextprotocol.io) server built on
 the official Python SDK. It gives an MCP-capable agent (Claude Desktop, opencode, a coding agent) the
 factory: list/inspect/validate specs, list runs and logs, start runs, queue status. No authentication:
