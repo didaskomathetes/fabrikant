@@ -35,9 +35,8 @@ from .chat import (
     runs_waiting_on_decided,
 )
 from .decisions import api as decision_api
-from .decisions import human_input
+from .decisions import human_input, step_run
 from .decisions import service as decision_service
-from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import request_link, waiting_on
 from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker
