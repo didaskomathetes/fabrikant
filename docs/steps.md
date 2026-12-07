@@ -174,8 +174,11 @@ immediately (run = `fail`). `gate: false` → the failure is noted, the loop con
 the end. Useful for "best-effort" steps (e.g. optional cleanup or notification steps) that shouldn't block the
 rest of the loop.
 
-Every step can have `approval: true` → the run pauses **before** this step with status `needs_approval`. Approve
-via `fabrikant approve <run_id>`, `POST /api/approve` or the button in the UI. Rejecting aborts the run. This
+Every step can have `approval: true` → the run pauses **before** this step with status `needs_approval`, waiting on
+a `step_run` decision request ([run gates](runs.md#run-gates-step_run-requests)). Approve on the request's page in
+the approvals inbox, with `fabrikant approve <run_id>` or `POST /api/approve`. Rejecting needs a note that says why
+(`fabrikant reject <run_id> --note …`) and ends the run; the next run of the loop on the same issue or PR gets the
+note. This
 keeps the human completely out of the loop — stepping in only for the critical actions.
 
 **Conditional gate** (ADR 0017): `approval_when: {label: [needs approval, close]}` pauses only if the run

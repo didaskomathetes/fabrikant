@@ -16,12 +16,10 @@ prompts as a framed, trusted block.
 from __future__ import annotations
 
 import contextlib
-import html
 import re
 from collections.abc import Mapping
 from typing import Any
 
-from ..context import prompt_block as _context_block
 from ..context import untrusted_blocks
 from ..i18n import t
 from ..runmodel import DecisionStatus
@@ -29,6 +27,7 @@ from ..secrets import secret_shapes
 from . import store as _store
 from .kinds import EffectClass, Kind, ParsedResponse, register_kind
 from .model import DecisionRequest, RequestInvalid, Response
+from .runlink import human_decision_block
 
 KIND = "human_input"
 #: ADR 0059 escalation kinds a ``human_input`` request carries (``access`` is ``access_grant``, decision 2).
@@ -53,8 +52,6 @@ ANSWER_MAX_CHARS = 4_000
 FIELDS = frozenset({"question", "why", "what", "kind", "item", "repo", "links", "choices"})
 ITEM_FIELDS = frozenset({"type", "number", "url", "title"})
 _URL_RE = re.compile(r"https?://\S+")
-#: Prompt tag of the trusted answer block (neutralized in every other prompt text, :mod:`fabrikant.context`).
-PROMPT_TAG = "human_decision"
 #: Scan depth when looking up an item's requests (newest first).
 LOOKUP_PAGES = 5
 #: ``context`` key of a request the escalation step made (``{"marker": <url of the marker comment>}``): only such a
@@ -235,6 +232,9 @@ class HumanInput(Kind):
                 return t("human_input.stale_closed", item=self.summary(req))
         return ""
 
+    def prompt_block(self, req: DecisionRequest, nonce: str) -> str:
+        return answer_block(req, nonce)
+
     def apply(self, req: DecisionRequest) -> str:
         choice = req.response in (req.subject.get("choices") or [])
         return t("human_input.applied_choice") if choice else t("human_input.applied_text")
@@ -316,9 +316,7 @@ def answer_block(req: DecisionRequest, nonce: str) -> str:
         lines.append(t("human_input.prompt_note", note=req.note))
     header = t("human_input.prompt_header", nonce=nonce)
     by = t("human_input.prompt_by", by=req.decided_by or "-", at=req.decided_at or "-")
-    block = _context_block(PROMPT_TAG, req.id, "\n".join(lines)).replace(
-        f'<{PROMPT_TAG} name="', f'<{PROMPT_TAG} nonce="{html.escape(nonce, quote=True)}" name="', 1
-    )
+    block = human_decision_block(req.id, nonce, "\n".join(lines))
     question = t("human_input.prompt_question", question=req.subject.get("question", ""))
     return f"\n\n{header}\n{by}\n{block}" + untrusted_blocks([(f"{req.id} question", question)])
 

@@ -245,6 +245,7 @@ def _parse_approval(d: Any, run_status: RunStatus, rec: Mapping[str, Any]) -> Ap
         condition=_text(d.get("condition")),
         why=_text(d.get("why")),
         tier=tier_no if isinstance(tier_no, int) and not isinstance(tier_no, bool) else None,
+        decision_request=_text(d.get("decision_request")),
     )
 
 
@@ -546,11 +547,14 @@ class BaseRunStore(ABC):
 
         return self._modify(project, run_id, mutate)
 
-    def attach_decision_request(self, project: str, run_id: str, request_id: str) -> dict:
+    def attach_decision_request(
+        self, project: str, run_id: str, request_id: str, *, reference: dict | None = None
+    ) -> dict:
         """Let a paused run wait on a decision request (the one migration of open run approvals, ADR 0078 stage 2):
-        set ``approval.decision_request`` (read-modify-write). Only from ``needs_approval``, only for a run that
-        waits on no request and whose approval was not given yet (``approved_by``/``approval_queued``: its resume
-        is pending) — otherwise :class:`PreconditionError`."""
+        set ``approval.decision_request`` (read-modify-write) — or, with ``reference``, replace the approval record
+        by it (``step_run``: the request holds what is decided, the run only the reference). Only from
+        ``needs_approval``, only for a run that waits on no request and whose approval was not given yet
+        (``approved_by``/``approval_queued``: its resume is pending) — otherwise :class:`PreconditionError`."""
 
         def mutate(raw: dict | None) -> dict:
             raw = _existing(raw, run_id)
@@ -559,7 +563,7 @@ class BaseRunStore(ABC):
             approval: dict = stored if isinstance(stored, dict) else {}
             if approval.get("decision_request") or raw.get("approved_by") or raw.get("approval_queued"):
                 raise PreconditionError(t("runstore.run_approval_taken", run_id=run_id))
-            raw["approval"] = {**approval, "decision_request": request_id}
+            raw["approval"] = {**(reference or approval), "decision_request": request_id}
             return raw
 
         return self._modify(project, run_id, mutate)

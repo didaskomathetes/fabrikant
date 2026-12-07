@@ -36,6 +36,7 @@ from .model import (
     Actor,
     ActorKind,
     DecisionRequest,
+    NoteRequired,
     RequestConflict,
     RequestForbidden,
     RequestInvalid,
@@ -181,7 +182,7 @@ def respond(
     answer = kind.parse_response(req, response, give_up=give_up)  # approve/reject; an answer for human_input
     text = _clean_note(note)
     if answer.reject and not text:
-        raise RequestInvalid(t("decisions.note_required"))
+        raise NoteRequired(t("decisions.note_required"))
     if not req.is_open:
         raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
     decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": answer.value, "note": text or None}
@@ -412,11 +413,14 @@ def _short(value: object) -> str:
 
 
 def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason: str = "") -> DecisionRequest:
-    """Cancel a pending request: its source may (agents too), and a human operator."""
+    """Cancel a pending request: its source may (agents too), and a human operator — unless its kind ends a run on
+    withdrawal (``step_run``): a human rejects it instead, with a note."""
     ds = _store.decision_store()
     req = ds.require(request_id)
     if actor.name != req.source and not actor.may_respond:
         raise RequestForbidden(t("decisions.withdraw_forbidden", actor=actor.name))
+    if actor.name != req.source and not get_kind(req.kind).human_withdraw:
+        raise RequestForbidden(t("decisions.withdraw_reject_instead", kind=req.kind))
     req = ds.transition(
         req.id,
         S.WITHDRAWN,

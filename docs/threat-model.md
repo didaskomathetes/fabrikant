@@ -92,7 +92,7 @@ Boundaries that matter, in order of how much they carry:
 | Egress default-deny via allowlist proxy; internal sandbox network | 1 | ADR 0051 | Accepted, implemented |
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
-| MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and spec-write proposals (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only via human-applied proposals. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
+| MCP server: stdio only; `--read-only` wins over every opt-in; no approve/reject tools at all (run gates are decision requests only humans decide, ADR 0078; `--allow-approvals` has no effect); spec-write proposals (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only via human-applied proposals. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
 
@@ -108,8 +108,9 @@ Ordered by how much damage they allow.
      identity per client, RBAC reusing the ADR 0030 roles (`viewer` read tools,
      `operator` start/approve/reject, `admin` the rest), the real identity in the audit
      actor instead of the constant `mcp`, and a refusal to start without auth.
-   - *Today:* only the local profile exists; the hosted profile is not built. Approve/reject
-     are opt-in (`--allow-approvals`), and spec changes go through proposals a human applies.
+   - *Today:* only the local profile exists; the hosted profile is not built. MCP cannot approve
+     or reject at all (ADR 0078: run gates are `step_run` decision requests, decided by a human
+     principal only), and spec changes go through proposals a human applies.
 2. **Auth mode defaults to `none`.** Safe only while bound to loopback and used by one
    person. Any shared deployment must set `local`/`oidc`.
 3. **Fetcher auto-approves URLs that came from search results.** The search engine is
@@ -141,8 +142,8 @@ Ordered by how much damage they allow.
 ## 8. Open questions for the owner
 
 - ~~Single-user or shared MCP?~~ Decided: it depends on the profile — no auth locally,
-  authentication + identity + RBAC when hosted (rule 8). Approve/reject ship disabled by
-  default in the local profile (opt-in `--allow-approvals`).
+  authentication + identity + RBAC when hosted (rule 8). Approve/reject are not offered over
+  MCP at all since ADR 0078 stage 2 (`--allow-approvals` has no effect).
 - Should replay/eval default to recorded I/O with live re-execution as an explicit mode?
 - Where should the budget cap live (per run, per project, per day), and what happens at
   the cap (stop, queue, ask)?

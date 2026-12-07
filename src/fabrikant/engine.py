@@ -17,9 +17,10 @@ import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,16 @@ from . import agent_state, config, connections, hosting, pause, pushtarget, retr
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
-from .decisions.model import DecisionError, DecisionsUnsupported
-from .decisions.runlink import DECISION_CTX, DECISION_VAR_PREFIX, HUMAN_ANSWER_CTX, HumanAnswer, run_vars
+from .decisions import step_run
+from .decisions.model import DecisionError, DecisionRequest, DecisionsUnsupported
+from .decisions.runlink import (
+    DECISION_CTX,
+    DECISION_VAR_PREFIX,
+    GATE_DECISIONS_CTX,
+    HUMAN_ANSWER_CTX,
+    HumanAnswer,
+    run_vars,
+)
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
 from .gitops import (
@@ -339,8 +348,20 @@ def _persist(project: str, run_id: str, record: dict) -> None:
     STORE.write(project, run_id, record, expect=RunStatus.RUNNING)
 
 
-def _pause_for_approval(rn: _Run, waiting_step: str, approval: ApprovalRequest, message: str) -> dict:
-    """Park the run in `needs_approval` (shared path for step/gate/tier approval)."""
+def _pause_for_approval(
+    rn: _Run,
+    waiting_step: str,
+    approval: ApprovalRequest,
+    message: str,
+    *,
+    step_index: int | None = None,
+    when: Mapping[str, Any] | None = None,
+) -> dict:
+    """Park the run in `needs_approval` (shared path for step/gate/tier approval).
+
+    A run gate becomes a ``step_run`` decision request first (:func:`_gate_request`); the run then waits on it."""
+    shown = approval  # the whole gate context goes to the run log; the record keeps the reference to the request
+    approval = _gate_request(rn, approval, step_index=step_index, when=when)
     record = rn.record
     record["status"] = "needs_approval"
     record["waiting_step"] = waiting_step
@@ -350,8 +371,36 @@ def _pause_for_approval(rn: _Run, waiting_step: str, approval: ApprovalRequest, 
     rn.log.event("approval", step_name=waiting_step)
     rn.log.set_status("needs_approval")
     rn.emit(message)
-    _emit_approval(rn.emit, approval)
+    _emit_approval(rn.emit, shown)
+    if approval.decision_request and not shown.decision_request:
+        rn.emit(f"  {approval.lines()[-1]}")
     return record
+
+
+def _gate_request(
+    rn: _Run, approval: ApprovalRequest, *, step_index: int | None, when: Mapping[str, Any] | None
+) -> ApprovalRequest:
+    """A run gate as a ``step_run`` decision request (ADR 0078, "Stage 2: ``step_run``"): the request holds what is
+    decided, the run's approval record only the reference. Not for a run that already waits on a request (a step's
+    own ``git_push``/``human_input``, a re-pause) or an escalation; with the JSON run store the approval stays as it
+    is. A request that cannot be made fails the run (raises): a gate never opens because its request failed."""
+    if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
+        return approval
+    subject = step_run.subject_for(
+        approval,
+        run_id=rn.run_id,
+        loop=str(rn.record.get("loop") or ""),
+        step_index=step_index,
+        trigger=rn.trigger,
+        trigger_key=str(rn.record.get("trigger_key") or ""),
+        when=when,
+        values={var: rn.ctx.get(var, "") for var in when} if when else None,
+    )
+    try:
+        req = step_run.create_for_gate(rn.project, subject)
+    except DecisionsUnsupported:
+        return approval
+    return step_run.reference(req)
 
 
 def _approve_hint(rn: _Run, sname: str) -> str:
@@ -400,7 +449,7 @@ def _init_record(
             if s["status"] != "pass":
                 start_i = i
                 break
-        if record.get("waiting_step") == "tier-approval":
+        if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
     else:
         run_id = run_id or f"{config.now_id()}-{loop_name}"
@@ -557,19 +606,44 @@ def cleanup_rejected_run(project: str, run_id: str, emit: Callable[[str], None])
     return errors
 
 
-def reject_run(project: str, run: dict, actor: str | None, emit: Callable[[str], None]) -> dict:
-    """Reject a run at the approval gate (CLI, chat): atomically set ``rejected``, clean up the workdir,
-    add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
+def reject_run(
+    project: str,
+    run: dict,
+    actor: str | None,
+    emit: Callable[[str], None],
+    *,
+    decision: DecisionRequest | None = None,
+    note: str = "",
+) -> dict:
+    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir, add cleanup errors and
+    book the retry chain (rejected attempt → dismissed, ADR 0036).
 
-    :class:`PreconditionError` if the run is no longer ``needs_approval`` (e.g. already
-    resumed). Returns the rejected record."""
+    ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
+    run gate that has no request (JSON run store). Either is stored with the run as the ``decision_*`` variables, so
+    ``decision_note`` says why. :class:`PreconditionError` if the run is no longer ``needs_approval`` (e.g. already
+    resumed or ended by a concurrent wake). Returns the rejected record."""
     run_id = run["id"]
+    if decision is not None:
+        run["vars"] = {**(run.get("vars") or {}), **run_vars(decision)}
+    elif note:
+        rejected = {"decision_status": RunStatus.REJECTED.value, "decision_response": "reject", "decision_note": note}
+        run["vars"] = {**(run.get("vars") or {}), **rejected}
     run = STORE.reject(project, run_id, run, actor)
+    if note or decision is not None:
+        reason = decision.note if decision is not None else note
+        emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
     errors = cleanup_rejected_run(project, run_id, emit)
     if errors:
         run = STORE.update_fields(project, run_id, errors)
     retry_chains.record_run_end(project, run)
     return run
+
+
+def end_rejected_gate(project: str, run: dict, req: DecisionRequest, emit: Callable[[str], None]) -> dict:
+    """Wake a run whose ``step_run`` request ended without an approval (:func:`step_run.ends_run`): the run ends
+    ``rejected`` at once — no run slot needed — with the decider as ``rejected_by`` and the decision as its
+    ``decision_*`` variables. :class:`PreconditionError` if it no longer waits (woken already)."""
+    return reject_run(project, run, req.decided_by, emit, decision=req)
 
 
 def _finish_workdir(rn: _Run, *, paused: bool) -> None:
@@ -681,7 +755,7 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             step_record.update(status="waiting")
             approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
-            _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
+            _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
             return "waiting"
         # Structured additional data from step results into the run record.
         for extra in STEP_RESULT_FIELDS:
@@ -716,16 +790,20 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
 def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     """Tier gate: T2+ never ends without approval (synthetic step, resumable).
 
-    Returns the paused record, or None if no gate is needed."""
+    Returns the paused record, or None if no gate is needed (or its rejection ended the run)."""
     pol = tier_policy(loop.get("tier"))
-    gate_satisfied = rn.record.get("waiting_step") == "tier-approval" and rn.record.get("resumed")
+    gate_satisfied = rn.record.get("waiting_step") == step_run.TIER_STEP and rn.record.get("resumed")
+    if gate_satisfied:
+        grant = _grant_decision(rn, step_run.TIER_STEP, resumed=True)
+        if grant is not _Grant.GO:
+            return _not_granted(rn, step_run.TIER_STEP, grant)
     # Only a static `approval: true` replaces the tier gate — an
     # `approval_when` may remain unmet (ADR 0017).
     if not pol["requires_approval"] or gate_satisfied or any(s.get("approval") for s in loop["steps"]):
         return None
     rn.record["steps"].append(
         {
-            "name": "tier-approval",
+            "name": step_run.TIER_STEP,
             "type": "approval",
             "status": "waiting",
             "summary": _t("engine.tier_approval_required", v1=pol["tier"]),
@@ -733,7 +811,7 @@ def _tier_gate(rn: _Run, loop: dict) -> dict | None:
     )
     approval = _approval_context(rn.spec, rn.trigger, reason="tier", tier=pol["tier"], run_ctx=rn.ctx)
     msg = _t("engine.tier_pause_approval_required_fabrikant", v1=pol["tier"], v2=rn.run_id, v3=rn.project)
-    return _pause_for_approval(rn, "tier-approval", approval, msg)
+    return _pause_for_approval(rn, step_run.TIER_STEP, approval, msg)
 
 
 def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
@@ -756,30 +834,73 @@ def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
         rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
 
 
-def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> bool:
+class _Grant(Enum):
+    """What the decision a resumed run waited on lets it do at the gate: go on, keep waiting (the request is still
+    pending: only the response wakes it), or end (its ``step_run`` request was not approved)."""
+
+    GO = "go"
+    WAIT = "wait"
+    END = "end"
+
+
+def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
     """Hand the resumed step the decision request its run waited on (ADR proposal 0078, decision 6).
 
     Only the engine sets it, from the run record, and only for the step the run waited at: the step gets the
     decided request under ``DECISION_CTX`` (an object: run variables cannot forge it), and the run variables
-    ``decision_*`` carry the response and the human's note to later steps and prompts. Returns False while the
-    request is still pending (the run must keep waiting: only the response wakes it)."""
+    ``decision_*`` carry the response and the human's note to later steps and prompts. A ``step_run`` gate that was
+    approved records the decider as ``approved_by`` and hands its note to the prompts (``GATE_DECISIONS_CTX``); one
+    that was not ends the run (:data:`_Grant.END`)."""
     rn.ctx.pop(DECISION_CTX, None)
     if not resumed or rn.record.get("waiting_step") != sname:
-        return True
+        return _Grant.GO
     request_id = ApprovalRequest.from_dict(rn.record.get("approval")).decision_request
     if not request_id:
-        return True
+        return _Grant.GO
     try:
         req = decisions.get(request_id)
     except DecisionError as e:
         rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
-        return True
+        return _Grant.GO
     if req.is_open:
-        return False
+        return _Grant.WAIT
     rn.ctx[DECISION_CTX] = req
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
-    return True
+    if step_run.ends_run(req):
+        return _Grant.END
+    if req.kind == step_run.KIND:
+        rn.record["approved_by"] = req.decided_by
+        if req.note:
+            nonce = _gate_nonce(rn)
+            rn.ctx[GATE_DECISIONS_CTX] = (*rn.ctx.get(GATE_DECISIONS_CTX, ()), HumanAnswer(req, nonce))
+    return _Grant.GO
+
+
+def _not_granted(rn: _Run, sname: str, grant: _Grant) -> dict | None:
+    """The resumed run may not pass the gate ``sname``: it waits again (the request is still pending), or it ends
+    ``rejected`` (its ``step_run`` request was rejected, withdrawn or went stale). Returns the paused record, or
+    ``None`` with the final status set (like :func:`_run_steps`)."""
+    approval = ApprovalRequest.from_dict(rn.record.get("approval"))
+    if grant is _Grant.WAIT:
+        return _pause_for_approval(
+            rn, sname, approval, _t("engine.decision_still_pending", id=approval.decision_request)
+        )
+    req = rn.ctx.get(DECISION_CTX)
+    by = req.decided_by if isinstance(req, DecisionRequest) else None
+    rn.record["status"] = RunStatus.REJECTED.value
+    rn.record["rejected_by"] = by
+    rn.emit(_t("engine.gate_rejected", step=sname, id=approval.decision_request, by=by or "-"))
+    return None
+
+
+def _gate_nonce(rn: _Run) -> str:
+    """The run's nonce of this start or resume (shared by every trusted block it gets): the human answer's, if any."""
+    answer = rn.ctx.get(HUMAN_ANSWER_CTX)
+    if isinstance(answer, HumanAnswer):
+        return answer.nonce
+    given = rn.ctx.get(GATE_DECISIONS_CTX) or ()
+    return given[0].nonce if given else secrets.token_hex(8)
 
 
 #: Trigger variables that name the item a run works on, with the item type of a ``human_input`` request and the
@@ -822,6 +943,34 @@ def _grant_human_answer(rn: _Run) -> None:
             return
 
 
+def _grant_earlier_rejection(rn: _Run) -> None:
+    """Hand the run the rejection of an earlier attempt at the same work (ADR 0078, "Stage 2: ``step_run``", 4): the
+    newest ``step_run`` decision of its loop and trigger key from before it started, if it was a rejection. The run
+    gets it under ``GATE_DECISIONS_CTX`` (prompts render it as a ``<human_decision>`` block) and, unless the run's
+    ``human_input`` answer is newer, as the ``decision_*`` run variables. Read from the store on every start and
+    resume (the cut-off is the run's start, so it stays the same); best effort, like :func:`_grant_human_answer`."""
+    rn.ctx.pop(GATE_DECISIONS_CTX, None)
+    key, started = str(rn.record.get("trigger_key") or ""), str(rn.record.get("started") or "")
+    if not key:
+        return
+    try:
+        req = step_run.earlier_rejection(
+            rn.project, str(rn.record.get("loop") or ""), key, started=started, run_id=rn.run_id
+        )
+    except DecisionsUnsupported:
+        return
+    except Exception as e:  # noqa: BLE001 — the decision is context: a failed lookup does not fail the run
+        rn.emit(_t("engine.gate_decision_unreadable", error=e))
+        return
+    if req is None:
+        return
+    rn.ctx[GATE_DECISIONS_CTX] = (HumanAnswer(req, _gate_nonce(rn)),)
+    answer = rn.ctx.get(HUMAN_ANSWER_CTX)
+    if not isinstance(answer, HumanAnswer) or (answer.request.decided_at or "") < (req.decided_at or ""):
+        rn.ctx.update(run_vars(req))
+    rn.emit(_t("engine.gate_rejection_received", id=req.id, by=req.decided_by or "-"))
+
+
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
@@ -843,12 +992,11 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
                 run_ctx=rn.ctx,
                 condition=condition,
             )
-            return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname))
-        if not _grant_decision(rn, sname, resumed=resuming and i == start_i + 1):
-            approval = ApprovalRequest.from_dict(record.get("approval"))
-            return _pause_for_approval(
-                rn, sname, approval, _t("engine.decision_still_pending", id=approval.decision_request)
-            )
+            when = step.get("approval_when") if condition else None
+            return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
+        grant = _grant_decision(rn, sname, resumed=resuming and i == start_i + 1)
+        if grant is not _Grant.GO:
+            return _not_granted(rn, sname, grant)
         try:
             outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
@@ -871,7 +1019,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         record["status"] = "fail"  # at least one gate:false step failed
         return None
     paused = _tier_gate(rn, loop)
-    if paused is None:
+    if paused is None and record["status"] != RunStatus.REJECTED.value:  # a rejected tier gate ended the run
         record["status"] = "pass"
     return paused
 
@@ -1039,6 +1187,7 @@ def _run_loop(
     try:
         _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
         _grant_human_answer(rn)
+        _grant_earlier_rejection(rn)
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
         # on resume, whose ctx holds step/LLM/agent outputs.
         target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))

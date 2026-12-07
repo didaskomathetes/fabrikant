@@ -4,7 +4,8 @@
 (`state/users.json`, scrypt), session cookie (HttpOnly, SameSite=Strict, `FABRIKANT_SESSION_TTL` seconds, default
 28800) and a CSRF header `X-CSRF-Token` on writing requests. Roles: `viewer` (read), `operator` (+ start runs,
 approve/reject, pause, chat), `admin` (+ LLM providers, branch switch, spec `apply`). `FABRIKANT_TOKEN` stays as
-an API token (= admin, without CSRF) for CLI/automation. Binding to a non-loopback address
+an API token (= admin, without CSRF) for CLI/automation; it is a machine principal and never decides a decision
+request or a run gate (`403`, ADR 0078 decision 5). Binding to a non-loopback address
 (`fabrikant serve --host 0.0.0.0` / `FABRIKANT_HOST`) without `local` or `oidc` is refused; TLS via a reverse
 proxy (+ `FABRIKANT_COOKIE_SECURE=1`).
 

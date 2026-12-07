@@ -290,7 +290,8 @@ def test_cli_mcp_passes_flags_and_env_to_the_server(monkeypatch):
     monkeypatch.setattr(mcp, "serve_stdio", lambda options=None: seen.update(options=options))
     monkeypatch.setenv(mcp.ALLOW_APPROVALS_ENV, "1")
     cli.main(["mcp", "--read-only", "--allow-spec-write"])
-    assert seen["options"] == mcp.McpOptions(read_only=True, allow_approvals=True, allow_spec_write=True)
+    # --allow-approvals (here: its env var) offers nothing any more (ADR 0078): it is accepted and ignored.
+    assert seen["options"] == mcp.McpOptions(read_only=True, allow_spec_write=True)
 
 
 def test_propose_refuses_a_patch_echoing_the_redaction_mask(proj):

@@ -261,15 +261,6 @@ function onGraphCtxClick(e) {
   else if (d.act === "set-state") { hideGraphCtx(); setRunState(d.name, d.loop || null, d.to); }
 }
 
-// Approval buttons of the run modal (no value needed: runApprove reads id/project
-// from the title).
-function onRunActionsClick(e) {
-  const el = e.target.closest("[data-act]");
-  if (!el) return;
-  if (el.dataset.act === "run-approve") runApprove(true);
-  else if (el.dataset.act === "run-reject") runApprove(false);
-}
-
 // Schedule panel: run now, one-time form (⏱ open, set, close)
 // and pending (✕). Values in data-*.
 function onSchedClick(e) {
@@ -465,7 +456,8 @@ const INBOX_RUN_GATE = "run_gate";
 const RUN_PREFIX = "run:";
 const PROPOSAL_PREFIX = "proposal:";
 const HUMAN_INPUT = "human_input";
-const INBOX_KINDS = ["git_push", HUMAN_INPUT, INBOX_RUN_GATE, INBOX_PROPOSAL];
+const STEP_RUN = "step_run";
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, INBOX_RUN_GATE, INBOX_PROPOSAL];
 const INBOX_OPEN = "open";
 const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
 const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
@@ -708,15 +700,22 @@ function runDecisionHtml(rec) {
   const pending = rec.status === RUN_PENDING;
   const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
   const waitsOn = rec.approval?.decision_request;
-  const buttons = pending && !waitsOn && canDecideApprovals()
+  // A run gate without a request (JSON run store): the same note box as a request — a rejection needs it.
+  const decide = pending && !waitsOn && canDecideApprovals();
+  const noteBox = decide ? `<div class="drrespond">
+      <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
+      <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea></div>` : "";
+  const buttons = decide
     ? `<button class="run" data-act="inbox-approve">${esc(t("history.approve"))}</button>
        <button class="ghost" data-act="inbox-reject">${esc(t("history.reject"))}</button>` : "";
+  const waits = pending && waitsOn
+    ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
     <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
     ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
     ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
-    ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval) : ""}
-    <div class="proposal-err">${esc(inbox.actionError)}</div>
+    ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval, rec.decision) : ""}${waits}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>${noteBox}
     <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("inbox.openRun"))}</button></div>`;
 }
 
@@ -743,6 +742,7 @@ function requestDecisionHtml(d) {
       ].join("")}</div>`;
   const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
     : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
+    : d.kind === STEP_RUN ? stepRunReviewHtml(d.review || {}, d)
     : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
   const canAct = pending && canDecideApprovals();
   const actions = canAct && d.kind === HUMAN_INPUT ? humanInputActionsHtml(d) : canAct ? `<div class="drrespond">
@@ -758,6 +758,34 @@ function requestDecisionHtml(d) {
     <div class="runapproval">${meta.join("")}</div>
     ${decision}${review}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
+}
+
+// step_run review (ADR 0078 stage 2): the gate the run waits at — loop, step, why it pauses (approval: true, the
+// approval_when expression and the values that matched it, a gate the step set, human_gate's critical reasons, the
+// tier gate), the step's permissions and the run's issue/PR. `why` and a dynamic gate's `what` can be agent-made:
+// every value is escaped, links only as http(s).
+function stepRunReviewHtml(rv, d) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
+  const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
+  const values = rv.values ? Object.entries(rv.values).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
+  const step = `${rv.step || ""}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
+  return `<div class="runapproval srgate">
+      <div class="appr-title">${esc(t("inbox.gateTitle", { loop: rv.loop || "", step: rv.step || "" }))}</div>
+      ${row(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
+      ${row(t("inbox.col.step"), step)}
+      ${row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
+      ${when ? row(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
+      ${values ? row(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
+      ${rv.condition && !values ? row(t("approval.condition"), esc(rv.condition)) : ""}
+      ${rv.why ? row(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? row(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.permissions || []).map((p) => row(t("approval.permissions"), esc(p))).join("")}
+      ${rv.tier != null ? row(t("approval.tier"), esc(rv.tier)) : ""}
+      ${rv.trigger ? row(t("inbox.trigger"), esc(rv.trigger)) : ""}
+      ${rv.issue ? row(t("approval.issue"), link(rv.issue)) : ""}
+      ${rv.pr ? row(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
+    </div>`;
 }
 
 // A request's status as its kind names it (human_input: "answered" for applied, "given up" for rejected).
@@ -924,13 +952,20 @@ async function inboxDecide(ok) {
   const d = inbox.detail;
   if (!r?.id || !d) return;
   const isProposal = r.id.startsWith(PROPOSAL_PREFIX);
+  const note = ($("#dr-note")?.value || "").trim();
+  if (!isProposal && !ok && !note) {
+    inbox.actionError = t("inbox.noteRequired");
+    renderInboxDetail();
+    $("#dr-note")?.focus();
+    return;
+  }
   const question = isProposal
     ? t(ok ? "proposals.confirm.apply" : "proposals.confirm.reject", { project: d.project })
     : t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") });
   if (!confirm(question)) return;
   try {
     if (isProposal) await postJson(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${ok ? "apply" : "reject"}`, {});
-    else await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id });
+    else await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id, note });
   } catch (e) {
     inbox.actionError = e.detail || e.message;
     renderInboxDetail();
@@ -1253,8 +1288,7 @@ function renderHistoryList() {
         ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
       </span>
       ${r.status === "needs_approval" ? `<span class="histactions">
-        <button class="run" data-act="approve">${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="reject">${esc(t("history.reject"))}</button>
+        <a class="histdecide" href="${esc(decideHash(r))}" data-act="decide">${esc(t("run.decideInInbox"))} →</a>
       </span>` : ""}
     </div>`).join("") : `<div class="histempty">${esc(t("history.empty"))}</div>`;
   // Don't rewrite an unchanged list (no flicker / hover loss on auto-refresh).
@@ -1269,23 +1303,15 @@ function onHistoryClick(e) {
   if (!row) return;
   const { run, project } = row.dataset;
   if (act.dataset.act === "open") openRun(run, project);
-  else histApprove(project, run, act.dataset.act === "approve");
+  // "decide" is a plain link into the inbox: the browser follows it.
 }
 
-// Approve/reject directly from the list (with confirmation); same API as chat/modal.
-async function histApprove(project, runId, ok) {
-  const action = t(ok ? "history.approve" : "history.reject");
-  if (!confirm(t("history.confirm", { runId, action }))) return;
-  try {
-    await api(ok ? "/api/approve" : "/api/reject", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, run_id: runId }),
-    });
-  } catch (e) {
-    alert(t(ok ? "history.approveFailed" : "history.rejectFailed", { error: e.message }));
-  }
-  refresh();
+// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else (JSON run store)
+// its run gate in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
+// happen on that page.
+function decideHash(rec) {
+  const request = rec.approval?.decision_request || rec.decision_request; // run record or run list row
+  return inboxHash({ project: rec.project || "", id: request || `${RUN_PREFIX}${rec.id}` });
 }
 
 // Optional initial variables (K=V, one per line) for manual runs —
@@ -1332,14 +1358,9 @@ async function startRun(project, loop) {
   }
 }
 
-// Polls a specific run by id (robust against the start race).
-// Run id in the title: runApprove() reads it from there for /api/approve|reject.
-// Without the id the buttons in the live panel (needs_approval) would be inactive.
-// opts.graceNeedsApproval: after an approval the resume worker writes
-// "running" only shortly AFTER the POST → needs_approval is here a
-// transitional status, not a gate. Without the flag the polling stops at the gate,
-// because the run (correctly) pauses there.
-async function pollRunById(project, runId, opts = {}) {
+// Polls a specific run by id (robust against the start race) until it leaves running/queued; a run that pauses at
+// a gate stops the polling: it waits for a human.
+async function pollRunById(project, runId) {
   clearTimeout(state.runTimer);
   try {
     const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
@@ -1349,8 +1370,7 @@ async function pollRunById(project, runId, opts = {}) {
   } catch (e) { /* ignore */ }
   const st = $("#runstatus").dataset.status;
   // queued: a manual run waits with priority for the project lock (ADR 0015).
-  const keep = st === "running" || st === "queued" || (opts.graceNeedsApproval && st === "needs_approval");
-  if (keep) state.runTimer = setTimeout(() => pollRunById(project, runId, opts), 1500);
+  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => pollRunById(project, runId), 1500);
   refresh();
 }
 
@@ -2779,7 +2799,7 @@ function formatSpecVal(v) {
 }
 
 // Approval context in the run modal — same order as engine.approval_lines.
-function formatApproval(ctx) {
+function formatApproval(ctx, decision) {
   if (!ctx) return "";
   const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${k}</span><span class="appr-v">${vHtml}</span></div>`;
   const rows = [];
@@ -2793,6 +2813,7 @@ function formatApproval(ctx) {
   if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
   if (ctx.decision_request) {
     rows.push(row(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
+    if (decision?.summary) rows.push(row(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
   }
   if (!rows.length) return "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;
@@ -2888,11 +2909,10 @@ function formatRun(rec) {
   if (rec.status === "queued") out += `<div class="runapproval"><div class="appr-title">${esc(t("run.queued"))}</div></div>`;
   if (rec.status === "needs_approval") {
     if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
-    out += formatApproval(rec.approval);
+    out += formatApproval(rec.approval, rec.decision);
     // The decision lives in the approvals inbox: link the run's entry there — the decision request it waits on,
     // else its run gate.
-    const target = rec.approval?.decision_request || `${RUN_PREFIX}${rec.id}`;
-    out += `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: target }))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
+    out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
   for (const s of rec.steps || []) {
     out += `<div class="runstep ${esc(s.status)}">
@@ -2914,6 +2934,7 @@ function formatRun(rec) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
   else if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
@@ -3314,17 +3335,11 @@ function openRunPanel(title, status) {
   renderRunActions(status);
 }
 
+// A waiting run links to where it is decided (decideHash); the panel itself has no approve or reject.
 function renderRunActions(status) {
-  $("#runactions").innerHTML = status === "needs_approval"
-    ? `<button class="run" data-act="run-approve">${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="run-reject">${esc(t("history.reject"))}</button>` : "";
-}
-
-function runApprove(ok) {
-  const id = $("#runtitle").textContent.match(/· (\S+)$/);
-  if (!id) return;
-  const proj = $("#runtitle").textContent.split(" / ")[0];
-  chatApprove(proj, id[1], ok);
+  const rec = runPanelRec;
+  $("#runactions").innerHTML = status === "needs_approval" && rec
+    ? `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>` : "";
 }
 
 function openRun(id, project) {
@@ -3580,36 +3595,6 @@ async function chatSend(e) {
   }
   $("#chatlog").scrollTop = $("#chatlog").scrollHeight;
   chatAbort = null;
-  refresh();
-}
-
-async function chatApprove(project, runId, ok) {
-  try {
-    const r = await api(ok ? "/api/approve" : "/api/reject", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, run_id: runId }),
-    });
-    chatAdd("fabrikant", r.reply);
-    // Update the modal immediately: new status + buttons gone + fresh log.
-    // Without this refresh, "approve"/"reject" would stay visible even though
-    // the run was rejected (or continued).
-    try {
-      const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
-      openRunPanel(`${rec.project} / ${rec.loop} · ${runId}`, rec.status);
-      setRunRecord(rec);
-      $("#runlog").scrollTop = $("#runlog").scrollHeight;
-      // Approve: the resume worker writes "running" only shortly AFTER the
-      // POST → the GET here often still returns needs_approval. Poll
-      // unconditionally (with grace), otherwise the panel freezes on needs_approval
-      // although the run is long running. If the project lock is held, the
-      // worker waits server-side (approval_queued) — the polling picks up the
-      // switch to running. resumed=false (thread-start error): no polling.
-      if (ok && r.resumed) pollRunById(project, runId, { graceNeedsApproval: true });
-    } catch (e) { /* panel stays open; the auto-refresh picks up the status */ }
-  } catch (e) {
-    chatAdd("fabrikant", `✖ ${e.message}`);
-  }
   refresh();
 }
 
@@ -3898,7 +3883,6 @@ $("#logout").addEventListener("click", doLogout);
 $("#projects").addEventListener("click", onProjectsClick);
 $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
-$("#runactions").addEventListener("click", onRunActionsClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
 $("#inbox").addEventListener("change", onInboxChange);

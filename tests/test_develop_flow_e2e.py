@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from helpers import approve_gate, gate_context
 
 from fabrikant import gitops, scheduler
 from fabrikant.engine import run_loop
@@ -184,13 +185,14 @@ def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, mon
     # 3) human_gate: ADR-Pfad → kritisch → Pause (merge läuft NICHT)
     assert rec["status"] == "needs_approval"
     assert rec["waiting_step"] == "gate"
-    assert rec["approval"]["reason"] == "criticality"
-    assert "ADR" in rec["approval"]["what"]
+    assert gate_context(rec)["reason"] == "criticality"
+    assert "ADR" in gate_context(rec)["what"]
     assert [s["name"] for s in rec["steps"]] == ["pr", "review", "gate"]
     assert calls["merge"] == []  # Merge vor der Freigabe nicht ausgeführt
     assert calls["llm"] == []  # Heuristik (ADR-Pfad) entscheidet, kein LLM-Call
 
     # 4) Resume nach Approval → Gate überspringt (Flag), Merge läuft
+    approve_gate("dev_e2e", rec["id"])
     rec2 = run_loop("dev_e2e", "develop", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     merge = next(s for s in rec2["steps"] if s["name"] == "merge")

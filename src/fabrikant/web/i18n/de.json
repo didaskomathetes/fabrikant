@@ -166,8 +166,6 @@
   "history.approve": "✔ freigeben",
   "history.reject": "⊘ ablehnen",
   "history.confirm": "Run {runId} wirklich {action}?",
-  "history.approveFailed": "Freigabe fehlgeschlagen: {error}",
-  "history.rejectFailed": "Ablehnung fehlgeschlagen: {error}",
   "run.varsPrompt": "Variablen für den Run (K=V, eine pro Zeile) — leer = keine:",
   "run.invalidVar": "Ungültige Variable: '{var}' (erwartet K=V)",
   "run.startFailed": "Run fehlgeschlagen: {error}",
@@ -391,5 +389,13 @@
   "inbox.issue": "Issue",
   "inbox.repo": "Repository",
   "inbox.links": "Links",
-  "approval.decisionRequest": "Entscheidungsanfrage"
+  "approval.decisionRequest": "Entscheidungsanfrage",
+  "run.decideInInbox": "In Freigaben entscheiden",
+  "inbox.kind.step_run": "Run-Gate",
+  "inbox.status.step_run.applied": "freigegeben",
+  "inbox.gateTitle": "Gate vor Step {step} von Loop {loop}",
+  "inbox.gate": "Gate",
+  "inbox.gateWhen": "approval_when",
+  "inbox.gateValues": "zutreffende Werte",
+  "inbox.trigger": "Trigger"
 }
