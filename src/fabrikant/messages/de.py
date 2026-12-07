@@ -736,6 +736,8 @@ MESSAGES: dict[str, str] = {
     "steps.shell.cmd_contains_inline_placeholders_that": "cmd enthält Inline-Placehalter, die mit env:-Keys kollidieren ({v1}) — untrusted Werte gehören in env:, nicht in cmd (Issue #62)",
     "steps.shell.github_identity_failed": "github_identity {role!r}: {error}",
     "steps.shell.sandbox_failed": "Sandbox — {error}",
+    "steps.shell.script_path_rewritten": "Skriptpfad umgeschrieben: {written} → {resolved}",
+    "steps.shell.script_worktree_copy_differs": "Der Worktree hat ein abweichendes {written} ({worktree}); stattdessen läuft die vertrauenswürdige Kopie (mit $PWD/{written} läuft die Worktree-Kopie)",
     "steps.shell.sandbox_disabled_host_fallback": "Sandbox ist deaktiviert; dieser Shell-Schritt läuft auf dem Host.",
     "steps.state.state_step_unknown_action_available": "state-Step: unbekannte action '{action}' (verfügbar: {v2})",
     "steps.state.state_step_key_missing": "state-Step: key fehlt",
