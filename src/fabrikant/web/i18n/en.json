@@ -200,6 +200,8 @@
   "llm.switchFailed": "Switching LLM provider failed: {error}",
   "llm.none": "no provider configured",
   "llm.offline": "(offline)",
+  "llm.setup": "⚙ set up",
+  "llm.setupTitle": "Add an LLM provider in Settings (gear icon); the chat cannot use agent connections",
   "header.settings": "Settings",
   "settings.title": "Settings · Connections",
   "settings.loadFailed": "Could not load connections: {error}",

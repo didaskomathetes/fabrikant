@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -316,6 +317,36 @@ def test_get_llm(fabrikant_url):
     status, body, _ = _get(f"{fabrikant_url}/api/llm")
     assert status == 200
     assert "providers" in json.loads(body)
+
+
+def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
+    """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
+
+    Not listed (ADR 0052, docs/chat.md): the env agent connection and the built-in opencode provider —
+    the chat calls an LLM provider (HTTP or CLI) and can use neither."""
+    from fabrikant import llm
+
+    for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_URL", "http://o/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_MODEL", "m1")
+    LLM = connections.ConnectionKind.LLM
+    connections.save_connection(connections.Connection("oc", LLM, driver=connections.DRIVER_OPENCODE, model="free"))
+    connections.save_connection(
+        connections.Connection("hz", LLM, driver="http", endpoint="http://h/v1", model="q", is_default=True)
+    )
+    try:
+        status, body, _ = _get(f"{fabrikant_url}/api/llm")
+    finally:
+        llm.reset_cache()
+    data = json.loads(body)
+    assert status == 200
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz"]
+    assert data["active"] == "hz"
 
 
 def test_get_spec_yaml(fabrikant_url):
