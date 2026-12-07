@@ -23,7 +23,8 @@ Providers are configured via env (fabrikant.env):
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
 is persisted in ``state/active_llm`` (survives restarts). Without an explicit
-choice the default applies (first named provider, otherwise ``default``).
+choice the default applies (first named provider, otherwise ``default``); the built-in
+opencode connection is never that default, only an explicit choice.
 
 A step can pin its provider via ``provider: <name>`` and override the model
 via ``model: <name>`` (``steps/llm.py``). ``complete()`` is the
@@ -131,9 +132,28 @@ def get_provider(name: str) -> dict | None:
     return None
 
 
+def _explicit_only_names() -> set[str]:
+    """Providers that become active only when chosen: the built-in opencode connection(s).
+
+    The built-in connection sends prompts to opencode.ai's free models. It exists for agent steps, so
+    neither being the only LLM connection nor its ``is_default`` flag (agent-step selection) may make it
+    the chat/``llm`` provider; ``POST /api/llm`` (persisted) or an ``llm`` step's ``provider:`` does."""
+    try:
+        return {
+            c.name
+            for c in connections.db_connections(connections.ConnectionKind.LLM)
+            if c.driver == connections.DRIVER_OPENCODE
+        }
+    except Exception:  # DB not available → only env providers are listed anyway
+        return set()
+
+
 def default_name() -> str | None:
-    """Fallback active: UI connection marked as default, otherwise first provider, otherwise None."""
-    providers = list_providers()
+    """Fallback active: UI connection marked as default, otherwise first provider, otherwise None.
+
+    Never the built-in opencode connection (:func:`_explicit_only_names`)."""
+    explicit_only = _explicit_only_names()
+    providers = [p for p in list_providers() if p["name"] not in explicit_only]
     try:
         flagged = connections.default_connection(connections.ConnectionKind.LLM)
     except Exception:

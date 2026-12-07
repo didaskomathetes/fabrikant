@@ -142,6 +142,59 @@ def test_active_falls_back_to_default(clean_llm_env, monkeypatch):
     assert llm.active_name() == "a"
 
 
+def _builtin_opencode(monkeypatch, *, is_default=False):
+    """Only UI connection: the built-in opencode connection (free models on opencode.ai)."""
+    from fabrikant import connections
+
+    builtin = connections.Connection(
+        name="free",
+        kind=connections.ConnectionKind.LLM,
+        driver=connections.DRIVER_OPENCODE,
+        model="deepseek-v4.1-flash-free",
+        is_default=is_default,
+    )
+    monkeypatch.setattr(connections, "db_connections", lambda kind, **_: [builtin])
+
+
+def test_builtin_opencode_alone_is_not_active_by_fallback(clean_llm_env, monkeypatch):
+    """Listed and selectable, but no chat/llm provider without an explicit choice."""
+    _builtin_opencode(monkeypatch)
+    assert [p["name"] for p in llm.list_providers()] == ["free"]
+    assert llm.default_name() is None
+    assert llm.active_provider() is None
+
+
+def test_builtin_opencode_is_default_does_not_make_it_active(clean_llm_env, monkeypatch):
+    """`is_default` selects the agent-step connection; the chat default stays an env provider."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    _builtin_opencode(monkeypatch, is_default=True)
+    assert llm.default_name() == "a"
+    assert llm.active_name() == "a"
+
+
+def test_builtin_opencode_is_default_alone_is_not_active(clean_llm_env, monkeypatch):
+    _builtin_opencode(monkeypatch, is_default=True)
+    assert llm.active_name() is None
+
+
+def test_builtin_opencode_active_when_selected(clean_llm_env, monkeypatch):
+    """Explicitly chosen (`POST /api/llm` → persisted `state/active_llm`): active, also after a restart."""
+    _builtin_opencode(monkeypatch)
+    llm.set_active("free")
+    assert llm.active_name() == "free"
+    llm.reset_cache()
+    assert llm.active_provider()["cli"] == "opencode"
+
+
+def test_step_pins_builtin_opencode(clean_llm_env, monkeypatch):
+    from fabrikant.steps import llm as llm_step
+
+    _builtin_opencode(monkeypatch)
+    assert llm_step._resolve_provider({"provider": "free"})["cli"] == "opencode"
+
+
 # ---------------------------------------------------------------- step resolution
 def _step_ctx():
     return {"project": "p", "root": "/tmp"}
