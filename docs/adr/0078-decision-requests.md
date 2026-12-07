@@ -445,7 +445,10 @@ to the kind.
      with the marker. fabrikant never sets it again; it removes it after an answer, or after a stale request when
      no other escalation of the item is open.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
-     configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
+     configured, otherwise the request id. Its marker keeps it out of the builder's new comments. *(Amended
+     2026-12-07: the comment quotes the question, why and options and links the marker comment, and the answered
+     notice quotes the answer, so people without inbox access see both. Quoted text is truncated and neutralized:
+     no mention pings, no HTML tags or comments. A comment is still never the channel the answer reaches work by.)*
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the

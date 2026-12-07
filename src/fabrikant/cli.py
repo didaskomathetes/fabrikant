@@ -35,6 +35,7 @@ from .chat import (
     runs_waiting_on_decided,
 )
 from .decisions import api as decision_api
+from .decisions import human_input
 from .decisions import service as decision_service
 from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
@@ -652,6 +653,8 @@ def cmd_requests(args):
         req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_wake_sync)
         status = decision_service.status_label(req)
         print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
+        if args.action == "answer" and human_input.is_escalation(req):
+            print(t("cli.request_answer_posted"))
     except (DecisionError, ValueError) as e:
         print(t("cli.error", error=e))
         sys.exit(1)
