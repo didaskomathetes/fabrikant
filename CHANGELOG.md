@@ -145,6 +145,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
+  load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
+  chat opens, and with no LLM provider it shows a hint that opens Settings. It lists only LLM providers: the chat
+  cannot use agent connections or the built-in opencode provider.
 - Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
   has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
   developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs

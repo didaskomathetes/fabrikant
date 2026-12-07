@@ -165,6 +165,7 @@ async function initSession() {
   }
   if (sessionReady()) {
     refresh();
+    refreshLlm(); // here, not only at page load: after a login the chat's model list is readable only now
     applyRoute(); // also after a login: a deep link opened before it is loaded now
   } else {
     showLogin();
@@ -3619,9 +3620,12 @@ function llmPlaceholder(key, text) {
   return `<option value="" data-i18n="${key}">${esc(text)}</option>`;
 }
 
+// Lists exactly what the chat can switch between (GET /api/llm: LLM providers, not agent connections).
+// Called whenever the session becomes usable, connections change and the chat opens.
 async function refreshLlm() {
   const sel = $("#llmselect");
   if (!sel) return;
+  const hint = $("#llmhint");
   try {
     const data = await api("/api/llm");
     const providers = data.providers || [];
@@ -3631,9 +3635,11 @@ async function refreshLlm() {
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
     if (!sel.value && prev) sel.value = prev;
     sel.disabled = !providers.length;
+    hint.hidden = providers.length > 0; // nothing selectable: point to Settings
   } catch (e) {
     sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
+    hint.hidden = true;
   }
 }
 
@@ -3871,7 +3877,12 @@ function setChat(open) {
   $("#chatpanel").classList.toggle("hidden", !open);
   document.body.classList.toggle("chat-open", open);
 }
-$("#chattoggle").addEventListener("click", () => setChat($("#chatpanel").classList.contains("hidden")));
+$("#chattoggle").addEventListener("click", () => {
+  const open = $("#chatpanel").classList.contains("hidden");
+  setChat(open);
+  if (open && sessionReady()) refreshLlm(); // picks up connections changed elsewhere
+});
+$("#llmhint").addEventListener("click", openSettings);
 $("#chatclose").addEventListener("click", () => setChat(false));
 $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").classList.contains("hidden")));
 $("#schedclose").addEventListener("click", () => setSchedule(false));
@@ -3915,5 +3926,5 @@ const i18nReady = i18nLoad().then(() => {
   chatAdd("fabrikant", t("chat.greeting"));
 });
 // Start only after the catalogs: otherwise the first refresh() renders raw keys.
-i18nReady.then(initSession).then(() => sessionReady() ? refreshLlm() : 0);
+i18nReady.then(initSession);
 setInterval(() => i18n.ready && sessionReady() && refresh(), 5000);

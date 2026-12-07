@@ -1,0 +1,186 @@
+"""Browser tests (Playwright/Chromium) for the chat's model dropdown (``#llmselect``).
+
+The dropdown lists exactly what the chat can switch between: ``GET /api/llm``, i.e. env LLM providers plus
+UI LLM connections (ADR 0052), without agent connections and without the built-in opencode provider. It is
+filled as soon as the UI is usable (also right after a login), follows connection changes and, with
+nothing selectable, says so and points to Settings.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+
+import pytest
+
+from fabrikant import auth, config, connections, llm
+
+pytestmark = pytest.mark.browser
+
+PASSWORD = "pw-llm-select-123"
+SPEC_YAML = """\
+name: uitest
+root: __ROOT__
+repo:
+  branch: main
+loops:
+  lint:
+    triggers:
+      - {type: manual}
+    steps:
+      - {type: shell, name: "check", cmd: "echo lint"}
+"""
+
+
+@pytest.fixture
+def fabrikant_url(tmp_path, monkeypatch, live_server):
+    home = tmp_path / "fabrikant_home"
+    (home / "projects").mkdir(parents=True)
+    (home / "runs" / "uitest").mkdir(parents=True)
+    (home / "projects" / "uitest.fabrikant.yaml").write_text(SPEC_YAML.replace("__ROOT__", str(home)))
+    monkeypatch.setattr(config, "PROJECTS_DIR", home / "projects")
+    monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
+    for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", home / "state" / "active_llm")
+    llm.reset_cache()
+    yield live_server()
+    llm.reset_cache()
+
+
+def _env_provider(monkeypatch, name="ollama", model="llama3.2:3b"):
+    prefix = "FABRIKANT_LLM_" + name.upper().replace("-", "_")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", name)
+    monkeypatch.setenv(prefix + "_URL", "http://127.0.0.1:9/v1/chat/completions")
+    monkeypatch.setenv(prefix + "_MODEL", model)
+
+
+def _local_auth(monkeypatch, role=auth.ADMIN):
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")
+    auth._sessions.clear()
+    auth.add_user("ada", PASSWORD, role)
+
+
+@pytest.fixture
+def open_page(fabrikant_url):
+    """Factory: a Chromium page on the UI (logged in when auth is ``local``), with the chat open."""
+    from playwright.sync_api import sync_playwright
+
+    @contextmanager
+    def _open(lang="en-US", login=False):
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            pg = browser.new_page(viewport={"width": 1280, "height": 800})
+            pg.add_init_script(f"Object.defineProperty(navigator, 'language', {{value: '{lang}'}});")
+            pg.goto(fabrikant_url)
+            if login:
+                pg.wait_for_selector("#loginform:not(.hidden)")
+                pg.fill("#login-user", "ada")
+                pg.fill("#login-pass", PASSWORD)
+                pg.click("#loginform button[type=submit]")
+            pg.wait_for_selector("#projects .project")
+            pg.click("#chattoggle")
+            yield pg
+            browser.close()
+
+    return _open
+
+
+def _wait_options(pg, values):
+    pg.wait_for_function(
+        "want => JSON.stringify([...document.querySelectorAll('#llmselect option')].map(o => o.value)) === want",
+        arg=json.dumps(values, separators=(",", ":")),
+    )
+
+
+def test_lists_env_provider_without_login(open_page, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    _env_provider(monkeypatch)
+    with open_page() as pg:
+        _wait_options(pg, ["ollama"])
+        assert pg.is_enabled("#llmselect")
+        assert pg.inner_text("#llmselect option") == "ollama · llama3.2:3b"
+        assert pg.is_hidden("#llmhint")
+
+
+def test_lists_env_provider_right_after_login(open_page, monkeypatch):
+    """Regression: the dropdown was only filled at page load — with auth ``local`` the user was not signed in
+    then, so it stayed empty until a connection was saved in Settings (the only other refresh)."""
+    _local_auth(monkeypatch, auth.VIEWER)
+    _env_provider(monkeypatch)
+    with open_page(login=True) as pg:
+        _wait_options(pg, ["ollama"])
+        assert pg.is_enabled("#llmselect")
+
+
+def test_preselects_default_ui_connection_and_skips_what_the_chat_cannot_use(open_page, monkeypatch):
+    """Env agent backend and the built-in opencode provider are no chat models: they are not listed."""
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    _env_provider(monkeypatch)
+    LLM = connections.ConnectionKind.LLM
+    connections.save_connection(
+        connections.Connection("opencode", LLM, driver=connections.DRIVER_OPENCODE, model="free-model")
+    )
+    connections.save_connection(
+        connections.Connection(
+            "hetzner", LLM, driver="http", endpoint="http://127.0.0.1:9/v1", model="qwen", is_default=True
+        )
+    )
+    with open_page() as pg:
+        _wait_options(pg, ["ollama", "hetzner"])
+        assert pg.eval_on_selector("#llmselect", "s => s.value") == "hetzner"
+
+
+def test_without_chat_provider_points_to_settings(open_page, monkeypatch):
+    """Only an agent backend in env (no FABRIKANT_LLM_*): a disabled placeholder plus a hint that opens
+    Settings — also after a login and a language switch."""
+    _local_auth(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    with open_page(login=True) as pg:
+        pg.wait_for_function("document.querySelector('#llmselect option')?.textContent === 'no provider configured'")
+        assert pg.is_disabled("#llmselect")
+        pg.wait_for_selector("#llmhint:visible")
+        pg.click("#langtoggle")
+        pg.wait_for_function(
+            "document.querySelector('#llmselect option')?.textContent === 'kein Provider konfiguriert'"
+        )
+        assert "Einstellungen" in pg.get_attribute("#llmhint", "title")
+        pg.click("#llmhint")
+        pg.wait_for_selector("#settingspanel:not(.hidden)")
+
+
+def test_follows_connection_changes(open_page, monkeypatch):
+    """Saving or deleting an LLM connection in Settings updates the dropdown; reopening the chat picks up
+    changes made elsewhere (another admin, the API)."""
+    _local_auth(monkeypatch)
+    with open_page(login=True) as pg:
+        pg.wait_for_selector("#llmhint:visible")
+        pg.click("#settingstoggle")
+        pg.wait_for_selector("text=no connections yet")
+        pg.click("#connadd")
+        pg.fill("#cf-name", "local-llm")
+        pg.select_option("#cf-kind", "llm")
+        pg.select_option("#cf-driver", "http")
+        pg.fill("#cf-endpoint", "http://127.0.0.1:9/v1/chat/completions")
+        pg.fill("#cf-model", "qwen")
+        pg.click("#connform button[type=submit]")
+        _wait_options(pg, ["local-llm"])
+        assert pg.is_enabled("#llmselect") and pg.is_hidden("#llmhint")
+        pg.keyboard.press("Escape")
+
+        connections.save_connection(
+            connections.Connection(
+                "other", connections.ConnectionKind.LLM, driver="http", endpoint="http://127.0.0.1:9/v1", model="m"
+            )
+        )
+        pg.click("#chatclose")
+        pg.click("#chattoggle")
+        _wait_options(pg, ["local-llm", "other"])
+
+        pg.click("#settingstoggle")
+        pg.wait_for_selector("[data-conn-del=local-llm]")
+        pg.once("dialog", lambda d: d.accept())
+        pg.click("[data-conn-del=local-llm]")
+        _wait_options(pg, ["other"])
