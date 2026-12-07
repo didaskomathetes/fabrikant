@@ -265,7 +265,7 @@ MESSAGES: dict[str, str] = {
     "connections.opencode_builtin_needs_model": "der eingebaute opencode-Provider braucht ein model",
     "connections.kind_must_be_llm_or": "kind muss 'llm' oder 'agent' sein, nicht '{kind}'",
     "connections.model_missing": "model fehlt",
-    "connections.llm_driver_unknown_http": "LLM-Treiber '{v1}' unbekannt (http, opencode, {v2})",
+    "connections.llm_driver_unknown_http": "LLM-Treiber '{v1}' unbekannt (http, {v2})",
     "connections.http_providers_need_endpoint_and": "http-Provider brauchen endpoint und model",
     "context.truncated": "\n…[gekürzt]",
     "context.omitted_middle": "…[{n} Zeichen ausgelassen]…",

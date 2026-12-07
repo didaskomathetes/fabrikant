@@ -72,8 +72,8 @@ def test_list_providers_key_included(clean_llm_env, monkeypatch):
     assert llm.get_provider("k")["key"] == "sekret123"
 
 
-def test_list_providers_excludes_builtin_opencode(clean_llm_env, monkeypatch):
-    """Built-in opencode provider (agent-backend only) is not an llm-step target."""
+def test_list_providers_includes_builtin_opencode_as_cli(clean_llm_env, monkeypatch):
+    """Built-in opencode connection (free models): an llm-step and chat target via the `opencode` CLI."""
     from fabrikant import connections
 
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
@@ -86,7 +86,15 @@ def test_list_providers_excludes_builtin_opencode(clean_llm_env, monkeypatch):
         model="deepseek-v4.1-flash-free",
     )
     monkeypatch.setattr(connections, "db_connections", lambda kind: [builtin])
-    assert [p["name"] for p in llm.list_providers()] == ["ollama"]  # 'opencode' wird gefiltert
+    provs = {p["name"]: p for p in llm.list_providers()}
+    assert list(provs) == ["ollama", "opencode"]
+    assert provs["opencode"] == {
+        "name": "opencode",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "key": "",
+    }
 
 
 # ---------------------------------------------------------------- active provider

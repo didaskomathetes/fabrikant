@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -42,6 +43,19 @@ def test_cli_provider_listed(clean_llm_env, monkeypatch):
         "key": "",
     }
     assert provs["copilot"]["cli"] == "copilot"
+
+
+def test_opencode_env_provider_listed(clean_llm_env, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "free")
+    monkeypatch.setenv("FABRIKANT_LLM_FREE_CLI", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_FREE_MODEL", "opencode/deepseek-v4.1-flash-free")
+    assert llm.get_provider("free") == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "key": "",
+    }
 
 
 def test_cli_provider_unknown_cli_skipped(clean_llm_env, monkeypatch):
@@ -247,3 +261,170 @@ def test_a_call_that_cannot_start_is_an_environment_failure(clean_llm_env, monke
         llm_cli.complete("copilot", "m", "s", "u", 10)
 
     assert exc.value.failure.kind.value == "environment"
+
+
+# ---------------------------------------------------------------- opencode
+# JSONL of `opencode run --format json` (2.x, packages/cli/src/run/noninteractive.ts: `emit` writes
+# `{type, timestamp, sessionID, ...data}`; run.ts `reportRunError` writes the `error` line and exits 1).
+OC_SUCCESS = "\n".join(
+    json.dumps(e)
+    for e in [
+        {"type": "step_start", "timestamp": 1, "sessionID": "ses_1", "part": {"type": "step-start"}},
+        {"type": "text", "timestamp": 2, "sessionID": "ses_1", "part": {"type": "text", "text": "Hello"}},
+        {"type": "text", "timestamp": 3, "sessionID": "ses_1", "part": {"type": "text", "text": "world."}},
+        {
+            "type": "step_finish",
+            "timestamp": 4,
+            "sessionID": "ses_1",
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0,
+                "tokens": {"input": 10, "output": 4, "reasoning": 1, "cache": {"read": 2, "write": 0}},
+            },
+        },
+    ]
+)
+OC_RATE_LIMITED = json.dumps(
+    {
+        "type": "error",
+        "timestamp": 5,
+        "sessionID": "ses_1",
+        "error": {"type": "unknown", "message": "Rate limit exceeded"},
+    }
+)
+OC_NO_TEXT = json.dumps(
+    {"type": "step_finish", "timestamp": 4, "sessionID": "ses_1", "part": {"type": "step-finish", "tokens": {}}}
+)
+
+
+def _oc(model="deepseek-v4.1-flash-free", system_ref="/tmp/sys.md", config_dir=None):
+    return llm_cli._OpenCodeChat(model, system_ref, config_dir)
+
+
+@pytest.mark.parametrize(
+    ("model", "ref"),
+    [
+        ("deepseek-v4.1-flash-free", "opencode/deepseek-v4.1-flash-free"),  # built-in provider
+        ("opencode/kimi-k3.1-pro-free", "opencode/kimi-k3.1-pro-free"),
+        (" anthropic/claude-sonnet-5-5 ", "anthropic/claude-sonnet-5-5"),  # another provider of the opencode login
+    ],
+)
+def test_opencode_model_ref(model, ref):
+    assert llm_cli.opencode_model_ref(model) == ref
+
+
+def test_opencode_chat_cmd_runs_a_private_server_with_the_chat_agent():
+    cmd = _oc()._build_cmd()
+    assert cmd[:2] == ["opencode", "run"] and "--standalone" in cmd
+    assert cmd[cmd.index("--format") + 1] == "json"
+    assert cmd[cmd.index("--model") + 1] == "opencode/deepseek-v4.1-flash-free"
+    assert cmd[cmd.index("--agent") + 1] == llm_cli.OPENCODE_CHAT_AGENT
+    assert not any(flag in cmd for flag in ("--auto", "--dangerously-skip-permissions", "--yolo"))
+
+
+def test_opencode_chat_config_denies_everything_and_takes_the_system_prompt_from_the_file():
+    env = _oc(system_ref="fabrikant-sys-1.md", config_dir="/tmp/cfg")._env()
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    agent = config["agents"][llm_cli.OPENCODE_CHAT_AGENT]
+    deny_all = [{"action": "*", "resource": "*", "effect": "deny"}]
+    assert agent["system"] == "{file:fabrikant-sys-1.md}"
+    assert agent["permissions"] == deny_all and config["permissions"] == deny_all
+    assert config["model"] == "opencode/deepseek-v4.1-flash-free"
+    assert config["default_agent"] == llm_cli.OPENCODE_CHAT_AGENT
+    assert config["snapshots"] is False
+    assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1" and env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
+    assert env["OPENCODE_CONFIG_DIR"] == "/tmp/cfg"
+    assert "OPENCODE_CONFIG_DIR" not in _oc(config_dir=None)._env()  # sandbox: the container has no user config
+
+
+def test_opencode_chat_needs_no_connection(monkeypatch):
+    """The agent backend resolves `<connection>/<model>`; the chat gets an already resolved provider."""
+    from fabrikant import connections
+
+    monkeypatch.setattr(connections, "resolve_connection", lambda *a: pytest.fail("no connection lookup"))
+    assert _oc().create_task("wd", "chat").startswith("opencode-")
+
+
+def test_opencode_parse_success_joins_text_and_counts_tokens():
+    res = _oc()._parse(OC_SUCCESS, "", 0)
+    assert res["status"] == "done"
+    assert res["text"] == "Hello\nworld."
+    assert (
+        res["tokens"]["input"] == 12 and res["tokens"]["output"] == 5
+    )  # cache read counts as input, reasoning as output
+
+
+def test_opencode_parse_error_event_fails_with_its_message():
+    res = _oc()._parse(OC_RATE_LIMITED, "", 1)
+    assert res["status"] == "failed" and res["text"] == "Rate limit exceeded"
+
+
+@pytest.mark.parametrize(("out", "rc"), [("", 0), (OC_NO_TEXT, 0)])
+def test_opencode_parse_without_text_is_no_answer(out, rc):
+    res = _oc()._parse(out, "", rc)
+    assert res["status"] == "failed" and "no answer" in res["text"]
+
+
+def test_opencode_parse_crash_keeps_stderr():
+    res = _oc()._parse("", "panic: bun crashed", 134)
+    assert res["status"] == "failed" and "bun crashed" in res["text"]
+
+
+@pytest.mark.parametrize(
+    ("out", "kind"),
+    [(OC_RATE_LIMITED, FailureKind.TRANSIENT), ("", FailureKind.UNKNOWN)],
+)
+def test_opencode_failures_are_classified(clean_llm_env, monkeypatch, out, kind):
+    monkeypatch.setattr(llm_cli, "_run", lambda backend, *a: backend._parse(out, "", 1))
+    with pytest.raises(llm_cli.LlmCliError, match="^opencode: ") as exc:
+        llm_cli.complete("opencode", "m", "s", "u", 10)
+    assert exc.value.failure.kind is kind
+
+
+def test_opencode_missing_binary_is_an_environment_failure(clean_llm_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no opencode anywhere
+    with pytest.raises(llm_cli.LlmCliError, match="opencode") as exc:
+        llm_cli.complete("opencode", "m", "s", "u", 10)
+    assert exc.value.failure.kind is FailureKind.ENVIRONMENT
+
+
+def test_opencode_on_the_host_gets_a_fresh_empty_workdir_and_config_dir(clean_llm_env, monkeypatch):
+    seen = {}
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        seen.update(workdir=Path(workdir), config_dir=Path(backend.config_dir), system=Path(backend.system_ref))
+        seen["work_listing"] = list(Path(workdir).iterdir())
+        seen["config_listing"] = list(Path(backend.config_dir).iterdir())
+        seen["system_text"] = seen["system"].read_text()
+        seen["prompt"] = prompt
+        return {"status": "done", "text": "ok", "tokens": {"input": 1, "output": 1}}
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    assert llm_cli.complete("opencode", "m", "SYSTEM", "USER", 10) == ("ok", {"input": 1, "output": 1})
+
+    assert seen["work_listing"] == [] and seen["config_listing"] == []
+    assert seen["system"].is_absolute() and seen["workdir"] not in seen["system"].parents  # prompt outside the workdir
+    assert seen["system_text"] == "SYSTEM" and seen["prompt"] == "USER"
+    assert seen["workdir"] != llm_cli._WORKDIR
+    assert not seen["workdir"].parent.exists()  # all removed
+
+
+def test_opencode_in_the_sandbox_uses_the_throwaway_repository(clean_llm_env, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    seen = {}
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        assert not os.path.isabs(backend.system_ref) and backend.config_dir is None
+        seen["system"] = (Path(workdir) / backend.system_ref).read_text()
+        seen["toplevel"] = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=workdir, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        seen["workdir"] = workdir
+        return {"status": "done", "text": "ok"}
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    assert llm_cli.complete("opencode", "m", "SYSTEM", "USER", 10)[0] == "ok"
+    assert seen["system"] == "SYSTEM"
+    assert os.path.realpath(seen["toplevel"]) == os.path.realpath(seen["workdir"])
+    assert not Path(seen["workdir"]).exists()

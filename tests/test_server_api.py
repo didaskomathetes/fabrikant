@@ -932,6 +932,22 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 404
 
 
+def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
+    """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
+    (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""
+    body = {"kind": "llm", "driver": "opencode", "endpoint": "", "model": "deepseek-v4.1-flash-free"}
+    status, resp, _ = _put_conn(fabrikant_url, "free", body)
+    assert status == 200, resp
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    assert json.loads(resp)["drivers"]["llm"].count("opencode") == 1  # selectable as an LLM driver in the UI
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    assert status == 200
+    free = next(p for p in json.loads(resp)["providers"] if p["name"] == "free")
+    assert free == {"name": "free", "url": "", "cli": "opencode", "model": "deepseek-v4.1-flash-free", "has_key": False}
+    status, _, _ = _req(f"{fabrikant_url}/api/llm", "POST", {"provider": "free"}, {"Content-Type": "application/json"})
+    assert status == 200
+
+
 def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_url):
     _put_conn(fabrikant_url, "oc", CONN_BODY)
     _put_conn(fabrikant_url, "oc", {k: v for k, v in CONN_BODY.items() if k != "secret"} | {"model": "p/other"})

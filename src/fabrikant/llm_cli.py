@@ -1,7 +1,8 @@
-"""CLI LLM provider: chat completion via `claude -p` / `copilot` instead of HTTP.
+"""CLI LLM provider: chat completion via `claude -p` / `copilot` / `opencode run` instead of HTTP.
 
-A provider with ``FABRIKANT_LLM_<NAME>_CLI=claude|copilot`` (instead of ``_URL``)
-calls the local CLI — auth comes from the CLI login, no API key.
+A provider with ``FABRIKANT_LLM_<NAME>_CLI=claude|copilot|opencode`` (instead of ``_URL``)
+calls the local CLI — auth comes from the CLI login, no API key. A UI connection with the
+built-in ``opencode`` driver (free models, ADR 0052) is such a provider as well.
 
 Reuse: the one-shot agent adapters (`backends/`) provide the process
 mechanics (Popen, pipe drain, cancel) and output parsing. The chat variants
@@ -13,21 +14,30 @@ With the agent sandbox on (ADR 0054) the CLI runs in the agent container like an
 exchange needs a git worktree, so every call gets its own empty throwaway repository, removed afterwards;
 nothing in it reaches a run worktree. The container sees neither the host's CLI login nor host files:
 auth has to come from the environment, and the system prompt travels inside that repository.
+
+opencode has no "no tools" switch: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
+opencode's coding prompt and whose permissions deny every action (a tool call ends the run as failed, it is
+never executed). On the host every call gets a fresh empty workdir and an empty opencode config directory, so
+neither a project nor the user's global opencode config (AGENTS.md, plugins, MCP servers) is loaded.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
+from typing import NamedTuple
 
 from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import CopilotBackend
+from .backends.opencode_cli import CONFIG_CONTENT_VAR, ISOLATION_ENV, OpenCodeCliBackend
 from .failures import StepFailure, classify_agent_output, from_result
 from .i18n import t
 from .runmodel import FailureKind
@@ -74,7 +84,88 @@ class _CopilotChat(CopilotBackend):
         return cmd + ["--available-tools", "", "--disable-builtin-mcps", "--no-custom-instructions"]
 
 
-CLIS = ("claude", "copilot")
+OPENCODE = "opencode"
+# opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
+OPENCODE_BUILTIN_PROVIDER = "opencode"
+OPENCODE_CHAT_AGENT = "fabrikant-chat"
+OPENCODE_CONFIG_DIR_VAR = "OPENCODE_CONFIG_DIR"
+# opencode 2.x permission rules (last match wins): deny every action on every resource.
+OPENCODE_DENY_ALL = ({"action": "*", "resource": "*", "effect": "deny"},)
+
+
+def opencode_model_ref(model: str) -> str:
+    """Model of an opencode provider → `provider/model`; a bare name is a model of the built-in provider."""
+    model = model.strip()
+    return model if "/" in model else f"{OPENCODE_BUILTIN_PROVIDER}/{model}"
+
+
+def opencode_chat_config(model_ref: str, system_ref: str) -> str:
+    """`OPENCODE_CONFIG_CONTENT` of a chat call (opencode 2.x format).
+
+    The system prompt is not inlined: opencode substitutes ``{file:…}`` with the file's content (escaped,
+    relative paths against the cwd) and does not substitute again inside it, so a ``{env:…}``/``{file:…}``
+    in the prompt stays text and the prompt has no size limit of an environment variable."""
+    return json.dumps(
+        {
+            "model": model_ref,
+            "default_agent": OPENCODE_CHAT_AGENT,
+            "agents": {
+                OPENCODE_CHAT_AGENT: {
+                    "mode": "primary",
+                    "system": f"{{file:{system_ref}}}",
+                    "permissions": list(OPENCODE_DENY_ALL),
+                }
+            },
+            "permissions": list(OPENCODE_DENY_ALL),
+            "snapshots": False,
+            "update": "disable",
+        }
+    )
+
+
+class _OpenCodeChat(OpenCodeCliBackend):
+    """`opencode run --standalone` as a plain chat completion: own agent, every permission denied.
+
+    ``--standalone`` starts a private server for the call, so a background opencode service of the user
+    (which would ignore this call's config) is never used. Prompt via stdin like the agent backend."""
+
+    def __init__(self, model: str, system_ref: str, config_dir: str | None = None):
+        super().__init__(model=opencode_model_ref(model))
+        self.system_ref = system_ref
+        self.config_dir = config_dir
+
+    def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
+        # No connection lookup (the agent backend's `<connection>/<model>`): the provider is already resolved.
+        return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+    def _env(self) -> dict:
+        env = {CONFIG_CONTENT_VAR: opencode_chat_config(self.model, self.system_ref), **ISOLATION_ENV}
+        if self.config_dir:
+            env[OPENCODE_CONFIG_DIR_VAR] = self.config_dir
+        return env
+
+    def _build_cmd(self) -> list[str]:
+        return [
+            "opencode",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--model",
+            self.model,
+            "--agent",
+            OPENCODE_CHAT_AGENT,
+        ]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        res = super()._parse(out, err, returncode)
+        if res["status"] == "done" and not res["text"].strip():
+            # Exit 0 without a text part (e.g. only reasoning): no answer to return.
+            return {**res, "status": "failed", "text": f"opencode: no answer (exit {returncode}, no text output)"}
+        return res
+
+
+CLIS = ("claude", "copilot", OPENCODE)
 
 
 @contextlib.contextmanager
@@ -87,6 +178,30 @@ def _workdir(sandboxed: bool) -> Iterator[str]:
     with tempfile.TemporaryDirectory(prefix="fabrikant-llm-") as tmp:
         sandbox.init_scratch_repo(tmp)
         yield tmp
+
+
+class _OpenCodeDirs(NamedTuple):
+    workdir: str
+    system_ref: str  # the system prompt file as opencode resolves it (relative to the workdir in the sandbox)
+    config_dir: str | None  # empty opencode config directory (host only)
+
+
+@contextlib.contextmanager
+def _opencode_dirs(system: str, sandboxed: bool) -> Iterator[_OpenCodeDirs]:
+    """Directories of one opencode call. Sandbox: the throwaway repository as for the other CLIs. Host: a fresh
+    temporary directory per call with an empty workdir, an empty config directory and the system prompt beside
+    them (outside the workdir); all removed afterwards."""
+    if sandboxed:
+        with _workdir(True) as workdir, _system_file(system, workdir, True) as system_ref:
+            yield _OpenCodeDirs(workdir, system_ref, None)
+        return
+    with tempfile.TemporaryDirectory(prefix="fabrikant-opencode-") as tmp:
+        root = Path(tmp)
+        workdir, config_dir, system_file = root / "work", root / "config", root / "system.md"
+        workdir.mkdir()
+        config_dir.mkdir()
+        system_file.write_text(system, encoding="utf-8")
+        yield _OpenCodeDirs(str(workdir), str(system_file), str(config_dir))
 
 
 @contextlib.contextmanager
@@ -125,6 +240,10 @@ def _run(
 def _call(cli: str, model: str, system: str, user: str, timeout: int, cancel_event: threading.Event | None) -> dict:
     """One call of a known CLI → the adapter's final poll result."""
     sandboxed = sandbox.sandbox_enabled()
+    if cli == OPENCODE:
+        with _opencode_dirs(system, sandboxed) as dirs:
+            backend = _OpenCodeChat(model, dirs.system_ref, dirs.config_dir)
+            return _run(backend, user, dirs.workdir, timeout, cancel_event)
     with _workdir(sandboxed) as workdir:
         if cli == "claude":
             with _system_file(system, workdir, sandboxed) as system_file:

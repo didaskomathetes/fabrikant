@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `opencode` is an LLM CLI provider for chat and `llm` steps, next to `claude` and `copilot`: the built-in
+  `opencode` connection (free models) now appears in the chat's model dropdown (`GET /api/llm`) and can be selected
+  as an LLM driver in the settings, and `FABRIKANT_LLM_<NAME>_CLI=opencode` works as an env provider. Each call runs
+  `opencode run --standalone --format json` with an own agent: the system prompt replaces opencode's coding prompt
+  and every permission is denied; on the host in a fresh empty directory without the user's opencode config. The
+  agent-backend use of the connection is unchanged ([chat](docs/chat.md#opencode-as-llm-provider)).
 - Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
   `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request

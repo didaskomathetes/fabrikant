@@ -17,6 +17,9 @@ Providers are configured via env (fabrikant.env):
         FABRIKANT_LLM_PROVIDERS=claude
         FABRIKANT_LLM_CLAUDE_CLI=claude
         FABRIKANT_LLM_CLAUDE_MODEL=claude-sonnet-5-5
+    ``opencode`` takes ``provider/model``; a bare model name is a model of opencode's built-in
+    provider (free models need no login). A UI connection with the built-in ``opencode`` driver
+    becomes the same CLI provider.
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
 is persisted in ``state/active_llm`` (survives restarts). Without an explicit
@@ -115,8 +118,6 @@ def list_providers() -> list[dict]:
     merged = {p["name"]: p for p in env_providers()}
     try:
         for c in connections.db_connections(connections.ConnectionKind.LLM):
-            if c.driver == connections.DRIVER_OPENCODE:
-                continue  # built-in opencode provider: agent-backend only, not an llm-step target
             merged[c.name] = c.as_llm_provider()
     except Exception:  # DB not available → env providers remain usable
         log.warning(t("llm.ui_connections_unreadable_env_providers"), exc_info=True)
