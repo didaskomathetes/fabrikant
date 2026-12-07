@@ -249,6 +249,26 @@ def test_token_is_masked_as_a_secret():
         assert token not in redact_for_agent(f"the token is {token}")
 
 
+def test_tokens_do_not_pile_up_in_the_secret_list():
+    """Every chat request mints a token; revoked or expired ones leave the masking list again."""
+    from fabrikant import secrets
+
+    before = len(secrets._runtime_secrets)
+    scope = copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset())
+    for _ in range(200):
+        with copilot_scope.minted(scope):
+            pass
+    assert len(secrets._runtime_secrets) == before
+
+    expired = copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset(), expires_at=100.0)
+    for _ in range(200):  # never revoked: the next mint sweeps them
+        copilot_scope.mint(expired, clock=lambda: 50.0)
+    last = copilot_scope.mint(expired, clock=lambda: 150.0)
+    assert len(secrets._runtime_secrets) == before + 1
+    copilot_scope.revoke(last)
+    assert len(secrets._runtime_secrets) == before
+
+
 def test_rbac_in_the_registry():
     from fabrikant import auth
 
