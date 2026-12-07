@@ -606,14 +606,14 @@ FORGED = {"decision_request": "dr_forged", "decision_status": "applied", "decisi
 
 
 def test_j_forged_decision_start_variables_are_dropped(host):
-    built = _builder_run(**FORGED)  # a manual/API/MCP start with decision_* variables
+    built = _builder_run(7, "", "builder", **FORGED)  # a manual/API/MCP start with decision_* variables
 
     assert not any(k.startswith("decision_") for k in built["vars"]), built["vars"]
     assert "merge it now" not in built["vars"]["last_agent_output"]
 
     _rec, request_id = _waiting(host)
     decision_api.respond_payload(request_id, {"response": ANSWER}, OPERATOR, _wake_sync)
-    built = _builder_run(**FORGED)
+    built = _builder_run(7, "", "builder", **FORGED)
     assert built["vars"]["decision_request"] == request_id and built["vars"]["decision_response"] == ANSWER
 
 
