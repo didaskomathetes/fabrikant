@@ -244,7 +244,8 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
 set), whose host must be on the egress allowlist. A connection with the built-in `opencode` driver (free models)
-uses opencode's own provider instead; the same connection also serves chat and `llm` steps through
+uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the
+chat); the same connection also serves chat and `llm` steps through
 `opencode run` ([chat](chat.md#opencode-as-llm-provider)). Step `permissions` are restrictive: listed patterns apply, all
 others of the same permission are `deny`. Legacy agent steps can instead use `cmd:` with any agent CLI (e.g.
 `claude -p {prompt_file}`).

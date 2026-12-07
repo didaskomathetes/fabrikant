@@ -54,15 +54,25 @@ built-in connection keeps working as the model of a sandboxed `opencode` agent s
 
 Each call is `opencode run --standalone --format json --model <provider/model> --agent fabrikant-chat`, the user
 prompt on stdin. The config comes in `OPENCODE_CONFIG_CONTENT`: an own agent whose system prompt (read from a
-temporary file via `{file:…}`) replaces opencode's coding prompt, and permission rules that deny every action on
-every resource. opencode has no switch that removes its tools; a tool call is denied, not executed, and ends the
-call as failed. Project config and `AGENTS.md` discovery, the Claude Code import, the model catalog download and
-updates are switched off. On the host every call runs in a fresh empty temporary directory with an empty
-`OPENCODE_CONFIG_DIR`, so neither a project nor your global opencode config (global `AGENTS.md`, plugins, MCP
-servers, custom providers) is loaded. What remains: opencode stores the session (prompt and answer) in its data
-directory (`~/.local/share/opencode`) and uses the login stored there for non-free providers. Errors come from
-opencode's `error` event (rate limits → `transient`); a missing `opencode` binary is `environment`; an answer
-without text is an error.
+temporary file via `{file:…}`; an empty system prompt becomes a one-line default) replaces opencode's coding
+prompt, and permission rules that deny every action on every resource. opencode has no "no tools" flag, but with
+that rule last it offers the model no tools at all, and Code Mode and subagents are off with them. Should a model
+still emit a tool call, opencode blocks it before execution and returns the denial to the model as the tool's
+output; the run goes on and ends with exit 0. opencode still adds its own system parts: today's date, an `<env>`
+block (working directory, workspace root, platform, opencode's temp directory), a short block naming the model
+and a one-line worktree hint. Project config and `AGENTS.md` discovery, the Claude Code import, the model catalog
+download, updates, sharing and the session title (a second model request) are switched off. On the host every
+call runs in a fresh empty temporary directory with an empty `OPENCODE_CONFIG_DIR`, so neither a project nor your
+global opencode config (global `AGENTS.md`, plugins, MCP servers, custom providers) is loaded. What remains:
+opencode stores the session (prompt and answer) in its database in its data directory (`~/.local/share/opencode`)
+and uses the login stored there for non-free providers. Errors come from opencode's `error` event (rate limits →
+`transient`; the free-usage limit, `Free usage limit reached`, lasts hours → `environment`); a missing `opencode`
+binary is `environment`; an answer without text is an error.
+
+The built-in connection is listed in the model dropdown and can be selected, but it never becomes the active
+chat/`llm` provider on its own: not as the only LLM connection, and not through its default flag (which picks the
+connection of agent steps). It is active only when chosen in the dropdown (`POST /api/llm`, kept in
+`state/active_llm`) or pinned by an `llm` step's `provider:`.
 
 With the sandbox on, the call runs in the agent container like the other CLIs. The image in
 `deploy/agent-sandbox/` contains opencode; the built-in provider reaches `opencode.ai`, which is not on the default
