@@ -47,7 +47,7 @@ from . import (
 )
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
+from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, shutdown_launcher, start_priority_run
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
@@ -1701,7 +1701,37 @@ def serve(port: int | None = None, host: str | None = None):
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
     finally:
-        # Step processes run in their own process group (procs): without that they would keep running
-        # orphaned after Ctrl+C/terminal end.
-        if n := procs.kill_all():
-            print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+        _shutdown()
+
+
+def _shutdown() -> None:
+    """Server end: drain the system lane, then kill every step process group — the kill always runs.
+
+    Order: drain first, kill second. The running system-lane runs (token refresh, merge checks) are short and
+    should end with their real result; killing first would turn each of them into a failed run, and the drain
+    would then only wait for the failures to be written. Queued system-lane runs are dropped, not started.
+
+    The kill is guaranteed: a second SIGTERM/SIGHUP/Ctrl+C during the drain raises inside it (an impatient
+    operator cuts the wait short), and the inner ``finally`` still kills the step process groups, which run
+    in their own process groups (procs) and would otherwise keep running orphaned on the host. Further exit
+    signals are ignored while the kill runs, so it is not interrupted halfway (the handlers are restored after it)."""
+    try:
+        shutdown_launcher()
+    finally:
+        previous = _ignore_exit_signals()
+        try:
+            if n := procs.kill_all():
+                print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+        finally:
+            for sig, handler in previous.items():
+                if handler is not None:  # None: installed outside Python, cannot be restored
+                    signal.signal(sig, handler)
+
+
+def _ignore_exit_signals() -> dict:
+    """Ignore SIGTERM/SIGHUP/SIGINT for the final kill; returns the previous handlers to restore afterwards."""
+    previous = {}
+    for sig in (*EXIT_SIGNALS, signal.SIGINT):
+        with contextlib.suppress(ValueError):  # not the main thread: nothing to shield
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+    return previous

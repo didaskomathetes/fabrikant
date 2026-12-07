@@ -320,6 +320,35 @@ def _validate_worktree(lname: str, ldef: dict, steps: list) -> list[str]:
     return []
 
 
+# Step types a `lane: system` loop may use: short, no agent, no worktree, no sandbox. Descriptive (specs are
+# operator-authored): what keeps the lane light is its cap (FABRIKANT_SYSTEM_WORKERS) and the shell timeout default.
+SYSTEM_LANE_STEP_TYPES = frozenset({"shell", "http", "pr_merge", "issue", "notify", "state", "alert_route"})
+LANES = ("default", "system")
+
+
+def _validate_lane(lname: str, ldef: dict, steps: list) -> list[str]:
+    """``lane: system`` only for light, worktree-less loops (they use the bounded system lane, not the worker pool)."""
+    lane = ldef.get("lane", "default")
+    if lane not in LANES:
+        return [_t("specs.loop_lane_invalid", lname=lname, lane=lane, lanes=", ".join(LANES))]
+    if lane != "system":
+        return []
+    errs = []
+    if ldef.get("worktree", True) is not False:
+        errs.append(_t("specs.loop_lane_system_needs_no_worktree", lname=lname))
+    heavy = sorted(
+        {str(st.get("type")) for st in steps if isinstance(st, dict) and st.get("type") not in SYSTEM_LANE_STEP_TYPES}
+        | {
+            "shell (sandboxed)"
+            for st in steps
+            if isinstance(st, dict) and st.get("type") == "shell" and st.get("sandboxed")
+        }
+    )
+    if heavy:
+        errs.append(_t("specs.loop_lane_system_heavy_steps", lname=lname, steps=", ".join(heavy)))
+    return errs
+
+
 def _validate_failure_kind(st: dict, where: str) -> list[str]:
     """`failure_kind` (ADR 0035): only shell steps read it (class for exit codes ≠ 0); value from SPEC_FAILURE_KINDS."""
     if st.get("type") != "shell":
@@ -715,6 +744,7 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                     continue
                 errs.extend(_validate_trigger(lname, i, trig, spec))
             errs += _validate_worktree(lname, ldef, steps)
+            errs += _validate_lane(lname, ldef, steps)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
             group = ldef.get("exclusive_group")

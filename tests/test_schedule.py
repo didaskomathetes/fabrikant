@@ -256,13 +256,16 @@ def test_queued_trigger_snapshot_ordering(monkeypatch):
     assert snap[0] == {"project": "p", "loop": "a", "trigger": "cron", "enqueued_at": 100.0}
 
 
+_IDLE_LANE = {"system_workers": 2, "system_busy": 0, "system_queue": 0}  # system lane at its default cap
+
+
 def test_pool_status_without_pool(monkeypatch):
     from fabrikant import engine
 
     monkeypatch.setattr(engine, "_run_pool", None)
     monkeypatch.setenv("FABRIKANT_WORKERS", "7")
     # Konfigurierte Größe, nicht 0 (Pool entsteht erst mit dem 1. Trigger-Run)
-    assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0}
+    assert engine.pool_status() == {"workers": 7, "busy": 0, "queue": 0, "beside": 0, **_IDLE_LANE}
 
 
 def test_slot_snapshot(monkeypatch):
