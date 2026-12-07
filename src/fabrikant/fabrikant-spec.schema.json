@@ -377,6 +377,7 @@
         "fetch": { "x-types": ["git"], "type": "boolean", "description": "git: fetch before checkout." },
         "push": { "x-types": ["git"], "type": "boolean", "description": "git: push the branch after commit." },
         "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
+        "detach": { "x-types": ["git"], "type": "boolean", "description": "git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit`, `push` or `track: false`." },
         "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
         "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
         "title": { "x-types": ["pr", "issue"], "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },

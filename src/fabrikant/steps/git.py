@@ -67,15 +67,21 @@ def _git(ctx: dict, base: Path, *args: str) -> str:
     return p.stdout.strip()
 
 
-def _ref_exists(base: Path, ref: str) -> bool:
-    """Whether ``ref`` exists, by exit code: 1 = missing, anything else but 0 is a git failure (issue #156).
+def _resolve_ref(base: Path, ref: str) -> str | None:
+    """The commit SHA ``ref`` names, or None if it is missing: exit 1 = missing, anything else but 0 is a git
+    failure (issue #156).
 
     A corrupt ref also exits 1, with a warning: that is a failure too, or a new branch would silently replace it."""
-    args = ("rev-parse", "--verify", "--quiet", ref)
+    args = ("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     p = _run_git(base, args, env={**os.environ, "LC_ALL": "C"})  # the warning is matched by its text
     if p.returncode not in (0, 1) or (p.returncode == 1 and any(w in p.stderr for w in _CORRUPT_REF_WARNINGS)):
         raise _git_error(args, p)
-    return p.returncode == 0
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def _ref_exists(base: Path, ref: str) -> bool:
+    """Whether ``ref`` exists (see :func:`_resolve_ref`)."""
+    return _resolve_ref(base, ref) is not None
 
 
 def _nothing_staged(base: Path) -> bool:
@@ -95,20 +101,28 @@ def _fetched_base(ctx: dict, base: Path, name: str) -> str:
     name = validate_branch_name(_substitute(name, ctx))
     with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
         _git_fetch(base, name)
-    return f"origin/{name}"
+    return _origin_tracking_ref(name)
 
 
-def _tracked_on_origin(base: Path, branch: str) -> bool:
-    """Whether `origin/<branch>` exists after syncing it with the remote (issue #323).
+def _origin_tracking_ref(branch: str) -> str:
+    """Fully qualified: a short `origin/<branch>` would resolve a same-named tag first (gitrevisions)."""
+    return f"refs/remotes/origin/{branch}"
+
+
+def _origin_head(base: Path, branch: str) -> str | None:
+    """The commit of `<branch>` on origin after syncing its tracking ref with the remote (issue #323); None if
+    origin does not have it.
 
     A fresh worktree only fetched the base: without the sync a re-trigger would start the work branch
     at the base again and its push would be rejected as non-fast-forward. Without an `origin` remote
-    (local project) the local tracking ref is all there is."""
-    tracked_locally = _ref_exists(base, f"origin/{branch}")  # first: a corrupt ref fails here (issue #156)
+    (local project) the local tracking ref is all there is. The SHA is read under the lock that fetched it:
+    another run in the shared repo may move the tracking ref as soon as the lock is released."""
+    ref = _origin_tracking_ref(branch)
+    tracked_locally = _resolve_ref(base, ref)  # first: a corrupt ref fails here (issue #156)
     if not origin_url(base):
         return tracked_locally
     with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
-        return sync_tracking_ref(base, branch)
+        return _resolve_ref(base, ref) if sync_tracking_ref(base, branch) else None
 
 
 def _step_git(ctx: dict, step: dict) -> dict:
@@ -129,15 +143,27 @@ def _step_git(ctx: dict, step: dict) -> dict:
         # → local branch (exists) → NEW branch: origin/<base> if given (issue #144), else HEAD.
         start_point = "HEAD"
         if _ref_exists(base, f"refs/heads/{branch}"):
-            start_point = branch
-        if step.get("track", True) and _tracked_on_origin(base, branch):
-            start_point = f"origin/{branch}"
-        options: list[str] = []
-        if start_point == "HEAD" and step.get("base"):
-            start_point = _fetched_base(ctx, base, str(step["base"]))
-            options = ["--no-track"]  # the base must not become the upstream of the work branch
-        _git(ctx, base, "checkout", *options, "-B", branch, start_point)
-        summary_parts.append(f"branch {branch}")
+            start_point = f"refs/heads/{branch}"
+        origin_sha = _origin_head(base, branch) if step.get("track", True) else None
+        if origin_sha:
+            start_point = _origin_tracking_ref(branch)
+        if step.get("detach"):
+            # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
+            # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
+            # an approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
+            # Origin only: a local branch may carry another run's unpushed commits. The SHA, not the ref: it was
+            # read under the fetch's lock, the ref may have moved since.
+            if not origin_sha:
+                raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
+            _git(ctx, base, "checkout", "--detach", origin_sha)
+            summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
+        else:
+            options: list[str] = []
+            if start_point == "HEAD" and step.get("base"):
+                start_point = _fetched_base(ctx, base, str(step["base"]))
+                options = ["--no-track"]  # the base must not become the upstream of the work branch
+            _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+            summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:
         for target in commit.get("add", [STAGE_ALL]):
