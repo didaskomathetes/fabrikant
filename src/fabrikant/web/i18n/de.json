@@ -200,6 +200,8 @@
   "llm.switchFailed": "LLM-Provider wechseln fehlgeschlagen: {error}",
   "llm.none": "kein Provider konfiguriert",
   "llm.offline": "(offline)",
+  "llm.setup": "⚙ einrichten",
+  "llm.setupTitle": "LLM-Provider in den Einstellungen (Zahnrad) anlegen; der Chat nutzt keine Agent-Verbindungen",
   "header.settings": "Einstellungen",
   "settings.title": "Einstellungen · Verbindungen",
   "settings.loadFailed": "Verbindungen nicht geladen: {error}",

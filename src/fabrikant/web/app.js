@@ -150,6 +150,7 @@ let oidcRedirected = false;
 
 function showLogin() {
   applySession({ mode: auth.mode, user: null, role: null, csrf: "" });
+  clearLlm(); // signed out: the previous user's model list must not stay visible
   // OIDC: no form, straight to the IdP (ADR 0046); on failure the callback shows an error page.
   if (auth.mode === "oidc" && !oidcRedirected) {
     oidcRedirected = true;
@@ -165,6 +166,7 @@ async function initSession() {
   }
   if (sessionReady()) {
     refresh();
+    refreshLlm(); // here, not only at page load: after a login the chat's model list is readable only now
     applyRoute(); // also after a login: a deep link opened before it is loaded now
   } else {
     showLogin();
@@ -3346,7 +3348,8 @@ function closeRun() {
 // ---- Settings: connections (ADR 0052) ----
 let connData = { connections: [], drivers: { agent: [], llm: [] } };
 
-const canEditConnections = () => auth.mode !== "local" || auth.role === "admin";
+// Connection writes are admin-only (auth.required_role); without auth (mode none) everybody is admin.
+const canEditConnections = () => auth.mode === "none" || auth.role === "admin";
 
 async function openSettings() {
   $("#settingsbackdrop").classList.remove("hidden");
@@ -3619,11 +3622,30 @@ function llmPlaceholder(key, text) {
   return `<option value="" data-i18n="${key}">${esc(text)}</option>`;
 }
 
+// Sequence number of the latest refreshLlm()/clearLlm(): calls overlap (chat open, setLlm, login), and a
+// slower, older response must not overwrite a newer one.
+let llmSeq = 0;
+
+/** Empty, disabled dropdown without hint (signed out); also drops any refresh still in flight. */
+function clearLlm() {
+  llmSeq++;
+  const sel = $("#llmselect");
+  if (!sel) return;
+  sel.innerHTML = "";
+  sel.disabled = true;
+  $("#llmhint").hidden = true;
+}
+
+// Lists exactly what the chat can switch between (GET /api/llm: LLM providers, not agent connections).
+// Called whenever the session becomes usable, connections change and the chat opens.
 async function refreshLlm() {
   const sel = $("#llmselect");
   if (!sel) return;
+  const hint = $("#llmhint");
+  const seq = ++llmSeq;
   try {
     const data = await api("/api/llm");
+    if (seq !== llmSeq) return; // a newer call is (or was) in flight: its answer counts
     const providers = data.providers || [];
     const prev = sel.value || data.active;
     sel.innerHTML = providers.map((p) =>
@@ -3631,9 +3653,13 @@ async function refreshLlm() {
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
     if (!sel.value && prev) sel.value = prev;
     sel.disabled = !providers.length;
+    // Nothing selectable: point to Settings — only for whoever can add a connection there.
+    hint.hidden = providers.length > 0 || !canEditConnections();
   } catch (e) {
+    if (seq !== llmSeq) return;
     sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
+    hint.hidden = true;
   }
 }
 
@@ -3871,7 +3897,12 @@ function setChat(open) {
   $("#chatpanel").classList.toggle("hidden", !open);
   document.body.classList.toggle("chat-open", open);
 }
-$("#chattoggle").addEventListener("click", () => setChat($("#chatpanel").classList.contains("hidden")));
+$("#chattoggle").addEventListener("click", () => {
+  const open = $("#chatpanel").classList.contains("hidden");
+  setChat(open);
+  if (open && sessionReady()) refreshLlm(); // picks up connections changed elsewhere
+});
+$("#llmhint").addEventListener("click", openSettings);
 $("#chatclose").addEventListener("click", () => setChat(false));
 $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").classList.contains("hidden")));
 $("#schedclose").addEventListener("click", () => setSchedule(false));
@@ -3915,5 +3946,5 @@ const i18nReady = i18nLoad().then(() => {
   chatAdd("fabrikant", t("chat.greeting"));
 });
 // Start only after the catalogs: otherwise the first refresh() renders raw keys.
-i18nReady.then(initSession).then(() => sessionReady() ? refreshLlm() : 0);
+i18nReady.then(initSession);
 setInterval(() => i18n.ready && sessionReady() && refresh(), 5000);
