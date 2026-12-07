@@ -196,6 +196,9 @@ class HumanInput(Kind):
             raise RequestInvalid(t("human_input.approve_is_no_answer"))
         if len(answer) > ANSWER_MAX_CHARS:
             raise RequestInvalid(t("human_input.too_long", key="response", limit=ANSWER_MAX_CHARS))
+        # The answer reaches agents (and is quoted on the item): a secret-shaped one is refused, like a note.
+        if found := secret_shapes(answer):
+            raise RequestInvalid(t("human_input.answer_secret", what=", ".join(found)))
         return ParsedResponse(answer)
 
     def status_label(self, status: DecisionStatus) -> str:

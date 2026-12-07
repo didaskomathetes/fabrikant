@@ -55,6 +55,7 @@ from .chat import (
     decide_run_gate,
     requeue_approved_runs,
     start_decision_recovery,
+    wake_decided_runs,
     wake_waiting_run,
 )
 from .decisions import api as decision_api
@@ -63,7 +64,14 @@ from .decisions import service as decision_service
 from .decisions import step_run
 from .decisions.model import Actor, DecisionError
 from .decisions.runlink import waiting_on
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, shutdown_launcher, start_priority_run
+from .engine import (
+    pool_status,
+    queued_trigger_snapshot,
+    requeue_queued_runs,
+    set_decision_waker,
+    shutdown_launcher,
+    start_priority_run,
+)
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
@@ -953,6 +961,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
+        if res["state"] != pause.DISABLED:  # runs whose decided request found the loop disabled are woken now
+            wake_decided_runs(name, loop)
         self._json({"ok": True, **res})
 
     def _post_branch(self, name: str) -> None:
@@ -1870,6 +1880,7 @@ def serve(port: int | None = None, host: str | None = None):
         print(t("server.escalation_migrated", run_id=rid))
     for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
         print(t("server.gate_migrated", run_id=rid))
+    set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause
     start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))

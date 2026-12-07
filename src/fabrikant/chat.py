@@ -108,10 +108,13 @@ def _chat_set_state(parts: list[str], actor: str | None = None) -> str:
     if len(parts) < 2:
         return t("chat.state_format")
     loop = parts[2] if len(parts) > 2 else None
+    state = _VERB_STATE[parts[0].lower()]
     try:
-        pause.set_state(parts[1], loop, _VERB_STATE[parts[0].lower()], actor=f"chat:{actor}" if actor else "chat")
+        pause.set_state(parts[1], loop, state, actor=f"chat:{actor}" if actor else "chat")
     except ValueError as e:
         return f"✖ {e}"
+    if state != pause.DISABLED:
+        wake_decided_runs(parts[1], loop)
     scope = f"{parts[1]}/{loop}" if loop else parts[1]
     return f"✔ {scope}: {_VERB_STATE[parts[0].lower()]}"
 
@@ -129,6 +132,9 @@ def _approval_detail(ctx: dict | None) -> str:
 # repeated approve and on requeue after restart (ADR 0015).
 _resume_workers: set[str] = set()
 _resume_guard = threading.Lock()
+#: Runs whose decided request arrived while their own resume worker still held them (the worker's run paused at its
+#: next gate, and that gate was decided before the pause was written): woken once the worker lets go.
+_rewake: dict[str, DecisionRequest] = {}
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
@@ -143,6 +149,16 @@ def _revoke_approval(project: str, run_id: str) -> None:
     has meanwhile been decided (resumed/rejected), it stays unchanged."""
     with contextlib.suppress(PreconditionError):
         STORE.revoke_approval(project, run_id)
+
+
+def _release_resume_worker(run_id: str) -> None:
+    """The resume worker of ``run_id`` is done with it: allow a new one, and wake the run if its next gate was decided
+    while this worker still held it (:data:`_rewake`)."""
+    with _resume_guard:
+        _resume_workers.discard(run_id)
+        again = _rewake.pop(run_id, None)
+    if again is not None:
+        wake_waiting_run(again)
 
 
 def _start_resume_worker(project: str, run: dict) -> bool:
@@ -163,8 +179,7 @@ def _start_resume_worker(project: str, run: dict) -> bool:
         _resume_workers.add(run_id)
 
     def discard() -> None:
-        with _resume_guard:
-            _resume_workers.discard(run_id)
+        _release_resume_worker(run_id)
 
     def work(held: RunClaim) -> None:
         try:
@@ -309,6 +324,8 @@ def decide_run_gate(
         raise RequestConflict(t("chat.run_waits_on_request", run_id=run_id, link=request_link(pending.id)))
     response = "approve" if approve else "reject"
     req = decisions.respond(pending.id, response, text or None, actor=actor, wake=wake or wake_waiting_run)
+    if approve and step_run.ends_run(req):  # the approval found the gate no longer current (stale) or failed
+        return t("chat.gate_not_approved", run_id=run_id, id=req.id, status=req.status, result=req.result or "-"), False
     if approve:
         return t("chat.gate_approved", run_id=run_id, id=req.id, status=decisions.status_label(req)), True
     return t("chat.gate_rejected", run_id=run_id, id=req.id), False
@@ -332,7 +349,7 @@ def _resume_decided(project: str, run: dict, req: DecisionRequest) -> tuple[str,
     if step_run.ends_run(req):
         if not _end_gate(project, run, req):
             return t("chat.not_needs_approval", run_id=run["id"], status="-"), False
-        return t("chat.gate_rejected", run_id=run["id"], id=req.id), False
+        return t("chat.gate_ended", run_id=run["id"], id=req.id, status=req.status), False
     with _resume_guard:
         if run["id"] in _resume_workers:
             return t("chat.already_approved", run_id=run["id"], project=project), True
@@ -385,8 +402,39 @@ def wake_waiting_run(req: DecisionRequest) -> None:
         return
     if step_run.ends_run(req):
         _end_gate(req.project, run, req)
-    elif not _start_resume_worker(req.project, run):
+        return
+    with _resume_guard:
+        if req.run_id in _resume_workers:  # its worker is still returning from the pause: it wakes the run then
+            _rewake[req.run_id] = req
+            return
+    if not _start_resume_worker(req.project, run):
         print(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
+
+
+def runs_waiting_on_decided(project: str | None = None, loop: str | None = None) -> list[tuple[dict, DecisionRequest]]:
+    """``needs_approval`` runs (of ``project``/``loop``) whose decision request already has its final outcome: their
+    wake was dropped (the loop was disabled, the worker did not start, the process ended) — each with its request."""
+    found = []
+    for run in list_runs(project, limit=None):
+        if run.get("status") != "needs_approval" or (loop and run.get("loop") != loop):
+            continue
+        request_id = waiting_on(run)
+        decided = _decided_request(request_id) if request_id else None
+        if decided is not None:
+            found.append((run, decided))
+    return found
+
+
+def wake_decided_runs(project: str | None = None, loop: str | None = None) -> list[str]:
+    """Wake every run of ``project``/``loop`` that waits on a decided request (:func:`runs_waiting_on_decided`) —
+    after the loop or project is enabled or unpaused, or its pause expired. Returns the run ids woken."""
+    woken = []
+    for run, req in runs_waiting_on_decided(project, loop):
+        if pause.manual_block_reason(run["project"], run["loop"]):
+            continue  # still disabled (e.g. the project, when only the loop was enabled)
+        wake_waiting_run(req)
+        woken.append(run["id"])
+    return woken
 
 
 def _decided_request(request_id: str) -> DecisionRequest | None:

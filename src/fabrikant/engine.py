@@ -29,7 +29,7 @@ from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
-from .decisions.model import DecisionError, DecisionRequest, DecisionsUnsupported
+from .decisions.model import Actor, DecisionError, DecisionRequest, DecisionsUnsupported
 from .decisions.runlink import (
     DECISION_CTX,
     DECISION_VAR_PREFIX,
@@ -37,6 +37,7 @@ from .decisions.runlink import (
     HUMAN_ANSWER_CTX,
     HumanAnswer,
     run_vars,
+    waiting_on,
 )
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
@@ -51,7 +52,7 @@ from .gitops import (
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
 from .launcher import LauncherStatus, RunLauncher, create_launcher
-from .runmodel import FAILED_RUN_STATUSES, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     RunClaim,
     claim_run,
@@ -367,7 +368,12 @@ def _pause_for_approval(
     record["waiting_step"] = waiting_step
     record["approval"] = approval.to_dict()
     _persist_vars(record, rn.ctx)
-    _persist(rn.project, rn.run_id, record)
+    try:
+        _persist(rn.project, rn.run_id, record)
+    except Exception:
+        if approval.decision_request and not shown.decision_request:
+            _withdraw_orphan(rn, approval.decision_request)
+        raise
     rn.log.event("approval", step_name=waiting_step)
     rn.log.set_status("needs_approval")
     rn.emit(message)
@@ -375,6 +381,50 @@ def _pause_for_approval(
     if approval.decision_request and not shown.decision_request:
         rn.emit(f"  {approval.lines()[-1]}")
     return record
+
+
+def _withdraw_orphan(rn: _Run, request_id: str) -> None:
+    """The pause that would wait on the new gate request ``request_id`` was not written: no run will ever wait on it,
+    so the run withdraws it as its source (an approval of it would decide nothing). Best effort."""
+    try:
+        req = decisions.get(request_id)
+        decisions.withdraw(req.id, actor=Actor.agent(req.source), reason=_t("engine.gate_request_orphaned"))
+    except DecisionError as e:
+        rn.emit(_t("engine.gate_request_orphan_failed", id=request_id, error=e))
+
+
+#: The waker of this process (:func:`set_decision_waker`): the server's resumes in a worker, the CLI's in-process.
+_decision_waker: decisions.Waker | None = None
+
+
+def set_decision_waker(wake: decisions.Waker | None) -> None:
+    """Register how this process wakes a run whose decision request is decided (the server:
+    ``chat.wake_waiting_run``; the CLI: its synchronous waker). Used by :func:`_wake_if_decided`."""
+    global _decision_waker
+    _decision_waker = wake
+
+
+def _wake_if_decided(rn: _Run, paused: dict) -> None:
+    """After a pause is written (and the workdir lease released): the request the run now waits on may have been
+    decided before the pause was on disk — its response then found no waiting run and woke nothing. Re-read it and,
+    if it has its final outcome, wake the run with the registered waker. Resuming and ending are compare-and-set, so
+    a run woken by the response as well is still woken once. An ``approved`` request is still being applied: whoever
+    settles it wakes the run."""
+    request_id = waiting_on(paused)
+    if not request_id or _decision_waker is None:
+        return
+    try:
+        req = decisions.get(request_id)
+    except DecisionError as e:
+        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
+        return
+    if req.is_open or req.status is DecisionStatus.APPROVED:
+        return
+    rn.emit(_t("engine.decided_while_pausing", id=req.id, status=req.status))
+    try:
+        _decision_waker(req)
+    except Exception as e:  # noqa: BLE001 — the run stays needs_approval; "Resume" or a restart wakes it
+        rn.emit(_t("engine.wake_failed", id=req.id, error=e))
 
 
 def _gate_request(
@@ -860,8 +910,9 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
     try:
         req = decisions.get(request_id)
     except DecisionError as e:
+        # Fail closed: an unreadable decision never opens the gate; the run waits again (and is woken again).
         rn.emit(_t("engine.decision_unreadable", id=request_id, error=e))
-        return _Grant.GO
+        return _Grant.WAIT
     if req.is_open:
         return _Grant.WAIT
     rn.ctx[DECISION_CTX] = req
@@ -1195,6 +1246,7 @@ def _run_loop(
             paused = _run_steps(rn, loop, start_i, bool(resume_id))
         if paused is not None:
             _finish_workdir(rn, paused=True)
+            _wake_if_decided(rn, paused)
             return paused
     except Exception as e:
         record["status"] = "error"

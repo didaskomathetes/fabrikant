@@ -263,10 +263,16 @@ class StepRun(Kind):
         return s
 
     def stale_reason(self, req: DecisionRequest) -> str:
-        """Stale once the run no longer waits on the request (it ended, was deleted or waits on another one)."""
+        """Stale once the run no longer waits on the request (it ended, was deleted or waits on another one). Not
+        while the run is ``running`` (it waits on nothing then): it made the request and is writing its pause — a
+        response in that window is kept, and the engine wakes the run once the pause is written. A running run never
+        passes a gate whose request is pending, and one whose pause was not written withdraws the request."""
+        from ..runmodel import RunStatus
         from ..runs import get_run
 
         run = get_run(req.run_id, req.project) if req.run_id and req.project else None
+        if run is not None and run.get("status") == RunStatus.RUNNING.value:
+            return ""
         if run is None or waiting_on(run) != req.id:
             status = (run or {}).get("status", "-")
             return t("step_run.stale_not_waiting", run_id=req.run_id or "-", status=status)

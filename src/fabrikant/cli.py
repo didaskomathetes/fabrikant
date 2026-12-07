@@ -32,13 +32,14 @@ from .chat import (
     _revoke_approval,
     decide_run_gate,
     pending_request,
+    runs_waiting_on_decided,
 )
 from .decisions import api as decision_api
 from .decisions import service as decision_service
 from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import request_link, waiting_on
-from .engine import end_rejected_gate, reject_run, run_loop
+from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -539,9 +540,14 @@ def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> st
     if run["status"] != "needs_approval":
         return t("chat.not_needs_approval", run_id=run["id"], status=run["status"])
     if request_id := waiting_on(run):
-        decided = decision_service.get(request_id)
+        try:
+            decided = decision_service.get(request_id)
+        except DecisionError as e:
+            return t("cli.error", error=e)
         if approve and not decided.is_open and decided.status is not DecisionStatus.APPROVED:
             _wake_sync(decided)  # decided, but its wake was lost: wake it into the decision
+            if step_run.ends_run(decided):  # rejected, stale, withdrawn or failed: the run ended, it did not resume
+                return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status)
             return t("chat.request_decided_resuming", run_id=run["id"], id=request_id)
         return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id))
     detail = _approval_detail(run.get("approval") or {})
@@ -692,6 +698,9 @@ def cmd_state(args):
         sys.exit(1)
     scope = f"{args.project}/{args.loop}" if args.loop else args.project
     print(f"✔ {scope}: {state}" + (t("cli.state_until", until=args.until) if args.until else ""))
+    if state != pause.DISABLED:  # a running server wakes these when its API changes the state; say how from here
+        for run, req in runs_waiting_on_decided(args.project, args.loop):
+            print(t("cli.run_waits_on_decided", run_id=run["id"], id=req.id))
 
 
 def _read_password(args) -> str:
@@ -1062,6 +1071,7 @@ def main(argv=None):
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
     config.warn_deprecated_run_store()
+    set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 
 

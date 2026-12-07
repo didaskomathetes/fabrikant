@@ -752,8 +752,12 @@ function requestDecisionHtml(d) {
         <button class="run" data-act="dr-approve"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
         <button class="ghost" data-act="dr-reject">${esc(t("history.reject"))}</button>
       </div></div>` : "";
+  // Decided, but its run still waits (the wake was dropped: loop disabled, worker not started): wake it.
+  const resume = d.run_waits && canDecideApprovals() ? `<div class="propactions drresume">
+      <span class="inboxdim">${esc(t("run.decidedStillWaiting"))}</span>
+      <button class="run" data-act="run-resume" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(t("run.resume"))}</button></div>` : "";
   return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
-    <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>
+    <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>${resume}
     ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
     <div class="runapproval">${meta.join("")}</div>
     ${decision}${review}
@@ -769,7 +773,7 @@ function stepRunReviewHtml(rv, d) {
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
   const values = rv.values ? Object.entries(rv.values).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
-  const step = `${rv.step || ""}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
+  const step = `${esc(rv.step || "")}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
   return `<div class="runapproval srgate">
       <div class="appr-title">${esc(t("inbox.gateTitle", { loop: rv.loop || "", step: rv.step || "" }))}</div>
       ${row(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
@@ -990,7 +994,28 @@ function onInboxClick(e) {
     case "dr-choice": answerRequest(el.dataset.choice); break;
     case "pd-file": e.preventDefault(); toggleFullFile(el.dataset.path); break;
     case "inbox-run": openRun(el.dataset.run, el.dataset.project || undefined); break;
+    case "run-resume": resumeDecidedRun(el.dataset.project, el.dataset.run); break;
   }
+}
+
+// A run whose request is decided but whose wake was dropped: POST /api/approve wakes it into the decision (operators
+// only; the request's response stays the decision — no new approval is recorded).
+async function resumeDecidedRun(project, runId) {
+  try {
+    const r = await postJson("/api/approve", { project, run_id: runId });
+    inbox.actionError = "";
+    if (r.reply) alert(r.reply);
+  } catch (e) {
+    inbox.actionError = e.detail || e.message;
+    alert(inbox.actionError);
+  }
+  if (inbox.detail?.id) inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(inbox.detail.id)}`).catch(() => inbox.detail);
+  if (runPanelRec?.id === runId) {
+    const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`).catch(() => null);
+    if (rec) setRunRecord(rec);
+  }
+  if (location.hash.startsWith("#/requests")) renderInboxDetail();
+  refresh();
 }
 
 function onInboxChange(e) {
@@ -3338,8 +3363,11 @@ function openRunPanel(title, status) {
 // A waiting run links to where it is decided (decideHash); the panel itself has no approve or reject.
 function renderRunActions(status) {
   const rec = runPanelRec;
-  $("#runactions").innerHTML = status === "needs_approval" && rec
-    ? `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>` : "";
+  const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
+  $("#runactions").innerHTML = status !== "needs_approval" || !rec ? ""
+    : decided && canDecideApprovals()
+      ? `<button class="run" data-act="run-resume" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
+      : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
 }
 
 function openRun(id, project) {
@@ -3885,6 +3913,10 @@ $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
+$("#runactions").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act=run-resume]");
+  if (el) resumeDecidedRun(el.dataset.project, el.dataset.run);
+});
 $("#inbox").addEventListener("change", onInboxChange);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.

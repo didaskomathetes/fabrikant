@@ -18,6 +18,7 @@ from test_ui_browser import _open_history, _select_project, fabrikant_home, fabr
 
 from fabrikant import config
 from fabrikant.decisions import service
+from fabrikant.decisions.model import Actor
 from fabrikant.engine import run_loop
 from fabrikant.runmodel import DecisionStatus
 from fabrikant.runs import get_run
@@ -159,3 +160,60 @@ def test_no_surface_offers_a_one_click_approve_or_reject(page, fabrikant_url, ga
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
     assert page.locator("button:has-text('ablehnen'), button:has-text('reject')").count() == 0
     _select_project(page)
+
+
+def test_a_step_name_with_markup_is_shown_as_text(page, fabrikant_url, fabrikant_home):
+    """The step name comes from the spec (or a proposal an agent wrote): the gate page escapes it."""
+    spec = config.PROJECTS_DIR / f"{PROJECT}.fabrikant.yaml"
+    name = "<img src=x onerror=window.__pwned=1>"
+    spec.write_text(
+        spec.read_text()
+        + f"""  marked:
+    worktree: false
+    triggers:
+      - {{type: manual}}
+    steps:
+      - type: shell
+        name: "{name}"
+        cmd: "echo applied"
+        approval: true
+"""
+    )
+    rec = run_loop(PROJECT, "marked")
+    assert rec["status"] == "needs_approval", rec
+    _goto(page, fabrikant_url, rec["approval"]["decision_request"])
+
+    assert page.evaluate("window.__pwned") is None
+    assert page.locator("#inbox .srgate img").count() == 0
+    assert name in page.inner_text("#inbox .srgate")
+
+
+def test_resume_wakes_a_run_whose_approved_request_was_not_woken(page, fabrikant_url, gated):
+    """Approved while its wake was dropped (the loop was disabled, the worker did not start): the request page and
+    the run view offer Resume, which wakes the run into the decision."""
+    rec, request_id = gated
+    service.respond(request_id, "approve", None, actor=Actor.human("ann", "operator"))  # no waker: the wake is lost
+    assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
+
+    page.goto(fabrikant_url)
+    page.wait_for_selector("#projects .project")
+    page.evaluate(f"openRun('{rec['id']}', '{PROJECT}')")
+    page.wait_for_selector("#runactions button[data-act=run-resume]")
+    assert page.inner_text("#runactions button") == page.evaluate("t('run.resume')")
+    page.click("#runclose") if page.locator("#runclose").count() else page.keyboard.press("Escape")
+    page.wait_for_selector("#runpanel", state="hidden")
+
+    _goto(page, fabrikant_url, request_id)
+    page.on("dialog", lambda d: d.accept())
+    page.click("#inbox .drresume button[data-act=run-resume]")
+
+    _wait_for_run(rec["id"], "pass")
+    page.wait_for_function("!document.querySelector('#inbox .drresume')")
+
+
+def test_no_resume_while_the_request_is_pending_and_the_note_label_warns(page, fabrikant_url, gated):
+    _rec, request_id = gated
+    _goto(page, fabrikant_url, request_id)
+    assert page.locator("#inbox .drresume").count() == 0
+    assert page.inner_text("#inbox label[for=dr-note]") == page.evaluate("t('inbox.noteLabel')")
+    assert "next attempt" in page.evaluate("i18n.catalogs.en['inbox.noteLabel']")
