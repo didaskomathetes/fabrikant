@@ -352,6 +352,8 @@
   "inbox.status.stale": "veraltet",
   "inbox.status.withdrawn": "zurückgezogen",
   "inbox.status.all": "alle",
+  "inbox.status.human_input.applied": "beantwortet",
+  "inbox.status.human_input.rejected": "aufgegeben",
   "inbox.kind.git_push": "geschützter Push",
   "inbox.col.status": "Status",
   "inbox.col.decidedBy": "entschieden von",

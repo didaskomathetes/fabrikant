@@ -1,8 +1,9 @@
 # ruff: noqa: F811  (fixtures imported from test_ui_browser)
 """Browser tests: answering a ``human_input`` request in the approvals inbox (ADR 0078, "Stage 2: ``human_input``").
 
-The question, why it is asked, the options and the links; choices as buttons, a free-text answer, a note, give up
-(with a note); the decided request shows the answer; the history filter finds it; agent-made text stays text.
+The question, why it is asked, the options and the links; choices as buttons, a free-text answer (the text "Reject"
+too), a note, give up (an explicit action, with a note); the decided request shows the answer and the kind's status
+label ("answered", "given up"); the history filter finds it; agent-made text stays text.
 Requests are stored directly (validated by the kind); the stale check, which asks the code host, is stubbed.
 """
 
@@ -79,6 +80,9 @@ def test_a_choice_button_answers(page, fabrikant_url, question):
     assert (done.status, done.response, done.note) == (S.APPLIED, "staging", "staging has the fixture data")
     assert page.inner_text("#inbox .drdecision .dranswer") == "staging"
     assert page.locator("#inbox [data-act=dr-choice], #inbox #dr-answer").count() == 0
+    answered = page.evaluate("t('inbox.status.human_input.applied')")
+    assert answered != page.evaluate("t('inbox.status.applied')")  # the kind's own label
+    assert answered in page.inner_text("#inbox .drdecision")
 
 
 def test_a_free_text_answer_needs_text(page, fabrikant_url, question):
@@ -95,6 +99,16 @@ def test_a_free_text_answer_needs_text(page, fabrikant_url, question):
     assert "answered with a text" in page.inner_text("#inbox .drdecision")
 
 
+def test_the_text_reject_is_an_answer_not_a_give_up(page, fabrikant_url, question):
+    _goto(page, fabrikant_url, question)
+    page.fill("#dr-answer", "Reject")
+    page.once("dialog", lambda d: d.accept())
+    page.click("#inbox [data-act=dr-answer]")
+    page.wait_for_selector("#inbox .drdecision .dranswer")
+    done = store.decision_store().require(question.id)
+    assert (done.status, done.response) == (S.APPLIED, "Reject")
+
+
 def test_give_up_needs_a_note(page, fabrikant_url, question):
     _goto(page, fabrikant_url, question)
     page.click("#inbox [data-act=dr-reject]")
@@ -106,17 +120,21 @@ def test_give_up_needs_a_note(page, fabrikant_url, question):
     page.wait_for_selector("#inbox .drdecision")
     done = store.decision_store().require(question.id)
     assert done.status is S.REJECTED and done.note == "not worth it, close the PR"
+    assert done.response == human_input.GIVE_UP  # sent as the give-up action, not as an answer text
     assert page.locator("#inbox .drdecision .dranswer").count() == 0
+    assert page.evaluate("t('inbox.status.human_input.rejected')") in page.inner_text("#inbox .drdecision")
 
 
 def test_the_history_filter_finds_answered_questions(page, fabrikant_url, question):
-    store.decision_store().transition(question.id, S.APPROVED, decided_by="ann", response="staging")
-    store.decision_store().transition(question.id, S.APPLIED, result="answered with a choice")
+    store.decision_store().transition(  # an internal kind: pending → applied in one step
+        question.id, S.APPLIED, decided_by="ann", response="staging", result="answered with a choice"
+    )
     page.goto(f"{fabrikant_url}/#/requests?status=applied&kind=human_input")
     page.wait_for_selector("#inbox .inboxpast .inboxrow")
     row = page.locator("#inbox .inboxpast .inboxrow")
     assert row.count() == 1 and row.get_attribute("data-id") == question.id
     assert page.evaluate("t('inbox.kind.human_input')") in row.inner_text() and "ann" in row.inner_text()
+    assert page.evaluate("t('inbox.status.human_input.applied')") in row.inner_text()
     assert page.locator("#inbox-kind option[value=human_input]").count() == 1
 
 

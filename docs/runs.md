@@ -36,7 +36,9 @@ proposals use the endpoints above, decision requests `POST /api/decision-request
 ### Decision requests (ADR proposal 0078)
 
 A decision request is the one record of something a human decides: kind, subject (the thing itself, immutable),
-status (`pending` → `approved` | `rejected` → `applied` | `failed`, plus `stale` and `withdrawn`), who asked and who
+status (`pending` → `approved` → `applied` | `failed` for an external effect such as `git_push`, `pending` →
+`applied` | `failed` in one transaction for an internal one such as `human_input`, `pending` → `rejected`, plus `stale`
+and `withdrawn`; a kind may name a status for people, e.g. `human_input` shows "answered" and "given up"), who asked and who
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
 them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)) and
 `human_input` ([escalations](#escalations-human_input-requests)).
@@ -76,7 +78,8 @@ them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-g
 - **API:** `GET /api/decision-requests` (`status`, `kind`, `project`, `run_id`, `order`, `limit`, `cursor`),
   `POST /api/decision-requests` `{kind, subject, project?, context?}`, `GET …/<id>` (with the rendered review),
   `GET …/<id>/file?path=`, `POST …/<id>/respond` `{response: approve|reject, note}` (`human_input`: `{response:
-  <choice or text>|reject, note}`), `POST …/<id>/withdraw`. CLI `fabrikant requests list|show|approve|reject|answer`;
+  <choice or text>, note}`, or `{action: give_up, note}` to give up), `POST …/<id>/withdraw`. List items and the
+  detail carry `status_label`, the kind's name of the status. CLI `fabrikant requests list|show|approve|reject|answer`;
   MCP tools in [mcp.md](mcp.md).
 
 ### Escalations: `human_input` requests
@@ -93,8 +96,11 @@ the state; the `needs human` label and a comment on the item are its notificatio
   on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts).
 - **Answering:** on the request's page — a choice (button) or a free-text answer, plus an optional note — or
   `fabrikant requests answer <id> --response TEXT [--note …]`. Only a human operator answers; agents, MCP sessions
-  and `FABRIKANT_TOKEN` never do. A PR or issue comment is never an answer. `reject` with a note gives up: the label
-  stays and no loop picks the item up; fabrikant closes nothing.
+  and `FABRIKANT_TOKEN` never do. A PR or issue comment is never an answer. Every text is an answer (`reject` too);
+  the choices cannot be `approve`, `reject` or `give up`. Giving up is an explicit action with a note (the give-up
+  button, `{"action": "give_up"}`, `fabrikant requests reject <id> --note`): the request is "given up", the label
+  stays and no loop picks the item up; fabrikant closes nothing. An answer is `applied` ("answered") in the
+  transaction that stores it.
 - **The answer reaches the work as trusted input:** the escalation run resumes with `decision_response` and
   `decision_note`, removes the label, grants a fresh round budget and posts a notice (without the answer). Every
   later run on the item — its trigger names it with `pr_number` or `issue_number` — gets the item's latest answer:

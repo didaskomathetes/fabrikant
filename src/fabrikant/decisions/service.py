@@ -1,15 +1,18 @@
 """Decision-request operations: what the HTTP API, the CLI, MCP and the engine call (ADR proposal 0078).
 
 - :func:`create` — any actor (agents too) asks; the kind validates the subject;
-- :func:`respond` — only a human operator answers (decision 5); a rejection needs a note. An approval runs the
-  kind's effect at once (``approved → applied | failed``, or ``stale``), exactly once (compare-and-set); a
-  ``transient`` failure of an ``external`` effect (the code host did not answer) leaves the request ``approved`` and
-  hands it to the caller's ``retry`` (the server runs :func:`recover` in the background, with backoff);
+- :func:`respond` — only a human operator answers (decision 5); a rejection (or give up) needs a note. An approval
+  runs the kind's effect at once, exactly once (compare-and-set): an ``internal`` kind goes from ``pending`` straight
+  to ``applied`` (or ``failed``/``stale``) in ONE transaction; an ``external`` one records ``approved`` first (the
+  durable start of its effect), then ``applied | failed | stale``. A ``transient`` failure of an ``external`` effect
+  (the code host did not answer) leaves the request ``approved`` and hands it to the caller's ``retry`` (the server
+  runs :func:`recover` in the background, with backoff);
 - :func:`withdraw` — the source (or a human operator) cancels a pending request;
 - ``wake``: after a response or a withdrawal the run that waits on the request (``blocks``) is resumed by the
   caller's waker (the server starts a resume worker, the CLI resumes synchronously) — no polling;
 - :func:`recover` — at server start (in the background), an ``approved`` request whose effect was interrupted is
-  settled: an ``internal`` effect is completed; an ``external`` one is reconciled once no live process still runs
+  settled: an ``internal`` kind never leaves a request ``approved`` (it is applied with the response), so only a row
+  from before that is completed; an ``external`` one is reconciled once no live process still runs
   it (its kind finds the effect already applied, or applies it again; ``failed`` only if that is impossible, or if
   the outcome still cannot be determined a day after the approval); then its run is woken once.
 """
@@ -95,12 +98,18 @@ def summary(req: DecisionRequest) -> str:
     return get_kind(req.kind).summary(req)
 
 
+def status_label(req: DecisionRequest) -> str:
+    """The request's status as its kind names it (``human_input``: "answered", "given up")."""
+    return get_kind(req.kind).status_label(req.status)
+
+
 def detail(request_id: str) -> dict[str, Any]:
     """The request with its rendered review, its summary and — while pending — whether it went stale."""
     req = get(request_id)
     kind = get_kind(req.kind)
     out = req.to_dict()
     out["summary"] = kind.summary(req)
+    out["status_label"] = kind.status_label(req.status)
     out["review"] = kind.review(req)
     out["stale_reason"] = ""
     if req.is_open:
@@ -143,17 +152,19 @@ def respond(
     note: object = None,
     *,
     actor: Actor,
+    give_up: bool = False,
     wake: Waker | None = None,
     retry: Retry | None = None,
 ) -> DecisionRequest:
     """Answer a pending request as ``actor`` (a human operator; agents never respond).
 
     The kind reads ``response`` (:meth:`~fabrikant.decisions.kinds.Kind.parse_response`): approve/reject, or for
-    ``human_input`` an answer (a choice or free text) or ``reject`` to give up. ``reject`` needs a ``note``; an
-    approval or an answer may carry one. An approval first checks the subject is still current
-    (else ``stale``), then applies it: ``applied`` with the result, or ``failed`` with the reason. A transient
-    failure leaves it ``approved``: ``retry`` is called (no run is woken until recovery settles it); without one,
-    the next server start recovers it."""
+    ``human_input`` an answer (a choice or free text). ``give_up`` is the explicit rejection — the only way to give
+    up a ``human_input`` question (the text "reject" is an answer there). A rejection needs a ``note``; an approval
+    or an answer may carry one. An approval first checks the subject is still current (else ``stale``), then applies
+    it: ``applied`` with the result, or ``failed`` with the reason — for an ``internal`` kind in the transaction that
+    records the response. A transient failure of an ``external`` effect leaves it ``approved``: ``retry`` is called
+    (no run is woken until recovery settles it); without one, the next server start recovers it."""
     if actor.kind is ActorKind.MACHINE:
         raise RequestForbidden(t("decisions.respond_machine", actor=actor.name))
     if not actor.may_respond:
@@ -161,7 +172,7 @@ def respond(
     ds = _store.decision_store()
     req = ds.require(request_id)
     kind = get_kind(req.kind)
-    answer = kind.parse_response(req, response)  # approve/reject; an answer for human_input
+    answer = kind.parse_response(req, response, give_up=give_up)  # approve/reject; an answer for human_input
     text = _clean_note(note)
     if answer.reject and not text:
         raise RequestInvalid(t("decisions.note_required"))
@@ -172,9 +183,11 @@ def respond(
         req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
     elif reason := kind.stale_reason(req):
         req = ds.transition(req.id, S.STALE, expect=[S.PENDING], result=reason, **decided)
+    elif kind.effect is EffectClass.INTERNAL:  # pending → applied in one transaction: nothing to recover
+        req = _apply_internal(ds, kind, req, S.PENDING, decided)
     else:
-        if kind.effect is EffectClass.EXTERNAL:  # marked with the approval: no gap a recovery could fall into
-            decided |= {"effect_started_at": _store.utc_now(), "effect_owner": str(EffectOwner.current())}
+        # Marked with the approval: no gap a recovery could fall into.
+        decided |= {"effect_started_at": _store.utc_now(), "effect_owner": str(EffectOwner.current())}
         req = ds.transition(req.id, S.APPROVED, expect=[S.PENDING], **decided)
         try:
             req = _apply(ds, kind, req)
@@ -198,23 +211,46 @@ def _apply(ds: _store.DecisionStore, kind: Kind, req: DecisionRequest) -> Decisi
     asked before ``stale`` or ``failed`` is recorded. A ``transient`` failure of an ``external`` effect (the host
     did not answer, e.g. the protected-branch check) records neither: the request stays ``approved``, its effect
     claim released, for :func:`recover` to retry with backoff."""
+    if kind.effect is EffectClass.INTERNAL:
+        return _apply_internal(ds, kind, req, S.APPROVED, {})
     try:
-        if kind.effect is EffectClass.INTERNAL:
-            return ds.apply_internal(
-                req.id, lambda conn, r: _short(kind.apply_internal(r, conn)), applied_at=_store.utc_now()
-            )
         result = kind.apply(req)
     except RequestConflict:
         raise
     except Exception as e:  # noqa: BLE001 — every effect error is recorded as the reason of `stale` or `failed`
-        if kind.effect is EffectClass.EXTERNAL and (found := _found_after_error(kind, req)) is not None:
+        if (found := _found_after_error(kind, req)) is not None:
             return _applied(ds, req, found)
         if isinstance(e, SubjectStale):
             return ds.transition(req.id, S.STALE, expect=[S.APPROVED], result=_short(e))
-        if kind.effect is EffectClass.EXTERNAL and _transient(e):
+        if _transient(e):
             return ds.release_effect(req.id, seen=req, result=t("decisions.retrying", error=_short(e)))
         return ds.transition(req.id, S.FAILED, expect=[S.APPROVED], result=_short(e), applied_at=_store.utc_now())
     return _applied(ds, req, result)
+
+
+def _apply_internal(
+    ds: _store.DecisionStore, kind: Kind, req: DecisionRequest, current: DecisionStatus, decided: Mapping[str, Any]
+) -> DecisionRequest:
+    """Record the response ``decided`` (``current`` is ``pending``) or complete an old ``approved`` row
+    (``decided`` empty) and run the ``internal`` effect: ``applied`` with the result in the same transaction. An
+    effect that raises rolls back; the request then ends ``stale`` (:class:`SubjectStale`) or ``failed``, with the
+    response. :class:`RequestConflict` if the request is no longer ``current`` (another response won)."""
+    try:
+        return ds.apply_internal(
+            req.id,
+            lambda conn, r: _short(kind.apply_internal(r, conn)),
+            applied_at=_store.utc_now(),
+            expect=[current],
+            **decided,
+        )
+    except RequestConflict:
+        raise
+    except SubjectStale as e:
+        return ds.transition(req.id, S.STALE, expect=[current], result=_short(e), **decided)
+    except Exception as e:  # noqa: BLE001 — every effect error is recorded as the reason of `failed`
+        return ds.transition(
+            req.id, S.FAILED, expect=[current], result=_short(e), applied_at=_store.utc_now(), **decided
+        )
 
 
 def _transient(error: BaseException) -> bool:
@@ -265,7 +301,8 @@ def recover(
     """Reconcile ``approved`` requests left by a crash between approval and outcome (server start, in a
     background thread: it returns only when every request it found is settled).
 
-    ``internal`` kinds: the effect never ran (it commits with ``applied``), so the request is simply completed.
+    ``internal`` kinds: a response applies them in its own transaction, so they are never left ``approved``; a row
+    from before that (or written by hand) is simply completed — its effect never ran.
     ``external`` kinds: a request whose effect another live process may still be running
     (:func:`~fabrikant.decisions.owner.effect_live`) is left alone until that ends. Otherwise the kind's reconciler
     looks for the effect; one that already happened is recorded (``applied``), otherwise the effect is applied again

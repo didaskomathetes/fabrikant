@@ -673,7 +673,7 @@ function pastRowsHtml() {
       <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
       <td>${esc(i.project || t("inbox.global"))}</td>
       <td class="inboxwhat">${esc(i.summary)}</td>
-      <td>${badge(t(`inbox.status.${i.status}`), i.status)}</td>
+      <td>${badge(requestStatusLabel(i), i.status)}</td>
       <td class="inboxby">${esc(i.decided_by || "")}</td>
       <td class="inboxage">${esc(i.decided_at ? fmtDateTime(i.decided_at) : "")}</td>
       <td class="inboxnote">${esc(why)}</td>
@@ -734,7 +734,7 @@ function requestDecisionHtml(d) {
   }
   const decision = pending ? "" : `<div class="runapproval drdecision"><div class="appr-title">${esc(t("inbox.decision"))}</div>
       ${[
-        row(t("inbox.col.status"), badge(t(`inbox.status.${d.status}`), d.status)),
+        row(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
         d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
         d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
         d.kind === HUMAN_INPUT && d.status === "applied" ? row(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
@@ -753,12 +753,15 @@ function requestDecisionHtml(d) {
         <button class="ghost" data-act="dr-reject">${esc(t("history.reject"))}</button>
       </div></div>` : "";
   return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
-    <div class="runmeta">${esc(d.id)} · ${badge(t(`inbox.status.${d.status}`), d.status)} · ${esc(d.summary || "")}</div>
+    <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>
     ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
     <div class="runapproval">${meta.join("")}</div>
     ${decision}${review}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
 }
+
+// A request's status as its kind names it (human_input: "answered" for applied, "given up" for rejected).
+const requestStatusLabel = (r) => tOr(`inbox.status.${r.kind}.${r.status}`, t(`inbox.status.${r.status}`));
 
 // human_input review (ADR 0078 stage 2): the question, why it is asked, the options, the item and links. The
 // subject is partly agent-made (the escalation's reason): every value is escaped, links only as http(s).
@@ -883,7 +886,8 @@ async function respondRequest(approve) {
   const question = giveUp ? t("inbox.confirmGiveUp", { id: d.id })
     : approve ? t("inbox.confirmApprove", { id: d.id }) : t("inbox.confirmReject", { id: d.id });
   if (!confirm(question)) return;
-  await sendResponse(d, approve ? "approve" : "reject", note);
+  // Give up is an explicit action: a human_input response is always an answer (the text "reject" too).
+  await sendResponse(d, giveUp ? { action: "give_up", note } : { response: approve ? "approve" : "reject", note });
 }
 
 // Answer a human_input request with a choice (button) or the free text; the note is optional.
@@ -898,12 +902,12 @@ async function answerRequest(choice) {
     return;
   }
   if (!confirm(t("inbox.confirmAnswer", { id: d.id, answer }))) return;
-  await sendResponse(d, answer, ($("#dr-note")?.value || "").trim());
+  await sendResponse(d, { response: answer, note: ($("#dr-note")?.value || "").trim() });
 }
 
-async function sendResponse(d, response, note) {
+async function sendResponse(d, body) {
   try {
-    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, { response, note });
+    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, body);
     inbox.decided.add(d.id);
     inbox.actionError = "";
     inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));

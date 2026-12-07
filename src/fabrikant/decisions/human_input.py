@@ -6,7 +6,8 @@ The subject is the question itself: ``question``, ``why``, ``what`` (the options
 url, title}``), its ``repo``, ``links`` and optional ``choices``. Validated, complete or refused, never changed after
 creation: a new question is a new request.
 
-The response is an answer — one of the ``choices`` or free text — or :data:`GIVE_UP` (``reject``, with a note). The
+The response is an answer — one of the ``choices`` or free text (``reject`` too is just text) — or the explicit give
+up (``respond(..., give_up=True)``, API ``{"action": "give_up"}``, with a note), stored as :data:`GIVE_UP`. The
 effect is ``internal``: nothing beyond the stored answer and waking the waiting run (decision 13). Later runs on the
 same item read the latest answer with :func:`latest_answer`; :func:`answer_block` renders it for agent and LLM
 prompts as a framed, trusted block.
@@ -31,8 +32,12 @@ KIND = "human_input"
 #: ADR 0059 escalation kinds a ``human_input`` request carries (``access`` is ``access_grant``, decision 2).
 KINDS = ("blocked", "stalled", "exhausted", "scope")
 ITEM_TYPES = ("pr", "issue")
-#: The response that gives up instead of answering (a note is required, as for every rejection).
-GIVE_UP = str(Response.REJECT)
+#: The stored response of a request that was given up (an explicit action, never derived from the answer text; a
+#: note is required, as for every rejection).
+GIVE_UP = "give_up"
+#: Words a choice cannot be: the generic approve/reject responses and give up (an inbox button could not tell them
+#: from the actions; compared case-insensitively).
+RESERVED_CHOICES = frozenset({str(Response.APPROVE), str(Response.REJECT), GIVE_UP, "give up"})
 QUESTION_MAX_CHARS = 500
 WHY_MAX_CHARS = 8_000
 WHAT_MAX_CHARS = 2_000
@@ -131,8 +136,8 @@ class HumanInput(Kind):
             ],
         }
         choices = _string_list(subject.get("choices"), "choices", limit=CHOICES_MAX, max_chars=CHOICE_MAX_CHARS)
-        if GIVE_UP in (c.lower() for c in choices):
-            raise RequestInvalid(t("human_input.reserved_choice", word=GIVE_UP))
+        if reserved := sorted({c for c in choices if c.lower() in RESERVED_CHOICES}):
+            raise RequestInvalid(t("human_input.reserved_choice", word=reserved[0]))
         if choices:
             stored["choices"] = choices
         # Decision 3: everything in the subject is new text — a secret-shaped value is refused, not masked.
@@ -141,18 +146,26 @@ class HumanInput(Kind):
             raise RequestInvalid(t("human_input.secret", what=", ".join(found)))
         return stored
 
-    def parse_response(self, req: DecisionRequest, response: object) -> ParsedResponse:
-        """An answer (a choice or free text) or :data:`GIVE_UP`; ``approve`` is not an answer to a question."""
+    def parse_response(self, req: DecisionRequest, response: object, *, give_up: bool = False) -> ParsedResponse:
+        """An answer (a choice or free text), or — only with ``give_up`` — the give up. The text ``reject`` (in any
+        case) is an ordinary answer; ``approve`` is not an answer to a question."""
+        if give_up:
+            return ParsedResponse(GIVE_UP, reject=True)
         if not isinstance(response, str) or not response.strip():
             raise RequestInvalid(t("human_input.answer_required"))
         answer = response.strip()
-        if answer.lower() == GIVE_UP:
-            return ParsedResponse(GIVE_UP, reject=True)
         if answer.lower() == str(Response.APPROVE):
             raise RequestInvalid(t("human_input.approve_is_no_answer"))
         if len(answer) > ANSWER_MAX_CHARS:
             raise RequestInvalid(t("human_input.too_long", key="response", limit=ANSWER_MAX_CHARS))
         return ParsedResponse(answer)
+
+    def status_label(self, status: DecisionStatus) -> str:
+        if status is DecisionStatus.APPLIED:
+            return t("human_input.status_applied")
+        if status is DecisionStatus.REJECTED:
+            return t("human_input.status_rejected")
+        return str(status)
 
     def summary(self, req: DecisionRequest) -> str:
         s = req.subject

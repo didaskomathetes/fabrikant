@@ -595,7 +595,8 @@ def _print_request(detail: dict) -> None:
 def cmd_requests(args):
     """Decision requests (ADR proposal 0078): list / show / approve / reject / answer, as the local human operator.
 
-    ``answer --response TEXT`` answers a ``human_input`` request; ``reject --note`` gives it up."""
+    ``answer --response TEXT`` answers a ``human_input`` request; ``reject --note`` gives it up (an explicit action:
+    the text "reject" given to ``answer`` is an answer)."""
     actor = Actor.human(_cli_actor(), auth.OPERATOR)
     try:
         if args.action == "list":
@@ -612,15 +613,17 @@ def cmd_requests(args):
         if args.action == "show":
             _print_request(decision_service.detail(args.id))
             return
+        give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
         if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
             if not (args.response or "").strip():
                 print(t("cli.request_answer_required"))
                 sys.exit(2)
             response = args.response
         else:
-            response = "approve" if args.action == "approve" else "reject"
-        req = decision_service.respond(args.id, response, args.note, actor=actor, wake=_wake_sync)
-        print(t("cli.request_decided", id=req.id, status=req.status, result=req.result or ""))
+            response = "approve" if args.action == "approve" else None
+        req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_wake_sync)
+        status = decision_service.status_label(req)
+        print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
     except (DecisionError, ValueError) as e:
         print(t("cli.error", error=e))
         sys.exit(1)

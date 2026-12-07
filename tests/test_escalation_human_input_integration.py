@@ -220,7 +220,7 @@ def test_a_builder_marker_becomes_a_request_and_the_answer_reaches_the_runs_as_t
         request_id, {"response": ANSWER, "note": "see the platform ticket"}, OPERATOR, _wake_sync
     )
 
-    assert answer["request"]["status"] == "applied"
+    assert answer["request"]["status"] == "applied" and answer["request"]["status_label"] == "answered"
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == "pass", final
     assert final["vars"]["decision_response"] == ANSWER and final["vars"]["decision_note"] == "see the platform ticket"
@@ -277,12 +277,15 @@ def test_a_a_question_with_choices_made_through_the_api_is_answered_with_a_choic
 def test_b_give_up_keeps_the_label_and_hands_no_answer_to_later_runs(host):
     rec, request_id = _waiting(host)
     with pytest.raises(RequestInvalid, match="note"):
-        decision_api.respond_payload(request_id, {"response": "reject"}, OPERATOR, _wake_sync)
+        decision_api.respond_payload(request_id, {"action": "give_up"}, OPERATOR, _wake_sync)
+    with pytest.raises(RequestInvalid, match="action"):
+        decision_api.respond_payload(request_id, {"action": "maybe", "note": "x"}, OPERATOR, _wake_sync)
 
-    decision_api.respond_payload(
-        request_id, {"response": "reject", "note": "out of scope for now"}, OPERATOR, _wake_sync
+    done = decision_api.respond_payload(
+        request_id, {"action": "give_up", "note": "out of scope for now"}, OPERATOR, _wake_sync
     )
 
+    assert done["request"]["status_label"] == "given up"
     assert service.get(request_id).status is S.REJECTED
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == "pass" and "given up" in final["steps"][0]["summary"]

@@ -13,6 +13,7 @@ from enum import StrEnum
 from typing import Any, ClassVar
 
 from ..i18n import t
+from ..runmodel import DecisionStatus
 from .model import DecisionRequest, RequestInvalid, Response
 
 
@@ -33,8 +34,8 @@ class EffectClass(StrEnum):
     """Where an approved request's effect acts, and so how a crash between approval and outcome is recovered.
 
     - ``internal``: in the run-store database only, or no effect beyond waking the run. :meth:`Kind.apply_internal`
-      runs in the same transaction as the transition to ``applied``: there is no gap a crash could fall into, and an
-      ``approved`` request found at startup is simply completed.
+      runs in the transaction that records the response and ``applied`` (``pending → applied``, no ``approved`` in
+      between): there is no gap a crash could fall into. An ``approved`` row from before is simply completed.
     - ``external``: outside fabrikant (a push to the code host). The kind must implement :meth:`Kind.find_applied`
       (its reconciler); registering one without it fails."""
 
@@ -60,14 +61,23 @@ class Kind(ABC):
 
         ``run_id``: the run the request is made for (a kind may require one: ``git_push`` pushes only its branch)."""
 
-    def parse_response(self, req: DecisionRequest, response: object) -> ParsedResponse:
+    def parse_response(self, req: DecisionRequest, response: object, *, give_up: bool = False) -> ParsedResponse:
         """Read a human's ``response`` (:class:`RequestInvalid` if it is none this kind accepts). Default:
-        approve/reject (:class:`~fabrikant.decisions.model.Response`); ``human_input`` takes an answer instead."""
+        approve/reject (:class:`~fabrikant.decisions.model.Response`); ``human_input`` takes an answer instead.
+        ``give_up``: the explicit rejection (API ``{"action": "give_up"}``, CLI ``reject``), whatever ``response``
+        says."""
+        if give_up:
+            return ParsedResponse(str(Response.REJECT), reject=True)
         try:
             answer = Response(response)
         except ValueError:
             raise RequestInvalid(t("decisions.bad_response", responses=", ".join(Response))) from None
         return ParsedResponse(str(answer), reject=answer is Response.REJECT)
+
+    def status_label(self, status: DecisionStatus) -> str:
+        """How this kind names ``status`` for people (API ``status_label``, CLI); default: the status itself.
+        ``human_input`` says "answered" for ``applied`` and "given up" for ``rejected``."""
+        return str(status)
 
     @abstractmethod
     def summary(self, req: DecisionRequest) -> str:

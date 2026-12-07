@@ -56,10 +56,15 @@ flowchart LR
    (the thing to decide on, see 3), `context` (reason, issue, PR, permissions — display only), `blocks` (2),
    `status`, `response`, `requested_by`, `decided_by`, `requested_at`, `decided_at`, `applied_at`, a decision
    note and the effect's result (e.g. the pushed SHA, 13).
-   - **Status:** `pending → approved | rejected | answered → applied | failed`, plus `stale` (the subject no
-     longer applies) and `withdrawn` (the source cancelled it). `approved` and `applied` are separate: an
-     approved push can still fail to apply, and an approved request that cannot be re-applied after a restart, or
-     whose outcome stays unknown past the reconciliation deadline, ends as `failed` (13).
+   - **Status:** `pending → approved → applied | failed` for a kind with an external effect, `pending → applied |
+     failed` for one with an internal effect, and `pending → rejected`; plus `stale` (the subject no longer
+     applies) and `withdrawn` (the source cancelled it). For an external effect `approved` and `applied` are
+     separate: `approved` is the durable record that the effect starts, an approved push can still fail to apply,
+     and an approved request that cannot be re-applied after a restart, or whose outcome stays unknown past the
+     reconciliation deadline, ends as `failed` (13). An internal effect commits with the response, so it has no
+     `approved` state (13). Kinds may name a status for people (`human_input`: `applied` is "answered",
+     `rejected` is "given up"); the stored status is the same. *(Amended 2026-12-07: an earlier draft had an
+     `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
    - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
@@ -258,9 +263,11 @@ flowchart LR
     POST /api/decision-requests          {kind, project?, subject, context?}  →  {id, status}
     GET  /api/decision-requests          ?status=&kind=&project=&run_id=      →  {items: [{id, kind, project, source,
                                          &order=&limit=&cursor=                       run_id, requested_at, status, stale,
-                                                                                      summary}], next_cursor}
+                                                                                      summary, status_label}],
+                                                                                      next_cursor}
     GET  /api/decision-requests/<id>                                          →  request + rendered review
     POST /api/decision-requests/<id>/respond   {response, note}               →  human principals only (5); note required to reject
+                                               {action: give_up, note}        →  the explicit rejection (human_input)
     POST /api/decision-requests/<id>/withdraw                                 →  the source
     ```
 
@@ -271,8 +278,9 @@ flowchart LR
 
 13. **Effects survive a crash.** Every kind declares one of two effect classes:
     - **Internal effect:** a database change, or none beyond waking the run (`step_run`, `human_input`, `access_grant`,
-      `memory_change`). It is applied in the same transaction as the transition to `applied`, so a crash cannot
-      leave a gap and no reconciler is needed.
+      `memory_change`). The response, the effect and the transition to `applied` are ONE transaction
+      (`pending → applied`), so a crash cannot leave a gap and no reconciler is needed. An internal request found
+      `approved` (written before this rule) is simply completed at startup.
     - **External effect:** a change on the code host or in the filesystem (`git_push`, `spec_change`). The kind
       must declare an idempotency key derived from the request id and a reconciler; both are part of the kind
       contract. For `git_push` the key is the commit trailer `Fabrikant-Decision: <dr_id>`; for `spec_change`
@@ -387,20 +395,22 @@ to the kind.
      and the run that waited on it ends.
 3. **The response** is an answer: one of the `choices` or free text (at most 4000 characters), plus an optional
    note. `{"response": <choice or text>, "note"?}` on the same `respond` endpoint. Only a human operator answers
-   (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer is `approved` and then `applied`
-   in the effect's transaction, with no effect beyond waking the run (13). The `answered` status of decision 1 is
-   not introduced: it would only be visible in the crash gap that recovery closes, and the stored response tells an
-   answer from an approval. The answer reaches runs as trusted human input:
+   (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer goes from `pending` straight to
+   `applied` in one transaction, with no effect beyond waking the run (decisions 1 and 13); people see `applied` as
+   "answered" (UI, API `status_label`, CLI). Every text is an answer, `reject` in any letter case included. The
+   choices cannot be `approve`, `reject` or `give up`/`give_up`: those are actions. The answer reaches runs as
+   trusted human input:
    - **Variables:** `decision_response` is the answer and `decision_note` the note, the stage-1 aliases of
      decision 6. They are set for the waiting run and for later runs on the item.
    - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block with the question, the
      answer and the note. A fixed header frames it as the human's answer, distinct from the `<untrusted>` PR and
      issue content. It is rendered from the request in the store, never from run variables. The tag is
      neutralized inside every other text, so untrusted content cannot open or close one.
-4. **Give up.** `reject` (note required) is a reserved response that gives up. The request is `rejected`, the
-   label stays and no loop picks the item up (as today). fabrikant posts a notification and closes nothing;
-   closing the PR is left to the human, as the escalation step did before (ADR 0059 §5 says the PR is closed).
-   A given-up answer is not handed to later runs. ADR 0059 §5's "resume note posted as a PR comment" ends: the
+4. **Give up** is an explicit action, never an answer text: `{"action": "give_up", "note"}` on `respond` (note
+   required), the inbox's give-up button, `fabrikant requests reject <id> --note`. The request is `rejected` (shown
+   as "given up"), the label stays and no loop picks the item up (as today). fabrikant posts a notification and
+   closes nothing; closing the PR is left to the human, as the escalation step did before (ADR 0059 §5 says the PR
+   is closed). A given-up request is not handed to later runs. ADR 0059 §5's "resume note posted as a PR comment" ends: the
    answer goes to later runs through the trusted channel of 1.
 5. **The label and the comment are notifications.**
    - fabrikant owns the label. The packaged helper sets it with the marker. The escalation run sets it again if
@@ -425,8 +435,9 @@ to the kind.
    - A run that a human approves through the old run approval before the migration ran still resumes as
      before. With the JSON run store, which has no decision requests, the escalation step keeps its run
      approval.
-7. **Effect class: internal** (decision 13). The answer is stored and the run woken in the transition's
-   transaction. Recovery after a crash completes an `approved` answer and wakes the run once.
+7. **Effect class: internal** (decision 13). The answer is stored with `applied` in one transaction, and the run
+   is woken after it. Recovery has nothing to recover; an answer left `approved` by an earlier version is
+   completed and its run woken once.
 8. **Not part of this stage.** `access` (ADR 0059 §5a) becomes `access_grant`, and run gates become `step_run`,
    each in its own part.
 

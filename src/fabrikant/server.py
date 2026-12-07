@@ -1718,8 +1718,9 @@ ROUTES: tuple[Route, ...] = (
         "Answer a pending request: human operators only — a logged-in user, or the local operator without auth; "
         "never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval "
         "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run. `human_input`: "
-        "`response` is the answer (one of the subject's `choices` or a text), `reject` gives up",
-        body='{"response","note"?}',
+        "`response` is the answer (one of the subject's `choices` or a text, `reject` included); "
+        '`{"action": "give_up", "note"}` gives up',
+        body='{"response"|"action","note"?}',
     ),
     Route(
         "POST",

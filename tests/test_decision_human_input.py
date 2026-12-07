@@ -47,6 +47,7 @@ def _subject(**over) -> dict:
 
 
 KIND = human_input.HumanInput()
+KIND_REGISTERED = kinds.get_kind("human_input")
 
 
 # ── the subject ──────────────────────────────────────────────────────────────
@@ -80,7 +81,11 @@ def test_a_valid_subject_is_stored_trimmed_and_registered_as_a_blocking_internal
         ({"choices": ["a"] * 2}, "duplicates"),
         ({"choices": [str(i) for i in range(11)]}, "at most 10"),
         ({"choices": [""]}, "non-empty"),
-        ({"choices": ["Reject"]}, "gives up"),
+        ({"choices": ["Reject"]}, "cannot be a choice"),  # approve, reject and give up are actions (L1)
+        ({"choices": ["staging", "approve"]}, "'approve' cannot be a choice"),
+        ({"choices": ["APPROVE"]}, "cannot be a choice"),
+        ({"choices": ["give_up"]}, "cannot be a choice"),
+        ({"choices": ["Give up"]}, "cannot be a choice"),
         ({"why": "token ghp_" + "a" * 30}, "secret"),
     ],
 )
@@ -107,17 +112,70 @@ def _req(**over) -> DecisionRequest:
 
 
 @pytest.mark.parametrize(
-    ("response", "value", "reject"),
+    ("response", "value"),
     [
-        ("staging", "staging", False),
-        ("  use the fixture shop ", "use the fixture shop", False),
-        ("reject", "reject", True),
-        ("REJECT", "reject", True),
+        ("staging", "staging"),
+        ("  use the fixture shop ", "use the fixture shop"),
+        ("reject", "reject"),  # free text, in any letter case, is an answer: give up is an explicit action (L2)
+        ("Reject", "Reject"),
+        ("REJECT", "REJECT"),
+        ("give_up", "give_up"),
     ],
 )
-def test_the_response_is_a_choice_a_text_or_give_up(response, value, reject):
-    parsed = KIND.parse_response(_req(), response)
-    assert (parsed.value, parsed.reject) == (value, reject)
+def test_the_response_is_a_choice_or_a_text_and_never_gives_up(response, value):
+    assert KIND.parse_response(_req(), response) == kinds.ParsedResponse(value)
+
+
+def test_give_up_is_an_explicit_action_whatever_the_response_says():
+    assert KIND.parse_response(_req(), None, give_up=True) == kinds.ParsedResponse(human_input.GIVE_UP, reject=True)
+    assert KIND.parse_response(_req(), "staging", give_up=True).reject is True
+    git_push = kinds.get_kind("git_push")
+    assert git_push.parse_response(_req(kind="git_push"), None, give_up=True) == kinds.ParsedResponse("reject", True)
+
+
+def test_free_text_reject_is_an_ordinary_answer_handed_on(runs_dir):
+    req = _made()
+    done = service.respond(req.id, "Reject", actor=OPERATOR)  # no note needed: it is an answer
+    assert (done.status, done.response) == (S.APPLIED, "Reject")
+    assert human_input.latest_answer("p", "pr", 7).id == req.id
+
+
+def test_the_status_is_named_for_the_kind():
+    assert KIND.status_label(S.APPLIED) == "answered" and KIND.status_label(S.REJECTED) == "given up"
+    assert KIND.status_label(S.STALE) == "stale"
+    assert kinds.get_kind("git_push").status_label(S.APPLIED) == "applied"
+
+
+def test_an_answer_goes_from_pending_to_applied_in_one_transaction(runs_dir, monkeypatch):
+    """Concept choice 2 / decision 13: no `approved` in between, so a crash during the effect leaves the request
+    `pending` (nothing to recover) instead of `approved`."""
+    req = _made()
+    transitions: list = []
+    ds = store.decision_store()
+    real = store.DecisionStore.transition
+
+    def spy(self, rid, target, **kw):
+        transitions.append(target)
+        return real(self, rid, target, **kw)
+
+    monkeypatch.setattr(store.DecisionStore, "transition", spy)
+
+    class Crash(BaseException):
+        """A process dying mid-effect (not an Exception: nothing records it)."""
+
+    def crash(r, conn):
+        assert r.response == "staging" and r.decided_by == OPERATOR.name  # the response is in the same transaction
+        raise Crash
+
+    with monkeypatch.context() as m, pytest.raises(Crash):
+        m.setattr(KIND_REGISTERED, "apply_internal", crash)
+        service.respond(req.id, "staging", actor=OPERATOR)
+    left = ds.require(req.id)
+    assert (left.status, left.response, left.decided_by) == (S.PENDING, None, None)
+    done = service.respond(req.id, "staging", actor=OPERATOR)
+    assert done.status is S.APPLIED and done.response == "staging"
+    assert S.APPROVED not in transitions
+    assert service.recover(wake=lambda r: pytest.fail("nothing to recover")) == []
 
 
 @pytest.mark.parametrize(
@@ -141,7 +199,7 @@ def test_summary_review_and_result_come_from_the_subject():
     assert KIND.summary(req) == "blocked · PR #7: Which environment?"
     review = KIND.review(req)
     assert review["question"] == "Which environment?" and review["choices"] == ["staging"]
-    assert review["give_up"] == "reject" and review["links"] == ["https://host.example/o/r/pull/7#issuecomment-1"]
+    assert review["give_up"] == "give_up" and review["links"] == ["https://host.example/o/r/pull/7#issuecomment-1"]
     assert KIND.apply(req) == "answered with a choice"
     assert KIND.apply(_req(response="something else")) == "answered with a text"
 
@@ -179,7 +237,7 @@ def test_latest_answer_is_the_items_newest_request_if_it_was_answered(runs_dir):
 
     newer = _made()
     assert human_input.latest_answer("p", "pr", 7) is None  # a new question is open: no current answer
-    service.respond(newer.id, "reject", "not now", actor=OPERATOR)
+    service.respond(newer.id, None, "not now", actor=OPERATOR, give_up=True)
     assert human_input.latest_answer("p", "pr", 7) is None  # given up: not handed on
     second = _answer(_made(), "fixture shop")
     assert human_input.latest_answer("p", "pr", 7).id == second.id
@@ -188,8 +246,10 @@ def test_latest_answer_is_the_items_newest_request_if_it_was_answered(runs_dir):
 def test_give_up_needs_a_note(runs_dir):
     req = _made()
     with pytest.raises(RequestInvalid, match="note"):
-        service.respond(req.id, "reject", actor=OPERATOR)
+        service.respond(req.id, None, actor=OPERATOR, give_up=True)
     assert service.get(req.id).status is S.PENDING
+    done = service.respond(req.id, None, "not now", actor=OPERATOR, give_up=True)
+    assert (done.status, done.response, done.note) == (S.REJECTED, human_input.GIVE_UP, "not now")
 
 
 def test_the_answer_block_is_framed_trusted_and_its_tag_cannot_be_closed_from_inside():
@@ -323,4 +383,15 @@ def test_cli_answers_a_question_and_needs_the_answer(runs_dir, capsys, monkeypat
     cli_main()
     done = store.decision_store().require(req.id)
     assert (done.status, done.response, done.note, done.decided_by) == (S.APPLIED, "staging", "n", done.decided_by)
-    assert done.decided_by
+    assert done.decided_by and "answered" in capsys.readouterr().out
+
+
+def test_cli_reject_gives_up_and_answer_reject_answers(runs_dir, capsys, monkeypatch):
+    given_up, answered = _made(), _made(number=8)
+    monkeypatch.setattr("sys.argv", ["fabrikant", "requests", "reject", given_up.id, "--note", "not now"])
+    cli_main()
+    assert store.decision_store().require(given_up.id).status is S.REJECTED and "given up" in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["fabrikant", "requests", "answer", answered.id, "--response", "reject"])
+    cli_main()
+    done = store.decision_store().require(answered.id)
+    assert (done.status, done.response) == (S.APPLIED, "reject")

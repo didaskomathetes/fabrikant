@@ -22,6 +22,9 @@ from .store import DEFAULT_PAGE, Query
 STATUS_OPEN = "open"
 STATUS_ALL = "all"
 ORDERS = ("oldest", "newest")
+#: ``respond`` body ``{"action": "give_up", "note"}``: the explicit rejection; the only way to give up a
+#: ``human_input`` question, whose ``response`` is always an answer.
+GIVE_UP_ACTION = "give_up"
 
 
 def parse_statuses(raw: str | None) -> tuple[DecisionStatus, ...]:
@@ -65,8 +68,13 @@ def parse_query(params: Mapping[str, str]) -> Query:
 
 
 def list_item(req: DecisionRequest) -> dict[str, Any]:
-    """Compact list form: no subject, with the one-line summary (decision 12)."""
-    return {**req.to_dict(subject=False), "summary": service.summary(req), "stale": req.status is DecisionStatus.STALE}
+    """Compact list form: no subject, with the one-line summary and the kind's name of the status (decision 12)."""
+    return {
+        **req.to_dict(subject=False),
+        "summary": service.summary(req),
+        "status_label": service.status_label(req),
+        "stale": req.status is DecisionStatus.STALE,
+    }
 
 
 def list_payload(params: Mapping[str, str]) -> dict[str, Any]:
@@ -96,7 +104,18 @@ def respond_payload(
     wake: service.Waker | None = None,
     retry: service.Retry | None = None,
 ) -> dict[str, Any]:
-    req = service.respond(request_id, body.get("response"), body.get("note"), actor=actor, wake=wake, retry=retry)
+    action = body.get("action")
+    if action is not None and action != GIVE_UP_ACTION:
+        raise RequestInvalid(t("decisions.bad_action", action=action, known=GIVE_UP_ACTION))
+    req = service.respond(
+        request_id,
+        body.get("response"),
+        body.get("note"),
+        actor=actor,
+        give_up=action == GIVE_UP_ACTION,
+        wake=wake,
+        retry=retry,
+    )
     return {"ok": True, "request": list_item(req)}
 
 
