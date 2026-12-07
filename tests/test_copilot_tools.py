@@ -182,6 +182,50 @@ def test_get_run_log_tail_masked_and_bounded(chat_scope, project, monkeypatch):
     assert "REDACTED" in data["log"].splitlines()[-1]
 
 
+def _leaks(text: str, secret: str = SECRET, min_len: int = 8) -> bool:
+    """Whether any piece of ``secret`` of ``min_len`` characters or more is in ``text``."""
+    return any(secret[i : i + min_len] in text for i in range(len(secret) - min_len + 1))
+
+
+def test_get_run_log_never_cuts_a_secret_before_masking(chat_scope, project, monkeypatch):
+    """The scan cap falls inside a line with a secret: that line is dropped whole, so no suffix of the secret
+    (which no pattern would match any more) reaches the model."""
+    _run("2026-01-01-09")
+    log = config.RUNS_DIR / "p" / "2026-01-01-09.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    secret_line = f"push with token={SECRET} done"
+    tail = "\n".join(f"line {i}" for i in range(40))
+    log.write_text("x" * 50 + "\n" + secret_line + "\n" + tail)
+    # The cap starts 30 characters into the secret line: "push with token=ghp_A1b2C3d4E5" lies before it.
+    monkeypatch.setattr(tools, "MAX_LOG_SCAN_CHARS", len(tail) + 1 + len(secret_line) - 30)
+
+    result, data = _call(chat_scope, "get_run_log", {"run_id": "2026-01-01-09", "lines": 200})
+    assert not _leaks(result.text)
+    assert data["truncated"] is True and data["log"].endswith("line 39")
+
+
+def test_get_run_log_masks_only_a_bounded_input(chat_scope, project, monkeypatch):
+    monkeypatch.setattr(tools, "MAX_LOG_SCAN_CHARS", 5_000)
+    seen = []
+    real = tools.redact_text
+    monkeypatch.setattr(tools, "redact_text", lambda text: seen.append(len(text)) or real(text))
+    _run("2026-01-01-10")
+    log = config.RUNS_DIR / "p" / "2026-01-01-10.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join("y" * 99 for _ in range(10_000)))  # 1 MB
+
+    _call(chat_scope, "get_run_log", {"run_id": "2026-01-01-10", "lines": 10})
+    assert seen and max(seen) <= 5_000
+
+
+def test_every_result_is_masked_on_the_way_out(chat_scope, project, monkeypatch):
+    """`_bounded` masks whatever a tool returns, also a value its source left unmasked."""
+    monkeypatch.setattr(tools.mcp_server, "get_run_tool", lambda run_id, project=None: {"note": f"used {SECRET}"})
+    result, data = _call(chat_scope, "get_run", {"run_id": "2026-01-01-11"})
+    assert SECRET not in result.text and "used" in data["note"]
+    assert tools._bounded({"a": [f"Bearer {SECRET}"]}) != {"a": [f"Bearer {SECRET}"]}
+
+
 def test_an_oversized_result_is_refused_not_cut(chat_scope, project, monkeypatch):
     monkeypatch.setattr(tools, "MAX_RESULT_CHARS", 50)
     result = tools.call("get_spec", {"project": "p"}, chat_scope)
@@ -251,6 +295,26 @@ def test_token_is_masked_as_a_secret():
 
     with copilot_scope.minted(copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset())) as token:
         assert token not in redact_for_agent(f"the token is {token}")
+
+
+def test_tokens_do_not_pile_up_in_the_secret_list():
+    """Every chat request mints a token; revoked or expired ones leave the masking list again."""
+    from fabrikant import secrets
+
+    before = len(secrets._runtime_secrets)
+    scope = copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset())
+    for _ in range(200):
+        with copilot_scope.minted(scope):
+            pass
+    assert len(secrets._runtime_secrets) == before
+
+    expired = copilot_scope.ChatScope(user="ada", chat_id="c", tools=frozenset(), expires_at=100.0)
+    for _ in range(200):  # never revoked: the next mint sweeps them
+        copilot_scope.mint(expired, clock=lambda: 50.0)
+    last = copilot_scope.mint(expired, clock=lambda: 150.0)
+    assert len(secrets._runtime_secrets) == before + 1
+    copilot_scope.revoke(last)
+    assert len(secrets._runtime_secrets) == before
 
 
 def test_rbac_in_the_registry():

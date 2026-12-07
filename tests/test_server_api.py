@@ -322,8 +322,8 @@ def test_get_llm(fabrikant_url):
 def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
     """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
 
-    Not listed (ADR 0052, docs/chat.md): the env agent connection and the built-in opencode provider —
-    the chat calls an LLM provider (HTTP or CLI) and can use neither."""
+    Not listed (ADR 0052, docs/chat.md): the env agent connection, which the chat cannot call. The built-in
+    opencode connection is listed (the `opencode` CLI provider) but not active by fallback."""
     from fabrikant import llm
 
     for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
@@ -345,7 +345,7 @@ def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_pat
         llm.reset_cache()
     data = json.loads(body)
     assert status == 200
-    assert [p["name"] for p in data["providers"]] == ["ollama", "hz"]
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz", "oc"]
     assert data["active"] == "hz"
 
 
@@ -971,6 +971,22 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 200
     status, _, _ = _req(f"{fabrikant_url}/api/connections/oc", "DELETE")
     assert status == 404
+
+
+def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
+    """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
+    (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""
+    body = {"kind": "llm", "driver": "opencode", "endpoint": "", "model": "deepseek-v4.1-flash-free"}
+    status, resp, _ = _put_conn(fabrikant_url, "free", body)
+    assert status == 200, resp
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    assert json.loads(resp)["drivers"]["llm"].count("opencode") == 1  # selectable as an LLM driver in the UI
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    assert status == 200
+    free = next(p for p in json.loads(resp)["providers"] if p["name"] == "free")
+    assert free == {"name": "free", "url": "", "cli": "opencode", "model": "deepseek-v4.1-flash-free", "has_key": False}
+    status, _, _ = _req(f"{fabrikant_url}/api/llm", "POST", {"provider": "free"}, {"Content-Type": "application/json"})
+    assert status == 200
 
 
 def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_url):

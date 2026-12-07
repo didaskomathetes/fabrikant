@@ -18,10 +18,12 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 - **Named providers** (any number, e.g. Ollama + local llama.cpp): `FABRIKANT_LLM_PROVIDERS=ollama,llama-cpp` +
   `FABRIKANT_LLM_OLLAMA_URL`/`_MODEL`/`_KEY` and `FABRIKANT_LLM_LLAMA_CPP_URL`/`_MODEL`/`_KEY` (hyphens in the
   name → underscores in the env prefix).
-- **CLI providers** (`_CLI` instead of `_URL`): `FABRIKANT_LLM_CLAUDE_CLI=claude` /
-  `FABRIKANT_LLM_COPILOT_CLI=copilot` + `_MODEL`. In the chat they run **only in the sandbox**, with the copilot's
-  tools and no other tool ([below](#cli-providers-and-the-sandbox)); `temperature`/`max_tokens` are ignored. `llm`
-  steps keep running them as before (tool-less, in the sandbox only with `FABRIKANT_SANDBOX=1`).
+- **CLI providers** (`_CLI` instead of `_URL`, auth = the CLI's login, no key): `FABRIKANT_LLM_CLAUDE_CLI=claude`
+  / `FABRIKANT_LLM_COPILOT_CLI=copilot` / `FABRIKANT_LLM_<NAME>_CLI=opencode` + `_MODEL`. In the chat they run
+  **only in the sandbox**, with the copilot's tools and no other tool ([below](#cli-providers-and-the-sandbox));
+  `temperature`/`max_tokens` are ignored. `llm` steps keep running them as before (tool-less, without repo
+  instructions, in the sandbox only with `FABRIKANT_SANDBOX=1`). For `opencode`, see
+  [opencode as LLM provider](#opencode-as-llm-provider).
 - **Legacy** (one endpoint, becomes provider `default`): `FABRIKANT_LLM_URL`, `FABRIKANT_LLM_MODEL`, optionally
   `FABRIKANT_LLM_KEY`.
 
@@ -34,8 +36,9 @@ output (`reasoning_content`/`reasoning` or `<think>…</think>` in the answer) i
 While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
-plus LLM connections from Settings, not agent connections and not the built-in `opencode` provider (the chat cannot
-call either); with none it links admins to Settings.
+plus LLM connections from Settings, not agent connections (the chat cannot call them); with none it links admins
+to Settings. The built-in `opencode` connection is listed but never active by fallback: while no provider is active,
+the dropdown starts with "choose a model".
 
 ### Tools
 
@@ -74,7 +77,8 @@ call, for function calling and MCP alike.
 - **CLI providers** reach the tools as an MCP server over HTTP, `POST /api/chat/mcp` on a listener of its own, with a
   token minted for the one chat request of the logged-in user (see below). The CLI runs its own tool loop; the server
   bounds it with the same timeout and cancel (the container is killed), with 64 tool calls per token and with two
-  chat CLI executions per user at a time.
+  chat CLI executions per user at a time. `claude` and `copilot` get the tools; `opencode` does not
+  ([below](#opencode-in-the-chat-no-tools)).
 
 ### Spec changes
 
@@ -100,12 +104,20 @@ needs `FABRIKANT_SANDBOX=1` and a runtime with a chat egress profile; for tools 
 it. Both need authentication: with `FABRIKANT_AUTH=none` the server refuses to start while either is set. The main
 server (`FABRIKANT_HOST`) stays where it is, loopback included: never expose it for the chat.
 
-- **Docker:** bind the listener to an address the chat proxy reaches, e.g. the `docker0` gateway
-  (`FABRIKANT_CHAT_MCP_LISTEN=172.17.0.1:8766`, `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:8766`; the chat
-  proxy resolves `host.docker.internal` to the host). `fabrikant egress start` starts the chat proxy beside the
-  agents' proxy once `FABRIKANT_CHAT_MCP_URL` is set. Chat containers run on their own internal network
+- **Docker:** the chat proxy has a bridge of its own to the outside, `fabrikant-chat-egress`
+  (`FABRIKANT_CHAT_EGRESS_SUBNET`, default `172.30.0.0/16`); no other container is on it, and the proxy resolves
+  `host.docker.internal` to the host side of that bridge, its first address. Bind the listener there and nowhere
+  else: `FABRIKANT_CHAT_MCP_LISTEN=172.30.0.1:8766`, `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:8766`. Run
+  `fabrikant egress start` (it starts the chat proxy beside the agents' proxy once `FABRIKANT_CHAT_MCP_URL` is set,
+  and creates the bridge) before the server, which binds the listener at start. Do not bind it on `docker0`
+  (`172.17.0.1`): every container on the default bridge reaches that address. This works where the bridge's
+  gateway is an address of the host (Linux, rootful Docker or Podman). With rootless Docker or Podman, or Docker
+  Desktop, the bridge lives in a namespace or VM of its own: there the listener needs an address the VM or
+  namespace forwards to, which other containers may reach as well — the residual risk is that they reach the
+  listener, which still requires a live chat token (minted per request, revoked when it ends).
+  Chat containers run on their own internal network
   (`fabrikant-chat-sandbox`) behind their own proxy, whose allowlist is only the chat CLIs' API hosts
-  (`api.anthropic.com`, `api.githubcopilot.com`, `api.individual.githubcopilot.com`), the listener's host and
+  (`api.anthropic.com`, `api.githubcopilot.com`, `api.individual.githubcopilot.com`, `opencode.ai`), the listener's host and
   `FABRIKANT_CHAT_EGRESS_ALLOWLIST` (e.g. your Copilot plan's host). Nothing of the agents' allowlist applies; the
   agents' proxy has no entry for the listener.
 - **Kubernetes:** set `chatMcp.enabled` in the server chart (a port, a Service `<release>-chat-mcp` and a
@@ -121,8 +133,25 @@ the container only in memory — Docker: an environment variable of the `docker`
 arguments); Kubernetes: the memory-only environment file of the pod (only its name is in the client's arguments) —
 and in the container a shell built-in writes the CLI's MCP configuration into `HOME` (memory, mode 0600) and unsets
 the variable before the CLI starts. `claude` gets `--strict-mcp-config --allowedTools mcp__fabrikant` and no
-built-in tools; `copilot` gets `--additional-mcp-config`, `--allow-tool fabrikant` and denies `shell`, `write`,
-`read`, `url` and `memory`.
+built-in tools; `copilot` gets `--additional-mcp-config` and the allowlist `--available-tools` with exactly the
+user's tools (`mcp:fabrikant-<tool>`, so the model sees no built-in tool), plus `--allow-tool fabrikant` and deny
+rules for `shell`, `write`, `read`, `url` and `memory` as a second layer. Without tools `copilot` gets
+`--available-tools builtin:fabrikant-no-tools`, a name that matches no tool: an empty `--available-tools` is no filter
+in copilot 1.0.108, which then offers all its tools. Both were checked against copilot 1.0.108 with a stand-in model
+(`COPILOT_PROVIDER_BASE_URL`) that records the tools of each request; a model reply through the real Copilot service
+and a real tool call are still to be verified (#370).
+
+#### opencode in the chat: no tools
+
+`opencode` gets no tools in the chat, for every user (degraded, not refused): the reply says so, and no token is
+minted. opencode 2.2.5 connects MCP servers in the background, and `opencode run` takes the tool list of its first
+model request before the server is connected; the fabrikant tools appear from the second request at the earliest,
+so a chat answer would almost never use them. Checked against opencode 2.2.5 with a stand-in model and MCP server:
+a remote `mcp.servers.fabrikant` entry (`headers` with `{file:…}`, `oauth: false`, `codemode: false`) and the chat
+agent's rules "deny `*`, then allow `fabrikant_<tool>`" do narrow the second request to exactly those tools (plus
+opencode's `skill` tool, which deny-all does not remove either); the first request had none. The chat runs in the
+chat sandbox like the other CLIs, every permission denied; the built-in provider's host `opencode.ai` is on the chat
+allowlist (its model gets the chat's system prompt and summary, as any chat provider does).
 
 The container does not see the host's CLI login, so set the credential in `fabrikant.env`: `ANTHROPIC_API_KEY` or
 `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`. The sandbox image must be set up as for
@@ -130,6 +159,40 @@ agent steps ([security layers](backends.md#security-layers-for-agent-processes))
 
 So far a signed-in `copilot` has been run in the sandbox only up to the service's quota error: a successful model
 reply there, and its use of the MCP tools, are not verified yet. Use a fine-grained token with only "Copilot Requests" as `COPILOT_GITHUB_TOKEN`.
+
+### opencode as LLM provider
+
+`opencode run` serves chat and `llm` steps in two ways: a UI connection with the built-in `opencode` driver (no
+endpoint, a model such as `deepseek-v4.1-flash-free`: opencode's free models need no login), or an env provider
+`FABRIKANT_LLM_<NAME>_CLI=opencode` + `FABRIKANT_LLM_<NAME>_MODEL`. A bare model name is a model of opencode's
+built-in provider (`opencode/<model>`); `provider/model` selects another provider of the opencode login. The same
+built-in connection keeps working as the model of a sandboxed `opencode` agent step.
+
+Each call is `opencode run --standalone --format json --model <provider/model> --agent fabrikant-chat`, the user
+prompt on stdin. The config comes in `OPENCODE_CONFIG_CONTENT`: an own agent whose system prompt (read from a
+temporary file via `{file:…}`; an empty system prompt becomes a one-line default) replaces opencode's coding
+prompt, and permission rules that deny every action on every resource. opencode has no "no tools" flag, but with
+that rule last it offers the model no tools at all, and Code Mode and subagents are off with them. Should a model
+still emit a tool call, opencode blocks it before execution and returns the denial to the model as the tool's
+output; the run goes on and ends with exit 0. opencode still adds its own system parts: today's date, an `<env>`
+block (working directory, workspace root, platform, opencode's temp directory), a short block naming the model
+and a one-line worktree hint. Project config and `AGENTS.md` discovery, the Claude Code import, the model catalog
+download, updates, sharing and the session title (a second model request) are switched off. On the host every
+call runs in a fresh empty temporary directory with an empty `OPENCODE_CONFIG_DIR`, so neither a project nor your
+global opencode config (global `AGENTS.md`, plugins, MCP servers, custom providers) is loaded. What remains:
+opencode stores the session (prompt and answer) in its database in its data directory (`~/.local/share/opencode`)
+and uses the login stored there for non-free providers. Errors come from opencode's `error` event (rate limits →
+`transient`; the free-usage limit, `Free usage limit reached`, lasts hours → `environment`); a missing `opencode`
+binary is `environment`; an answer without text is an error.
+
+The built-in connection is listed in the model dropdown and can be selected, but it never becomes the active
+chat/`llm` provider on its own: not as the only LLM connection, and not through its default flag (which picks the
+connection of agent steps). It is active only when chosen in the dropdown (`POST /api/llm`, kept in
+`state/active_llm`) or pinned by an `llm` step's `provider:`.
+
+With the sandbox on, the call runs in the agent container like the other CLIs. The image in
+`deploy/agent-sandbox/` contains opencode; the built-in provider reaches `opencode.ai`, which is not on the default
+egress allowlist: add it via `FABRIKANT_EGRESS_ALLOWLIST` (other providers: their API hosts).
 
 ## Connections (ADR 0052)
 

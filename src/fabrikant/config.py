@@ -687,6 +687,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar("FABRIKANT_CHAT_SANDBOX_SUBNET", _X, "Subnet of the chat sandbox network", "`172.29.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_SUBNET",
+        _X,
+        "Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker)",
+        "`172.30.0.0/16`",
+    ),
     EnvVar("FABRIKANT_CHAT_EGRESS_PORT", _X, "Host port of the chat egress proxy", "`8898`"),
     EnvVar(
         "FABRIKANT_CHAT_EGRESS_PROXY_URL",

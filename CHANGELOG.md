@@ -45,10 +45,25 @@ All notable changes to fabrikant are documented here. The format follows
     adds the listener port, a Service and a NetworkPolicy admitting only the chat proxy; the isolation gate and
     `helm test` check the chat profile. At most two chat CLI executions per user.
   - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_SANDBOX_NETWORK`,
-    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
+    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_SUBNET` (the chat proxy's own bridge, whose host side is
+    where the listener binds on Docker), `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
     `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
-
+  - Every CLI is narrowed to the same tools: `claude` by `--strict-mcp-config`, `copilot` by the allowlist
+    `--available-tools mcp:fabrikant-<tool>,…` (the model sees no built-in tool). `opencode` gets no tools in the
+    chat, for every user (degraded with a note, not refused): opencode 2.2.5 lists its tools before its MCP servers
+    are connected. `opencode.ai` is on the chat egress allowlist.
+- `opencode` is an LLM CLI provider for chat and `llm` steps, next to `claude` and `copilot`: the built-in
+  `opencode` connection (free models) now appears in the chat's model dropdown (`GET /api/llm`) and can be selected
+  as an LLM driver in the settings, and `FABRIKANT_LLM_<NAME>_CLI=opencode` works as an env provider. Each call runs
+  `opencode run --standalone --format json` with an own agent: the system prompt replaces opencode's coding prompt
+  and every permission is denied; on the host in a fresh empty directory without the user's opencode config. The
+  agent-backend use of the connection is unchanged ([chat](docs/chat.md#opencode-as-llm-provider)). The built-in
+  connection never becomes the active chat/`llm` provider by fallback (as the only LLM connection, or through its
+  default flag, which picks the agent steps' connection): chat and `llm` steps use it only when it is chosen in the
+  model dropdown or pinned by an `llm` step's `provider:`, so repo content does not go to opencode.ai's free models
+  unasked. A built-in connection's model now reads the same on both paths: a bare name is `opencode/<model>`,
+  `provider/model` stays as it is (agent steps used to make it `opencode/provider/model`).
 - Run gates are `step_run` decision requests (ADR 0078, "Stage 2: `step_run`"): `approval: true`, `approval_when`,
   a gate a step sets at runtime (`human_gate` among them) and the tier gate. The engine makes the request when the
   run reaches the gate and the run waits on it; its approval record keeps only the reference
@@ -205,6 +220,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- **Breaking:** the chat refuses a CLI provider without the sandbox (`FABRIKANT_SANDBOX=1` and a runtime with a chat
+  profile; with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or
+  set the sandbox up. `llm` steps are unchanged.
+- **Breaking:** the chat copilot has no tools without a login (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
+- **Breaking:** the copilot's prompt holds a summary (projects, loops with their latest run status, open decision
+  requests) instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked.
+- **Breaking:** the old spec proposals are removed: the chat's `apply <project>` and yaml proposals,
+  `GET /api/spec-proposals[/<id>]`, `POST /api/spec-proposals/<id>/apply|reject`, `fabrikant proposals`, the MCP
+  tools `propose_spec_change`/`list_spec_proposals` and the project list's `pending_proposals` (now
+  `pending_spec_changes`). Use `spec_change` requests: `fabrikant requests`, the approvals inbox, `create_spec_change`,
+  `create_decision_request`.
 - **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
   (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
   now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
@@ -221,6 +247,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `copilot` as a tool-less LLM provider (chat, `llm` steps) was offered all its tools: copilot 1.0.108 treats an
+  empty `--available-tools` as no filter. It now gets a name that matches no tool.
 - The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
   load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
   chat opens (the newest answer wins), is emptied on logout, and with no LLM provider it shows a hint that opens
@@ -348,18 +376,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- **Removed the old spec proposals** (breaking): the chat's `apply <project>` and yaml proposals,
-  `GET /api/spec-proposals[/<id>]`, `POST /api/spec-proposals/<id>/apply|reject`, `fabrikant proposals`, the MCP
-  tools `propose_spec_change`/`list_spec_proposals` and the project list's `pending_proposals` (now
-  `pending_spec_changes`). Use `spec_change` requests: `fabrikant requests`, the approvals inbox, `create_spec_change`,
-  `create_decision_request`.
-- **The chat refuses a CLI provider without the sandbox** (`FABRIKANT_SANDBOX=1` and a runtime with a chat profile;
-  with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or set the
-  sandbox up. `llm` steps are unchanged.
-- **The chat copilot has no tools without a login** (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
-- The copilot's prompt holds a summary (projects, loops with their latest run status, open decision requests)
-  instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked. A yaml proposal
-  that contains a masked secret value is refused.
 - Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
   of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
   **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should

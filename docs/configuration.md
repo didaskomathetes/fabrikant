@@ -128,6 +128,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
 | `FABRIKANT_CHAT_SANDBOX_NETWORK` | `fabrikant-chat-sandbox` | Docker network of the chat copilot's CLI containers |
 | `FABRIKANT_CHAT_SANDBOX_SUBNET` | `172.29.0.0/16` | Subnet of the chat sandbox network |
+| `FABRIKANT_CHAT_EGRESS_SUBNET` | `172.30.0.0/16` | Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker) |
 | `FABRIKANT_CHAT_EGRESS_PORT` | `8898` | Host port of the chat egress proxy |
 | `FABRIKANT_CHAT_EGRESS_PROXY_URL` | the fabrikant chat egress proxy | Proxy URL as the chat containers see it |
 | `FABRIKANT_CHAT_EGRESS_ALLOWLIST` | — | Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host |

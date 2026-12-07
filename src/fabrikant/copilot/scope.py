@@ -3,8 +3,9 @@
 Only a logged-in user's chat request gets tools (ADR 0064 "Profiles": no hosted MCP without authentication): the
 scope carries that user's name and role (ADR 0030), and the tools the role allows. A chat request acts as the chat
 agent ``chat:<user>`` (an agent actor: it reads and creates requests, never responds). For a CLI provider the server mints a token for the request: 256 random bits, kept only as a hash in
-this process, bound to the scope (principal, tools, expiry, call budget) and revoked when the request ends. The
-token is registered as a secret, so redaction masks it wherever it would appear.
+this process, bound to the scope (principal, tools, expiry, call budget) and revoked when the request ends. While
+it is live the token is registered as a secret, so redaction masks it wherever it would appear; revoking it, or
+dropping it once expired, unregisters it again, so the secret list does not grow with every chat request.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 
 from ..auth import VIEWER, Principal
 from ..decisions.model import Actor
-from ..secrets import register_secret
+from ..secrets import register_secret, unregister_secret
 
 TOKEN_BYTES = 32
 #: Tool calls one chat request may make (a model stuck in a loop stops here, not at the timeout).
@@ -66,6 +67,8 @@ def for_user(user: Principal, chat_id: str, tools: frozenset[str], expires_at: f
 @dataclass
 class _Grant:
     scope: ChatScope
+    #: The token itself, only to unregister it from masking when the grant goes (it is a registered secret anyway).
+    token: str = field(repr=False)
     calls: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -78,12 +81,26 @@ def _key(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def mint(scope: ChatScope) -> str:
-    """A fresh token for ``scope`` (only its hash is kept)."""
+def _drop(key: str) -> None:
+    """Remove a grant and stop masking its token (caller holds ``_guard``)."""
+    grant = _grants.pop(key, None)
+    if grant is not None:
+        unregister_secret(grant.token)
+
+
+def _sweep(now: float) -> None:
+    """Drop every expired grant (caller holds ``_guard``): a token that was never revoked does not stay forever."""
+    for key in [k for k, g in _grants.items() if now >= g.scope.expires_at]:
+        _drop(key)
+
+
+def mint(scope: ChatScope, clock: Clock = time.monotonic) -> str:
+    """A fresh token for ``scope``, masked while it lives (grants keyed by its hash); expired grants go first."""
     token = secrets.token_urlsafe(TOKEN_BYTES)
     register_secret(token)
     with _guard:
-        _grants[_key(token)] = _Grant(scope)
+        _sweep(clock())
+        _grants[_key(token)] = _Grant(scope, token)
     return token
 
 
@@ -95,7 +112,7 @@ def resolve(token: str, clock: Clock = time.monotonic) -> ChatScope | None:
     with _guard:
         grant = _grants.get(key)
         if grant is not None and clock() >= grant.scope.expires_at:
-            del _grants[key]
+            _drop(key)
             grant = None
     return grant.scope if grant else None
 
@@ -114,8 +131,9 @@ def charge(token: str) -> bool:
 
 
 def revoke(token: str) -> None:
+    """End the token's grant and its masking."""
     with _guard:
-        _grants.pop(_key(token), None)
+        _drop(_key(token))
 
 
 @contextlib.contextmanager

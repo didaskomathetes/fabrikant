@@ -1,7 +1,8 @@
-"""CLI LLM provider: chat completion via `claude -p` / `copilot` instead of HTTP.
+"""CLI LLM provider: chat completion via `claude -p` / `copilot` / `opencode run` instead of HTTP.
 
-A provider with ``FABRIKANT_LLM_<NAME>_CLI=claude|copilot`` (instead of ``_URL``)
-calls the local CLI — auth comes from the CLI login, no API key.
+A provider with ``FABRIKANT_LLM_<NAME>_CLI=claude|copilot|opencode`` (instead of ``_URL``)
+calls the local CLI — auth comes from the CLI login, no API key. A UI connection with the
+built-in ``opencode`` driver (free models, ADR 0052) is such a provider as well.
 
 Reuse: the one-shot agent adapters (`backends/`) provide the process
 mechanics (Popen, pipe drain, cancel) and output parsing. The chat variants
@@ -18,24 +19,47 @@ The chat copilot (ADR 0078, "Chat copilot") passes :class:`McpAccess`: the CLI t
 tools as an MCP server over HTTP and no other tool. Such a call runs only in the sandbox, on the chat network
 behind the chat egress proxy. The token reaches the container as an environment variable (``docker run -e NAME``
 without a value); a shell built-in writes the CLI's MCP configuration into the container's ``HOME`` (a tmpfs),
-so the token is never in an argument vector or a host file.
+so the token is never in an argument vector or a host file. claude gets the tools by ``--strict-mcp-config`` with
+its built-in tools off, copilot by the allowlist ``--available-tools``; opencode gets none
+(:data:`CLIS_WITHOUT_TOOLS`).
+
+opencode has no "no tools" flag: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
+opencode's coding prompt and whose permissions deny every action on every resource. With that rule last,
+opencode offers the model no tools at all (a tool whose last matching rule is a `*` deny is dropped from the
+request), and Code Mode and subagents are off with them. Should a model still emit a tool call, opencode blocks
+it before execution and returns the denial to the model as the tool's output; the run goes on and ends with
+exit 0. opencode still adds its own system parts: today's date, an `<env>` block (working directory, workspace
+root, platform, opencode's temp directory), a short model-identity block and a one-line worktree hint. The
+session (prompt and answer) is stored in opencode's database in its data directory. On the host every call gets
+a fresh empty workdir and an empty opencode config directory, so neither a project nor the user's global
+opencode config (AGENTS.md, plugins, MCP servers) is loaded.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
 import tempfile
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import CopilotBackend
+from .backends.opencode_cli import (
+    CONFIG_CONTENT_VAR,
+    ISOLATION_ENV,
+    OpenCodeCliBackend,
+    opencode_model_ref,
+)
 from .failures import StepFailure, classify_agent_output, from_result
 from .i18n import t
 from .runmodel import FailureKind
@@ -56,6 +80,10 @@ MCP_SERVER_NAME = "fabrikant"
 #: Where the configuration is written in the container: its HOME, a tmpfs (``sandbox.SANDBOX_ENV_OVERRIDES``).
 MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
 _MCP_URL_SCHEMES = ("http", "https")
+_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_]+")
+#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
+#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
+COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
 _CLAUDE_MCP_FORMAT = (
     '{"mcpServers":{"' + MCP_SERVER_NAME + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}'
@@ -81,11 +109,16 @@ class McpAccess:
 
     url: str
     token: str = field(repr=False)
+    #: The copilot tools of this call (the scope's, already narrowed to the user's role): copilot's allowlist
+    #: offers the model exactly these.
+    tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.url)
         if parts.scheme not in _MCP_URL_SCHEMES or not parts.hostname or any(c in self.url for c in '"%\\ \n'):
             raise LlmCliError(t("llm_cli.bad_mcp_url", url=self.url), FailureKind.ENVIRONMENT)
+        if not all(_MCP_TOOL_NAME.fullmatch(tool) for tool in self.tools):
+            raise LlmCliError(f"bad MCP tool name in {self.tools!r}", FailureKind.ENVIRONMENT)
 
     def wrap(self, fmt: str, cmd: list[str]) -> list[str]:
         """``cmd`` started by the wrapper that first writes the MCP configuration (``fmt``) into the container."""
@@ -121,9 +154,16 @@ class _ClaudeChat(ClaudeCodeBackend):
         return self.mcp.wrap(_CLAUDE_MCP_FORMAT, cmd)
 
 
+def copilot_available_tools(tools: tuple[str, ...]) -> str:
+    """The ``--available-tools`` value that offers the model exactly ``tools`` of the fabrikant MCP server."""
+    return ",".join(f"mcp:{MCP_SERVER_NAME}-{tool}" for tool in tools) or COPILOT_NO_TOOLS
+
+
 class _CopilotChat(CopilotBackend):
     """`copilot` without tools/MCP/custom instructions (system prompt via stdin). With ``mcp``: the copilot's MCP
-    server instead, its tools allowed by server name, shell and file writes denied."""
+    server instead. ``--available-tools`` is the allowlist of what the model sees: exactly the scope's MCP tools
+    (``mcp:<server>-<tool>``, the filter form of copilot's runtime), or a name that matches nothing. The server is
+    also allowed by name, and shell, file, URL and memory requests are denied as a second layer."""
 
     def __init__(self, model: str = "", mcp: McpAccess | None = None):
         super().__init__(model=model)
@@ -135,7 +175,8 @@ class _CopilotChat(CopilotBackend):
             cmd += ["--model", self.model]
         cmd += ["--disable-builtin-mcps", "--no-custom-instructions"]
         if self.mcp is None:
-            return cmd + ["--available-tools", ""]
+            return cmd + ["--available-tools", COPILOT_NO_TOOLS]
+        cmd += ["--available-tools", copilot_available_tools(self.mcp.tools)]
         cmd += ["--additional-mcp-config", f"@{MCP_CONFIG_PATH}", "--allow-tool", MCP_SERVER_NAME]
         # Only the MCP server: no shell, no file reads or writes (the token file lives in HOME), no fetches.
         for kind in ("shell", "write", "read", "url", "memory"):
@@ -143,7 +184,103 @@ class _CopilotChat(CopilotBackend):
         return self.mcp.wrap(_COPILOT_MCP_FORMAT, cmd)
 
 
-CLIS = ("claude", "copilot")
+OPENCODE = "opencode"
+OPENCODE_CHAT_AGENT = "fabrikant-chat"
+# opencode's built-in agent that names each new session with a second model request (session/title.ts).
+OPENCODE_TITLE_AGENT = "title"
+OPENCODE_CONFIG_DIR_VAR = "OPENCODE_CONFIG_DIR"
+# opencode 2.x permission rules (last match wins): deny every action on every resource.
+OPENCODE_DENY_ALL = ({"action": "*", "resource": "*", "effect": "deny"},)
+# An empty or blank system prompt would make opencode fall back to its coding prompt (an agent `system` of "" counts
+# as unset, and `{file:…}` substitutes the trimmed content), so a call without one gets this.
+OPENCODE_DEFAULT_SYSTEM = "You are a helpful assistant. Answer in plain text."
+
+
+def opencode_chat_config(model_ref: str, system_ref: str) -> str:
+    """`OPENCODE_CONFIG_CONTENT` of a chat call (opencode 2.x format).
+
+    The system prompt is not inlined: opencode substitutes ``{file:…}`` with the file's content (escaped,
+    relative paths against the cwd) and does not substitute again inside it, so a ``{env:…}``/``{file:…}``
+    in the prompt stays text and the prompt has no size limit of an environment variable. The substitution
+    runs on the raw text before JSON parsing, so the path is written unescaped (``ensure_ascii=False``): a
+    ``\\u00fc`` escape would name a file that does not exist, and opencode substitutes a missing file with "".
+
+    The title agent is disabled (one model request per call, not a second one for the session title), and
+    sharing is off."""
+    return json.dumps(
+        {
+            "model": model_ref,
+            "default_agent": OPENCODE_CHAT_AGENT,
+            "agents": {
+                OPENCODE_CHAT_AGENT: {
+                    "mode": "primary",
+                    "system": f"{{file:{system_ref}}}",
+                    "permissions": list(OPENCODE_DENY_ALL),
+                },
+                OPENCODE_TITLE_AGENT: {"disabled": True},
+            },
+            "permissions": list(OPENCODE_DENY_ALL),
+            "snapshots": False,
+            "share": "disabled",
+            "update": "disable",
+        },
+        ensure_ascii=False,
+    )
+
+
+class _OpenCodeChat(OpenCodeCliBackend):
+    """`opencode run --standalone` as a plain chat completion: own agent, every permission denied.
+
+    ``--standalone`` starts a private server for the call, so a background opencode service of the user
+    (which would ignore this call's config) is never used. Prompt via stdin like the agent backend."""
+
+    def __init__(self, model: str, system_ref: str, config_dir: str | None = None):
+        super().__init__(model=opencode_model_ref(model))
+        self.system_ref = system_ref
+        self.config_dir = config_dir
+
+    def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
+        # No connection lookup (the agent backend's `<connection>/<model>`): the provider is already resolved.
+        return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+    def _env(self) -> dict:
+        env = {CONFIG_CONTENT_VAR: opencode_chat_config(self.model, self.system_ref), **ISOLATION_ENV}
+        if self.config_dir:
+            env[OPENCODE_CONFIG_DIR_VAR] = self.config_dir
+        return env
+
+    def _build_cmd(self) -> list[str]:
+        return [
+            "opencode",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--model",
+            self.model,
+            "--agent",
+            OPENCODE_CHAT_AGENT,
+        ]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        res = super()._parse(out, err, returncode)
+        if res["status"] == "done" and not res["text"].strip():
+            # Exit 0 without a text part (e.g. only reasoning): no answer to return.
+            return {**res, "status": "failed", "text": f"opencode: no answer (exit {returncode}, no text output)"}
+        return res
+
+
+CLIS = ("claude", "copilot", OPENCODE)
+#: CLIs that get no copilot tools in the chat. opencode 2.2.5 connects MCP servers asynchronously and a one-shot
+#: `opencode run` takes the tool list of its first request before the server is connected: the fabrikant tools
+#: would show up from the second request at the earliest, so in practice never. Its chat runs without tools for
+#: everyone (degraded, not refused) until opencode waits for its MCP servers.
+CLIS_WITHOUT_TOOLS = frozenset({OPENCODE})
+
+
+def offers_tools(cli: str) -> bool:
+    """Whether the chat copilot's tools reach ``cli`` (see :data:`CLIS_WITHOUT_TOOLS`)."""
+    return cli not in CLIS_WITHOUT_TOOLS
 
 
 @contextlib.contextmanager
@@ -156,6 +293,33 @@ def _workdir(sandboxed: bool) -> Iterator[str]:
     with tempfile.TemporaryDirectory(prefix="fabrikant-llm-") as tmp:
         sandbox.init_scratch_repo(tmp)
         yield tmp
+
+
+class _OpenCodeDirs(NamedTuple):
+    workdir: str
+    system_ref: str  # the system prompt file as opencode resolves it (relative to the workdir in the sandbox)
+    config_dir: str | None  # empty opencode config directory (host only)
+
+
+@contextlib.contextmanager
+def _opencode_dirs(system: str, sandboxed: bool) -> Iterator[_OpenCodeDirs]:
+    """Directories of one opencode call. Sandbox: the throwaway repository as for the other CLIs. Host: a fresh
+    temporary directory per call with an empty workdir, an empty config directory and the system prompt beside
+    them (outside the workdir); all removed afterwards. A blank system prompt becomes
+    :data:`OPENCODE_DEFAULT_SYSTEM`."""
+    if not system.strip():
+        system = OPENCODE_DEFAULT_SYSTEM
+    if sandboxed:
+        with _workdir(True) as workdir, _system_file(system, workdir, True) as system_ref:
+            yield _OpenCodeDirs(workdir, system_ref, None)
+        return
+    with tempfile.TemporaryDirectory(prefix="fabrikant-opencode-") as tmp:
+        root = Path(tmp)
+        workdir, config_dir, system_file = root / "work", root / "config", root / "system.md"
+        workdir.mkdir()
+        config_dir.mkdir()
+        system_file.write_text(system, encoding="utf-8")
+        yield _OpenCodeDirs(str(workdir), str(system_file), str(config_dir))
 
 
 @contextlib.contextmanager
@@ -215,6 +379,12 @@ def _call(
     if (mcp is not None or chat) and not sandboxed:
         # The copilot's tools only ever reach a sandboxed CLI (ADR 0078, "Chat copilot", 4).
         raise LlmCliError(t("llm_cli.mcp_needs_sandbox", var=sandbox.ENABLE_VAR), FailureKind.ENVIRONMENT)
+    if cli == OPENCODE:
+        if mcp is not None:  # see offers_tools
+            raise LlmCliError(t("llm_cli.mcp_unsupported", cli=cli), FailureKind.ENVIRONMENT)
+        with _opencode_dirs(system, sandboxed) as dirs:
+            backend = _with_mcp(_OpenCodeChat(model, dirs.system_ref, dirs.config_dir), None, chat)
+            return _run(backend, user, dirs.workdir, timeout, cancel_event)
     with _workdir(sandboxed) as workdir:
         if cli == "claude":
             with _system_file(system, workdir, sandboxed) as system_file:

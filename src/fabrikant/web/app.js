@@ -3652,10 +3652,13 @@ async function refreshLlm() {
     if (seq !== llmSeq) return; // a newer call is (or was) in flight: its answer counts
     const providers = data.providers || [];
     const prev = sel.value || data.active;
-    sel.innerHTML = providers.map((p) =>
+    // Listed but none active (the built-in opencode connection is never active by fallback): a "choose" entry
+    // first, so the dropdown does not show a provider the chat would not use and picking it fires `change`.
+    const choose = providers.length && !data.active ? llmPlaceholder("llm.choose", t("llm.choose")) : "";
+    sel.innerHTML = choose + providers.map((p) =>
       `<option value="${esc(p.name)}"${p.name === data.active ? " selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
-    if (!sel.value && prev) sel.value = prev;
+    if (!sel.value && prev && data.active) sel.value = prev;
     sel.disabled = !providers.length;
     // Nothing selectable: point to Settings — only for whoever can add a connection there.
     hint.hidden = providers.length > 0 || !canEditConnections();

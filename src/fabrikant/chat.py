@@ -639,7 +639,7 @@ def _ask_cli(
         res = llm_registry.complete(prov, sys_prompt, message, chat_sandbox=True, **common)
         return res["text"], res["finish_reason"]
     with copilot_scope.minted(scope) as token:
-        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token)
+        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token, tuple(sorted(scope.tools)))
         res = llm_registry.complete(prov, sys_prompt, message, mcp=access, **common)
     return res["text"], res["finish_reason"]
 
@@ -667,7 +667,9 @@ def _llm_chat(
     if _cancelled(cancel_event):
         return t("chat.cancelled")
     scope = None
-    if tool_user is not None and auth.mode() != auth.MODE_NONE and tool_user.role in auth.ROLES:
+    # A CLI the tools cannot reach answers without them for everyone (llm_cli.CLIS_WITHOUT_TOOLS), not refused.
+    tools_reach = not prov.get("cli") or llm_cli.offers_tools(prov["cli"])
+    if tools_reach and tool_user is not None and auth.mode() != auth.MODE_NONE and tool_user.role in auth.ROLES:
         scope = copilot_scope.for_user(
             tool_user,
             req_id,
@@ -684,7 +686,13 @@ def _llm_chat(
         return t("chat.llm_failed", error=e)
     if not text:
         return t("chat.llm_empty", reason=finish_reason)
-    return text.strip() + ("" if scope is not None else t("chat.tools_need_login"))
+    if scope is not None:
+        note = ""
+    elif tools_reach:
+        note = t("chat.tools_need_login")
+    else:
+        note = t("chat.tools_not_for_cli", cli=prov["cli"])
+    return text.strip() + note
 
 
 def _chat(

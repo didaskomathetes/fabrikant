@@ -1,7 +1,7 @@
 """CLI LLM providers with the agent sandbox off and on (``fabrikant.llm_cli``).
 
-Real process handling and, in the ``docker`` runtime, a real agent container; only the ``claude`` and
-``copilot`` programs are stand-ins (see the ``agent_runtime`` fixture).
+Real process handling and, in the ``docker`` runtime, a real agent container; only the ``claude``,
+``copilot`` and ``opencode`` programs are stand-ins (see the ``agent_runtime`` fixture).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from fabrikant import llm, llm_cli, sandbox
+from fabrikant import connections, llm, llm_cli, sandbox
 
 CONTAINER_CWD = "cwd=/work/repo"
 
@@ -33,7 +33,7 @@ def _ask(cli: str, user: str) -> str:
     return llm.complete(provider, "be-brief", user, timeout=120)["text"]
 
 
-@pytest.mark.parametrize("cli", llm_cli.CLIS)
+@pytest.mark.parametrize("cli", sorted(c for c in llm_cli.CLIS if llm_cli.offers_tools(c)))
 def test_cli_gets_system_and_user_prompt(agent_runtime, temp_root, cli):
     answer = _ask(cli, "hello")
 
@@ -53,7 +53,7 @@ def test_concurrent_calls_do_not_share_anything(agent_runtime, temp_root):
     assert list(temp_root.iterdir()) == []
 
 
-@pytest.mark.parametrize("cli", llm_cli.CLIS)
+@pytest.mark.parametrize("cli", sorted(c for c in llm_cli.CLIS if llm_cli.offers_tools(c)))
 def test_chat_tools_reach_the_cli_only_in_memory(agent_runtime, temp_root, monkeypatch, cli):
     """ADR 0078, "Chat copilot", 2: the token travels as an environment variable, a shell built-in writes the
     MCP configuration into the container's HOME (0600), the variable is gone before the CLI starts, and the token
@@ -63,7 +63,7 @@ def test_chat_tools_reach_the_cli_only_in_memory(agent_runtime, temp_root, monke
     monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")  # the stand-ins need no network
     token = "tok-" + "a" * 40
     provider = {"name": cli, "url": "", "cli": cli, "model": "m", "key": ""}
-    access = llm_cli.McpAccess("http://host.docker.internal:8765/api/chat/mcp", token)
+    access = llm_cli.McpAccess("http://host.docker.internal:8765/api/chat/mcp", token, ("get_spec",))
 
     if agent_runtime == "kubernetes":  # no per-execution egress profile there yet: refused, never on the agents' egress
         with pytest.raises(llm_cli.LlmCliError, match="egress"):
@@ -88,3 +88,41 @@ def test_chat_tools_never_reach_a_cli_on_the_host(monkeypatch, temp_root):
 
     with pytest.raises(llm_cli.LlmCliError, match=sandbox.ENABLE_VAR):
         llm.complete(provider, "s", "u", timeout=5, mcp=llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t"))
+
+
+def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp_root, monkeypatch):
+    """The built-in opencode connection (free models) is a provider for chat and `llm` steps: the shared
+    `llm.complete` reaches the `opencode` program with the chat agent, deny-all permissions and the system prompt."""
+    builtin = connections.Connection(
+        name="free",
+        kind=connections.ConnectionKind.LLM,
+        driver=connections.DRIVER_OPENCODE,
+        model="deepseek-v4.1-flash-free",
+    )
+    monkeypatch.setattr(connections, "db_connections", lambda kind: [builtin])
+
+    provider = llm.get_provider("free")
+    assert provider is not None
+    res = llm.complete(provider, "be-brief", "hello", timeout=120)
+
+    answer = res["text"]
+    assert "system=be-brief user=hello " in answer
+    assert "model=opencode/deepseek-v4.1-flash-free agent=fabrikant-chat denied=all" in answer
+    assert (CONTAINER_CWD in answer) is (agent_runtime != "host")
+    assert res["usage"]["prompt_tokens"] == 7 and res["usage"]["completion_tokens"] == 3
+    assert list(temp_root.iterdir()) == []
+
+
+def test_opencode_chat_runs_in_the_chat_sandbox_without_tools(agent_runtime, temp_root, monkeypatch):
+    """M2 (degraded): a chat call of the opencode CLI runs in the chat sandbox with every permission denied and no
+    MCP configuration."""
+    if agent_runtime != "docker":
+        pytest.skip("the chat sandbox profile: docker")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")  # the stand-ins need no network
+    provider = {"name": "oc", "url": "", "cli": llm_cli.OPENCODE, "model": "m", "key": ""}
+
+    answer = llm.complete(provider, "be-brief", "hello", timeout=120, chat_sandbox=True)["text"]
+
+    assert "system=be-brief user=hello " in answer and "denied=all" in answer
+    assert CONTAINER_CWD in answer
+    assert list(temp_root.iterdir()) == []

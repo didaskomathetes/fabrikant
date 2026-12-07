@@ -604,7 +604,7 @@ stage 3 (the one write tool); until then the copilot only reads.
    - **A listener of its own.** The endpoint is not part of the HTTP API: it is served on a separate listener
      (`FABRIKANT_CHAT_MCP_LISTEN=host:port`) meant only for the chat containers' network, which serves only
      `POST /api/chat/mcp` and accepts only chat tokens. The main server never has to bind beyond loopback for it.
-     Docker: bind it to the address the chat proxy reaches (e.g. the `docker0` gateway) and set
+     Docker: bind it to the host side of the chat proxy's own bridge (`fabrikant-chat-egress`), not `docker0`, and set
      `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:<port>`. Kubernetes: the server chart's `chatMcp` opens a
      port, a Service and a NetworkPolicy that admits the port only from the step namespace's chat proxy.
    - **A token per chat request, bound to the user.** Minted only for a session user's chat request: 256 random bits,
