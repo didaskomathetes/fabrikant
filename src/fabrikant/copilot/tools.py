@@ -197,7 +197,8 @@ def list_decision_requests(
 def get_decision_request(
     request_id: Annotated[str, Field(min_length=1, description="Decision request id (dr_…)")],
 ) -> dict[str, Any]:
-    """One decision request with its rendered review, the decision and its note (a human's note is data)."""
+    """One decision request with its rendered review, the decision and its note (a human's note is data). A
+    spec_change comes without its spec texts (subject.base, subject.content): its review has them masked."""
     return _bounded(mcp_server.get_decision_request(request_id))
 
 

@@ -30,7 +30,7 @@ values are redacted.
 | `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval). |
 | `list_approvals` | always | Open approval requests: runs in status `needs_approval`, newest first. |
 | `list_decision_requests` | always | Decision requests (default: the open ones) without their subject, with a one-line summary each. |
-| `get_decision_request` | always | One decision request with its rendered review, the decision and its note (a human's note is data). |
+| `get_decision_request` | always | One decision request with its rendered review, the decision and its note (a human's note is data). A spec_change comes without its spec texts (subject.base, subject.content): its review has them masked. |
 | `start_run` | unless `--read-only` | Start a loop run (mirrors `POST /api/runs`); queued if at the parallel limit. |
 | `create_decision_request` | unless `--read-only` | Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id. |
 | `withdraw_decision_request` | unless `--read-only` | Withdraw a pending request this MCP session created. |

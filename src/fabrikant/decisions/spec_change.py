@@ -69,6 +69,8 @@ BRANCH_PREFIX = "fabrikant/spec-change/"
 KUBERNETES_ENV = "KUBERNETES_SERVICE_HOST"
 #: ``context`` keys only fabrikant sets: the pull request of a target-repository request.
 CONTEXT_PR = "pull_request"
+#: Subject fields an agent never reads (:meth:`SpecChange.agent_subject`).
+AGENT_HIDDEN_SUBJECT = frozenset({"base", "content"})
 #: Values that reference a secret instead of holding one (``${GITHUB_TOKEN}``, ``{{ vars.x }}``, ``env:NAME``).
 _REFERENCE_RE = re.compile(r"^\s*(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.*\}\}|env:[A-Za-z_][A-Za-z0-9_]*)\s*$")
 _KEY_LINE_RE = re.compile(
@@ -426,6 +428,12 @@ class SpecChange(Kind):
             "decided_on_host": _is_target(req),
             "pull_request": dict(pr),
         }
+
+    def agent_subject(self, req: DecisionRequest) -> dict[str, Any]:
+        """Without ``base`` and ``content``: the spec texts hold secrets under keys that masking for agents does not
+        see inside a text (``DB_PASSWORT: …``), and both together are three times a spec. The review has the diff
+        and the new spec masked line by line."""
+        return {k: v for k, v in req.subject.items() if k not in AGENT_HIDDEN_SUBJECT}
 
     def response_refused(self, req: DecisionRequest) -> str:
         if not _is_target(req):

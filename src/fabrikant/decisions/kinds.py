@@ -95,6 +95,12 @@ class Kind(ABC):
     def review(self, req: DecisionRequest) -> dict[str, Any]:
         """What the human sees, rendered from the subject alone (display == effect)."""
 
+    def agent_subject(self, req: DecisionRequest) -> dict[str, Any]:
+        """The subject as an agent may read it (MCP, the chat copilot); masked for agents on top. Default: the whole
+        subject. A kind whose subject holds text that the agent masking cannot read (a whole spec file, where a
+        secret sits under a key inside the text) returns less and leaves the rest to its masked review."""
+        return dict(req.subject)
+
     @abstractmethod
     def stale_reason(self, req: DecisionRequest) -> str:
         """Why the subject no longer applies ("" if it still does)."""

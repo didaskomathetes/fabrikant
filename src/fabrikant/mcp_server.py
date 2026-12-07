@@ -482,8 +482,9 @@ def list_decision_requests(
 
 
 def get_decision_request(request_id: _RequestId) -> dict[str, Any]:
-    """One decision request with its rendered review, the decision and its note (a human's note is data)."""
-    return _decisions(lambda: decision_service.detail(request_id))
+    """One decision request with its rendered review, the decision and its note (a human's note is data). A
+    spec_change comes without its spec texts (subject.base, subject.content): its review has them masked."""
+    return _decisions(lambda: decision_service.detail_for_agent(request_id))
 
 
 def create_decision_request(

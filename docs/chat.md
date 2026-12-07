@@ -58,7 +58,7 @@ The copilot reads fabrikant through one read-only tool set (ADR 0078, "Chat copi
 | `list_runs` | runs, newest first, one line each (`project`, `status`, `limit` ≤ 50) |
 | `get_run` | one run record: status, steps, timings, failure class |
 | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
-| `list_decision_requests`, `get_decision_request` | decision requests, one with its rendered review |
+| `list_decision_requests`, `get_decision_request` | decision requests, one with its rendered review (a `spec_change` without the spec texts `base`/`content`: its review has the diff and the new spec, masked line by line) |
 | `get_schedule` | the cron outlook: next times, last run, state, one-time overrides |
 | `create_spec_change` | the one write (`operator` and up): a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
 

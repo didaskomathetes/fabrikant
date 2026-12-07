@@ -140,6 +140,15 @@ def detail(request_id: str) -> dict[str, Any]:
     return out
 
 
+def detail_for_agent(request_id: str) -> dict[str, Any]:
+    """:func:`detail` as an agent may read it: the kind's :meth:`~fabrikant.decisions.kinds.Kind.agent_subject`
+    in place of the subject (the caller still masks the whole for agents)."""
+    req = get(request_id)
+    out = detail(request_id)
+    out["subject"] = get_kind(req.kind).agent_subject(req)
+    return out
+
+
 def _run_waits_on(req: DecisionRequest) -> bool:
     """Whether ``req``'s run still waits on it (``needs_approval`` with it as its request)."""
     from ..runs import get_run

@@ -193,6 +193,32 @@ def test_a_spec_that_moves_on_before_the_approval_makes_it_stale(project):
 # ---------------------------------------------------------------- c. secrets
 
 
+PASSWORT = "hunter2-" + "x" * 12  # matches no secret pattern: only its key says it is a secret
+
+
+def test_an_agent_reads_a_spec_change_without_the_spec_texts(project):
+    """H3: `get_decision_request` (the chat tool and the stdio MCP) gives an agent the masked review and the metadata,
+    never `subject.base`/`subject.content` — the texts hold secrets under keys the agent masking cannot see inside a
+    text (`DB_PASSWORT: …`)."""
+    from fabrikant import mcp_server
+
+    project.write_text(
+        project.read_text().replace("    steps:\n", f"    env:\n      DB_PASSWORT: {PASSWORT}\n    steps:\n", 1)
+    )
+    req_id = _ask("p", {"description": "lint first"})["id"]
+    assert PASSWORT in service.get(req_id).subject["base"]  # stored whole, as the human reviews it
+
+    via_chat = json.loads(tools.call("get_decision_request", {"request_id": req_id}, _scope()).text)
+    via_mcp = mcp_server.get_decision_request(req_id)
+    for got in (via_chat, via_mcp):
+        text = json.dumps(got)
+        assert PASSWORT not in text and SECRET not in text
+        assert not {"base", "content"} & got["subject"].keys()
+        assert got["subject"]["base_hash"] and got["subject"]["result_hash"] and got["subject"]["changes"]
+        assert any("description: lint first" in ln for ln in got["review"]["diff"])
+        assert "DB_PASSWORT: ***redacted#" in got["review"]["content"]
+
+
 def test_a_new_secret_is_refused_a_kept_masked_one_is_not(project):
     refused = _ask(
         "p", {"loops": {"build": {"steps": [{"type": "shell", "cmd": "make", "env": {"API_TOKEN": NEW_TOKEN}}]}}}
