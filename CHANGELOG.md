@@ -14,15 +14,6 @@ All notable changes to fabrikant are documented here. The format follows
   (`{reason, step, decision_request}`), and the subject holds what is decided (loop, step and position, why it waits
   — the `approval_when` expression and the values that matched it, `human_gate`'s reasons —, the step's reason and
   permissions, tier, trigger, issue/PR). The inbox shows the gate with approve and reject (note required).
-  - **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
-    (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
-    now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
-  - **Breaking:** only human principals decide run gates: `FABRIKANT_TOKEN` gets `403` on `/api/approve|reject`
-    too, and the MCP tools `approve_run`/`reject_run` are removed (`--allow-approvals` and
-    `FABRIKANT_MCP_ALLOW_APPROVALS` are accepted and only warn). The chat commands `approve|reject <run>` decide
-    nothing and answer with the link to the gate. The history list, the run modal and the chat panel have no approve or
-    reject buttons any more: they link to the gate's page. `/api/approve|reject` and `fabrikant approve|reject` are
-    thin wrappers over the run's request; a run waiting on a request of another kind gets `409` with its link.
   - Approved: the run resumes at the gate, `approved_by` is the decider, the note reaches the resumed run's prompts
     as a `<human_decision>` block. Rejected: the run ends `rejected` at once, with `decision_note` saying why. The
     next run of the same loop on the same trigger key gets the newest earlier rejection (if no approval followed) as
@@ -30,6 +21,12 @@ All notable changes to fabrikant are documented here. The format follows
   - Runs paused at a run gate before this release get a `step_run` request at server start (their approval record is
     replaced by the reference); a crash between a response and the wake is caught at the next start. With the JSON
     run store run gates keep the run approval, with the same note and principal rules.
+  - A response that arrives while the run is still writing its pause is kept (the request is not marked stale), and
+    the run is woken once the pause is written — for `step_run`, `git_push` and `human_input` alike. A run whose
+    request was decided but whose wake was dropped (its loop disabled, the worker not started) gets a **Resume** action
+    in the run view and on the request's page (operators), and is woken when its loop or project is enabled or
+    unpaused again (API, chat, an expired `until`; `fabrikant resume` lists them). An unreadable request keeps the gate
+    closed; a pause that cannot be written withdraws its request.
 - Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
   `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
@@ -164,6 +161,22 @@ All notable changes to fabrikant are documented here. The format follows
   capped and untrusted. The `review-pr` template ships them as the default `review_context` entries:
   they run on the host with the engine's credentials and feed the review prompt, which again checks the
   linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
+
+### Changed
+
+- **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
+  (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
+  now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
+- **Breaking:** only human principals decide run gates: `FABRIKANT_TOKEN` gets `403` on `/api/approve|reject`
+  too, and the MCP tools `approve_run`/`reject_run` are removed (`--allow-approvals` and
+  `FABRIKANT_MCP_ALLOW_APPROVALS` are accepted and only warn). The chat commands `approve|reject <run>` decide
+  nothing and answer with the link to the gate. The history list, the run modal and the chat panel have no approve or
+  reject buttons any more: they link to the gate's page. `/api/approve|reject` and `fabrikant approve|reject` are
+  thin wrappers over the run's request; a run waiting on a request of another kind gets `409` with its link.
+- **Breaking:** a decision note (every kind) and a `human_input` answer that look like a secret are refused (`422`),
+  like a request's subject: notes reach the waiting run and, for a rejected run gate, the next attempt's agent.
+- Only an agent or the API token withdraws a request as its source by name; a human user whose name equals a source
+  (e.g. `run:<id>`) is not that source.
 
 ### Fixed
 

@@ -148,8 +148,16 @@ API and MCP cannot create one.
 - **Deciding:** on the request's page in the inbox (approve, or reject with a note), `fabrikant approve <run>
   [--note …]` / `fabrikant reject <run> --note …`, `fabrikant requests approve|reject <id>`, or `POST /api/approve`
   / `/api/reject` `{project, run_id, note}`. Only a human operator decides; `FABRIKANT_TOKEN`, agents, MCP and the
-  chat never do (`403`). A rejection without a note is refused everywhere (`400`). An operator cannot withdraw a
-  `step_run` request: rejecting it says why. People see `applied` as "approved".
+  chat never do (`403`; with `FABRIKANT_AUTH=none` every caller without a token is an operator, see
+  [auth](auth.md)). A rejection without a note is refused everywhere (`400`); a note that looks like a secret is
+  refused (it reaches agents). An operator cannot withdraw a `step_run` request: rejecting it says why. People see
+  `applied` as "approved".
+- **Decided while the run pauses:** a response that arrives after the engine made the request but before the pause
+  is written is kept; once the pause is on disk the engine re-reads the request and wakes the run (also for
+  `git_push` and `human_input`). If a wake is dropped (the loop was disabled, the resume worker did not start), the
+  run view and the request's page offer **Resume** to operators (`POST /api/approve`), and enabling or unpausing the
+  loop or project (API, chat, an expired `until`) wakes such runs; `fabrikant resume|pause` lists them. A request
+  that cannot be read keeps the gate closed; a pause that cannot be written withdraws its request.
 - **Approved:** the run resumes at the gate and runs the step; `approved_by` is the decider, `decision_*` carry the
   response and the note, and an approval's note reaches the resumed run's agent and LLM prompts as a
   `<human_decision>` block.
@@ -164,7 +172,8 @@ API and MCP cannot create one.
 - **Migration:** at server start, a run paused at a run gate from before (`reason` `step`, `gate`, `tier` or
   `criticality`, no request) gets a `step_run` request built from its approval and loop, and its approval record is
   replaced by the reference; a run already approved resumes as before. With the JSON run store run gates keep the run
-  approval, with the same rules (note required to reject, stored as `decision_note`; only human principals).
+  approval, with the same rules (note required to reject, stored as `decision_note`; only human principals) — but a
+  rejection's note does not reach the next attempt (there are no requests to look it up in).
 
 ## Failure classes (ADR 0035)
 
