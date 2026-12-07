@@ -33,6 +33,25 @@ All notable changes to fabrikant are documented here. The format follows
     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
     `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
 
+- Run gates are `step_run` decision requests (ADR 0078, "Stage 2: `step_run`"): `approval: true`, `approval_when`,
+  a gate a step sets at runtime (`human_gate` among them) and the tier gate. The engine makes the request when the
+  run reaches the gate and the run waits on it; its approval record keeps only the reference
+  (`{reason, step, decision_request}`), and the subject holds what is decided (loop, step and position, why it waits
+  — the `approval_when` expression and the values that matched it, `human_gate`'s reasons —, the step's reason and
+  permissions, tier, trigger, issue/PR). The inbox shows the gate with approve and reject (note required).
+  - Approved: the run resumes at the gate, `approved_by` is the decider, the note reaches the resumed run's prompts
+    as a `<human_decision>` block. Rejected: the run ends `rejected` at once, with `decision_note` saying why. The
+    next run of the same loop on the same trigger key gets the newest earlier rejection (if no approval followed) as
+    the `decision_*` variables and a `<human_decision>` block, so the reason steers the next attempt.
+  - Runs paused at a run gate before this release get a `step_run` request at server start (their approval record is
+    replaced by the reference); a crash between a response and the wake is caught at the next start. With the JSON
+    run store run gates keep the run approval, with the same note and principal rules.
+  - A response that arrives while the run is still writing its pause is kept (the request is not marked stale), and
+    the run is woken once the pause is written — for `step_run`, `git_push` and `human_input` alike. A run whose
+    request was decided but whose wake was dropped (its loop disabled, the worker not started) gets a **Resume** action
+    in the run view and on the request's page (operators), and is woken when its loop or project is enabled or
+    unpaused again (API, chat, an expired `until`; `fabrikant resume` lists them). An unreadable request keeps the gate
+    closed; a pause that cannot be written withdraws its request.
 - Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
   `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
   `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
@@ -168,8 +187,37 @@ All notable changes to fabrikant are documented here. The format follows
   they run on the host with the engine's credentials and feed the review prompt, which again checks the
   linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
 
+### Changed
+
+- **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
+  (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
+  now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
+- **Breaking:** only human principals decide run gates: `FABRIKANT_TOKEN` gets `403` on `/api/approve|reject`
+  too, and the MCP tools `approve_run`/`reject_run` are removed (`--allow-approvals` and
+  `FABRIKANT_MCP_ALLOW_APPROVALS` are accepted and only warn). The chat commands `approve|reject <run>` decide
+  nothing and answer with the link to the gate. The history list, the run modal and the chat panel have no approve or
+  reject buttons any more: they link to the gate's page. `/api/approve|reject` and `fabrikant approve|reject` are
+  thin wrappers over the run's request; a run waiting on a request of another kind gets `409` with its link.
+- **Breaking:** a decision note (every kind) and a `human_input` answer that look like a secret are refused (`422`),
+  like a request's subject: notes reach the waiting run and, for a rejected run gate, the next attempt's agent.
+- Only an agent or the API token withdraws a request as its source by name; a human user whose name equals a source
+  (e.g. `run:<id>`) is not that source.
+
 ### Fixed
 
+- The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
+  load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
+  chat opens (the newest answer wins), is emptied on logout, and with no LLM provider it shows a hint that opens
+  Settings to whoever can add a connection there. It lists only LLM providers: the chat
+  cannot use agent connections or the built-in opencode provider.
+- The `human_input` notice on an escalated PR or issue now shows what is asked: the question, why and the options
+  (`what`, numbered `choices`) quoted under "Question", with a link to the marker comment; the answered notice
+  quotes the answer (not the note; an answer that looks like a secret is not quoted: "answer given, see the fabrikant
+  inbox"). The inbox answer form and `fabrikant requests answer` say so. Quoted text is cut at 3000 characters
+  ("full text in the inbox") and made inert: `@mentions`, `#123`/`org/repo#123`/`GH-123` references and URLs get a
+  zero-width space so they neither ping, backlink nor autolink, `[` and `![` are escaped so no link or image renders,
+  and HTML tags and comments (forged markers, `<human_decision>`) are escaped. The notice keeps its marker, so
+  builders still skip it.
 - Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
   has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
   developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs

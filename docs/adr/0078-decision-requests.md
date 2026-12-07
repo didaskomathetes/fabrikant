@@ -2,7 +2,8 @@
 
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
-start variables are as trusted as whoever starts runs; amended 2026-12-07: the chat copilot's read-only tools)
+start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
+the chat copilot's read-only tools)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -336,9 +337,9 @@ flowchart LR
    - the size cap of a `git_push` subject (3) is a constant, not configurable (#345).
 2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
    record of a run is replaced by a reference to its request (one migration of open approvals). Delivered in
-   parts: **`human_input`** first (see "Stage 2: `human_input`" below); `step_run` (run gates: `approval: true`,
-   `approval_when`, dynamic gates, `human_gate`) and `access_grant` (ADR 0059 §5a) are not part of it and stay
-   on their current mechanisms until their own part.
+   parts: **`human_input`** first (see "Stage 2: `human_input`" below), then **`step_run`** (run gates:
+   `approval: true`, `approval_when`, dynamic gates, `human_gate`, the tier gate; see "Stage 2: `step_run`"
+   below). `access_grant` (ADR 0059 §5a) stays on its current mechanism until its own part.
 3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
    state migration (#86) is done here.
 4. **`memory_change`** with ADR 0079.
@@ -445,7 +446,10 @@ to the kind.
      with the marker. fabrikant never sets it again; it removes it after an answer, or after a stale request when
      no other escalation of the item is open.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
-     configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
+     configured, otherwise the request id. Its marker keeps it out of the builder's new comments. *(Amended
+     2026-12-07: the comment quotes the question, why and options and links the marker comment, and the answered
+     notice quotes the answer, so people without inbox access see both. Quoted text is truncated and neutralized:
+     no mention pings, no HTML tags or comments. A comment is still never the channel the answer reaches work by.)*
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
@@ -473,6 +477,78 @@ to the kind.
    completed and its run woken once.
 8. **Not part of this stage.** `access` (ADR 0059 §5a) becomes `access_grant`, and run gates become `step_run`,
    each in its own part.
+
+## Stage 2: `step_run` (amendment 2026-12-07)
+
+Run gates become `step_run` requests. This section settles what decisions 2, 5, 6 and 13 leave to the kind.
+
+1. **Which gates.** Every pause of a run that is not already a request: `approval: true`, `approval_when`
+   (ADR 0017), a dynamic gate — a step result `needs_approval` without a request of its own (ADR 0010;
+   `human_gate` is one) — and the tier gate at the end of a T2+ loop, which the mapping table did not list but
+   which is a run gate like the others. A step that waits on its own request (`git_push`, `human_input`) gets no
+   second one. The engine makes the request when the run reaches the gate (source `run:<id>`, blocking) and the
+   run waits on it with the primitive of decision 6. Only the engine creates `step_run` requests: the API and
+   MCP refuse to (`403`), because a request that no run waits on decides nothing.
+2. **The subject** is the gate as the engine saw it: `run_id`, `loop`, `step` and `step_index` (none for the tier
+   gate), `gate` (`approval`, `approval_when`, `dynamic`, `human_gate`, `tier`), for `approval_when` the
+   configured expression (`when`), the values that matched it (`values`) and the readable `condition`, `why`
+   (the step's `approval_reason`), `what` (what the step will do; for `human_gate` its critical reasons),
+   `permissions`, `tier`, `trigger`, `trigger_key` (ADR 0036) and the `issue`/`pr` links. The request carries
+   `project` and `run_id`; the inbox links the run. Validated, complete or refused (decision 3, secret-shaped
+   values included), immutable. `why` and a dynamic gate's `what` can be agent-made: shown escaped, as data.
+   **The run's approval record becomes a reference** (Stages, 2): `{reason, step, decision_request}` — where the
+   run waits and on what; everything that is decided lives in the subject only.
+3. **The response** is approve (a note is optional) or reject (a note is required: `respond` refuses a rejection
+   without one with `400`, for every caller). Internal effect (decision 13): `pending → applied` or
+   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request. People see
+   `applied` as "approved". The run is woken once:
+   - **applied:** the run resumes at the gate and runs the step without a second gate; `approved_by` is the
+     decider, and the `decision_*` variables carry the response and the note.
+   - **rejected (or withdrawn):** the run ends `rejected` at once, without waiting for a run slot — as a run
+     gate's rejection does today: `rejected_by` is the decider, the `decision_*` variables (with
+     `decision_note`) are stored with the run, its workdir is removed and its retry chain is dismissed. A
+     rejection is a human's no, not a failure, so nothing retries it; the code has no retry semantics for gates.
+   - A crash between the response and the wake is caught at the next start: a run that waits on a decided request
+     is woken then. Ending (`needs_approval → rejected`) and resuming (`needs_approval → running`) are both
+     compare-and-set on the run, so it is woken exactly once.
+4. **Where the note goes: the reason steers the next attempt.** The rejected run ends; the next attempt at the
+   same work is a later run of the same project and loop on the same trigger key (ADR 0036:
+   `issue:<repo>#<n>`, `pr:<repo>#<n>`, `cron:<schedule>`) — a retry, the trigger firing again, a new PR head.
+   Such a run gets the newest `step_run` decision of its loop and key that was decided before it started, if
+   that decision is a rejection, through the trusted channel of "Stage 2: `human_input`", 3: the `decision_*`
+   variables and a `<human_decision>` block in agent and LLM prompts, rendered from the store with the run's
+   nonce. The block holds what the human decided and wrote (the request id, "rejected", the note); a fixed header
+   names the loop and the step whose gate was rejected. The cut-off at the run's start keeps the delivery stable
+   across the run's own gate and resume; a later approval of the same loop and key ends it, because the work has
+   moved past the objection. An approval's note reaches the resumed run the same way. A run whose trigger has no
+   key (a manual start, an event without an item) gets no earlier rejection — the limitation of `human_input`,
+   for the same reason: nothing says it is the same work. If a run gets both a `human_input` answer and a
+   `step_run` decision, both blocks appear, and the `decision_*` variables hold the newer of the two.
+5. **One decision path.** The inbox page of the request is the one place that decides: the step, the gate's
+   reason, the permissions and links, and approve or reject with a note. The run view, the run history list, the
+   run modal and the chat panel show that the run waits and link to that page; none of them offers its own
+   approve or reject. The server enforces the note, not the UI.
+6. **Chat.** The copilot never responds (decision 5). The chat commands `approve <run>` and `reject <run>` decide
+   nothing: they answer with the link to the request the run waits on.
+7. **The run-gate endpoints stay, as thin wrappers.** Scripts and the CLI use them; deprecating them would only
+   move the mapping into every caller. `POST /api/approve` and `/api/reject` `{project, run_id, note}` map the
+   run to the pending `step_run` request it waits on and call `respond` for the same principal: `/api/reject`
+   without a `note` is `400`, `FABRIKANT_TOKEN` and other non-human principals get `403`, a run that waits on a
+   request of another kind gets `409` with that request's link. A run whose request was decided while its wake
+   was lost is woken again by `/api/approve`. The CLI follows: `fabrikant approve <run> [--note]`,
+   `fabrikant reject <run> --note` (required). The opt-in MCP tools `approve_run`/`reject_run` are removed
+   (decision 5, ADR 0064 amendment).
+8. **Migration**, once at server start and idempotent, like "Stage 2: `human_input`", 6: a run paused on a run
+   approval without a request (reason `step`, `gate`, `tier` or `criticality`), whose approval was not given yet,
+   gets a `step_run` request built from its approval record and the loop in its spec, and its approval record is
+   replaced by the reference of 2. Nothing is resumed. An approval already given (a resume is queued) is left to
+   resume; escalations are migrated by "Stage 2: `human_input`". With the JSON run store, which has no requests,
+   run gates keep the run approval, with the same rules: a rejection needs a note, which is stored as
+   `decision_note`, and only human principals decide.
+9. **Who decides** stays as it is: a human principal with the `operator` role or above (ADR 0030) decides any run
+   gate, whatever the loop's tier; viewers see them. There is no per-tier rule today, and none is added;
+   `self_approval` (decision 7) stays follow-up #343.
+10. **Not part of this stage:** `access_grant`.
 
 ## Chat copilot: read-only tools, always sandboxed (amendment 2026-12-07)
 

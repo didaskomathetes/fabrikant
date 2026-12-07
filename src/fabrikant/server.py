@@ -50,18 +50,28 @@ from . import llm as llm_registry
 from .chat import (
     _cancel_chat,
     _chat,
-    _chat_resume,
     _finish_chat,
     _register_chat,
+    decide_run_gate,
     requeue_approved_runs,
     start_decision_recovery,
+    wake_decided_runs,
     wake_waiting_run,
 )
 from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
+from .decisions import step_run
 from .decisions.model import Actor, DecisionError
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, shutdown_launcher, start_priority_run
+from .decisions.runlink import waiting_on
+from .engine import (
+    pool_status,
+    queued_trigger_snapshot,
+    requeue_queued_runs,
+    set_decision_waker,
+    shutdown_launcher,
+    start_priority_run,
+)
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
@@ -649,6 +659,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             parsed = parse_runs([r], str(r.get("project") or ""))
             if parsed:
                 r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
+            if decision := _waiting_decision(r):
+                r = {**r, "decision": decision}
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:
@@ -883,7 +895,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self._json({"ok": ok, "cancelled": ok})
 
     def _decide_approval(self, approved: bool) -> None:
-        """Approve or reject the approval gate of a run."""
+        """Approve or reject the gate of a run: a thin wrapper over its ``step_run`` request (ADR 0078, "Stage 2:
+        ``step_run``", 7). Human principals only (``403``); ``/api/reject`` needs a ``note`` (``400``)."""
         payload = self._read_json()
         if payload is None:
             return
@@ -891,8 +904,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if not name or not run_id:
             self._json({"error": t("api.project_run_required")}, 400)
             return
+        actor = self._decision_actor
         try:
-            reply, resumed = _chat_resume(name, run_id, approved, actor=self._actor)
+            reply, resumed = decide_run_gate(name, run_id, approved, payload.get("note"), actor=actor)
+        except DecisionError as e:
+            self._json({"error": str(e)}, e.status)
+            return
         except Exception as e:
             self._json({"error": str(e)}, 400)
             return
@@ -947,6 +964,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
+        if res["state"] != pause.DISABLED:  # runs whose decided request found the loop disabled are woken now
+            wake_decided_runs(name, loop)
         self._json({"ok": True, **res})
 
     def _post_branch(self, name: str) -> None:
@@ -1592,15 +1611,18 @@ ROUTES: tuple[Route, ...] = (
         "POST",
         "/api/approve",
         _H._post_approve,
-        "Pass an approval gate; the response contains `resumed` (bool)",
-        body='{"project","run_id"}',
+        "Pass a run gate: approves the `step_run` decision request the run waits on (ADR 0078); human principals "
+        "only (`403` for `FABRIKANT_TOKEN`), `409` if the run waits on a request of another kind; the response "
+        "contains `resumed` (bool)",
+        body='{"project","run_id","note"?}',
     ),
     Route(
         "POST",
         "/api/reject",
         _H._post_reject,
-        "Reject an approval gate; the response contains `resumed` (bool)",
-        body='{"project","run_id"}',
+        "Reject a run gate: rejects the run's `step_run` decision request, which ends the run; `note` (why) is "
+        "required (`400` without), human principals only (`403`); the response contains `resumed` (bool)",
+        body='{"project","run_id","note"}',
     ),
     Route(
         "GET",
@@ -1773,6 +1795,18 @@ def _exit_on_signals() -> None:
         signal.signal(sig, _exit)
 
 
+def _waiting_decision(record: dict) -> dict | None:
+    """The decision request a ``needs_approval`` run waits on, as a list item (summary, status label) — the run's
+    approval record holds only the reference (ADR 0078 stage 2); ``None`` if it waits on none or it is unreadable."""
+    request_id = waiting_on(record)
+    if not request_id:
+        return None
+    try:
+        return decision_api.list_item(decision_service.get(request_id))
+    except DecisionError:
+        return None
+
+
 def _check_sandbox_runtime() -> None:
     """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
 
@@ -1816,6 +1850,9 @@ def serve(port: int | None = None, host: str | None = None):
     # its first poll grabs the lock before the queued runs.
     for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
         print(t("server.escalation_migrated", run_id=rid))
+    for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
+        print(t("server.gate_migrated", run_id=rid))
+    set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause
     start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))

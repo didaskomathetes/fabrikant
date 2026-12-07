@@ -17,16 +17,19 @@ the agent was given, what it did and what it answered.
 
 `POST /api/runs` returns `run_id` **before** the worker starts — the UI (`web/app.js`) then polls via
 `GET /api/run/<id>` (avoids the start race in which the new run wasn't yet visible in the history).
-`POST /api/approve`/`/api/reject` returns `resumed` (bool): `true` only if a resume worker was started for the
-run (e.g. after an approval gate); `false` if the run is already running or finished. Integrators should read
+`POST /api/approve`/`/api/reject` (a thin wrapper over the run's [`step_run` request](#run-gates-step_run-requests))
+returns `resumed` (bool): `true` only if the run is being resumed (e.g. after an approval gate); `false` if it was
+rejected, or is already running or finished. Integrators should read
 `resumed` defensively (`if (r && r.resumed)`) — older clients without the field stay compatible (additive API
 change).
 
 Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
 open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
-`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`), runs waiting at a run gate
-(`run:<id>`) and spec proposals (`proposal:<id>`). A run that waits on a decision request is listed as that request.
-The badges on a project row open the inbox filtered by that project; the run modal of a waiting run links its entry.
+`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`, `step_run`), runs waiting at a
+run gate without a request of their own (JSON run store, `run:<id>`) and spec proposals (`proposal:<id>`). A run that
+waits on a decision request is listed as that request. The badges on a project row open the inbox filtered by that
+project; the run modal and the history row of a waiting run link its entry — they have no approve or reject of
+their own.
 
 The status filter (default **open**) also shows past decisions of decision requests — approved, rejected, applied,
 failed, stale, withdrawn or all —, newest first with who decided when, the note and the result, paged with "load
@@ -40,8 +43,8 @@ status (`pending` → `approved` → `applied` | `failed` for an external effect
 `applied` | `failed` in one transaction for an internal one such as `human_input`, `pending` → `rejected`, plus `stale`
 and `withdrawn`; a kind may name a status for people, e.g. `human_input` shows "answered" and "given up"), who asked and who
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
-them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)) and
-`human_input` ([escalations](#escalations-human_input-requests)).
+them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)), `human_input`
+([escalations](#escalations-human_input-requests)) and `step_run` ([run gates](#run-gates-step_run-requests)).
 
 - **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
   or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
@@ -50,9 +53,10 @@ them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-g
   answers it with `403` — a shared token proves no human presence. With `FABRIKANT_AUTH=none` the UI and the CLI
   count as the local operator by convention: a local single-user convenience, **not** a boundary against an agent
   that has shell access on the same host (it could run the CLI itself; issue #341). Use `local` or `oidc` auth
-  where agents run on the server host; the run's own approve path (`fabrikant approve`, `POST /api/approve`, chat, MCP) refuses
-  a run that waits on an undecided request and points to the request. Chat never decides by text: `approve dr_…` gets a link.
-- **Note:** a rejection needs one (it says why), an approval may carry one. It is stored with the decision and
+  where agents run on the server host; the run's own approve path (`fabrikant approve`, `POST /api/approve`) decides
+  a run gate through its `step_run` request and refuses a run that waits on a request of another kind (`409`, with the
+  link). Chat never decides by text: `approve dr_…` or `reject <run>` gets a link. MCP has no approve or reject tool.
+- **Note:** a rejection needs one (it says why; `400` without, for every caller), an approval may carry one. It is stored with the decision and
   reaches a waiting run as the run variable `decision_note` (with `decision_status`, `decision_response` and
   `decision_result`), so a later step or a prompt (`{decision_note}`) can act on it; it is human input, entered as
   data. These flat `decision_*` names are stage-1 aliases scheduled for removal once typed step results land
@@ -60,9 +64,9 @@ them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-g
 - **Waiting:** whether a run waits is stored on the request (`blocks`; the kind gives the default — `git_push`
   blocks, but the `pr_review` fixer makes non-blocking ones). A run that made a blocking request pauses
   (`needs_approval`, `approval.decision_request`) until the response; the response wakes it (also after a server
-  restart). Rejecting the run withdraws its request. If the wake-up did not resume the run (its loop was paused or
-  disabled meanwhile, or the worker thread failed to start — logged), approving the run resumes it into the
-  decision once the request has its outcome.
+  restart). If the wake-up did not resume the run (its loop was paused or disabled meanwhile, or the worker thread
+  failed to start — logged), approving the run resumes it into the decision once the request has its outcome; a crash
+  between a response and the wake is caught at the next server start, which wakes the run once.
 - **After a crash:** an approval runs the effect at once. An effect inside the database (or none) commits in the
   same transaction as `applied`, so no crash can split them. An external effect (`git_push`) is recorded as started
   with the approval itself (`effect_started_at` and the process that runs it). If the effect raises — e.g. the host
@@ -91,7 +95,11 @@ the state; the `needs human` label and a comment on the item are its notificatio
   label (`pr-status.py escalate`); the asker is untrusted and has no store access. The item's `escalation` run (the
   [`escalation` template](templates.md#escalation)) turns the latest marker into the request — question, why, what,
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
-  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. One waiting run per item; a newer marker
+  (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
+  the options (`what`, numbered `choices`) under "Question" and links the marker comment, so people without inbox
+  access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox) and made inert:
+  `@mentions` do not ping, `#123`/`org/repo#123`/`GH-123` make no backlink, URLs are not autolinked, no link or image
+  renders, and HTML tags and comments (a forged marker, a `<human_decision>` tag) are escaped. One waiting run per item; a newer marker
   replaces an older open request (`stale`). A label set again by hand after the latest marker was decided asks a
   fresh manual question ("label set by hand"), not the old one. Only such a request (fabrikant marks it in its `context`; a creator
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
@@ -106,7 +114,10 @@ the state; the `needs human` label and a comment on the item are its notificatio
   stays and no loop picks the item up; fabrikant closes nothing. An answer is `applied` ("answered") in the
   transaction that stores it.
 - **The answer reaches the work as trusted input:** the escalation run resumes with `decision_response` and
-  `decision_note`, removes the label, grants a fresh round budget and posts a notice (without the answer). Every
+  `decision_note`, removes the label, grants a fresh round budget and posts a notice that quotes the answer (not the note),
+  neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
+  like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
+  `fabrikant requests answer` say that the answer is posted; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and
@@ -128,6 +139,48 @@ the state; the `needs human` label and a comment on the item are its notificatio
   request) gets a request built from its approval and waits on it; a run already approved resumes as before.
   Labelled items without a waiting run get their request from the next escalation run. With the JSON run store the
   escalation step keeps the run approval of ADR 0059.
+
+### Run gates: `step_run` requests
+
+A run gate is a `step_run` request (ADR 0078, "Stage 2: `step_run`"): `approval: true`, `approval_when` (ADR 0017),
+a gate a step sets at runtime (`needs_approval` without a request of its own, ADR 0010; `human_gate` is one) and the
+tier gate of a T2+ loop. The engine makes the request when the run reaches the gate and the run waits on it; the
+API and MCP cannot create one.
+
+- **What is decided** is the request's subject: the run, loop, step and its position, why the run waits (`gate`:
+  `approval`, `approval_when` with the configured expression and the values that matched it, `dynamic`, `human_gate`
+  with its critical reasons, `tier`), the step's `approval_reason` and permissions, the tier, the trigger and the
+  run's issue/PR. The run's approval record holds only a reference: `{reason, step, decision_request}`; the run view
+  shows the request's summary and links it.
+- **Deciding:** on the request's page in the inbox (approve, or reject with a note), `fabrikant approve <run>
+  [--note …]` / `fabrikant reject <run> --note …`, `fabrikant requests approve|reject <id>`, or `POST /api/approve`
+  / `/api/reject` `{project, run_id, note}`. Only a human operator decides; `FABRIKANT_TOKEN`, agents, MCP and the
+  chat never do (`403`; with `FABRIKANT_AUTH=none` every caller without a token is an operator, see
+  [auth](auth.md)). A rejection without a note is refused everywhere (`400`); a note that looks like a secret is
+  refused (it reaches agents). An operator cannot withdraw a `step_run` request: rejecting it says why. People see
+  `applied` as "approved".
+- **Decided while the run pauses:** a response that arrives after the engine made the request but before the pause
+  is written is kept; once the pause is on disk the engine re-reads the request and wakes the run (also for
+  `git_push` and `human_input`). If a wake is dropped (the loop was disabled, the resume worker did not start), the
+  run view and the request's page offer **Resume** to operators (`POST /api/approve`), and enabling or unpausing the
+  loop or project (API, chat, an expired `until`) wakes such runs; `fabrikant resume|pause` lists them. A request
+  that cannot be read keeps the gate closed; a pause that cannot be written withdraws its request.
+- **Approved:** the run resumes at the gate and runs the step; `approved_by` is the decider, `decision_*` carry the
+  response and the note, and an approval's note reaches the resumed run's agent and LLM prompts as a
+  `<human_decision>` block.
+- **Rejected:** the run ends `rejected` at once (no run slot needed), `rejected_by` is the decider, the decision is
+  stored with the run (`decision_note` says why), its workdir is removed and its retry chain dismissed.
+- **The reason steers the next attempt:** a later run of the same project and loop on the same trigger key (ADR 0036:
+  `issue:<repo>#<n>`, `pr:<repo>#<n>`, `cron:<schedule>`) gets the newest gate decision of that loop and key from
+  before it started, if it was a rejection: the `decision_*` variables (unless the item's `human_input` answer is
+  newer) and, in agent and LLM prompts, a `<human_decision>` block (request id, "rejected", the note) under a fixed
+  header naming the loop and step, with the run's `nonce`. A later approval of that loop and key ends the delivery.
+  A run without a trigger key (a manual start) gets none.
+- **Migration:** at server start, a run paused at a run gate from before (`reason` `step`, `gate`, `tier` or
+  `criticality`, no request) gets a `step_run` request built from its approval and loop, and its approval record is
+  replaced by the reference; a run already approved resumes as before. With the JSON run store run gates keep the run
+  approval, with the same rules (note required to reject, stored as `decision_note`; only human principals) — but a
+  rejection's note does not reach the next attempt (there are no requests to look it up in).
 
 ## Failure classes (ADR 0035)
 

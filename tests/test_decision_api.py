@@ -130,7 +130,7 @@ def test_respond_needs_operator_csrf_and_a_note_to_reject(local_url):
     no_csrf = {"Cookie": operator["Cookie"]}
     assert _req(url, "POST", {"response": "approve"}, headers=no_csrf)[0] == 403
     status, body, _ = _req(url, "POST", {"response": "reject"}, headers=operator)
-    assert status == 422 and "note" in json.loads(body)["error"]
+    assert status == 400 and "note" in json.loads(body)["error"]  # a request the caller must complete
     status, body, _ = _req(url, "POST", {"response": "reject", "note": "not now"}, headers=operator)
     assert status == 200, body
     assert json.loads(body)["request"]["decided_by"] == auth.OPERATOR

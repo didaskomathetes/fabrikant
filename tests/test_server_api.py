@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -318,6 +319,36 @@ def test_get_llm(fabrikant_url):
     assert "providers" in json.loads(body)
 
 
+def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
+    """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
+
+    Not listed (ADR 0052, docs/chat.md): the env agent connection and the built-in opencode provider —
+    the chat calls an LLM provider (HTTP or CLI) and can use neither."""
+    from fabrikant import llm
+
+    for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_URL", "http://o/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_MODEL", "m1")
+    LLM = connections.ConnectionKind.LLM
+    connections.save_connection(connections.Connection("oc", LLM, driver=connections.DRIVER_OPENCODE, model="free"))
+    connections.save_connection(
+        connections.Connection("hz", LLM, driver="http", endpoint="http://h/v1", model="q", is_default=True)
+    )
+    try:
+        status, body, _ = _get(f"{fabrikant_url}/api/llm")
+    finally:
+        llm.reset_cache()
+    data = json.loads(body)
+    assert status == 200
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz"]
+    assert data["active"] == "hz"
+
+
 def test_get_spec_yaml(fabrikant_url):
     status, body, headers = _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")
     assert status == 200
@@ -579,7 +610,7 @@ def test_post_chat_cancel_missing(fabrikant_url):
 def test_post_approve(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("ok-resume", True))
+    monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     data = json.loads(body)
@@ -591,7 +622,9 @@ def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
+    monkeypatch.setattr(
+        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
+    )
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     assert json.loads(body)["resumed"] is False
@@ -605,12 +638,20 @@ def test_post_reject_missing(fabrikant_url):
 def test_post_reject(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⊘ abgelehnt", False))
-    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", {"project": "uitest", "run_id": RUN_ID})
+    seen = {}
+
+    def decide(proj, rid, approve, note, actor):
+        seen.update(approve=approve, note=note, actor=actor.name)
+        return "⊘ abgelehnt", False
+
+    monkeypatch.setattr(srv, "decide_run_gate", decide)
+    body = {"project": "uitest", "run_id": RUN_ID, "note": "nicht jetzt"}
+    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", body)
     assert status == 200
     data = json.loads(body)
     assert data["reply"] == "⊘ abgelehnt"
     assert data["resumed"] is False
+    assert seen == {"approve": False, "note": "nicht jetzt", "actor": "api:127.0.0.1"}
 
 
 def test_post_llm_missing_provider(fabrikant_url):

@@ -9,10 +9,13 @@ Requests are stored directly (validated by the kind); the stale check, which ask
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import pytest
 from test_ui_browser import fabrikant_home, fabrikant_url, page  # noqa: F401
 
-from fabrikant import auth
+from fabrikant import auth, config
 from fabrikant.decisions import human_input, model, store
 from fabrikant.decisions.model import DecisionRequest
 from fabrikant.runmodel import DecisionStatus
@@ -164,3 +167,19 @@ def test_a_viewer_sees_the_question_without_controls(fabrikant_url, question, mo
         controls = "#inbox [data-act=dr-choice], #inbox #dr-answer, #inbox #dr-note, #inbox [data-act=dr-reject]"
         assert pg.locator(controls).count() == 0
         browser.close()
+
+
+def test_an_escalations_answer_form_says_the_answer_is_posted_and_the_note_is_not(page, fabrikant_url, question):
+    """The answer is quoted as a comment on the escalated PR (public on a public repository); the note stays
+    internal. A question that is not an escalation is not posted, so no warning."""
+    _goto(page, fabrikant_url, question)
+    assert page.locator("#inbox .hipublic").count() == 0
+    assert page.inner_text("#inbox label[for=dr-note]") == page.evaluate("t('inbox.answerNoteLabel')")
+    en = json.loads((config.WEB_DIR / "i18n" / "en.json").read_text())
+    assert "stays internal" in en["inbox.answerNoteLabel"]
+    assert "quoted as a comment" in en["inbox.answerPublic"] and "note stays internal" in en["inbox.answerPublic"]
+    marker = {human_input.ESCALATION_CONTEXT: {"marker": "https://host.example/o/r/pull/7#c-1"}}
+    escalated = store.decision_store().insert(replace(question, id=model.new_request_id(), context=marker))
+    _goto(page, fabrikant_url, escalated)
+    assert page.inner_text("#inbox .hipublic") == page.evaluate("t('inbox.answerPublic')")
+    assert page.get_attribute("#dr-answer", "placeholder") == page.evaluate("t('inbox.answerPlaceholderPosted')")

@@ -13,6 +13,7 @@ from helpers import load_script
 import fabrikant
 from fabrikant import config, gitops
 from fabrikant.approval import ApprovalRequest
+from fabrikant.decisions.model import DecisionRequest
 from fabrikant.engine import run_loop
 from fabrikant.failures import ConfigError
 from fabrikant.hosting import Issue, get_provider
@@ -245,10 +246,15 @@ def test_constants_match_pr_status_script():
     assert script.HUMAN_LABEL == config.HUMAN_LABEL
     assert script.ESCALATION_KINDS == config.ESCALATION_KINDS
     assert script.ESCALATE_MARKER_RE.pattern == escalation.ESCALATE_MARKER_RE.pattern
-    notice = escalation.notice("dr_" + "a" * 24, "asked", kind="blocked", question="q?")
-    assert all(
-        script.HUMAN_INPUT_NOTICE_RE.search(escalation.notice("dr_" + "a" * 24, e)) for e in escalation.NOTICE_EVENTS
+    req = DecisionRequest(
+        id="dr_" + "a" * 24,
+        kind="human_input",
+        source="run:r1",
+        subject={"question": "q?", "why": "@a <!-- x -->", "kind": "blocked"},
+        requested_by="run:r1",
+        requested_at="2026-12-07T10:00:00.000000Z",
+        response="an answer",
     )
-    assert script.HUMAN_INPUT_NOTICE_RE.search(notice)
+    assert all(script.HUMAN_INPUT_NOTICE_RE.search(escalation.notice(req, e)) for e in escalation.NOTICE_EVENTS)
     assert set(script.BUILDER_ESCALATION_KINDS) <= set(config.ESCALATION_KINDS)
     assert "escalation" in config.STEP_TYPES
