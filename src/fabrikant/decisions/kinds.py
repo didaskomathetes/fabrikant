@@ -100,6 +100,17 @@ class Kind(ABC):
 
         Raises :class:`SubjectStale` if the world moved, any other exception if the effect failed."""
 
+    def response_refused(self, req: DecisionRequest) -> str:
+        """Why no response in fabrikant decides ``req`` ("" if one does): a ``spec_change`` of a target repository
+        is decided by merging its pull request on the code host (decision 11)."""
+        return ""
+
+    def on_created(self, req: DecisionRequest) -> Mapping[str, Any] | None:
+        """Called once the request is stored: what the kind does on creation (a ``spec_change`` of a target
+        repository opens its pull request). Returns server-set ``context`` to add; raising ends the request as
+        ``failed``. Must be safe to repeat (a crash before it finished is completed later)."""
+        return None
+
     def apply_internal(self, req: DecisionRequest, conn: Any) -> str:
         """The effect of an ``internal`` kind inside the store's write transaction ``conn`` (database writes go
         through it, so they commit or roll back with the transition to ``applied``). Default: :meth:`apply`."""
@@ -144,4 +155,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push, human_input  # noqa: F401
+    from . import git_push, human_input, spec_change  # noqa: F401

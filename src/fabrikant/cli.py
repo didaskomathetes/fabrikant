@@ -17,7 +17,6 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
-    spec_proposals,
     spec_sources,
     specschema,
     templates,
@@ -493,33 +492,6 @@ def cmd_mcp(args):
     mcp_server.serve_stdio(options)
 
 
-def cmd_proposals(args):
-    """Human side of MCP spec-write: list / show / apply / reject spec-change proposals."""
-    actor = _cli_actor()
-    try:
-        if args.action == "list":
-            for pr in spec_proposals.list_proposals():
-                print(f"{pr.id}  {pr.project}  {pr.status}  by {pr.proposed_by}  {', '.join(pr.changes)}")
-        elif args.action == "show":
-            pr = spec_proposals.get_proposal(args.id)
-            print(json.dumps(pr.to_dict(), indent=2, ensure_ascii=False))
-        elif args.action == "apply":
-            if not args.yes:
-                # An applied patch can add shell steps (= code execution): show it first.
-                pr = spec_proposals.get_proposal(args.id)
-                print(json.dumps(pr.to_dict(), indent=2, ensure_ascii=False))
-                print(t("cli.proposal_confirm", id=pr.id))
-                sys.exit(1)
-            pr = spec_proposals.apply(args.id, actor)
-            print(t("cli.proposal_applied", id=pr.id, project=pr.project))
-        else:
-            pr = spec_proposals.reject(args.id, actor)
-            print(t("cli.proposal_rejected", id=pr.id, project=pr.project))
-    except spec_proposals.ProposalError as e:
-        print(t("cli.error", error=e))
-        sys.exit(1)
-
-
 def _resume_sync(project: str, run_id: str, approve: bool) -> str:
     """Synchronous resume for the CLI (daemon threads would die with the process)."""
     run = get_run(run_id, project)
@@ -590,6 +562,12 @@ def _print_request(detail: dict) -> None:
         mark = t("cli.request_protected") if f.get("protected") else ""
         print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
         print(f["patch"])
+    if review.get("diff") is not None:  # spec_change: the whole diff of the spec file (secret values masked)
+        if detail.get("response_refused"):
+            print(t("cli.request_decided_elsewhere", reason=detail["response_refused"]))
+        spec = review.get("spec") or {}
+        print(f"=== {spec.get('path', '')} ({spec.get('source', '')})")
+        print("\n".join(review["diff"]))
 
 
 def cmd_requests(args):
@@ -921,12 +899,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-approvals", action="store_true", help=t("cli.help.mcp_allow_approvals"))
     p.add_argument("--allow-spec-write", action="store_true", help=t("cli.help.mcp_allow_spec_write"))
     p.set_defaults(func=cmd_mcp)
-
-    p = sub.add_parser("proposals", help=t("cli.help.proposals"))
-    p.add_argument("action", choices=["list", "show", "apply", "reject"])
-    p.add_argument("id", nargs="?", default="")
-    p.add_argument("--yes", action="store_true", help=t("cli.help.proposals_yes"))
-    p.set_defaults(func=cmd_proposals)
 
     p = sub.add_parser("requests", help=t("cli.help.requests"))
     p.add_argument("action", choices=["list", "show", "approve", "reject", "answer"])

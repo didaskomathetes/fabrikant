@@ -192,6 +192,19 @@ class DecisionStore:
             row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
         return _decode(row)
 
+    def add_context(self, request_id: str, values: Mapping[str, Any]) -> DecisionRequest:
+        """Merge server-set ``values`` into a request's ``context`` (display data such as the pull request a
+        ``spec_change`` opened); the subject never changes."""
+        with self._sql.write_tx() as conn:
+            row = conn.execute(select(table).where(table.c.id == request_id).with_for_update()).mappings().first()
+            if row is None:
+                raise RequestNotFound(t("decisions.not_found", id=request_id))
+            context = json.loads(row["context"] or "{}") | dict(values)
+            text = json.dumps(context, sort_keys=True, ensure_ascii=False)
+            conn.execute(update(table).where(table.c.id == request_id).values(context=text))
+            row = conn.execute(select(table).where(table.c.id == request_id)).mappings().first()
+        return _decode(row)
+
     def mark_effect_started(
         self, request_id: str, owner: str = "", *, seen: DecisionRequest | None = None
     ) -> DecisionRequest:

@@ -372,7 +372,7 @@ function renderProjects() {
     }
     return `<div class="project ${p.name === state.selected ? "active" : ""}"
         data-act="select-project" data-name="${esc(p.name)}">
-      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${proposalBadge(p)}${shelvedBadge(p)}</div>
+      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
@@ -397,7 +397,7 @@ function loopSummary(p) {
 
 // Open decisions in the project view: badges with counts. They are secondary entries into the
 // approvals inbox (top-level page, see below), filtered by the project — the inbox replaced the
-// per-project lists and the spec-proposal modal.
+// per-project lists and the spec-proposal modal (spec changes are spec_change requests since ADR 0078 stage 3).
 function inboxBadge(p, n, cls, title, icon, kind) {
   if (!n) return "";
   return `<a class="apprbadge ${cls}" href="${esc(inboxHash({ project: p.name, kind }))}" data-act="nav"
@@ -409,14 +409,10 @@ function approvalBadge(p) {
   return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
 }
 
-function proposalBadge(p) {
-  const n = (p.pending_proposals || []).length;
-  return inboxBadge(p, n, "propbadge", t("proposals.badgeTitle", { n }), "✎", INBOX_PROPOSAL);
+function specChangeBadge(p) {
+  const n = (p.pending_spec_changes || []).length;
+  return inboxBadge(p, n, "propbadge", t("specChange.badgeTitle", { n }), "✎", SPEC_CHANGE);
 }
-
-// Spec change proposals (ADR 0066): diff with apply/reject, shown on the inbox detail page.
-// The server computes the diff (GET /api/spec-proposals/<id>).
-const PROPOSALS_API = "/api/spec-proposals";
 
 // Line diff (unified) in red/green; `@@` headers dimmed.
 function diffHtml(lines) {
@@ -426,46 +422,21 @@ function diffHtml(lines) {
   }).join("") + `</pre>`;
 }
 
-function loopChangeHtml(c) {
-  const body = c.kind === "changed" ? diffHtml(c.diff)
-    : diffHtml((c.kind === "added" ? c.after : c.before).split("\n").filter(Boolean).map((l) => (c.kind === "added" ? "+" : "-") + l));
-  return `<details class="proploop"><summary><span class="propkind ${esc(c.kind)}">${esc(t(`proposals.kind.${c.kind}`))}</span> ${esc(c.name)}</summary>${body}</details>`;
-}
-
-// One proposal with its diff; `error` = the last failed decision.
-function proposalHtml(d, error = "") {
-  const canDecide = d.status === "pending" && !d.error && canDecideApprovals();
-  const n = d.counts || {};
-  const fields = d.fields.map((f) => `<div class="propfield"><b>${esc(f.name)}</b> ${esc(f.before || "–")} → ${esc(f.after || "–")}</div>`).join("");
-  return `<div class="propmeta">${esc(d.project)} · ${esc(t("proposals.by", { who: d.proposed_by }))} · ${esc(fmtDateTime(d.created))}
-      · ${esc(t(`proposals.status.${d.status}`))}${d.decided_by ? ` (${esc(d.decided_by)})` : ""}</div>
-    ${d.stale ? `<div class="proposal-warn">${esc(t("proposals.stale"))}</div>` : ""}
-    ${d.error ? `<div class="proposal-warn">${esc(d.error)}</div>` : ""}
-    ${d.status === "pending" && !d.error ? `<div class="propsummary">${esc(t("proposals.summary", { added: n.added, changed: n.changed, removed: n.removed }))}</div>` : ""}
-    ${fields}${d.loops.map(loopChangeHtml).join("")}
-    <div class="proposal-err">${esc(error)}</div>
-    ${canDecide ? `<div class="propactions">
-      <button class="run" data-act="prop-apply"${d.stale ? " disabled" : ""}>${esc(t("proposals.apply"))}</button>
-      <button class="ghost" data-act="prop-reject">${esc(t("proposals.reject"))}</button></div>` : ""}`;
-}
-
 // ---- Approvals inbox (ADR proposal 0078): every decision of the instance on one page ----
 // A top-level view next to the project view (header nav "Approvals (n)"). Hash routes:
 // #/requests[?project=&kind=&status=] = list, #/requests/<id>[?project=] = one item; ids are namespaced:
-// dr_… (a decision request), run:<id> (a run gate), proposal:<id> (a spec proposal). #/approvals… (older
-// links) still work. The list (GET /api/approvals) is compact; the detail loads the request with its rendered
-// review, the run, or the proposal diff. Past decisions (status ≠ open) exist for decision requests and page by
+// dr_… (a decision request) and run:<id> (a run gate). #/approvals… (older links) still work. The list
+// (GET /api/approvals) is compact; the detail loads the request with its rendered review, or the run. Past decisions (status ≠ open) exist for decision requests and page by
 // cursor ("load more").
 const INBOX_API = "/api/approvals";
 const DECISIONS_API = "/api/decision-requests";
 const INBOX_ROUTE = "#/requests";
 const INBOX_LEGACY_ROUTE = "#/approvals";
-const INBOX_PROPOSAL = "spec_proposal";
+const SPEC_CHANGE = "spec_change";
 const INBOX_RUN_GATE = "run_gate";
 const RUN_PREFIX = "run:";
-const PROPOSAL_PREFIX = "proposal:";
 const HUMAN_INPUT = "human_input";
-const INBOX_KINDS = ["git_push", HUMAN_INPUT, INBOX_RUN_GATE, INBOX_PROPOSAL];
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, SPEC_CHANGE, INBOX_RUN_GATE];
 const INBOX_OPEN = "open";
 const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
 const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
@@ -503,7 +474,7 @@ function inboxHash({ project = "", kind = "", id = "", status = "" } = {}) {
   if (project) qs.set("project", project);
   if (kind && !id) qs.set("kind", kind);
   if (status && status !== INBOX_OPEN && !id) qs.set("status", status);
-  // The namespace colon (run:…, proposal:…) stays readable; everything else is escaped.
+  // The namespace colon (run:…) stays readable; everything else is escaped.
   const path = id ? `${INBOX_ROUTE}/${encodeURIComponent(id).replace(/%3A/g, ":")}` : INBOX_ROUTE;
   const q = qs.toString();
   return q ? `${path}?${q}` : path;
@@ -521,8 +492,8 @@ function parseRoute(hash) {
   } catch {
     parts = []; // malformed escape → the list
   }
-  // Older links: #/approvals/<kind>/<id>.
-  let id = parts.length > 1 ? (parts[0] === INBOX_PROPOSAL ? PROPOSAL_PREFIX : RUN_PREFIX) + parts[1] : parts[0] || "";
+  // Older links: #/approvals/<kind>/<id> (an old spec proposal is a spec_change request now: the list).
+  let id = parts.length > 1 ? (parts[0] === "spec_proposal" ? "" : RUN_PREFIX + parts[1]) : parts[0] || "";
   if (base === INBOX_LEGACY_ROUTE && parts.length === 1) id = "";
   const status = INBOX_STATUSES.includes(qs.get("status")) ? qs.get("status") : INBOX_OPEN;
   return { id, project: qs.get("project") || "", kind: id ? "" : qs.get("kind") || "", status };
@@ -691,7 +662,6 @@ async function loadInboxDetail(r) {
   try {
     let data;
     if (isRequestId(r.id)) data = await api(`${DECISIONS_API}/${encodeURIComponent(r.id)}`);
-    else if (r.id.startsWith(PROPOSAL_PREFIX)) data = await api(`${PROPOSALS_API}/${encodeURIComponent(r.id.slice(PROPOSAL_PREFIX.length))}`);
     else if (r.id.startsWith(RUN_PREFIX)) {
       const qs = r.project ? `?project=${encodeURIComponent(r.project)}` : "";
       data = await api(`/api/run/${encodeURIComponent(r.id.slice(RUN_PREFIX.length))}${qs}`);
@@ -743,8 +713,10 @@ function requestDecisionHtml(d) {
       ].join("")}</div>`;
   const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
     : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
+    : d.kind === SPEC_CHANGE ? specChangeReviewHtml(d.review || {})
     : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
-  const canAct = pending && canDecideApprovals();
+  // A spec in a target repository is decided by merging its pull request: the inbox only mirrors it.
+  const canAct = pending && canDecideApprovals() && !d.response_refused;
   const actions = canAct && d.kind === HUMAN_INPUT ? humanInputActionsHtml(d) : canAct ? `<div class="drrespond">
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
@@ -755,6 +727,7 @@ function requestDecisionHtml(d) {
   return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
     <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>
     ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
+    ${pending && d.response_refused ? `<div class="proposal-warn drelsewhere">${esc(d.response_refused)}</div>` : ""}
     <div class="runapproval">${meta.join("")}</div>
     ${decision}${review}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
@@ -796,6 +769,29 @@ function humanInputActionsHtml(d) {
         <button class="run" data-act="dr-answer"${d.stale_reason ? " disabled" : ""}>${esc(t("inbox.answerSend"))}</button>
         <button class="ghost" data-act="dr-reject">${esc(t("inbox.giveUp"))}</button>
       </div></div>`;
+}
+
+// spec_change review (ADR 0078 stage 3): the spec and its source, the reason (agent-written), the whole diff of
+// the file and the complete new spec beside it; secret values the change keeps or removes are masked by the server.
+// A target-repository spec links its pull request, where the decision happens.
+function specChangeReviewHtml(rv) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const spec = rv.spec || {};
+  const pr = rv.pull_request || {};
+  const prLink = /^https?:\/\//.test(pr.url || "")
+    ? `<a class="scpr" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">#${esc(pr.number ?? "")}</a>` : esc(t("specChange.prPending"));
+  return `<div class="runapproval scmeta">
+      ${row(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
+      ${spec.repo ? row(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
+      ${rv.decided_on_host ? row(t("specChange.pullRequest"), prLink) : ""}
+      ${row(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
+      ${rv.reason ? row(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
+      ${row(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
+    </div>
+    <div class="scgrid">
+      <div class="scdiff"><div class="appr-k">${esc(t("specChange.diff"))}</div>${diffHtml(rv.diff || [])}</div>
+      <div class="scfull"><div class="appr-k">${esc(t("specChange.newSpec"))}</div><pre class="propdiff scnew">${esc(rv.content || "")}</pre></div>
+    </div>`;
 }
 
 // git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
@@ -860,7 +856,6 @@ function renderInboxDetail() {
   if (inbox.detailError) body = `<div class="proposal-err">${esc(inbox.detailError)}</div>`;
   else if (!d) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
   else if (isRequestId(r.id)) body = requestDecisionHtml(d);
-  else if (r.id.startsWith(PROPOSAL_PREFIX)) body = `<h2>${esc(t("proposals.title"))}</h2>${proposalHtml(d, inbox.actionError)}`;
   else body = runDecisionHtml(d);
   const note = $("#dr-note")?.value || ""; // keep a note (and an answer) being typed across re-renders
   const answer = $("#dr-answer")?.value || "";
@@ -918,19 +913,14 @@ async function sendResponse(d, body) {
   refresh();
 }
 
-// Approve/apply (ok) or reject a run gate or proposal via their endpoints, then back to the list.
+// Approve or reject a run gate via its endpoints, then back to the list.
 async function inboxDecide(ok) {
   const r = inbox.route;
   const d = inbox.detail;
   if (!r?.id || !d) return;
-  const isProposal = r.id.startsWith(PROPOSAL_PREFIX);
-  const question = isProposal
-    ? t(ok ? "proposals.confirm.apply" : "proposals.confirm.reject", { project: d.project })
-    : t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") });
-  if (!confirm(question)) return;
+  if (!confirm(t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") }))) return;
   try {
-    if (isProposal) await postJson(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${ok ? "apply" : "reject"}`, {});
-    else await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id });
+    await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id });
   } catch (e) {
     inbox.actionError = e.detail || e.message;
     renderInboxDetail();
@@ -947,8 +937,8 @@ function onInboxClick(e) {
   switch (el.dataset.act) {
     case "inbox-open": location.hash = el.dataset.href; break;
     case "inbox-more": loadPast(false); break;
-    case "inbox-approve": case "prop-apply": inboxDecide(true); break;
-    case "inbox-reject": case "prop-reject": inboxDecide(false); break;
+    case "inbox-approve": inboxDecide(true); break;
+    case "inbox-reject": inboxDecide(false); break;
     case "dr-approve": respondRequest(true); break;
     case "dr-reject": respondRequest(false); break;
     case "dr-answer": answerRequest(null); break;

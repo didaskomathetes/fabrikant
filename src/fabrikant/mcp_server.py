@@ -36,7 +36,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, engine, spec_proposals
+from . import config, engine
 from .chat import _chat_resume, wake_waiting_run
 from .decisions import api as decision_api
 from .decisions import service as decision_service
@@ -59,10 +59,11 @@ try:
     SERVER_VERSION = importlib.metadata.version("fabrikant")
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
     SERVER_VERSION = "0.0.0+unknown"
-MCP_ACTOR = "mcp"  # audit actor for actions taken through the MCP endpoint
+MCP_ACTOR = "mcp"
+SPEC_CHANGE_KIND = "spec_change"  # audit actor for actions taken through the MCP endpoint
 READ_ONLY_ENV = "FABRIKANT_MCP_READONLY"  # truthy → mutating tools are hidden and refused
 ALLOW_APPROVALS_ENV = "FABRIKANT_MCP_ALLOW_APPROVALS"  # truthy → approve_run/reject_run are offered (opt-in)
-ALLOW_SPEC_WRITE_ENV = "FABRIKANT_MCP_ALLOW_SPEC_WRITE"  # truthy → propose_spec_change & co. are offered (opt-in)
+ALLOW_SPEC_WRITE_ENV = "FABRIKANT_MCP_ALLOW_SPEC_WRITE"  # truthy → spec_change requests may be created (opt-in)
 _TRUTHY = ("1", "true", "yes", "on")
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 1000
@@ -113,6 +114,10 @@ class McpOptions:
             Gate.APPROVAL: self.allow_approvals,
             Gate.SPEC_WRITE: self.allow_spec_write,
         }[gate]
+
+
+#: The options of the server this process serves (set by :func:`build_server`; the spec-write gate reads them).
+_active_options: McpOptions | None = None
 
 
 class Gate(StrEnum):
@@ -266,24 +271,6 @@ class SpecPatch(BaseModel):
     def to_payload(self) -> dict[str, Any]:
         """Payload for :meth:`fabrikant.specs.SpecUpdate.from_payload` (unset fields omitted)."""
         return self.model_dump(exclude_none=True, exclude_defaults=True)
-
-
-class ProposalInfo(BaseModel):
-    """A spec-change proposal. Never echoes spec contents (they may hold secrets)."""
-
-    id: str
-    project: str
-    status: spec_proposals.ProposalStatus
-    changes: list[str]
-    proposed_by: str
-    next_step: str = ""
-
-
-class ProposalList(BaseModel):
-    """Result of ``list_spec_proposals``."""
-
-    proposals: list[ProposalInfo]
-    count: int
 
 
 # --------------------------------------------------------------------------- #
@@ -539,6 +526,9 @@ def create_decision_request(
     ] = None,
 ) -> dict[str, Any]:
     """Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id."""
+    if kind == SPEC_CHANGE_KIND and not (_active_options or McpOptions.from_env()).offers(Gate.SPEC_WRITE):
+        # A spec controls what runs: asking for a change stays opt-in for MCP clients (ADR 0064).
+        raise ToolError(f"spec_change requests need --allow-spec-write ({ALLOW_SPEC_WRITE_ENV}=1)")
     body = {"kind": kind, "subject": subject, "project": project, "run_id": run_id}
     return _decisions(lambda: decision_api.create_payload(body, _mcp_agent()))
 
@@ -546,49 +536,6 @@ def create_decision_request(
 def withdraw_decision_request(request_id: _RequestId) -> dict[str, Any]:
     """Withdraw a pending request this MCP session created."""
     return _decisions(lambda: decision_api.withdraw_payload(request_id, {}, _mcp_agent(), wake_waiting_run))
-
-
-# --------------------------------------------------------------------------- #
-# Spec-write tools (opt-in; the human approves via `fabrikant proposals apply`).
-# --------------------------------------------------------------------------- #
-
-_BaseHash = Annotated[str, Field(min_length=1, description="The `_hash` returned by get_spec / get_raw_spec")]
-
-
-def _proposal_info(proposal: spec_proposals.SpecProposal) -> ProposalInfo:
-    next_step = (
-        f"a human applies it: fabrikant proposals apply {proposal.id}"
-        if proposal.status is spec_proposals.ProposalStatus.PENDING
-        else ""
-    )
-    return ProposalInfo(
-        id=proposal.id,
-        project=proposal.project,
-        status=proposal.status,
-        changes=proposal.changes,
-        proposed_by=proposal.proposed_by,
-        next_step=next_step,
-    )
-
-
-def propose_spec_change(project: _Project, base_hash: _BaseHash, patch: SpecPatch) -> ProposalInfo:
-    """Propose a spec change for human approval; nothing is written until a human applies it.
-
-    The change is validated against the current spec (full schema validation) and refused if
-    invalid or if ``base_hash`` is stale.
-    """
-    try:
-        return _proposal_info(spec_proposals.propose(project, patch.to_payload(), base_hash, MCP_ACTOR))
-    except spec_proposals.ProposalError as e:
-        raise ToolError(str(e)) from e
-
-
-def list_spec_proposals(
-    status: Annotated[spec_proposals.ProposalStatus | None, Field(description="Only this status")] = None,
-) -> ProposalList:
-    """List spec-change proposals (pending / applied / rejected), newest first."""
-    proposals = [_proposal_info(p) for p in spec_proposals.list_proposals(status)]
-    return ProposalList(proposals=proposals, count=len(proposals))
 
 
 # --------------------------------------------------------------------------- #
@@ -643,14 +590,14 @@ TOOLS: tuple[ToolDef, ...] = (
     ToolDef("withdraw_decision_request", withdraw_decision_request, Gate.MUTATING, _hints(idempotent=True)),
     ToolDef("approve_run", approve_run, Gate.APPROVAL, _hints()),
     ToolDef("reject_run", reject_run, Gate.APPROVAL, _hints(destructive=True)),
-    ToolDef("propose_spec_change", propose_spec_change, Gate.SPEC_WRITE, _hints()),
-    ToolDef("list_spec_proposals", list_spec_proposals, Gate.SPEC_WRITE, _READ),
 )
 
 
 def build_server(options: McpOptions | None = None) -> MCPServer:
     """MCP server offering the tools ``options`` allow (others are not registered → refused)."""
+    global _active_options
     options = options or McpOptions.from_env()
+    _active_options = options
     server = MCPServer(SERVER_NAME, version=SERVER_VERSION)
     for tool in TOOLS:
         if options.offers(tool.gate):

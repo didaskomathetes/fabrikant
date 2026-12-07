@@ -1,0 +1,131 @@
+"""The ``spec_change`` kind's parts (ADR 0078, "Stage 3: ``spec_change``"): the subject, secrets, masking, sources."""
+
+from __future__ import annotations
+
+import pytest
+
+from fabrikant import config, specs
+from fabrikant.decisions import kinds, spec_change
+from fabrikant.decisions.kinds import EffectClass
+from fabrikant.decisions.model import RequestInvalid
+from fabrikant.secrets import MASKED_VALUE
+
+TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+@pytest.fixture(autouse=True)
+def _english(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    monkeypatch.delenv(spec_change.KUBERNETES_ENV, raising=False)
+
+
+@pytest.fixture
+def project(projects_dir, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    path = projects_dir / "p.fabrikant.yaml"
+    path.write_text(f"name: p\nroot: {root}\nloops:\n  build:\n    steps:\n      - {{type: shell, cmd: make}}\n")
+    return path
+
+
+def test_registered_as_an_external_kind_with_a_reconciler():
+    kind = kinds.get_kind("spec_change")
+    assert kind.effect is EffectClass.EXTERNAL and kind.blocks is False
+    assert type(kind).find_applied is not kinds.Kind.find_applied
+
+
+@pytest.mark.parametrize(
+    ("base", "new", "refused"),
+    [
+        ("a: 1\n", f"a: 1\nb: {TOKEN}\n", True),  # a secret-shaped value
+        ("a: 1\n", f"a: 1\n# {TOKEN}\n", True),  # also in a comment
+        ("a: 1\n", "a: 1\napi_key: literal-value\n", True),  # a literal under a secret key
+        ("a: 1\n", "a: 1\napi_key: ${API_KEY}\n", False),  # a reference
+        (f"t: {TOKEN}\n", "t: x\n", False),  # removing one
+        (f"api_key: {TOKEN}\nb: 1\n", f"api_key: {TOKEN}\nb: 2\n", False),  # keeping one
+        ("max_tokens: 1\n", "max_tokens: 2\n", False),  # not a secret key
+    ],
+)
+def test_introduced_secrets(base, new, refused):
+    assert bool(spec_change.introduced_secrets(base, new)) is refused
+
+
+def test_unmask_takes_the_base_value_and_refuses_a_mask_without_one():
+    base = {"l": {"env": {"TOKEN": "s3cret"}, "steps": [{"cmd": "a"}]}}
+    assert spec_change._unmask({"l": {"env": {"TOKEN": MASKED_VALUE}}}, base) == {"l": {"env": {"TOKEN": "s3cret"}}}
+    with pytest.raises(RequestInvalid):
+        spec_change._unmask({"l": {"env": {"NEW": MASKED_VALUE}}}, base)
+
+
+def test_mask_line_fingerprints_secret_keys_and_keeps_references():
+    masked = spec_change.mask_line(f"    API_TOKEN: {TOKEN}")
+    assert TOKEN not in masked and masked.startswith("    API_TOKEN: ***redacted#")
+    assert spec_change.mask_line(f"    API_TOKEN: {TOKEN}") == masked  # stable within the process: diffable
+    assert spec_change.mask_line("    API_TOKEN: ${API_TOKEN}") == "    API_TOKEN: ${API_TOKEN}"
+    assert spec_change.mask_line("    cmd: make") == "    cmd: make"
+    assert TOKEN not in spec_change.mask_line(f"    cmd: curl -H 'Authorization: Bearer {TOKEN}'")
+
+
+def test_summarize():
+    base = "name: p\nloops:\n  a: {x: 1}\n  b: {x: 1}\n"
+    new = "name: p\ndescription: d\nloops:\n  a: {x: 2}\n  c: {x: 1}\n"
+    assert spec_change.summarize(base, new) == [
+        "loop a changed",
+        "loop b removed",
+        "loop c added",
+        "field description changed",
+    ]
+    assert spec_change.summarize(base, base + "# comment\n") == ["text changed (comments or formatting)"]
+
+
+def test_build_subject_is_complete(project):
+    subject = spec_change.build_subject(
+        {"base_hash": specs.spec_hash(project), "patch": {"description": "d"}, "reason": " why "}, project="p"
+    )
+    assert subject["spec"] == {"project": "p", "source": "projects_dir", "path": "p.fabrikant.yaml", "repo": ""}
+    assert subject["base"] == project.read_text() and "description: d" in subject["content"]
+    assert subject["result_hash"] == spec_change._sha(subject["content"]) and subject["reason"] == "why"
+    assert subject["source_revision"] == "" and subject["changes"] == ["field description changed"]
+
+
+@pytest.mark.parametrize(
+    ("subject", "message"),
+    [
+        ({"base_hash": "", "patch": {"description": "d"}}, "base_hash"),
+        ({"base_hash": "x", "patch": {"description": "d"}, "content": "x"}, "either"),
+        ({"base_hash": "0" * 64, "patch": {"description": "d"}}, "changed since"),
+        ({"patch": {"loops": {"x": {"steps": [{"type": "nope"}]}}}}, "invalid"),
+        ({"patch": {"max_parallel": "many"}}, "invalid"),
+        ({"content": "name: other\nroot: /\nloops:\n  a:\n    steps:\n      - {type: shell, cmd: x}\n"}, "rename"),
+        ({"content": f"name: p\nroot: /tmp\nloops: {{}}\n# {MASKED_VALUE}\n"}, "masked"),
+    ],
+)
+def test_build_subject_refuses(project, subject, message):
+    subject = {"base_hash": specs.spec_hash(project), **subject}
+    with pytest.raises(RequestInvalid, match=message):
+        spec_change.build_subject(subject, project="p")
+
+
+def test_build_subject_refuses_no_change_and_too_large(project, monkeypatch):
+    h = specs.spec_hash(project)
+    with pytest.raises(RequestInvalid, match="as it is"):
+        spec_change.build_subject({"base_hash": h, "content": project.read_text()}, project="p")
+    monkeypatch.setattr(spec_change, "MAX_CONTENT_BYTES", 10)
+    with pytest.raises(RequestInvalid, match="larger"):
+        spec_change.build_subject({"base_hash": h, "patch": {"description": "d"}}, project="p")
+
+
+def test_projects_dir_is_refused_on_kubernetes(project, monkeypatch):
+    monkeypatch.setenv(spec_change.KUBERNETES_ENV, "10.0.0.1")
+    with pytest.raises(RequestInvalid, match="Kubernetes"):
+        spec_change.spec_source("p")
+
+
+def test_a_bundled_spec_cannot_change(tmp_path, monkeypatch):
+    bundled = config.BUNDLED_PROJECTS_DIR
+    bundled.mkdir(parents=True)
+    (bundled / "demo.fabrikant.yaml").write_text(f"name: demo\nroot: {tmp_path}\nloops: {{}}\n")
+    with pytest.raises(RequestInvalid, match="neither"):
+        spec_change.spec_source("demo")
+    with pytest.raises(RequestInvalid, match="unknown project"):
+        spec_change.spec_source("nope")

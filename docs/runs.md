@@ -24,14 +24,14 @@ change).
 
 Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
 open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
-`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`), runs waiting at a run gate
-(`run:<id>`) and spec proposals (`proposal:<id>`). A run that waits on a decision request is listed as that request.
+`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`, `spec_change`) and runs
+waiting at a run gate (`run:<id>`). A run that waits on a decision request is listed as that request.
 The badges on a project row open the inbox filtered by that project; the run modal of a waiting run links its entry.
 
 The status filter (default **open**) also shows past decisions of decision requests — approved, rejected, applied,
 failed, stale, withdrawn or all —, newest first with who decided when, the note and the result, paged with "load
-more". The list comes from `GET /api/approvals` (`?status=` with `next_cursor` for past decisions); run gates and
-proposals use the endpoints above, decision requests `POST /api/decision-requests/<id>/respond`.
+more". The list comes from `GET /api/approvals` (`?status=` with `next_cursor` for past decisions); run gates use the
+endpoints above, decision requests `POST /api/decision-requests/<id>/respond`.
 
 ### Decision requests (ADR proposal 0078)
 
@@ -40,8 +40,8 @@ status (`pending` → `approved` → `applied` | `failed` for an external effect
 `applied` | `failed` in one transaction for an internal one such as `human_input`, `pending` → `rejected`, plus `stale`
 and `withdrawn`; a kind may name a status for people, e.g. `human_input` shows "answered" and "given up"), who asked and who
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
-them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)) and
-`human_input` ([escalations](#escalations-human_input-requests)).
+them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)),
+`human_input` ([escalations](#escalations-human_input-requests)) and `spec_change` ([spec changes](#spec-changes-spec_change-requests)).
 
 - **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
   or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
@@ -81,6 +81,37 @@ them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-g
   <choice or text>, note}`, or `{action: give_up, note}` to give up), `POST …/<id>/withdraw`. List items and the
   detail carry `status_label`, the kind's name of the status. CLI `fabrikant requests list|show|approve|reject|answer`;
   MCP tools in [mcp.md](mcp.md).
+
+### Spec changes: `spec_change` requests
+
+A change to a project spec is a `spec_change` request (ADR 0078, "Stage 3: `spec_change`"), asked by the chat
+copilot (`create_spec_change`), an MCP client (`create_decision_request`, with `--allow-spec-write`) or the API. The
+creator sends `{base_hash, patch | content, reason?}`; fabrikant renders the complete new spec from the file at that
+hash, validates exactly those bytes and stores the spec's identity and source, the source revision, `base_hash`, the
+base text, the complete new text and its hash. Refused: a stale `base_hash`, an invalid spec, a renamed project, more
+than 256 KiB, a masked value without a value in the spec, and secret values the change adds or changes (a token, a
+key, a literal under a secret-looking key, also in comments; `${NAME}` references, kept and removed secrets are fine).
+
+- **Review:** the whole diff of the file and the complete new spec beside it; values of secret-looking keys the spec
+  keeps or removes are shown as a fingerprinted mask.
+- **Projects directory:** the response decides; reject needs a note. Approval writes the file with a compare-and-set on
+  its hash (base → written, `.bak` kept; already the result → done; anything else → `stale`). It is an external
+  effect: after a crash, startup reconciliation compares the file's hash with the expected result hash, records an
+  earlier write, writes again from the base, or fails a request whose spec moved on. Refused when the server runs in
+  a Kubernetes pod (`KUBERNETES_SERVICE_HOST`): its disk is not durable.
+- **Target repository** (`.fabrikant/fabrikant.yaml`, ADR 0047; the project needs `github: owner/name`): on creation
+  fabrikant commits the complete spec to `fabrikant/spec-change/<request id>` on the code host and opens a pull request
+  against the default branch (the request id is in the commit, the branch is the idempotency key). The merge decides:
+  the server's reconcile (about every two minutes) records a merge as `applied` (decided by `host:<login>`, the note
+  links the pull request) and a close as `rejected`; fabrikant refuses a response, and the inbox shows the pull request
+  without response controls. A crash before the pull request was opened is completed by that reconcile; a host error
+  at creation fails the request. The stale check is the local checkout at creation; the host's diff is what the
+  human merges.
+- **Later suggestions:** the chat copilot's prompt carries the latest decided `spec_change` requests of each project
+  as trusted `<human_decision>` blocks (outcome and note; the agent's reason follows as untrusted context).
+- **Migration:** at server start, pending JSON proposals of `fabrikant mcp` (`state/spec-proposals`) become pending
+  requests (`context.migrated_from`); ones that no longer apply are closed as rejected with the reason; decided ones
+  stay as a read-only archive in `state/spec-proposals/decided`.
 
 ### Escalations: `human_input` requests
 

@@ -5,7 +5,7 @@ or via the LLM copilot.
 
 **Commands:** `help`, `list`, `show <project>`, `run <project> <loop> [note]` (German alias `lauf`; start a run),
 `runs [project]`, `log <run_id>`, `approve <run_id>`, `reject <run_id>`, `pause|resume|disable <project> [loop]`,
-`alert test [project]`, `apply <project>`
+`alert test [project]`
 
 ## LLM copilot
 
@@ -25,11 +25,9 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 The active provider is persisted in `state/active_llm` (survives restarts); the default is the first configured
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The prompt holds a
 short summary (projects, their loops with the latest run status, the number of open decision requests); the copilot
-reads everything else through its [tools](#tools). If it proposes a spec change (a complete spec in a yaml block),
-it is validated and waits for `apply <project>` (admin; nothing is written without consent); a proposal that
-contains a masked secret value (`***redacted***`) is refused, since applying it would overwrite the secret. Thinking output (`reasoning_content`/`reasoning` or
-`<think>…</think>` in the answer) is kept out of the visible answer and out of the proposal. An open yaml fence at
-the end (truncated answer) is still recovered if the YAML parses completely; the chat then shows a truncation note.
+reads everything else through its [tools](#tools). It changes a spec only by asking a human: `create_spec_change`
+makes a `spec_change` decision request ([below](#spec-changes)); nothing is written until a human decides. Thinking
+output (`reasoning_content`/`reasoning` or `<think>…</think>` in the answer) is kept out of the visible answer.
 While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar.
@@ -54,6 +52,7 @@ The copilot reads fabrikant through one read-only tool set (ADR 0078, "Chat copi
 | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
 | `list_decision_requests`, `get_decision_request` | decision requests, one with its rendered review |
 | `get_schedule` | the cron outlook: next times, last run, state, one-time overrides |
+| `create_spec_change` | the one write: a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
 
 Nothing in the set starts, pauses, cancels or decides anything, or reaches connections, providers or secrets.
 Results are masked like everything fabrikant hands to an agent (secret-looking keys, secret patterns, known secret
@@ -71,6 +70,18 @@ call, for function calling and MCP alike.
   token minted for the one chat request of the logged-in user (see below). The CLI runs its own tool loop; the server
   bounds it with the same timeout and cancel (the container is killed), with 64 tool calls per token and with two
   chat CLI executions per user at a time.
+
+### Spec changes
+
+`create_spec_change` takes the project, the `_hash` from `get_spec`, a patch (`loops` merged per loop,
+`remove_loops`, `description`, `max_parallel`) and a reason. fabrikant renders the complete new spec, validates it,
+refuses a stale hash and secret values the change introduces (a masked value sent back keeps the spec's own), and
+stores a `spec_change` request (ADR 0078, stage 3) as the chat agent `chat:<user>`. The copilot answers with the
+request's link. A human decides in the approvals inbox, where the review shows the whole diff and the complete new
+spec; a spec in the projects directory is written on approval, a spec in a target repository gets a pull request
+whose merge or close decides. A rejection needs a note, and the copilot's next prompt carries the latest decisions
+on each project's spec changes as trusted `<human_decision>` blocks, so the note steers its next suggestion. The
+old `apply <project>` command and the yaml proposals in answers are gone.
 
 ### CLI providers and the sandbox
 

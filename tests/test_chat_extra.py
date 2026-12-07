@@ -35,14 +35,6 @@ def clean_llm(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _clear_pending():
-    """_pending_specs ist Modul-State → pro Test leeren (kein Leak zwischen Tests)."""
-    chat._pending_specs.clear()
-    yield
-    chat._pending_specs.clear()
-
-
-@pytest.fixture(autouse=True)
 def _drain_resume_workers():
     """Resume-Worker früherer Tests abwarten, damit `_resume_workers` (Modul-State) nicht in den nächsten Test leakt."""
     yield
@@ -561,31 +553,6 @@ def test_llm_chat_cancelled(clean_llm, monkeypatch, projects_dir, tmp_path):
     assert chat._llm_chat("hi", ev) == "⊘ abgebrochen"
 
 
-def test_llm_chat_yaml_suggestion(clean_llm, monkeypatch, projects_dir, tmp_path):
-    root = tmp_path / "proj"
-    root.mkdir(parents=True, exist_ok=True)
-    suggestion = (
-        f'```yaml\nname: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n```\n'
-    )
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": suggestion}}]})),
-    )
-    out = not_none(chat._llm_chat("hi"))
-    assert "Vorschlag validiert" in out
-
-
-def test_llm_chat_truncated_yaml(clean_llm, monkeypatch, projects_dir):
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": "```yaml\nname: x"}}]})),
-    )
-    out = not_none(chat._llm_chat("hi"))
-    assert "abgeschnitten" in out
-
-
 # ---------------------------------------------------------------- _chat → LLM fallback
 def test_chat_llm_fallback_no_config(monkeypatch, projects_dir):
     import os
@@ -597,7 +564,3 @@ def test_chat_llm_fallback_no_config(monkeypatch, projects_dir):
     out = chat._chat("was ist fabrikant?")
     assert "Kein LLM konfiguriert" in out
     llm.reset_cache()
-
-
-def test_chat_apply_no_pending(projects_dir):
-    assert "Kein validierter Vorschlag" in chat._chat("apply p")

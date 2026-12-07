@@ -73,7 +73,7 @@ def test_initialize_and_tool_list_with_annotations(env):
     tools = _run(_params(env), go)
     names = {t.name for t in tools}
     assert {"list_projects", "get_spec", "validate_spec", "start_run", "list_runs"} <= names
-    assert not names & {"approve_run", "reject_run", "propose_spec_change"}
+    assert not names & {"approve_run", "reject_run", "propose_spec_change", "list_spec_proposals"}
     for t in tools:
         assert t.annotations is not None and t.annotations.open_world_hint is False
         assert t.annotations.read_only_hint is not None and t.annotations.destructive_hint is not None
@@ -82,13 +82,9 @@ def test_initialize_and_tool_list_with_annotations(env):
 
 def test_flags_reveal_and_hide_tools(env):
     approvals = _run(_params(env, "--allow-approvals"), _names)
-    assert {"approve_run", "reject_run"} <= approvals and "propose_spec_change" not in approvals
-    spec_write = _run(_params(env, "--allow-spec-write"), _names)
-    assert {"propose_spec_change", "list_spec_proposals"} <= spec_write
+    assert {"approve_run", "reject_run"} <= approvals
     read_only = _run(_params(env, "--read-only", "--allow-approvals", "--allow-spec-write"), _names)
-    assert "start_run" not in read_only and not read_only & {"approve_run", "propose_spec_change"}
-    via_env = _run(_params({**env, "FABRIKANT_MCP_ALLOW_SPEC_WRITE": "1"}), _names)
-    assert "propose_spec_change" in via_env
+    assert "start_run" not in read_only and not read_only & {"approve_run", "create_decision_request"}
 
 
 def test_read_tool_and_validate_spec(env):
@@ -106,16 +102,25 @@ def test_read_tool_and_validate_spec(env):
     assert missing.is_error
 
 
-def test_propose_over_the_wire_writes_nothing(env, tmp_path):
-    async def go(session):
-        h = (await session.call_tool("get_spec", {"project": "demo"})).structured_content["_hash"]
-        return await session.call_tool(
-            "propose_spec_change", {"project": "demo", "base_hash": h, "patch": {"description": "changed"}}
-        )
+async def _spec_change(session):
+    h = (await session.call_tool("get_spec", {"project": "demo"})).structured_content["_hash"]
+    subject = {"base_hash": h, "patch": {"description": "changed"}, "reason": "clearer"}
+    return await session.call_tool(
+        "create_decision_request", {"kind": "spec_change", "subject": subject, "project": "demo"}
+    )
 
-    res = _run(_params(env, "--allow-spec-write"), go)
+
+def test_spec_change_over_the_wire_needs_the_flag_and_writes_nothing(env, tmp_path):
+    """ADR 0078 stage 3: a spec change is a spec_change request — opt-in for MCP (--allow-spec-write), decided by a
+    human; nothing is written by asking."""
+    refused = _run(_params(env), _spec_change)
+    assert refused.is_error and "allow-spec-write" in "".join(c.text for c in refused.content)
+
+    res = _run(_params(env, "--allow-spec-write"), _spec_change)
     assert not res.is_error and res.structured_content["status"] == "pending"
     assert "changed" not in (tmp_path / "data" / "projects" / "demo.fabrikant.yaml").read_text()
+    via_env = _run(_params({**env, "FABRIKANT_MCP_ALLOW_SPEC_WRITE": "1"}), _spec_change)
+    assert not via_env.is_error
 
 
 def test_engine_prints_do_not_corrupt_the_stream(env):

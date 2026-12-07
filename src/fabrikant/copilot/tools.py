@@ -1,7 +1,8 @@
 """The chat copilot's tool registry (ADR 0078, "Chat copilot", 1): read-only, one place for both exposures.
 
 Every tool reads fabrikant state through the primitives the MCP server (ADR 0064) and the HTTP API use; nothing
-here starts, pauses, decides or withdraws anything, and connections, providers and secrets are not reachable.
+here starts, pauses, decides or withdraws anything, and connections, providers and secrets are not reachable. The
+one write is :func:`create_spec_change`: a ``spec_change`` request a human decides (ADR 0078 stage 3).
 Every result is masked (:func:`~fabrikant.secrets.redact_for_agent`) and size-limited: a log is cut to its tail
 (and says so), any other result over :data:`MAX_RESULT_CHARS` is refused with a hint to narrow the query.
 
@@ -26,6 +27,9 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .. import auth, mcp_server, schedule
+from ..decisions import service as decision_service
+from ..decisions.model import DecisionError
+from ..decisions.runlink import request_link
 from ..i18n import t
 from ..secrets import contains_masked_value, redact_for_agent
 from ..specs import SpecConflict, SpecUpdate, load_projects, save_spec
@@ -180,6 +184,36 @@ def get_schedule(project: _OptProject = None) -> dict[str, Any]:
     return _bounded(schedule.outlook(project=project or ""))
 
 
+def create_spec_change(
+    project: _Project,
+    base_hash: Annotated[str, Field(min_length=1, description="The `_hash` from get_spec (the spec you read)")],
+    patch: Annotated[
+        mcp_server.SpecPatch,
+        Field(description="The change: loops to set (merged per loop), remove_loops, description, max_parallel"),
+    ],
+    reason: Annotated[str, Field(max_length=2000, description="Why, in a sentence or two, for the human who decides")],
+) -> dict[str, Any]:
+    """Ask a human to change a spec: creates a `spec_change` decision request (the only thing this tool set writes).
+    Nothing changes until a human approves it in the inbox, or merges its pull request for a spec in a target
+    repository. Leave secret values out (a masked value keeps the spec's own); a change that adds a secret, does not
+    validate or was made on an old `base_hash` is refused. Returns the request id and its link."""
+    chat = _scope.current()
+    if chat is None:
+        raise ToolError(t("copilot.no_principal"))
+    if not permitted(chat, "create_spec_change"):  # also when reached through the MCP app (RBAC in the registry)
+        raise ToolError(t("copilot.tool_not_allowed", tool="create_spec_change", allowed=", ".join(sorted(tools_for(chat.role)))))
+    subject = {"base_hash": base_hash, "patch": patch.to_payload(), "reason": reason}
+    try:
+        req = decision_service.create("spec_change", subject, actor=chat.actor, project=project)
+    except DecisionError as e:
+        raise ToolError(str(e)) from e
+    pr = (req.context.get("pull_request") or {}).get("url", "")
+    out = {"id": req.id, "status": str(req.status), "link": request_link(req.id), "pull_request": pr or None}
+    if req.result:
+        out["result"] = req.result
+    return _bounded(out)
+
+
 # --------------------------------------------------------------------------- registry
 
 
@@ -204,6 +238,8 @@ TOOLS: tuple[CopilotTool, ...] = (
     CopilotTool("list_decision_requests", list_decision_requests),
     CopilotTool("get_decision_request", get_decision_request),
     CopilotTool("get_schedule", get_schedule),
+    # Asking a human for a change is an operator's act (ADR 0030); reading is a viewer's.
+    CopilotTool("create_spec_change", create_spec_change, read_only=False, min_role=auth.OPERATOR),
 )
 TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
 _BY_NAME = {tool.name: tool for tool in TOOLS}

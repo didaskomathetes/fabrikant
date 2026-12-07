@@ -70,7 +70,6 @@ READ_TOOLS = {
 # Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078).
 DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request"}
 APPROVAL_TOOLS = {"approve_run", "reject_run"}
-SPEC_WRITE_TOOLS = {"propose_spec_change", "list_spec_proposals"}
 
 
 # ------------------------------------------------------------------- registry
@@ -80,8 +79,8 @@ def test_tools_by_default_are_reads_plus_start_run():
 
 def test_opt_in_groups_add_their_tools():
     assert {t.name for t in list_tools(mcp.McpOptions(allow_approvals=True))} == DEFAULT_TOOLS | APPROVAL_TOOLS
-    spec_write = mcp.McpOptions(allow_spec_write=True)
-    assert {t.name for t in list_tools(spec_write)} == DEFAULT_TOOLS | SPEC_WRITE_TOOLS
+    # Spec writes are spec_change requests now (create_decision_request); the flag adds no tool (ADR 0078 stage 3).
+    assert {t.name for t in list_tools(mcp.McpOptions(allow_spec_write=True))} == DEFAULT_TOOLS
 
 
 def test_read_only_wins_over_every_opt_in():
@@ -90,7 +89,7 @@ def test_read_only_wins_over_every_opt_in():
 
 
 def test_hidden_tools_are_refused_at_call_time():
-    for name in ("approve_run", "propose_spec_change"):
+    for name in ("approve_run", "propose_spec_change", "list_spec_proposals"):
         res = call(mcp.McpOptions(), name, {"project": "p", "run_id": "r"})
         assert res.is_error and "Unknown tool" in text(res)
     res = call(mcp.McpOptions(read_only=True), "start_run", {"project": "p", "loop": "l"})

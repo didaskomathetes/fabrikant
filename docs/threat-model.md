@@ -93,7 +93,8 @@ Boundaries that matter, in order of how much they carry:
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
 | Chat copilot: tools only for logged-in users (no tools with auth `none`, the API token or `fabrikant chat`); one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, RBAC per tool checked in the registry, acting as `chat:<user>` that never responds; CLI providers only in the sandbox, behind a chat egress profile of their own (Docker network + proxy; Kubernetes chat pods + chat proxy + NetworkPolicies, verified by the isolation gate and `helm test`), reaching the tools on a listener of their own (only `POST /api/chat/mcp`) with a token per chat request bound to the user (memory only, hash in the server, expiry, call budget); at most two chat CLI executions per user; HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot", ADR 0064 "Profiles" | Docker and Kubernetes |
-| MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and spec-write proposals (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only via human-applied proposals. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
+| Spec changes are `spec_change` decision requests (ADR 0078 stage 3): complete subject, stale `base_hash` and introduced secrets refused, only a human operator decides (a projects-directory spec: written on approval with a compare-and-set on its hash; a target-repository spec: its pull request's merge decides); the old JSON proposals and their endpoints are gone | 2, 3 | ADR 0078 | Stage 3 |
+| MCP server: stdio only; `--read-only` wins over every opt-in; approve/reject (`--allow-approvals`) and `spec_change` requests (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only as requests a human decides. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
 
@@ -115,14 +116,15 @@ Ordered by how much damage they allow.
 2. **The chat copilot reads text that others wrote.** Specs, run logs and decision requests carry issue text,
    agent output and PR titles; a model that follows injected instructions in them can at worst read more
    fabrikant data through its tools — masked, size-limited, the same the user could read in the UI — and answer
-   with it to the user who asked. It cannot start, stop or decide anything, cannot reach connections or secrets,
+   with it to the user who asked, and create a `spec_change` request (its one write tool) that a human reviews in the
+   inbox — the whole diff and the complete new spec, secrets it would add refused. It cannot start, stop or decide
+   anything, cannot reach connections or secrets,
    and a sandboxed CLI reaches only its LLM API and the MCP endpoint. What the tools return also goes to the LLM
    provider (as before, when the server pasted specs into the prompt — now masked). Residual: masking is
-   pattern-based; a secret under an innocuous key in free text can pass. The old proposal path (a yaml block in
-   the answer, `apply <project>`, admin only) stays until `spec_change` requests replace it; a proposal with a
-   masked value is refused. The chat MCP endpoint is a narrow hosted MCP profile (gap 1): only with authentication,
-   one path on a listener of its own, a token per chat request bound to the user, ADR 0030 roles. See the review
-   below.
+   pattern-based; a secret under an innocuous key in free text can pass. A change a human approves can add shell
+   steps (= code execution): the review is the control, as for any spec edit. The chat MCP endpoint is a narrow hosted MCP profile
+   (gap 1): only with authentication, one path on a listener of its own, a token per chat request bound to the user,
+   ADR 0030 roles. See the review below.
 3. **Auth mode defaults to `none`.** Safe only while bound to loopback and used by one
    person. Any shared deployment must set `local`/`oidc`.
 4. **Fetcher auto-approves URLs that came from search results.** The search engine is
@@ -192,7 +194,7 @@ not touched — the chat writes no refs (`spec_change` of a target repository op
 
 | Data | Location | Consequence |
 |---|---|---|
-| Specs, goldens, applied proposals | Git | Reviewable, tamper-evident |
+| Specs, goldens | Git (target repositories) or the projects directory; `spec_change` requests in the run-store database | Reviewable, tamper-evident |
 | Run records and logs | Local run store | A golden's `baseline_run` id exists only on the machine that made it; CI cannot resolve it |
 | Approvals / audit actor | Run record | Only as good as the identity recorded |
 | Credentials | Environment / env files | Must not reach agent processes (ADR 0050) |

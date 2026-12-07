@@ -11,8 +11,8 @@ from test_auth import _login, local_url  # noqa: F401
 from test_server_api import APPROVAL_RUN_ID, _req, fabrikant_home, fabrikant_url  # noqa: F401
 
 from fabrikant import auth, inbox, specs
-from fabrikant import spec_proposals as sp
 from fabrikant.decisions import model, store
+from fabrikant.decisions import service as decisions
 from fabrikant.decisions.model import DecisionRequest
 from fabrikant.runmodel import DecisionStatus
 
@@ -63,8 +63,10 @@ def two_projects(fabrikant_home):
 
 
 def _propose(home, project="uitest"):
+    """A spec change, as an MCP agent asks for it since ADR 0078 stage 3: a ``spec_change`` request."""
     path = home / "projects" / f"{project}.fabrikant.yaml"
-    return sp.propose(project, {"loops": {"newloop": NEW_LOOP}}, specs.spec_hash(path), "mcp-agent")
+    subject = {"base_hash": specs.spec_hash(path), "patch": {"loops": {"newloop": NEW_LOOP}}}
+    return decisions.create("spec_change", subject, actor=model.Actor.agent("mcp-agent"), project=project)
 
 
 # ------------------------------------------------------------------ model
@@ -93,18 +95,6 @@ def test_run_item_tolerates_broken_approval():
     assert (item.project, item.requested_at, item.step, item.summary) == (None, "", "", "")
 
 
-def test_proposal_item_stale_and_unknown(tmp_path):
-    spec = tmp_path / "s.yaml"
-    spec.write_text("a")
-    pr = sp.SpecProposal(id="x", project="p", base_hash=specs.spec_hash(spec), patch={}, proposed_by="m", created="c")
-    assert inbox.proposal_item(pr, spec).stale is False
-    assert inbox.proposal_item(pr, spec).id == "proposal:x"
-    spec.write_text("b")
-    assert inbox.proposal_item(pr, spec).stale is True
-    assert inbox.proposal_item(pr, None).stale is None
-    assert inbox.proposal_item(pr, tmp_path / "gone.yaml").stale is None
-
-
 def test_request_item_open_and_decided(fabrikant_home):
     req = _request()
     item = inbox.request_item(req)
@@ -122,13 +112,13 @@ def test_open_items_kinds_projects_and_order(fabrikant_home, two_projects):
     assert [(i.kind, i.id) for i in items] == [
         ("run_gate", f"run:{APPROVAL_RUN_ID}"),
         ("git_push", two_projects.id),
-        ("spec_proposal", f"proposal:{pr.id}"),
+        ("spec_change", pr.id),
     ]  # longest-waiting first, across the time formats
-    assert items[2].stale is False and items[2].requested_by == "mcp-agent"
+    assert items[2].requested_by == "mcp-agent" and items[2].actions == ("approve", "reject")
     assert [i.id for i in inbox.open_items("other")] == [two_projects.id]
     assert [i.id for i in inbox.open_items(kind="git_push")] == [two_projects.id]
-    assert [i.id for i in inbox.open_items(kind="spec_proposal")] == [f"proposal:{pr.id}"]
-    assert inbox.open_items("other", "spec_proposal") == []
+    assert [i.id for i in inbox.open_items(kind="spec_change")] == [pr.id]
+    assert inbox.open_items("other", "spec_change") == []
 
 
 # ------------------------------------------------------------------ endpoint
@@ -138,7 +128,7 @@ def test_get_approvals_lists_all_kinds(fabrikant_url, fabrikant_home, two_projec
     assert status == 200
     data = json.loads(body)
     assert data["count"] == 3 and data["next_cursor"] is None
-    assert [i["kind"] for i in data["items"]] == ["run_gate", "git_push", "spec_proposal"]
+    assert [i["kind"] for i in data["items"]] == ["run_gate", "git_push", "spec_change"]
     assert {i["project"] for i in data["items"]} == {"uitest", "other"}
     assert "<b>ci</b>" in body and "diff --git" not in body  # the subject stays out of the list
 

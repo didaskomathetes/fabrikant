@@ -66,8 +66,10 @@ def test_registry_is_read_only_and_excludes_actions():
         "list_decision_requests",
         "get_decision_request",
         "get_schedule",
+        "create_spec_change",
     }
-    assert all(tool.read_only for tool in tools.TOOLS)
+    # One write: asking a human for a spec change (ADR 0078 stage 3).
+    assert [tool.name for tool in tools.TOOLS if not tool.read_only] == ["create_spec_change"]
     for excluded in ("start_run", "approve_run", "reject_run", "create_decision_request", "withdraw_decision_request"):
         assert excluded not in names
 
@@ -205,6 +207,8 @@ def test_tools_change_nothing(chat_scope, project):
     _run("2026-01-01-09")
     before = (project.read_text(), sorted(p.name for p in config.RUNS_DIR.rglob("*")))
     for spec in tools.specs(chat_scope):
+        if spec["name"] == "create_spec_change":
+            continue  # the one write (tests/test_spec_change_integration.py)
         args = {"project": "p"} if "project" in spec["parameters"].get("required", []) else {}
         if "run_id" in spec["parameters"].get("required", []):
             args["run_id"] = "2026-01-01-09"

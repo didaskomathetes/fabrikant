@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from .decisions import spec_change
+from .decisions.model import DecisionsUnsupported
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -428,6 +430,7 @@ class Scheduler(threading.Thread):
                 self._tick_project(name, spec, now, local)
         if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
             self._reconcile_human_input(projects)
+            self._mirror_spec_changes(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
         try:
@@ -443,6 +446,16 @@ class Scheduler(threading.Thread):
             escalation.reconcile_open_requests(projects)
         except Exception as e:  # noqa: BLE001 — the triggers keep running
             print(_t("scheduler.human_input_reconcile_failed", e=e))
+
+    def _mirror_spec_changes(self, projects: dict) -> None:
+        """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,
+        a closed one rejects it. Never stops the tick."""
+        try:
+            spec_change.mirror_pull_requests(projects)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.spec_change_mirror_failed", e=e))
 
     def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, minute: str, local: datetime) -> None:
         """Cron trigger: at most one fire per minute.

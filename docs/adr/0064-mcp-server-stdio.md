@@ -8,6 +8,9 @@ Amendment 2026-11-23: the transport is the official MCP Python SDK instead of ha
 Amendment 2026-12-07 (ADR 0078, "Chat copilot"): the hosted profile below is partly built, for the chat copilot
 only — its tool set over HTTP (`POST /api/chat/mcp`, the SDK's streamable-HTTP app) on a listener of its own, only
 with authentication, a token per chat request bound to the logged-in user, and the ADR 0030 roles.
+Amendment 2026-12-07 (ADR 0078, "Stage 3: `spec_change`"): the spec-write proposals
+(`propose_spec_change`, `list_spec_proposals`, `fabrikant proposals`, the JSON store) are replaced by `spec_change`
+decision requests; `--allow-spec-write` gates creating them with `create_decision_request`.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context

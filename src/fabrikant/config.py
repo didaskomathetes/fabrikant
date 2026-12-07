@@ -546,7 +546,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar("FABRIKANT_MCP_ALLOW_APPROVALS", _R, "Truthy: the MCP server offers approve and reject"),
-    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: the MCP server offers spec change proposals"),
+    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),

@@ -36,8 +36,6 @@ values are redacted.
 | `withdraw_decision_request` | unless `--read-only` | Withdraw a pending request this MCP session created. |
 | `approve_run` | with `--allow-approvals` | Approve a `needs_approval` run: resumes it (atomic, audited as actor 'mcp'). |
 | `reject_run` | with `--allow-approvals` | Reject a `needs_approval` run: ends the loop here (atomic, audited as actor 'mcp'). |
-| `propose_spec_change` | with `--allow-spec-write` | Propose a spec change for human approval; nothing is written until a human applies it. |
-| `list_spec_proposals` | with `--allow-spec-write` | List spec-change proposals (pending / applied / rejected), newest first. |
 
 <!-- [[[end]]] -->
 
@@ -47,14 +45,18 @@ Risky tools are opt-in (not even listed otherwise); `--read-only` wins over all 
 |---|---|
 | `--read-only` (`FABRIKANT_MCP_READONLY=1`) | removes `start_run` and every opt-in tool |
 | `--allow-approvals` (`FABRIKANT_MCP_ALLOW_APPROVALS=1`) | `approve_run`, `reject_run` |
-| `--allow-spec-write` (`FABRIKANT_MCP_ALLOW_SPEC_WRITE=1`) | `propose_spec_change`, `list_spec_proposals` |
+| `--allow-spec-write` (`FABRIKANT_MCP_ALLOW_SPEC_WRITE=1`) | `create_decision_request` may create `spec_change` requests |
 
-Spec changes are **propose-and-approve**: the agent sends a patch (`loops`, `remove_loops`, `description`,
-`max_parallel`) plus the `_hash` from `get_spec`; fabrikant validates it against the schema, refuses stale
-hashes and stores a proposal. A human reviews and applies it with `fabrikant proposals list|show|apply|reject`
-(atomic write, previous file kept as `<spec>.bak`, comments preserved). `apply` prints the patch and needs
-`--yes` to proceed, since an applied patch can add shell steps. Only specs inside the projects dir can change.
-`--read-only` affects only the MCP server; `fabrikant proposals` is the human side and is not gated by it.
+Spec changes are **`spec_change` decision requests** (ADR 0078, stage 3): the agent calls
+`create_decision_request` with `kind: spec_change`, the `project` and a subject `{base_hash, patch, reason?}` — the
+patch as before (`loops` merged per loop, `remove_loops`, `description`, `max_parallel`), the `_hash` from
+`get_spec`. fabrikant renders the complete new spec, validates exactly those bytes, refuses a stale hash and secret
+values the change introduces (a masked value the agent sends back keeps the spec's own), and stores the request. A
+human decides in the approvals inbox or with `fabrikant requests approve|reject <id> [--note]` (reject needs a note);
+an approval writes the file (atomic, `<spec>.bak` kept). A spec in a target repository is decided on the code host
+instead: the request opens a pull request, and merging or closing it decides. Without `--allow-spec-write` a
+`spec_change` is refused. The old `propose_spec_change`/`list_spec_proposals` tools and `fabrikant proposals` are gone;
+pending JSON proposals become requests at server start.
 
 Anything returned to the agent (`get_run`, `list_runs`, `get_run_log`, `list_approvals`) is scrubbed: values of
 secret-looking keys are masked and secret patterns (bearer tokens, API keys, `key=value`, URLs with embedded credentials)
@@ -64,7 +66,5 @@ are redacted in strings. This is best-effort pattern matching, not a guarantee.
 (`create_decision_request`, validated by its kind) and withdraw one it created; it can never respond. A human
 decides on the request's page in the approvals inbox or with `fabrikant requests approve|reject`.
 
-The web UI shows pending proposals too (ADR 0066), in the approvals inbox (header **Approvals**; a badge on the
-project row opens it filtered by the project). Its detail page shows the diff (loops added/changed/removed, red/green
-line diff, secrets masked, stale warning) where an operator can apply or reject (`GET /api/spec-proposals[/<id>]`,
-`POST /api/spec-proposals/<id>/apply|reject`; audited as `ui:<user>`).
+The approvals inbox shows a `spec_change` with the whole diff of the spec file and the complete new spec beside it
+(secret values it keeps are masked); a badge on the project row opens it filtered by the project.

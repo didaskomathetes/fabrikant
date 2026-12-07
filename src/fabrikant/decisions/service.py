@@ -88,7 +88,12 @@ def create(
         context=context,
         blocks=kind_def.blocks if blocks is None else blocks,
     )
-    return ds.insert(req)
+    req = ds.insert(req)
+    try:
+        added = kind_def.on_created(req)
+    except Exception as e:  # noqa: BLE001 — the kind could not do its part: the request ends, with the reason
+        return ds.transition(req.id, S.FAILED, expect=[S.PENDING], result=_short(e), decided_at=_store.utc_now())
+    return ds.add_context(req.id, added) if added else req
 
 
 def get(request_id: str) -> DecisionRequest:
@@ -109,6 +114,11 @@ def status_label(req: DecisionRequest) -> str:
     return get_kind(req.kind).status_label(req.status)
 
 
+def respondable(req: DecisionRequest) -> bool:
+    """Whether a response in fabrikant decides ``req`` now (open, and not decided elsewhere, e.g. on the code host)."""
+    return req.is_open and not get_kind(req.kind).response_refused(req)
+
+
 def detail(request_id: str) -> dict[str, Any]:
     """The request with its rendered review, its summary and — while pending — whether it went stale."""
     req = get(request_id)
@@ -118,6 +128,7 @@ def detail(request_id: str) -> dict[str, Any]:
     out["status_label"] = kind.status_label(req.status)
     out["review"] = kind.review(req)
     out["stale_reason"] = ""
+    out["response_refused"] = kind.response_refused(req) if req.is_open else ""
     if req.is_open:
         try:
             out["stale_reason"] = kind.stale_reason(req)
@@ -184,6 +195,8 @@ def respond(
         raise RequestInvalid(t("decisions.note_required"))
     if not req.is_open:
         raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
+    if refused := kind.response_refused(req):
+        raise RequestConflict(refused)
     decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": answer.value, "note": text or None}
     if answer.reject:
         req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
