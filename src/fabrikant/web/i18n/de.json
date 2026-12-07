@@ -197,6 +197,7 @@
   "approval.title": "⏸ Freigabe-Kontext",
   "llm.switchFailed": "LLM-Provider wechseln fehlgeschlagen: {error}",
   "llm.none": "kein Provider konfiguriert",
+  "llm.choose": "Modell wählen",
   "llm.offline": "(offline)",
   "llm.setup": "⚙ einrichten",
   "llm.setupTitle": "LLM-Provider in den Einstellungen (Zahnrad) anlegen; der Chat nutzt keine Agent-Verbindungen",

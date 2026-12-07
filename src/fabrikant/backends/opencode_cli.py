@@ -49,6 +49,20 @@ _FAILURE_TEXT_MAX = 300
 WILDCARD, DENY = "*", "deny"
 
 
+# opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
+OPENCODE_BUILTIN_PROVIDER = "opencode"
+
+
+def opencode_model_ref(model: str) -> str:
+    """Model of an opencode provider → `provider/model`; a bare name is a model of the built-in provider.
+
+    The one reading of a built-in connection's model, on the agent path (:class:`OpenCodeConfig`) and on the
+    chat path (``llm_cli``): `deepseek-v4.1-flash-free` → `opencode/deepseek-v4.1-flash-free`, while
+    `anthropic/claude-sonnet-5-5` stays as it is (another provider of the opencode login)."""
+    model = model.strip()
+    return model if "/" in model else f"{OPENCODE_BUILTIN_PROVIDER}/{model}"
+
+
 def provider_base_url(endpoint: str) -> str:
     """Endpoint of an `http` LLM connection → `baseURL` for opencode (without `/chat/completions`)."""
     url = endpoint.strip().rstrip("/")
@@ -114,9 +128,12 @@ class OpenCodeConfig:
         if conn.driver == connections.DRIVER_OPENCODE:
             # Built-in opencode provider (free models): opencode routes internally with
             # `apiKey: "public"` — no custom provider block, no endpoint, no egress host check.
+            # The model reads as in the chat (`opencode_model_ref`): bare → `opencode/<model>`, never
+            # `opencode/<provider>/<model>`.
+            provider, _, builtin_model = opencode_model_ref(model or conn.model).partition("/")
             return cls(
-                provider=connections.DRIVER_OPENCODE,
-                model=model or conn.model,
+                provider=provider,
+                model=builtin_model,
                 permissions=permission_rules(permissions),
                 builtin=True,
             )

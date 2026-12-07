@@ -197,6 +197,7 @@
   "approval.title": "⏸ Approval context",
   "llm.switchFailed": "Switching LLM provider failed: {error}",
   "llm.none": "no provider configured",
+  "llm.choose": "choose a model",
   "llm.offline": "(offline)",
   "llm.setup": "⚙ set up",
   "llm.setupTitle": "Add an LLM provider in Settings (gear icon); the chat cannot use agent connections",
