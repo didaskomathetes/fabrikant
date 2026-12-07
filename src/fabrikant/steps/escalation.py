@@ -48,6 +48,7 @@ from ..decisions.runlink import DECISION_CTX
 from ..failures import ConfigError
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..secrets import secret_shapes
 
 COMMENTS_PER_PAGE = 100
 MAX_WHY_CHARS = 1500  # keep the reason in the gate short; the link leads to the full comment
@@ -154,17 +155,34 @@ def _where(request_id: str) -> str:
 #: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
 #: the inbox.
 NOTICE_QUOTE_MAX_CHARS = 3000
-# `@name` / `@org/team` that would ping people (not an e-mail address: a word character before `@`).
-_MENTION_RE = re.compile(r"(?<![\w`])@(?=[A-Za-z0-9])")
-# `<` that starts an HTML tag or comment: a forged marker, `<!--` hiding text, `</blockquote>`, `<details>`, and the
-# `<human_decision>` prompt tag (builders read PR comments; same `&lt;` as fabrikant.context.neutralize_prompt_tags).
-_TAG_START_RE = re.compile(r"<(?=[!/?A-Za-z])")
 _ZWSP = "\u200b"
+# What the code host would turn into a side effect or active content, and how it is made inert. A zero-width space
+# breaks a token without changing what people read; it is inserted inside code spans too (a code span cannot be told
+# apart reliably from an unclosed backtick, and a missed one would ping or link).
+_NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # `@name` / `@org/team` would ping people (not an e-mail address: a word character before `@`).
+    (re.compile(r"(?<!\w)@(?=[A-Za-z0-9])"), "@" + _ZWSP),
+    # `#123`, `org/repo#123` and `GH-123` would cross-reference the item: a backlink on it.
+    (re.compile(r"#(?=\d)"), "#" + _ZWSP),
+    (re.compile(r"\b(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + _ZWSP),
+    # `[text](url)`, `[text][ref]` and `![alt](src)` (an image is fetched by every reader) render no link or image.
+    (re.compile(r"!(?=\[)"), r"\\!"),
+    (re.compile(r"\["), r"\\["),
+    # `https://…` and `www.…` would be autolinked.
+    (re.compile(r"(?<=://)|(?<=\bwww\.)", re.IGNORECASE), _ZWSP),
+    # `<` that starts an HTML tag, comment or `<url>` autolink: a forged marker, `<!--` hiding text,
+    # `</blockquote>`, `<details>`, and the `<human_decision>` prompt tag (builders read PR comments; same `&lt;` as
+    # fabrikant.context.neutralize_prompt_tags).
+    (re.compile(r"<(?=[!/?A-Za-z])"), "&lt;"),
+)
 
 
 def _neutralize(text: str) -> str:
-    """Quoted request text made inert: no mention pings, no HTML tags or comments (markers, prompt tags)."""
-    return _TAG_START_RE.sub("&lt;", _MENTION_RE.sub("@" + _ZWSP, text))
+    """Quoted request text made inert: no mention pings, cross-references, links, images, HTML tags or comments
+    (markers, prompt tags)."""
+    for pattern, replacement in _NEUTRALIZERS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def _quoted(heading: str, text: str) -> str:
@@ -197,7 +215,7 @@ def notice(req: DecisionRequest, event: str) -> str:
     """Text of a notification comment about ``req``. The asked notice quotes the question (with why and the
     options) and links the marker comment it was made from, so people without inbox access see what is asked;
     the answered notice quotes the answer (trusted human text; it reaches the work from the store, never from this
-    comment). Quoted text is neutralized; the marker keeps the comment out of the builder's new comments."""
+    comment) unless it looks like a secret (the comment may be public). Quoted text is neutralized; the marker keeps the comment out of the builder's new comments."""
     where = _where(req.id)
     if event == "asked":
         quoted = _quoted(t("escalation.notice_question"), _question_text(req.subject))
@@ -207,7 +225,9 @@ def notice(req: DecisionRequest, event: str) -> str:
     elif event == "answered":
         text = t("escalation.notice_answered", where=where)
         if answer := str(req.response or "").strip():
-            text += "\n\n" + _quoted(t("escalation.notice_answer"), answer)
+            # The comment is public on a public repository: a secret-shaped answer stays in the inbox.
+            withheld = bool(secret_shapes(answer))
+            text += "\n\n" + (t("escalation.notice_answer_withheld") if withheld else _quoted(t("escalation.notice_answer"), answer))
     elif event == "given-up":
         text = t("escalation.notice_given_up", where=where)
     else:

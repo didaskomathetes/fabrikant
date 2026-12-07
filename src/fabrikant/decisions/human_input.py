@@ -226,6 +226,8 @@ class HumanInput(Kind):
             "links": list(s.get("links") or []),
             "choices": list(s.get("choices") or []),
             "give_up": GIVE_UP,
+            # An escalation's answer is also quoted as a comment on the item (steps.escalation.notice).
+            "posted": is_escalation(req),
         }
 
     def stale_reason(self, req: DecisionRequest) -> str:

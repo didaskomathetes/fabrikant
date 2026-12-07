@@ -93,8 +93,9 @@ the state; the `needs human` label and a comment on the item are its notificatio
   kind (`blocked`, `stalled`, `exhausted`, `scope`), the item, links — posts one comment with the request link
   (`FABRIKANT_URL` when set, otherwise the request id) and waits on it. The comment quotes the question, why and
   the options (`what`, numbered `choices`) under "Question" and links the marker comment, so people without inbox
-  access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox), `@mentions` do not
-  ping and HTML tags and comments (a forged marker, a `<human_decision>` tag) are escaped. One waiting run per item; a newer marker
+  access see what is asked. Quoted text is cut at 3000 characters (the rest is in the inbox) and made inert:
+  `@mentions` do not ping, `#123`/`org/repo#123`/`GH-123` make no backlink, URLs are not autolinked, no link or image
+  renders, and HTML tags and comments (a forged marker, a `<human_decision>` tag) are escaped. One waiting run per item; a newer marker
   replaces an older open request (`stale`). A label set again by hand after the latest marker was decided asks a
   fresh manual question ("label set by hand"), not the old one. Only such a request (fabrikant marks it in its `context`; a creator
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
@@ -110,7 +111,9 @@ the state; the `needs human` label and a comment on the item are its notificatio
   transaction that stores it.
 - **The answer reaches the work as trusted input:** the escalation run resumes with `decision_response` and
   `decision_note`, removes the label, grants a fresh round budget and posts a notice that quotes the answer (not the note),
-  neutralized and cut like the question; the answer reaches runs from the store, never from that comment. Every
+  neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
+  like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
+  `fabrikant requests answer` say that the answer is posted; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and
