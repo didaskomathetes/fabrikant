@@ -322,8 +322,8 @@ def test_get_llm(fabrikant_url):
 def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
     """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
 
-    Not listed (ADR 0052, docs/chat.md): the env agent connection and the built-in opencode provider —
-    the chat calls an LLM provider (HTTP or CLI) and can use neither."""
+    Not listed (ADR 0052, docs/chat.md): the env agent connection, which the chat cannot call. The built-in
+    opencode connection is listed (the `opencode` CLI provider) but not active by fallback."""
     from fabrikant import llm
 
     for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
@@ -345,7 +345,7 @@ def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_pat
         llm.reset_cache()
     data = json.loads(body)
     assert status == 200
-    assert [p["name"] for p in data["providers"]] == ["ollama", "hz"]
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz", "oc"]
     assert data["active"] == "hz"
 
 

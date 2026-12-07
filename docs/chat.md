@@ -31,8 +31,9 @@ the end (truncated answer) is still recovered if the YAML parses completely; the
 While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
 background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
-plus LLM connections from Settings, not agent connections and not the built-in `opencode` provider (the chat cannot
-call either); with none it links admins to Settings.
+plus LLM connections from Settings, not agent connections (the chat cannot call them); with none it links admins
+to Settings. The built-in `opencode` connection is listed but never active by fallback: while no provider is active,
+the dropdown starts with "choose a model".
 
 ### CLI providers and the sandbox
 
