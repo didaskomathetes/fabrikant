@@ -1,6 +1,6 @@
 # ADR 0059: `needs human` — Escalation to a Human on Blockage, Stagnation, and Scope Drift
 
-**Status:** Accepted (2026-11-19); amendment 2026-11-16: escalation kind `access` (ADR 0060)
+**Status:** Accepted (2026-11-19); amendment 2026-11-16: escalation kind `access` (ADR 0060); amended 2026-12-07 by ADR 0078 ("Stage 2: `human_input`"): an escalation is a `human_input` decision request, the label and comment are its notification
 **Betrifft:** ADR 0011 (approval request protocol), ADR 0013 (AC verification in review),
 ADR 0024 (verdict markers, reply lock),
 ADR 0035 (error classes), ADR 0036 (run retry, exhausted jobs), ADR 0039 (convergent

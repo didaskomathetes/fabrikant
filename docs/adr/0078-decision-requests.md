@@ -327,7 +327,10 @@ flowchart LR
    - `SignedPush` (9) exists only for GitHub; on GitLab a `decide` rule fails validation (#344);
    - the size cap of a `git_push` subject (3) is a constant, not configurable (#345).
 2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
-   record of a run is replaced by a reference to its request (one migration of open approvals).
+   record of a run is replaced by a reference to its request (one migration of open approvals). Delivered in
+   parts: **`human_input`** first (see "Stage 2: `human_input`" below); `step_run` (run gates: `approval: true`,
+   `approval_when`, dynamic gates, `human_gate`) and `access_grant` (ADR 0059 §5a) are not part of it and stay
+   on their current mechanisms until their own part.
 3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
    state migration (#86) is done here.
 4. **`memory_change`** with ADR 0079.
@@ -339,6 +342,90 @@ request stores the resulting SHA. The stored bundle still holds the old intermed
 step the resumed run reconciles the restored workspace: the branch ref and HEAD are set to the pushed SHA (a
 detached HEAD, #334, stays detached at it), and the tree is verified against that commit. A mismatch
 fails the run instead of continuing on a stale base (follow-up #339).
+
+## Stage 2: `human_input` (amendment 2026-12-07)
+
+An ADR 0059 escalation becomes a `human_input` request. This section settles what decisions 2, 5, 6 and 13 leave
+to the kind.
+
+1. **Who waits: the item's escalation run, not the run that asks.** The goal was "the run that asks waits, and
+   resumes with the answer". Today's code makes that unworkable:
+   - **The asker is a script inside a step.** A builder escalates by running `pr-status.py escalate` (or a
+     reply draft with `escalate`) from its agent session; `stalled`/`exhausted` come from the host's
+     `escalation-check` shell step. The engine does not see either until the step has ended, and the agent
+     session goes on after the call.
+   - **The asking run can span several items.** A reply loop can handle every open PR in one run. Pausing it on
+     one PR's question would stop the work on all of them.
+   - **The detecting run does not use the answer.** `stalled` and `exhausted` are detected by the review run;
+     the answer is for the builder. Waking the reviewer would hand the answer to a run that has nothing left
+     to do with it.
+   - **A paused run keeps its claim.** A builder or reviewer run waiting for hours would block its loop's
+     trigger key, and with it every other run of that loop.
+
+   So the item waits. The *escalation run* is the waiting run, one per escalated item. It turns the item's
+   latest escalation marker into a blocking `human_input` request (source `run:<escalation run>`) and waits on
+   it with the stage-1 primitive (decision 6). The answer reaches the item's work in two ways:
+   - **The waiting run** is woken once and gets the decided request (`decision_*` run variables). It does the
+     follow-up: it removes the label, grants the fresh budget of ADR 0059 §5 and posts a notification.
+   - **Later runs on the item** get the latest answered `human_input` request of that item through a trusted
+     channel. A run on an item is one whose trigger names it (`pr_number` for a PR, `issue_number` for an
+     issue), in the same project. This is decision 5's path for answers that go to later work. The answer
+     never travels through a PR comment.
+
+   The marker stays the asker's way to ask, because the asker is untrusted and has no store access. The request
+   is the state. The `escalation` loop is where markers enter the store and where the run waits. Steps that can
+   create a request themselves may still create `human_input` directly through the API or MCP (`blocks` per
+   decision 2).
+2. **The subject** is `{question, why, what, kind, item: {type: pr|issue, number, url, title}, repo, links,
+   choices?}`:
+   - `kind` is one of `blocked`, `stalled`, `exhausted`, `scope`. `access` is `access_grant` (decision 2).
+   - `question` is what the human answers; for an escalation it is derived from `kind`. `why` is the marker
+     comment's text. `what` names the options. `links` are the marker comment and the item. `choices` is an
+     optional list of up to 10 short answers that the inbox offers as buttons.
+   - Validated, complete or refused (decision 3).
+   - Immutable: a newer marker while a request is still open means a new request. The old one becomes `stale`,
+     and the run that waited on it ends.
+3. **The response** is an answer: one of the `choices` or free text (at most 4000 characters), plus an optional
+   note. `{"response": <choice or text>, "note"?}` on the same `respond` endpoint. Only a human operator answers
+   (decision 5): agents, MCP sessions and `FABRIKANT_TOKEN` never do. An answer is `approved` and then `applied`
+   in the effect's transaction, with no effect beyond waking the run (13). The answer reaches runs as trusted
+   human input:
+   - **Variables:** `decision_response` is the answer and `decision_note` the note, the stage-1 aliases of
+     decision 6. They are set for the waiting run and for later runs on the item.
+   - **Prompts:** agent and LLM prompts of such runs get a `<human_decision>` block with the question, the
+     answer and the note. A fixed header frames it as the human's answer, distinct from the `<untrusted>` PR and
+     issue content. It is rendered from the request in the store, never from run variables. The tag is
+     neutralized inside every other text, so untrusted content cannot open or close one.
+4. **Give up.** `reject` (note required) is a reserved response that gives up. The request is `rejected`, the
+   label stays and no loop picks the item up (as today). fabrikant posts a notification and closes nothing;
+   closing the PR is left to the human. A given-up answer is not handed to later runs.
+5. **The label and the comment are notifications.**
+   - fabrikant owns the label. The packaged helper sets it with the marker. The escalation run sets it again if
+     it is missing when the request is created. It is removed after an answer, a withdrawal or a stale request.
+   - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
+     configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
+   - **A human removes the label without answering:** the request stays open and fabrikant sets the label
+     again, with one comment pointing to the request. The label is the gate that agents and scripts can read
+     (they have no store access); a missing label would let loops work on an item whose question is still
+     open, and the answer would then reach work that has moved on. A server reconcile checks the items of open
+     requests about every two minutes. An item that is closed meanwhile makes its request `stale`, which ends
+     the waiting run.
+   - **A PR or issue comment is never an answer.** After the request exists, the escalation run reads no
+     comments, and nothing derives a response from text (decision 5).
+6. **Migration** runs once and is idempotent:
+   - **Open escalation runs** paused on a run approval (`reason: escalation`, no request) get a `human_input`
+     request at server start, built from their approval (kind, reason and links from the latest marker, read
+     when the run paused). The run then waits on that request; nothing is resumed.
+   - **Labelled items without a waiting run** go through the normal path: the next escalation run creates the
+     request from the latest marker.
+   - Both are generic, for every project with the `escalation` loop.
+   - A run that a human approves through the old run approval before the migration ran still resumes as
+     before. With the JSON run store, which has no decision requests, the escalation step keeps its run
+     approval.
+7. **Effect class: internal** (decision 13). The answer is stored and the run woken in the transition's
+   transaction. Recovery after a crash completes an `approved` answer and wakes the run once.
+8. **Not part of this stage.** `access` (ADR 0059 §5a) becomes `access_grant`, and run gates become `step_run`,
+   each in its own part.
 
 ## Amendments
 
