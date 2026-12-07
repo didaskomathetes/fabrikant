@@ -658,3 +658,22 @@ def test_k_a_relabel_after_an_answer_asks_a_fresh_manual_question_and_keeps_the_
     again = _escalation_run()  # one waiting run per item, also for a manual question
     assert again["status"] == "pass" and "already waiting" in again["steps"][0]["summary"]
     assert [r.id for r in _requests() if r.is_open] == [new_id]
+
+
+def test_h_other_open_counts_only_other_open_escalations_and_keeps_the_label_when_unsure(host, monkeypatch):
+    """`_other_open` decides whether a decided escalation's run may remove the label."""
+    _rec, first = _waiting(host)
+    ctx = {"project": PROJECT}
+    assert escalation._other_open(ctx, REPO, 7, True, first) is False  # only the decided one itself
+    _api_question(7)
+    assert escalation._other_open(ctx, REPO, 7, True, first) is False  # an API question is not an escalation
+    _builder_escalates(host, kind="scope")
+    second = _escalation_run()["approval"]["decision_request"]  # replaces `first` (stale)
+    assert escalation._other_open(ctx, REPO, 7, True, first) is True  # `second` is open: its label stays
+    assert escalation._other_open(ctx, OTHER_REPO, 7, True, first) is False  # PR 7 of another repository
+
+    def unreadable(*a, **kw):
+        raise OSError("store down")
+
+    monkeypatch.setattr(human_input, "open_requests", unreadable)
+    assert escalation._other_open(ctx, REPO, 7, True, second) is True  # unknown: keep the label
