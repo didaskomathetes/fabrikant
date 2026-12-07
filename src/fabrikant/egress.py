@@ -65,6 +65,9 @@ CHAT_BUILTIN_ALLOWLIST: tuple[str, ...] = (
     "api.anthropic.com",  # claude
     "api.githubcopilot.com",  # copilot (business/enterprise plans: add their host via the env list)
     "api.individual.githubcopilot.com",
+    # opencode's built-in provider (free models): chosen explicitly in the model dropdown, never the default
+    # provider; its model sees only what the copilot's tools return, masked like everything handed to an agent.
+    "opencode.ai",
 )
 CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
 

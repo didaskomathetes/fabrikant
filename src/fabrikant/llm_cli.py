@@ -19,7 +19,9 @@ The chat copilot (ADR 0078, "Chat copilot") passes :class:`McpAccess`: the CLI t
 tools as an MCP server over HTTP and no other tool. Such a call runs only in the sandbox, on the chat network
 behind the chat egress proxy. The token reaches the container as an environment variable (``docker run -e NAME``
 without a value); a shell built-in writes the CLI's MCP configuration into the container's ``HOME`` (a tmpfs),
-so the token is never in an argument vector or a host file.
+so the token is never in an argument vector or a host file. claude gets the tools by ``--strict-mcp-config`` with
+its built-in tools off, copilot by the allowlist ``--available-tools``; opencode gets none
+(:data:`CLIS_WITHOUT_TOOLS`).
 
 opencode has no "no tools" flag: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
 opencode's coding prompt and whose permissions deny every action on every resource. With that rule last,
@@ -38,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -77,6 +80,10 @@ MCP_SERVER_NAME = "fabrikant"
 #: Where the configuration is written in the container: its HOME, a tmpfs (``sandbox.SANDBOX_ENV_OVERRIDES``).
 MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
 _MCP_URL_SCHEMES = ("http", "https")
+_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_]+")
+#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
+#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
+COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
 _CLAUDE_MCP_FORMAT = (
     '{"mcpServers":{"' + MCP_SERVER_NAME + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}'
@@ -102,11 +109,16 @@ class McpAccess:
 
     url: str
     token: str = field(repr=False)
+    #: The copilot tools of this call (the scope's, already narrowed to the user's role): copilot's allowlist
+    #: offers the model exactly these.
+    tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.url)
         if parts.scheme not in _MCP_URL_SCHEMES or not parts.hostname or any(c in self.url for c in '"%\\ \n'):
             raise LlmCliError(t("llm_cli.bad_mcp_url", url=self.url), FailureKind.ENVIRONMENT)
+        if not all(_MCP_TOOL_NAME.fullmatch(tool) for tool in self.tools):
+            raise LlmCliError(f"bad MCP tool name in {self.tools!r}", FailureKind.ENVIRONMENT)
 
     def wrap(self, fmt: str, cmd: list[str]) -> list[str]:
         """``cmd`` started by the wrapper that first writes the MCP configuration (``fmt``) into the container."""
@@ -142,9 +154,16 @@ class _ClaudeChat(ClaudeCodeBackend):
         return self.mcp.wrap(_CLAUDE_MCP_FORMAT, cmd)
 
 
+def copilot_available_tools(tools: tuple[str, ...]) -> str:
+    """The ``--available-tools`` value that offers the model exactly ``tools`` of the fabrikant MCP server."""
+    return ",".join(f"mcp:{MCP_SERVER_NAME}-{tool}" for tool in tools) or COPILOT_NO_TOOLS
+
+
 class _CopilotChat(CopilotBackend):
     """`copilot` without tools/MCP/custom instructions (system prompt via stdin). With ``mcp``: the copilot's MCP
-    server instead, its tools allowed by server name, shell and file writes denied."""
+    server instead. ``--available-tools`` is the allowlist of what the model sees: exactly the scope's MCP tools
+    (``mcp:<server>-<tool>``, the filter form of copilot's runtime), or a name that matches nothing. The server is
+    also allowed by name, and shell, file, URL and memory requests are denied as a second layer."""
 
     def __init__(self, model: str = "", mcp: McpAccess | None = None):
         super().__init__(model=model)
@@ -156,7 +175,8 @@ class _CopilotChat(CopilotBackend):
             cmd += ["--model", self.model]
         cmd += ["--disable-builtin-mcps", "--no-custom-instructions"]
         if self.mcp is None:
-            return cmd + ["--available-tools", ""]
+            return cmd + ["--available-tools", COPILOT_NO_TOOLS]
+        cmd += ["--available-tools", copilot_available_tools(self.mcp.tools)]
         cmd += ["--additional-mcp-config", f"@{MCP_CONFIG_PATH}", "--allow-tool", MCP_SERVER_NAME]
         # Only the MCP server: no shell, no file reads or writes (the token file lives in HOME), no fetches.
         for kind in ("shell", "write", "read", "url", "memory"):
@@ -251,6 +271,16 @@ class _OpenCodeChat(OpenCodeCliBackend):
 
 
 CLIS = ("claude", "copilot", OPENCODE)
+#: CLIs that get no copilot tools in the chat. opencode 2.2.5 connects MCP servers asynchronously and a one-shot
+#: `opencode run` takes the tool list of its first request before the server is connected: the fabrikant tools
+#: would show up from the second request at the earliest, so in practice never. Its chat runs without tools for
+#: everyone (degraded, not refused) until opencode waits for its MCP servers.
+CLIS_WITHOUT_TOOLS = frozenset({OPENCODE})
+
+
+def offers_tools(cli: str) -> bool:
+    """Whether the chat copilot's tools reach ``cli`` (see :data:`CLIS_WITHOUT_TOOLS`)."""
+    return cli not in CLIS_WITHOUT_TOOLS
 
 
 @contextlib.contextmanager
@@ -350,7 +380,7 @@ def _call(
         # The copilot's tools only ever reach a sandboxed CLI (ADR 0078, "Chat copilot", 4).
         raise LlmCliError(t("llm_cli.mcp_needs_sandbox", var=sandbox.ENABLE_VAR), FailureKind.ENVIRONMENT)
     if cli == OPENCODE:
-        if mcp is not None:
+        if mcp is not None:  # see offers_tools
             raise LlmCliError(t("llm_cli.mcp_unsupported", cli=cli), FailureKind.ENVIRONMENT)
         with _opencode_dirs(system, sandboxed) as dirs:
             backend = _with_mcp(_OpenCodeChat(model, dirs.system_ref, dirs.config_dir), None, chat)

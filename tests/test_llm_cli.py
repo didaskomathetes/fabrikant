@@ -75,10 +75,46 @@ def test_claude_chat_cmd_has_no_tools():
 
 
 def test_copilot_chat_cmd_has_no_tools():
+    """An empty `--available-tools` is no filter in copilot 1.0.108 (every tool is offered); a name that matches no
+    tool leaves the model none."""
     cmd = llm_cli._CopilotChat(model="gpt-5.6-luna")._build_cmd()
-    assert cmd[cmd.index("--available-tools") + 1] == ""
+    assert cmd[cmd.index("--available-tools") + 1] == llm_cli.COPILOT_NO_TOOLS != ""
     assert "--allow-all-tools" not in cmd
     assert "--disable-builtin-mcps" in cmd and "--no-custom-instructions" in cmd
+
+
+_ACCESS = llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "tok-" + "a" * 40, ("get_spec", "list_runs"))
+
+
+def test_copilot_chat_with_tools_offers_only_the_fabrikant_tools():
+    """M4: copilot's allowlist (`--available-tools`, in the filter form `mcp:<server>-<tool>`) names exactly the
+    scope's tools; the deny rules stay as a second layer, and the token is in no argument."""
+    cmd = llm_cli._CopilotChat(model="m", mcp=_ACCESS)._build_cmd()
+    assert cmd[:2] == ["sh", "-c"]
+    available = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--available-tools"]
+    assert available == ["mcp:fabrikant-get_spec,mcp:fabrikant-list_runs"]
+    assert cmd[cmd.index("--allow-tool") + 1] == llm_cli.MCP_SERVER_NAME
+    assert {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--deny-tool"} == {
+        "shell",
+        "write",
+        "read",
+        "url",
+        "memory",
+    }
+    assert "--allow-all-tools" not in cmd and "--allow-all" not in cmd
+    assert not any(_ACCESS.token in arg for arg in cmd)
+
+
+def test_copilot_chat_with_an_empty_scope_offers_no_tool():
+    access = llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t", ())
+    cmd = llm_cli._CopilotChat(model="m", mcp=access)._build_cmd()
+    assert cmd[cmd.index("--available-tools") + 1] == llm_cli.COPILOT_NO_TOOLS
+
+
+@pytest.mark.parametrize("tool", ["get_spec,bash", "a b", "mcp:*", ""])
+def test_mcp_access_refuses_tool_names_that_would_widen_a_filter(tool):
+    with pytest.raises(llm_cli.LlmCliError):
+        llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t", (tool,))
 
 
 # ---------------------------------------------------------------- _run
@@ -301,6 +337,34 @@ OC_NO_TEXT = json.dumps(
 
 def _oc(model="deepseek-v4.1-flash-free", system_ref="/tmp/sys.md", config_dir=None):
     return llm_cli._OpenCodeChat(model, system_ref, config_dir)
+
+
+def test_opencode_gets_no_copilot_tools(monkeypatch):
+    """M2: opencode 2.2.5 lists its tools before its MCP servers are connected, so its chat degrades to no tools;
+    a call with MCP access is refused before anything starts (the chat never makes one)."""
+    assert not llm_cli.offers_tools(llm_cli.OPENCODE)
+    assert llm_cli.offers_tools("claude") and llm_cli.offers_tools("copilot")
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: pytest.fail("must not start"))
+    with pytest.raises(llm_cli.LlmCliError, match="opencode") as e:
+        llm_cli.complete(llm_cli.OPENCODE, "m", "s", "u", 5, mcp=_ACCESS)
+    assert e.value.failure.kind is FailureKind.ENVIRONMENT
+
+
+def test_opencode_chat_runs_in_the_chat_sandbox_without_tools(clean_llm_env, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setattr(sandbox, "init_scratch_repo", lambda path: None)
+    seen = {}
+
+    def fake_run(backend, prompt, workdir, timeout, cancel_event):
+        seen.update(backend=backend)
+        return {"status": "done", "text": "ok", "tokens": {}}
+
+    monkeypatch.setattr(llm_cli, "_run", fake_run)
+    assert llm_cli.complete(llm_cli.OPENCODE, "m", "s", "u", 5, chat=True)[0] == "ok"
+    backend = seen["backend"]
+    assert backend.egress == sandbox.EGRESS_CHAT and llm_cli.MCP_TOKEN_ENV not in backend.extra_env
+    assert json.loads(backend._env()["OPENCODE_CONFIG_CONTENT"])["permissions"] == list(llm_cli.OPENCODE_DENY_ALL)
 
 
 @pytest.mark.parametrize(

@@ -78,7 +78,8 @@ call, for function calling and MCP alike.
 - **CLI providers** reach the tools as an MCP server over HTTP, `POST /api/chat/mcp` on a listener of its own, with a
   token minted for the one chat request of the logged-in user (see below). The CLI runs its own tool loop; the server
   bounds it with the same timeout and cancel (the container is killed), with 64 tool calls per token and with two
-  chat CLI executions per user at a time.
+  chat CLI executions per user at a time. `claude` and `copilot` get the tools; `opencode` does not
+  ([below](#opencode-in-the-chat-no-tools)).
 
 ### CLI providers and the sandbox
 
@@ -96,7 +97,7 @@ server (`FABRIKANT_HOST`) stays where it is, loopback included: never expose it 
   proxy resolves `host.docker.internal` to the host). `fabrikant egress start` starts the chat proxy beside the
   agents' proxy once `FABRIKANT_CHAT_MCP_URL` is set. Chat containers run on their own internal network
   (`fabrikant-chat-sandbox`) behind their own proxy, whose allowlist is only the chat CLIs' API hosts
-  (`api.anthropic.com`, `api.githubcopilot.com`, `api.individual.githubcopilot.com`), the listener's host and
+  (`api.anthropic.com`, `api.githubcopilot.com`, `api.individual.githubcopilot.com`, `opencode.ai`), the listener's host and
   `FABRIKANT_CHAT_EGRESS_ALLOWLIST` (e.g. your Copilot plan's host). Nothing of the agents' allowlist applies; the
   agents' proxy has no entry for the listener.
 - **Kubernetes:** set `chatMcp.enabled` in the server chart (a port, a Service `<release>-chat-mcp` and a
@@ -112,8 +113,25 @@ the container only in memory — Docker: an environment variable of the `docker`
 arguments); Kubernetes: the memory-only environment file of the pod (only its name is in the client's arguments) —
 and in the container a shell built-in writes the CLI's MCP configuration into `HOME` (memory, mode 0600) and unsets
 the variable before the CLI starts. `claude` gets `--strict-mcp-config --allowedTools mcp__fabrikant` and no
-built-in tools; `copilot` gets `--additional-mcp-config`, `--allow-tool fabrikant` and denies `shell`, `write`,
-`read`, `url` and `memory`.
+built-in tools; `copilot` gets `--additional-mcp-config` and the allowlist `--available-tools` with exactly the
+user's tools (`mcp:fabrikant-<tool>`, so the model sees no built-in tool), plus `--allow-tool fabrikant` and deny
+rules for `shell`, `write`, `read`, `url` and `memory` as a second layer. Without tools `copilot` gets
+`--available-tools builtin:fabrikant-no-tools`, a name that matches no tool: an empty `--available-tools` is no filter
+in copilot 1.0.108, which then offers all its tools. Both were checked against copilot 1.0.108 with a stand-in model
+(`COPILOT_PROVIDER_BASE_URL`) that records the tools of each request; a model reply through the real Copilot service
+and a real tool call are still to be verified (#370).
+
+#### opencode in the chat: no tools
+
+`opencode` gets no tools in the chat, for every user (degraded, not refused): the reply says so, and no token is
+minted. opencode 2.2.5 connects MCP servers in the background, and `opencode run` takes the tool list of its first
+model request before the server is connected; the fabrikant tools appear from the second request at the earliest,
+so a chat answer would almost never use them. Checked against opencode 2.2.5 with a stand-in model and MCP server:
+a remote `mcp.servers.fabrikant` entry (`headers` with `{file:…}`, `oauth: false`, `codemode: false`) and the chat
+agent's rules "deny `*`, then allow `fabrikant_<tool>`" do narrow the second request to exactly those tools (plus
+opencode's `skill` tool, which deny-all does not remove either); the first request had none. The chat runs in the
+chat sandbox like the other CLIs, every permission denied; the built-in provider's host `opencode.ai` is on the chat
+allowlist (its model gets the chat's system prompt and summary, as any chat provider does).
 
 The container does not see the host's CLI login, so set the credential in `fabrikant.env`: `ANTHROPIC_API_KEY` or
 `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`. The sandbox image must be set up as for

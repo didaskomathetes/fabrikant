@@ -32,6 +32,10 @@ All notable changes to fabrikant are documented here. The format follows
     `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
     `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
+  - Every CLI is narrowed to the same tools: `claude` by `--strict-mcp-config`, `copilot` by the allowlist
+    `--available-tools mcp:fabrikant-<tool>,…` (the model sees no built-in tool). `opencode` gets no tools in the
+    chat, for every user (degraded with a note, not refused): opencode 2.2.5 lists its tools before its MCP servers
+    are connected. `opencode.ai` is on the chat egress allowlist.
 - `opencode` is an LLM CLI provider for chat and `llm` steps, next to `claude` and `copilot`: the built-in
   `opencode` connection (free models) now appears in the chat's model dropdown (`GET /api/llm`) and can be selected
   as an LLM driver in the settings, and `FABRIKANT_LLM_<NAME>_CLI=opencode` works as an env provider. Each call runs
@@ -215,6 +219,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `copilot` as a tool-less LLM provider (chat, `llm` steps) was offered all its tools: copilot 1.0.108 treats an
+  empty `--available-tools` as no filter. It now gets a name that matches no tool.
 - The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
   load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
   chat opens (the newest answer wins), is emptied on logout, and with no LLM provider it shows a hint that opens

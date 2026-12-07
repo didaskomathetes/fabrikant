@@ -531,6 +531,31 @@ def test_cli_provider_without_a_login_runs_sandboxed_without_tools(cli_provider,
     assert seen == {"chat": True}  # the chat sandbox and egress, no MCP access
 
 
+def test_opencode_chat_degrades_to_no_tools_for_a_logged_in_user(project, monkeypatch, tmp_path):
+    """M2: opencode cannot offer MCP tools on its first request (llm_cli.CLIS_WITHOUT_TOOLS): a logged-in user's chat
+    runs in the chat sandbox without tools, no token is minted, and the reply says why."""
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "oc")
+    monkeypatch.setenv("FABRIKANT_LLM_OC_CLI", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_OC_MODEL", "m")
+    llm.reset_cache()
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    seen = {}
+    minted = []
+    monkeypatch.setattr(copilot_scope, "mint", lambda *a, **k: minted.append(a) or "t")
+
+    def stand_in(cli, model, system, user, timeout, cancel_event=None, **kw):
+        seen.update(kw, cli=cli)
+        return "from the summary", {}
+
+    monkeypatch.setattr(llm_cli, "complete", stand_in)
+
+    reply = chat._chat("hi", tool_user=OPERATOR)
+    assert reply.startswith("from the summary") and "opencode" in reply.split("from the summary", 1)[1]
+    assert seen == {"cli": "opencode", "chat": True} and minted == []
+    llm.reset_cache()
+
+
 def test_cli_provider_reaches_the_tools_with_its_users_token(cli_provider, project, listener, monkeypatch):
     """A stand-in CLI (in place of the sandboxed one) uses the MCP access the chat handed it: the token carries the
     logged-in user and their role; after the chat request it is gone."""
@@ -552,6 +577,7 @@ def test_cli_provider_reaches_the_tools_with_its_users_token(cli_provider, proje
     assert chat._chat("what is p?", tool_user=viewer) == "the description is the demo project"
     assert (seen["scope"].principal, seen["scope"].role) == ("chat:vera", auth.VIEWER)
     assert seen["scope"].tools == tools.tools_for(auth.VIEWER)
+    assert seen["access"].tools == tuple(sorted(tools.tools_for(auth.VIEWER)))  # what the CLI offers its model
     assert copilot_scope.resolve(seen["access"].token) is None  # revoked when the request ended
 
 

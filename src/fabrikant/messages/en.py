@@ -1029,6 +1029,7 @@ MESSAGES: dict[str, str] = {
     "sandbox.unknown_egress_profile": "unknown egress profile: '{profile}'",
     "k8s.runtime.no_egress_profile": "unknown egress profile '{profile}'",
     "chat.tools_need_login": "\n\n_(Answered from the summary only: the copilot's tools need a login — FABRIKANT_AUTH=local or oidc, and a signed-in user.)_",
+    "chat.tools_not_for_cli": "\n\n_(Answered from the summary only: the copilot's tools do not reach the {cli} CLI.)_",
     "copilot.cli_needs_listener": "{var} is not set (the address of the chat MCP endpoint's own listener, reachable from the chat containers)",
     "copilot.bad_listen": "{var} must be host:port, got '{value}'",
     "copilot.mcp_needs_auth": "the chat MCP endpoint needs authentication (FABRIKANT_AUTH=local or oidc): unset {vars} or turn authentication on",

@@ -415,6 +415,8 @@ def test_chat_allowlist_is_the_chat_clis_and_the_mcp_host_only(tmp_path):
     hosts = egress.load_allowlist(env, egress.CHAT_PROFILE)
     assert hosts == [*egress.CHAT_BUILTIN_ALLOWLIST, "host.docker.internal", "api.business.githubcopilot.com"]
     assert "github.com" not in hosts
+    # opencode's built-in provider (chosen explicitly in the chat): its model sees only masked fabrikant data.
+    assert {"api.anthropic.com", "api.githubcopilot.com", "opencode.ai"} <= set(hosts)
 
 
 def test_chat_proxy_is_wanted_only_with_an_mcp_url():
