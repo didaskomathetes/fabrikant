@@ -62,6 +62,8 @@ class ExecutionRequest:
     helper_files: tuple[str, ...] = ()  # host files the command reads by path (spec helpers)
     shell_step: bool = False  # a shell step (isolated runtimes: executable /tmp), not an agent session
     extra_refs: tuple[str, ...] = ()  # `refs/remotes/...` the command needs (isolated runtimes carry them)
+    # Egress profile of an isolated execution (`sandbox.EGRESS_AGENT`/`EGRESS_CHAT`): which network and proxy.
+    egress: str = "agent"
 
 
 @runtime_checkable
@@ -78,7 +80,8 @@ class Execution(Protocol):
         Returns ``False`` when no result came back (the runtime failed before or after the command).
 
         Raises:
-            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied."""
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied. A rejection a
+                fresh session may heal is a ``SandboxResultRejected`` with ``retryable`` set."""
         ...
 
     def discard(self) -> None:

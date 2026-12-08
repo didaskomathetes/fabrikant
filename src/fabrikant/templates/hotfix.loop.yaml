@@ -7,6 +7,7 @@
 params:
   repo: null  # owner/name — issue, PR, review, merge
   prompt_file: null  # fix prompt (relative to the spec, fallback FABRIKANT_HOME)
+  autofix_cmd: "true"  # command that fixes what a linter or generator can fix, run before the lint step and every fix push; "true" = no-op
   lint_cmd: null  # lint command; also run before every fix push
   test_cmd: null  # test command; also run before every fix push
   builder_model: null  # model choice is configuration (ADR 0022)
@@ -49,6 +50,12 @@ loop:
       variant: "{builder_variant}"
       prompt_file: "{prompt_file}"
       timeout: "{builder_timeout}"
+    - name: autofix
+      type: shell
+      cmd: "{autofix_cmd}"
+      sandboxed: true  # runs repo code (ADR 0054)
+      timeout: 300
+      failure_kind: outcome
     - name: lint
       type: shell
       cmd: "{lint_cmd}"
@@ -89,7 +96,7 @@ loop:
       max_rounds: "{review_rounds}"
       fix_timeout: "{fix_timeout}"
       # Fix rounds commit after lint/test of `ship` — same checks before every fix push.
-      fix_checks: ["{lint_cmd}", "{test_cmd}"]
+      fix_checks: ["{autofix_cmd}", "{lint_cmd}", "{test_cmd}"]
       fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
     - name: gate
       type: human_gate

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import json
 import sys
@@ -17,13 +18,27 @@ from . import (
     retry_chains,
     sandbox,
     scaffold,
-    spec_proposals,
     spec_sources,
     specschema,
     templates,
+    trigger_health,
 )
-from .chat import _append_run_log, _approval_detail, _chat, _chat_alert_test, _revoke_approval
-from .engine import reject_run, run_loop
+from .chat import (
+    _append_run_log,
+    _approval_detail,
+    _chat,
+    _chat_alert_test,
+    _revoke_approval,
+    decide_run_gate,
+    pending_request,
+    runs_waiting_on_decided,
+)
+from .decisions import api as decision_api
+from .decisions import human_input, step_run
+from .decisions import service as decision_service
+from .decisions.model import Actor, DecisionError, DecisionRequest
+from .decisions.runlink import request_link, waiting_on
+from .engine import end_rejected_gate, reject_run, run_loop, set_decision_waker
 from .failures import parse_kind
 from .golden import (
     GoldenError,
@@ -38,7 +53,7 @@ from .golden import (
 )
 from .i18n import t
 from .replay import ReplayError, diff_runs, replay_run
-from .runmodel import FAILED_RUN_STATUSES, RunStatus
+from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
 from .runs import STEP_MARKS, claim_run, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
@@ -66,17 +81,94 @@ def cmd_init(args):
     print(t("cli.init_next", dir=dest.resolve()))
 
 
-def cmd_list(_args):
+def _state_note(state: str, until: str | None) -> str:
+    """Marker for paused/disabled projects and loops, with the resume time of `pause --until`."""
+    if state == pause.ACTIVE:
+        return ""
+    return f"  ⏸ {state}" + (f" (until {until})" if until else "")
+
+
+def _loop_state_note(loop: dict) -> str:
+    """Effective state marker; when a paused/disabled project hides the loop's own
+    state or resume time, both are shown (project beats loop, ADR 0019)."""
+    note = _state_note(loop["state"], loop["until"])
+    own_differs = (loop["own_state"], loop["own_until"]) != (loop["state"], loop["until"])
+    if own_differs and loop["own_state"] != pause.ACTIVE:
+        note += f"  (own: {loop['own_state']}" + (f" until {loop['own_until']})" if loop["own_until"] else ")")
+    return note
+
+
+def _loop_entry(name: str, lname: str, ldef: dict) -> dict:
+    """One list row for a loop: effective state plus the loop's own state (ADR 0019)."""
+    own = pause.get_state(name, lname)
+    return {
+        "name": lname,
+        "description": ldef.get("description", ""),
+        "triggers": [t.get("type", "?") for t in ldef.get("triggers") or []],
+        **pause.effective_state_detail(name, lname),
+        "own_state": own["state"],
+        "own_until": own["until"],
+    }
+
+
+def _degraded_note(entries: list[dict]) -> str:
+    """Marker for a project whose polling triggers reject their credentials.
+
+    ``entries`` is the serialized ``trigger_health`` list of a project entry
+    (``DegradedTrigger.to_dict()``), as exposed by ``_list_entries`` and JSON."""
+    if not entries:
+        return ""
+    parts = [f"{e['trigger']} {e['repo']} HTTP {e['status']}" for e in entries]
+    return "  ⚠ degraded: " + ", ".join(parts)
+
+
+def _list_entries() -> list[dict]:
+    """Projects with their loops and effective run states (pause.py, ADR 0019).
+
+    ``degraded``/``trigger_health`` come from persisted trigger polls
+    (``trigger_health.py``); a rejected token is visible here even when the
+    scheduler log is not being watched."""
+    entries = []
+    degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
     for name, spec in load_projects().items():
-        if spec.get("_error"):
-            print(f"✖ {name}: {spec['_error']}")
+        repo = spec.get("repo") or {}
+        degraded = degraded_by_project.get(name, [])
+        entries.append(
+            {
+                "name": name,
+                "error": spec.get("_error"),
+                "description": spec.get("description", ""),
+                "branch": repo.get("branch"),
+                "degraded": bool(degraded),
+                "trigger_health": [e.to_dict() for e in degraded],
+                "loops": [_loop_entry(name, lname, ldef) for lname, ldef in spec.get("loops", {}).items()],
+                **pause.effective_state_detail(name),
+            }
+        )
+    return entries
+
+
+def cmd_list(args):
+    """Lists projects and loops, with paused/disabled state and resume time (ADR 0019).
+
+    ``--json`` prints the same data as JSON (state per project and loop, plus
+    whether polling triggers are degraded).
+    """
+    if getattr(args, "json", False):
+        print(json.dumps({"projects": _list_entries()}, indent=2, ensure_ascii=False))
+        return
+    for e in _list_entries():
+        if e["error"]:
+            print(f"✖ {e['name']}: {e['error']}")
             continue
-        repo = spec.get("repo")
-        branch = f"  @ {repo['branch']}" if repo else ""
-        print(f"● {name}  {spec.get('description', '')}{branch}")
-        for lname, ldef in spec.get("loops", {}).items():
-            trigs = ", ".join(t.get("type", "?") for t in ldef.get("triggers") or [])
-            print(f"    - {lname}  [{trigs}]  {ldef.get('description', '')}")
+        branch = f"  @ {e['branch']}" if e["branch"] else ""
+        print(
+            f"● {e['name']}  {e['description']}{branch}{_state_note(e['state'], e['until'])}"
+            f"{_degraded_note(e['trigger_health'])}"
+        )
+        for loop in e["loops"]:
+            trigs = ", ".join(loop["triggers"])
+            print(f"    - {loop['name']}  [{trigs}]  {loop['description']}{_loop_state_note(loop)}")
 
 
 def cmd_validate(args):
@@ -411,46 +503,31 @@ def cmd_mcp(args):
     mcp_server.serve_stdio(options)
 
 
-def cmd_proposals(args):
-    """Human side of MCP spec-write: list / show / apply / reject spec-change proposals."""
-    actor = _cli_actor()
-    try:
-        if args.action == "list":
-            for pr in spec_proposals.list_proposals():
-                print(f"{pr.id}  {pr.project}  {pr.status}  by {pr.proposed_by}  {', '.join(pr.changes)}")
-        elif args.action == "show":
-            pr = spec_proposals.get_proposal(args.id)
-            print(json.dumps(pr.to_dict(), indent=2, ensure_ascii=False))
-        elif args.action == "apply":
-            if not args.yes:
-                # An applied patch can add shell steps (= code execution): show it first.
-                pr = spec_proposals.get_proposal(args.id)
-                print(json.dumps(pr.to_dict(), indent=2, ensure_ascii=False))
-                print(t("cli.proposal_confirm", id=pr.id))
-                sys.exit(1)
-            pr = spec_proposals.apply(args.id, actor)
-            print(t("cli.proposal_applied", id=pr.id, project=pr.project))
-        else:
-            pr = spec_proposals.reject(args.id, actor)
-            print(t("cli.proposal_rejected", id=pr.id, project=pr.project))
-    except spec_proposals.ProposalError as e:
-        print(t("cli.error", error=e))
-        sys.exit(1)
-
-
-def _resume_sync(project: str, run_id: str, approve: bool) -> str:
-    """Synchronous resume for the CLI (daemon threads would die with the process)."""
+def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> str:
+    """Synchronous decision of a run gate without a request of its own (JSON store) for the CLI (daemon threads
+    would die with the process). A run that waits on a request is decided there (:func:`_decide_gate`)."""
     run = get_run(run_id, project)
     if not run:
         return t("chat.run_not_found", run_id=run_id)
     if run["status"] != "needs_approval":
         return t("chat.not_needs_approval", run_id=run["id"], status=run["status"])
+    if request_id := waiting_on(run):
+        try:
+            decided = decision_service.get(request_id)
+        except DecisionError as e:
+            return t("cli.error", error=e)
+        if approve and not decided.is_open and decided.status is not DecisionStatus.APPROVED:
+            _wake_sync(decided)  # decided, but its wake was lost: wake it into the decision
+            if step_run.ends_run(decided):  # rejected, stale, withdrawn or failed: the run ended, it did not resume
+                return t("chat.gate_ended", run_id=run["id"], id=request_id, status=decided.status)
+            return t("chat.request_decided_resuming", run_id=run["id"], id=request_id)
+        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id))
     detail = _approval_detail(run.get("approval") or {})
     if not approve:
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
-        # and retry-chain booking.
+        # and retry-chain booking; the note says why (decision_note).
         try:
-            run = reject_run(project, run, _cli_actor(), lambda msg: _append_run_log(project, run_id, msg))
+            run = reject_run(project, run, _cli_actor(), lambda msg: _append_run_log(project, run_id, msg), note=note)
         except PreconditionError as e:
             return t("chat.cannot_reject", run_id=run["id"], error=e)
         return t("chat.rejected", run_id=run["id"], detail=detail)
@@ -474,20 +551,121 @@ def _resume_sync(project: str, run_id: str, approve: bool) -> str:
         claim.release()
 
 
-def cmd_approve(args):
+def _wake_sync(req: DecisionRequest) -> None:
+    """CLI waker (ADR proposal 0078, decision 6): wake the run that waits on the decided request, in this process
+    (daemon threads would die with it) — resume it, like ``fabrikant approve``, or end it ``rejected`` if its
+    ``step_run`` request was not approved."""
+    project = req.project
+    run = get_run(req.run_id, project) if req.run_id and project else None
+    if not project or not run or waiting_on(run) != req.id:
+        return
+    if step_run.ends_run(req):
+        with contextlib.suppress(PreconditionError):  # ended meanwhile by another waker
+            end_rejected_gate(project, run, req, lambda msg: _append_run_log(project, run["id"], msg))
+        return
+    claim = claim_run(project, run["loop"], run.get("vars"), exclude_run_id=run["id"])
+    if claim is None:
+        print(t("cli.run_limit_resume", project=project, loop=run["loop"]))
+        return
+    try:
+        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"], held_scope=claim.scope)
+        _print_steps(rec)
+        print(f"■ {rec['status'].upper()} — {run['loop']}")
+    finally:
+        claim.release()
+
+
+def _print_request(detail: dict) -> None:
+    """``requests show``: the request, its decision and the review — for git_push the whole patch."""
+    for key in ("id", "kind", "project", "status", "source", "run_id", "requested_at", "decided_by", "note", "result"):
+        if detail.get(key):
+            print(f"{key}: {detail[key]}")
+    print(detail.get("summary", ""))
+    if detail.get("stale_reason"):
+        print(t("cli.request_stale", reason=detail["stale_reason"]))
+    review = detail.get("review") or {}
+    if review.get("message"):
+        print("\n" + review["message"] + "\n")
+    for f in review.get("files") or []:
+        mark = t("cli.request_protected") if f.get("protected") else ""
+        print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
+        print(f["patch"])
+    if review.get("diff") is not None:  # spec_change: the whole diff of the spec file (secret values masked)
+        if detail.get("response_refused"):
+            print(t("cli.request_decided_elsewhere", reason=detail["response_refused"]))
+        spec = review.get("spec") or {}
+        print(f"=== {spec.get('path', '')} ({spec.get('source', '')})")
+        print("\n".join(review["diff"]))
+
+
+def cmd_requests(args):
+    """Decision requests (ADR proposal 0078): list / show / approve / reject / answer, as the local human operator.
+
+    ``answer --response TEXT`` answers a ``human_input`` request; ``reject --note`` gives it up (an explicit action:
+    the text "reject" given to ``answer`` is an answer)."""
+    actor = Actor.human(_cli_actor(), auth.OPERATOR)
+    try:
+        if args.action == "list":
+            params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
+            for item in decision_api.list_payload(params)["items"]:
+                where = item["project"] or "-"
+                print(
+                    f"{item['id']}  {item['status']}  {item['kind']}  {where}  {item['requested_at']}  {item['summary']}"
+                )
+            return
+        if not args.id:
+            print(t("cli.request_id_required"))
+            sys.exit(2)
+        if args.action == "show":
+            _print_request(decision_service.detail(args.id, wake=_wake_sync))
+            return
+        give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
+        if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text
+            if not (args.response or "").strip():
+                print(t("cli.request_answer_required"))
+                sys.exit(2)
+            response = args.response
+        else:
+            response = "approve" if args.action == "approve" else None
+        req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_wake_sync)
+        status = decision_service.status_label(req)
+        print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))
+        if args.action == "answer" and human_input.is_escalation(req):
+            print(t("cli.request_answer_posted"))
+    except (DecisionError, ValueError) as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+
+
+def _decide_gate(args, approve: bool) -> None:
+    """``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7): the run's ``step_run`` request is
+    decided as the local operator, and the run is woken here; ``reject`` needs ``--note``."""
     run = get_run(args.run_id, args.project)
     if not run:
         print(t("cli.run_not_found_short", run_id=args.run_id))
         sys.exit(1)
-    print(_resume_sync(run["project"], args.run_id, True))
+    note = (args.note or "").strip()
+    if not approve and not note:
+        print(t("cli.reject_note_required"))
+        sys.exit(2)
+    if pending_request(run) is None:
+        print(_resume_sync(run["project"], args.run_id, approve, note))
+        return
+    actor = Actor.human(_cli_actor(), auth.OPERATOR)
+    try:
+        reply, _ = decide_run_gate(run["project"], run["id"], approve, note or None, actor=actor, wake=_wake_sync)
+    except DecisionError as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
+    print(reply)
+
+
+def cmd_approve(args):
+    _decide_gate(args, True)
 
 
 def cmd_reject(args):
-    run = get_run(args.run_id, args.project)
-    if not run:
-        print(t("cli.run_not_found_short", run_id=args.run_id))
-        sys.exit(1)
-    print(_resume_sync(run["project"], args.run_id, False))
+    _decide_gate(args, False)
 
 
 def cmd_state(args):
@@ -500,6 +678,9 @@ def cmd_state(args):
         sys.exit(1)
     scope = f"{args.project}/{args.loop}" if args.loop else args.project
     print(f"✔ {scope}: {state}" + (t("cli.state_until", until=args.until) if args.until else ""))
+    if state != pause.DISABLED:  # a running server wakes these when its API changes the state; say how from here
+        for run, req in runs_waiting_on_decided(args.project, args.loop):
+            print(t("cli.run_waits_on_decided", run_id=run["id"], id=req.id))
 
 
 def _read_password(args) -> str:
@@ -551,18 +732,21 @@ def cmd_agent_env(_args):
 
 
 def cmd_egress(args):
-    """egress start|stop|status — Default-Deny-Egress-Proxy (ADR 0051)."""
+    """egress start|stop|status — Default-Deny-Egress-Proxy (ADR 0051); with ``FABRIKANT_CHAT_MCP_URL`` also the
+    chat copilot's proxy (ADR 0078, "Chat copilot")."""
     from . import egress
 
+    profiles = [egress.AGENT_PROFILE] + ([egress.CHAT_PROFILE] if egress.chat_proxy_wanted() else [])
     try:
-        if args.action == "start":
-            egress.start(egress.EgressConfig.from_env())
-            print(egress.status())
-        elif args.action == "stop":
-            egress.stop()
-            print(t("cli.egress_stopped"))
-        else:
-            print(egress.status())
+        for profile in profiles:
+            if args.action == "start":
+                egress.start(egress.EgressConfig.from_env(profile=profile))
+                print(egress.status(profile))
+            elif args.action == "stop":
+                egress.stop(profile)
+                print(t("cli.egress_stopped"))
+            else:
+                print(egress.status(profile))
     except RuntimeError as e:
         print(t("cli.error", error=e))
         sys.exit(1)
@@ -675,7 +859,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help=t("cli.help.init"))
     p.add_argument("dir", nargs="?", default=".", help=t("cli.help.init_dir"))
     p.set_defaults(func=cmd_init)
-    sub.add_parser("list", help=t("cli.help.list")).set_defaults(func=cmd_list)
+    p = sub.add_parser("list", help=t("cli.help.list"))
+    p.add_argument("--json", action="store_true", help="Result as JSON (incl. run state)")
+    p.set_defaults(func=cmd_list)
     p = sub.add_parser("validate", help=t("cli.help.validate"))
     p.add_argument("specs", nargs="*", help=t("cli.help.validate_specs"))
     p.add_argument("--offline", action="store_true", help=t("cli.help.validate_offline"))
@@ -762,20 +948,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-spec-write", action="store_true", help=t("cli.help.mcp_allow_spec_write"))
     p.set_defaults(func=cmd_mcp)
 
-    p = sub.add_parser("proposals", help=t("cli.help.proposals"))
-    p.add_argument("action", choices=["list", "show", "apply", "reject"])
+    p = sub.add_parser("requests", help=t("cli.help.requests"))
+    p.add_argument("action", choices=["list", "show", "approve", "reject", "answer"])
     p.add_argument("id", nargs="?", default="")
-    p.add_argument("--yes", action="store_true", help=t("cli.help.proposals_yes"))
-    p.set_defaults(func=cmd_proposals)
+    p.add_argument("--note", default=None, help=t("cli.help.requests_note"))
+    p.add_argument("--response", default=None, help=t("cli.help.requests_response"))
+    p.add_argument("--status", default=None, help=t("cli.help.requests_status"))
+    p.add_argument("--project", default=None)
+    p.add_argument("--kind", default=None)
+    p.set_defaults(func=cmd_requests)
 
     p = sub.add_parser("approve", help=t("cli.help.approve"))
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
+    p.add_argument("--note", default=None, help=t("cli.help.approve_note"))
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("reject", help=t("cli.help.reject"))
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
+    p.add_argument("--note", default=None, help=t("cli.help.reject_note"))
     p.set_defaults(func=cmd_reject)
 
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
@@ -856,6 +1048,7 @@ def main(argv=None):
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
     config.warn_deprecated_run_store()
+    set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 
 

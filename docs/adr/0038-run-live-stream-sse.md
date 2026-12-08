@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Proposed (2026-10-23)
+**Status:** Accepted (2026-12-02: implemented — `GET /api/run/<id>/stream` and `/transcript` in `src/fabrikant/server.py`; proposed 2026-10-23)
 **Builds on:** ADR 0002 (SessionLog), ADR 0030 (auth/roles).
 
 ## Context

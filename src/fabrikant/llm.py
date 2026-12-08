@@ -17,10 +17,14 @@ Providers are configured via env (fabrikant.env):
         FABRIKANT_LLM_PROVIDERS=claude
         FABRIKANT_LLM_CLAUDE_CLI=claude
         FABRIKANT_LLM_CLAUDE_MODEL=claude-sonnet-5-5
+    ``opencode`` takes ``provider/model``; a bare model name is a model of opencode's built-in
+    provider (free models need no login). A UI connection with the built-in ``opencode`` driver
+    becomes the same CLI provider.
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
 is persisted in ``state/active_llm`` (survives restarts). Without an explicit
-choice the default applies (first named provider, otherwise ``default``).
+choice the default applies (first named provider, otherwise ``default``); the built-in
+opencode connection is never that default, only an explicit choice.
 
 A step can pin its provider via ``provider: <name>`` and override the model
 via ``model: <name>`` (``steps/llm.py``). ``complete()`` is the
@@ -29,12 +33,15 @@ shared call for chat and llm step (HTTP or CLI).
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import logging
 import os
 import re
 import threading
+import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -46,6 +53,14 @@ log = logging.getLogger("fabrikant.llm")
 _ACTIVE_FILE = config.STATE_DIR / "active_llm"
 _guard = threading.Lock()
 _active_cache: str | None = None  # None = not yet resolved
+try:
+    _USER_AGENT = f"fabrikant/{importlib.metadata.version('fabrikant')}"
+except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
+    _USER_AGENT = "fabrikant/dev"
+# OpenCode Go (https://opencode.ai/docs/go) requires a stable session ID per
+# conversation in this header, for routing and prompt caching.
+_OPENCODE_HOST = "opencode.ai"
+_OPENCODE_SESSION_HEADER = "x-opencode-session"
 
 
 def _env(name: str) -> str:
@@ -117,9 +132,28 @@ def get_provider(name: str) -> dict | None:
     return None
 
 
+def _explicit_only_names() -> set[str]:
+    """Providers that become active only when chosen: the built-in opencode connection(s).
+
+    The built-in connection sends prompts to opencode.ai's free models. It exists for agent steps, so
+    neither being the only LLM connection nor its ``is_default`` flag (agent-step selection) may make it
+    the chat/``llm`` provider; ``POST /api/llm`` (persisted) or an ``llm`` step's ``provider:`` does."""
+    try:
+        return {
+            c.name
+            for c in connections.db_connections(connections.ConnectionKind.LLM)
+            if c.driver == connections.DRIVER_OPENCODE
+        }
+    except Exception:  # DB not available → only env providers are listed anyway
+        return set()
+
+
 def default_name() -> str | None:
-    """Fallback active: UI connection marked as default, otherwise first provider, otherwise None."""
-    providers = list_providers()
+    """Fallback active: UI connection marked as default, otherwise first provider, otherwise None.
+
+    Never the built-in opencode connection (:func:`_explicit_only_names`)."""
+    explicit_only = _explicit_only_names()
+    providers = [p for p in list_providers() if p["name"] not in explicit_only]
     try:
         flagged = connections.default_connection(connections.ConnectionKind.LLM)
     except Exception:
@@ -177,6 +211,17 @@ def reset_cache() -> None:
         _active_cache = None
 
 
+def _is_opencode(url: str) -> bool:
+    """True if ``url`` points at an opencode.ai host (or a subdomain of it).
+
+    Matches on the hostname, not a substring of the URL, so a proxy path or
+    query naming opencode.ai or a look-alike host (``opencode.ai.example``)
+    does not receive the session header.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == _OPENCODE_HOST or host.endswith("." + _OPENCODE_HOST)
+
+
 def complete(
     prov: dict,
     system: str,
@@ -187,36 +232,141 @@ def complete(
     max_tokens: int = 2000,
     timeout: int = 180,
     cancel_event: threading.Event | None = None,
+    session_id: str | None = None,
+    mcp: llm_cli.McpAccess | None = None,
+    chat_sandbox: bool = False,
 ) -> dict:
     """One chat-completion call against ``prov`` (HTTP or CLI).
 
-    → ``{"text": str | None, "finish_reason": str, "usage": {prompt_tokens,
-    completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens}}``. ``text`` None/empty = empty answer
-    (caller decides). Transport errors raise. CLI providers ignore
+    → ``{"text": str | None, "reasoning": str | None, "finish_reason": str,
+    "usage": {prompt_tokens, completion_tokens, total_tokens, cache_read_tokens,
+    cache_write_tokens}}``. ``text`` is the answer without thinking output;
+    ``reasoning`` holds ``reasoning_content``/``reasoning`` and
+    ``<think>``/``<thinking>`` segments (None if absent). ``text`` None/empty =
+    empty answer (caller decides). Transport errors raise. CLI providers ignore
     ``temperature``/``max_tokens``; ``cancel_event`` kills the CLI there.
+    ``session_id`` is sent as a stable ``x-opencode-session`` header for
+    opencode.ai endpoints (required by OpenCode Go for routing and prompt
+    caching); without it a fresh ID is generated per call.
+    ``mcp``: a CLI provider gets the chat copilot's MCP endpoint (ADR 0078, "Chat copilot") and runs only in
+    the sandbox, behind the chat egress proxy. ``chat_sandbox``: the same sandbox without tools (a chat request
+    without a login).
     """
     model = model or prov["model"]
     if prov.get("cli"):
-        text, tokens = llm_cli.complete(prov["cli"], model, system, user, timeout, cancel_event)
-        return {"text": text, "finish_reason": "stop", "usage": TokenCounts.from_poll(tokens).usage_fields()}
+        extra: dict[str, Any] = {"mcp": mcp} if mcp is not None else {}
+        if chat_sandbox:
+            extra["chat"] = True
+        text, tokens = llm_cli.complete(prov["cli"], model, system, user, timeout, cancel_event, **extra)
+        answer, reasoning = _split_reasoning(text, None)
+        return {
+            "text": answer,
+            "reasoning": reasoning,
+            "finish_reason": "stop",
+            "usage": TokenCounts.from_poll(tokens).usage_fields(),
+        }
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    headers = {"Content-Type": "application/json"}
-    if prov.get("key"):
-        headers["Authorization"] = f"Bearer {prov['key']}"
-    req = urllib.request.Request(prov["url"], data=json.dumps(payload).encode(), headers=headers, method="POST")
-    with httpsafe.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode())
+    data = _post(prov, payload, timeout=timeout, session_id=session_id)
     choice = (data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    answer, reasoning = _split_reasoning(
+        message.get("content"), message.get("reasoning_content") or message.get("reasoning")
+    )
     return {
-        "text": (choice.get("message") or {}).get("content"),
+        "text": answer,
+        "reasoning": reasoning,
         "finish_reason": choice.get("finish_reason", "?"),
         "usage": _usage(data.get("usage")),
     }
+
+
+def _post(prov: dict, payload: dict, *, timeout: float, session_id: str | None = None) -> dict:
+    """POST one chat-completion ``payload`` to an HTTP provider → the decoded JSON answer (transport errors raise)."""
+    headers = {"Content-Type": "application/json", "User-Agent": _USER_AGENT}
+    if prov.get("key"):
+        headers["Authorization"] = f"Bearer {prov['key']}"
+    if _is_opencode(prov["url"]):
+        headers[_OPENCODE_SESSION_HEADER] = session_id or str(uuid.uuid4())
+    req = urllib.request.Request(prov["url"], data=json.dumps(payload).encode(), headers=headers, method="POST")
+    with httpsafe.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def chat_turn(
+    prov: dict,
+    messages: list[dict],
+    *,
+    tools: list[dict] | None = None,
+    tool_choice: str | None = None,
+    model: str = "",
+    temperature: float = 0.2,
+    max_tokens: int = 2000,
+    timeout: float = 180,
+    session_id: str | None = None,
+) -> dict:
+    """One completion of a conversation on an HTTP provider, with OpenAI function calling (the chat copilot's
+    tool loop, ADR 0078 "Chat copilot").
+
+    ``tools``: ``[{"type": "function", "function": {name, description, parameters}}]``; ``tool_choice``:
+    ``"none"`` asks for an answer without calls. → ``{"message": <assistant message as sent back in the next
+    turn>, "text", "reasoning", "tool_calls": [...], "finish_reason", "usage"}``."""
+    if prov.get("cli"):
+        raise ValueError(t("llm.chat_turn_http_only", name=prov.get("name", "?")))
+    payload: dict[str, Any] = {
+        "model": model or prov["model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if tools:
+        payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
+    data = _post(prov, payload, timeout=timeout, session_id=session_id)
+    choice = (data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    calls = [c for c in message.get("tool_calls") or [] if isinstance(c, dict)]
+    answer, reasoning = _split_reasoning(
+        message.get("content"), message.get("reasoning_content") or message.get("reasoning")
+    )
+    sent_back: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
+    if calls:
+        sent_back["tool_calls"] = calls
+    return {
+        "message": sent_back,
+        "text": answer,
+        "reasoning": reasoning,
+        "tool_calls": calls,
+        "finish_reason": choice.get("finish_reason", "?"),
+        "usage": _usage(data.get("usage")),
+    }
+
+
+_REASONING_BLOCK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.S | re.I)
+_REASONING_OPEN_RE = re.compile(r"<think(?:ing)?>.*\Z", re.S | re.I)
+
+
+def _split_reasoning(content: object, reasoning: object) -> tuple[str | None, str | None]:
+    """Split an answer into user-visible text and thinking output.
+
+    Reasoning-capable endpoints expose ``reasoning_content``/``reasoning`` and
+    some models also leak ``<think>…</think>`` blocks into ``content``. Both are
+    removed from the answer; open (truncated) thinking blocks are dropped to the
+    end. Returns ``(answer, reasoning)``; empty values become None."""
+    text = content if isinstance(content, str) else ("" if content is None else str(content))
+    parts = [reasoning] if isinstance(reasoning, str) and reasoning else []
+    parts += _REASONING_BLOCK_RE.findall(text)
+    text = _REASONING_BLOCK_RE.sub("", text)
+    if open_block := _REASONING_OPEN_RE.search(text):
+        parts.append(open_block.group(0))
+        text = text[: open_block.start()]
+    answer = text.strip() or None
+    return answer, "\n".join(parts) or None
 
 
 def _usage(u: object) -> dict[str, int]:

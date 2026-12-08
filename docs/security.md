@@ -6,19 +6,34 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 
 - The server binds to **127.0.0.1 only by default**; other addresses only with `FABRIKANT_AUTH=local` or `oidc`
   ([auth](auth.md))
-- The API is hardened against cross-origin: `POST` requests are accepted only from the own origin (no
-  `Access-Control-Allow-Origin: *`), so that an arbitrary web page in the operator's browser can't fire shell
-  steps (drive-by RCE). Optional: `FABRIKANT_TOKEN` enforces a bearer token for all `POST` endpoints
-- Pushing to `main`/`master` is hard-refused (the spec's `protected:` list is legacy and informational only)
-- Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (`validate_branch_name`:
-  allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
+- The API is hardened against cross-origin: writing requests (`POST`, `PUT`, `DELETE`) are accepted only from the
+  own origin (no `Access-Control-Allow-Origin: *`), so that an arbitrary web page in the operator's browser can't
+  fire shell steps (drive-by RCE). Optional: `FABRIKANT_TOKEN` enforces a bearer token for all writing endpoints
+- Decision requests are answered only by a human: a logged-in operator in the UI or the local operator with the
+  CLI. The API token `FABRIKANT_TOKEN` is a machine credential and never responds. With `FABRIKANT_AUTH=none` every
+  local caller counts as the operator — a single-user convenience, not a boundary against an agent with shell
+  access on the host (issue #341)
+- Pushing to a protected branch is refused by every push path: `main`/`master`, the repository's default branch, the
+  project's `protected_branches` and branches GitHub rulesets restrict (the spec's `protected:` list is legacy and
+  informational only). A run pushes only to its one bound branch, and a `git_push` request only to its run's
+  bound branch. The branch is bound at run start from the loop's branch template and the run's start variables, never
+  from what steps, LLMs or agents produced (also not when a paused run resumes). Start variables are only as trusted
+  as whoever can start runs: a manual, API or MCP start passes `initial_vars`, so anyone allowed to start a run of
+  the loop picks its branch within what the template allows (protected branches still apply)
+- The push policy judges the run's own change: content the run merged in from published commits (e.g. `main` merged
+  into a PR branch) is not checked against `protected_paths` and is never squashed into the run's commit
+- Substituted branch/head names (`git`/`pr` step) are validated before git/API calls (allowlist `[A-Za-z0-9._/-]`, no `..`, no leading `-`, max length)
+- Git commands fabrikant runs on the host run without the repository's hooks and `core.fsmonitor`
+  (`fabrikant.gitenv`): a hook the worktree's content can select would run with fabrikant's rights. Operator
+  hooks (`pre-commit`, `commit-msg`, git-lfs `pre-push`) therefore do not run either; run those checks as a
+  `sandboxed: true` shell step and LFS uploads with `git lfs push` in a shell step
 - No step can read outside `workdir`/`WEB_DIR` (path traversal check); `report.write` paths must stay inside the
   project root
 - LLM steps inject only schema keys into the ctx (no overwriting of trusted variables — untrusted input stays
   data)
 - Secrets are masked from logs **and** run records (env + `fabrikant.env` + spec env values); git error messages
   are redacted
-- Webhook/alert intake is HMAC-signed with replay protection ([triggers](triggers.md))
+- Webhook/alert intake is HMAC-signed; webhooks can add replay protection (`replay_protection`, [triggers](triggers.md))
 - SonarQube: use only the cached token from `state/sonar-token.txt` (`state/` and `fabrikant.env` are
   gitignored); `SONAR_ADMIN_PASSWORD` serves exclusively to mint a fresh token — never write it to the repo,
   issues, commits or logs

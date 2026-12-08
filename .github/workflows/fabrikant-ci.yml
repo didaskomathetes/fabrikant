@@ -48,7 +48,7 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color
       - name: Lint, Typecheck, SAST (ruff, pyright, bandit)
         run: bash scripts/lint.sh
-      - name: JS lint (Biome, src/fabrikant/web/app.js; errors block, warnings do not)
+      - name: JS lint (Biome, files in biome.json; errors block, warnings do not)
         run: npx --yes @biomejs/biome@2.6.8 lint --diagnostic-level=error
       - name: Dependency audit (pip-audit against the uv.lock environment)
         run: uv run pip-audit --skip-editable

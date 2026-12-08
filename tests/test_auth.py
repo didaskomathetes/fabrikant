@@ -353,15 +353,6 @@ def test_api_token_skips_origin_check(local_url, monkeypatch):
     assert _req(local_url + "/api/projects/uitest/state", "POST", {"state": "active"}, headers)[0] == 200
 
 
-def test_chat_apply_needs_admin(local_url):
-    out = {}
-    for role in (auth.OPERATOR, auth.ADMIN):
-        _, body, _ = _req(local_url + "/api/chat", "POST", {"message": "apply uitest"}, _login(local_url, role))
-        out[role] = json.loads(body)["reply"]
-    assert "admin" in out[auth.OPERATOR]
-    assert "admin" not in out[auth.ADMIN]  # läuft in den normalen "kein Vorschlag"-Pfad
-
-
 # ---------------------------------------------------------------- Audit
 def test_api_run_start_records_user(local_url, monkeypatch):
     calls = []
@@ -411,7 +402,7 @@ def test_approve_records_approved_by(runs_dir, monkeypatch):
 def test_reject_records_rejected_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(engine, "cleanup_rejected_run", lambda *a, **k: {})
-    chat._chat_resume("p", "r1", False, actor="anna")
+    chat._chat_resume("p", "r1", False, actor="anna", note="not now")
     rec = runs.get_run("r1", "p")
     assert rec["status"] == "rejected" and rec["rejected_by"] == "anna"
 

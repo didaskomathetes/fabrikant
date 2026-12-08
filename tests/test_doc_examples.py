@@ -28,7 +28,7 @@ _YAML_BLOCK = re.compile(r"^( *)```ya?ml[^\n]*\n(.*?)^\1```", re.MULTILINE | re.
 
 NOOP = {"name": "noop", "type": "report", "text": "noop"}
 #: Top-level spec keys that a fragment may show on their own.
-TOP_LEVEL = ("extra_context", "notify", "relay", "retry", "vars")
+TOP_LEVEL = ("extra_context", "notify", "protected_paths", "push_identity", "relay", "retry", "vars")
 
 
 def blocks() -> list[tuple[str, str]]:

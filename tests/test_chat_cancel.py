@@ -108,7 +108,10 @@ def test_llm_chat_missing_choices_returns_warning(clean_llm, monkeypatch):
     assert res.startswith("⚠")
 
 
-def test_llm_chat_truncated_yaml_warns_and_not_registered(clean_llm, monkeypatch):
+def test_llm_chat_separates_reasoning(clean_llm, monkeypatch, tmp_path, projects_dir):
+    root = tmp_path / "root"
+    root.mkdir()
+    spec_yaml = f"name: reason\nroot: {root}\nloops:\n  lint:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
     monkeypatch.setattr(
         llm.urllib.request,
         "urlopen",
@@ -116,33 +119,17 @@ def test_llm_chat_truncated_yaml_warns_and_not_registered(clean_llm, monkeypatch
             {
                 "choices": [
                     {
-                        "message": {"content": "Hier die Spec:\n```yaml\nname: trunc\nloops:\n  a:"},
-                        "finish_reason": "length",
+                        "message": {
+                            "content": f"<think>private chain</think>Hier:\n```yaml\n{spec_yaml}```",
+                            "reasoning_content": "hidden reasoning",
+                        },
+                        "finish_reason": "stop",
                     }
                 ]
             }
         ),
     )
-    res = not_none(chat._llm_chat("hi", None, "r9"))
-    assert "abgeschnitten" in res
-    assert "trunc" not in chat._pending_specs
-
-
-def test_llm_chat_valid_proposal_registers_and_applies(clean_llm, monkeypatch, tmp_path, projects_dir):
-    root = tmp_path / "root"
-    root.mkdir()
-    spec_yaml = f"name: prop\nroot: {root}\nloops:\n  lint:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        _fake_urlopen(
-            {"choices": [{"message": {"content": f"Gerne:\n```yaml\n{spec_yaml}```"}, "finish_reason": "stop"}]}
-        ),
-    )
-    res = not_none(chat._llm_chat("ändere die spec", None, "r10"))
-    assert "Vorschlag validiert" in res
-    assert "prop" in chat._pending_specs
-    out = chat._chat("apply prop")
-    assert "aktualisiert" in out
-    assert (projects_dir / "prop.fabrikant.yaml").read_text().startswith("name: prop")
-    assert "prop" not in chat._pending_specs
+    res = not_none(chat._llm_chat("ändere die spec", None, "r11"))
+    assert "private chain" not in res
+    assert "hidden reasoning" not in res
+    assert res.startswith("Hier:")

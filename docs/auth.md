@@ -4,7 +4,10 @@
 (`state/users.json`, scrypt), session cookie (HttpOnly, SameSite=Strict, `FABRIKANT_SESSION_TTL` seconds, default
 28800) and a CSRF header `X-CSRF-Token` on writing requests. Roles: `viewer` (read), `operator` (+ start runs,
 approve/reject, pause, chat), `admin` (+ LLM providers, branch switch, spec `apply`). `FABRIKANT_TOKEN` stays as
-an API token (= admin, without CSRF) for CLI/automation. Binding to a non-loopback address
+an API token (= admin, without CSRF) for CLI/automation; it is a machine principal and never decides a decision
+request or a run gate (`403`, ADR 0078 decision 5). With `FABRIKANT_AUTH=none` every caller without a token is an
+`operator` (no login), agents on the same host included: "agents never decide" holds only with `local` or `oidc`
+(#341). Binding to a non-loopback address
 (`fabrikant serve --host 0.0.0.0` / `FABRIKANT_HOST`) without `local` or `oidc` is refused; TLS via a reverse
 proxy (+ `FABRIKANT_COOKIE_SECURE=1`).
 
@@ -16,6 +19,12 @@ fabrikant user role anna admin
 ```
 
 Run records contain `started_by`, `approved_by`, `rejected_by`.
+
+**The chat copilot's tools need a login** (ADR 0078 "Chat copilot", ADR 0064 "Profiles"): only a session user's
+chat request gets them, as `chat:<user>` with the user's role — read tools need `viewer`, a tool that asks for a
+change `operator`, checked on every call. With `FABRIKANT_AUTH=none`, the API token or `fabrikant chat` the copilot
+has no tools. The chat MCP listener (`FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_MCP_URL`) is refused at start
+without `local` or `oidc`, and accepts only the per-request tokens of logged-in users ([chat](chat.md#tools)).
 
 ## OIDC login (`FABRIKANT_AUTH=oidc`, ADR 0046)
 
@@ -45,7 +54,7 @@ export FABRIKANT_OIDC_CLIENT_ID=fabrikant FABRIKANT_OIDC_CLIENT_SECRET=...
 export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
 
 # AWS Cognito (issuer = user pool: https://cognito-idp.<region>.amazonaws.com/<pool-id>)
-export FABRIKANT_OIDC_ISSUER=https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_AbCdEf
+export FABRIKANT_OIDC_ISSUER=https://cognito-idp.eu-central-1.amazonaws.com/eu-central-bla123f
 export FABRIKANT_OIDC_GROUPS_CLAIM=cognito:groups
 export FABRIKANT_OIDC_ROLE_MAP="fabrikant-admins=admin,fabrikant-ops=operator"
 

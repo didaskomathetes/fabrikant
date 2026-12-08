@@ -17,7 +17,7 @@ from typing import TypedDict
 
 from .costs import CostSummary, run_cost
 from .i18n import t
-from .runmodel import Run
+from .runmodel import Run, RunStatus
 from .runquery import RunQuery, SortKey, date_bounds, sort_key
 from .runstore import STORE
 
@@ -36,6 +36,7 @@ class RunRow(TypedDict):
     failure_kind: str  # "" for non-failed runs (ADR 0035)
     verdict: str  # business outcome (runmodel.Run.verdict), "" if none
     cost: CostSummary  # Consumption from the step usages (issue #126)
+    decision_request: str  # the request a waiting run is decided on (ADR 0078), "" if none
 
 
 class RunPage(TypedDict):
@@ -79,6 +80,9 @@ def _row(run: Run) -> RunRow:
         "failure_kind": run.failure_kind.value if run.failure_kind else "",
         "verdict": run.verdict,
         "cost": run_cost(run).totals.as_dict(),
+        "decision_request": run.approval.decision_request
+        if run.approval and run.status is RunStatus.NEEDS_APPROVAL
+        else "",
     }
 
 

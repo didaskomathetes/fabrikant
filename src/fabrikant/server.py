@@ -28,12 +28,13 @@ from . import (
     config,
     connections,
     costs,
+    dashboard,
+    inbox,
     kpis,
     metrics,
     oidc,
     pause,
     procs,
-    proposal_diff,
     retry_chains,
     runsearch,
     sandbox,
@@ -42,11 +43,36 @@ from . import (
     sessionlog,
     spec_proposals,
     stream,
+    trigger_health,
     webhook,
 )
 from . import llm as llm_registry
-from .chat import _cancel_chat, _chat, _chat_resume, _finish_chat, _register_chat, requeue_approved_runs
-from .engine import pool_status, queued_trigger_snapshot, requeue_queued_runs, start_priority_run
+from .chat import (
+    _cancel_chat,
+    _chat,
+    _finish_chat,
+    _register_chat,
+    decide_run_gate,
+    requeue_approved_runs,
+    start_decision_recovery,
+    wake_decided_runs,
+    wake_waiting_run,
+)
+from .decisions import api as decision_api
+from .decisions import kinds as decision_kinds
+from .decisions import service as decision_service
+from .decisions import step_run
+from .decisions import store as decision_store
+from .decisions.model import Actor, DecisionError
+from .decisions.runlink import waiting_on
+from .engine import (
+    pool_status,
+    queued_trigger_snapshot,
+    requeue_queued_runs,
+    set_decision_waker,
+    shutdown_launcher,
+    start_priority_run,
+)
 from .execution import registry
 from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
@@ -54,6 +80,7 @@ from .i18n import t
 from .i18n import t as _t
 from .routes import Route, find_route
 from .runmeta import run_meta
+from .runmodel import DecisionStatus
 from .runs import (
     LOCK_KEY_SEP,
     get_run,
@@ -62,6 +89,7 @@ from .runs import (
     last_run_per_loop,
     list_runs,
     load_records,
+    loop_limits,
     max_parallel_for,
     parse_runs,
     reap_orphaned_runs,
@@ -71,6 +99,7 @@ from .runs import (
 from .scheduler import Scheduler
 from .spec_expand import _load_template
 from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
+from .steps.escalation import migrate_waiting_runs
 
 # Parameters that switch GET /api/runs into the paginated search mode.
 _RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
@@ -87,8 +116,8 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
         return []
 
 
-PROPOSALS_PATH = "/api/spec-proposals"
-UI_ACTOR_PREFIX = "ui:"  # audit actor of decisions taken in the web UI: ``ui:<user>``
+DECISIONS_PATH = "/api/decision-requests"
+APPROVALS_PATH = "/api/approvals"
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
 
@@ -107,6 +136,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         pass
 
     _who: auth.Principal | None = None  # Aufrufer des aktuellen Requests (None = auth none/anonym)
+    _via_token = False  # the caller authenticated with FABRIKANT_TOKEN (a machine credential, ADR proposal 0078)
 
     def _json(self, obj, code=200, headers: dict[str, str] | None = None):
         body = json.dumps(obj, indent=1, ensure_ascii=False).encode()
@@ -235,49 +265,86 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return
         self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
 
-    def _proposals_response(self, payload: Callable[[], dict[str, Any]]) -> None:
-        """Answer with ``payload()``; unknown proposal → 404, unreadable or invalid → 400."""
+    # ---- decision requests (ADR proposal 0078, decision 12) ----
+    @property
+    def _decision_actor(self) -> Actor:
+        """Who calls (ADR proposal 0078, decision 5; the gate already checked role and CSRF):
+
+        - ``FABRIKANT_TOKEN`` → a machine actor: creates, reads and withdraws its own requests, never responds. A
+          shared token proves no human presence (an agent or script that can read it would approve its own push).
+        - a session user (login) → a person with their role (ADR 0030).
+        - mode ``none`` without a token → the local operator, as for the run-gate endpoints. This is a local
+          single-user convenience, not a boundary against an agent with shell access on the same host (#341).
+
+        Runs, MCP and the chat copilot act in-process as agent actors and never reach this."""
+        if self._via_token:
+            return Actor.machine(f"api:{auth.TOKEN_USER}")
+        if self._who is not None:
+            return Actor.human(self._who.name, self._who.role)
+        return Actor.human(f"api:{self.client_address[0]}", auth.OPERATOR)
+
+    def _decision_response(self, produce: Callable[[], dict]) -> None:
         try:
-            self._json(payload())
-        except spec_proposals.ProposalNotFound as e:
-            self._json({"error": str(e)}, 404)
-        except ValueError as e:  # includes ProposalError (corrupt record, invalid id) and an unknown status
+            self._json(produce())
+        except DecisionError as e:
+            self._json({"error": str(e)}, e.status)
+        except ValueError as e:
             self._json({"error": str(e)}, 400)
 
-    def _list_proposals(self) -> None:
-        """GET /api/spec-proposals[?project=&status=]: metadata list."""
+    def _list_decisions(self) -> None:
+        """GET /api/decision-requests"""
+        self._decision_response(lambda: decision_api.list_payload(self._query_params()))
 
-        def payload() -> dict[str, Any]:
-            status = spec_proposals.ProposalStatus(self._query_param("status") or spec_proposals.ProposalStatus.PENDING)
-            project = self._query_param("project") or ""
-            found = [p for p in spec_proposals.list_proposals(status) if not project or p.project == project]
-            return {"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]}
+    def _create_decision(self) -> None:
+        """POST /api/decision-requests"""
+        payload = self._read_json()
+        if payload is not None:
+            self._decision_response(lambda: decision_api.create_payload(payload, self._decision_actor))
 
-        self._proposals_response(payload)
+    def _get_decision(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>: the request with its rendered review; a pending request found stale is
+        stored ``stale`` and its waiting run ended."""
+        self._decision_response(lambda: decision_service.detail(request_id, wake=wake_waiting_run))
 
-    def _get_proposal(self, proposal_id: str) -> None:
-        """GET /api/spec-proposals/<id>: one proposal with its diff."""
-        self._proposals_response(lambda: proposal_diff.compute_diff(spec_proposals.get_proposal(proposal_id)).to_dict())
+    def _get_decision_file(self, request_id: str) -> None:
+        """GET /api/decision-requests/<id>/file?path=: a full file, base + patch, changed lines marked."""
+        path = self._query_param("path") or ""
+        self._decision_response(lambda: decision_service.file_view(request_id, path))
 
-    def _decide_proposal(self, decide: Callable[[str, str], spec_proposals.SpecProposal], proposal_id: str) -> None:
-        """Apply or reject a proposal: same functions as the CLI, audited as ``ui:<user>``."""
-        try:
-            decided = decide(proposal_id, f"{UI_ACTOR_PREFIX}{self._actor or self.client_address[0]}")
-        except spec_proposals.ProposalNotFound as e:
-            self._json({"error": str(e)}, 404)
+    def _respond_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/respond"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(
+                lambda: decision_api.respond_payload(
+                    request_id, payload, actor, wake_waiting_run, start_decision_recovery
+                )
+            )
+
+    def _withdraw_decision(self, request_id: str) -> None:
+        """POST /api/decision-requests/<id>/withdraw"""
+        payload = self._read_json()
+        if payload is not None:
+            actor = self._decision_actor
+            self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
+
+    def _get_approvals(self) -> None:
+        """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
+        params = self._query_params()
+        kind = params.get("kind") or None
+        if kind and kind not in {*inbox.InboxKind, *decision_kinds.kind_names()}:
+            self._json({"error": t("api.unknown_inbox_kind", kind=kind)}, 400)
             return
-        except spec_proposals.ProposalError as e:
-            self._json({"error": str(e)}, 409)
-            return
-        self._json({"ok": True, "proposal": proposal_diff.proposal_meta(decided).to_dict()})
 
-    def _apply_proposal(self, proposal_id: str) -> None:
-        """POST /api/spec-proposals/<id>/apply"""
-        self._decide_proposal(spec_proposals.apply, proposal_id)
+        def payload() -> dict:
+            if inbox.is_open_filter(params.get("status")):
+                items = inbox.open_items(params.get("project") or None, kind)
+                return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": None}
+            items, cursor = inbox.past_items(params)
+            return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": cursor}
 
-    def _reject_proposal(self, proposal_id: str) -> None:
-        """POST /api/spec-proposals/<id>/reject"""
-        self._decide_proposal(spec_proposals.reject, proposal_id)
+        self._decision_response(payload)
 
     def _auth_ok(self) -> bool:
         """Optional bearer token (FABRIKANT_TOKEN). If empty → origin check only."""
@@ -303,6 +370,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         Sends 401/403 itself on rejection and then returns False.
         Mode ``none``: GET open, POST as before origin + optional token."""
         self._who = auth.token_principal(self.headers.get("Authorization", ""))
+        self._via_token = self._who is not None
         if path.startswith(INTAKE_PATH_PREFIXES):
             # Webhooks/Alerts use their own raw-body HMAC authentication (ADR 0027/0030),
             # not browser/session authentication.
@@ -549,6 +617,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             parsed = parse_runs([r], str(r.get("project") or ""))
             if parsed:
                 r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
+            if decision := _waiting_decision(r):
+                r = {**r, "decision": decision}
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:
@@ -571,6 +641,10 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     def _get_costs(self) -> None:
         """GET /api/kpis/costs"""
         self._report_response(costs.costs_report)
+
+    def _get_dashboard(self) -> None:
+        """GET /api/kpis/dashboard"""
+        self._report_response(dashboard.dashboard_report)
 
     def _get_health(self) -> None:
         """GET /api/health"""
@@ -746,12 +820,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
         reply: str | None = None
         who = self._who
+        # The copilot's tools only for a logged-in user (ADR 0064 "Profiles", ADR 0078 "Chat copilot"): a session,
+        # never auth mode `none`, never the shared API token.
+        tool_user = who if auth.mode() != auth.MODE_NONE and not self._via_token else None
         done = threading.Event()
 
         def work():
             nonlocal reply
             try:
-                reply = _chat(msg, project, req_id=req_id, who=who)
+                reply = _chat(msg, project, req_id=req_id, who=who, tool_user=tool_user)
             except Exception as e:
                 reply = f"✖ {e}"
             finally:
@@ -780,7 +857,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self._json({"ok": ok, "cancelled": ok})
 
     def _decide_approval(self, approved: bool) -> None:
-        """Approve or reject the approval gate of a run."""
+        """Approve or reject the gate of a run: a thin wrapper over its ``step_run`` request (ADR 0078, "Stage 2:
+        ``step_run``", 7). Human principals only (``403``); ``/api/reject`` needs a ``note`` (``400``)."""
         payload = self._read_json()
         if payload is None:
             return
@@ -788,8 +866,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if not name or not run_id:
             self._json({"error": t("api.project_run_required")}, 400)
             return
+        actor = self._decision_actor
         try:
-            reply, resumed = _chat_resume(name, run_id, approved, actor=self._actor)
+            reply, resumed = decide_run_gate(name, run_id, approved, payload.get("note"), actor=actor)
+        except DecisionError as e:
+            self._json({"error": str(e)}, e.status)
+            return
         except Exception as e:
             self._json({"error": str(e)}, 400)
             return
@@ -844,6 +926,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
+        if res["state"] != pause.DISABLED:  # runs whose decided request found the loop disabled are woken now
+            wake_decided_runs(name, loop)
         self._json({"ok": True, **res})
 
     def _post_branch(self, name: str) -> None:
@@ -1143,9 +1227,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         for c in _chains_or_empty():  # read once, not per project
             if c.state is retry_chains.ChainState.EXHAUSTED:
                 exhausted_by_project.setdefault(c.project, []).append(c)
-        pending_proposals: dict[str, list[spec_proposals.SpecProposal]] = {}
-        for pr in spec_proposals.list_proposals(spec_proposals.ProposalStatus.PENDING):
-            pending_proposals.setdefault(pr.project, []).append(pr)
+        pending_spec_changes = _pending_spec_changes()  # one query for every project
+        degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
         for name, spec in load_projects().items():
             if spec.get("_error"):
                 projects.append({"name": name, "error": spec["_error"]})
@@ -1157,6 +1240,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             last = last_run_per_loop(parse_runs(records, name))
             loops = []
             for lname, ldef in spec.get("loops", {}).items():
+                effective = pause.effective_state_detail(name, lname)
                 loops.append(
                     {
                         "name": lname,
@@ -1165,10 +1249,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                         "steps": [s.get("name", s.get("type")) for s in ldef.get("steps", [])],
                         "last": last.get(lname),
                         "state": pause.get_state(name, lname),
-                        "effective_state": pause.effective_state(name, lname),
+                        "effective_state": effective["state"],
+                        "effective_until": effective["until"],
                     }
                 )
             repo = spec.get("repo") or {}
+            degraded = degraded_by_project.get(name, [])
             # Open approval requests (needs_approval) for the project view:
             # count + expandable list (newest first). Compact projection
             # — the full record comes via /api/run/<id> when the modal opens.
@@ -1193,13 +1279,13 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "branch": repo.get("branch", "-"),
                     "github": spec.get("github", ""),
                     "notify": sorted((spec.get("notify") or {}).keys()),
+                    "degraded": bool(degraded),
+                    "trigger_health": [e.to_dict() for e in degraded],
                     "state": pause.get_state(name),
                     "loops": loops,
                     "pending_approvals": approvals,
                     "shelved": shelved,
-                    "pending_proposals": [
-                        proposal_diff.proposal_meta(pr).to_dict() for pr in pending_proposals.get(name, [])
-                    ],
+                    "pending_spec_changes": pending_spec_changes.get(name, []),
                 }
             )
         return projects
@@ -1212,7 +1298,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         submission time + rough start estimate: `now` (slot/worker free),
         `worker` (queue in the worker pool), `slot` (claim: max_parallel or
         active run of the same loop/issue). `approval` = paused runs waiting for
-        approval. `pool`/`projects` = worker and slot context.
+        approval. `pool`/`projects` = worker and slot context. `loops` = every loop with its own
+        `max_parallel`: `limit`, `running` (claimed runs) and `waiting` (queued manual/chat/API runs and
+        approved resumes) in this process.
         `records`/`specs` are passed through by the caller (one load per poll)."""
         pool = pool_status()
         snap = slot_snapshot()
@@ -1316,60 +1404,47 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         return {
             "pool": pool,
             "projects": projects,
+            "loops": self._loop_limit_payload(specs, snap),
             "running": running,
             "queued": queued,
             "approval": approval,
             "priority_waiters": snap["priority_waiters"],
         }
 
-    def _schedule_payload(self) -> dict:
-        """GET /api/schedule: cron outlook + one-time overrides (schedule view).
-
-        `loops` = all loops with a cron trigger: next fire times (cron semantics
-        like the scheduler), last run, effective state, scheduled one-time.
-        Sorted by next run; `onetime` = all scheduled overrides."""
-        now_local = datetime.now()
-        onetime = schedule.list_onetimes()
-        onetime_by_loop = {(e["project"], e["loop"]): e for e in onetime}
-        specs = load_projects()
-        records = load_records()
-        by_project: dict[str, list[dict]] = {}
-        for rec in records:
-            by_project.setdefault(str(rec.get("project") or ""), []).append(rec)
-        loops: list[dict] = []
-        for name, spec in specs.items():
+    @staticmethod
+    def _loop_limit_payload(specs: dict[str, dict], snap: dict) -> list[dict]:
+        """Loops with their own `max_parallel` (ADR 0028, amendment 2026-12-08): limit, running, waiting."""
+        running: dict[tuple[str, str], int] = {}
+        for project, loop, _item in snap["active"]:
+            running[(project, loop)] = running.get((project, loop), 0) + 1
+        out = []
+        for name in sorted(specs):
+            spec = specs[name] or {}
             if spec.get("_error"):
                 continue
-            last = last_run_per_loop(parse_runs(by_project.get(name, []), name))
-            for lname, ldef in spec.get("loops", {}).items():
-                cron = next((str(t.get("cron", "")) for t in ldef.get("triggers") or [] if t.get("type") == "cron"), "")
-                if not cron:
-                    continue
-                loops.append(
+            for loop, limit in sorted(loop_limits(name, spec).items()):
+                out.append(
                     {
                         "project": name,
-                        "loop": lname,
-                        "cron": cron,
-                        "next": [d.isoformat(timespec="seconds") for d in schedule.next_cron_times(cron, now_local, 5)],
-                        "last": last.get(lname),
-                        "effective_state": pause.effective_state(name, lname),
-                        "onetime": onetime_by_loop.get((name, lname)),
+                        "loop": loop,
+                        "limit": limit,
+                        "running": running.get((name, loop), 0),
+                        "waiting": snap["loop_waiters"].get(f"{name}{LOCK_KEY_SEP}{loop}", 0),
                     }
                 )
-        loops.sort(
-            key=lambda loop: (loop["next"][0] if loop["next"] else "9999-12-31T23:59:59", loop["project"], loop["loop"])
-        )
-        return {
-            "now": now_local.isoformat(timespec="seconds"),
-            "loops": loops,
-            "onetime": onetime,
-            "queue": self._queue_payload(records, specs),
-        }
+        return out
+
+    def _schedule_payload(self) -> dict:
+        """GET /api/schedule: cron outlook + one-time overrides (schedule view, :func:`schedule.outlook`), plus the
+        run queue."""
+        specs = load_projects()
+        records = load_records()
+        return {**schedule.outlook(specs, records), "queue": self._queue_payload(records, specs)}
 
 
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
-_PROPOSAL = PROPOSALS_PATH + "/<id>"
+_DECISION = DECISIONS_PATH + "/<id>"
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
 
@@ -1491,10 +1566,22 @@ ROUTES: tuple[Route, ...] = (
     # Schedule, approvals, retry chains
     Route(
         "GET",
+        APPROVALS_PATH,
+        _H._get_approvals,
+        "Approvals inbox (ADR proposal 0078): open decision requests and run gates across projects, "
+        "longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`), each item has `kind`, "
+        "`project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, "
+        "newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result`",
+        query="project=&kind=&status=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
         "/api/schedule",
         _H._get_schedule,
-        "Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; "
-        "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context)",
+        "Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process "
+        "(`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; "
+        "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops "
+        "with their own `max_parallel`: limit, running, waiting)",
     ),
     Route(
         "POST",
@@ -1509,15 +1596,18 @@ ROUTES: tuple[Route, ...] = (
         "POST",
         "/api/approve",
         _H._post_approve,
-        "Pass an approval gate; the response contains `resumed` (bool)",
-        body='{"project","run_id"}',
+        "Pass a run gate: approves the `step_run` decision request the run waits on (ADR 0078); human principals "
+        "only (`403` for `FABRIKANT_TOKEN`), `409` if the run waits on a request of another kind; the response "
+        "contains `resumed` (bool)",
+        body='{"project","run_id","note"?}',
     ),
     Route(
         "POST",
         "/api/reject",
         _H._post_reject,
-        "Reject an approval gate; the response contains `resumed` (bool)",
-        body='{"project","run_id"}',
+        "Reject a run gate: rejects the run's `step_run` decision request, which ends the run; `note` (why) is "
+        "required (`400` without), human principals only (`403`); the response contains `resumed` (bool)",
+        body='{"project","run_id","note"}',
     ),
     Route(
         "GET",
@@ -1567,23 +1657,54 @@ ROUTES: tuple[Route, ...] = (
         body='{"kind","secret"?,"clear_secret"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
-    # Spec proposals
+    # Decision requests (ADR proposal 0078)
     Route(
         "GET",
-        PROPOSALS_PATH,
-        _H._list_proposals,
-        "Spec-change proposals made by MCP agents (metadata; default status `pending`)",
-        query="project=&status=",
-    ),
-    Route("GET", _PROPOSAL, _H._get_proposal, "One proposal with its diff"),
-    Route(
-        "POST", f"{_PROPOSAL}/apply", _H._apply_proposal, "Apply a proposal, like `fabrikant proposals` ([MCP](mcp.md))"
+        DECISIONS_PATH,
+        _H._list_decisions,
+        "Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; "
+        "`all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` "
+        "overrides); keyset-paged → `{items, next_cursor}`",
+        query="status=&kind=&project=&run_id=&order=&limit=&cursor=",
     ),
     Route(
         "POST",
-        f"{_PROPOSAL}/reject",
-        _H._reject_proposal,
-        "Reject a proposal, like `fabrikant proposals` ([MCP](mcp.md))",
+        DECISIONS_PATH,
+        _H._create_decision,
+        "Create a decision request; the kind validates the subject (complete or refused) → `{id, status}`",
+        body='{"kind","subject","project"?,"context"?}',
+    ),
+    Route(
+        "GET",
+        _DECISION,
+        _H._get_decision,
+        "One request with its rendered review and `stale_reason`; a pending one found stale is stored `stale` "
+        "(its run ends)",
+    ),
+    Route(
+        "GET",
+        f"{_DECISION}/file",
+        _H._get_decision_file,
+        "`git_push`: the full file at `base_sha` with the patch applied and `changed_lines`, derived on demand",
+        query="path=",
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/respond",
+        _H._respond_decision,
+        "Answer a pending request: human operators only — a logged-in user, or the local operator without auth; "
+        "never agents or the `FABRIKANT_TOKEN` machine credential (`403`); `note` required to reject; an approval "
+        "applies the subject at once (`applied`/`failed`/`stale`) and wakes the waiting run. `human_input`: "
+        "`response` is the answer (one of the subject's `choices` or a text, `reject` included); "
+        '`{"action": "give_up", "note"}` gives up',
+        body='{"response"|"action","note"?}',
+    ),
+    Route(
+        "POST",
+        f"{_DECISION}/withdraw",
+        _H._withdraw_decision,
+        "Withdraw a pending request (its source or an operator); wakes the waiting run",
+        body='{"reason"?}',
     ),
     # KPIs
     Route(
@@ -1605,6 +1726,15 @@ ROUTES: tuple[Route, ...] = (
         _H._get_costs,
         "Cost rollup per project (runs, tokens, `cost_usd`, per backend) over the period (`from`/`to` as in the "
         "history, `to` as a date = the whole day) + total; the run list carries `cost` per row",
+        query="project=&from=&to=",
+    ),
+    Route(
+        "GET",
+        "/api/kpis/dashboard",
+        _H._get_dashboard,
+        "Chart data of the dashboard view over the period: `total` (as in `/api/kpis`), `statuses`, `failure_kinds`, "
+        "`series` (per UTC `day` or `month`, see `granularity`), `loops`, `shipped_commits` and `approvals` "
+        "(approved/rejected/pending/rate)",
         query="project=&from=&to=",
     ),
     Route(
@@ -1645,6 +1775,18 @@ def _exit_on_signals() -> None:
         signal.signal(sig, _exit)
 
 
+def _waiting_decision(record: dict) -> dict | None:
+    """The decision request a ``needs_approval`` run waits on, as a list item (summary, status label) — the run's
+    approval record holds only the reference (ADR 0078 stage 2); ``None`` if it waits on none or it is unreadable."""
+    request_id = waiting_on(record)
+    if not request_id:
+        return None
+    try:
+        return decision_api.list_item(decision_service.get(request_id))
+    except DecisionError:
+        return None
+
+
 def _check_sandbox_runtime() -> None:
     """At start, before the first run: report why the isolated runtime cannot work, and remove its orphans.
 
@@ -1660,6 +1802,33 @@ def _check_sandbox_runtime() -> None:
         print(f"[fabrikant] removed {n} orphaned sandbox executions")
 
 
+def _pending_spec_changes() -> dict[str, list[dict[str, str]]]:
+    """Pending ``spec_change`` requests per project (id and summary) for the project list's badge; empty without
+    the SQL run store."""
+    out: dict[str, list[dict[str, str]]] = {}
+    try:
+        page = decision_service.list_requests(
+            decision_store.Query(statuses=[DecisionStatus.PENDING], kind="spec_change", limit=decision_store.MAX_PAGE)
+        )
+    except DecisionError:
+        return out
+    for req in page.items:
+        out.setdefault(req.project or "", []).append({"id": req.id, "summary": decision_service.summary(req)})
+    return out
+
+
+def _migrate_spec_proposals() -> None:
+    """Move the old pending JSON spec proposals into ``spec_change`` requests (once; idempotent)."""
+    try:
+        for done in spec_proposals.migrate_pending():
+            if done.request_id:
+                print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
+            else:
+                print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
+    except DecisionError as e:  # the JSON run store: the proposals wait for the SQL store
+        print(t("server.proposals_not_migrated", error=e))
+
+
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
@@ -1669,10 +1838,16 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
+
+    mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
+    if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
+        host_port = listener.server_address[:2]
+        print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run
@@ -1680,6 +1855,13 @@ def serve(port: int | None = None, host: str | None = None):
         print(f"[fabrikant] removed orphaned worktree: {wt}")
     # Register the priority waiters first, THEN start the scheduler — otherwise
     # its first poll grabs the lock before the queued runs.
+    for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
+        print(t("server.escalation_migrated", run_id=rid))
+    _migrate_spec_proposals()  # ADR 0078 stage 3: the old JSON proposals become spec_change requests
+    for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
+        print(t("server.gate_migrated", run_id=rid))
+    set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause
+    start_decision_recovery()  # in the background: interrupted effects wake their runs themselves once settled
     for rid in requeue_approved_runs():
         print(t("server.approval_still_waiting", run_id=rid))
     for rid in requeue_queued_runs():
@@ -1694,7 +1876,37 @@ def serve(port: int | None = None, host: str | None = None):
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
     finally:
-        # Step processes run in their own process group (procs): without that they would keep running
-        # orphaned after Ctrl+C/terminal end.
-        if n := procs.kill_all():
-            print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+        _shutdown()
+
+
+def _shutdown() -> None:
+    """Server end: drain the system lane, then kill every step process group — the kill always runs.
+
+    Order: drain first, kill second. The running system-lane runs (token refresh, merge checks) are short and
+    should end with their real result; killing first would turn each of them into a failed run, and the drain
+    would then only wait for the failures to be written. Queued system-lane runs are dropped, not started.
+
+    The kill is guaranteed: a second SIGTERM/SIGHUP/Ctrl+C during the drain raises inside it (an impatient
+    operator cuts the wait short), and the inner ``finally`` still kills the step process groups, which run
+    in their own process groups (procs) and would otherwise keep running orphaned on the host. Further exit
+    signals are ignored while the kill runs, so it is not interrupted halfway (the handlers are restored after it)."""
+    try:
+        shutdown_launcher()
+    finally:
+        previous = _ignore_exit_signals()
+        try:
+            if n := procs.kill_all():
+                print(f"[fabrikant] {n} laufende Step-Prozessgruppe(n) beendet")
+        finally:
+            for sig, handler in previous.items():
+                if handler is not None:  # None: installed outside Python, cannot be restored
+                    signal.signal(sig, handler)
+
+
+def _ignore_exit_signals() -> dict:
+    """Ignore SIGTERM/SIGHUP/SIGINT for the final kill; returns the previous handlers to restore afterwards."""
+    previous = {}
+    for sig in (*EXIT_SIGNALS, signal.SIGINT):
+        with contextlib.suppress(ValueError):  # not the main thread: nothing to shield
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+    return previous

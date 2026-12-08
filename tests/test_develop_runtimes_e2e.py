@@ -126,6 +126,7 @@ def test_develop_loop_runs_end_to_end(agent_runtime, projects_dir, runs_dir, git
     assert list(steps) == [
         "prepare",
         "changes",
+        "autofix",
         "lint",
         "test",
         "ship",

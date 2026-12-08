@@ -45,11 +45,33 @@ class _Provider:
     def pr_diff(self, repo, number):
         return "diff --git a/f b/f"
 
-    def post_review(self, repo, number, *, event, body):
+    def post_review(self, repo, number, *, event, body, commit_id="", comments=None):
         return None
 
     def pr_files(self, repo, number):
         return []
+
+    def get_pr(self, repo, number):
+        from fabrikant.hosting.base import PullRequest
+
+        return PullRequest(
+            number=number,
+            title="t",
+            body="",
+            state="open",
+            labels=[],
+            url="",
+            head_ref="dev",
+            head_sha="a" * 40,
+            base_ref="main",
+            author="someone-else",  # ≠ reviewer → no own-PR downgrade
+        )
+
+    def list_reviews(self, repo, number):
+        return []
+
+    def authenticated_login(self):
+        return "reviewer-login"
 
 
 @pytest.fixture

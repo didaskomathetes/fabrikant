@@ -1,8 +1,8 @@
 """Authentication of git's network commands (fetch, push) against the code host (ADR 0062).
 
-GitHub: git uses its own credential setup (e.g. ``gh`` as credential helper); a failed fetch is retried with the
-token in the URL (:func:`fabrikant.gitops._git_fetch`). A host whose provider supplies HTTP headers for the remote
-(GitLab: the GitLab token, :meth:`~fabrikant.hosting.Provider.git_http_headers`) gets them per command through
+GitHub: git uses its own credential setup (e.g. ``gh`` as credential helper); a failed fetch or push is retried with the
+developer token as an HTTP header (:func:`github_token_env`, :func:`fabrikant.gitops._git_remote`). A host whose
+provider supplies HTTP headers for the remote (GitLab: the GitLab token, :meth:`~fabrikant.hosting.Provider.git_http_headers`) gets them per command through
 git's environment configuration (``GIT_CONFIG_COUNT``): the token appears neither in the remote URL, nor in the
 process list, nor in git's output.
 """
@@ -15,16 +15,21 @@ import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 
+from . import config
+from .gitenv import append_config, basic_auth_headers, hardened_git_env
 from .hosting import HostingError
 from .hosting.select import provider_for_remote
 
-GIT_CONFIG_COUNT = "GIT_CONFIG_COUNT"
 
-
-def origin_url(repo_root: Path) -> str:
-    """URL of the ``origin`` remote ("" without one)."""
+def origin_url(repo_root: Path, *, push: bool = False) -> str:
+    """URL of the ``origin`` remote ("" without one); with ``push`` the URL ``git push origin`` goes to
+    (``remote.origin.pushurl`` if set)."""
     p = subprocess.run(
-        ["git", "-C", str(repo_root), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=30
+        ["git", "-C", str(repo_root), "remote", "get-url", *(["--push"] if push else []), "origin"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=hardened_git_env(),
     )
     return p.stdout.strip() if p.returncode == 0 else ""
 
@@ -35,21 +40,31 @@ def with_http_headers(base: Mapping[str, str], remote: str, headers: Mapping[str
     Appends to config entries ``base`` already carries."""
     url = urllib.parse.urlsplit(remote)
     key = f"http.{url.scheme}://{url.netloc}/.extraHeader"
-    env = dict(base)
-    count = int(env.get(GIT_CONFIG_COUNT) or 0)
-    for index, (name, value) in enumerate(headers.items(), start=count):
-        env[f"GIT_CONFIG_KEY_{index}"] = key
-        env[f"GIT_CONFIG_VALUE_{index}"] = f"{name}: {value}"
-    env[GIT_CONFIG_COUNT] = str(count + len(headers))
-    return env
+    return append_config(base, ((key, f"{name}: {value}") for name, value in headers.items()))
 
 
-def remote_env(repo_root: Path) -> dict[str, str] | None:
-    """Environment for a git network command on ``repo_root``'s origin that authenticates it.
+# User name GitHub expects with an installation or personal access token over HTTP Basic.
+GITHUB_TOKEN_USER = "x-access-token"
+
+
+def github_token_env(base: Mapping[str, str], remote: str, token: str) -> dict[str, str] | None:
+    """``base`` plus git config that sends ``token`` to github.com as HTTP Basic credentials.
+
+    ``None`` unless ``remote`` is an https URL on github.com (the parsed host is compared, not the URL text), so
+    the token never goes to another host or over plain http."""
+    url = urllib.parse.urlsplit(remote)
+    if url.scheme != "https" or url.hostname != config.GITHUB_HOST:
+        return None
+    return with_http_headers(base, f"https://{config.GITHUB_HOST}/", basic_auth_headers(GITHUB_TOKEN_USER, token))
+
+
+def remote_env(repo_root: Path, *, push: bool = False) -> dict[str, str] | None:
+    """Environment for a git network command on ``repo_root``'s origin that authenticates it (``push``: for the
+    push URL, see :func:`origin_url`).
 
     ``None`` if the host's provider sends no headers for it (GitHub, unconfigured hosts, SSH remotes): git then
     runs with the inherited environment as before."""
-    remote = origin_url(repo_root)
+    remote = origin_url(repo_root, push=push)
     if not remote:
         return None
     try:

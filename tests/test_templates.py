@@ -326,3 +326,32 @@ def test_work_branch_starts_at_the_pull_request_base(template):
     steps = {step["name"]: step for step in loop["steps"]}
 
     assert steps["prepare"]["base"] == steps["pr"]["base"] == "{base}"
+
+
+def _expanded_steps(name: str, **extra: str) -> list[dict]:
+    with_ = {**SAMPLE_PARAMS[name], **extra}
+    spec = {"name": "t", "loops": {name: {"use": name, "with": with_}}}
+    return expand_spec(spec)["loops"][name]["steps"]
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
+def test_autofix_step_runs_sandboxed_right_before_lint(name):
+    steps = _expanded_steps(name)
+    names = [s["name"] for s in steps]
+    assert names.index("autofix") + 1 == names.index("lint")
+    autofix = steps[names.index("autofix")]
+    assert autofix["type"] == "shell" and autofix["sandboxed"] is True
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
+def test_autofix_cmd_defaults_to_noop(name):
+    steps = {s["name"]: s for s in _expanded_steps(name)}
+    assert steps["autofix"]["cmd"] == "true"
+    assert steps["review"]["fix_checks"] == ["true", "true", "true"]
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
+def test_custom_autofix_cmd_reaches_step_and_fix_checks(name):
+    steps = {s["name"]: s for s in _expanded_steps(name, autofix_cmd="ruff format .", lint_cmd="L", test_cmd="T")}
+    assert steps["autofix"]["cmd"] == "ruff format ."
+    assert steps["review"]["fix_checks"] == ["ruff format .", "L", "T"]

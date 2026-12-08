@@ -1,11 +1,11 @@
 # ADR 0023: `on_pr` reconcile per head SHA (`reconcile: head`)
 
-- Status: accepted
+- Status: accepted; references fixed 2026-12-02
 - Date: 2026-10-20
 
 ## Context
 
-Since #137, `review-pr` uses the `on_pr` trigger in event mode. Two properties
+Since the `on_pr` trigger shipped, `review-pr` uses the `on_pr` trigger in event mode. Two properties
 lose reviews in the process:
 
 1. `_safe_run` silently discards a trigger run if the lock is held
@@ -71,4 +71,4 @@ whose current head no run record exists yet.
   push instead of per PR makes the records grow faster; retention for run records
   is still missing (follow-up).
 - Discarding while the lock is held remains; only the catching up is new. Real
-  parallelism: worktree per run (#181/#238).
+  parallelism: worktree per run (ADR 0028).

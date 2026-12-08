@@ -6,6 +6,346 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Loop-level `max_parallel` (issue #387, ADR 0028 amendment 2026-12-08): at most n runs of a loop at once across all
+  issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide docker compose stack. The project limit still
+  applies. Trigger runs over the limit are dropped and fire again on the next poll; manual, chat and API runs and
+  approved resumes wait without holding a worker and without a new approval; paused runs hold no loop slot. Applies
+  to `worktree: false` and `lane: system` loops too. `/api/schedule` shows `queue.loops` (limit, running, waiting).
+- Dashboard: a top-level view (`#/dashboard`, next to Projects and Approvals) with stat tiles, charts (run status,
+  runs and shipped commits over time, approvals, cost and tokens per month, failure classes) and a searchable,
+  sortable table per loop, filtered by project and time range. It replaces the KPI side panel. New endpoint
+  `GET /api/kpis/dashboard`; Chart.js 4.6.3 (MIT) is vendored under `web/vendor/`.
+- Spec changes are `spec_change` decision requests (ADR 0078, "Stage 3: `spec_change`"; ADR 0064/0066 amended). The
+  creator sends `{base_hash, patch | content, reason?}`; fabrikant stores the complete new spec (validated, the base
+  text, the source revision, the expected result hash) and refuses a stale hash, an invalid or renamed spec, more than
+  256 KiB and secret values the change adds. A masked value (`***redacted***`, `[REDACTED]`) sent back exactly as read
+  keeps the spec's own — restored only from the same item (key, the step with the same `name`, or the one equal once
+  masked), never by position; a mask in a changed text, a moved one, or one on a line the change adds is refused. The
+  inbox shows the whole file diff beside the complete new spec (kept secrets masked; a line whose secret changed
+  behind the same mask is marked). Agents (`get_decision_request`, chat and MCP) read a request without its spec
+  texts: the masked review has them.
+  - A projects-directory spec is written when a human operator approves (reject needs a note), with a compare-and-set
+    on the file hash and a `.bak`; startup reconciliation compares the file with the expected result hash. Refused on
+    Kubernetes.
+  - A target-repository spec (`.fabrikant/fabrikant.yaml`) gets a branch `fabrikant/spec-change/<id>`, started at the
+    commit the spec was read from (an upstream change since is a conflict, never reverted), and a pull request when
+    the request is created; the server's reconcile mirrors a merge as `applied` and a close as `rejected`, and
+    fabrikant refuses a response. A passing host failure leaves the request pending for the reconcile (logged, backed
+    off); a withdrawal closes the pull request with a comment. This writes a ref outside the push service (#338).
+  - The chat copilot's one write tool, `create_spec_change` (logged-in `operator` and up, as `chat:<user>`); its prompt carries the latest decisions on each
+    project's spec changes as trusted `<human_decision>` blocks, so a rejection's note steers the next suggestion.
+    MCP clients use `create_decision_request` with `kind: spec_change` (only with `--allow-spec-write`).
+  - Pending JSON proposals become requests at server start (stale ones are closed with the reason).
+
+- The chat copilot reads fabrikant through read-only tools (ADR 0078, "Chat copilot"; ADR 0064 amended):
+  `list_projects`, `get_spec` (expanded or `raw`), `validate_spec` (also a dry run of a patch), `list_runs`,
+  `get_run`, `get_run_log`, `list_decision_requests`, `get_decision_request`, `get_schedule` — one registry, masked
+  results, capped at 24 000 characters (logs cut to their tail, anything else refused with a hint), acting as the
+  agent `chat:<user>`, which never responds to a request. HTTP providers get them as function calling (8 rounds, 8
+  calls per round, the chat timeout, cancel before every completion and call); CLI providers get them as an MCP
+  server over HTTP, `POST /api/chat/mcp` (the SDK's streamable-HTTP app), with a token per chat request that
+  reaches the sandbox only in memory and authenticates nothing else.
+  - **Tools only for logged-in users** (ADR 0064 "Profiles" amended): with `FABRIKANT_AUTH=none`, the API token or
+    `fabrikant chat` the copilot has no tools and says so; the token carries the session user and role, every call
+    acts as `chat:<user>`, and the registry checks the ADR 0030 role per tool. The server refuses to start with
+    `FABRIKANT_CHAT_MCP_URL`/`FABRIKANT_CHAT_MCP_LISTEN` while authentication is off.
+  - The MCP endpoint has a **listener of its own** (`FABRIKANT_CHAT_MCP_LISTEN`): only `POST /api/chat/mcp`, only
+    chat tokens; the main server never serves it and need not bind beyond loopback.
+  - Chat with a CLI provider always runs in the sandbox, behind a chat egress profile of its own. Docker: its own
+    network and a second proxy (`fabrikant-chat-egress-proxy`, started by `fabrikant egress start` when
+    `FABRIKANT_CHAT_MCP_URL` is set). Kubernetes: chat pods (`chat-sandbox`) reach only the step chart's chat proxy
+    (`chat.enabled`), whose allowlist is the chat CLIs' API hosts and the listener; the server chart's `chatMcp`
+    adds the listener port, a Service and a NetworkPolicy admitting only the chat proxy; the isolation gate and
+    `helm test` check the chat profile. At most two chat CLI executions per user.
+  - New settings: `FABRIKANT_CHAT_MCP_URL`, `FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_SANDBOX_NETWORK`,
+    `FABRIKANT_CHAT_SANDBOX_SUBNET`, `FABRIKANT_CHAT_EGRESS_SUBNET` (the chat proxy's own bridge, whose host side is
+    where the listener binds on Docker), `FABRIKANT_CHAT_EGRESS_PORT`, `FABRIKANT_CHAT_EGRESS_PROXY_URL`,
+    `FABRIKANT_CHAT_EGRESS_ALLOWLIST`, `FABRIKANT_K8S_CHAT_PROXY_URL`; chart values `chatMcp.*` and
+    `sandbox.kubernetes.chatProxyUrl` (server), `chat.*` (steps).
+  - Every CLI is narrowed to the same tools: `claude` by `--strict-mcp-config`, `copilot` by the allowlist
+    `--available-tools mcp:fabrikant-<tool>,…` (the model sees no built-in tool). `opencode` gets no tools in the
+    chat, for every user (degraded with a note, not refused): opencode 2.2.5 lists its tools before its MCP servers
+    are connected. `opencode.ai` is on the chat egress allowlist.
+- `opencode` is an LLM CLI provider for chat and `llm` steps, next to `claude` and `copilot`: the built-in
+  `opencode` connection (free models) now appears in the chat's model dropdown (`GET /api/llm`) and can be selected
+  as an LLM driver in the settings, and `FABRIKANT_LLM_<NAME>_CLI=opencode` works as an env provider. Each call runs
+  `opencode run --standalone --format json` with an own agent: the system prompt replaces opencode's coding prompt
+  and every permission is denied; on the host in a fresh empty directory without the user's opencode config. The
+  agent-backend use of the connection is unchanged ([chat](docs/chat.md#opencode-as-llm-provider)). The built-in
+  connection never becomes the active chat/`llm` provider by fallback (as the only LLM connection, or through its
+  default flag, which picks the agent steps' connection): chat and `llm` steps use it only when it is chosen in the
+  model dropdown or pinned by an `llm` step's `provider:`, so repo content does not go to opencode.ai's free models
+  unasked. A built-in connection's model now reads the same on both paths: a bare name is `opencode/<model>`,
+  `provider/model` stays as it is (agent steps used to make it `opencode/provider/model`).
+- Run gates are `step_run` decision requests (ADR 0078, "Stage 2: `step_run`"): `approval: true`, `approval_when`,
+  a gate a step sets at runtime (`human_gate` among them) and the tier gate. The engine makes the request when the
+  run reaches the gate and the run waits on it; its approval record keeps only the reference
+  (`{reason, step, decision_request}`), and the subject holds what is decided (loop, step and position, why it waits
+  — the `approval_when` expression and the values that matched it, `human_gate`'s reasons —, the step's reason and
+  permissions, tier, trigger, issue/PR). The inbox shows the gate with approve and reject (note required).
+  - Approved: the run resumes at the gate, `approved_by` is the decider, the note reaches the resumed run's prompts
+    as a `<human_decision>` block. Rejected: the run ends `rejected` at once, with `decision_note` saying why. The
+    next run of the same loop on the same trigger key gets the newest earlier rejection (if no approval followed) as
+    the `decision_*` variables and a `<human_decision>` block, so the reason steers the next attempt.
+  - Runs paused at a run gate before this release get a `step_run` request at server start (their approval record is
+    replaced by the reference); a crash between a response and the wake is caught at the next start. With the JSON
+    run store run gates keep the run approval, with the same note and principal rules.
+  - A response that arrives while the run is still writing its pause is kept (the request is not marked stale), and
+    the run is woken once the pause is written — for `step_run`, `git_push` and `human_input` alike. A run whose
+    request was decided but whose wake was dropped (its loop disabled, the worker not started) gets a **Resume** action
+    in the run view and on the request's page (operators), and is woken when its loop or project is enabled or
+    unpaused again (API, chat, an expired `until`; `fabrikant resume` lists them). An unreadable request keeps the gate
+    closed; a pause that cannot be written withdraws its request.
+- Escalations are `human_input` decision requests (ADR 0078, "Stage 2: `human_input`"; ADR 0059 amended). The
+  `escalation` step turns the item's latest `fabrikant-escalate` marker into a request (question, why, what, kind
+  `blocked`/`stalled`/`exhausted`/`scope`, the item, links, optional `choices`) and its run waits on it; the request
+  is the state, the `needs human` label and one comment with the request link (`FABRIKANT_URL` when set) are its
+  notification. Only requests the escalation step made (a marker fabrikant sets in `context`) touch the label or
+  post comments; a `human_input` request made over the API or MCP has no host side effects, its `repo` must be one
+  of the project's repositories, and a creator's `context.label` is ignored (the label comes from the project's
+  escalation step).
+  - Answer on the request's page (choices as buttons, a free-text answer, a note) or with
+    `fabrikant requests answer <id> --response TEXT`; `respond` takes `{"response": <choice or text>, "note"?}`.
+    Every text is an answer, `reject` in any letter case included; choices cannot be `approve`, `reject` or
+    `give up`. Giving up is an explicit action with a note — `{"action": "give_up", "note"}`, the give-up button,
+    `fabrikant requests reject <id> --note` — and the label stays. Only human operators answer; agents, MCP and
+    `FABRIKANT_TOKEN` get `403`. A PR comment is never an answer. The UI, the API (`status_label`) and the CLI name
+    the statuses for the kind: "answered" (`applied`), "given up" (`rejected`).
+  - The answer reaches the work as trusted input: the escalation run resumes with `decision_response`/
+    `decision_note`, removes the label and grants a fresh round budget; later runs on the item (`pr_number`,
+    `issue_number`, in the trigger's repository: an item is repository, type and number) get the latest answer as the same variables (set by the engine only: `decision_*` start
+    variables are dropped and a resume clears stale ones) and, in agent and LLM prompts, as a framed
+    `<human_decision>` block rendered from the store (the tag is neutralized in all other prompt text). The block
+    holds only what the human wrote — the request id, the answer and the note — and carries a per-run `nonce`; its
+    header says it appears only in the initial prompt. The agent-written question follows it as untrusted context.
+    A run over several items at once (no item variable) gets no answer; the notices say "runs bound to this item".
+  - A label removed by hand without an answer withdraws the request ("resolved outside fabrikant", ADR 0059 §5):
+    the waiting run ends and later runs get no answer. The server's reconcile (about every two minutes) and the
+    escalation run notice it, re-read the request first and never set the label again. A closed item makes its
+    request `stale`. A label set again by hand after the latest marker was decided asks a fresh manual question
+    instead of the old builder question; the earlier answer stays. Escalation runs paused on a run approval before this release
+    are migrated to a request at server start. With the JSON run store the step keeps the run approval.
+  - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
+    transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were
+    two transactions), so recovery has nothing to recover; a row left `approved` by an earlier version is completed
+    at the next start and wakes the run once. The packaged `pr-status.py` keeps fabrikant's notices out of the builder's new comments.
+- git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
+- `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher refuses new system-lane work, drops queued (not yet started) system-lane runs, whose triggers fire again after the restart, waits up to 20 s for the running ones, and then terminates every step process group.
+- Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
+  (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
+  The first kind is `git_push`:
+  - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Pushes
+    fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) are checked: `block` refuses,
+    `decide` turns the push into a request whose subject is the patch from the remote base (the push boundary, which
+    must be a published remote commit and an ancestor of the run's head). The check is enforced in the server
+    process; child processes get the policy through their environment, where it is cooperative only (#338). A path is protected if it
+    or a parent directory matches; globs that never match a repository path, and a `decide` rule without a push
+    identity or without a code host that can push as one (GitHub today), fail when the spec is loaded.
+  - A patch is stored and shown whole or refused: over the size cap, binary or `.gitattributes`-made non-text
+    changes, symlink or submodule changes on protected paths, rename or copy headers, secret-shaped values in added
+    lines or the message (removing a hardcoded secret is allowed), or a patch that does not apply. Like every push,
+    a request (also one made over the API or MCP) is refused for a `block` path or a protected branch, at creation
+    and again before the push; the files a patch touches are read from the tree it produces, not its headers.
+  - An approval applies the patch on its base and creates one commit through the code host as the push identity
+    (a GitHub App whose token is minted per push for that repository, in memory only), fast-forward only; it fails
+    if the result differs from the run's own commit, and becomes `stale` if the remote moved. The commit carries the
+    trailer `Fabrikant-Decision: <id>`; the request's result names the pushed sha. The run's branch then follows the
+    pushed commit.
+  - Crash recovery: an external effect is recorded as started with the approval (`effect_started_at`, and the
+    owning process in `effect_owner`, run store migration `0010`); an effect that raises is checked with the
+    reconciler before `failed` or `stale` is recorded (a push whose answer was lost ends `applied`). At server start,
+    in a background thread, a request left `approved` is reconciled once no live process still runs its effect (a
+    10-minute lease, cut short when the owner is provably gone) — for `git_push`, a commit with its trailer on the
+    remote branch makes it `applied`, otherwise the patch is pushed again (fast-forward only against the observed
+    head) or the request becomes `failed` with the reason — and its run is woken once. An unreachable host is
+    retried with backoff (up to 5 minutes apart); `failed` ("outcome unknown") only 24 hours after the approval. A
+    code host that does not answer when an approval applies its effect (e.g. the protected-branch check, now a
+    `transient` failure for retry chains too) leaves the request `approved`: it is retried in the background, then
+    its run is woken.
+    Database-only effects commit in the same transaction as `applied`. A kind with an external effect must declare
+    a reconciler. Approving a run whose request is already decided resumes it (when the wake-up was dropped).
+  - One push policy for every push path (`pushpolicy.evaluate`), from server-owned inputs:
+    - **One branch per run:** the engine binds a run's push branch at start (from the loop's `git` branch template
+      and the run's start variables, or the pull request's head) and stores it on the run (`runs.push_branch`, run
+      store migration `0011`, immutable; a run waiting on a `git_push` request across the upgrade is bound to its
+      branch). A resumed run never binds from its variables (step, LLM and agent outputs). Start variables are as
+      trusted as whoever starts runs (manual, API, MCP `initial_vars`); a template using variables a trigger does
+      not pass is warned about at load. The `git` step, `pr_review` fixes, `python -m fabrikant.push` and
+      `git_push` requests push only to it; a request must name its run (`run_id`, also over the API and MCP). A
+      loop whose pushing steps name different branches fails when the spec is loaded, as does a pushing step after a
+      `detach: true` checkout.
+    - **Protected branches:** new project key `protected_branches` (names or globs); the repository's default
+      branch (new code-host port operation `default_branch`, GitHub; other hosts: a declared gap) and branches
+      GitHub rulesets restrict (`branch_rules`, readable with `metadata: read`) are protected too, besides
+      `main`/`master`. A host that fails to answer refuses the push. The step-level `protected` key is deprecated
+      and has no effect (a warning at load).
+    - **The net patch decides:** a `block` or `decide` path counts when the run's own change touches it — the diff
+      to the head from the push base merged with the published commits the run merged in, so a base branch merged
+      into a PR branch is not the run's change (a merge counts in the history only with its conflict resolution).
+      Protected paths only in the pending history (changed, then reverted) squash the pending commits into one
+      commit, pushed as the builder without a request; it keeps merged-in published commits as parents, the
+      squashed messages with deduplicated trailers (refused if the message holds a secret), and moves the branch
+      only from the planned head. A `git_push` request's patch is the own change too (`merged` in its subject). A `git_push` request whose patch touches no
+      `decide` path is refused.
+  - The `git` step's run waits on the request; only the response wakes it. Whether a run waits is stored per
+    request (`blocks`, the kind's default unless the creator says otherwise): `pr_review` fix rounds make
+    non-blocking requests. A rejection needs a note, which reaches the run as the variable `decision_note` (with
+    `decision_status`, `decision_response`, `decision_result`; stage-1 aliases, to be replaced by typed step results,
+    #340).
+  - Only a human with the operator role responds, in the web UI (logged in, with CSRF) or with
+    `fabrikant requests list|show|approve|reject --note` (the local operator; the CLI calls the store directly);
+    runs, MCP sessions and the chat copilot can create and withdraw requests, never respond. The API token
+    `FABRIKANT_TOKEN` is a machine credential: it creates, reads and withdraws, and `respond` refuses it with `403`.
+    `FABRIKANT_AUTH=none` treats every local caller as the operator — a single-user convenience, not a boundary
+    against agents with shell access on the host (#341). Chat answers "approve dr_…" with a link.
+  - API: `GET/POST /api/decision-requests`, `GET …/<id>`, `GET …/<id>/file?path=` (the full file with the patch
+    applied), `POST …/<id>/respond`, `POST …/<id>/withdraw`; MCP tools `list_decision_requests`,
+    `get_decision_request`, `create_decision_request`, `withdraw_decision_request`.
+- Approvals inbox: one top-level page (**Approvals** in the header, `#/requests`) for every decision of the instance:
+  decision requests, run gates and spec proposals side by side, filterable by project, kind and status. A request's
+  page shows the patch per file (protected files first, each expandable to the full file) with approve/reject and a
+  note box; past decisions (status filter) list who decided when, the note and the result. The run modal links the
+  request a run waits on; project badges open the inbox filtered by the project. It replaces the per-project
+  approval list and the spec-proposal modal.
+- LLM provider calls send `User-Agent: fabrikant/<version>`; calls to opencode.ai endpoints also send the
+  `x-opencode-session` header that OpenCode Go requires — the run id for `llm` steps (one stable session per run,
+  for routing and prompt caching), a fresh ID per chat call. Without it, opencode.ai Go models rejected the requests.
+- `pr_review` `comment_only: true` posts every verdict as a COMMENT review that names the verdict, so a loop can
+  review without approving or blocking a PR (the decision stays with a person). A COMMENT review on one's own PR
+  now names the verdict too.
+- Agent trace: `tool_call` events in the session log carry the call's arguments (capped), the result size and its
+  start time, and one `step_finish` event per model call with its context tokens — the summed prompt tokens of an
+  agent step double-count the cache, the step summary now shows the number of model calls next to the tokens.
+- pr_review: a review session that exits non-zero but delivered prose (no error event, e.g. a local model that
+  ends with review text) is no longer treated as a backend error: it goes through the bounded verdict retry and,
+  if it still yields no verdict, is reported as "no verdict" with the end of its output and failure class
+  `outcome` instead of `unknown`.
+- `docs/helm-values.md`: the values of both Helm charts (path, type, default, description), generated from the
+  commented `values.yaml` by `scripts/docgen.py`; `--check` (in `lint.sh` and CI) fails when it is stale. The hand-written
+  value tables of the chart READMEs are gone.
+- `develop` and `hotfix` templates: parameter `autofix_cmd` (default `true`, a no-op) and a sandboxed `autofix` step before `lint`; it also runs before every review fix push, so formatter fixes and generators can live there (#279).
+- `list`: paused/disabled projects and loops are marked (`⏸`, with the resume time of `pause --until`), and `list --json` carries the run state of each project and loop. The trigger poller logs once at server start which loops are paused/disabled and therefore skipped.
+- `pr-status.py`: read-only subcommands `linked-issues <pr>` (title + body of the issues the PR closes,
+  i.e. the acceptance criteria) and `quality-report <pr>` (latest `fabrikant-quality` comment), both
+  capped and untrusted. The `review-pr` template ships them as the default `review_context` entries:
+  they run on the host with the engine's credentials and feed the review prompt, which again checks the
+  linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
+
+### Changed
+
+- **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
+  commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
+  GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
+  exist yet).
+- **Breaking:** the chat refuses a CLI provider without the sandbox (`FABRIKANT_SANDBOX=1` and a runtime with a chat
+  profile; with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or
+  set the sandbox up. `llm` steps are unchanged.
+- **Breaking:** the chat copilot has no tools without a login (`FABRIKANT_AUTH=none`, API token, `fabrikant chat`).
+- **Breaking:** the copilot's prompt holds a summary (projects, loops with their latest run status, open decision
+  requests) instead of every spec file and the logs of failed runs; specs no longer reach the prompt unmasked.
+- **Breaking:** the old spec proposals are removed: the chat's `apply <project>` and yaml proposals,
+  `GET /api/spec-proposals[/<id>]`, `POST /api/spec-proposals/<id>/apply|reject`, `fabrikant proposals`, the MCP
+  tools `propose_spec_change`/`list_spec_proposals` and the project list's `pending_proposals` (now
+  `pending_spec_changes`). Use `spec_change` requests: `fabrikant requests`, the approvals inbox, `create_spec_change`,
+  `create_decision_request`.
+- **Breaking:** a rejection needs a note everywhere, checked by the server: `respond`, `POST /api/reject`
+  (`{project, run_id, note}`; `400` without) and `fabrikant reject <run> --note …` (exit 2 without); a missing note is
+  now `400` (was `422`) for every kind. Approving may carry a note (`--note`, `note`).
+- **Breaking:** only human principals decide run gates: `FABRIKANT_TOKEN` gets `403` on `/api/approve|reject`
+  too, and the MCP tools `approve_run`/`reject_run` are removed (`--allow-approvals` and
+  `FABRIKANT_MCP_ALLOW_APPROVALS` are accepted and only warn). The chat commands `approve|reject <run>` decide
+  nothing and answer with the link to the gate. The history list, the run modal and the chat panel have no approve or
+  reject buttons any more: they link to the gate's page. `/api/approve|reject` and `fabrikant approve|reject` are
+  thin wrappers over the run's request; a run waiting on a request of another kind gets `409` with its link.
+- **Breaking:** a decision note (every kind) and a `human_input` answer that look like a secret are refused (`422`),
+  like a request's subject: notes reach the waiting run and, for a rejected run gate, the next attempt's agent.
+- Only an agent or the API token withdraws a request as its source by name; a human user whose name equals a source
+  (e.g. `run:<id>`) is not that source.
+
+### Fixed
+
+- Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
+  fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
+  the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick
+  evaluates the cron triggers of all projects before the code-host polls, the polls stop 20 s into a tick and
+  continue first in the next, and a tick over 30 s logs a warning with its slowest trigger. `GET /api/schedule` shows
+  per cron loop `next_due` and `last_fire`. Before, a slow poll could keep `token-refresh` from firing for 90 minutes.
+- A pending decision request whose subject no longer applies is stored `stale`, not only shown so (#378): a
+  `git_push` whose branch moved or whose base no longer matches, a `step_run` of a PR or issue run whose item was
+  closed or merged after the request (unless the loop's `on_pr` trigger fires on closed PRs) or, for
+  `reconcile: head`, whose PR head moved, and a projects-directory `spec_change` whose spec file changed. It is found
+  when the request is opened (inbox page, `fabrikant requests show`), when someone approves it, and by the server's
+  reconcile every two minutes (host lookups cached per poll); the move `pending → stale` is a compare-and-set that
+  stores the reason and the time, so an approval racing it either wins or is refused. The waiting run ends with a
+  run-log line instead of waiting forever (an escalation run still resumes to clean up its label), so the loop's next
+  trigger redoes the work. The list API and the inbox return the stored `stale_reason`, and the inbox's "stale"
+  filter lists these requests. A check that cannot be made (the code host does not answer) never marks a request
+  stale: a `git_push` or `spec_change` approval is refused for now (`503`), a `step_run` or `human_input` stays
+  approvable. The `human_input` escalation reconcile stores a closed item's request stale through the same path.
+
+- The `answered` and `given-up` notices on an escalated PR or issue no longer end with the answer instruction
+  ("Answer in the fabrikant approvals inbox, request `dr_…` (or `fabrikant requests answer dr_…` …)"), which invited
+  a second answer that cannot be given. They name the request in the inbox, linked when `FABRIKANT_URL` is set; the
+  `asked` notice is unchanged (#375).
+- Decision buttons in the web UI show that a decision is being sent and send it once (#377): while the POST runs
+  (a `git_push` approval waits for the push), every response control of that request or run is disabled and the
+  clicked one is busy (`aria-busy`, a spinner and "Pushing …" for a `git_push` approval, "Sending …" otherwise). A
+  second click sends nothing, also after a refresh re-rendered the page. This covers approve, reject, give up,
+  answer and the choices of a request, a run gate's approve and reject, and Resume in the inbox and the run modal.
+  On an error the controls come back with the error shown.
+- `copilot` as a tool-less LLM provider (chat, `llm` steps) was offered all its tools: copilot 1.0.108 treats an
+  empty `--available-tools` as no filter. It now gets a name that matches no tool.
+- The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
+  load, before the sign-in, and stayed empty until a connection was saved in Settings. It also refreshes when the
+  chat opens (the newest answer wins), is emptied on logout, and with no LLM provider it shows a hint that opens
+  Settings to whoever can add a connection there. It lists only LLM providers: the chat
+  cannot use agent connections or the built-in opencode provider.
+- The `human_input` notice on an escalated PR or issue now shows what is asked: the question, why and the options
+  (`what`, numbered `choices`) quoted under "Question", with a link to the marker comment; the answered notice
+  quotes the answer (not the note; an answer that looks like a secret is not quoted: "answer given, see the fabrikant
+  inbox"). The inbox answer form and `fabrikant requests answer` say so. Quoted text is cut at 3000 characters
+  ("full text in the inbox") and made inert: `@mentions`, `#123`/`org/repo#123`/`GH-123` references and URLs get a
+  zero-width space so they neither ping, backlink nor autolink, `[` and `![` are escaped so no link or image renders,
+  and HTML tags and comments (forged markers, `<human_decision>`) are escaped. The notice keeps its marker, so
+  builders still skip it.
+- Kubernetes: the `ship` step's host-side `git push` no longer fails with `could not read Username` when the server
+  has no `gh` credential helper (#315). A failed GitHub `git push` — like `git fetch` — is retried once with the
+  developer token as an HTTP Basic header against `origin`, so `--force-with-lease` and the remote-tracking refs
+  behave as without the retry; the token is no longer put into the remote URL. The `git` step's `fetch` uses
+  the same authenticated fetch.
+- `scripts/ci-matrix-pytest.py` takes the test environment (e.g. `PYTHONPATH`) from the step that runs pytest.
+  Before, a step that only installs a pytest plugin (`uv pip install pytest-cov==…`) matched first, and packages
+  that import a sibling failed at collection.
+- `scripts/sonar-scan.sh` runs on macOS: possibly empty arrays no longer fail under bash 3.2 with `set -u`, and
+  the coverage-age check uses the platform's `stat` flags.
+- Comment markers written before the `fabrik` → `fabrikant` rename (`fabrik-reply`, `fabrik-review`, `fabrik-escalate`,
+  `fabrik-followup`) are read again. Open pull requests from before the rename had their answered reviews answered
+  again, and their verdicts and escalations went unseen. Markers are still only written as `fabrikant-…`, and agent
+  text is stripped of the old form too.
+- `scripts/gh-upsert-comment.sh` finds its own comment when `FABRIKANT_REVIEWER_LOGIN` names a GitHub App without
+  `[bot]` (or as `app/<name>`): it posted a new comment on every run instead of updating the existing one.
+- `scripts/gh-upsert-comment.sh` no longer fails with a jq parse error under a GitHub App token: the 403 body
+  `gh api user` prints was taken as the login. It now falls back to matching any bot comment with the marker.
+- A sandboxed agent session whose result does not descend from the base commit (the agent rewrote history, e.g.
+  amended the base commit) is retried with a fresh session instead of failing the step: the rejection is a
+  `SandboxResultRejected` with `retryable` set. Tampering such as touching `.git` stays a final failure (#296).
+- The agent step restarts a session (`retries`, default 2) that failed only because the model ended with prose
+  (`prose_failure`) or because of a text-classified transient error such as a truncated stream
+  (`OpenAI Chat stream ended without finish_reason`). A `develop` builder run that did its work no longer dies in
+  the `changes` step on a summary sentence or a stream hiccup.
+- `on_issue`/`on_pr` polls rejected with HTTP 401/403 no longer fail silently: the scheduler logs trigger, repo
+  and status, marks the project `degraded` in `fabrikant list` and the web UI, and (with `notify`) alerts once per
+  outage; a successful poll clears the state. Persisted in `state/trigger-health.json` (#241, ADR 0077).
+- The failure text of a failed agent session is cut once, at the end: the step previously took the
+  first 120 characters of the backends' last-300 excerpt, so the run log showed a fragment starting
+  mid-word. A cut text now starts at a word boundary and begins with an ellipsis.
+- Manual runs (API, CLI, MCP) that pass only `issue_number` now get `issue_title`, `issue_body` and
+  `issue_commit_type` from the hosting provider, as `on_issue` runs do; explicit `vars` win. A failed lookup is
+  logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
+  (e.g. `{issue_body}`) now logs a warning naming it (#257).
+
 ### Deprecated
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
@@ -13,21 +353,36 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Security
 
+- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
+  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
+  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
+  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
+  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
+  has no read-only default (no documented read-only tool list).
+- `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
+  agent's text — an injected reviewer can no longer plant a verdict marker.
 - `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
   `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
   credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
   should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
   sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
   as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
-- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
-  the host, in the worktree the agent session just changed.
-  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
-  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
-  unchanged progress and blocks the task after a few sessions. Earlier versions: remove the ```` ```verify ````
-  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
+- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
+  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
+  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
+  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
+  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
+  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
+  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
+  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
+  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
 
 ### Added
 
+- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
+  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
+  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
 - Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
   checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
   The agreed test is pinned: the run fails if the fix changes it. It never merges.
@@ -72,6 +427,18 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
+  of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
+  **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should
+  catch `fabrikant.hosting.base.HostingRefused` instead; other HTTP errors are unchanged. The trigger-health
+  alert is the dedicated `trigger_degraded` notify event (deduped per repo), not a synthetic run record —
+  receivers of `run_failed` no longer see outage alerts as runs.
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
+- **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
+  review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
+  must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
+  without `{target}` is a configuration error.
 - Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
   workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
   exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
@@ -90,6 +457,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
+  `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
+- A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
+  (`HOME`, or `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE`, `XDG_STATE_HOME`) instead of a bare `RuntimeError`.
 - GitLab: an approving review keeps its text as a note (the approve call has none), and a merge guarded by a
   head SHA is refused if the source branch moved on.
 - GitLab: `pr_merge` waits (up to a minute) while GitLab still computes whether a new merge request can be merged;
@@ -130,6 +501,17 @@ All notable changes to fabrikant are documented here. The format follows
   and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+## [0.2.4] - 2026-12-02
+
+### Security
+
+- Relay: with `FABRIKANT_SANDBOX=1` the `verify` command of a task now runs in the agent container instead of on
+  the host, in the worktree the agent session just changed.
+  **Breaking:** the command gets the agent environment only (no GitHub token), needs its tools in the sandbox
+  image and reaches only what the egress allowlist permits. A command that fails for that reason shows up as
+  unchanged progress and blocks the task after a few sessions. 0.2.3 and earlier: remove the ```` ```verify ````
+  block from relay briefs; do not turn the sandbox off, which would run the agent on the host as well.
 
 ## [0.2.3] - 2026-12-02
 

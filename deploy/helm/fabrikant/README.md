@@ -67,42 +67,7 @@ After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restar
 
 ## Values
 
-| Value | Default | Meaning |
-|---|---|---|
-| `image.repository` / `tag` / `digest` | GHCR / appVersion / none | Image; a digest wins over the tag |
-| `image.pullPolicy`, `imagePullSecrets` | `IfNotPresent`, none | How the image is pulled |
-| `auth.mode` | `local` | `local`, or `oidc` (needs an image with the `oidc` extra and the `FABRIKANT_OIDC_*` variables) |
-| `auth.cookieSecure` | `true` | `Secure` flag of the session cookie |
-| `existingSecret` | none | Secret whose keys become environment variables |
-| `env` | `{}` | Further environment variables; values are strings (`--set-string`) |
-| `containerPort` | `8321` | Port inside the pod |
-| `service.type` / `port` / `annotations` | `ClusterIP` / `8321` / none | Service |
-| `ingress.enabled` / `className` / `host` / `annotations` | off | Ingress; `host` is required when enabled |
-| `ingress.tls.enabled` / `secretName` | off / none | `tls` section; without a secret, the controller's default certificate |
-| `persistence.size` / `storageClass` / `accessMode` | `10Gi` / cluster default / `ReadWriteOnce` | The data volume |
-| `persistence.existingClaim` | none | Use an existing claim |
-| `persistence.keep` | `true` | Keep the claim on `helm uninstall` |
-| `persistence.mountPath` | `/data` | `FABRIKANT_HOME` and `HOME` |
-| `tmp.sizeLimit` | `1Gi` | Size of `/tmp` |
-| `resources` | 100m / 256Mi, limit 2Gi | Includes whatever your runs need |
-| `runAsUser` / `runAsGroup` | `10001` | Must match the image |
-| `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `terminationGracePeriodSeconds` | | Scheduling and metadata |
-
-| `postgresql.enabled` | `true` | Deploy PostgreSQL; `false` needs `database.existingSecret` |
-| `postgresql.image` | official `postgres:17`, by digest | Must be pinned by digest |
-| `postgresql.database` / `user` | `fabrikant` | |
-| `postgresql.persistence.size` / `storageClass` | `10Gi` / cluster default | The database volume (kept on uninstall) |
-| `postgresql.resources`, `runAsUser` / `runAsGroup` | 100m / 256Mi, limit 1Gi; `999` | |
-| `postgresql.waitTimeoutSeconds` | `300` | How long the server pod waits for the database (init container) before it restarts |
-| `database.existingSecret` / `urlKey` | none / `url` | External database: Secret with the SQLAlchemy URL |
-| `database.tls.caSecret` / `caKey` | none / `ca.crt` | CA of the external database; none: the system CAs |
-| `serviceAccount.create` / `name` / `annotations` | `true` / full name / none | The server's account |
-| `sandbox.kubernetes.enabled` | `false` | Kubernetes sandbox runtime, see below |
-| `sandbox.kubernetes.namespace`, `image` | none | Step namespace and execution image (both required when enabled) |
-| `sandbox.kubernetes.installation` | `default` | `installation` of the step namespace chart |
-| `sandbox.kubernetes.proxyUrl` / `gateImage` | proxy of a `steps` release / this chart's image | Isolation settings |
-| `sandbox.kubernetes.networkIsolation` | `required` | `off` only without a policy-enforcing network plugin |
-| `sandbox.kubernetes.startupTimeoutSeconds` | `300` | How long an execution pod may take to start |
+Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
 
 Readiness and liveness use `/api/health`, which needs no login. Do not put the ingress host into
 `FABRIKANT_WEBHOOK_ORIGIN`: that host would then serve the webhook and alert routes only.
@@ -149,7 +114,7 @@ availability and no automated backup**: back it up with `pg_dump` (`kubectl exec
 
 With `postgresql.enabled: false` the server uses an **external PostgreSQL** (self-hosted or managed; databases that
 are only wire-compatible are not supported): put its SQLAlchemy URL
-(`postgresql+psycopg://user:password@host:5432/fabrikant`) into a Secret and set `database.existingSecret`. The server
+(`postgresql+psycopg://host:5432/fabrikant`, with user and password in the URL) into a Secret and set `database.existingSecret`. The server
 always verifies the certificate and the host name (`PGSSLMODE=verify-full`), against `database.tls.caSecret` or the
 system's CAs. Do not weaken it with `sslmode` in the URL.
 
@@ -177,6 +142,26 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values \
 
 The server's account may then create, watch, exec into and delete pods in the step namespace, nothing else. Needs a
 network plugin that enforces NetworkPolicies and an image with the `k8s` extra.
+
+**Chat CLI providers** (ADR 0078 "Chat copilot", [chat](../../../docs/chat.md#cli-providers-and-the-sandbox)) run in
+chat pods with a profile of their own. `chatMcp.enabled` opens the chat MCP listener (a port, the Service
+`<release>-chat-mcp`, a NetworkPolicy that admits the port only from the step namespace's chat proxy; it needs
+`auth.mode` local or oidc) and points the server at the chat proxy; enable the matching profile in the step chart:
+
+```bash
+helm upgrade steps deploy/helm/fabrikant-steps -n fabrikant-steps --reuse-values \
+  --set chat.enabled=true --set chat.mcpUrl=http://fabrikant-chat-mcp.fabrikant.svc:8766
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set chatMcp.enabled=true
+helm test steps -n fabrikant-steps   # both profiles: the step pods' and the chat pods' isolation
+```
+
+Connections created in the web UI (ADR 0052) live in the server's state database; a step pod/worker without that
+database does not see them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`,
+`FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it with `provider: <env-provider>`
+(optionally `model: <model>`); a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other agent
+steps can use `FABRIKANT_AGENT_*` (`connection: env`). Stage 3 will resolve connections in the run orchestrator,
+which has the database, and hand only the values a step needs to the execution explicitly; execution pods still get
+no database access (ADR 0075).
 
 ## Local k3d cluster
 

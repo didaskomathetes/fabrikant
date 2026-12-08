@@ -12,7 +12,7 @@ from ..failures import classify_exception, failed
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context
+from .extra_context import render_extra_context, with_human_decision
 
 # finish_reason=length → one retry with max_tokens × factor. Reasoning models
 # (Qwen3, …) use the budget for thinking and otherwise return empty content.
@@ -122,9 +122,12 @@ def _build_prompt(step: dict, ctx: dict) -> str:
     return prompt
 
 
-def _complete(prov: dict, step: dict, prompt: str, model: str, emit) -> dict:
+def _complete(prov: dict, step: dict, prompt: str, model: str, emit, session_id: str = "") -> dict:
     """LLM call; on ``finish_reason=length`` one retry with multiplied
-    ``max_tokens`` (usage of both calls summed). Exceptions propagate."""
+    ``max_tokens`` (usage of both calls summed). Exceptions propagate.
+
+    ``session_id`` is forwarded as a stable ``x-opencode-session`` header
+    (opencode.ai Go: routing + prompt caching per conversation)."""
     max_tokens = int(step.get("max_tokens", _DEFAULT_MAX_TOKENS))
 
     def _call(budget: int) -> dict:
@@ -136,6 +139,7 @@ def _complete(prov: dict, step: dict, prompt: str, model: str, emit) -> dict:
             temperature=float(step.get("temperature", 0.2)),
             max_tokens=budget,
             timeout=int(step.get("timeout", 180)),
+            session_id=session_id or None,
         )
 
     res = _call(max_tokens)
@@ -192,7 +196,7 @@ def _step_llm(ctx: dict, step: dict, emit) -> dict:
     except _ProviderError as e:
         return failed(str(e), FailureKind.ENVIRONMENT, output="")
     model = (step.get("model") or prov["model"]).strip()
-    prompt = _build_prompt(step, ctx) + render_extra_context(ctx, step, emit)
+    prompt = with_human_decision(_build_prompt(step, ctx) + render_extra_context(ctx, step, emit), ctx)
     untrusted = step.get("untrusted") or []
     emit(
         f"  LLM {model} (prompt {len(prompt)} chars"
@@ -200,7 +204,7 @@ def _step_llm(ctx: dict, step: dict, emit) -> dict:
         + ")"
     )
     try:
-        res = _complete(prov, step, prompt, model, emit)
+        res = _complete(prov, step, prompt, model, emit, session_id=ctx.get("run_id", ""))
         text = (res["text"] or "").strip()
     except Exception as e:
         return failed(f"LLM call failed: {e}", classify_exception(e), output="")

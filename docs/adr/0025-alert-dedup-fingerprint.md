@@ -1,14 +1,14 @@
 # ADR 0025: Alert deduplication by fingerprint (instead of an issue per run)
 
 **Status:** Accepted (2026-10-19). Numbering: originally 0013, then 0014, since 2026-10-20
-0025 (ADR number cleanup: 0013/0014 were assigned twice); personal name replaced by GitHub handle 2026-11-26
+0025 (ADR number cleanup: 0013/0014 were assigned twice); personal name replaced by GitHub handle 2026-11-26; references fixed 2026-12-02
 **Deciders:** didaskomathetes
-**Code PR:** #125
+**Code PR:** the alert dedup PR
 (implementation, tests, config and this ADR)
 **Context:** `_notify` (channel `github_issue`) opened a new GitHub issue for **every** failed
 run. The title contained the run ID, so no two alerts were identical. A persistent
-error in the 5-minute `review-pr` cron (pipe bug,
-PR #124) produced 22 alert issues (#102–#123) for the same error — an
+error in the 5-minute `review-pr` cron (pipe bug in the
+one-shot backends) produced 22 alert issues for the same error — an
 alert flood that buried the actual signal and required manual cleanup.
 
 ## Overview
@@ -74,14 +74,13 @@ Alerts are deduplicated by a stable **fingerprint** of the failure pattern:
   2. **Risk acceptance:** It is deliberately accepted that logs can contain
      tokens/keys; owner: didaskomathetes (decider, above).
   3. **Follow-up issue with deadline:** A redaction layer for `log_tail` before the
-     issue post has been created as
-     #132
+     issue post has been created (now ADR 0026)
      (pattern-based, configurable, fail-safe). **Deadline:
      implementation within 2 weeks after the merge of this ADR (by 2026-10-31);
      owner: didaskomathetes.** Until then the risk acceptance from point 2 applies.
 - **Rate limits:** The lookup reads all open alert issues (typically 1–3).
   Problematic only if alerts are never closed.
-- **Rollback:** PR #125 is squash-merged → rollback =
+- **Rollback:** the code PR is squash-merged → rollback =
   `git revert <squash-SHA>` (one commit). Affected files:
   `src/fabrikant/steps/notify.py`, `src/fabrikant/config.py`
   (`ALERT_OPEN_ISSUES_PAGE`), `tests/test_steps_notify.py`,
@@ -99,7 +98,7 @@ Alerts are deduplicated by a stable **fingerprint** of the failure pattern:
 
 ## Acceptance criteria
 
-- **Tests** (in PR #125, `tests/test_steps_notify.py`): fingerprint stability
+- **Tests** (in the code PR, `tests/test_steps_notify.py`): fingerprint stability
   (same errors → same fingerprint, run/session IDs irrelevant),
   dedup (open issue → comment, no second issue), pagination
   (> 1 page), lookup fallback (API error → issue anyway),
@@ -118,11 +117,11 @@ Alerts are deduplicated by a stable **fingerprint** of the failure pattern:
   commented.
 - Tests in `tests/test_steps_notify.py` (fingerprint stability, dedup,
   pagination, lookup fallback, title sanitization) — delivered in
-  PR #125,
+  the code PR,
   not in this ADR PR.
 - `ALERT_OPEN_ISSUES_PAGE` (page size of the lookup, default 100) —
   definition: `ALERT_OPEN_ISSUES_PAGE = 100` in
   `src/fabrikant/config.py`, introduced in
-  PR #125
+  the code PR
   (commit 75c0cbf, present on the PR branch). This ADR PR (base =
-  PR branch #125) sees it after the merge of the stack.
+  the code PR branch) sees it after the merge of the stack.

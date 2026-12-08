@@ -36,6 +36,9 @@ SECRET_KEY_FILE = "secret.key"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
 DRIVER_HTTP = "http"  # LLM: OpenAI-compatible endpoint (counterpart to the CLI drivers)
+# LLM: opencode's built-in provider (free models; no endpoint). Agent backend (sandboxed `opencode`) and, as the
+# `opencode` CLI provider, chat and `llm` steps.
+DRIVER_OPENCODE = "opencode"
 AGENT_STEP_TYPES = frozenset({"agent", "review", "pr_review"})
 
 
@@ -86,6 +89,9 @@ class Connection:
                 )
             if self.driver == "opencode" and not (self.endpoint and self.model):
                 raise InvalidConnection(_t("connections.opencode_needs_endpoint_and_model"))
+        elif self.driver == DRIVER_OPENCODE:  # also a CLI (llm_cli.CLIS), with its own message
+            if not self.model:
+                raise InvalidConnection(_t("connections.opencode_builtin_needs_model"))
         elif self.driver in llm_cli.CLIS:
             if not self.model:
                 raise InvalidConnection(_t("connections.model_missing"))
@@ -280,9 +286,13 @@ def env_connections() -> list[Connection]:
 
 
 def list_connections(kind: ConnectionKind | None = None, *, with_secret: bool = True) -> list[Connection]:
-    """All connections: env first, UI connections replace env entries of the same name."""
+    """All connections: env first, UI connections replace env entries of the same name.
+
+    ``with_secret=False`` never exposes a secret, including those read from the environment."""
     merged: dict[tuple[ConnectionKind, str], Connection] = {}
     for c in env_connections() + db_connections(with_secret=with_secret):
+        if not with_secret and c.secret:
+            c = replace(c, secret="")
         if kind is None or c.kind is kind:
             merged[(c.kind, c.name)] = c
     return list(merged.values())
@@ -295,6 +305,34 @@ def get_connection(name: str, kind: ConnectionKind, *, with_secret: bool = True)
 def default_connection(kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
     """UI connection of the kind marked as default (``None`` → env/legacy configuration applies)."""
     return next((c for c in db_connections(kind, with_secret=with_secret) if c.is_default), None)
+
+
+def _env_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Env connection by name, or the first of the kind for the default lookup (``name=None``).
+
+    ``with_secret=False`` strips the env secret, so the display-only contract of
+    :func:`apply_to_step` holds on the fallback path too."""
+    conn = next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
+    return replace(conn, secret="") if conn is not None and not with_secret else conn
+
+
+def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Lookup for dispatch; an unreadable state DB falls back to env connections.
+
+    A Kubernetes worker pod has no server state DB (or an empty one), so a UI connection is
+    unknown there. A raw database error would hide the env connection that still works, so the
+    lookup falls back to :func:`env_connections`. With a healthy DB, UI connections keep their
+    precedence over env entries of the same name. ``name=None`` selects the default connection
+    and falls back to the env default when no UI connection is marked as default."""
+    try:
+        if name is None:
+            return default_connection(kind, with_secret=with_secret) or _env_connection(
+                None, kind, with_secret=with_secret
+            )
+        return get_connection(name, kind, with_secret=with_secret)
+    except Exception:
+        log.warning(_t("connections.state_db_unreadable"), exc_info=True)
+        return _env_connection(name, kind, with_secret=with_secret)
 
 
 def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:
@@ -396,15 +434,18 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
         return step
     name = str(step.get("connection") or "").strip()
     if name:
-        conn = get_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None:
-            raise InvalidConnection(_t("connections.agent_connection_unknown_2", name=name))
+            raise InvalidConnection(
+                f"{_t('connections.agent_connection_unknown_2', name=name)} — "
+                f"{_t('connections.agent_connection_not_visible')}"
+            )
         if step.get("backend") and step["backend"] != conn.driver:
             raise InvalidConnection(
                 _t("connections.backend_does_not_match_connection", v1=step["backend"], name=name, v3=conn.driver)
             )
     else:
-        conn = default_connection(ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None or (step.get("backend") and step["backend"] != conn.driver):
             return step
     if conn.secret_unreadable:

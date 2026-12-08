@@ -3,6 +3,7 @@
 import http.server
 import os
 import threading
+import uuid
 
 import pytest
 
@@ -71,6 +72,31 @@ def test_list_providers_key_included(clean_llm_env, monkeypatch):
     assert llm.get_provider("k")["key"] == "sekret123"
 
 
+def test_list_providers_includes_builtin_opencode_as_cli(clean_llm_env, monkeypatch):
+    """Built-in opencode connection (free models): an llm-step and chat target via the `opencode` CLI."""
+    from fabrikant import connections
+
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_URL", "http://o/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_MODEL", "m1")
+    builtin = connections.Connection(
+        name="opencode",
+        kind=connections.ConnectionKind.LLM,
+        driver=connections.DRIVER_OPENCODE,
+        model="deepseek-v4.1-flash-free",
+    )
+    monkeypatch.setattr(connections, "db_connections", lambda kind: [builtin])
+    provs = {p["name"]: p for p in llm.list_providers()}
+    assert list(provs) == ["ollama", "opencode"]
+    assert provs["opencode"] == {
+        "name": "opencode",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "key": "",
+    }
+
+
 # ---------------------------------------------------------------- active provider
 def test_default_name_first_named(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a,b")
@@ -114,6 +140,59 @@ def test_active_falls_back_to_default(clean_llm_env, monkeypatch):
     monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
     llm._ACTIVE_FILE.write_text("gone\n")
     assert llm.active_name() == "a"
+
+
+def _builtin_opencode(monkeypatch, *, is_default=False):
+    """Only UI connection: the built-in opencode connection (free models on opencode.ai)."""
+    from fabrikant import connections
+
+    builtin = connections.Connection(
+        name="free",
+        kind=connections.ConnectionKind.LLM,
+        driver=connections.DRIVER_OPENCODE,
+        model="deepseek-v4.1-flash-free",
+        is_default=is_default,
+    )
+    monkeypatch.setattr(connections, "db_connections", lambda kind, **_: [builtin])
+
+
+def test_builtin_opencode_alone_is_not_active_by_fallback(clean_llm_env, monkeypatch):
+    """Listed and selectable, but no chat/llm provider without an explicit choice."""
+    _builtin_opencode(monkeypatch)
+    assert [p["name"] for p in llm.list_providers()] == ["free"]
+    assert llm.default_name() is None
+    assert llm.active_provider() is None
+
+
+def test_builtin_opencode_is_default_does_not_make_it_active(clean_llm_env, monkeypatch):
+    """`is_default` selects the agent-step connection; the chat default stays an env provider."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    _builtin_opencode(monkeypatch, is_default=True)
+    assert llm.default_name() == "a"
+    assert llm.active_name() == "a"
+
+
+def test_builtin_opencode_is_default_alone_is_not_active(clean_llm_env, monkeypatch):
+    _builtin_opencode(monkeypatch, is_default=True)
+    assert llm.active_name() is None
+
+
+def test_builtin_opencode_active_when_selected(clean_llm_env, monkeypatch):
+    """Explicitly chosen (`POST /api/llm` → persisted `state/active_llm`): active, also after a restart."""
+    _builtin_opencode(monkeypatch)
+    llm.set_active("free")
+    assert llm.active_name() == "free"
+    llm.reset_cache()
+    assert llm.active_provider()["cli"] == "opencode"
+
+
+def test_step_pins_builtin_opencode(clean_llm_env, monkeypatch):
+    from fabrikant.steps import llm as llm_step
+
+    _builtin_opencode(monkeypatch)
+    assert llm_step._resolve_provider({"provider": "free"})["cli"] == "opencode"
 
 
 # ---------------------------------------------------------------- step resolution
@@ -186,6 +265,11 @@ def chat_endpoint():
 _HI = b'{"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}'
 
 
+def _hdr(headers: dict, name: str) -> str | None:
+    """Case-insensitive header lookup (urllib capitalizes header names)."""
+    return next((v for k, v in headers.items() if k.lower() == name), None)
+
+
 def test_complete_sets_bearer_header(chat_endpoint):
     """Regression: Authorization-Header trägt den echten Key (kein Literal-Platzhalter)."""
     url = chat_endpoint(_HI)
@@ -198,6 +282,69 @@ def test_complete_without_key_sends_no_authorization(chat_endpoint):
     url = chat_endpoint(_HI)
     llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
     assert "Authorization" not in chat_endpoint.seen["headers"]
+
+
+def test_complete_sends_user_agent(chat_endpoint):
+    """Clients identify themselves (opencode.ai Go requirement, not a generic SDK name)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    assert chat_endpoint.seen["headers"]["User-Agent"].startswith("fabrikant/")
+
+
+@pytest.fixture
+def opencode_local(monkeypatch):
+    """Treat the local test endpoint (127.0.0.1) as the opencode.ai host."""
+    monkeypatch.setattr(llm, "_OPENCODE_HOST", "127.0.0.1")
+
+
+def test_complete_opencode_url_sends_stable_session_header(chat_endpoint, opencode_local):
+    """opencode.ai Go: a stable x-opencode-session per conversation (here: per run)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") == "run-123"
+
+
+def test_complete_opencode_url_without_session_id_generates_one(chat_endpoint, opencode_local):
+    """No session_id given → a fresh ID per call (still satisfies the header requirement)."""
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    first = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user")
+    second = _hdr(chat_endpoint.seen["headers"], "x-opencode-session")
+    assert first and second and first != second
+    uuid.UUID(first)  # well-formed UUID
+
+
+def test_complete_non_opencode_url_sends_no_session_header(chat_endpoint):
+    url = chat_endpoint(_HI)
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+def test_complete_opencode_only_in_path_sends_no_session_header(chat_endpoint):
+    """A URL that merely names opencode.ai in its path (e.g. a proxy) is not opencode.ai."""
+    base = chat_endpoint(_HI).rsplit("/v1", 1)[0]
+    url = f"{base}/opencode.ai/v1/chat/completions"
+    llm.complete({"url": url, "model": "m", "key": ""}, "sys", "user", session_id="run-123")
+    assert _hdr(chat_endpoint.seen["headers"], "x-opencode-session") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://opencode.ai/zen/go/v1/chat/completions", True),
+        ("https://api.OpenCode.ai/v1/chat/completions", True),
+        ("https://opencode.ai.example.com/v1/chat/completions", False),
+        ("https://notopencode.ai/v1/chat/completions", False),
+        ("https://proxy.example/v1?target=opencode.ai", False),
+        ("http://127.0.0.1:8080/opencode.ai/v1/chat/completions", False),
+        ("", False),
+    ],
+)
+def test_is_opencode_matches_host_only(url, expected):
+    assert llm._is_opencode(url) is expected
 
 
 def test_complete_tolerates_overflowing_usage(chat_endpoint):
@@ -261,3 +408,17 @@ def test_usage_reports_cached_prompt_tokens():
     }
     assert llm._usage(raw)["cache_read_tokens"] == 100
     assert llm._usage({**raw, "prompt_tokens_details": "kaputt"})["cache_read_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("content", "reasoning", "answer", "expected_reasoning"),
+    [
+        ("answer", "chain", "answer", "chain"),
+        ("<think>chain</think>answer", None, "answer", "<think>chain</think>"),
+        ("<thinking>chain</thinking>\nanswer", "more", "answer", "more\n<thinking>chain</thinking>"),
+        ("answer<think>truncated", None, "answer", "<think>truncated"),
+        ("", "only reasoning", None, "only reasoning"),
+    ],
+)
+def test_split_reasoning(content, reasoning, answer, expected_reasoning):
+    assert llm._split_reasoning(content, reasoning) == (answer, expected_reasoning)

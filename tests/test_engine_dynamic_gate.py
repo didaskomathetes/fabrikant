@@ -9,6 +9,7 @@ aus (der Step merkt sich den Zustand per ctx-Variable).
 from __future__ import annotations
 
 import pytest
+from helpers import approve_gate, gate_context
 
 from fabrikant.engine import run_loop
 
@@ -52,13 +53,14 @@ def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monke
     rec = run_loop("dyn_gate", "s")
     assert rec["status"] == "needs_approval"
     assert rec["waiting_step"] == "gate"
-    assert rec["approval"]["reason"] == "criticality"
-    assert "ADR geändert" in rec["approval"]["what"]
+    assert gate_context(rec)["reason"] == "criticality"
+    assert "ADR geändert" in gate_context(rec)["what"]
     # ctx-Flag persistiert (Resume-Quelle)
     assert rec["vars"]["human_gate_passed"] == "true"
     # Steps danach nicht ausgeführt
     assert [s["name"] for s in rec["steps"]] == ["work", "gate"]
 
+    approve_gate("dyn_gate", rec["id"])
     rec2 = run_loop("dyn_gate", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     assert calls["n"] == 2

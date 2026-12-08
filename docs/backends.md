@@ -1,9 +1,10 @@
 # Agent backends
 
-Agent steps (`backend:` in the step) use a pluggable backend interface (implicit, no base class): `name`,
-`health()`, `create_task(workdir, title, permissions) → session_id`, `send_prompt(session_id, prompt, directory)`,
+Agent steps (`backend:` in the step) use a pluggable backend interface, the structural `AgentBackend` protocol in
+`backends/port.py` (adapters do not inherit from it): `name`, `health()`,
+`create_task(workdir, title, permissions) → session_id`, `send_prompt(session_id, prompt, directory)`,
 `poll(session_id, directory) → {status, text, tokens, cost, tools}`, `cancel(session_id, directory)`. Dispatch:
-`steps/agent.py` (`_step_agent_backend`) — `step.backend` (or `FABRIKANT_AGENT_BACKEND`) selects the backend;
+`steps/agent.py` — `step.backend` (or `FABRIKANT_AGENT_BACKEND`) selects the backend;
 `model`/`endpoint` come from the step or the environment. Legacy paths (without `backend`) are unaffected:
 `step.cmd` (your own CLI via shell).
 
@@ -17,7 +18,7 @@ Agent steps (`backend:` in the step) use a pluggable backend interface (implicit
 - **Interface history.** An early design draft
   proposed a frozen `AgentBackend` base class with
   `create_session`/`run`/`resume`/`health`/`budget`. That design was never
-  frozen: the interface above is implicit (no base class) and shaped by
+  frozen: the interface above is a structural protocol (no base class) and shaped by
   what the backends actually support. There is no per-session `resume`;
   recovery is run-level (ADR 0036). See the [roadmap](roadmap.md) for the
   full reconciliation.
@@ -58,9 +59,8 @@ Agent steps (`backend:` in the step) use a pluggable backend interface (implicit
   classified as `environment` (no announced reset).
 
 One-shot CLI backends (`claude_code`, `codex`, `copilot`) drain stdout/stderr from spawn on via a background
-thread (`_oneshot.py`, `_PipeDrain`): a pipe that is only read after the process ends fills up at ~64 KiB, and the
-CLI then blocks or drops the rest of the stream on shutdown (copilot: exit 0, JSONL without a `result` event;
-#153).
+thread (`backends/_oneshot.py`): a pipe that is only read after the process ends fills up at ~64 KiB, and the
+CLI then blocks or drops the rest of the stream on shutdown (copilot: exit 0, JSONL without a `result` event).
 
 A session that fails because the model's context window is exhausted (`prompt is too long`,
 `context_length_exceeded`, `maximum context length`, … in the backend's error text, not in the stderr tail, where
@@ -72,8 +72,8 @@ files), and the step fails as `outcome`.
 |---|---|---|---|
 | `opencode` | HTTP (`opencode serve`, 1.19+) | `FABRIKANT_AGENT_MODEL` (provider/id) | needs `FABRIKANT_AGENT_ENDPOINT`; session API, polling; containment via edit/bash permissions (relative to the workdir) |
 | `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
-| `codex` | CLI (`codex exec`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
-| `copilot` | CLI (`copilot -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
+| `codex` | CLI (`codex exec --json`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
+| `copilot` | CLI (`copilot`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
 
 ## opencode (P1)
 
@@ -129,18 +129,23 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
 
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --sandbox … [--model …]` in the workdir, prompt via stdin (no argument
-limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (stdout as text), otherwise `failed`
-with the `ERROR:` lines of stderr as the failure text (deduplicated; codex prints banners, warnings and the prompt
-before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
+One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
+JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
+failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
 
 - **Sandbox:** default `workspace-write` (bubblewrap). In gateway/service contexts without bubblewrap:
   `FABRIKANT_CODEX_SANDBOX=danger-full-access` — containment then comes from the user/VM/container, not the
   sandbox.
 - **Tokens yes, cost no:** `codex exec --json` reports tokens per turn (incl. `cached_input_tokens`) but no USD
   cost — the step counts as `unpriced`.
+- **Tool calls in the trace:** completed `command_execution`, `file_change`, `mcp_tool_call` and `web_search` items
+  become the run trace's tool calls (command, changed paths, MCP arguments as `mcp__<server>__<tool>`, query),
+  arguments capped like the other backends, a command's output only as its size.
 - **Auth:** Codex CLI login (ChatGPT plan or `OPENAI_API_KEY` via `codex login`) — belongs in the deployment
-  environment, not the spec.
+  environment, not the spec. Of the environment, the CLI gets only `OPENAI_API_KEY`; with `FABRIKANT_SANDBOX=1`
+  the container does not see the host's login either, so set `OPENAI_API_KEY` there. `CODEX_AUTH_JSON_B64` only
+  marks the billing mode as `subscription`; it is never passed to the CLI or the container.
 
 ## copilot (GitHub Copilot CLI)
 
@@ -151,13 +156,18 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
 
 - **Permissions:** default `--allow-all-tools` (the agent edits files + shell). Override with `step.tools` /
   `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`. Real isolation (non-root/container/VM)
-  is a deployment prerequisite, not a config option.
+  is a deployment prerequisite, not a config option. Note: the read-only default of `pr_review` review rounds
+  cannot be expressed with copilot — the tool list has no documented read-only set, so a copilot review round
+  runs with the backend default (all tools) unless the step sets `tools` itself.
 - **Model:** `--model <name>` (e.g. `gpt-5.3-codex`, `claude-haiku-4.5`); optional — the CLI has a default model.
   An `anthropic/` prefix (opencode convention) is stripped.
 - **Output:** `--output-format json` → JSONL (one JSON line per event). The schema isn't fully documented, so
   extraction is defensive: `result` field > last assistant text > raw stdout (fallback).
 - **No token/cost data:** Copilot bills in premium requests/AI credits and the CLI reports no usage — the step
   summary shows 0 tokens (like codex).
+- **Tool calls in the trace:** each `tool.execution_start` (tool name, arguments, timestamp) is paired with its
+  `tool.execution_complete` (success → `completed`/`failed`, result size, shell exit code) by `toolCallId`.
+  Free-text arguments (e.g. `apply_patch`'s patch) appear under `input`; arguments are capped like the other backends.
 - **Auth:** `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained PAT with "Copilot Requests") —
   belongs in the deployment environment, not the spec. `COPILOT_AUTO_UPDATE=false` is set per process.
 - **Sandbox (`FABRIKANT_SANDBOX=1`):** the default egress allowlist does not contain the Copilot API. Add the hosts
@@ -193,7 +203,7 @@ Can be enabled individually; see the ADRs.
   mounted read-only at the same path. All mount sources
   are paths as fabrikant sees them, but the Docker daemon resolves them: run fabrikant on the daemon's host. From
   inside a container against the host daemon (not supported) the mounts would be empty. The image needs the agent CLI
-  and git; template with claude-code, codex, copilot, gh, Python/uv:
+  and git; template with claude-code, codex, copilot, opencode, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
   `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
@@ -233,7 +243,10 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `provider/model`); 2.x additionally `FABRIKANT_AGENT_PASSWORD`. With `FABRIKANT_SANDBOX=1`: no `serve` — one
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
-set), whose host must be on the egress allowlist. Step `permissions` are restrictive: listed patterns apply, all
+set), whose host must be on the egress allowlist. A connection with the built-in `opencode` driver (free models)
+uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the
+chat); the same connection also serves chat and `llm` steps through
+`opencode run` ([chat](chat.md#opencode-as-llm-provider)). Step `permissions` are restrictive: listed patterns apply, all
 others of the same permission are `deny`. Legacy agent steps can instead use `cmd:` with any agent CLI (e.g.
 `claude -p {prompt_file}`).
 
@@ -250,6 +263,10 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
 - Robust against transient backend/transport errors (ADR 0012): if `poll()`/`transcript()` throws (e.g.
   `opencode serve` down/restart), the step keeps polling with backoff — **within the step timeout** — instead of
   killing the run. A persistent error until the timeout → `fail` with the backend cause.
+- Restarts a session that ended only with prose instead of a result (`prose_failure`) or with a
+  text-classified transient error (e.g. a truncated stream without `finish_reason`) — up to `retries`
+  (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
+  restarted.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

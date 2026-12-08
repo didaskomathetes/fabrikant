@@ -1,9 +1,9 @@
 # ADR 0032: ADR numbers — assignment, collision check, renumbering
 
-**Status:** Accepted (2026-10-20, merge #252; proposed 2026-10-20)
-**Origin:** Issue #134, PR #204 (there as "ADR 0019", itself a collision with
-0019-pause-resume-disable). #204 was wrongly closed as a duplicate of #201;
-#201 contained only a README change, script, ADR and merge check were lost.
+**Status:** Accepted (2026-10-20; proposed 2026-10-20); references fixed 2026-12-02
+**Origin:** an issue about colliding ADR numbers and its PR (there as "ADR 0019", itself a collision with
+0019-pause-resume-disable). That PR was wrongly closed as a duplicate of a CI-workflow PR, which
+contained only a README change; script, ADR and merge check were lost.
 
 ## Context
 

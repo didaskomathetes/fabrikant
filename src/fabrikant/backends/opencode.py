@@ -29,12 +29,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
+from datetime import UTC, datetime
 
 from .. import httpsafe
 from ..failures import classify_exception
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
+from ._oneshot import cap_tool_arg
 
 
 def _default_permissions() -> list[dict]:
@@ -69,6 +72,41 @@ def opencode_tokens(t: object) -> TokenCounts:
         cache_read=read,
         cache_write=write,
     )
+
+
+def tool_call_from_part(part: dict) -> dict | None:
+    """One opencode tool part (CLI-JSONL event or serve message) → trace entry.
+
+    ``{tool, status, input, output_chars, ts}``: the arguments capped
+    (:func:`cap_tool_arg` — the trace serves orientation, not payloads), the result only
+    as its size, ``ts`` = the call's start time (ISO, UTC) if opencode reports one.
+    ``tool`` is read from the ``tool`` field (CLI) or the JSON ``text`` (serve, 1.x and
+    2.x-normalized). None without a tool name."""
+    raw_state = part.get("state")
+    state: dict = raw_state if isinstance(raw_state, dict) else {}
+    name = str(part.get("tool") or "")
+    if not name:
+        with contextlib.suppress(ValueError, TypeError):
+            name = str((json.loads(part.get("text") or "{}") or {}).get("name") or "")
+    if not name:
+        return None
+    raw_args = state.get("input")
+    args: dict = raw_args if isinstance(raw_args, dict) else {}
+    raw_time = state.get("time")
+    started = raw_time.get("start") if isinstance(raw_time, dict) else None
+    call: dict = {"tool": name, "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+    if state.get("status"):
+        call["status"] = str(state["status"])
+    if isinstance(state.get("output"), str):
+        call["output_chars"] = len(state["output"])
+    if isinstance(started, (int, float)):
+        call["ts"] = datetime.fromtimestamp(started / 1000, tz=UTC).isoformat(timespec="seconds")
+    return call
+
+
+def tool_calls_from_parts(parts: Iterable[dict]) -> list[dict]:
+    """All tool parts (in order) → call dicts (:func:`tool_call_from_part`), None entries dropped."""
+    return [c for p in parts if isinstance(p, dict) and (c := tool_call_from_part(p)) is not None]
 
 
 class _ServeApi:
@@ -348,6 +386,11 @@ class OpenCodeBackend:
         a = [m for m in msgs if m.get("info", {}).get("role") == "assistant"]
         tokens = sum((opencode_tokens(m.get("info", {}).get("tokens")) for m in msgs), TokenCounts())
         cost = sum(m.get("info", {}).get("cost") or 0 for m in msgs)
+        parts = [p for m in a for p in m.get("parts", []) if isinstance(p, dict)]
+        tool_calls = tool_calls_from_parts(parts)
+        # Each completed assistant message is one model call (`step_finish`): the per-call
+        # context size explains a run (summed prompt tokens double-count the cache).
+        step_finishes = [{"tokens": opencode_tokens(m.get("info", {}).get("tokens")).as_poll()} for m in a]
         tools = []
         for m in a:
             for p in m.get("parts", []):
@@ -356,7 +399,14 @@ class OpenCodeBackend:
                         tools.append(json.loads(p.get("text", "{}")).get("name", "tool"))
                     except Exception:
                         tools.append("tool")
-        base = {"tokens": tokens.as_poll(), "cost": cost, "tools": tools}
+        base = {
+            "tokens": tokens.as_poll(),
+            "cost": cost,
+            "tools": tools,
+            "tool_calls": tool_calls,
+            "step_finishes": step_finishes,
+            "model_calls": len(step_finishes),
+        }
         if not a:
             return {**base, "status": "running", "text": ""}
         last = a[-1]
