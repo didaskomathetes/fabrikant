@@ -157,8 +157,10 @@ token; the registry checks the role on every call; 64 calls per token.
 **The token.** Lifetime ≤ the chat timeout + 30 s, revoked at the end of the request, usable only on the listener,
 only for that user's role. Inside the container it is the CLI's credential, so whoever controls the CLI can replay it
 until it expires; the model cannot read it because the CLIs get no tool besides MCP (`claude`: no built-in tools,
-strict MCP config; `copilot`: shell, write, read, url and memory denied) — taken from the CLIs' documentation, not yet
-checked against pinned real CLIs (#370). On the network it travels in clear text between the chat proxy and the
+strict MCP config; `copilot`: the allowlist `--available-tools` names only the fabrikant tools, and shell, write,
+read, url and memory are denied besides; `opencode`: no tools in the chat at all). For copilot 1.0.108 the tool list
+of a request was checked with a stand-in model; a model reply through the real service and a real tool call are not
+yet checked against pinned real CLIs (#370). On the network it travels in clear text between the chat proxy and the
 listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
 
 **Prompt injection** (issue text in run logs, agent output, spec comments). The worst case: the model reads more
@@ -182,7 +184,10 @@ itself goes only to the user who asked.
 chat CLI executions. No global cap on chat sandboxes or concurrent HTTP-provider loops, no rate limit (#366).
 
 **The dedicated listener.** It serves one path, plain HTTP, only chat tokens, and 404 while authentication is off;
-the main server stays on loopback. Docker: bind it to an address only the chat proxy reaches (agents' proxy has no
+the main server stays on loopback. Docker: bind it to the host side of the chat proxy's own bridge
+(`fabrikant-chat-egress`), which no other container is on — not `docker0`, which every container on the default
+bridge reaches; with rootless Docker or Docker Desktop that bridge is not a host address, and the residual risk is
+other containers reaching the listener, which still needs a live chat token (agents' proxy has no
 allowlist entry for it; agent containers have no route). Kubernetes: a port, a Service and a NetworkPolicy that admit
 only the chat proxy; the step proxy cannot reach private ranges — verified on a Calico kind cluster (#371 automates
 it).
