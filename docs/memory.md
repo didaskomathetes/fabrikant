@@ -19,10 +19,10 @@ the later stages of issue #380.
 | `kind` | `decision`, `goal`, `convention`, `fact` or `gotcha` |
 | `title`, `body` | one line (≤ 200 characters) and the text runs will be given (≤ 4 000 characters) |
 | `scopes` | scope bindings `{type, value}`; empty = the whole project |
-| `tags` | up to 20 short labels |
+| `tags` | up to 20 short labels, stored sorted and unique |
 | `valid_until` | optional date (`YYYY-MM-DD`) |
 | `status` | `active`, `superseded` (an older version) or `expired` |
-| `content_hash` | sha256 of the project and the content: what a run will pin |
+| `content_hash` | sha256 of the project and the content (text NFC-normalised, tags sorted): what a run will pin |
 | `created_by`, `approved_by`, `request_id`, `source_run_id` | who asked, who approved, the request, the run it was learned in |
 
 Scope types are validated against the defaults: `project` (no value), `loop`, `paths` (a glob), `epic` (an issue,
@@ -44,7 +44,10 @@ A change is a [decision request](runs.md#decision-requests-adr-proposal-0078) of
 `base_version` and `base_hash` are the `version` and `content_hash` the creator read (`get_memory`): a request made on
 an older version is refused, and one whose memory changed before the response becomes `stale`. A request about a
 memory must name the memory's project (the tools fill it in). Refused as well: an unknown kind or scope type, text
-over the limits, an update that changes nothing, and **secret-shaped values** anywhere in the new entry or the reason
+over the limits, an update that changes nothing, a global memory with a `project` binding, **invisible and control
+characters** (Unicode categories `Cc` — except line breaks and tabs in the body —, `Cf` such as bidi overrides,
+zero-width characters and the U+E0000 tag characters, and `Co`; they could hide or reorder text in front of the
+reviewer) in any text, tag, scope value or the reason, and **secret-shaped values** anywhere in the new entry or the reason
 (tokens, keys, passwords in URLs; refused, never masked — a memory never holds credentials).
 
 - **Review** (the approvals inbox): the entry as it would be stored, for an update the current version beside it, the
@@ -56,6 +59,13 @@ over the limits, an update that changes nothing, and **secret-shaped values** an
   version 1, an update marks the current version `superseded` and inserts `version + 1`, an expiry marks the current
   version `expired`. The effect checks the base again under the row lock, so two updates of one version never both
   apply.
+
+At most one version of a memory is `active`; the database enforces it with a partial unique index.
+
+**For stage 3 (injection at run start):** an approved memory is human-approved but still text an agent proposed. The
+block that injects memories into a prompt must use a delimiter the text cannot forge — a fence with a nonce made per
+run (like the `<human_decision>` blocks of ADR 0078) or the entries as JSON — so that an entry can never close the
+block and continue as instructions.
 
 ## Proposing
 
@@ -82,5 +92,6 @@ An admin can delete a memory for good, e.g. when it holds personal data: `DELETE
 button on its page, or `fabrikant memory delete <id>` (the CLI acts as the local admin). Every version goes, with its
 scopes and tags; a run's references (`run_memory_refs`: memory id, version, content hash) stay, so a later replay can
 report the entry as deleted. Only a person with the `admin` role deletes — not an operator, not an agent and not the
-API token. Pending requests about a deleted memory become `stale`. The `memory_change` requests that created its
+API token. The versions are locked before they are deleted, so an update approved at the same moment either waits
+and is deleted with them or finds the memory gone (`stale`). Pending requests about a deleted memory become `stale`. The `memory_change` requests that created its
 versions keep their subjects (the request history is immutable).

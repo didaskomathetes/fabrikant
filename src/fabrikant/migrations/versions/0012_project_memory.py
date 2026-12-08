@@ -1,7 +1,8 @@
 """Project memory (ADR 0079, stage 1): tables ``memories``, ``memory_scopes``, ``memory_tags`` and ``run_memory_refs``.
 
 Every version of a memory is its own immutable row; ``memory_id`` names the memory across versions, ``supersedes_id``
-the previous version's row. Scope bindings and tags are child rows of a version (removed with it). ``run_memory_refs``
+the previous version's row; a partial unique index allows one ``active`` version per memory. Scope bindings and tags
+are child rows of a version (removed with it). ``run_memory_refs``
 has no foreign key to ``memories``: an admin's hard delete removes the versions, a run's references stay.
 
 Revision ID: 0012
@@ -53,6 +54,15 @@ def upgrade() -> None:
     op.create_index("ix_memories_memory_version", "memories", ["memory_id", "version"], unique=True)
     op.create_index("ix_memories_project_status", "memories", ["project", "status"])
     op.create_index("ix_memories_order", "memories", ["created_at", "id"])
+    active = sa.text("status = 'active'")
+    op.create_index(
+        "ix_memories_one_active",
+        "memories",
+        ["memory_id"],
+        unique=True,
+        sqlite_where=active,
+        postgresql_where=active,
+    )
     op.create_table(
         "memory_scopes",
         sa.Column("memory_version_id", sa.Text(), nullable=False),
@@ -105,6 +115,7 @@ def downgrade() -> None:
     op.drop_table("memory_tags")
     op.drop_index("ix_memory_scopes_scope_value", table_name="memory_scopes")
     op.drop_table("memory_scopes")
+    op.drop_index("ix_memories_one_active", table_name="memories")
     op.drop_index("ix_memories_order", table_name="memories")
     op.drop_index("ix_memories_project_status", table_name="memories")
     op.drop_index("ix_memories_memory_version", table_name="memories")

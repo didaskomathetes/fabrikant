@@ -30,6 +30,8 @@ DEFAULT_PAGE = 50
 MAX_PAGE = 200
 #: Active memories of a project the similarity match of a review looks at, at most (stage 2 ranks with FTS).
 SIMILAR_SCAN_MAX = 1_000
+#: Rounds of a hard delete: a version inserted concurrently is caught by the next round (one is the normal case).
+HARD_DELETE_ROUNDS = 5
 
 _newer = memories.alias("newer")
 #: The current version of a memory: no newer version of the same memory exists.
@@ -245,17 +247,27 @@ class MemoryStore:
     def hard_delete(self, memory_id: str) -> int:
         """Delete every version of a memory (with their scopes and tags) — an admin's act for content that must go,
         e.g. personal data (ADR 0079, decision 1). ``run_memory_refs`` keep id, version and hash. Returns the number of
-        versions deleted; :class:`MemoryNotFound` if there were none."""
+        versions deleted; :class:`MemoryNotFound` if there were none.
+
+        Race with an approved update (PostgreSQL, READ COMMITTED): the versions are locked first, so an update that
+        has not locked the current version yet finds it gone and ends ``stale``; one that holds the lock is waited
+        for. Its new version was not in the lock's snapshot, so every later statement selects the versions afresh
+        (children by subquery, never a list read earlier), and the delete repeats until none is left."""
         if not valid_memory_id(memory_id):
             raise MemoryNotFound(t("memory.not_found", id=memory_id))
+        of_memory = memories.c.memory_id == memory_id
+        deleted = 0
         with self._sql.write_tx() as conn:
-            ids = [r[0] for r in conn.execute(select(memories.c.id).where(memories.c.memory_id == memory_id))]
-            if not ids:
+            if not conn.execute(select(memories.c.id).where(of_memory).with_for_update()).all():
                 raise MemoryNotFound(t("memory.not_found", id=memory_id))
-            for child in (memory_scopes, memory_tags):  # explicit: no reliance on the FK pragma
-                conn.execute(delete(child).where(child.c.memory_version_id.in_(ids)))
-            conn.execute(delete(memories).where(memories.c.memory_id == memory_id))
-        return len(ids)
+            for _ in range(HARD_DELETE_ROUNDS):
+                versions = select(memories.c.id).where(of_memory)
+                for child in (memory_scopes, memory_tags):  # explicit: no reliance on the FK pragma
+                    conn.execute(delete(child).where(child.c.memory_version_id.in_(versions)))
+                deleted += conn.execute(delete(memories).where(of_memory)).rowcount
+                if conn.execute(select(memories.c.id).where(of_memory).limit(1)).first() is None:
+                    break
+        return deleted
 
 
 def memory_store() -> MemoryStore:

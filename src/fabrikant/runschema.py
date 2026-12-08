@@ -421,6 +421,14 @@ memories = Table(
 Index("ix_memories_memory_version", memories.c.memory_id, memories.c.version, unique=True)
 Index("ix_memories_project_status", memories.c.project, memories.c.status)
 Index("ix_memories_order", memories.c.created_at, memories.c.id)
+# At most one active version per memory, enforced by the database too (a partial unique index).
+Index(
+    "ix_memories_one_active",
+    memories.c.memory_id,
+    unique=True,
+    sqlite_where=memories.c.status == "active",
+    postgresql_where=memories.c.status == "active",
+)
 
 
 def _memory_fk() -> ForeignKey:

@@ -32,8 +32,11 @@ from typing import Any
 from .. import config
 from ..i18n import t
 from ..memory.model import (
+    BODY_ALLOWED_CONTROLS,
+    SCOPE_WITHOUT_VALUE,
     MemoryContent,
     MemoryVersion,
+    clean_text,
     content_hash,
     new_memory_id,
     new_version_id,
@@ -41,7 +44,7 @@ from ..memory.model import (
 )
 from ..memory.store import MemoryStore, memory_store
 from ..runmodel import MemoryStatus
-from ..secrets import secret_shapes
+from ..secrets import redact_text, secret_shapes
 from . import store as _store
 from .kinds import EffectClass, Kind, SubjectStale, register_kind
 from .model import DecisionRequest, RequestInvalid
@@ -60,6 +63,8 @@ SIMILAR_MIN_SHARED = 2
 #: Words shorter than this do not count for similarity ("the", "and", "API" do not make two entries alike).
 SIMILAR_MIN_WORD = 4
 DIFF_CONTEXT_LINES = 3
+#: Characters of a failed similarity match's error shown in a review (masked).
+SIMILAR_ERROR_MAX_CHARS = 300
 _WORD_RE = re.compile(r"[\w-]+", re.UNICODE)
 
 
@@ -67,7 +72,7 @@ def _reason(subject: Mapping[str, Any]) -> str:
     reason = subject.get("reason") or ""
     if not isinstance(reason, str) or len(reason) > REASON_MAX_CHARS:
         raise RequestInvalid(t("memory_change.reason_invalid", limit=REASON_MAX_CHARS))
-    return reason.strip()
+    return clean_text(reason, "reason", allowed=BODY_ALLOWED_CONTROLS).strip()
 
 
 def _source_run(subject: Mapping[str, Any], run_id: str | None) -> str | None:
@@ -111,6 +116,13 @@ def _base(subject: Mapping[str, Any], project: str | None) -> MemoryVersion:
     return current
 
 
+def _check_scopes(content: MemoryContent, project: str | None) -> None:
+    """Scope rules that need the memory's project: a global memory has no project to bind to. (Whether an empty
+    binding list stays "the whole project" or becomes an explicit ``project`` binding is decided here, too.)"""
+    if project is None and any(s.type == SCOPE_WITHOUT_VALUE for s in content.scopes):
+        raise RequestInvalid(t("memory_change.project_scope_global"))
+
+
 def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: str | None) -> dict[str, Any]:
     """The stored subject of a creator's proposal (complete or refused, ADR 0078 decision 3)."""
     if unknown := sorted(set(subject) - SUBJECT_FIELDS):
@@ -138,6 +150,8 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: st
             new = MemoryContent.parse(subject.get("memory"), today=today, base=base.content)
             if content_hash(project, new) == base.content_hash:
                 raise RequestInvalid(t("memory_change.no_change"))
+    if new is not None:
+        _check_scopes(new, project)
     # Decision 3: a secret-shaped value in what the request adds is refused, not masked.
     scanned = "\n".join([new.text() if new else "", reason])
     if found := secret_shapes(scanned):
@@ -232,7 +246,7 @@ class MemoryChange(Kind):
         try:
             similar = similar_entries(req)
         except Exception as e:  # noqa: BLE001 — the review still shows what is decided
-            similar, similar_error = [], str(e)
+            similar, similar_error = [], redact_text(str(e))[:SIMILAR_ERROR_MAX_CHARS]
         else:
             similar_error = ""
         return {

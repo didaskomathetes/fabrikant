@@ -1166,4 +1166,6 @@ MESSAGES: dict[str, str] = {
     "cli.memory_deleted": "deleted memory {id} ({n} version(s)); runs keep their references",
     "cli.memory_changes": "changes: {fields}",
     "cli.memory_similar": "similar: {id} — {title}",
+    "memory.invisible_char": "{field} contains an invisible or control character (U+{code} {name}): refused, it could hide or reorder text in front of the reviewer",
+    "memory_change.project_scope_global": "a global memory cannot have a `project` scope binding: name the project, or bind it to another scope",
 }

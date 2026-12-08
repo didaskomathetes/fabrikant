@@ -1166,4 +1166,6 @@ MESSAGES: dict[str, str] = {
     "cli.memory_deleted": "Memory {id} gelöscht ({n} Version(en)); Runs behalten ihre Referenzen",
     "cli.memory_changes": "Änderungen: {fields}",
     "cli.memory_similar": "ähnlich: {id} — {title}",
+    "memory.invisible_char": "{field} enthält ein unsichtbares oder Steuerzeichen (U+{code} {name}): abgelehnt, es könnte Text vor der prüfenden Person verbergen oder umordnen",
+    "memory_change.project_scope_global": "ein globales Memory kann keine `project`-Scope-Bindung haben: das Projekt angeben oder an einen anderen Scope binden",
 }

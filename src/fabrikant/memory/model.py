@@ -15,17 +15,20 @@ import hashlib
 import json
 import re
 import secrets
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Literal, get_args
 
 from ..decisions.model import DecisionError, RequestInvalid, RequestNotFound
 from ..i18n import t
 from ..runmodel import MemoryStatus
 
-#: Kinds of memory (ADR 0079, decision 1): extensible by adding a value here (and its labels).
-KINDS = ("decision", "goal", "convention", "fact", "gotcha")
+#: Kinds of memory (ADR 0079, decision 1): extensible by adding a value here (and its labels). The type is the one
+#: source: :data:`KINDS`, the MCP and chat tool schemas and the web UI (parity test) follow it.
+MemoryKind = Literal["decision", "goal", "convention", "fact", "gotcha"]
+KINDS: tuple[str, ...] = get_args(MemoryKind)
 #: The default scope types fabrikant ships (ADR 0079, decision 2) and the match rule each builds on. A binding of
 #: type ``project`` needs no value (the memory's own project); every other type needs one.
 DEFAULT_SCOPE_TYPES: Mapping[str, str] = {
@@ -42,13 +45,30 @@ BODY_MAX_CHARS = 4_000
 SCOPES_MAX = 10
 SCOPE_VALUE_MAX_CHARS = 200
 TAGS_MAX = 20
-TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,39}$")
+TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,39}")
+#: Unicode categories refused in every text of a memory (and the request's reason): control characters (``Cc``), format
+#: characters (``Cf``: bidi overrides, zero-width characters, the U+E0000 tag characters) and private use (``Co``),
+#: plus lone surrogates (``Cs``). They can hide or reorder text in front of the reviewer, and a memory is approved
+#: once and then given to every matching run. Only the body keeps line breaks and tabs.
+REFUSED_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs"})
+BODY_ALLOWED_CONTROLS = frozenset({"\n", "\t"})
 MEMORY_ID_PREFIX = "mem_"
 VERSION_ID_PREFIX = "mv_"
 ID_HEX_BYTES = 12
 _ID_RE = re.compile(rf"^{MEMORY_ID_PREFIX}[0-9a-f]{{{2 * ID_HEX_BYTES}}}$")
 #: Fields of the content (the hash covers them and the project).
 CONTENT_FIELDS = ("kind", "title", "body", "scopes", "tags", "valid_until")
+
+
+def clean_text(value: str, field: str, *, allowed: frozenset[str] = frozenset()) -> str:
+    """``value`` NFC-normalised (so equal text hashes equally), or :class:`RequestInvalid` if it holds an invisible or
+    control character (:data:`REFUSED_CATEGORIES`; ``allowed`` names the exceptions, e.g. the body's line breaks)."""
+    value = unicodedata.normalize("NFC", value)
+    for char in value:
+        if char not in allowed and unicodedata.category(char) in REFUSED_CATEGORIES:
+            name = unicodedata.name(char, unicodedata.category(char))
+            raise RequestInvalid(t("memory.invisible_char", field=field, code=f"{ord(char):04X}", name=name))
+    return value
 
 
 class MemoryUnsupported(DecisionError):
@@ -104,11 +124,11 @@ class ScopeBinding:
         kind, value = raw.get("type"), raw.get("value", "")
         if not isinstance(kind, str) or not isinstance(value, str):
             raise RequestInvalid(t("memory.scope_invalid"))
-        kind, value = kind.strip(), value.strip()
+        kind, value = clean_text(kind, "scopes").strip(), clean_text(value, "scopes").strip()
         known = scope_types()
         if kind not in known:
             raise RequestInvalid(t("memory.scope_unknown", scope=kind, known=", ".join(known)))
-        if len(value) > SCOPE_VALUE_MAX_CHARS or "\n" in value:
+        if len(value) > SCOPE_VALUE_MAX_CHARS:
             raise RequestInvalid(t("memory.scope_value_invalid", scope=kind, limit=SCOPE_VALUE_MAX_CHARS))
         if not value and kind != SCOPE_WITHOUT_VALUE:
             raise RequestInvalid(t("memory.scope_value_required", scope=kind))
@@ -119,7 +139,7 @@ def _text(raw: Mapping[str, Any], key: str, limit: int, *, single_line: bool = F
     value = raw.get(key)
     if not isinstance(value, str) or not value.strip():
         raise RequestInvalid(t("memory.field_required", field=key))
-    value = value.strip()
+    value = clean_text(value, key, allowed=frozenset() if single_line else BODY_ALLOWED_CONTROLS).strip()
     if len(value) > limit:
         raise RequestInvalid(t("memory.too_long", field=key, limit=limit))
     if single_line and "\n" in value:
@@ -143,9 +163,13 @@ def _tags(raw: object) -> tuple[str, ...]:
         return ()
     if not isinstance(raw, Sequence) or isinstance(raw, str) or len(raw) > TAGS_MAX:
         raise RequestInvalid(t("memory.tags_invalid", limit=TAGS_MAX))
-    if not all(isinstance(tag, str) and TAG_RE.match(tag.strip()) for tag in raw):
+    if not all(isinstance(tag, str) for tag in raw):
         raise RequestInvalid(t("memory.tags_invalid", limit=TAGS_MAX))
-    return tuple(dict.fromkeys(tag.strip() for tag in raw))
+    tags = [clean_text(tag, "tags").strip() for tag in raw]
+    if not all(TAG_RE.fullmatch(tag) for tag in tags):
+        raise RequestInvalid(t("memory.tags_invalid", limit=TAGS_MAX))
+    # Canonical: a set of labels, sorted — the hash, the subject and the store (ORDER BY tag) agree.
+    return tuple(sorted(set(tags)))
 
 
 def _valid_until(raw: object, today: date, keep: str | None = None) -> str | None:
@@ -218,6 +242,13 @@ class MemoryContent:
             "valid_until": self.valid_until,
         }
 
+    def canonical(self) -> MemoryContent:
+        """The content in canonical form (tags sorted and unique): what :func:`content_hash` covers. Parsed content
+        already is; content read back from elsewhere is brought into it."""
+        return MemoryContent(
+            self.kind, self.title, self.body, self.scopes, tuple(sorted(set(self.tags))), self.valid_until
+        )
+
     def text(self) -> str:
         """Every text of the content, for the secret scan and the similarity match."""
         return "\n".join([self.title, self.body, *(s.value for s in self.scopes), *self.tags])
@@ -225,7 +256,8 @@ class MemoryContent:
 
 def content_hash(project: str | None, content: MemoryContent) -> str:
     """sha256 of the project and the content as canonical JSON: what ``run_memory_refs`` pins (ADR 0079, decision 6)."""
-    canonical = json.dumps({"project": project, **content.to_dict()}, sort_keys=True, ensure_ascii=False)
+    data = {"project": project, **content.canonical().to_dict()}
+    canonical = json.dumps(data, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

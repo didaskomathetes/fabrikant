@@ -6,6 +6,7 @@ The store, the decision flow, the API and the agent tools are covered end to end
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import cast
 
@@ -102,7 +103,7 @@ def test_scope_bindings_are_validated_against_the_default_scope_types():
     [
         ([{"type": "team", "value": "a"}], "team"),  # unknown type: stage 2 adds configured types
         ([{"type": "epic"}], "epic"),  # needs a value
-        ([{"type": "loop", "value": "a\nb"}], "loop"),
+        ([{"type": "loop", "value": "a\nb"}], r"U\+000A"),
         ([{"type": "loop", "value": "x" * 201}], "loop"),
         ([{"type": "loop", "value": 3}], None),
         ([{"type": "loop", "value": "a", "match": "regex"}], None),
@@ -297,3 +298,58 @@ def test_cursor_round_trip_and_garbage():
 )
 def test_only_a_human_admin_may_hard_delete(actor, allowed):
     assert memory_api.may_delete(actor) is allowed
+
+
+# ---------------------------------------------------------------- canonical form and hidden characters
+
+
+def test_tags_are_canonical_so_the_hash_does_not_depend_on_their_order():
+    """Review finding: the store reads tags ORDER BY tag; the parsed content must already be in that order, and the
+    hash must not depend on it."""
+    content = _parse(tags=["zeta", "alpha", "zeta"])
+    assert content.tags == ("alpha", "zeta")
+    assert content_hash("p", content) == content_hash(
+        "p", MemoryContent(**{**content.__dict__, "tags": ("zeta", "alpha")})
+    )
+    assert MemoryContent.parse(content.to_dict(), today=TODAY) == content
+
+
+def test_text_is_nfc_normalised_so_equal_text_hashes_equally():
+    decomposed = _parse(title="Café rule", body="Crème")
+    composed = _parse(title="Café rule", body="Crème")
+    assert decomposed == composed and content_hash("p", decomposed) == content_hash("p", composed)
+
+
+HIDDEN = {
+    "right-to-left override": "‮",
+    "zero-width space": "​",
+    "tag character": "\U000e0049",
+    "carriage return": "\r",
+    "private use": "",
+    "escape": "\x1b",
+}
+
+
+@pytest.mark.parametrize("char", HIDDEN.values(), ids=list(HIDDEN))
+@pytest.mark.parametrize("field", ["title", "body", "scope", "tag"])
+def test_invisible_and_control_characters_are_refused_everywhere(field, char):
+    code = f"U+{ord(char):04X}"
+    changes = {
+        "title": {"title": f"Use{char} v2"},
+        "body": {"body": f"New endpoints{char} go to api/v2."},
+        "scope": {"scopes": [{"type": "loop", "value": f"build{char}"}]},
+        "tag": {"tags": [f"api{char}"]},
+    }[field]
+    with pytest.raises(RequestInvalid, match=re.escape(code) if field != "tag" else None):
+        _parse(**changes)
+
+
+def test_the_body_keeps_line_breaks_and_tabs():
+    assert _parse(body="line one\n\tline two").body == "line one\n\tline two"
+
+
+def test_the_refusal_names_the_character_in_both_languages(monkeypatch):
+    for lang, word in (("en", "invisible"), ("de", "unsichtbares")):
+        monkeypatch.setenv("FABRIKANT_LANG", lang)
+        with pytest.raises(RequestInvalid, match=rf"{word}.*U\+202E RIGHT-TO-LEFT OVERRIDE"):
+            _parse(body="a‮b")

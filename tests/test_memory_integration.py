@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from helpers import not_none
 from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy import insert, select
 from test_auth import _login, local_url  # noqa: F401
@@ -536,3 +537,159 @@ def test_the_json_store_reports_memory_as_unsupported(fabrikant_url, project):
 
 def test_memory_statuses_match_the_schema():
     assert [str(s) for s in MemoryStatus] == ["active", "superseded", "expired"]
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def _all_versions() -> list:
+    with _sql().read_tx() as conn:
+        ids = sorted({r[0] for r in conn.execute(select(memories.c.memory_id))})
+    return [v for mid in ids for v in memory_store().history(mid)]
+
+
+def test_every_stored_version_hashes_to_its_content_hash(project):
+    """Invariant: what a run will pin (``content_hash``) is the hash of the content read back from the store — for any
+    tag order, on create and on update."""
+    from fabrikant.memory.model import content_hash
+
+    mid = _create(tags=["zeta", "alpha", "mid"])
+    _approve(_update(mid, tags=["b", "a", "c"], body="second"))
+    _create(project=None, tags=["y", "x"], title="Global")
+    _create(project="other", tags=[], title="Untagged")
+    versions = _all_versions()
+    assert len(versions) == 4
+    for v in versions:
+        assert content_hash(v.project, v.content) == v.content_hash, v
+    assert memory_store().current(mid).content.tags == ("a", "b", "c")  # type: ignore[union-attr]
+
+
+def test_one_active_version_per_memory_is_enforced_by_the_database(project):
+    import dataclasses
+
+    from fabrikant.memory.model import new_version_id
+    from fabrikant.memory.store import MemoryStore
+    from fabrikant.runstore import RunStoreError
+
+    mid = _create()
+    active = not_none(memory_store().current(mid))
+    twin = dataclasses.replace(active, id=new_version_id(), version=2, supersedes_id=active.id)
+    with pytest.raises(RunStoreError), _sql().write_tx() as conn:
+        MemoryStore.insert(conn, twin)
+    assert len(memory_store().history(mid)) == 1
+    with _sql().write_tx() as conn:  # superseded first: then the next version may be active
+        MemoryStore.supersede(conn, active.id)
+        MemoryStore.insert(conn, twin)
+    assert [v.status for v in memory_store().history(mid)] == [MemoryStatus.SUPERSEDED, MemoryStatus.ACTIVE]
+
+
+def test_a_global_memory_cannot_bind_the_project_scope(project):
+    with pytest.raises(RequestInvalid, match="global memory"):
+        memory_change.propose(AGENT, op="create", project=None, memory={**CONTENT, "scopes": [{"type": "project"}]})
+    req = memory_change.propose(
+        AGENT, op="create", project=project, memory={**CONTENT, "scopes": [{"type": "project"}]}
+    )
+    assert req.subject["new"]["scopes"] == [{"type": "project", "value": ""}]
+
+
+def test_a_secret_in_a_tag_is_refused(project):
+    assert len(SECRET) <= 40  # a valid tag by its shape
+    with pytest.raises(RequestInvalid, match="secret"):
+        memory_change.propose(AGENT, op="create", project=project, memory={**CONTENT, "tags": [SECRET]})
+
+
+@pytest.mark.parametrize("char", ["‮", "​", "\U000e0049", "\r"])
+def test_hidden_characters_in_the_reason_are_refused(project, char):
+    with pytest.raises(RequestInvalid, match=f"U\\+{ord(char):04X}"):
+        memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, reason=f"see{char}this")
+
+
+def test_a_failed_similarity_match_is_shown_masked_and_short(project, monkeypatch):
+    from fabrikant.memory.store import MemoryStore
+
+    req = memory_change.propose(AGENT, op="create", project=project, memory=CONTENT)
+
+    def broken(self, project, limit=0):
+        raise RuntimeError(f"db said {SECRET} " + "x" * 2000)
+
+    monkeypatch.setattr(MemoryStore, "active", broken)
+    review = service.detail(req.id)["review"]
+    assert review["similar"] == [] and SECRET not in review["similar_error"]
+    assert 0 < len(review["similar_error"]) <= memory_change.SIMILAR_ERROR_MAX_CHARS
+
+
+def test_open_requests_are_found_beyond_the_first_page(project, monkeypatch):
+    mid = _create()
+    for i in range(4):
+        memory_change.propose(AGENT, op="create", project=project, memory={**CONTENT, "title": f"other {i}"})
+    wanted = _update(mid, body="newest")  # pending requests list oldest first: this one is on the last page
+    monkeypatch.setattr(decision_store, "MAX_PAGE", 2)
+    assert [r["id"] for r in memory_api.detail_payload(mid)["open_requests"]] == [wanted.id]
+
+
+def test_hard_delete_locks_first_and_deletes_by_subquery(project):
+    """The statement order that closes the race with a concurrent update (PostgreSQL, READ COMMITTED): lock the
+    versions, then delete children and versions selected afresh in each statement — never by an id list read before."""
+    from sqlalchemy import event
+
+    mid = _create()
+    engine = _sql().engine
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.split()).upper())
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        memory_api.delete_payload(mid, Actor.human("ada", auth.ADMIN))
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    work = [s for s in statements if "MEMOR" in s]
+    assert work[0].startswith("SELECT") and "FROM MEMORIES" in work[0]
+    if engine.dialect.name == "postgresql":
+        assert "FOR UPDATE" in work[0]
+    deletes = [s for s in work if s.startswith("DELETE")]
+    assert [d.split()[2] for d in deletes] == ["MEMORY_SCOPES", "MEMORY_TAGS", "MEMORIES"]
+    assert all("IN (SELECT" in d for d in deletes[:2])
+
+
+def test_hard_delete_also_removes_a_version_an_update_committed_meanwhile(project):
+    """Race: an approved update holds the current version locked and inserts version 2 while the admin deletes. The
+    delete waits for it and removes version 2 as well — no version survives with a dangling ``supersedes_id``."""
+    import dataclasses
+    import threading
+
+    from fabrikant.memory.model import new_version_id
+    from fabrikant.memory.store import MemoryStore
+
+    mid = _create()
+    inserted, errors = threading.Event(), []
+
+    def update() -> None:
+        try:
+            with _sql().write_tx() as conn:
+                current = not_none(MemoryStore.lock_current(conn, mid))
+                MemoryStore.supersede(conn, current.id)
+                MemoryStore.insert(conn, dataclasses.replace(current, id=new_version_id(), version=2))
+                inserted.set()
+                threading.Event().wait(0.5)  # the delete starts while this transaction is open
+        except Exception as e:  # noqa: BLE001 — reported below
+            errors.append(e)
+            inserted.set()
+
+    def remove() -> None:
+        inserted.wait(10)
+        try:
+            memory_api.delete_payload(mid, Actor.human("ada", auth.ADMIN))
+        except Exception as e:  # noqa: BLE001 — reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=update), threading.Thread(target=remove)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(30)
+    assert errors == []
+    with _sql().read_tx() as conn:
+        assert conn.execute(select(memories).where(memories.c.memory_id == mid)).all() == []
+        assert conn.execute(select(memory_scopes)).all() == [] and conn.execute(select(memory_tags)).all() == []

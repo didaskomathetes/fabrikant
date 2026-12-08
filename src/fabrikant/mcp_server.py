@@ -46,6 +46,7 @@ from .decisions.model import Actor, DecisionError
 from .engine import start_priority_run
 from .i18n import t
 from .memory import api as memory_api
+from .memory.model import MemoryKind
 from .runs import (
     get_run,
     get_run_log,
@@ -278,9 +279,7 @@ class MemoryProposal(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Annotated[
-        Literal["decision", "goal", "convention", "fact", "gotcha"] | None, Field(description="What it is")
-    ] = None
+    kind: Annotated[MemoryKind | None, Field(description="What it is")] = None
     title: Annotated[str | None, Field(description="One line, at most 200 characters")] = None
     body: Annotated[str | None, Field(description="The text runs will be given, at most 4000 characters")] = None
     scopes: Annotated[

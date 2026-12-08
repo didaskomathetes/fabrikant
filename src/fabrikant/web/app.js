@@ -408,6 +408,11 @@ function specChangeBadge(p) {
   return inboxBadge(p, n, "propbadge", t("specChange.badgeTitle", { n }), "✎", SPEC_CHANGE);
 }
 
+// One labelled row of a review or a detail page: the label is text (escaped), the value already-built HTML.
+function apprRow(k, vHtml) {
+  return `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+}
+
 // Line diff (unified) in red/green; `@@` headers dimmed.
 function diffHtml(lines) {
   return `<pre class="propdiff">` + lines.map((ln) => {
@@ -701,23 +706,22 @@ function runDecisionHtml(rec) {
 // A decision request: what is decided (rendered by the server from the subject), its decision once taken, and —
 // while pending — approve/reject with a note (required to reject).
 function requestDecisionHtml(d) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const pending = d.status === "pending";
   const meta = [
-    row(t("inbox.col.by"), esc(d.requested_by)),
-    row(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
+    apprRow(t("inbox.col.by"), esc(d.requested_by)),
+    apprRow(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
   ];
   if (d.run_id) {
-    meta.push(row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
+    meta.push(apprRow(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
   }
   const decision = pending ? "" : `<div class="runapproval drdecision"><div class="appr-title">${esc(t("inbox.decision"))}</div>
       ${[
-        row(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
-        d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
-        d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
-        d.kind === HUMAN_INPUT && d.status === "applied" ? row(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
-        d.note ? row(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
-        d.result ? row(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
+        apprRow(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
+        d.decided_by ? apprRow(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
+        d.decided_at ? apprRow(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
+        d.kind === HUMAN_INPUT && d.status === "applied" ? apprRow(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
+        d.note ? apprRow(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
+        d.result ? apprRow(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
       ].join("")}</div>`;
   const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
     : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
@@ -752,26 +756,25 @@ function requestDecisionHtml(d) {
 // tier gate), the step's permissions and the run's issue/PR. `why` and a dynamic gate's `what` can be agent-made:
 // every value is escaped, links only as http(s).
 function stepRunReviewHtml(rv, d) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
   const values = rv.values ? Object.entries(rv.values).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
   const step = `${esc(rv.step || "")}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
   return `<div class="runapproval srgate">
       <div class="appr-title">${esc(t("inbox.gateTitle", { loop: rv.loop || "", step: rv.step || "" }))}</div>
-      ${row(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
-      ${row(t("inbox.col.step"), step)}
-      ${row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
-      ${when ? row(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
-      ${values ? row(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
-      ${rv.condition && !values ? row(t("approval.condition"), esc(rv.condition)) : ""}
-      ${rv.why ? row(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
-      ${rv.what ? row(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
-      ${(rv.permissions || []).map((p) => row(t("approval.permissions"), esc(p))).join("")}
-      ${rv.tier != null ? row(t("approval.tier"), esc(rv.tier)) : ""}
-      ${rv.trigger ? row(t("inbox.trigger"), esc(rv.trigger)) : ""}
-      ${rv.issue ? row(t("approval.issue"), link(rv.issue)) : ""}
-      ${rv.pr ? row(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
+      ${apprRow(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
+      ${apprRow(t("inbox.col.step"), step)}
+      ${apprRow(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
+      ${when ? apprRow(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
+      ${values ? apprRow(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
+      ${rv.condition && !values ? apprRow(t("approval.condition"), esc(rv.condition)) : ""}
+      ${rv.why ? apprRow(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? apprRow(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.permissions || []).map((p) => apprRow(t("approval.permissions"), esc(p))).join("")}
+      ${rv.tier != null ? apprRow(t("approval.tier"), esc(rv.tier)) : ""}
+      ${rv.trigger ? apprRow(t("inbox.trigger"), esc(rv.trigger)) : ""}
+      ${rv.issue ? apprRow(t("approval.issue"), link(rv.issue)) : ""}
+      ${rv.pr ? apprRow(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
     </div>`;
 }
 
@@ -781,18 +784,17 @@ const requestStatusLabel = (r) => tOr(`inbox.status.${r.kind}.${r.status}`, t(`i
 // human_input review (ADR 0078 stage 2): the question, why it is asked, the options, the item and links. The
 // subject is partly agent-made (the escalation's reason): every value is escaped, links only as http(s).
 function humanInputReviewHtml(rv) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const item = rv.item || {};
   const itemText = `${item.type === "pr" ? "PR" : t("inbox.issue")} #${item.number ?? ""}${item.title ? ` — ${item.title}` : ""}`;
   return `<div class="runapproval hiquestion">
       <div class="appr-title hiq">${esc(rv.question || "")}</div>
-      ${row(t("approval.kind"), badge(rv.kind || "", "hikind"))}
-      ${row(t("inbox.item"), link(item.url || "", itemText))}
-      ${rv.repo ? row(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
-      ${rv.why ? row(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
-      ${rv.what ? row(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
-      ${(rv.links || []).length ? row(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
+      ${apprRow(t("approval.kind"), badge(rv.kind || "", "hikind"))}
+      ${apprRow(t("inbox.item"), link(item.url || "", itemText))}
+      ${rv.repo ? apprRow(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
+      ${rv.why ? apprRow(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? apprRow(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.links || []).length ? apprRow(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
     </div>`;
 }
 
@@ -818,18 +820,17 @@ function humanInputActionsHtml(d) {
 // the file and the complete new spec beside it; secret values the change keeps or removes are masked by the server.
 // A target-repository spec links its pull request, where the decision happens.
 function specChangeReviewHtml(rv) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const spec = rv.spec || {};
   const pr = rv.pull_request || {};
   const prLink = /^https?:\/\//.test(pr.url || "")
     ? `<a class="scpr" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">#${esc(pr.number ?? "")}</a>` : esc(t("specChange.prPending"));
   return `<div class="runapproval scmeta">
-      ${row(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
-      ${spec.repo ? row(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
-      ${rv.decided_on_host ? row(t("specChange.pullRequest"), prLink) : ""}
-      ${row(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
-      ${rv.reason ? row(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
-      ${row(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
+      ${apprRow(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
+      ${spec.repo ? apprRow(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
+      ${rv.decided_on_host ? apprRow(t("specChange.pullRequest"), prLink) : ""}
+      ${apprRow(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
+      ${rv.reason ? apprRow(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
+      ${apprRow(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
     </div>
     <div class="scgrid">
       <div class="scdiff"><div class="appr-k">${esc(t("specChange.diff"))}</div>${diffHtml(rv.diff || [])}</div>
@@ -841,7 +842,6 @@ function specChangeReviewHtml(rv) {
 // beside it and the changed fields), the body diff, the requester's reason and similar active entries of the project —
 // a near-duplicate should become an update. Everything is agent-written text: escaped.
 function memoryChangeReviewHtml(rv) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const shown = rv.new || rv.base || {};
   const link = rv.op === "create" ? `<code>${esc(rv.memory_id || "")}</code>`
     : `<a class="mcmemory" href="${esc(memoryHash({ id: rv.memory_id }))}">${esc(rv.memory_id || "")}</a>`;
@@ -853,11 +853,11 @@ function memoryChangeReviewHtml(rv) {
   const base = rv.op === "update" && rv.base
     ? `<div class="mcbase"><div class="appr-k">${esc(t("memoryChange.current", { n: rv.base.version }))}</div>${memoryContentHtml(rv.base)}</div>` : "";
   return `<div class="runapproval mcmeta">
-      ${row(t("memoryChange.op"), badge(t(`memoryChange.op.${rv.op}`), `mcop ${esc(rv.op)}`))}
-      ${row(t("memoryChange.memory"), link)}
-      ${rv.changes?.length ? row(t("memoryChange.changes"), esc(rv.changes.join(", "))) : ""}
-      ${rv.reason ? row(t("memoryChange.reason"), `<span class="mcreason">${esc(rv.reason)}</span>`) : ""}
-      ${rv.source_run_id ? row(t("memoryChange.sourceRun"), `<code>${esc(rv.source_run_id)}</code>`) : ""}
+      ${apprRow(t("memoryChange.op"), badge(t(`memoryChange.op.${rv.op}`), `mcop ${esc(rv.op)}`))}
+      ${apprRow(t("memoryChange.memory"), link)}
+      ${rv.changes?.length ? apprRow(t("memoryChange.changes"), esc(rv.changes.join(", "))) : ""}
+      ${rv.reason ? apprRow(t("memoryChange.reason"), `<span class="mcreason">${esc(rv.reason)}</span>`) : ""}
+      ${rv.source_run_id ? apprRow(t("memoryChange.sourceRun"), `<code>${esc(rv.source_run_id)}</code>`) : ""}
     </div>
     <div class="mcgrid">
       <div class="mcnew"><div class="appr-k">${esc(t(rv.op === "expire" ? "memoryChange.expiring" : "memoryChange.proposed"))}</div>${memoryContentHtml(shown)}</div>
@@ -1246,15 +1246,14 @@ function memoryListPageHtml(r) {
 
 // One version's content: kind, title, body, scope bindings, tags and valid_until — all of it data, escaped.
 function memoryContentHtml(v) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const scopes = (v.scopes || []).map((s) => `<code>${esc(s.value ? `${s.type}: ${s.value}` : s.type)}</code>`).join(" ");
   const tags = (v.tags || []).map((tag) => badge(tag, "memtag")).join(" ");
   return `<div class="memcontent">
       <div class="memhead">${badge(memoryKindLabel(v.kind), `memkind ${esc(v.kind)}`)} <span class="memtitle">${esc(v.title)}</span></div>
       <pre class="membody">${esc(v.body)}</pre>
-      ${row(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(t("memory.wholeProject"))}</span>`)}
-      ${tags ? row(t("memory.tags"), tags) : ""}
-      ${v.valid_until ? row(t("memory.validUntil"), esc(v.valid_until)) : ""}
+      ${apprRow(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(t("memory.wholeProject"))}</span>`)}
+      ${tags ? apprRow(t("memory.tags"), tags) : ""}
+      ${v.valid_until ? apprRow(t("memory.validUntil"), esc(v.valid_until)) : ""}
     </div>`;
 }
 
@@ -1264,16 +1263,15 @@ function memoryDetailPageHtml() {
   const d = memoryView.detail;
   if (!d) return `<div class="inboxdetail">${back}<div class="histempty">${esc(t("inbox.loading"))}</div></div>`;
   const m = d.memory;
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const reqLink = (id) => (id ? `<a href="${esc(inboxHash({ id }))}">${esc(id)}</a>` : "—");
   const history = d.history.map((v) => `<details class="memversion" data-version="${esc(v.version)}"${v.version === m.version ? " open" : ""}>
       <summary>v${esc(v.version)} ${badge(t(`memory.status.${v.status}`), `mem${v.status}`)} · ${esc(fmtDateTime(v.created_at))} · ${esc(t("memory.approvedByShort", { by: v.approved_by }))}</summary>
       ${memoryContentHtml(v)}
-      ${row(t("memory.createdBy"), esc(v.created_by))}
-      ${row(t("memory.request"), reqLink(v.request_id))}
-      ${v.source_run_id ? row(t("memory.sourceRun"), `<code>${esc(v.source_run_id)}</code>`) : ""}
-      ${v.expired_at ? row(t("memory.expiredAt"), `${esc(fmtDateTime(v.expired_at))} · ${esc(v.expired_by || "")} · ${reqLink(v.expire_request_id)}`) : ""}
-      ${row(t("memory.contentHash"), `<code>${esc(v.content_hash.slice(0, 16))}</code>`)}
+      ${apprRow(t("memory.createdBy"), esc(v.created_by))}
+      ${apprRow(t("memory.request"), reqLink(v.request_id))}
+      ${v.source_run_id ? apprRow(t("memory.sourceRun"), `<code>${esc(v.source_run_id)}</code>`) : ""}
+      ${v.expired_at ? apprRow(t("memory.expiredAt"), `${esc(fmtDateTime(v.expired_at))} · ${esc(v.expired_by || "")} · ${reqLink(v.expire_request_id)}`) : ""}
+      ${apprRow(t("memory.contentHash"), `<code>${esc(v.content_hash.slice(0, 16))}</code>`)}
     </details>`).join("");
   const open = d.open_requests.length
     ? `<div class="runapproval memopen"><div class="appr-title">${esc(t("memory.openRequests"))}</div>
@@ -3117,19 +3115,18 @@ function formatSpecVal(v) {
 // Approval context in the run modal — same order as engine.approval_lines.
 function formatApproval(ctx, decision) {
   if (!ctx) return "";
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${k}</span><span class="appr-v">${vHtml}</span></div>`;
   const rows = [];
   for (const key of ["kind", "condition", "why", "what"]) {
-    if (ctx[key]) rows.push(row(t(`approval.${key}`), esc(ctx[key])));
+    if (ctx[key]) rows.push(apprRow(t(`approval.${key}`), esc(ctx[key])));
   }
-  for (const p of ctx.permissions || []) rows.push(row(t("approval.permissions"), esc(p)));
+  for (const p of ctx.permissions || []) rows.push(apprRow(t("approval.permissions"), esc(p)));
   const link = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener">${esc(text)}</a>`;
-  if (ctx.issue) rows.push(row(t("approval.issue"), link(ctx.issue, ctx.issue)));
-  if (ctx.pr) rows.push(row(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
-  if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
+  if (ctx.issue) rows.push(apprRow(t("approval.issue"), link(ctx.issue, ctx.issue)));
+  if (ctx.pr) rows.push(apprRow(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
+  if (ctx.tier != null) rows.push(apprRow(t("approval.tier"), esc(ctx.tier)));
   if (ctx.decision_request) {
-    rows.push(row(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
-    if (decision?.summary) rows.push(row(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
+    rows.push(apprRow(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
+    if (decision?.summary) rows.push(apprRow(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
   }
   if (!rows.length) return "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;

@@ -25,8 +25,6 @@ log = logging.getLogger("fabrikant.memory")
 STATUS_ALL = "all"
 #: Statuses a list can ask for: the current version of a memory is never ``superseded``.
 LIST_STATUSES = (str(MemoryStatus.ACTIVE), str(MemoryStatus.EXPIRED), STATUS_ALL)
-#: Open ``memory_change`` requests a detail page looks through for the memory (newest first).
-OPEN_REQUESTS_SCAN = decision_store.MAX_PAGE
 
 
 def parse_query(params: Mapping[str, str]) -> MemoryQuery:
@@ -65,17 +63,28 @@ def list_payload(params: Mapping[str, str]) -> dict[str, Any]:
 
 
 def _open_requests(memory_id: str, project: str | None) -> list[dict[str, Any]]:
-    """Pending ``memory_change`` requests about ``memory_id`` (an update or expiry waiting for a human)."""
+    """Pending ``memory_change`` requests about ``memory_id`` (an update or expiry waiting for a human): every page of
+    the project's pending ``memory_change`` requests (the request store has no subject index)."""
     from ..decisions import service
 
-    query = decision_store.Query(
-        statuses=[DecisionStatus.PENDING], kind="memory_change", project=project, limit=OPEN_REQUESTS_SCAN
-    )
-    return [
-        {"id": r.id, "op": r.subject.get("op"), "summary": service.summary(r), "requested_by": r.requested_by}
-        for r in decision_store.decision_store().list(query).items
-        if r.subject.get("memory_id") == memory_id
-    ]
+    found: list[dict[str, Any]] = []
+    cursor = None
+    while True:
+        query = decision_store.Query(
+            statuses=[DecisionStatus.PENDING],
+            kind="memory_change",
+            project=project,
+            limit=decision_store.MAX_PAGE,
+            cursor=cursor,
+        )
+        page = decision_store.decision_store().list(query)
+        found += [
+            {"id": r.id, "op": r.subject.get("op"), "summary": service.summary(r), "requested_by": r.requested_by}
+            for r in page.items
+            if r.subject.get("memory_id") == memory_id
+        ]
+        if not (cursor := page.next_cursor):
+            return found
 
 
 def detail_payload(memory_id: str) -> dict[str, Any]:

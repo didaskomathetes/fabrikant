@@ -12,14 +12,16 @@ All notable changes to fabrikant are documented here. The format follows
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
   "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
   `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
-  scope bindings and tags are data, validated against the default scope types. `run_memory_refs` exists for the
+  scope bindings and tags are data, validated against the default scope types; tags are stored sorted, text is
+  NFC-normalised, and one active version per memory is enforced by a partial unique index. `run_memory_refs` exists for the
   injection of stage 3. Runs are not given memories yet.
   - A memory is written only through a `memory_change` decision request: `create`, `update` (a new version; made on
     the `base_version`/`base_hash` the creator read, refused when stale, `stale` when the memory moved before the
-    response) and `expire`. Validated (kind, title ≤ 200, body ≤ 4 000 characters, scopes, tags, `valid_until`),
-    secret-shaped values refused; an internal effect written in the response's transaction. The inbox review shows the
-    entry, the diff against the current version and similar active memories of the project (a word match; full-text
-    ranking follows in stage 2). Only a human operator decides; a rejection needs a note.
+    response) and `expire`. Validated (kind, title ≤ 200, body ≤ 4 000 characters, scopes, tags, `valid_until`; a
+    global memory cannot bind `project`), secret-shaped values and invisible or control characters (bidi overrides,
+    zero-width and tag characters, `\r`) refused; an internal effect written in the response's transaction. The
+    inbox review shows the entry, the diff against the current version and similar active memories of the project (a
+    word match; full-text ranking follows in stage 2). Only a human operator decides; a rejection needs a note.
   - Agents propose with the MCP tool `propose_memory` and read with `list_memories`/`get_memory`; the chat copilot has
     the same tools (`propose_memory` for a logged-in `operator` and up, as `chat:<user>`).
   - The **Memory** view in the web UI (list by project, status and kind; a memory's page with every version), `GET
