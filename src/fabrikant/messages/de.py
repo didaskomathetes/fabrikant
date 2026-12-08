@@ -1143,7 +1143,7 @@ MESSAGES: dict[str, str] = {
     "memory.bad_status": "unbekannter Memory-Status '{status}' (bekannt: {known})",
     "memory.bad_limit": "limit muss eine Zahl sein, war '{limit}'",
     "memory_change.reason_invalid": "reason muss ein Text mit höchstens {limit} Zeichen sein",
-    "memory_change.source_run_invalid": "source_run_id muss eine Run-ID sein",
+    "memory_change.source_run_invalid": "source_run_id muss die ID eines vorhandenen Runs im Projekt des Eintrags sein",
     "memory_change.unknown_project": "unbekanntes Projekt: {project}",
     "memory_change.memory_id_required": "update und expire brauchen memory_id (mem_…)",
     "memory_change.not_found": "Memory nicht gefunden: {id}",

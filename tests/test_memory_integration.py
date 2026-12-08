@@ -27,7 +27,7 @@ from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 from fabrikant import auth, cli, config, mcp_server
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.copilot import tools
-from fabrikant.decisions import memory_change, service
+from fabrikant.decisions import memory_change, service, staleness
 from fabrikant.decisions import store as decision_store
 from fabrikant.decisions.model import (
     Actor,
@@ -338,10 +338,33 @@ def test_project_rules(project):
 
 
 def test_a_request_made_for_a_run_records_the_run(project):
+    from helpers import put_run
+
+    put_run(project, {"id": "20261208-build", "loop": "t", "status": "pass", "started": "2026-12-08T00:00:00"})
     req = memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, run_id="20261208-build")
     assert req.subject["source_run_id"] == "20261208-build"
     _approve(req)
     assert _current(req.subject["memory_id"])["source_run_id"] == "20261208-build"
+
+
+@pytest.mark.parametrize("run_id", ["no-such-run", "20261208-elsewhere", "bad\nid"])
+def test_a_proposal_cannot_claim_a_run_that_is_not_this_projects(project, run_id):
+    from helpers import put_run
+
+    put_run("other", {"id": "20261208-elsewhere", "loop": "t", "status": "pass", "started": "2026-12-08T00:00:00"})
+    with pytest.raises(RequestInvalid, match="existing run"):
+        memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, run_id=run_id)
+
+
+def test_a_stale_memory_change_leaves_the_inbox_without_being_opened(project):
+    """The server's stale reconcile (#378) covers memory_change: an update made on a superseded version is stored
+    stale before anyone opens it."""
+    mid = _create()
+    first, second = _update(mid, body="first"), _update(mid, body="second")
+    _approve(first)
+    assert staleness.reconcile_pending() == [second.id]
+    stored = service.get(second.id)
+    assert stored.status is S.STALE and "version 2" in (stored.result or "")
 
 
 # ---------------------------------------------------------------- HTTP

@@ -77,10 +77,16 @@ def _reason(subject: Mapping[str, Any]) -> str:
     return clean_text(reason, "reason", allowed=BODY_ALLOWED_CONTROLS).strip()
 
 
-def _source_run(subject: Mapping[str, Any], run_id: str | None) -> str | None:
-    """The run the proposal came from: the request's run, else the creator's ``source_run_id`` (display only)."""
+def _source_run(subject: Mapping[str, Any], run_id: str | None, project: str | None) -> str | None:
+    """The run the proposal came from: the request's run, else the creator's ``source_run_id``. The review shows it
+    as the source, so it must be a run that exists — of this project, unless the memory is global."""
     value = run_id or subject.get("source_run_id") or None
-    if value is not None and (not isinstance(value, str) or len(value) > RUN_ID_MAX_CHARS or "\n" in value):
+    if value is None:
+        return None
+    from ..runs import get_run
+
+    run = get_run(value, project) if isinstance(value, str) and len(value) <= RUN_ID_MAX_CHARS else None
+    if run is None or (project is not None and run.get("project") != project):
         raise RequestInvalid(t("memory_change.source_run_invalid"))
     return value
 
@@ -139,7 +145,7 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: st
     if op not in OPS:
         raise RequestInvalid(t("memory_change.bad_op", op=op, known=", ".join(OPS)))
     _known_project(project)
-    reason, source_run_id = _reason(subject), _source_run(subject, run_id)
+    reason, source_run_id = _reason(subject), _source_run(subject, run_id, project)
     today = config.utcnow().date()
     base: MemoryVersion | None = None
     if op == OP_CREATE:
@@ -232,6 +238,7 @@ class MemoryChange(Kind):
     name = KIND
     blocks = False
     effect = EffectClass.INTERNAL
+    reconcile_stale = True  # a memory that moved on or was deleted: no pending request stays in the inbox (#378)
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         return build_subject(subject, project=project, run_id=run_id)
