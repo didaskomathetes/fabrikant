@@ -122,6 +122,13 @@ applies; both limits must have room.
   trigger runs of the same loop yield to it.
 - `/api/schedule` lists every loop with its own limit under `queue.loops` (`limit`, `running`, `waiting`); the
   schedule view shows them next to the project slots.
+- An approved run whose resume waits for a loop or project slot is decided: it keeps the status `needs_approval`
+  (with `approval_queued: <time>`) but is shown as **"approved, waiting for a slot"** with the limit and its place in
+  line (e.g. `trace-run 1/1, #2 of 2 in line`), who approved it and when (issue #397). It is not counted as awaiting
+  approval anywhere: not in the project card's ⏸ badge (it gets its own ⏳ badge), the approvals inbox, the run list
+  filter `needs_approval` (filter `approval_queued` instead), `/api/schedule` `queue.approval` (it is listed under
+  `queue.queued_resumes`) or MCP `queue_status`/`list_approvals`. The place in line orders the scope's waiting runs
+  by the time they started waiting; the slot goes to whichever waiter wakes first, so it is an estimate.
 - Like the project slots, the loop limit holds only within one fabrikant process (see above).
 
 ## One-off: label migration (`ready to develop` → `ready for development`)

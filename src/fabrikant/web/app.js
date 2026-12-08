@@ -373,7 +373,7 @@ function renderProjects() {
     }
     return `<div class="project ${p.name === state.selected ? "active" : ""}"
         data-act="select-project" data-name="${esc(p.name)}">
-      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
+      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${queuedResumeBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
@@ -390,7 +390,7 @@ function loopSummary(p) {
   const head = `<div class="ploopcount">${esc(t("loops.count", { n: loops.length, s: loops.length === 1 ? "" : "s" }))}</div>`;
   if (p.name !== state.selected || !loops.length) return head;
   return head + `<div class="ploops">` + loops.map((l) => {
-    const st = l.last ? l.last.status : "–";
+    const st = l.last ? runStatusKey(l.last) : "–";
     return `<div class="ploop"><span class="ploopname">${esc(l.name)}${stateBadge({ state: l.effective_state, until: l.effective_until })}</span>
       <span class="ploopstatus ${esc(st)}">${esc(statusLabel(st))}</span></div>`;
   }).join("") + `</div>`;
@@ -405,9 +405,44 @@ function inboxBadge(p, n, cls, title, icon, kind) {
       title="${esc(title)}">${icon} ${n}</a>`;
 }
 
+// Only runs that await a human (the server lists them with runs.awaits_human): approved runs waiting for a slot
+// are not counted here, they get their own badge (issue #397).
 function approvalBadge(p) {
   const n = (p.pending_approvals || []).length;
   return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
+}
+
+// Approved runs waiting for a project or loop slot: nothing to decide, so no link to the inbox; the title says
+// what each one waits for and its place in line.
+function queuedResumeBadge(p) {
+  const qs = p.queued_resumes || [];
+  if (!qs.length) return "";
+  const lines = qs.map((q) => `${q.loop}: ${queuedResumeWaitText(q)}`);
+  const title = [t("approvals.queuedBadgeTitle", { n: qs.length }), ...lines].join("\n");
+  return `<span class="apprbadge queuedbadge" title="${esc(title)}">⏳ ${qs.length}</span>`;
+}
+
+// What an approved, queued run waits for (runs.QueuedResume): "trace-run 1/1, #2 of 2 in line".
+function queuedResumeWaitText(q) {
+  const args = { loop: q.loop, project: q.project, running: q.running, limit: q.limit, pos: q.position, n: q.waiting };
+  if (q.waits_for === "loop") return t("queue.waitsLoop", args);
+  return t(q.waits_for === "project" ? "queue.waitsProject" : "queue.waitsRun", args);
+}
+
+// Who approved it and when ("approved by anna · 08.12. 14:02").
+function queuedResumeApprovedText(q, approver) {
+  const by = q?.approved_by || approver || "";
+  const at = fmtDateTime(q?.approved_at || "");
+  return by ? t("queue.approvedBy", { by, at }) : t("queue.approvedAt", { at });
+}
+
+// Run view / inbox detail: an approved run waiting for a slot (rec.queued_resume from /api/run/<id>).
+function queuedResumeHtml(rec) {
+  const q = rec.queued_resume;
+  const approver = rec.approved_by || rec.decision?.decided_by;
+  return `<div class="runapproval queuedresume"><div class="appr-title">${esc(t("run.approvalQueued"))}</div>
+    ${apprRow(t("queue.approved"), esc(queuedResumeApprovedText(q || { approved_at: rec.approval_queued }, approver)))}
+    ${q ? apprRow(t("queue.waitsFor"), esc(queuedResumeWaitText(q))) : ""}</div>`;
 }
 
 function specChangeBadge(p) {
@@ -451,6 +486,13 @@ const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"]
 const INBOX_PAST_COLUMNS = ["kind", "project", "what", "status", "decidedBy", "decidedAt", "note"];
 const INBOX_PAGE = 50;
 const RUN_PENDING = "needs_approval";
+// Mirror of runs.awaits_human / runs.display_status (issue #397): an approved run whose resume waits for a project or
+// loop slot keeps the status needs_approval with `approval_queued` set. It is decided: never show or count it as
+// awaiting approval.
+const APPROVAL_QUEUED = "approval_queued";
+const awaitsHuman = (r) => !!r && r.status === RUN_PENDING && !r.approval_queued;
+const isQueuedResume = (r) => !!r && r.status === RUN_PENDING && !!r.approval_queued;
+const runStatusKey = (r) => (isQueuedResume(r) ? APPROVAL_QUEUED : r.status);
 const MS_MIN = 60e3;
 const MS_HOUR = 60 * MS_MIN;
 const AGE_HOURS_MAX = 48; // up to 48 h the age reads in hours, then in days
@@ -680,7 +722,7 @@ function renderInboxRows() {
 
 function inboxRowHtml(i) {
   const source = i.run_id ? `${i.loop ? `${i.loop} · ` : ""}${i.run_id}` : i.id;
-  const flags = (i.stale ? badge(t("inbox.stale"), "stale") : "") + (i.queued ? badge(t("inbox.queued"), "queued") : "");
+  const flags = i.stale ? badge(t("inbox.stale"), "stale") : "";
   const href = inboxHash({ id: i.id, project: i.project || "" });
   return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}">
     <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
@@ -735,7 +777,7 @@ async function loadInboxDetail(r) {
 
 // Run gate: the run's approval context, its issue/PR, approve/reject and a way into the full run log.
 function runDecisionHtml(rec) {
-  const pending = rec.status === RUN_PENDING;
+  const pending = awaitsHuman(rec);
   const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
   const waitsOn = rec.approval?.decision_request;
   // A run gate without a request (JSON run store): the same note box as a request — a rejection needs it.
@@ -749,9 +791,9 @@ function runDecisionHtml(rec) {
   const waits = pending && waitsOn
     ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
-    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
+    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(runStatusKey(rec)), runStatusKey(rec))} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
     ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
-    ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
+    ${isQueuedResume(rec) ? queuedResumeHtml(rec) : ""}
     ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval, rec.decision) : ""}${waits}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${noteBox}
     <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("inbox.openRun"))}</button></div>`;
@@ -1516,7 +1558,7 @@ function renderDetail(name) {
         <div class="ldesc">${esc(l.description)}</div>
         <div class="row">
           ${l.steps.map((s) => `<span class="stepchip">${esc(s)}</span>`).join("")}
-          ${l.last ? badge(statusLabel(l.last.status) + " · " + fmtDateTime(l.last.finished), l.last.status) + kindBadge(l.last) + verdictBadge(l.last) : badge(t("detail.neverRun"))}
+          ${l.last ? badge(statusLabel(runStatusKey(l.last)) + " · " + fmtDateTime(l.last.finished), runStatusKey(l.last)) + kindBadge(l.last) + verdictBadge(l.last) : badge(t("detail.neverRun"))}
           ${stateButtons(p.name, l.name, l.state)}
           ${l.effective_state === "disabled"
             ? `<span class="runlock" title="${esc(runLockReason(p))}" data-stop><button class="run" disabled>${esc(t("detail.run"))}</button></span>`
@@ -1536,7 +1578,7 @@ function renderDetail(name) {
 }
 
 // ---- History: searchable, paginated run list (issue #163) ----
-const HISTORY_STATUSES = ["running", "queued", "needs_approval", "pass", "fail", "error", "rejected"];
+const HISTORY_STATUSES = ["running", "queued", "needs_approval", "approval_queued", "pass", "fail", "error", "rejected"];
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_PAGE_SIZE = 200; // = runsearch.MAX_PAGE_SIZE (server truncates above this)
 const HISTORY_EMPTY_FILTER = { q: "", from: "", to: "", status: "", failure_kind: "", loop: "" };
@@ -1629,12 +1671,12 @@ function renderHistoryList() {
   const html = histRuns.length ? histRuns.map((r) => `
     <div class="histrow" data-run="${esc(r.id)}" data-project="${esc(r.project)}">
       <span class="histmain" data-act="open">
-        <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(r.status), r.status)}${kindBadge(r)}${verdictBadge(r)}
+        <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(runStatusKey(r)), runStatusKey(r))}${kindBadge(r)}${verdictBadge(r)}
         <span class="histmeta">${esc(r.loop)} · ${esc(r.trigger)} · ${esc(fmtDateTime(r.started))}</span>
         ${fmtCost(r.cost) ? `<span class="histcost">${esc(fmtCost(r.cost))}</span>` : ""}
         ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
       </span>
-      ${r.status === "needs_approval" ? `<span class="histactions">
+      ${awaitsHuman(r) ? `<span class="histactions">
         <a class="histdecide" href="${esc(decideHash(r))}" data-act="decide">${esc(t("run.decideInInbox"))} →</a>
       </span>` : ""}
     </div>`).join("") : `<div class="histempty">${esc(t("history.empty"))}</div>`;
@@ -3253,8 +3295,8 @@ function formatRun(rec) {
   out += formatRunMeta(rec.meta);
   out += formatRunCost(rec.cost);
   if (rec.status === "queued") out += `<div class="runapproval"><div class="appr-title">${esc(t("run.queued"))}</div></div>`;
-  if (rec.status === "needs_approval") {
-    if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
+  if (isQueuedResume(rec)) out += queuedResumeHtml(rec);
+  else if (rec.status === RUN_PENDING) {
     out += formatApproval(rec.approval, rec.decision);
     // The decision lives in the approvals inbox: link the run's entry there — the decision request it waits on,
     // else its run gate.
@@ -3280,6 +3322,7 @@ function formatRun(rec) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  setRunStatus(rec.status);
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
@@ -3666,11 +3709,13 @@ async function loadTrace(box) {
 
 // Status badge in the run panel: raw status in data-status (the polling logic
 // compares against it), display text translated.
+// dataset.status keeps the stored status (log polling); label and colour show an approved run waiting for a slot as such.
 function setRunStatus(status) {
   const el = $("#runstatus");
+  const view = runPanelRec && runPanelRec.status === status ? runStatusKey(runPanelRec) : status;
   el.dataset.status = status || "";
-  el.textContent = statusLabel(status);
-  el.className = "badge " + (status || "");
+  el.textContent = statusLabel(view);
+  el.className = "badge " + (view || "");
 }
 
 function openRunPanel(title, status) {
@@ -3685,7 +3730,7 @@ function openRunPanel(title, status) {
 function renderRunActions(status) {
   const rec = runPanelRec;
   const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
-  $("#runactions").innerHTML = status !== "needs_approval" || !rec ? ""
+  $("#runactions").innerHTML = status !== RUN_PENDING || !awaitsHuman(rec) ? ""
     : decided && canDecideApprovals()
       ? `<button class="run" data-act="run-resume" data-decision="${esc(rec.id)}" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
       : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
@@ -4035,6 +4080,7 @@ function renderQueue() {
   const running = q.running || [];
   const queued = q.queued || [];
   const approval = q.approval || [];
+  const resumes = q.queued_resumes || [];
   const chips = (q.projects || []).map((p) =>
     `<span class="sched-chip" title="${esc(t("sched.slotsTitle", { name: p.name, used: p.slots_used, limit: p.slots_limit }))}">${esc(p.name)} ${p.slots_used}/${p.slots_limit}</span>`
   ).concat((q.loops || []).map((l) =>
@@ -4042,7 +4088,7 @@ function renderQueue() {
   )).join(" ");
   const head = `<div class="sched-sec" title="${esc(t("sched.queueTitle"))}">${esc(t("sched.queueSection"))}</div>
     <div class="sched-queue-summary">${esc(t("sched.queueSummary", { workers: pool.workers, q: pool.queue, r: running.length }))} ${chips}</div>`;
-  if (!running.length && !queued.length && !approval.length) {
+  if (!running.length && !queued.length && !approval.length && !resumes.length) {
     return head + `<div class="sched-empty">${esc(t("sched.queueEmpty"))}</div>`;
   }
   const estLabel = (e) => (e === "now" ? t("sched.estNow") : e === "worker" ? t("sched.estWorker") : t("sched.estSlot"));
@@ -4060,13 +4106,19 @@ function renderQueue() {
       <span class="q-wait q-waiting">⏳ ${esc(t("sched.queuedSince", { t: fmtDateTime(e.queued_at) }))} · ${esc(estLabel(e.est))}</span>
     </div>
   </div>`).join("");
+  const resumeRows = resumes.map((e) => `<div class="schedrow q-resume">
+    <div class="schedrow-main">
+      <span class="schedname">${esc(e.project)}/${esc(e.loop)}</span>
+      <span class="q-wait q-waiting" title="${esc(queuedResumeApprovedText(e))}">⏳ ${esc(t("run.status.approval_queued"))} · ${esc(queuedResumeWaitText(e))}</span>
+    </div>
+  </div>`).join("");
   const approvalRows = approval.map((a) => `<div class="schedrow q-approval">
     <div class="schedrow-main">
       <span class="schedname">${esc(a.project)}/${esc(a.loop)}</span>
       <span class="q-wait q-approval-wait">🔒 ${esc(t("sched.approvalWait"))}</span>
     </div>
   </div>`).join("");
-  return head + runningRows + queuedRows + approvalRows;
+  return head + runningRows + queuedRows + resumeRows + approvalRows;
 }
 
 function setSchedule(open) {

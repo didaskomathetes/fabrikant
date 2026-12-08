@@ -31,6 +31,12 @@ class RunStatus(StrEnum):
     REJECTED = "rejected"
 
 
+#: Display state (not a stored status) of an approved run that waits for a free slot: status ``needs_approval`` with
+#: ``approval_queued`` set (ADR 0015). Run lists show it and the run search filters on it, apart from the runs that
+#: await a human (issue #397).
+APPROVAL_QUEUED_VIEW = "approval_queued"
+
+
 class StepStatus(StrEnum):
     """Status of a step."""
 

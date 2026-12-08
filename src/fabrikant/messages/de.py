@@ -448,6 +448,7 @@ MESSAGES: dict[str, str] = {
     "runquery.invalid_date_for_expected_yyyy": "ungültiges Datum für '{name}': {value!r} (erwartet YYYY-MM-DD[THH:MM:SS])",
     "runs.claim_store_error": "[fabrikant] {project}: Run-Store beim Warten auf den Start nicht lesbar, neuer Versuch: {e}",
     "runs.started_ended": "  gestartet: {v1}  beendet: {v2}",
+    "runs.approval_queued": "  freigegeben von {by} um {at}, wartet auf einen freien Slot (keine Freigabe nötig)",
     "runs.fabrikant_orphaned_runs_unreadable": "[fabrikant] verwaiste Runs nicht lesbar: {e}",
     "runs.fabrikant_run_unreadable": "[fabrikant] Run {run_id} nicht lesbar: {e}",
     "runsearch.invalid_cursor": "ungültiger cursor",

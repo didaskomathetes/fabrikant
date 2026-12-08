@@ -288,6 +288,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
+  `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
+  (`runs.awaits_human`, mirrored as `awaitsHuman` in the web UI): the project card counts only runs awaiting a human
+  and shows the queued ones in their own ⏳ badge; the approvals inbox no longer lists them (the inbox item's `queued`
+  field is gone); `/api/schedule` moves them from `queue.approval` to `queue.queued_resumes` with `waits_for`,
+  `limit`, `running`, `position`, `waiting`, `approved_by` and `approved_at`; `/api/projects` has `queued_resumes`
+  and `/api/run/<id>` a `queued_resume`; the run list labels them "approved, waiting for a slot" with a new status
+  filter `approval_queued` (`needs_approval` now finds only runs awaiting a human); the run view and the modal show
+  who approved and when plus the place in line; MCP `queue_status` has `queued_resumes`; `fabrikant runs` and `runs
+  show` print `approval_queued`.
 - The approvals inbox's kind filter no longer lists "run gate" twice (#395): the legacy `run_gate` pseudo-kind (a run
   paused before gates became decision requests) is labelled "run gate (legacy)" / "Run-Gate (alt)" with a tooltip,
   and is offered only while such a run is in the current list or it is the selected filter. No two kind options share

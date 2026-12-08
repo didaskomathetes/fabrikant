@@ -50,6 +50,7 @@ from sqlalchemy import (
     insert,
     inspect,
     literal,
+    not_,
     or_,
     select,
     true,
@@ -64,7 +65,7 @@ from sqlalchemy.pool import StaticPool
 
 from . import config
 from .i18n import t as _t
-from .runmodel import FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
+from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
     RECORD_CHILD_TABLES,
@@ -640,12 +641,22 @@ def _word_filter(word: str) -> ColumnElement[bool]:
     return or_(*in_run, in_steps)
 
 
+def _status_filter(statuses: frozenset[str]) -> ColumnElement[bool]:
+    """SQL form of :func:`fabrikant.runquery.status_view`: ``needs_approval`` = awaiting a human, ``approval_queued``
+    = approved and waiting for a slot (issue #397)."""
+    queued = and_(runs.c.status == RunStatus.NEEDS_APPROVAL.value, func.coalesce(runs.c.approval_queued, "") != "")
+    conds: list[ColumnElement[bool]] = [and_(runs.c.status.in_(sorted(statuses)), not_(queued))]
+    if APPROVAL_QUEUED_VIEW in statuses:
+        conds.append(queued)
+    return or_(*conds)
+
+
 def _search_filter(q: RunQuery) -> ColumnElement[bool]:
     conds: list[ColumnElement[bool]] = [SqlRunStore._filter(q.project)]
     if q.loop:
         conds.append(runs.c.loop == q.loop)
     if q.statuses:
-        conds.append(runs.c.status.in_(sorted(q.statuses)))
+        conds.append(_status_filter(q.statuses))
     if q.failure_kinds:
         failed = sorted(s.value for s in FAILED_RUN_STATUSES)
         effective = func.coalesce(runs.c.failure_kind, FailureKind.UNKNOWN.value)

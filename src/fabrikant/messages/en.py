@@ -448,6 +448,7 @@ MESSAGES: dict[str, str] = {
     "runquery.invalid_date_for_expected_yyyy": "invalid date for '{name}': {value!r} (expected YYYY-MM-DD[THH:MM:SS])",
     "runs.claim_store_error": "[fabrikant] {project}: run store unreadable while waiting to start, retrying: {e}",
     "runs.started_ended": "  started: {v1}  ended: {v2}",
+    "runs.approval_queued": "  approved by {by} at {at}, waiting for a free slot (no approval needed)",
     "runs.fabrikant_orphaned_runs_unreadable": "[fabrikant] orphaned runs unreadable: {e}",
     "runs.fabrikant_run_unreadable": "[fabrikant] Run {run_id} unreadable: {e}",
     "runsearch.invalid_cursor": "invalid cursor",

@@ -79,13 +79,12 @@ def test_run_item_run_gate_summary_and_fields():
             "started": "2024-01-01T00:00:00Z",
             "trigger": "manual",
             "approval": {"reason": "step", "step": "pr", "condition": "label = x", "why": "because", "what": "w"},
-            "approval_queued": "2024-01-01T00:01:00Z",
         }
     )
     assert (item.id, item.kind, item.link) == ("run:r1", "run_gate", "#/requests/run:r1")
     assert (item.project, item.loop, item.step, item.reason, item.run_id) == ("p", "l", "pr", "step", "r1")
     assert item.summary == "label = x · because"  # why wins over what, like the project view
-    assert item.requested_by == "manual" and item.queued is True and item.stale is None
+    assert item.requested_by == "manual" and item.stale is None
     assert item.actions == ("approve", "reject")
 
 

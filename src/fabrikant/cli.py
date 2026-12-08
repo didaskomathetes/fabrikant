@@ -55,7 +55,7 @@ from .i18n import t
 from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
-from .runs import STEP_MARKS, claim_run, export_run, get_run, list_runs, show_run
+from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
 from .specs import collect_projects, identity_warnings, load_projects
@@ -479,7 +479,7 @@ def cmd_runs(args):
         return
     for r in list_runs(args.project, args.limit):
         kind = f"  [{parse_kind(r.get('failure_kind')).value}]" if r["status"] in FAILED_RUN_STATUSES else ""
-        print(f"{r['id']}  {r['project']}/{r['loop']}  {r['status']:<6} {r.get('trigger', '')}{kind}")
+        print(f"{r['id']}  {r['project']}/{r['loop']}  {display_status(r):<6} {r.get('trigger', '')}{kind}")
 
 
 def cmd_serve(args):
