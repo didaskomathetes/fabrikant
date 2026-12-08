@@ -17,6 +17,11 @@ from ..runmodel import DecisionStatus
 from .model import DecisionRequest, RequestInvalid, Response
 
 
+class CreationDeferred(Exception):
+    """Raised by :meth:`Kind.on_created` when its part failed for a passing reason (the code host did not answer):
+    the request stays pending and the kind's reconcile completes it later, instead of the request ending."""
+
+
 class SubjectStale(Exception):
     """The subject no longer applies (raised by an effect that finds the world moved): the request becomes stale."""
 
@@ -119,7 +124,14 @@ class Kind(ABC):
     def on_created(self, req: DecisionRequest) -> Mapping[str, Any] | None:
         """Called once the request is stored: what the kind does on creation (a ``spec_change`` of a target
         repository opens its pull request). Returns server-set ``context`` to add; raising ends the request as
-        ``failed``. Must be safe to repeat (a crash before it finished is completed later)."""
+        ``failed``, except :class:`CreationDeferred` (it stays pending). Must be safe to repeat (a crash before it
+        finished is completed later)."""
+        return None
+
+    def on_withdrawn(self, req: DecisionRequest) -> Mapping[str, Any] | None:
+        """Called once a request was withdrawn: undo what :meth:`on_created` did outside fabrikant (a ``spec_change``
+        closes its pull request). Returns server-set ``context`` to add. Best effort: an error is logged, the
+        withdrawal stands (the kind's reconcile may retry)."""
         return None
 
     def apply_internal(self, req: DecisionRequest, conn: Any) -> str:

@@ -1043,6 +1043,7 @@ MESSAGES: dict[str, str] = {
     "spec_change.no_change": "the change leaves the spec as it is",
     "spec_change.patch_or_content": "send either `patch` (loops, remove_loops, description, max_parallel) or `content` (the complete new spec)",
     "spec_change.path_outside": "the request's spec path is outside the projects directory",
+    "spec_change.pr_withdrawn": "Withdrawn in fabrikant ({id}, by {by}): this pull request is closed and decides nothing any more.",
     "spec_change.pr_title": "fabrikant: spec change for {project}",
     "spec_change.pr_body": "A spec change requested in fabrikant ({id}), asked by {by}. Merging this pull request applies it; closing it rejects it.\n\nChanges:\n{changes}\n\nReason (written by the requester):\n{reason}",
     "spec_change.project_required": "a spec change needs the project",

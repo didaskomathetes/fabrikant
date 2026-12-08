@@ -21,12 +21,14 @@ Where the spec lives decides who decides (decision 11):
 
 from __future__ import annotations
 
-import contextlib
 import difflib
 import hashlib
+import logging
 import os
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,9 +38,10 @@ import yaml
 
 from .. import config
 from ..context import untrusted_blocks
+from ..failures import classify_exception
 from ..gitenv import hardened_git_env
 from ..i18n import t
-from ..runmodel import DecisionStatus
+from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import MASKED_VALUE, REDACTED, is_secret_key, redact_for_agent, redact_text, secret_shapes
 from ..spec_sources import TARGET_SPEC_DIR_NAMES
 from ..specs import (
@@ -52,9 +55,11 @@ from ..specs import (
     write_spec_text,
 )
 from . import store as _store
-from .kinds import EffectClass, Kind, SubjectStale, register_kind
+from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, register_kind
 from .model import DecisionRequest, RequestInvalid
 from .runlink import human_decision_block
+
+log = logging.getLogger("fabrikant.decisions.spec_change")
 
 KIND = "spec_change"
 SOURCE_PROJECTS_DIR = "projects_dir"
@@ -62,6 +67,8 @@ SOURCE_TARGET_REPO = "target_repo"
 #: The complete new spec is stored and shown whole: larger ones are refused (decision 3).
 MAX_CONTENT_BYTES = 256 * 1024
 REASON_MAX_CHARS = 2_000
+#: Characters of a host error kept as a failed request's result.
+RESULT_MAX_CHARS = 2_000
 DIFF_CONTEXT_LINES = 3
 GIT_TIMEOUT_S = 10
 BRANCH_PREFIX = "fabrikant/spec-change/"
@@ -482,8 +489,20 @@ class SpecChange(Kind):
         return self._result(req, _projects_dir_path(req)) if current == req.subject["result_hash"] else None
 
     def on_created(self, req: DecisionRequest) -> dict[str, Any] | None:
-        """A target-repository request opens its pull request (the decision happens there)."""
-        return {CONTEXT_PR: ensure_pull_request(req)} if _is_target(req) else None
+        """A target-repository request opens its pull request (the decision happens there). A passing host failure
+        leaves the request pending: :func:`mirror_pull_requests` opens the pull request later."""
+        if not _is_target(req):
+            return None
+        try:
+            return {CONTEXT_PR: ensure_pull_request(req)}
+        except Exception as e:
+            if _transient(e):
+                raise CreationDeferred(str(e)) from e
+            raise
+
+    def on_withdrawn(self, req: DecisionRequest) -> dict[str, Any] | None:
+        """A withdrawn target-repository request closes its pull request, with a comment saying why."""
+        return close_pull_request(req) if _is_target(req) else None
 
     def prompt_block(self, req: DecisionRequest, nonce: str) -> str:
         """The decision for the chat copilot's next suggestion (``Kind.prompt_block`` of stage 2)."""
@@ -521,7 +540,11 @@ def ensure_pull_request(req: DecisionRequest) -> dict[str, Any]:
     base = host.default_branch(repo)
     message = t("spec_change.commit_message", project=req.project, id=req.id)
     path = str(req.subject["spec"]["path"])
-    host.commit_files(repo, branch, message, [{"path": path, "content": req.subject["content"]}], start_branch=base)
+    # The branch starts at the commit the spec was read from, not at the default branch's head: a change made upstream
+    # since is not reverted by this pull request; the host merges three ways and shows a conflict.
+    revision = str(req.subject.get("source_revision") or "") or None
+    files = [{"path": path, "content": req.subject["content"]}]
+    host.commit_files(repo, branch, message, files, start_branch=base, start_sha=revision)
     body = t(
         "spec_change.pr_body",
         id=req.id,
@@ -529,8 +552,37 @@ def ensure_pull_request(req: DecisionRequest) -> dict[str, Any]:
         reason=req.subject.get("reason") or "-",
         by=req.requested_by,
     )
-    pr = host.create_pr(repo, title=t("spec_change.pr_title", project=req.project), head=branch, base=base, body=body)
+    try:
+        pr = host.create_pr(
+            repo, title=t("spec_change.pr_title", project=req.project), head=branch, base=base, body=body
+        )
+    except Exception:
+        # No pull request: the branch would be left behind (a retry starts it afresh).
+        try:
+            host.delete_branch(repo, branch)
+        except Exception as cleanup:  # noqa: BLE001 — the original error is the one to report
+            log.warning("spec change %s: branch %s left behind: %s", req.id, branch, redact_text(str(cleanup)))
+        raise
     return _pr_ref(pr)
+
+
+def close_pull_request(req: DecisionRequest) -> dict[str, Any] | None:
+    """Close the request's open pull request with a comment (it was withdrawn); the context marks it closed.
+    ``None`` when there is nothing to close."""
+    ref = dict(req.context.get(CONTEXT_PR) or {})
+    if not ref.get("number") or ref.get("closed"):
+        return None
+    host = _host(req)
+    repo, number = str(req.subject["spec"]["repo"]), int(ref["number"])
+    if host.get_pr(repo, number).state == "open":
+        host.create_pr_comment(repo, number, t("spec_change.pr_withdrawn", id=req.id, by=req.decided_by or "-"))
+        host.edit_pr(repo, number, state="closed")
+    return {CONTEXT_PR: {**ref, "closed": True}}
+
+
+def _transient(error: BaseException) -> bool:
+    """Whether a host error is worth retrying later (:class:`~fabrikant.runmodel.FailureKind` ``transient``)."""
+    return classify_exception(error).kind is FailureKind.TRANSIENT
 
 
 def _pr_ref(pr: Any) -> dict[str, Any]:
@@ -561,29 +613,101 @@ def _pull_state(req: DecisionRequest) -> PullState | None:
     return PullState(merged, pr.state in ("closed", "merged"), by, pr.url, result)
 
 
-def mirror_pull_requests(projects: Mapping[str, Any] | None = None) -> list[DecisionRequest]:
+#: Backoff of a request whose mirror failed: first wait, doubled per failure, capped.
+MIRROR_BACKOFF_FIRST_S = 30.0
+MIRROR_BACKOFF_MAX_S = 3600.0
+
+
+@dataclass
+class _Backoff:
+    failures: int
+    retry_at: float
+
+
+_mirror_backoff: dict[str, _Backoff] = {}
+_mirror_guard = threading.Lock()
+
+
+def _due(request_id: str, now: float) -> bool:
+    with _mirror_guard:
+        backoff = _mirror_backoff.get(request_id)
+    return backoff is None or now >= backoff.retry_at
+
+
+def _failed(request_id: str, now: float, error: BaseException) -> None:
+    with _mirror_guard:
+        failures = _mirror_backoff[request_id].failures + 1 if request_id in _mirror_backoff else 1
+        wait = min(MIRROR_BACKOFF_FIRST_S * 2 ** (failures - 1), MIRROR_BACKOFF_MAX_S)
+        _mirror_backoff[request_id] = _Backoff(failures, now + wait)
+    log.warning(
+        "spec change %s: the code host failed (%d in a row, next try in %.0f s): %s",
+        request_id,
+        failures,
+        wait,
+        redact_text(str(error)),
+    )
+
+
+def _succeeded(request_id: str) -> None:
+    with _mirror_guard:
+        _mirror_backoff.pop(request_id, None)
+
+
+def mirror_pull_requests(
+    projects: Mapping[str, Any] | None = None, clock: Any = time.monotonic
+) -> list[DecisionRequest]:
     """Mirror the code host's decision on pending target-repository requests (the server's light reconcile): a merge
     → ``applied`` (decided by the host login, the note links the pull request), a close → ``rejected``. A request
-    whose pull request was never opened (a crash after the request was stored) gets it now. Returns the requests
-    that changed; one request's error does not stop the others."""
+    whose pull request was never opened (a crash or a passing host failure after the request was stored) gets it now;
+    one the host refuses for good ends ``failed``. A withdrawn request's pull request that is still open is closed.
+    Returns the requests that changed; one request's error is logged and backs it off (doubling, at most an hour)
+    without stopping the others."""
     ds = _store.decision_store()
     changed: list[DecisionRequest] = []
-    cursor = None
-    while True:
-        page = ds.list(_store.Query(statuses=[DecisionStatus.PENDING], kind=KIND, limit=_store.MAX_PAGE, cursor=cursor))
-        for req in page.items:
-            if not _is_target(req) or (projects is not None and req.project not in projects):
-                continue
-            with contextlib.suppress(Exception):  # the host is asked again at the next reconcile
-                if updated := _mirror_one(ds, req):
+    for status, mirror in ((DecisionStatus.PENDING, _mirror_one), (DecisionStatus.WITHDRAWN, _close_withdrawn)):
+        cursor = None
+        while True:
+            page = ds.list(_store.Query(statuses=[status], kind=KIND, limit=_store.MAX_PAGE, cursor=cursor))
+            for req in page.items:
+                if not _is_target(req) or (projects is not None and req.project not in projects):
+                    continue
+                now = clock()
+                if not _due(req.id, now):
+                    continue
+                try:
+                    updated = mirror(ds, req)
+                except Exception as e:  # noqa: BLE001 — logged, backed off, asked again later
+                    _failed(req.id, now, e)
+                    continue
+                _succeeded(req.id)
+                if updated:
                     changed.append(updated)
-        if not (cursor := page.next_cursor):
-            return changed
+            if not (cursor := page.next_cursor):
+                break
+    return changed
+
+
+def _close_withdrawn(ds: _store.DecisionStore, req: DecisionRequest) -> DecisionRequest | None:
+    added = close_pull_request(req)
+    if added:
+        ds.add_context(req.id, added)
+    return None  # a withdrawn request does not change: only its pull request does
 
 
 def _mirror_one(ds: _store.DecisionStore, req: DecisionRequest) -> DecisionRequest | None:
     if not (req.context.get(CONTEXT_PR) or {}).get("number"):
-        return ds.add_context(req.id, {CONTEXT_PR: ensure_pull_request(req)})
+        try:
+            return ds.add_context(req.id, {CONTEXT_PR: ensure_pull_request(req)})
+        except Exception as e:
+            if _transient(e):
+                raise
+            return ds.transition(
+                req.id,
+                DecisionStatus.FAILED,
+                expect=[DecisionStatus.PENDING],
+                result=redact_text(str(e))[:RESULT_MAX_CHARS],
+                decided_at=_store.utc_now(),
+            )
     state = _pull_state(req)
     if state is None or not state.closed:
         return None

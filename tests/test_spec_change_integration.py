@@ -254,6 +254,10 @@ class FakeHost(BaseProvider):
         self.branches: dict[str, dict[str, str]] = {"main": {}}
         self.prs: dict[int, PullRequest] = {}
         self.commits: list[tuple[str, str, list[dict]]] = []
+        #: The commit each branch was started from (``start_sha``), and the branches deleted.
+        self.starts: dict[str, str | None] = {}
+        self.deleted: list[str] = []
+        self.comments: list[tuple[int, str]] = []
 
     def parse_repo(self, ref):
         owner, _, name = ref.partition("/")
@@ -265,7 +269,9 @@ class FakeHost(BaseProvider):
     def default_branch(self, ref):
         return "main"
 
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
+        if branch not in self.branches:
+            self.starts[branch] = start_sha
         self.branches.setdefault(branch, dict(self.branches.get(start_branch or "", {})))
         self.branches[branch].update({f["path"]: f["content"] for f in files})
         self.commits.append((branch, message, files))
@@ -284,6 +290,17 @@ class FakeHost(BaseProvider):
 
     def get_pr(self, ref, number):
         return self.prs[number]
+
+    def delete_branch(self, ref, branch):
+        self.branches.pop(branch, None)
+        self.deleted.append(branch)
+
+    def create_comment(self, ref, number, body):
+        self.comments.append((number, body))
+
+    def edit_pr(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
+        if state:
+            self.prs[number].state = state
 
     def finish(self, number: int, *, merged: bool, by: str) -> None:
         pr = self.prs[number]
@@ -397,6 +414,85 @@ def test_target_repo_host_failure_at_creation_fails_the_request(target, monkeypa
     asked = _ask("t", {"description": "x"})
     req = service.get(asked["id"])
     assert req.status is S.FAILED and "host down" in (req.result or "")
+    branch = spec_change.BRANCH_PREFIX + req.id
+    assert target.deleted == [branch] and branch not in target.branches  # no branch left behind
+
+
+def test_target_repo_branches_from_the_revision_the_spec_was_read_at(target):
+    """M3: the pull request's branch starts at `source_revision`, not at the default branch's head, so a newer
+    upstream change to the spec is not reverted: the host merges three ways and shows a conflict."""
+    req = service.get(_ask("t", {"description": "x"})["id"])
+    branch = spec_change.BRANCH_PREFIX + req.id
+    assert len(req.subject["source_revision"]) == 40
+    assert target.starts[branch] == req.subject["source_revision"]
+
+
+def test_a_passing_host_failure_at_creation_keeps_the_request_pending(target, monkeypatch, caplog):
+    """The host does not answer when the pull request is opened: the request stays pending (not final), the branch
+    is cleaned up, and the mirror opens the pull request once the host is back."""
+    import urllib.error
+
+    down = lambda self, *a, **k: (_ for _ in ()).throw(urllib.error.URLError("connection refused"))  # noqa: E731
+    real = FakeHost.create_pr
+    monkeypatch.setattr(FakeHost, "create_pr", down)
+    req = service.get(_ask("t", {"description": "x"})["id"])
+    assert req.status is S.PENDING and "pull_request" not in req.context
+    assert target.deleted == [spec_change.BRANCH_PREFIX + req.id]
+
+    assert spec_change.mirror_pull_requests(clock=lambda: 0.0) == []  # still down: logged, backed off
+    assert "connection refused" in caplog.text and req.id in caplog.text
+    monkeypatch.setattr(FakeHost, "create_pr", real)
+    spec_change.mirror_pull_requests(clock=lambda: 1.0)  # within the backoff: not asked
+    assert not target.prs
+    spec_change.mirror_pull_requests(clock=lambda: spec_change.MIRROR_BACKOFF_FIRST_S + 1)
+    assert service.get(req.id).context["pull_request"]["number"] == 1
+
+
+def test_the_mirror_backs_off_doubling_and_logs(target, monkeypatch, caplog):
+    import urllib.error
+
+    req = service.get(_ask("t", {"description": "x"})["id"])
+    asked = []
+
+    def down(self, ref, number):
+        asked.append(number)
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(FakeHost, "get_pr", down)
+    first = spec_change.MIRROR_BACKOFF_FIRST_S
+    for now in (0.0, first - 1, first, first + 1, 3 * first - 1, 3 * first):
+        spec_change.mirror_pull_requests(clock=lambda now=now: now)
+    assert asked == [1, 1, 1]  # at 0, after 30 s, after another 60 s
+    assert caplog.text.count(req.id) == 3 and "3 in a row" in caplog.text
+
+
+def test_a_host_that_refuses_the_pull_request_for_good_fails_the_request_in_the_mirror(target, monkeypatch):
+    calls = []
+    monkeypatch.setattr(spec_change.SpecChange, "on_created", lambda self, req: calls.append(req.id))  # "crashed"
+    req = service.get(_ask("t", {"description": "x"})["id"])
+    monkeypatch.setattr(FakeHost, "create_pr", lambda self, *a, **k: (_ for _ in ()).throw(RuntimeError("no fork")))
+
+    (failed,) = spec_change.mirror_pull_requests()
+
+    assert failed.id == req.id and failed.status is S.FAILED and "no fork" in (failed.result or "")
+
+
+def test_withdrawing_closes_the_pull_request_with_a_comment(target, monkeypatch):
+    req = service.get(_ask("t", {"description": "x"})["id"])
+    withdrawn = service.withdraw(req.id, actor=OPERATOR)
+    assert withdrawn.status is S.WITHDRAWN and target.prs[1].state == "closed"
+    assert target.comments and target.comments[0][0] == 1 and req.id in target.comments[0][1]
+    assert withdrawn.context["pull_request"]["closed"] is True
+
+    # The host was down at the withdrawal: the mirror closes it later, once.
+    other = service.get(_ask("t", {"description": "y"})["id"])
+    real = FakeHost.edit_pr
+    monkeypatch.setattr(FakeHost, "edit_pr", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("down")))
+    assert service.withdraw(other.id, actor=OPERATOR).status is S.WITHDRAWN
+    assert target.prs[2].state == "open"
+    monkeypatch.setattr(FakeHost, "edit_pr", real)
+    spec_change.mirror_pull_requests()
+    assert target.prs[2].state == "closed" and service.get(other.id).context["pull_request"]["closed"] is True
 
 
 # ---------------------------------------------------------------- e. reconciler after a crash

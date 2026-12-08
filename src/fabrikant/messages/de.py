@@ -1043,6 +1043,7 @@ MESSAGES: dict[str, str] = {
     "spec_change.no_change": "die Änderung lässt die Spec unverändert",
     "spec_change.patch_or_content": "entweder `patch` (loops, remove_loops, description, max_parallel) oder `content` (die komplette neue Spec) senden",
     "spec_change.path_outside": "der Spec-Pfad der Anfrage liegt außerhalb des Projektverzeichnisses",
+    "spec_change.pr_withdrawn": "In fabrikant zurückgezogen ({id}, von {by}): dieser Pull Request ist geschlossen und entscheidet nichts mehr.",
     "spec_change.pr_title": "fabrikant: Spec-Änderung für {project}",
     "spec_change.pr_body": "Eine in fabrikant angefragte Spec-Änderung ({id}), angefragt von {by}. Mergen dieses Pull Requests wendet sie an; Schließen lehnt sie ab.\n\nÄnderungen:\n{changes}\n\nBegründung (vom Anfragenden geschrieben):\n{reason}",
     "spec_change.project_required": "eine Spec-Änderung braucht das Projekt",

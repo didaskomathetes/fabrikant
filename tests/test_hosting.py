@@ -1241,3 +1241,72 @@ def test_subprocess_env_hands_the_provider_selection_on():
 
     assert subprocess_env(spec) == {"FABRIKANT_HOSTING": "gitlab", "FABRIKANT_GITLAB_HOST": "gl.example"}
     assert subprocess_env({}) == {}
+
+
+# --------------------------------------------------------------------------- a branch from a commit, deleting one
+
+
+def _http_error(code: int):
+    import http.client
+    import urllib.error
+
+    return urllib.error.HTTPError("u", code, "x", http.client.HTTPMessage(), None)
+
+
+def test_github_commit_files_bases_a_new_branch_on_start_sha(monkeypatch):
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def api(self, method, path, payload=None):
+        calls.append((method, path, payload))
+        if method == "GET" and "/git/ref/heads/" in path:
+            raise _http_error(404)  # the new branch does not exist yet
+        if path.endswith(f"/git/commits/{'s' * 40}"):
+            return {"tree": {"sha": "t0"}}
+        return {"sha": "new" if path.endswith("/git/commits") else "x"}
+
+    monkeypatch.setattr(GitHubProvider, "_api", api)
+    sha = GitHubProvider().commit_files(
+        "o/n", "fabrikant/spec-change/dr_1", "m", [{"path": "a", "content": "1"}], start_branch="main", start_sha="s" * 40
+    )
+    assert sha == "new"
+    assert [p for m, p, _ in calls if m == "GET" and "/git/ref/heads/" in p] == [
+        "/repos/o/n/git/ref/heads/fabrikant/spec-change/dr_1"  # never the head of main: the commit is the base
+    ]
+    commit = next(body for m, p, body in calls if m == "POST" and p.endswith("/git/commits"))
+    assert commit is not None and commit["parents"] == ["s" * 40]
+    assert ("POST", "/repos/o/n/git/refs", {"ref": "refs/heads/fabrikant/spec-change/dr_1", "sha": "new"}) in calls
+
+
+def test_github_delete_branch_ignores_a_branch_that_is_gone(monkeypatch):
+    calls = []
+    monkeypatch.setattr(GitHubProvider, "_api", lambda self, method, path, payload=None: calls.append((method, path)))
+    GitHubProvider().delete_branch("o/n", "fabrikant/spec-change/dr_1")
+    assert calls == [("DELETE", "/repos/o/n/git/refs/heads/fabrikant/spec-change/dr_1")]
+
+    monkeypatch.setattr(GitHubProvider, "_api", lambda *a, **k: (_ for _ in ()).throw(_http_error(422)))
+    GitHubProvider().delete_branch("o/n", "b")
+    monkeypatch.setattr(GitHubProvider, "_api", lambda *a, **k: (_ for _ in ()).throw(_http_error(500)))
+    with pytest.raises(Exception, match="500|x"):
+        GitHubProvider().delete_branch("o/n", "b")
+
+
+def test_gitlab_commit_files_start_sha_and_delete_branch(monkeypatch):
+    rec = _Recorder({"/repository/commits": {"id": "abc"}})
+    _install(monkeypatch, rec)
+    GitLabProvider().commit_files("o/n", "b", "m", [{"path": "a", "content": "1"}], start_branch="main", start_sha="s1")
+    payload = rec.calls[0][2]
+    assert payload is not None and payload["start_sha"] == "s1" and "start_branch" not in payload
+
+    GitLabProvider().delete_branch("o/n", "fabrikant/spec-change/dr_1")
+    assert rec.calls[-1][:2] == ("DELETE", "/projects/o%2Fn/repository/branches/fabrikant%2Fspec-change%2Fdr_1")
+
+    def gone(self_, method, path, payload=None, *, raw=False):
+        raise _http_error(404)
+
+    monkeypatch.setattr(GitLabProvider, "_request", gone)
+    GitLabProvider().delete_branch("o/n", "b")
+
+
+def test_port_default_has_no_delete_branch():
+    with pytest.raises(HostingNotSupported):
+        BaseProvider.delete_branch(GitHubProvider(), "o/n", "b")

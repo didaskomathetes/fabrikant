@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact, secret_shapes
 from . import store as _store
-from .kinds import EffectClass, Kind, SubjectStale, get_kind
+from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, get_kind
 from .model import (
     Actor,
     ActorKind,
@@ -43,6 +44,8 @@ from .model import (
     new_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
+
+log = logging.getLogger("fabrikant.decisions")
 
 S = DecisionStatus
 NOTE_MAX_CHARS = 4_000
@@ -92,6 +95,9 @@ def create(
     req = ds.insert(req)
     try:
         added = kind_def.on_created(req)
+    except CreationDeferred as e:  # a passing failure: pending, the kind's reconcile completes it
+        log.warning("decision request %s: %s; completed later", req.id, _short(e))
+        return req
     except Exception as e:  # noqa: BLE001 — the kind could not do its part: the request ends, with the reason
         return ds.transition(req.id, S.FAILED, expect=[S.PENDING], result=_short(e), decided_at=_store.utc_now())
     return ds.add_context(req.id, added) if added else req
@@ -470,4 +476,9 @@ def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason
         result=reason or None,
     )
     _wake(req, wake)
+    try:
+        if added := get_kind(req.kind).on_withdrawn(req):
+            req = ds.add_context(req.id, added)
+    except Exception as e:  # noqa: BLE001 — best effort: the withdrawal stands
+        log.warning("decision request %s withdrawn, cleaning up failed: %s", req.id, _short(e))
     return req

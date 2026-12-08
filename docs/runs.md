@@ -107,13 +107,15 @@ key, a literal under a secret-looking key, also in comments; `${NAME}` reference
   earlier write, writes again from the base, or fails a request whose spec moved on. Refused when the server runs in
   a Kubernetes pod (`KUBERNETES_SERVICE_HOST`): its disk is not durable.
 - **Target repository** (`.fabrikant/fabrikant.yaml`, ADR 0047; the project needs `github: owner/name`): on creation
-  fabrikant commits the complete spec to `fabrikant/spec-change/<request id>` on the code host and opens a pull request
-  against the default branch (the request id is in the commit, the branch is the idempotency key). The merge decides:
-  the server's reconcile (about every two minutes) records a merge as `applied` (decided by `host:<login>`, the note
-  links the pull request) and a close as `rejected`; fabrikant refuses a response, and the inbox shows the pull request
-  without response controls. A crash before the pull request was opened is completed by that reconcile; a host error
-  at creation fails the request. The stale check is the local checkout at creation; the host's diff is what the
-  human merges.
+  fabrikant commits the complete spec to `fabrikant/spec-change/<request id>` on the code host, started at the commit
+  the spec was read from (so a newer upstream change is a conflict on the host, never reverted), and opens a pull
+  request against the default branch (the request id is in the commit, the branch is the idempotency key). The merge
+  decides: the server's reconcile (about every two minutes) records a merge as `applied` (decided by `host:<login>`,
+  the note links the pull request) and a close as `rejected`; fabrikant refuses a response, and the inbox shows the
+  pull request without response controls. A crash or a passing host failure before the pull request was opened is
+  completed by that reconcile (failures are logged and backed off); a host that refuses for good fails the request,
+  and a branch left without its pull request is deleted. Withdrawing the request closes the pull request with a
+  comment. The stale check is the local checkout at creation; the host's diff is what the human merges.
 - **Later suggestions:** the chat copilot's prompt carries the latest decided `spec_change` requests of each project
   as trusted `<human_decision>` blocks (outcome and note; the agent's reason follows as untrusted context).
 - **Migration:** at server start, pending JSON proposals of `fabrikant mcp` (`state/spec-proposals`) become pending

@@ -477,13 +477,19 @@ class Provider(ABC):
         *,
         author: dict[str, str] | None = None,
         start_branch: str | None = None,
+        start_sha: str | None = None,
     ) -> str:
         """Commit ``files`` to ``branch`` via the host API; return the new commit SHA.
 
         ``files`` is a list of ``{"path": str, "content": str, "deleted": bool}``.
-        If ``branch`` does not exist and ``start_branch`` is given, the new branch is
-        created based on ``start_branch``; without it a new (orphan) branch results.
+        If ``branch`` does not exist, the new branch is created based on the commit ``start_sha``, else on
+        ``start_branch``; without either a new (orphan) branch results. A pull request from a branch based on
+        ``start_sha`` lets the host merge three ways against what moved on since.
         """
+
+    def delete_branch(self, ref: str, branch: str) -> None:
+        """Delete ``branch`` (cleaning up after a failed step); a branch that is already gone is no error."""
+        raise HostingNotSupported(f"{self.name}: delete_branch")
 
     # -- git over HTTP ---------------------------------------------------------
     def git_http_headers(self, remote: str) -> dict[str, str]:
@@ -647,6 +653,7 @@ class BaseProvider(Provider):
         *,
         author: dict[str, str] | None = None,
         start_branch: str | None = None,
+        start_sha: str | None = None,
     ) -> str:
         """No API commits on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: commit_files")

@@ -699,17 +699,21 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
    compares the file's hash with it (equal → applied; otherwise the effect is applied again, which ends `failed`
    after a restart when the spec moved on).
 4. **Target repository: the pull request decides (decision 11).** When the request is stored, fabrikant commits the
-   complete spec to the branch `fabrikant/spec-change/<request id>` on the code host (from the default branch; the
-   commit carries `Fabrikant-Decision: <id>`) and opens a pull request; its number and URL go into the request's
-   server-set `context`. The branch, derived from the request id, is the idempotency key: a crash between storing
-   the request and opening the pull request is completed by the mirror, which finds the branch's pull request or
-   opens it. A host error at creation ends the request `failed`. The mirror (the server's light reconcile, about
-   every two minutes) asks the host: merged → `applied` (decided by `host:<login>`, the note links the pull request,
-   the result names the merge commit), closed → `rejected`. A response in fabrikant is refused (409) and the inbox
-   shows the request without response controls; a withdrawal leaves the pull request to the humans on the host.
-   - *Open question:* the stale check is the local checkout at creation. The branch starts from the host's default
-     branch, so a spec that moved on there shows up in the pull request's diff (the host's review), not as `stale`.
-     Comparing the host's file with `base_hash` needs a "read a file at a ref" port operation (ADR 0076), not built.
+   complete spec to the branch `fabrikant/spec-change/<request id>` on the code host (started at the commit the spec
+   was read from, `source_revision`; the commit carries `Fabrikant-Decision: <id>`) and opens a pull request against
+   the default branch; its number and URL go into the request's server-set `context`. Starting at the read commit,
+   not at the default branch's head, keeps a newer upstream change to the spec from being reverted by the pull
+   request: the host merges three ways and shows a conflict. The branch, derived from the request id, is the
+   idempotency key: a crash or a passing host failure (no answer, 5xx) between storing the request and opening the
+   pull request leaves it pending, and the mirror finds the branch's pull request or opens it; a host that refuses
+   for good ends the request `failed`, and a branch left without its pull request is deleted. The mirror (the
+   server's light reconcile, about every two minutes) asks the host: merged → `applied` (decided by `host:<login>`,
+   the note links the pull request, the result names the merge commit), closed → `rejected`; a request whose host
+   calls fail is logged and backed off (doubling, at most an hour). A response in fabrikant is refused (409) and the
+   inbox shows the request without response controls; a withdrawal closes the pull request with a comment.
+   - *Open question:* the stale check is the local checkout at creation. A spec that moved on upstream shows up as a
+     conflict on the host, not as `stale`. Comparing the host's file with `base_hash` needs a "read a file at a ref"
+     port operation (ADR 0076), not built.
 5. **A rejection steers the next suggestion.** The chat copilot's system prompt carries the latest decided
    `spec_change` requests of each project (applied or rejected, up to three) as `<human_decision>` blocks — the
    channel of stage 2: rendered from the store, holding only what the human decided and wrote (outcome, note, who,
