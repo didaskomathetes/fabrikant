@@ -192,13 +192,14 @@ def test_get_run_log_never_cuts_a_secret_before_masking(chat_scope, project, mon
     log = config.RUNS_DIR / "p" / "2026-01-01-09.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     tail = [f"line {i}" for i in range(40)]
-    lines = ["x" * 50, f"push with token={SECRET} done", *tail]
+    pushed = "ghp_" + "Q9w8E7r6T5y4U3i2O1p0A9s8D7f6G5h4J3k2"  # a token of the shape the patterns know
+    lines = ["x" * 50, f"push with token={pushed} done", *tail]
     log.write_text("\n".join(lines))
-    # The cap starts 30 characters into the line with the token: "push with token=ghp_A1b2C3d4E5" lies before it.
+    # The cap starts 30 characters into the line with the token: "push with token=ghp_Q9w8E7r6T5" lies before it.
     monkeypatch.setattr(tools, "MAX_LOG_SCAN_CHARS", len("\n".join(lines[1:])) - 30)
 
     result, data = _call(chat_scope, "get_run_log", {"run_id": "2026-01-01-09", "lines": 200})
-    assert not _leaks(result.text)
+    assert not _leaks(result.text, pushed)
     assert data["truncated"] is True and data["log"].endswith("line 39")
 
 
