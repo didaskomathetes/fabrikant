@@ -103,9 +103,26 @@ same time for the same issue/PR.
 - A run paused for approval holds its issue/PR for the whole group until it is decided; of two paused group-mates on
   the same issue/PR, the older one resumes first. Waiting runs recheck the run store every five seconds, so decisions
   made by another process release them too.
-- Slots, dedup and `exclusive_group` only hold within one fabrikant process: a standalone `fabrikant run`/`approve`
-  next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
+- Slots, dedup, loop limits and `exclusive_group` only hold within one fabrikant process: a standalone
+  `fabrikant run`/`approve` next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
   start a group-mate for the same issue/PR. Don't start loops of a project by CLI while its server is running.
+
+**Loop `max_parallel`** (loop option, integer ≥ 1, ADR 0028 amendment 2026-12-08): at most that many runs of
+the loop at once, across all issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide resource (a local
+docker compose stack with a fixed project name, container names and ports). The project's `max_parallel` still
+applies; both limits must have room.
+
+- Same rules as the project slots: a trigger run over the loop limit is dropped (with `reconcile` it fires again on
+  the next poll); manual, chat and API runs and approved resumes are queued and wait for a free loop slot on their
+  own thread, without holding a pool worker and without asking again for approval.
+- A run paused for approval holds no loop slot; its resume waits for one like any queued run.
+- It applies to every loop that sets it, also `worktree: false` and `lane: system` loops: the limit is about the
+  loop, not the worktree or the pool.
+- While a queued run waits only for its loop slot, trigger runs of the project's other loops are not held back;
+  trigger runs of the same loop yield to it.
+- `/api/schedule` lists every loop with its own limit under `queue.loops` (`limit`, `running`, `waiting`); the
+  schedule view shows them next to the project slots.
+- Like the project slots, the loop limit holds only within one fabrikant process (see above).
 
 ## One-off: label migration (`ready to develop` → `ready for development`)
 

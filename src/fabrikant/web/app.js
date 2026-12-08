@@ -3774,7 +3774,9 @@ function renderQueue() {
   const approval = q.approval || [];
   const chips = (q.projects || []).map((p) =>
     `<span class="sched-chip" title="${esc(t("sched.slotsTitle", { name: p.name, used: p.slots_used, limit: p.slots_limit }))}">${esc(p.name)} ${p.slots_used}/${p.slots_limit}</span>`
-  ).join(" ");
+  ).concat((q.loops || []).map((l) =>
+    `<span class="sched-chip" title="${esc(t("sched.loopSlotsTitle", { name: `${l.project}/${l.loop}`, used: l.running, limit: l.limit, waiting: l.waiting }))}">${esc(l.project)}/${esc(l.loop)} ${l.running}/${l.limit}${l.waiting ? ` +${l.waiting}` : ""}</span>`
+  )).join(" ");
   const head = `<div class="sched-sec" title="${esc(t("sched.queueTitle"))}">${esc(t("sched.queueSection"))}</div>
     <div class="sched-queue-summary">${esc(t("sched.queueSummary", { workers: pool.workers, q: pool.queue, r: running.length }))} ${chips}</div>`;
   if (!running.length && !queued.length && !approval.length) {
