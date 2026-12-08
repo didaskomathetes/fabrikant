@@ -679,6 +679,12 @@ class SqlSessionLog:
             ).scalar_one()
         return int(seq)
 
+    def seqs(self, run_id: str) -> set[int]:
+        """Sequence numbers of the stored events of a run."""
+        stmt = select(run_events.c.seq).where(run_events.c.run_id == run_id)
+        with self._store.read_tx() as conn:
+            return set(conn.execute(stmt).scalars())
+
     def _insert(self, table: Table, *, ignore_conflicts: bool = False, **values: Any) -> None:
         with self._store.write_tx() as conn:
             stmt = insert(table).values(**values)

@@ -261,6 +261,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
+  transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
+  error text (it would quote prompts and replies).
 - A pending decision request whose subject no longer applies is stored `stale`, not only shown so (#378): a
   `git_push` whose branch moved or whose base no longer matches, a `step_run` of a PR or issue run whose item was
   closed or merged after the request (unless the loop's `on_pr` trigger fires on closed PRs) or, for

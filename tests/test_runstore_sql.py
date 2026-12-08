@@ -396,11 +396,75 @@ def test_session_log_sql_write_failure_warns_and_falls_back(sql, monkeypatch, ca
     with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
         log.event("message", text="kept")
 
-    assert "run_events insert failed" in caplog.text
+    assert "RunStoreError" in caplog.text
     with sql.engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM run_events")).scalar() == 0
-    rows = sessionlog.connect().execute("SELECT kind FROM events WHERE session_id='r1'").fetchall()
-    assert rows == [("message",)]
+    assert _fallback_kinds("r1") == [("message",)]
+
+
+def _fallback_kinds(run_id):
+    key = sessionlog.fallback_key(run_id)
+    return sessionlog.connect().execute("SELECT kind FROM events WHERE session_id=?", (key,)).fetchall()
+
+
+def test_session_log_warns_once_per_run_and_never_logs_event_content(sql, caplog):
+    """A real constraint violation: SQLAlchemy's message quotes the parameters, i.e. the event text."""
+    log = sessionlog.SessionLog("unknown-run", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        for _ in range(3):
+            log.event("message", text="private reply")
+
+    assert len(caplog.records) == 1
+    assert "InvalidRecordError, IntegrityError" in caplog.text
+    assert "private reply" not in caplog.text
+    assert caplog.records[0].exc_info is None
+
+
+def test_session_log_readers_include_the_fallback(sql, monkeypatch):
+    sql.create("p", "r1", _rec())
+    log = sessionlog.SessionLog("r1", "p", "l")
+    log.event("message", text="stored")
+
+    def boom(*args, **kwargs):
+        raise RunStoreError("insert failed")
+
+    with monkeypatch.context() as broken:
+        for method in ("event", "checkpoint", "artifact"):
+            broken.setattr(sql.session_log, method, boom)
+        log.event("message", text="rejected")
+        log.event("step_done", usage={"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5})
+        log.checkpoint(0, "build", "pass")
+        log.artifact("build", "log", "out.txt")
+
+    first = sessionlog.transcript("r1", limit=1)
+    rest = sessionlog.transcript("r1", after=first[0].id)
+    assert [e.text for e in first + rest] == ["stored", "rejected"]
+    assert sessionlog.transcript("r1", after=rest[-1].id) == []
+    assert sessionlog.session_totals("r1") == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}
+    dump = sessionlog.session_log_dump("r1")
+    assert [e["seq"] for e in dump["events"]] == [1, 2, 3]
+    assert [c["step_name"] for c in dump["checkpoints"]] == ["build"]
+    assert [a["path"] for a in dump["artifacts"]] == ["out.txt"]
+
+    resumed = sessionlog.SessionLog("r1", "p", "l")
+    resumed.start()  # the counter continues after the fallback's events, not only the store's
+    assert [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]] == [1, 4, 2, 3]
+
+
+def test_session_log_does_not_repeat_an_event_the_store_did_commit(sql, monkeypatch):
+    """A commit whose acknowledgement got lost is both stored and in the fallback."""
+    sql.create("p", "r1", _rec())
+    store_event = sql.session_log.event
+
+    def lost_ack(*args):
+        store_event(*args)
+        raise RunStoreError("connection lost")
+
+    monkeypatch.setattr(sql.session_log, "event", lost_ack)
+    sessionlog.SessionLog("r1", "p", "l").event("step_done", usage={"prompt_tokens": 3})
+
+    assert len(sessionlog.session_log_dump("r1")["events"]) == 1
+    assert sessionlog.session_totals("r1")["tokens_in"] == 3
 
 
 def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, caplog):
@@ -414,9 +478,8 @@ def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, capl
     with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
         log.event("message", text="kept")
 
-    assert "store unavailable" in caplog.text
-    rows = sessionlog.connect().execute("SELECT kind FROM events WHERE session_id='offline'").fetchall()
-    assert rows == [("message",)]
+    assert "RunStoreError" in caplog.text
+    assert _fallback_kinds("offline") == [("message",)]
 
 
 # ---------------------------------------------------------------- Engine Ende-zu-Ende auf dem SQL-Store
