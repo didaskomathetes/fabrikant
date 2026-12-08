@@ -61,6 +61,9 @@ _STATUS_COMPLETED = "completed"
 _STATUS_FAILED = "failed"
 # Key for a tool's free-text (non-object) arguments, e.g. `apply_patch`'s patch.
 _RAW_ARGS_KEY = "input"
+#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
+#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
+COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # Restricted run (`available_tools`): approve reads only unless the step names approvals itself.
 RESTRICTED_DEFAULT_APPROVALS = "read"
 # Restricted run: no built-in MCP servers (e.g. the GitHub one) next to the hard tool limit.
@@ -170,10 +173,11 @@ class CopilotBackend(OneShotCliBackend):
             cmd += ["--model", self.model]
         if self.available_tools is not None:
             # Restricted: a hard limit on the tools that exist, approvals only for those named — never
-            # `--allow-all-tools`. An empty list is kept as "no tools at all", not as "the default".
+            # `--allow-all-tools`. An empty list means "no tools at all": copilot reads an empty value as no
+            # filter, so it gets a name that matches no tool.
             return [
                 *cmd,
-                f"--available-tools={self.available_tools}",
+                f"--available-tools={self.available_tools or COPILOT_NO_TOOLS}",
                 f"--allow-tool={self.tools}",
                 *RESTRICTED_FLAGS,
             ]

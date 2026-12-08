@@ -11,6 +11,7 @@ import time
 import pytest
 
 from fabrikant.backends import CopilotBackend
+from fabrikant.backends.copilot import COPILOT_NO_TOOLS
 from fabrikant.steps.agent import _step_agent_backend
 
 _FAKE_EXIT_TIMEOUT_S = 2.0
@@ -184,7 +185,7 @@ def test_available_tools_keeps_step_approvals(monkeypatch):
     be = CopilotBackend.create({"available_tools": "view", "tools": "read(src/*)"}, "", "", 900)
     assert "--allow-tool=read(src/*)" in be._build_cmd()
     empty = CopilotBackend.create({"available_tools": ""}, "", "", 900)._build_cmd()
-    assert "--available-tools=" in empty and "--allow-all-tools" not in empty
+    assert f"--available-tools={COPILOT_NO_TOOLS}" in empty and "--allow-all-tools" not in empty
 
 
 def test_send_prompt_sets_auto_update_env(monkeypatch):
