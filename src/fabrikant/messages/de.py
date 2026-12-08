@@ -706,6 +706,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.pr_review_no_verdict_round": "pr_review: kein Verdict (Runde {v1}) — {v2}",
     "steps.pr_review.pr_review_still_changes_requested": "pr_review: nach {v1} Runden immer noch changes_requested: {v2}",
     "steps.pr_review.prompt_file_missing_fallback": "pr_review: prompt_file fehlt ({pf}) — eingebautes Review-Template verwendet",
+    "steps.pr_review.reviewer_not_read_only": "pr_review: Backend '{backend}' hat keinen Read-only-Review-Modus — die Review-Runde liest nicht vertrauenswürdigen PR-Text und darf nicht mit allen Tools laufen. `tools` oder `permissions` im Step setzen, um es explizit einzuschränken, oder opencode, claude_code, codex oder copilot nutzen",
     "steps.pr_review.prompt_file_without_target": "pr_review: prompt_file {pf} enthält keinen {{target}}-Platzhalter — die Review würde den Diff nicht sehen",
     "steps.pr_review.pr_review_head_moved": "pr_review: Head hat sich während der Review verändert ({sha}) — Review nicht gepostet",
     "steps.pr_review.pr_review_post_failed": "pr_review: Review konnte nicht gepostet werden: {reason}",

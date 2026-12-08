@@ -167,6 +167,26 @@ def test_create_accepts_tools_list(monkeypatch):
     assert be.tools == "shell,write"
 
 
+def test_available_tools_is_a_hard_limit_without_allow_all(monkeypatch):
+    """`available_tools` → `--available-tools`, reads approved, built-in MCP off, never `--allow-all-tools`."""
+    monkeypatch.setenv("FABRIKANT_COPILOT_TOOLS", "shell,write")  # builder approvals: not for a restricted run
+    be = CopilotBackend.create({"available_tools": ["view", "glob", "grep"]}, "", "", 900)
+    cmd = be._build_cmd()
+    assert "--available-tools=view,glob,grep" in cmd
+    assert "--allow-tool=read" in cmd
+    assert "--disable-builtin-mcps" in cmd
+    assert "--allow-all-tools" not in cmd and "--allow-all" not in cmd
+    assert not any("shell" in c or "write" in c for c in cmd)
+
+
+def test_available_tools_keeps_step_approvals(monkeypatch):
+    """A restricted step may name its approvals itself; an empty limit means no tools, not the default."""
+    be = CopilotBackend.create({"available_tools": "view", "tools": "read(src/*)"}, "", "", 900)
+    assert "--allow-tool=read(src/*)" in be._build_cmd()
+    empty = CopilotBackend.create({"available_tools": ""}, "", "", 900)._build_cmd()
+    assert "--available-tools=" in empty and "--allow-all-tools" not in empty
+
+
 def test_send_prompt_sets_auto_update_env(monkeypatch):
     be = CopilotBackend()
     sid = be.create_task("/tmp/wd", "t")

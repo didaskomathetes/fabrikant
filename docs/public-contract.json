@@ -418,6 +418,7 @@
   "spec/$defs/step/approval_reason": {"types": ["string"]},
   "spec/$defs/step/approval_when": {"types": ["object"]},
   "spec/$defs/step/approval_when/*": {"types": ["array", "boolean", "integer", "string"]},
+  "spec/$defs/step/available_tools": {"types": ["array", "string"]},
   "spec/$defs/step/backend": {"types": ["string"]},
   "spec/$defs/step/base": {"types": ["string"]},
   "spec/$defs/step/billing": {"types": ["string"], "values": ["\"api\"", "\"subscription\"", "\"unknown\""]},
