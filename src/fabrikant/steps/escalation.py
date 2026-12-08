@@ -150,9 +150,10 @@ def _where(request_id: str, *, open_request: bool = True) -> str:
     notice invites no second answer (#375)."""
     from ..decisions.runlink import public_request_link
 
-    prefix = "escalation.where" if open_request else "escalation.closed_where"
     link = public_request_link(request_id)
-    return t(f"{prefix}_link", link=link) if link else t(f"{prefix}_id", id=request_id)
+    if open_request:
+        return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    return t("escalation.closed_where_link", link=link) if link else t("escalation.closed_where_id", id=request_id)
 
 
 #: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
