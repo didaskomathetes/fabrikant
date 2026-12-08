@@ -922,3 +922,28 @@ def test_xss_quoted_names_render_clickable_no_exec(xss_page):
     assert page.evaluate("state.selected") == XSS_PROJECT
     # Kein Code wurde ausgeführt (wäre bei Inline-Handler + Breakout-Name der Fall).
     assert page.evaluate("window.__pwned") is None
+
+
+def test_dashboard_is_a_top_level_view_with_charts_and_a_searchable_table(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.click("#navdashboard")
+    page.select_option("#dash-range", "all")
+    page.wait_for_selector("#dash-status")
+    assert page.is_hidden("#projects") and page.is_hidden("#detail")
+    assert page.locator("#dashboard canvas").count() == 7
+    assert page.evaluate("dash.charts.length") == 7
+    assert page.locator(".dashtile").count() == 6
+
+    page.fill("#dash-search", "no-such-loop")
+    assert page.locator(".dashtable tbody tr").inner_text().strip() == "Kein Loop passt zur Suche."
+    page.fill("#dash-search", "uitest")
+    assert page.locator(".dashtable tbody tr").count() >= 1
+    page.click(".dashtable button[data-key='loop']")
+    assert "▼" in page.locator(".dashtable button[data-key='loop']").inner_text()
+
+    page.click("#navprojects")
+    page.wait_for_selector("#dashboard", state="hidden")
+    assert page.is_visible("#projects")
+    assert page.evaluate("dash.charts.length") == 0
+    assert not errors

@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Dashboard: a top-level view (`#/dashboard`, next to Projects and Approvals) with stat tiles, charts (run status,
+  runs and shipped commits over time, approvals, cost and tokens per month, failure classes) and a searchable,
+  sortable table per loop, filtered by project and time range. It replaces the KPI side panel. New endpoint
+  `GET /api/kpis/dashboard`; Chart.js 4.6.3 (MIT) is vendored under `web/vendor/`.
 - Spec changes are `spec_change` decision requests (ADR 0078, "Stage 3: `spec_change`"; ADR 0064/0066 amended). The
   creator sends `{base_hash, patch | content, reason?}`; fabrikant stores the complete new spec (validated, the base
   text, the source revision, the expected result hash) and refuses a stale hash, an invalid or renamed spec, more than
