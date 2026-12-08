@@ -57,6 +57,7 @@ class InboxItem:
     summary:      one line saying what is to be decided (agent-made text: clients escape it).
     requested_by: who asked (run, agent, trigger).
     stale:        cannot be applied as shown any more; ``None`` = not known.
+    stale_reason: why a ``stale`` request no longer applies (stored when it went stale); ``None`` otherwise.
     queued:       a run gate was approved but the run waits for a free slot.
     decided_by, decided_at, note, result:
                   the decision of a past request (who, when, the human's note, what the effect did or why not).
@@ -76,6 +77,7 @@ class InboxItem:
     summary: str = ""
     requested_by: str = ""
     stale: bool | None = None
+    stale_reason: str | None = None
     queued: bool = False
     decided_by: str | None = None
     decided_at: str | None = None
@@ -110,6 +112,7 @@ def request_item(req: DecisionRequest) -> InboxItem:
         summary=decisions.summary(req),
         requested_by=req.requested_by,
         stale=True if req.status is DecisionStatus.STALE else None,
+        stale_reason=decisions.stale_reason_of(req),
         decided_by=req.decided_by,
         decided_at=req.decided_at,
         note=req.note,

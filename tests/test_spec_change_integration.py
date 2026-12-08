@@ -221,11 +221,22 @@ def test_a_stale_base_hash_is_refused_at_creation(project):
 def test_a_spec_that_moves_on_before_the_approval_makes_it_stale(project):
     req = service.get(_ask("p", {"loops": LINT})["id"])
     project.write_text(project.read_text() + "description: edited by hand\n")
-    assert "changed since it was read" in service.detail(req.id)["stale_reason"]
 
     decided = service.respond(req.id, "approve", None, actor=OPERATOR)
 
-    assert decided.status is S.STALE
+    assert decided.status is S.STALE and "changed since it was read" in (decided.result or "")
+    assert "lint" not in project.read_text()
+
+
+def test_reading_a_spec_change_whose_spec_moved_on_stores_it_stale(project):
+    req = service.get(_ask("p", {"loops": LINT})["id"])
+    project.write_text(project.read_text() + "description: edited by hand\n")
+
+    detail = service.detail(req.id)
+
+    assert detail["status"] == "stale" and "changed since it was read" in detail["stale_reason"]
+    with pytest.raises(RequestConflict):
+        service.respond(req.id, "approve", None, actor=OPERATOR)
     assert "lint" not in project.read_text()
 
 

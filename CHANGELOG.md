@@ -261,6 +261,19 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A pending decision request whose subject no longer applies is stored `stale`, not only shown so (#378): a
+  `git_push` whose branch moved or whose base no longer matches, a `step_run` of a PR or issue run whose item was
+  closed or merged after the request (unless the loop's `on_pr` trigger fires on closed PRs) or, for
+  `reconcile: head`, whose PR head moved, and a projects-directory `spec_change` whose spec file changed. It is found
+  when the request is opened (inbox page, `fabrikant requests show`), when someone approves it, and by the server's
+  reconcile every two minutes (host lookups cached per poll); the move `pending → stale` is a compare-and-set that
+  stores the reason and the time, so an approval racing it either wins or is refused. The waiting run ends with a
+  run-log line instead of waiting forever (an escalation run still resumes to clean up its label), so the loop's next
+  trigger redoes the work. The list API and the inbox return the stored `stale_reason`, and the inbox's "stale"
+  filter lists these requests. A check that cannot be made (the code host does not answer) never marks a request
+  stale: a `git_push` or `spec_change` approval is refused for now (`503`), a `step_run` or `human_input` stays
+  approvable. The `human_input` escalation reconcile stores a closed item's request stale through the same path.
+
 - The `answered` and `given-up` notices on an escalated PR or issue no longer end with the answer instruction
   ("Answer in the fabrikant approvals inbox, request `dr_…` (or `fabrikant requests answer dr_…` …)"), which invited
   a second answer that cannot be given. They name the request in the inbox, linked when `FABRIKANT_URL` is set; the
