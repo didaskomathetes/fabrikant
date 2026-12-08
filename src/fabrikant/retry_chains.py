@@ -463,6 +463,19 @@ def trigger_repo(spec: dict, loop_name: str, ttype: str) -> str:
     return str((trigs[0].get("repo") if trigs else None) or spec.get("github") or "")
 
 
+def pr_reconciles_per_head(spec: dict, loop_name: str) -> bool:
+    """Does the (key-giving, first) ``on_pr`` trigger reconcile per head SHA (``reconcile: head``, ADR 0023)? Then a
+    run is the work on one head, and a new head is new work."""
+    trigs = _loop_triggers(spec, loop_name, "on_pr")
+    return bool(trigs) and trigs[0].get("reconcile") == config.RECONCILE_PER_HEAD
+
+
+def parse_trigger_key(trigger_key: str) -> tuple[str, str, int] | None:
+    """``(kind, repo, number)`` of an item key (``issue:<repo>#<n>``, ``pr:<repo>#<n>``); ``None`` for another key."""
+    m = _GH_KEY_RE.match(trigger_key or "")
+    return (m.group(1), m.group(2), int(m.group(3))) if m else None
+
+
 def pr_accepts_closed(spec: dict, loop_name: str) -> bool:
     """Does the (key-giving, first) ``on_pr`` trigger also fire on
     closed PRs (``states: [.., closed]``)? Then a

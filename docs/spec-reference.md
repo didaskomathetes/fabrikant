@@ -54,6 +54,7 @@ A loop: a chain of steps started by triggers. Concrete loops need steps; templat
 | `tier` | integer | optional | Risk tier as spec data (1 = lowest, 4 = highest); mapped to gates/approvals by a single mapping function. |
 | `retry` | → `retry` | optional | Retry policy for failed runs (ADR 0036). max: 0 disables retry. Loop-level retry overrides the project-level block. |
 | `lane` | `default` \| `system` | optional | default = trigger runs wait for a slot in the worker pool (FABRIKANT_WORKERS). system = trigger runs use the system lane, a separate bounded pool (FABRIKANT_SYSTEM_WORKERS, default 2, with its own queue), so short housekeeping loops (token refresh, merge checks) never queue behind long agent runs. The lane's cap is the enforcement: beyond it, system-lane runs wait in the lane's queue. Shell steps without their own timeout get 120 s there. The step allowlist is descriptive, not proof that a loop is light: validation accepts only loops with worktree: false and light steps (shell without sandboxed, http, pr_merge, issue, notify, state, alert_route). |
+| `max_parallel` | integer | optional | Maximum parallel runs of this loop across all issues/PRs (integer >= 1; default: no loop limit), e.g. 1 for a loop that uses a host-wide resource such as a docker compose stack with fixed names and ports. Applies on top of the project's max_parallel, also to worktree: false and lane: system loops. Same rules as the project slots: a trigger run over the limit is dropped (with reconcile it fires again on the next poll); manual, chat and API runs and approved resumes wait for a free loop slot without holding a worker and without asking again for approval; a run paused for approval holds no loop slot. Per fabrikant process (ADR 0028). |
 | `exclusive_group` | string | optional | Loops with the same group never run at the same time for the same issue/PR (e.g. review-pr + pr-reply). A trigger run blocked this way is dropped like one over max_parallel (with reconcile it fires again on the next poll); queued manual runs and resumes wait. Like max_parallel and the per-loop dedup, the check for running runs is per fabrikant process (one process per project, ADR 0028); a run paused for approval holds its issue/PR across processes. |
 | `use` | string | optional | Template loop (pre-expansion): name of a <name>.loop.yaml template (ADR 0047). Expanded before validation. |
 | `with` | object | optional | Template loop (pre-expansion): parameter values for the template. |
@@ -177,7 +178,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | Field | Type | Status | Description |
 |---|---|---|---|
 | `type` | `manual` \| `cron` \| `on_file` \| `on_issue` \| `on_pr` \| `on_webhook` \| `on_alert` \| `on_slack` | required | Trigger kind. |
-| `cron` | string | optional | cron: 5-field cron expression (local time). |
+| `cron` | string | optional | cron: 5-field cron expression (local time). A due minute a slow scheduler tick jumped over fires late, once (see docs/triggers.md). |
 | `on_start` | boolean | optional | cron: fire once when the scheduler starts (default false). |
 | `glob` | string | optional | on_file: glob pattern relative to the project root (default *). |
 | `debounce` | → `numeric` | optional | on_file: seconds the newest mtime must be stable before firing (>= 0, default 60). |

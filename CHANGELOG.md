@@ -29,6 +29,15 @@ All notable changes to fabrikant are documented here. The format follows
   - An admin hard-deletes a memory (`DELETE /api/memories/<id>`, the UI, the CLI as the local admin): every version
     goes, run references stay; operators, agents and the API token cannot.
 
+- Loop-level `max_parallel` (issue #387, ADR 0028 amendment 2026-12-08): at most n runs of a loop at once across all
+  issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide docker compose stack. The project limit still
+  applies. Trigger runs over the limit are dropped and fire again on the next poll; manual, chat and API runs and
+  approved resumes wait without holding a worker and without a new approval; paused runs hold no loop slot. Applies
+  to `worktree: false` and `lane: system` loops too. `/api/schedule` shows `queue.loops` (limit, running, waiting).
+- Dashboard: a top-level view (`#/dashboard`, next to Projects and Approvals) with stat tiles, charts (run status,
+  runs and shipped commits over time, approvals, cost and tokens per month, failure classes) and a searchable,
+  sortable table per loop, filtered by project and time range. It replaces the KPI side panel. New endpoint
+  `GET /api/kpis/dashboard`; Chart.js 4.6.3 (MIT) is vendored under `web/vendor/`.
 - Spec changes are `spec_change` decision requests (ADR 0078, "Stage 3: `spec_change`"; ADR 0064/0066 amended). The
   creator sends `{base_hash, patch | content, reason?}`; fabrikant stores the complete new spec (validated, the base
   text, the source revision, the expected result hash) and refuses a stale hash, an invalid or renamed spec, more than
@@ -277,6 +286,25 @@ All notable changes to fabrikant are documented here. The format follows
   (e.g. `run:<id>`) is not that source.
 
 ### Fixed
+
+- Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
+  fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
+  the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick
+  evaluates the cron triggers of all projects before the code-host polls, the polls stop 20 s into a tick and
+  continue first in the next, and a tick over 30 s logs a warning with its slowest trigger. `GET /api/schedule` shows
+  per cron loop `next_due` and `last_fire`. Before, a slow poll could keep `token-refresh` from firing for 90 minutes.
+- A pending decision request whose subject no longer applies is stored `stale`, not only shown so (#378): a
+  `git_push` whose branch moved or whose base no longer matches, a `step_run` of a PR or issue run whose item was
+  closed or merged after the request (unless the loop's `on_pr` trigger fires on closed PRs) or, for
+  `reconcile: head`, whose PR head moved, and a projects-directory `spec_change` whose spec file changed. It is found
+  when the request is opened (inbox page, `fabrikant requests show`), when someone approves it, and by the server's
+  reconcile every two minutes (host lookups cached per poll); the move `pending → stale` is a compare-and-set that
+  stores the reason and the time, so an approval racing it either wins or is refused. The waiting run ends with a
+  run-log line instead of waiting forever (an escalation run still resumes to clean up its label), so the loop's next
+  trigger redoes the work. The list API and the inbox return the stored `stale_reason`, and the inbox's "stale"
+  filter lists these requests. A check that cannot be made (the code host does not answer) never marks a request
+  stale: a `git_push` or `spec_change` approval is refused for now (`503`), a `step_run` or `human_input` stays
+  approvable. The `human_input` escalation reconcile stores a closed item's request stale through the same path.
 
 - The `answered` and `given-up` notices on an escalated PR or issue no longer end with the answer instruction
   ("Answer in the fabrikant approvals inbox, request `dr_…` (or `fabrikant requests answer dr_…` …)"), which invited

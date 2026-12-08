@@ -11,12 +11,18 @@ beyond the stored decision; the woken run resumes at the gate (``applied``) or e
 (:func:`ends_run`). A rejection's note reaches the next attempt at the same work — a later run of the same loop on
 the same trigger key — as trusted input (:func:`earlier_rejection`, :meth:`StepRun.prompt_block`).
 
+A gate goes ``stale`` when its run no longer waits on it, and — for a run triggered by a PR or an issue — when the
+item is closed or merged after the request was made, or (``reconcile: head``) when the PR's head moved
+(:func:`item_stale_reason`, #378); the run then ends and the loop's next trigger redoes the work.
+
 Only the engine (and the migration) create ``step_run`` requests: the API and MCP refuse to
 (:attr:`StepRun.client_creatable`).
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -28,9 +34,12 @@ from ..i18n import t
 from ..runmodel import TIER_APPROVAL_STEP, ApprovalReason, DecisionStatus
 from ..secrets import secret_shapes
 from . import store as _store
-from .kinds import EffectClass, Kind, register_kind
+from .kinds import EffectClass, Kind, get_kind, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
 from .runlink import human_decision_block, waiting_on
+from .staleness import cached
+
+log = logging.getLogger("fabrikant.decisions")
 
 KIND = "step_run"
 #: Why the run waits (``subject.gate``): the step's ``approval: true``, its ``approval_when``, a dynamic gate the step
@@ -219,6 +228,7 @@ class StepRun(Kind):
     blocks = True  # the run waits on it (decision 6)
     effect = EffectClass.INTERNAL  # nothing but the stored decision and the woken run (decision 13)
     client_creatable = False  # only the engine makes one: a request no run waits on would decide nothing
+    reconcile_stale = True  # a merged PR or a new head makes the gate stale before anyone opens it (#378)
     human_withdraw = False  # it would end the run without a note: a human rejects it instead
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
@@ -263,20 +273,27 @@ class StepRun(Kind):
         return s
 
     def stale_reason(self, req: DecisionRequest) -> str:
-        """Stale once the run no longer waits on the request (it ended, was deleted or waits on another one). Not
-        while the run is ``running`` (it waits on nothing then): it made the request and is writing its pause — a
-        response in that window is kept, and the engine wakes the run once the pause is written. A running run never
-        passes a gate whose request is pending, and one whose pause was not written withdraws the request."""
+        """Stale once the run no longer waits on the request (it ended, was deleted or waits on another one), or — for
+        a run triggered by a PR or an issue — once the item is closed or merged (unless the loop's ``on_pr`` trigger
+        fires on closed PRs too) or, for ``reconcile: head``, once the PR's head moved off the head the run was
+        triggered for (#378). Not "no longer waits" while the run is ``running`` (it waits on nothing then): it made
+        the request and is writing its pause — a response in that window is kept, and the engine wakes the run once
+        the pause is written. The item is asked from the code host; if it cannot be asked, the item part counts as
+        current (unknown, never stale), like ``human_input``'s: a host outage must not block every gate of a PR or
+        issue run — the next check (a read, the reconcile) asks again."""
         from ..runmodel import RunStatus
         from ..runs import get_run
 
         run = get_run(req.run_id, req.project) if req.run_id and req.project else None
-        if run is not None and run.get("status") == RunStatus.RUNNING.value:
-            return ""
-        if run is None or waiting_on(run) != req.id:
+        running = run is not None and run.get("status") == RunStatus.RUNNING.value
+        if not running and (run is None or waiting_on(run) != req.id):
             status = (run or {}).get("status", "-")
             return t("step_run.stale_not_waiting", run_id=req.run_id or "-", status=status)
-        return ""
+        try:
+            return item_stale_reason(req)
+        except Exception as e:  # noqa: BLE001 — unknown: the gate stays as it is
+            log.info("step_run %s: the item could not be checked: %s", req.id, e)
+            return ""
 
     def apply(self, req: DecisionRequest) -> str:
         return t("step_run.applied")
@@ -295,6 +312,51 @@ class StepRun(Kind):
         if req.note:
             lines.append(t("step_run.prompt_note", note=req.note))
         return f"\n\n{header}\n{by}\n" + human_decision_block(req.id, nonce, "\n".join(lines))
+
+
+#: The head a ``reconcile: head`` run was triggered for: ``on_pr:#<n>@<sha>`` (ADR 0023; ``@u…`` is an update key).
+_HEAD_TRIGGER_RE = re.compile(r"^on_pr:#\d+@([0-9a-fA-F]{7,64})$")
+
+
+def item_stale_reason(req: DecisionRequest) -> str:
+    """Why the PR or issue a run gate's run was triggered by no longer matches the gate ("" if it does, or if the run
+    has no item): closed or merged, or — ``reconcile: head`` — a new head. Host lookups are cached per reconcile
+    poll; an error raises."""
+    from ..retry_chains import parse_trigger_key, pr_accepts_closed, pr_reconciles_per_head
+    from ..specs import load_project
+    from .human_input import fetch_item, is_closed
+
+    s = req.subject
+    key = parse_trigger_key(str(s.get("trigger_key") or ""))
+    if key is None or not req.project:
+        return ""
+    item_type, repo, number = key
+    project, loop = req.project, str(s.get("loop") or "")
+    spec = cached(("spec", project), lambda: load_project(project))
+    if not spec or spec.get("_error"):
+        raise RuntimeError(t("step_run.stale_no_spec", project=project))
+    pull_request = item_type == "pr"
+    item = fetch_item(spec, repo, number, pull_request=pull_request)
+    where = f"{'PR' if pull_request else 'issue'} {repo}#{number}"
+    closed = is_closed(item) and _closed_since(item, req.requested_at)
+    if closed and not (pull_request and pr_accepts_closed(spec, loop)):
+        merged = str(item.state).lower() == "merged" or bool((getattr(item, "raw", None) or {}).get("merged_at"))
+        return t("step_run.stale_item_closed", item=where, state="merged" if merged else "closed")
+    pinned = _HEAD_TRIGGER_RE.match(str(s.get("trigger") or ""))
+    head = str(getattr(item, "head_sha", "") or "")
+    if pull_request and pinned and head and pr_reconciles_per_head(spec, loop) and head != pinned.group(1):
+        return t("step_run.stale_head_moved", item=where, old=pinned.group(1)[:12], new=head[:12])
+    return ""
+
+
+def _closed_since(item: Any, requested_at: str) -> bool:
+    """Whether a closed item was closed (or merged) after the request was made: a run that merged its own PR before
+    its gate (a tier gate at the end of a loop) still waits on a current request. Without a time from the host it
+    counts as closed since: a closed item never keeps an approvable gate open on a guess."""
+    raw = getattr(item, "raw", None) or {}
+    closed = _parse(str(raw.get("merged_at") or raw.get("closed_at") or ""))
+    asked = _parse(requested_at)
+    return closed is None or asked is None or closed >= asked
 
 
 def migrate_waiting_runs() -> list[str]:
@@ -362,8 +424,17 @@ def _migrated_subject(record: Mapping[str, Any], approval: ApprovalRequest, spec
 
 def ends_run(req: DecisionRequest) -> bool:
     """Whether waking ``req``'s run ends it instead of resuming it: a decided ``step_run`` request that was not
-    approved (rejected, withdrawn, stale, failed). Other kinds always resume: their step reads the outcome."""
-    return req.kind == KIND and not req.is_open and req.status is not DecisionStatus.APPLIED
+    approved (rejected, withdrawn, stale, failed), or a ``stale`` request of a kind whose run ends then
+    (:attr:`~fabrikant.decisions.kinds.Kind.stale_ends_run`: ``git_push``) — the loop's next trigger redoes the work on
+    the new state. Otherwise the run resumes: its step reads the outcome."""
+    if req.is_open:
+        return False
+    if req.kind == KIND:
+        return req.status is not DecisionStatus.APPLIED
+    try:
+        return req.status is DecisionStatus.STALE and get_kind(req.kind).stale_ends_run
+    except RequestInvalid:  # an unknown kind: its step reads the outcome
+        return False
 
 
 def _parse(stamp: str) -> datetime | None:

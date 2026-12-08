@@ -52,6 +52,7 @@ EXPECTED_ACCESS = {
         "GET /api/connections",
         "GET /api/kpis",
         "GET /api/kpis/costs",
+        "GET /api/kpis/dashboard",
         "GET /api/metrics",
     ],
     OPER: [

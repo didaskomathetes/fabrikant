@@ -666,7 +666,7 @@ def cmd_requests(args):
             print(t("cli.request_id_required"))
             sys.exit(2)
         if args.action == "show":
-            _print_request(decision_service.detail(args.id))
+            _print_request(decision_service.detail(args.id, wake=_wake_sync))
             return
         give_up = args.action == "reject"  # the explicit rejection: gives up a human_input question
         if args.action == "answer":  # a human_input request (ADR 0078 stage 2): a choice or a text

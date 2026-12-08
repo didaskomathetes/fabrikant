@@ -88,6 +88,7 @@ function i18nApply() {
   }
   if (state.online !== undefined) setHealth(state.online);
   renderInboxCount();
+  renderDashboard();
   if (inbox.route && inbox.route.id) renderInboxDetail();
   else if (inbox.route) renderInbox();
   if (memoryView.route) renderMemory();
@@ -515,14 +516,20 @@ function applyRoute() {
   inbox.route = r;
   memoryView.route = mr;
   inbox.actionError = "";
+  const dashRoute = parseDashRoute(location.hash);
+  const projectView = !r && !mr && !dashRoute;
   $("#inbox").classList.toggle("hidden", !r);
   $("#memory").classList.toggle("hidden", !mr);
-  $("#projects").classList.toggle("hidden", !!(r || mr));
-  $("#detail").classList.toggle("hidden", !!(r || mr));
-  $("#navprojects").classList.toggle("active", !r && !mr);
+  $("#dashboard").classList.toggle("hidden", !dashRoute);
+  $("#projects").classList.toggle("hidden", !projectView);
+  $("#detail").classList.toggle("hidden", !projectView);
+  $("#navprojects").classList.toggle("active", projectView);
   $("#inboxlink").classList.toggle("active", !!r);
   $("#navmemory").classList.toggle("active", !!mr);
+  $("#navdashboard").classList.toggle("active", !!dashRoute);
   if (mr) loadMemoryRoute(mr);
+  if (dashRoute) openDashboard(dashRoute);
+  else closeDashboard();
   if (!r) return;
   if (r.id) {
     loadInboxDetail(r);
@@ -4004,7 +4011,9 @@ function renderQueue() {
   const approval = q.approval || [];
   const chips = (q.projects || []).map((p) =>
     `<span class="sched-chip" title="${esc(t("sched.slotsTitle", { name: p.name, used: p.slots_used, limit: p.slots_limit }))}">${esc(p.name)} ${p.slots_used}/${p.slots_limit}</span>`
-  ).join(" ");
+  ).concat((q.loops || []).map((l) =>
+    `<span class="sched-chip" title="${esc(t("sched.loopSlotsTitle", { name: `${l.project}/${l.loop}`, used: l.running, limit: l.limit, waiting: l.waiting }))}">${esc(l.project)}/${esc(l.loop)} ${l.running}/${l.limit}${l.waiting ? ` +${l.waiting}` : ""}</span>`
+  )).join(" ");
   const head = `<div class="sched-sec" title="${esc(t("sched.queueTitle"))}">${esc(t("sched.queueSection"))}</div>
     <div class="sched-queue-summary">${esc(t("sched.queueSummary", { workers: pool.workers, q: pool.queue, r: running.length }))} ${chips}</div>`;
   if (!running.length && !queued.length && !approval.length) {
@@ -4057,52 +4066,6 @@ async function refreshSchedule() {
     return;
   }
   if (state.schedOpen) renderSchedule();
-}
-
-// KPI panel (Issue #127): factory KPIs per project from GET /api/kpis.
-function fmtKpiRate(r) {
-  return r === null || r === undefined ? "—" : `${Math.round(r * 100)} %`;
-}
-
-function renderKpiRow(name, k) {
-  const ct = k.cycle_time_s || {};
-  const cycle = ct.avg === null || ct.avg === undefined ? "—" : fmtDur(Math.round(ct.avg));
-  const rt = k.runtime_s || {};
-  const runtime = rt.count ? `${fmtDur(Math.round(rt.avg))} / ${fmtDur(Math.round(rt.total))}` : "—";
-  return `<div class="schedrow">
-    <div class="schedrow-main"><span class="schedname">${esc(name)}</span></div>
-    <span title="${esc(t("kpis.runsTitle"))}">${esc(t("kpis.runs"))}: ${k.passed || 0} ✔ / ${k.failed || 0} ✖ (${k.runs || 0})</span>
-    <span title="${esc(t("kpis.runtimeTitle"))}">${esc(t("kpis.runtime"))}: ${esc(runtime)}</span>
-    <span title="${esc(t("kpis.costTitle"))}">${esc(t("kpis.cost"))}: ${esc(fmtCost(k.cost) || "—")}</span>
-    <span title="${esc(t("kpis.cycleTitle"))}">${esc(t("kpis.cycle"))}: ${esc(cycle)} (${ct.count || 0})</span>
-    <span title="${esc(t("kpis.vetoTitle"))}">${esc(t("kpis.veto"))}: ${esc(fmtKpiRate(k.judge_veto_rate))}</span>
-    <span title="${esc(t("kpis.escapeTitle"))}">${esc(t("kpis.escape"))}: ${esc(fmtKpiRate(k.defect_escape_rate))}
-      (${k.defects_caught}/${k.defects_escaped})</span>
-  </div>`;
-}
-
-async function refreshKpis() {
-  let data;
-  try {
-    data = await api("/api/kpis");
-  } catch (e) {
-    $("#kpibody").innerHTML = `<div class="sched-err">${esc(t("kpis.loadFailed", { error: e.message }))}</div>`;
-    return;
-  }
-  const names = Object.keys(data.projects || {});
-  const rows = names.flatMap((p) => [
-    renderKpiRow(p, data.projects[p]),
-    ...Object.entries(data.projects[p].loops || {}).map(([l, k]) => renderKpiRow(`${p}/${l}`, k)),
-  ]);
-  $("#kpibody").innerHTML = names.length
-    ? renderKpiRow(t("kpis.total"), data.total) + rows.join("")
-    : `<div class="sched-empty">${esc(t("kpis.empty"))}</div>`;
-}
-
-function setKpis(open) {
-  $("#kpipanel").classList.toggle("hidden", !open);
-  $("#kpitoggle").classList.toggle("active", open);
-  if (open) refreshKpis();
 }
 
 // One-time form (⏱ button of a row). Rebuilt only on open/close —
@@ -4209,8 +4172,6 @@ $("#llmhint").addEventListener("click", openSettings);
 $("#chatclose").addEventListener("click", () => setChat(false));
 $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").classList.contains("hidden")));
 $("#schedclose").addEventListener("click", () => setSchedule(false));
-$("#kpitoggle").addEventListener("click", () => setKpis($("#kpipanel").classList.contains("hidden")));
-$("#kpiclose").addEventListener("click", () => setKpis(false));
 $("#chatform").addEventListener("submit", chatSend);
 $("#llmselect").addEventListener("change", (e) => setLlm(e.target.value));
 $("#langtoggle").addEventListener("click", toggleLang);
@@ -4239,6 +4200,9 @@ $("#runactions").addEventListener("click", (e) => {
   if (el) resumeDecidedRun(el.dataset.project, el.dataset.run);
 });
 $("#inbox").addEventListener("change", onInboxChange);
+$("#dashboard").addEventListener("click", onDashboardClick);
+$("#dashboard").addEventListener("change", onDashboardChange);
+$("#dashboard").addEventListener("input", onDashboardInput);
 $("#memory").addEventListener("click", onMemoryClick);
 $("#memory").addEventListener("change", onMemoryChange);
 window.addEventListener("hashchange", applyRoute);

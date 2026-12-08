@@ -48,6 +48,7 @@ from ..secrets import secret_shapes
 from ..validation import validate_branch_name
 from .kinds import EffectClass, Kind, SubjectStale, register_kind
 from .model import Actor, DecisionRequest, RequestInvalid
+from .staleness import cached
 
 KIND = "git_push"
 MERGED_MAX = 8  # published commits a request's change may have been merged with (an octopus beyond is refused)
@@ -431,6 +432,7 @@ class GitPush(Kind):
     name = KIND
     blocks = True  # default: a run that pushes waits; the pr_review fixer makes non-blocking requests
     effect = EffectClass.EXTERNAL  # reconciled by find_applied (the Fabrikant-Decision trailer)
+    reconcile_stale = True  # a moved branch makes a pending request stale before anyone opens it (#378)
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         branch = _require_str(subject, "branch")
@@ -531,25 +533,27 @@ class GitPush(Kind):
         }
 
     def stale_reason(self, req: DecisionRequest) -> str:
+        """Stale once the remote branch moved off ``base_sha`` (or, for a new branch, exists now), a base commit is
+        not published, or the patch no longer applies on its base. The remote is asked, not a tracking ref; an error
+        asking it (or fetching the base) raises — unknown, never stale."""
         s = req.subject
-        proj = Project.load(req.project)
-        remote = proj.remote_head(str(s["branch"]))
+        branch, base = str(s["branch"]), str(s["base_sha"])
+        proj = cached(("git_push.project", req.project), lambda: Project.load(req.project))
+        remote = cached(("git_push.remote_head", str(proj.top), branch), lambda: proj.remote_head(branch))
         if s["new_branch"] and remote is not None:
-            return t("git_push.stale_branch_exists", branch=s["branch"], remote=remote[:12])
-        if not s["new_branch"] and remote != s["base_sha"]:
-            return t(
-                "git_push.stale_moved", branch=s["branch"], base=str(s["base_sha"])[:12], remote=(remote or "-")[:12]
-            )
+            return t("git_push.stale_branch_exists", branch=branch, remote=remote[:12])
+        if not s["new_branch"] and remote != base:
+            return t("git_push.stale_moved", branch=branch, base=base[:12], remote=(remote or "-")[:12])
+        proj.ensure_base(branch, base)
+        if s["new_branch"] and not proj.published(base):
+            return t("git_push.base_not_published", base=base[:12])
+        for sha in merged_of(s):
+            if not proj.published(sha):
+                return t("git_push.base_not_published", base=sha[:12])
         try:
-            proj.ensure_base(str(s["branch"]), str(s["base_sha"]))
-            if s["new_branch"] and not proj.published(str(s["base_sha"])):
-                return t("git_push.base_not_published", base=str(s["base_sha"])[:12])
-            for sha in merged_of(s):
-                if not proj.published(sha):
-                    return t("git_push.base_not_published", base=sha[:12])
             with proj.temp_index() as env:
                 proj.apply_on_base(s, env, check=True)
-        except GitError as e:
+        except GitError as e:  # local: the patch does not apply on the base (a missing base commit included)
             return t("git_push.stale_does_not_apply", error=e)
         return ""
 
