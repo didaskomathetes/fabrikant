@@ -11,14 +11,20 @@ All notable changes to fabrikant are documented here. The format follows
 - Spec changes are `spec_change` decision requests (ADR 0078, "Stage 3: `spec_change`"; ADR 0064/0066 amended). The
   creator sends `{base_hash, patch | content, reason?}`; fabrikant stores the complete new spec (validated, the base
   text, the source revision, the expected result hash) and refuses a stale hash, an invalid or renamed spec, more than
-  256 KiB and secret values the change adds (a masked value sent back keeps the spec's own). The inbox shows the whole
-  file diff beside the complete new spec (kept secrets masked).
+  256 KiB and secret values the change adds. A masked value (`***redacted***`, `[REDACTED]`) sent back exactly as read
+  keeps the spec's own — restored only from the same item (key, the step with the same `name`, or the one equal once
+  masked), never by position; a mask in a changed text, a moved one, or one on a line the change adds is refused. The
+  inbox shows the whole file diff beside the complete new spec (kept secrets masked; a line whose secret changed
+  behind the same mask is marked). Agents (`get_decision_request`, chat and MCP) read a request without its spec
+  texts: the masked review has them.
   - A projects-directory spec is written when a human operator approves (reject needs a note), with a compare-and-set
     on the file hash and a `.bak`; startup reconciliation compares the file with the expected result hash. Refused on
     Kubernetes.
-  - A target-repository spec (`.fabrikant/fabrikant.yaml`) gets a branch `fabrikant/spec-change/<id>` and a pull
-    request when the request is created; the server's reconcile mirrors a merge as `applied` and a close as
-    `rejected`, and fabrikant refuses a response.
+  - A target-repository spec (`.fabrikant/fabrikant.yaml`) gets a branch `fabrikant/spec-change/<id>`, started at the
+    commit the spec was read from (an upstream change since is a conflict, never reverted), and a pull request when
+    the request is created; the server's reconcile mirrors a merge as `applied` and a close as `rejected`, and
+    fabrikant refuses a response. A passing host failure leaves the request pending for the reconcile (logged, backed
+    off); a withdrawal closes the pull request with a comment. This writes a ref outside the push service (#338).
   - The chat copilot's one write tool, `create_spec_change` (logged-in `operator` and up, as `chat:<user>`); its prompt carries the latest decisions on each
     project's spec changes as trusted `<human_decision>` blocks, so a rejection's note steers the next suggestion.
     MCP clients use `create_decision_request` with `kind: spec_change` (only with `--allow-spec-write`).
@@ -220,6 +226,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
+  commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
+  GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
+  exist yet).
 - **Breaking:** the chat refuses a CLI provider without the sandbox (`FABRIKANT_SANDBOX=1` and a runtime with a chat
   profile; with tools also the listener and its URL) instead of running it on the host; choose an HTTP provider or
   set the sandbox up. `llm` steps are unchanged.
