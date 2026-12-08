@@ -66,6 +66,45 @@ def test_a_viewer_cannot_ask_for_a_change_an_operator_can(project):
     assert (req.source, req.requested_by) == ("chat:ada", "chat:ada")
 
 
+def test_the_tool_checks_the_role_itself_also_outside_the_registry(project):
+    """The MCP app may reach the tool function without the registry's check: the function refuses a viewer (and a
+    call without a chat principal) on its own."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from fabrikant import mcp_server
+
+    h = specs.spec_hash(project)
+    patch = mcp_server.SpecPatch(description="d")
+    with pytest.raises(ToolError, match="create_spec_change"), copilot_scope.acting(_scope(role=auth.VIEWER)):
+        tools.create_spec_change("p", h, patch, "why")
+    with pytest.raises(ToolError):
+        tools.create_spec_change("p", h, patch, "why")  # no chat principal at all
+    assert service.list_requests(store.Query(kind="spec_change")).items == []
+    with copilot_scope.acting(_scope(role=auth.OPERATOR)):
+        assert tools.create_spec_change("p", h, patch, "why")["status"] == "pending"
+
+
+def test_a_request_never_writes_outside_the_projects_directory(project, tmp_path):
+    """A subject whose path leaves PROJECTS_DIR (forged in the store) is stale, never written."""
+    import dataclasses
+
+    req = service.get(_ask("p", {"loops": LINT})["id"])
+    outside = config.PROJECTS_DIR.parent / "outside.fabrikant.yaml"
+    outside.write_text(req.subject["base"])
+    forged = dataclasses.replace(
+        req,
+        subject={**req.subject, "spec": {**req.subject["spec"], "path": "../outside.fabrikant.yaml"}},
+    )
+    kind = spec_change.SpecChange()
+    with pytest.raises(spec_change.SubjectStale, match="outside"):
+        kind.apply(forged)
+    assert outside.read_text() == req.subject["base"]
+    assert kind.stale_reason(forged) and kind.find_applied(forged) is None
+    root = dataclasses.replace(req, subject={**req.subject, "spec": {**req.subject["spec"], "path": ""}})
+    with pytest.raises(spec_change.SubjectStale):
+        kind.apply(root)
+
+
 # ---------------------------------------------------------------- fixtures
 
 

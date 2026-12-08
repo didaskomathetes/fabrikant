@@ -1266,7 +1266,12 @@ def test_github_commit_files_bases_a_new_branch_on_start_sha(monkeypatch):
 
     monkeypatch.setattr(GitHubProvider, "_api", api)
     sha = GitHubProvider().commit_files(
-        "o/n", "fabrikant/spec-change/dr_1", "m", [{"path": "a", "content": "1"}], start_branch="main", start_sha="s" * 40
+        "o/n",
+        "fabrikant/spec-change/dr_1",
+        "m",
+        [{"path": "a", "content": "1"}],
+        start_branch="main",
+        start_sha="s" * 40,
     )
     assert sha == "new"
     assert [p for m, p, _ in calls if m == "GET" and "/git/ref/heads/" in p] == [
