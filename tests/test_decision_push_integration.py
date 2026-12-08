@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import pytest
+from helpers import approve_gate
 from test_apicommit import FakeGitHub
 
 from fabrikant import branchprotection, engine, gitops
@@ -392,6 +393,7 @@ def test_a_resumed_run_does_not_bind_its_push_branch_from_a_step_output(host, pr
     assert rec["status"] == "needs_approval" and not rec.get("push_branch")
     assert rec["vars"]["state_value"] == "agent-chosen"
 
+    approve_gate(PROJECT, rec["id"])
     resumed = run_loop(PROJECT, LOOP, trigger="approve", resume_id=rec["id"])
 
     assert not resumed.get("push_branch") and not get_run(rec["id"], PROJECT).get("push_branch")

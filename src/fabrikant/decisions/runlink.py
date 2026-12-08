@@ -23,6 +23,12 @@ DECISION_CTX = "_decision_request"
 #: ctx key of the answered ``human_input`` request of the run's item (ADR 0078, "Stage 2: ``human_input``"): set by
 #: the engine at run start and resume, from the store; only ever a :class:`HumanAnswer`, never persisted.
 HUMAN_ANSWER_CTX = "_human_answer"
+#: ctx key of the ``step_run`` decisions that reach a run's prompts (ADR 0078, "Stage 2: ``step_run``", 4): the
+#: rejection of an earlier attempt at the same work and the note of the approval the run resumed from. Set by the
+#: engine from the store; only ever a tuple of :class:`HumanAnswer`, never persisted.
+GATE_DECISIONS_CTX = "_gate_decisions"
+#: Prompt tag of a trusted human decision (neutralized in every other prompt text, :mod:`fabrikant.context`).
+PROMPT_TAG = "human_decision"
 #: Run variables a resumed run gets: the request id, its status, the response, the human's note, the effect result.
 DECISION_VARS = ("decision_request", "decision_status", "decision_response", "decision_note", "decision_result")
 #: Prefix of the decision run variables: only the engine sets them (start variables with it are dropped).
@@ -37,6 +43,18 @@ class HumanAnswer:
 
     request: DecisionRequest
     nonce: str
+
+
+def human_decision_block(request_id: str, nonce: str, text: str) -> str:
+    """``<human_decision nonce="…" name="<request id>">text</human_decision>``: the frame of what a human decided and
+    wrote, with the run's nonce (tag break-outs in ``text`` are neutralized)."""
+    import html
+
+    from ..context import prompt_block
+
+    return prompt_block(PROMPT_TAG, request_id, text).replace(
+        f'<{PROMPT_TAG} name="', f'<{PROMPT_TAG} nonce="{html.escape(nonce, quote=True)}" name="', 1
+    )
 
 
 def run_vars(req: DecisionRequest) -> dict[str, str]:

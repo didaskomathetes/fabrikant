@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -39,6 +40,12 @@ def register_secret(value: str) -> None:
     with _env_lock:
         if len(value) >= MIN_SECRET_LEN and value not in _runtime_secrets:
             _runtime_secrets.append(value)
+
+
+def unregister_secret(value: str) -> None:
+    """Stop masking a value registered with :func:`register_secret` (a short-lived credential that was revoked)."""
+    with _env_lock, contextlib.suppress(ValueError):
+        _runtime_secrets.remove(value)
 
 
 def register_source(source: Callable[[], list[str]]) -> None:

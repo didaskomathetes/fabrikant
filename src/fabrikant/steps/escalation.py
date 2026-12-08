@@ -15,7 +15,8 @@ state, the label and the comment are its notification:
    (``context.escalation``, set by fabrikant) and get label and notice handling; API/MCP questions never do.
 2. Woken by the response (the request object under ``DECISION_CTX``, never from comments):
    - **answered** (``applied``): label removed, fresh round budget (``grant_rounds``, ctx ``GRANT_ROUNDS_CTX``),
-     a notification without the answer. The answer reaches later runs on the item as a trusted value (engine).
+     a notification that quotes the answer for people without inbox access. The answer reaches later runs on the
+     item as a trusted value (engine), never from the comment.
    - **given up** (``rejected``): the label stays, no loop picks the item up; a notification. Closing the PR is
      left to the human.
    - ``stale``/``withdrawn``/``failed``: the label is removed unless another request about the item is open.
@@ -36,7 +37,9 @@ Step-Def:
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from .. import config
 from ..context import _substitute
@@ -45,6 +48,7 @@ from ..decisions.runlink import DECISION_CTX
 from ..failures import ConfigError
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..secrets import secret_shapes
 
 COMMENTS_PER_PAGE = 100
 MAX_WHY_CHARS = 1500  # keep the reason in the gate short; the link leads to the full comment
@@ -140,23 +144,101 @@ def _notice_marker(request_id: str, event: str) -> str:
     return NOTICE_MARKER.format(id=request_id, event=event)
 
 
-def _where(request_id: str) -> str:
-    """Where to answer: the request's page when a public base URL is configured, otherwise its id."""
+def _where(request_id: str, *, open_request: bool = True) -> str:
+    """Where the request is: its page when a public base URL is configured, otherwise its id. For an open request
+    the text says where to answer it (inbox or CLI); once it is answered or given up only where to find it, so the
+    notice invites no second answer (#375)."""
     from ..decisions.runlink import public_request_link
 
     link = public_request_link(request_id)
-    return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    if open_request:
+        return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    return t("escalation.closed_where_link", link=link) if link else t("escalation.closed_where_id", id=request_id)
 
 
-def notice(request_id: str, event: str, *, kind: str = "", question: str = "") -> str:
-    """Text of a notification comment (never the answer: a PR comment is not the channel for it)."""
-    where = _where(request_id)
-    texts = {
-        "asked": lambda: t("escalation.notice_asked", kind=kind, question=question, where=where),
-        "answered": lambda: t("escalation.notice_answered", where=where),
-        "given-up": lambda: t("escalation.notice_given_up", where=where),
-    }
-    return f"{texts[event]()}\n\n{_notice_marker(request_id, event)}"
+#: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
+#: the inbox.
+NOTICE_QUOTE_MAX_CHARS = 3000
+_ZWSP = "\u200b"
+# What the code host would turn into a side effect or active content, and how it is made inert. A zero-width space
+# breaks a token without changing what people read; it is inserted inside code spans too (a code span cannot be told
+# apart reliably from an unclosed backtick, and a missed one would ping or link).
+_NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # `@name` / `@org/team` would ping people (not an e-mail address: a word character before `@`).
+    (re.compile(r"(?<!\w)@(?=[A-Za-z0-9])"), "@" + _ZWSP),
+    # `#123`, `org/repo#123` and `GH-123` would cross-reference the item: a backlink on it.
+    (re.compile(r"#(?=\d)"), "#" + _ZWSP),
+    (re.compile(r"\b(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + _ZWSP),
+    # `[text](url)`, `[text][ref]` and `![alt](src)` (an image is fetched by every reader) render no link or image.
+    (re.compile(r"!(?=\[)"), r"\\!"),
+    (re.compile(r"\["), r"\\["),
+    # `https://…` and `www.…` would be autolinked.
+    (re.compile(r"(?<=://)|(?<=\bwww\.)", re.IGNORECASE), _ZWSP),
+    # `<` that starts an HTML tag, comment or `<url>` autolink: a forged marker, `<!--` hiding text,
+    # `</blockquote>`, `<details>`, and the `<human_decision>` prompt tag (builders read PR comments; same `&lt;` as
+    # fabrikant.context.neutralize_prompt_tags).
+    (re.compile(r"<(?=[!/?A-Za-z])"), "&lt;"),
+)
+
+
+def _neutralize(text: str) -> str:
+    """Quoted request text made inert: no mention pings, cross-references, links, images, HTML tags or comments
+    (markers, prompt tags)."""
+    for pattern, replacement in _NEUTRALIZERS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _quoted(heading: str, text: str) -> str:
+    """``text`` (agent- or human-written) as a quote under ``heading``: neutralized, truncated, every line quoted
+    (so nothing in it can end the quote)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    cut = len(text) > NOTICE_QUOTE_MAX_CHARS
+    if cut:
+        text = text[:NOTICE_QUOTE_MAX_CHARS].rstrip()
+    lines = [f"> {line}" if line.strip() else ">" for line in _neutralize(text).split("\n")]
+    out = f"#### {heading}\n\n" + "\n".join(lines)
+    return out + ("\n\n" + t("escalation.notice_truncated") if cut else "")
+
+
+def _question_text(subject: Mapping[str, Any]) -> str:
+    """The question as the inbox shows it: the question, why it is asked, the options (``what``, numbered
+    ``choices``)."""
+    parts = [str(subject.get("question") or "").strip()]
+    if why := str(subject.get("why") or "").strip():
+        parts.append(f"**{t('escalation.notice_why')}**\n{why}")
+    choices = [str(c) for c in subject.get("choices") or []]
+    what = str(subject.get("what") or "").strip()
+    if what or choices:
+        numbered = "\n".join(f"{n}. {c}" for n, c in enumerate(choices, 1))
+        parts.append("\n".join([f"**{t('escalation.notice_options')}**", *(p for p in (what, numbered) if p)]))
+    return "\n\n".join(p for p in parts if p)
+
+
+def notice(req: DecisionRequest, event: str) -> str:
+    """Text of a notification comment about ``req``. The asked notice quotes the question (with why and the
+    options) and links the marker comment it was made from, so people without inbox access see what is asked;
+    the answered notice quotes the answer (trusted human text; it reaches the work from the store, never from this
+    comment) unless it looks like a secret (the comment may be public). Quoted text is neutralized; the marker keeps the comment out of the builder's new comments."""
+    where = _where(req.id, open_request=event == "asked")
+    if event == "asked":
+        quoted = _quoted(t("escalation.notice_question"), _question_text(req.subject))
+        if marker := _marker(req):
+            quoted += "\n\n" + t("escalation.notice_source", link=marker)
+        text = t("escalation.notice_asked", kind=req.subject.get("kind", ""), question=quoted, where=where)
+    elif event == "answered":
+        text = t("escalation.notice_answered", where=where)
+        if answer := str(req.response or "").strip():
+            # The comment is public on a public repository: a secret-shaped answer stays in the inbox.
+            withheld = bool(secret_shapes(answer))
+            text += "\n\n" + (
+                t("escalation.notice_answer_withheld") if withheld else _quoted(t("escalation.notice_answer"), answer)
+            )
+    elif event == "given-up":
+        text = t("escalation.notice_given_up", where=where)
+    else:
+        raise ValueError(f"unknown notice event {event!r}")
+    return f"{text}\n\n{_notice_marker(req.id, event)}"
 
 
 def question(kind: str) -> str:
@@ -290,7 +372,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
         provider,
         repo,
         number,
-        notice(req.id, "asked", kind=req.subject["kind"], question=req.subject["question"]),
+        notice(req, "asked"),
         pull_request=pull_request,
     )
     emit(f"  ⚠ escalated ({esc.kind}): {esc.url or item.url}")
@@ -353,11 +435,11 @@ def _after_decision(
         removed = False
         if not _other_open(ctx, repo, number, pull_request, decided.id):
             removed = _remove_label(provider, repo, number, label, pull_request=pull_request)
-        _post(provider, repo, number, notice(decided.id, "answered"), pull_request=pull_request)
+        _post(provider, repo, number, notice(decided, "answered"), pull_request=pull_request)
         state = t("escalation.label_removed", label=label) if removed else t("escalation.label_kept", label=label)
         return {"ok": True, "summary": t("escalation.answered", number=number, id=decided.id, state=state, n=granted)}
     if status is DecisionStatus.REJECTED:
-        _post(provider, repo, number, notice(decided.id, "given-up"), pull_request=pull_request)
+        _post(provider, repo, number, notice(decided, "given-up"), pull_request=pull_request)
         return {"ok": True, "summary": t("escalation.given_up", number=number, id=decided.id, label=label)}
     if not _other_open(ctx, repo, number, pull_request, decided.id):
         _remove_label(provider, repo, number, label, pull_request=pull_request)
@@ -512,7 +594,7 @@ def migrate_waiting_runs() -> list[str]:
         try:
             with project_github(spec), spec_context(spec):
                 provider = get_provider(repo, spec)
-                body = notice(req.id, "asked", kind=subject["kind"], question=subject["question"])
+                body = notice(req, "asked")
                 _post(provider, repo, int(subject["item"]["number"]), body, pull_request=pull_request)
         except Exception as e:  # noqa: BLE001 — the notification is best effort, the request is what counts
             print(t("escalation.notify_failed", id=req.id, error=e))
@@ -588,44 +670,30 @@ def reconcile_open_requests(projects: dict) -> list[str]:
       again.
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
-    from ..decisions import human_input, store
-    from ..decisions.model import DecisionError, DecisionsUnsupported
-    from ..gitops import project_github
-    from ..hosting import spec_context
-    from ..runmodel import DecisionStatus
+    from ..decisions import human_input, staleness
+    from ..decisions.model import DecisionsUnsupported
 
     try:
         pending = _pending_human_input()
     except DecisionsUnsupported:
         return []
     acted: list[str] = []
-    for req in pending:
-        spec = projects.get(req.project or "")
-        if not spec or spec.get("_error") or not human_input.is_escalation(req):
-            continue  # a question asked over the API or MCP: no host side effects
-        s = req.subject
-        repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
-        label = escalation_label(spec, repo)
-        try:
-            with project_github(spec), spec_context(spec):
-                provider = get_provider(repo, spec)
-                item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-            if str(item.state or "").lower() in ("closed", "merged"):
-                try:
-                    done = store.decision_store().transition(
-                        req.id,
-                        DecisionStatus.STALE,
-                        expect=[DecisionStatus.PENDING],
-                        decided_by="system:reconcile",
-                        decided_at=store.utc_now(),
-                        result=t("escalation.item_closed"),
-                    )
-                except DecisionError:
-                    continue
-                acted.append(req.id)
-                _wake(done)
-            elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
-                acted.append(req.id)
-        except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
-            print(t("escalation.reconcile_failed", id=req.id, error=e))
+    with staleness.host_lookups():
+        for req in pending:
+            spec = projects.get(req.project or "")
+            if not spec or spec.get("_error") or not human_input.is_escalation(req):
+                continue  # a question asked over the API or MCP: no host side effects
+            s = req.subject
+            repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
+            label = escalation_label(spec, repo)
+            try:
+                item = human_input.fetch_item(spec, repo, number, pull_request=pull_request)
+                if human_input.is_closed(item):
+                    # The one stale transition (compare-and-set, reason and time stored, the run woken once).
+                    if staleness.mark_stale(req, t("escalation.item_closed"), wake=_wake) is not None:
+                        acted.append(req.id)
+                elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
+                    acted.append(req.id)
+            except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
+                print(t("escalation.reconcile_failed", id=req.id, error=e))
     return acted

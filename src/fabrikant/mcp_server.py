@@ -14,7 +14,8 @@ if the client kills it, the next fabrikant server start reaps the orphaned runs.
 
 Tools are *registered* only when their gate is open, so a hidden tool is also refused at call
 time (unknown tool). Gates: ``--read-only`` hides everything that changes state and wins over
-the opt-ins ``--allow-approvals`` and ``--allow-spec-write``.
+the opt-in ``--allow-spec-write``. An MCP client never decides a run gate or any other decision request (ADR 0078
+decision 5): the former opt-in ``--allow-approvals`` offers nothing any more and only warns.
 
 Run it with ``fabrikant mcp`` or the ``fabrikant-mcp`` console script.
 """
@@ -36,12 +37,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, engine, spec_proposals
-from .chat import _chat_resume, wake_waiting_run
+from . import config, engine
+from .chat import wake_waiting_run
 from .decisions import api as decision_api
 from .decisions import service as decision_service
 from .decisions.model import Actor, DecisionError
 from .engine import start_priority_run
+from .i18n import t
 from .runs import (
     get_run,
     get_run_log,
@@ -59,10 +61,13 @@ try:
     SERVER_VERSION = importlib.metadata.version("fabrikant")
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
     SERVER_VERSION = "0.0.0+unknown"
-MCP_ACTOR = "mcp"  # audit actor for actions taken through the MCP endpoint
+MCP_ACTOR = "mcp"
+SPEC_CHANGE_KIND = "spec_change"  # audit actor for actions taken through the MCP endpoint
 READ_ONLY_ENV = "FABRIKANT_MCP_READONLY"  # truthy → mutating tools are hidden and refused
-ALLOW_APPROVALS_ENV = "FABRIKANT_MCP_ALLOW_APPROVALS"  # truthy → approve_run/reject_run are offered (opt-in)
-ALLOW_SPEC_WRITE_ENV = "FABRIKANT_MCP_ALLOW_SPEC_WRITE"  # truthy → propose_spec_change & co. are offered (opt-in)
+# Former opt-in for approve_run/reject_run, removed with ADR 0078 "Stage 2: step_run": agents never decide. Still
+# accepted (a launch configuration that sets it keeps working), it only warns.
+ALLOW_APPROVALS_ENV = "FABRIKANT_MCP_ALLOW_APPROVALS"
+ALLOW_SPEC_WRITE_ENV = "FABRIKANT_MCP_ALLOW_SPEC_WRITE"  # truthy → spec_change requests may be created (opt-in)
 _TRUTHY = ("1", "true", "yes", "on")
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 1000
@@ -83,7 +88,6 @@ class McpOptions:
     """Which tool groups this server instance offers (CLI flags and env vars, OR-ed)."""
 
     read_only: bool = False
-    allow_approvals: bool = False
     allow_spec_write: bool = False
 
     @classmethod
@@ -94,10 +98,12 @@ class McpOptions:
         allow_approvals: bool = False,
         allow_spec_write: bool = False,
     ) -> McpOptions:
-        """Options from the environment; a ``True`` argument (CLI flag) switches the option on."""
+        """Options from the environment; a ``True`` argument (CLI flag) switches the option on. ``allow_approvals``
+        (``--allow-approvals``, :data:`ALLOW_APPROVALS_ENV`) is accepted and ignored with a warning."""
+        if allow_approvals or _env_flag(ALLOW_APPROVALS_ENV):
+            print(t("mcp.allow_approvals_removed"), file=sys.stderr)
         return cls(
             read_only=read_only or _env_flag(READ_ONLY_ENV),
-            allow_approvals=allow_approvals or _env_flag(ALLOW_APPROVALS_ENV),
             allow_spec_write=allow_spec_write or _env_flag(ALLOW_SPEC_WRITE_ENV),
         )
 
@@ -109,10 +115,12 @@ class McpOptions:
             return False
         return {
             Gate.MUTATING: True,
-            # Approve/reject are the human gate; a prompt-injected agent must not get them by default.
-            Gate.APPROVAL: self.allow_approvals,
             Gate.SPEC_WRITE: self.allow_spec_write,
         }[gate]
+
+
+#: The options of the server this process serves (set by :func:`build_server`; the spec-write gate reads them).
+_active_options: McpOptions | None = None
 
 
 class Gate(StrEnum):
@@ -120,7 +128,6 @@ class Gate(StrEnum):
 
     READ = "read"
     MUTATING = "mutating"
-    APPROVAL = "approval"
     SPEC_WRITE = "spec_write"
 
 
@@ -241,14 +248,6 @@ class ApprovalList(BaseModel):
     count: int
 
 
-class ResumeResult(BaseModel):
-    """Result of ``approve_run`` / ``reject_run``."""
-
-    ok: bool
-    reply: str
-    run_id: str
-
-
 class SpecPatch(BaseModel):
     """A change to a project spec (same shape as ``PUT /api/projects/<name>/spec``).
 
@@ -266,24 +265,6 @@ class SpecPatch(BaseModel):
     def to_payload(self) -> dict[str, Any]:
         """Payload for :meth:`fabrikant.specs.SpecUpdate.from_payload` (unset fields omitted)."""
         return self.model_dump(exclude_none=True, exclude_defaults=True)
-
-
-class ProposalInfo(BaseModel):
-    """A spec-change proposal. Never echoes spec contents (they may hold secrets)."""
-
-    id: str
-    project: str
-    status: spec_proposals.ProposalStatus
-    changes: list[str]
-    proposed_by: str
-    next_step: str = ""
-
-
-class ProposalList(BaseModel):
-    """Result of ``list_spec_proposals``."""
-
-    proposals: list[ProposalInfo]
-    count: int
 
 
 # --------------------------------------------------------------------------- #
@@ -465,31 +446,6 @@ def start_run(
     return StartedRun(started=not queued, queued=queued, project=project, loop=loop, run_id=run_id)
 
 
-# Failure markers of _chat_resume replies: every failure message in the chat.* catalog
-# (run_not_found, not_needs_approval, cannot_approve, cannot_reject) starts with one of
-# these; success replies (approved, rejected, already approved) never do. If the catalog
-# changes, this check must change with it.
-_RESUME_FAILURE_MARKERS = ("✖", "⚠")
-
-
-def _resume(project: str, run_id: str, *, approve: bool) -> ResumeResult:
-    """Shared approve/reject: failures (unknown run, wrong status, ...) become tool errors."""
-    reply, resumed = _chat_resume(project, run_id, approve, actor=MCP_ACTOR)
-    if reply.lstrip().startswith(_RESUME_FAILURE_MARKERS):
-        raise ToolError(reply)
-    return ResumeResult(ok=resumed if approve else True, reply=reply, run_id=run_id)
-
-
-def approve_run(project: _Project, run_id: _RunId) -> ResumeResult:
-    """Approve a ``needs_approval`` run: resumes it (atomic, audited as actor 'mcp')."""
-    return _resume(project, run_id, approve=True)
-
-
-def reject_run(project: _Project, run_id: _RunId) -> ResumeResult:
-    """Reject a ``needs_approval`` run: ends the loop here (atomic, audited as actor 'mcp')."""
-    return _resume(project, run_id, approve=False)
-
-
 # --------------------------------------------------------------------------- #
 # Decision requests (ADR proposal 0078): an MCP client is an agent actor — it may create, read and withdraw
 # requests, never respond (decision 5). A human answers on the request's page or with `fabrikant requests`.
@@ -526,8 +482,9 @@ def list_decision_requests(
 
 
 def get_decision_request(request_id: _RequestId) -> dict[str, Any]:
-    """One decision request with its rendered review, the decision and its note (a human's note is data)."""
-    return _decisions(lambda: decision_service.detail(request_id))
+    """One decision request with its rendered review, the decision and its note (a human's note is data). A
+    spec_change comes without its spec texts (subject.base, subject.content): its review has them masked."""
+    return _decisions(lambda: decision_service.detail_for_agent(request_id))
 
 
 def create_decision_request(
@@ -539,6 +496,9 @@ def create_decision_request(
     ] = None,
 ) -> dict[str, Any]:
     """Ask a human: create a decision request (validated by its kind; complete or refused). Returns its id."""
+    if kind == SPEC_CHANGE_KIND and not (_active_options or McpOptions.from_env()).offers(Gate.SPEC_WRITE):
+        # A spec controls what runs: asking for a change stays opt-in for MCP clients (ADR 0064).
+        raise ToolError(f"spec_change requests need --allow-spec-write ({ALLOW_SPEC_WRITE_ENV}=1)")
     body = {"kind": kind, "subject": subject, "project": project, "run_id": run_id}
     return _decisions(lambda: decision_api.create_payload(body, _mcp_agent()))
 
@@ -546,49 +506,6 @@ def create_decision_request(
 def withdraw_decision_request(request_id: _RequestId) -> dict[str, Any]:
     """Withdraw a pending request this MCP session created."""
     return _decisions(lambda: decision_api.withdraw_payload(request_id, {}, _mcp_agent(), wake_waiting_run))
-
-
-# --------------------------------------------------------------------------- #
-# Spec-write tools (opt-in; the human approves via `fabrikant proposals apply`).
-# --------------------------------------------------------------------------- #
-
-_BaseHash = Annotated[str, Field(min_length=1, description="The `_hash` returned by get_spec / get_raw_spec")]
-
-
-def _proposal_info(proposal: spec_proposals.SpecProposal) -> ProposalInfo:
-    next_step = (
-        f"a human applies it: fabrikant proposals apply {proposal.id}"
-        if proposal.status is spec_proposals.ProposalStatus.PENDING
-        else ""
-    )
-    return ProposalInfo(
-        id=proposal.id,
-        project=proposal.project,
-        status=proposal.status,
-        changes=proposal.changes,
-        proposed_by=proposal.proposed_by,
-        next_step=next_step,
-    )
-
-
-def propose_spec_change(project: _Project, base_hash: _BaseHash, patch: SpecPatch) -> ProposalInfo:
-    """Propose a spec change for human approval; nothing is written until a human applies it.
-
-    The change is validated against the current spec (full schema validation) and refused if
-    invalid or if ``base_hash`` is stale.
-    """
-    try:
-        return _proposal_info(spec_proposals.propose(project, patch.to_payload(), base_hash, MCP_ACTOR))
-    except spec_proposals.ProposalError as e:
-        raise ToolError(str(e)) from e
-
-
-def list_spec_proposals(
-    status: Annotated[spec_proposals.ProposalStatus | None, Field(description="Only this status")] = None,
-) -> ProposalList:
-    """List spec-change proposals (pending / applied / rejected), newest first."""
-    proposals = [_proposal_info(p) for p in spec_proposals.list_proposals(status)]
-    return ProposalList(proposals=proposals, count=len(proposals))
 
 
 # --------------------------------------------------------------------------- #
@@ -641,16 +558,14 @@ TOOLS: tuple[ToolDef, ...] = (
     ToolDef("start_run", start_run, Gate.MUTATING, _hints()),
     ToolDef("create_decision_request", create_decision_request, Gate.MUTATING, _hints()),
     ToolDef("withdraw_decision_request", withdraw_decision_request, Gate.MUTATING, _hints(idempotent=True)),
-    ToolDef("approve_run", approve_run, Gate.APPROVAL, _hints()),
-    ToolDef("reject_run", reject_run, Gate.APPROVAL, _hints(destructive=True)),
-    ToolDef("propose_spec_change", propose_spec_change, Gate.SPEC_WRITE, _hints()),
-    ToolDef("list_spec_proposals", list_spec_proposals, Gate.SPEC_WRITE, _READ),
 )
 
 
 def build_server(options: McpOptions | None = None) -> MCPServer:
     """MCP server offering the tools ``options`` allow (others are not registered → refused)."""
+    global _active_options
     options = options or McpOptions.from_env()
+    _active_options = options
     server = MCPServer(SERVER_NAME, version=SERVER_VERSION)
     for tool in TOOLS:
         if options.offers(tool.gate):

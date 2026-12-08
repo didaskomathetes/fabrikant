@@ -61,8 +61,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
-| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Truthy: the MCP server offers approve and reject |
-| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: the MCP server offers spec change proposals |
+| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
+| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
 
 ### Agent backends
 
@@ -91,6 +91,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+| `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
+| `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
 
 ### Agent sandbox and egress proxy
 
@@ -102,6 +104,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
 | `FABRIKANT_K8S_PROXY_URL` | — | Kubernetes runtime: egress proxy `http://host:port` (required with isolation) |
 | `FABRIKANT_K8S_NETWORK_ISOLATION` | `required` | Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies) |
+| `FABRIKANT_K8S_CHAT_PROXY_URL` | — | Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods) |
 | `FABRIKANT_K8S_GATE_IMAGE` | — | Kubernetes runtime: image with `python3` for the isolation gate |
 | `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
 | `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
@@ -123,6 +126,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
+| `FABRIKANT_CHAT_SANDBOX_NETWORK` | `fabrikant-chat-sandbox` | Docker network of the chat copilot's CLI containers |
+| `FABRIKANT_CHAT_SANDBOX_SUBNET` | `172.29.0.0/16` | Subnet of the chat sandbox network |
+| `FABRIKANT_CHAT_EGRESS_SUBNET` | `172.30.0.0/16` | Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker) |
+| `FABRIKANT_CHAT_EGRESS_PORT` | `8898` | Host port of the chat egress proxy |
+| `FABRIKANT_CHAT_EGRESS_PROXY_URL` | the fabrikant chat egress proxy | Proxy URL as the chat containers see it |
+| `FABRIKANT_CHAT_EGRESS_ALLOWLIST` | — | Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host |
 
 ### Code hosting
 
@@ -139,8 +148,11 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
+| `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |

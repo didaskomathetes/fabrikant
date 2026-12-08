@@ -8,6 +8,7 @@ als `pass`, die restlichen Steps werden nicht ausgeführt, sondern als
 from __future__ import annotations
 
 import pytest
+from helpers import approve_gate
 
 from fabrikant import engine, sessionlog
 from fabrikant.engine import STEP_SKIPPED, run_loop
@@ -113,6 +114,7 @@ def test_done_keeps_tier_gate_and_resume_skips_rest(runs_dir, projects_dir, tmp_
     assert rec["waiting_step"] == "tier-approval"
     assert [s["name"] for s in rec["steps"]] == ["before", "stop", "after1", "after2", "tier-approval"]
 
+    approve_gate("done_tier", rec["id"])
     rec2 = run_loop("done_tier", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     assert [s["status"] for s in rec2["steps"][2:4]] == [STEP_SKIPPED, STEP_SKIPPED]

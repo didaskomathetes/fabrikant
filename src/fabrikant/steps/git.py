@@ -46,6 +46,11 @@ from ..validation import validate_branch_name
 # Pathspec magic for the repo root — independent of cwd (subpath worktrees).
 STAGE_ALL = ":/"
 
+# Parts of the step summary that readers rely on (the dashboard counts shipped commits by them).
+SUMMARY_SEPARATOR = ", "
+COMMIT_SUMMARY = "commit"
+PUSH_SUMMARY_PREFIX = "push "
+
 
 # git subcommands with network access: retry on transient errors (netretry).
 _NET_SUBCOMMANDS = frozenset({"fetch", "push", "pull"})
@@ -229,7 +234,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
             summary_parts.append("commit (no-op: nothing to commit)")
         else:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
-            summary_parts.append("commit")
+            summary_parts.append(COMMIT_SUMMARY)
     if step.get("push"):
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
         if cur != DETACHED:
@@ -240,6 +245,6 @@ def _step_git(ctx: dict, step: dict) -> dict:
             return failed(str(e), FailureKind.ENVIRONMENT, output="")
         except PushNeedsDecision as needs:
             res = request_push_decision(ctx, needs, wait=True)
-            res["summary"] = ", ".join([*summary_parts, res["summary"]])
+            res["summary"] = SUMMARY_SEPARATOR.join([*summary_parts, res["summary"]])
             return res
-    return {"ok": True, "summary": ", ".join(summary_parts) or t("steps.git.no_op")}
+    return {"ok": True, "summary": SUMMARY_SEPARATOR.join(summary_parts) or t("steps.git.no_op")}

@@ -2,7 +2,9 @@
 
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
-start variables are as trusted as whoever starts runs)
+start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
+the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
+and ends the waiting run)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -182,6 +184,14 @@ flowchart LR
    or when the effect runs) or `withdrawn` (the source cancelled it). A request that is still `approved` (its
    effect running or being reconciled, 13) does not wake the run. Waiting on other events (a check run that completes) can
    reuse it later and is not decided here.
+   *(Amended 2026-12-08, #378: staleness is stored, never only shown. A pending request whose subject no longer
+   applies becomes `stale` wherever that is noticed — when the request is read (its page, `requests show`), at a
+   response, and in the server's light reconcile (about every two minutes, beside the `human_input` one; host
+   lookups cached per poll) — as a compare-and-set from `pending` that stores the reason and the time, so an
+   approval racing it either wins or is refused. A check that cannot be made (the host does not answer) is unknown,
+   never stale. The waiting run then ends `rejected` with a log line naming the request and the reason, instead of
+   resuming into its step, so the loop's next trigger redoes the work on the new state; an escalation run still
+   resumes, to clean up its label (stage 2 `human_input`, 5). The list (12) carries the stored `stale_reason`.)*
 
 7. **Policy is server configuration.** Which sources may create which kinds, limits per run or chat session
    (e.g. `memory_change: {max_pending_per_run: 3}`, so reviews are not trained into click-through), and whether
@@ -336,9 +346,9 @@ flowchart LR
    - the size cap of a `git_push` subject (3) is a constant, not configurable (#345).
 2. **`step_run`, `human_input` and `access_grant`**: run gates and escalations move onto requests; the approval
    record of a run is replaced by a reference to its request (one migration of open approvals). Delivered in
-   parts: **`human_input`** first (see "Stage 2: `human_input`" below); `step_run` (run gates: `approval: true`,
-   `approval_when`, dynamic gates, `human_gate`) and `access_grant` (ADR 0059 §5a) are not part of it and stay
-   on their current mechanisms until their own part.
+   parts: **`human_input`** first (see "Stage 2: `human_input`" below), then **`step_run`** (run gates:
+   `approval: true`, `approval_when`, dynamic gates, `human_gate`, the tier gate; see "Stage 2: `step_run`"
+   below). `access_grant` (ADR 0059 §5a) stays on its current mechanism until its own part.
 3. **`spec_change`**: the JSON proposals move into the store — the spec-proposal part of the ADR 0075 stage-2
    state migration (#86) is done here.
 4. **`memory_change`** with ADR 0079.
@@ -445,7 +455,10 @@ to the kind.
      with the marker. fabrikant never sets it again; it removes it after an answer, or after a stale request when
      no other escalation of the item is open.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
-     configured, otherwise the request id. Its marker keeps it out of the builder's new comments.
+     configured, otherwise the request id. Its marker keeps it out of the builder's new comments. *(Amended
+     2026-12-07: the comment quotes the question, why and options and links the marker comment, and the answered
+     notice quotes the answer, so people without inbox access see both. Quoted text is truncated and neutralized:
+     no mention pings, no HTML tags or comments. A comment is still never the channel the answer reaches work by.)*
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
@@ -474,6 +487,268 @@ to the kind.
 8. **Not part of this stage.** `access` (ADR 0059 §5a) becomes `access_grant`, and run gates become `step_run`,
    each in its own part.
 
+## Stage 2: `step_run` (amendment 2026-12-07)
+
+Run gates become `step_run` requests. This section settles what decisions 2, 5, 6 and 13 leave to the kind.
+
+1. **Which gates.** Every pause of a run that is not already a request: `approval: true`, `approval_when`
+   (ADR 0017), a dynamic gate — a step result `needs_approval` without a request of its own (ADR 0010;
+   `human_gate` is one) — and the tier gate at the end of a T2+ loop, which the mapping table did not list but
+   which is a run gate like the others. A step that waits on its own request (`git_push`, `human_input`) gets no
+   second one. The engine makes the request when the run reaches the gate (source `run:<id>`, blocking) and the
+   run waits on it with the primitive of decision 6. Only the engine creates `step_run` requests: the API and
+   MCP refuse to (`403`), because a request that no run waits on decides nothing.
+2. **The subject** is the gate as the engine saw it: `run_id`, `loop`, `step` and `step_index` (none for the tier
+   gate), `gate` (`approval`, `approval_when`, `dynamic`, `human_gate`, `tier`), for `approval_when` the
+   configured expression (`when`), the values that matched it (`values`) and the readable `condition`, `why`
+   (the step's `approval_reason`), `what` (what the step will do; for `human_gate` its critical reasons),
+   `permissions`, `tier`, `trigger`, `trigger_key` (ADR 0036) and the `issue`/`pr` links. The request carries
+   `project` and `run_id`; the inbox links the run. Validated, complete or refused (decision 3, secret-shaped
+   values included), immutable. `why` and a dynamic gate's `what` can be agent-made: shown escaped, as data.
+   **The run's approval record becomes a reference** (Stages, 2): `{reason, step, decision_request}` — where the
+   run waits and on what; everything that is decided lives in the subject only.
+3. **The response** is approve (a note is optional) or reject (a note is required: `respond` refuses a rejection
+   without one with `400`, for every caller). Internal effect (decision 13): `pending → applied` or
+   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request *(amended 2026-12-08,
+   #378: or, for a run triggered by a PR or an issue, once the item was closed or merged after the request — unless
+   the loop's `on_pr` trigger fires on closed PRs — or, for `reconcile: head`, once the PR's head moved off the head
+   the run was triggered for; an item the host cannot be asked about counts as current)*. People see
+   `applied` as "approved". The run is woken once:
+   - **applied:** the run resumes at the gate and runs the step without a second gate; `approved_by` is the
+     decider, and the `decision_*` variables carry the response and the note.
+   - **rejected (or withdrawn):** the run ends `rejected` at once, without waiting for a run slot — as a run
+     gate's rejection does today: `rejected_by` is the decider, the `decision_*` variables (with
+     `decision_note`) are stored with the run, its workdir is removed and its retry chain is dismissed. A
+     rejection is a human's no, not a failure, so nothing retries it; the code has no retry semantics for gates.
+   - A crash between the response and the wake is caught at the next start: a run that waits on a decided request
+     is woken then. Ending (`needs_approval → rejected`) and resuming (`needs_approval → running`) are both
+     compare-and-set on the run, so it is woken exactly once.
+4. **Where the note goes: the reason steers the next attempt.** The rejected run ends; the next attempt at the
+   same work is a later run of the same project and loop on the same trigger key (ADR 0036:
+   `issue:<repo>#<n>`, `pr:<repo>#<n>`, `cron:<schedule>`) — a retry, the trigger firing again, a new PR head.
+   Such a run gets the newest `step_run` decision of its loop and key that was decided before it started, if
+   that decision is a rejection, through the trusted channel of "Stage 2: `human_input`", 3: the `decision_*`
+   variables and a `<human_decision>` block in agent and LLM prompts, rendered from the store with the run's
+   nonce. The block holds what the human decided and wrote (the request id, "rejected", the note); a fixed header
+   names the loop and the step whose gate was rejected. The cut-off at the run's start keeps the delivery stable
+   across the run's own gate and resume; a later approval of the same loop and key ends it, because the work has
+   moved past the objection. An approval's note reaches the resumed run the same way. A run whose trigger has no
+   key (a manual start, an event without an item) gets no earlier rejection — the limitation of `human_input`,
+   for the same reason: nothing says it is the same work. If a run gets both a `human_input` answer and a
+   `step_run` decision, both blocks appear, and the `decision_*` variables hold the newer of the two.
+5. **One decision path.** The inbox page of the request is the one place that decides: the step, the gate's
+   reason, the permissions and links, and approve or reject with a note. The run view, the run history list, the
+   run modal and the chat panel show that the run waits and link to that page; none of them offers its own
+   approve or reject. The server enforces the note, not the UI.
+6. **Chat.** The copilot never responds (decision 5). The chat commands `approve <run>` and `reject <run>` decide
+   nothing: they answer with the link to the request the run waits on.
+7. **The run-gate endpoints stay, as thin wrappers.** Scripts and the CLI use them; deprecating them would only
+   move the mapping into every caller. `POST /api/approve` and `/api/reject` `{project, run_id, note}` map the
+   run to the pending `step_run` request it waits on and call `respond` for the same principal: `/api/reject`
+   without a `note` is `400`, `FABRIKANT_TOKEN` and other non-human principals get `403`, a run that waits on a
+   request of another kind gets `409` with that request's link. A run whose request was decided while its wake
+   was lost is woken again by `/api/approve`. The CLI follows: `fabrikant approve <run> [--note]`,
+   `fabrikant reject <run> --note` (required). The opt-in MCP tools `approve_run`/`reject_run` are removed
+   (decision 5, ADR 0064 amendment).
+8. **Migration**, once at server start and idempotent, like "Stage 2: `human_input`", 6: a run paused on a run
+   approval without a request (reason `step`, `gate`, `tier` or `criticality`), whose approval was not given yet,
+   gets a `step_run` request built from its approval record and the loop in its spec, and its approval record is
+   replaced by the reference of 2. Nothing is resumed. An approval already given (a resume is queued) is left to
+   resume; escalations are migrated by "Stage 2: `human_input`". With the JSON run store, which has no requests,
+   run gates keep the run approval, with the same rules: a rejection needs a note, which is stored as
+   `decision_note`, and only human principals decide.
+9. **Who decides** stays as it is: a human principal with the `operator` role or above (ADR 0030) decides any run
+   gate, whatever the loop's tier; viewers see them. There is no per-tier rule today, and none is added;
+   `self_approval` (decision 7) stays follow-up #343.
+10. **Not part of this stage:** `access_grant`.
+
+## Chat copilot: read-only tools, always sandboxed (amendment 2026-12-07)
+
+Decision 12 says the chat copilot answers with read-only tools and creates `spec_change` requests on a human's
+request. Until now it had no tools: the server pasted every spec file (unmasked) and the log tails of recent failed
+runs into its prompt, and a CLI provider ran on the host unless `FABRIKANT_SANDBOX=1`. This section settles the
+tools, how each provider reaches them, and the sandbox. It comes before stage 3: a change request is only as
+good as what the copilot could read first. Creating `spec_change` requests is added to the same registry with
+stage 3 (the one write tool); until then the copilot only reads.
+
+1. **One tool registry, read-only.** `fabrikant.copilot.tools` defines the copilot's tools once; both exposures
+   (2, 3) are built from it, so they cannot drift apart:
+
+   | tool | returns |
+   |---|---|
+   | `list_projects` | the projects, their description and loops, or the load error |
+   | `get_spec` | one project's spec (expanded, or `raw: true` for the file as written) and its `_hash` |
+   | `validate_spec` | the schema errors of a project's current spec, or — with a `patch` — of the spec that patch would produce (a dry run: nothing is written) |
+   | `list_runs` | run records, newest first (project, status, limit ≤ 50) |
+   | `get_run` | one run record: status, steps, timings, failure class |
+   | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
+   | `list_decision_requests` / `get_decision_request` | requests and one request with its rendered review |
+   | `get_schedule` | the cron outlook: next times, last run, state of each scheduled loop, one-time overrides |
+
+   Excluded, because they act or reveal: starting, pausing, cancelling or replaying runs; creating, withdrawing or
+   responding to requests (an agent never responds, decision 5); the old run approvals; connections, providers
+   and secrets; files other than spec files; alerts and notifications.
+   - **Masking.** Every result passes through the agent redaction of ADR 0064 (`redact_for_agent`: values of
+     secret-looking keys, secret patterns, and the values of known secrets — including the tokens of this
+     section). It is best effort, as in ADR 0064.
+   - **Size limits.** A result is capped at 24 000 characters of JSON. Logs are cut to their tail (the tool says
+     so); any other result over the cap is refused with an error that asks for a narrower query, never shown
+     cut (decision 3's rule for what a human decides does not apply to reading, but a cut JSON document misleads
+     the model).
+   - **Principal.** Every call acts as the chat agent `chat:<user>` (`Actor.agent`): it may read and — with
+     stage 3 — create requests, never respond (decision 5).
+
+2. **Tools only for logged-in users (ADR 0064 "Profiles").** An MCP endpoint over HTTP is a hosted profile, which
+   ADR 0064 says must refuse to run without authentication, name the user in the audit and apply the ADR 0030
+   roles. So: with `FABRIKANT_AUTH=none`, with the API token (`FABRIKANT_TOKEN`) and from `fabrikant chat` the copilot
+   has no tools at all — no function calling, no MCP endpoint, no write tool; it answers from the summary of 6 and
+   says that tools need a login. The server refuses to start when `FABRIKANT_CHAT_MCP_URL` or
+   `FABRIKANT_CHAT_MCP_LISTEN` is set while authentication is off, and the listener answers 404 if it is turned off
+   later. A tool scope exists only for a session user; it carries the user's name and role, and every call acts as
+   `chat:<user>` (also the `source` of what it creates) and is logged with the user.
+   - **RBAC in the registry.** Each tool names the least role (ADR 0030) that may call it: read tools `viewer`, the
+     write tool of stage 3 `operator`. The registry checks it on every call — function calling and MCP alike — and
+     lists only what the role may call. (The chat endpoint itself already needs `operator`.)
+
+3. **CLI providers (`claude`, `copilot`, and later CLIs) reach the tools as an MCP server over HTTP,** with the
+   official MCP SDK (ADR 0064's transport decision): its streamable-HTTP app in stateless JSON mode, called through a
+   small ASGI bridge, so handshake, versions and errors stay the SDK's.
+   - **A listener of its own.** The endpoint is not part of the HTTP API: it is served on a separate listener
+     (`FABRIKANT_CHAT_MCP_LISTEN=host:port`) meant only for the chat containers' network, which serves only
+     `POST /api/chat/mcp` and accepts only chat tokens. The main server never has to bind beyond loopback for it.
+     Docker: bind it to the host side of the chat proxy's own bridge (`fabrikant-chat-egress`), not `docker0`, and set
+     `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:<port>`. Kubernetes: the server chart's `chatMcp` opens a
+     port, a Service and a NetworkPolicy that admits the port only from the step namespace's chat proxy.
+   - **A token per chat request, bound to the user.** Minted only for a session user's chat request: 256 random bits,
+     kept only as a hash in the server's memory, bound to the scope of 2 (user, role, tools), valid for the chat's
+     timeout plus a margin, revoked when the request ends or is cancelled, capped at 64 tool calls. It authenticates
+     only this listener; the listener accepts nothing else.
+   - **Into the sandbox only in memory.** Docker: an environment variable of the `docker` client process, passed as
+     `-e NAME` without a value (ADR 0054). Kubernetes: the memory-only environment file of ADR 0075 (only the key is
+     in the client's argv, never in the pod spec, a Secret or the API). In the container a shell built-in writes the
+     CLI's MCP configuration into the container's `HOME` (memory), mode 0600, and unsets the variable; the token is
+     never in an argument vector, the exchange repository or a host file. The CLIs get no other tool: `claude` with
+     no built-in tools, `--strict-mcp-config` and only `mcp__fabrikant` allowed; `copilot` without built-in MCPs and
+     with `shell`, `write`, `read`, `url` and `memory` denied.
+   - **Egress of its own.** A chat execution never uses the agents' network or proxy. Docker: an internal network
+     of its own (`fabrikant-chat-sandbox`) behind a second proxy (`fabrikant-chat-egress-proxy`, started by
+     `fabrikant egress start`). Kubernetes: chat pods carry the component `chat-sandbox`; the step chart's `chat`
+     values add a chat proxy (its own Deployment and Service) and NetworkPolicies: chat pods reach only the chat
+     proxy, the chat proxy accepts only chat pods and reaches DNS, the public internet on 80/443 and the server's
+     chat listener port. Step pods cannot reach the chat proxy or the listener (their proxy has no route to private
+     ranges and no allowlist entry for it). One proxy per profile rather than one proxy with per-client allowlists:
+     tinyproxy has one filter per instance, and two policies are easier to read and to test than one with client
+     rules. The chat allowlist is the chat CLIs' API hosts, the listener's host and
+     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`. A chat pod's isolation gate also proves the step proxy unreachable and the
+     listener reachable through the chat proxy (it answers 401 without a token); `helm test` runs the same checks.
+   - **One user cannot churn the runtime:** at most two chat CLI executions per user at a time.
+
+4. **HTTP (OpenAI-compatible) providers get the same tools as function calling.** The server sends the
+   registry's tools (name, description, the JSON schema the SDK derives) with each completion and executes the
+   calls the model returns in-process, as the same principal, with the same masking and limits. The model only
+   ever returns text or tool calls; nothing runs on its behalf except these tools. HTTP providers therefore need
+   no sandbox. A provider without function calling answers from the summary of 6.
+   - **Loop limits.** At most 8 rounds of tool calls and 8 calls per round; the whole chat request stays within the
+     chat timeout (180 s), and the cancel button (`POST /api/chat/cancel`) is checked before every completion and
+     every tool call. When the rounds are used up, one last completion without tools asks for the answer. The CLI
+     providers run their own tool loop; the server bounds it with the same timeout and cancel (the container is
+     killed) and with the token's call cap.
+
+5. **Chat with a CLI provider always runs in the sandbox,** with or without tools: without `FABRIKANT_SANDBOX` and
+   a runtime with a chat profile (Docker, or Kubernetes with the chat proxy) the chat refuses a CLI provider with a
+   message naming what is missing, instead of running it on the host; with tools it also needs the listener and
+   its URL. `llm` steps are not part of this: they keep their behaviour.
+
+6. **The prompt gets a summary, not the data.** The injected context shrinks to a short summary — the projects,
+   their loops and the latest status of each loop, the number of open decision requests — and the copilot reads
+   specs, runs, logs and requests through the tools. Specs no longer reach the prompt unmasked.
+
+7. **Prompt injection.** Specs, run logs and requests contain text that others wrote (issue text in logs, agent
+   output, PR titles). A model that follows such text can at worst read more fabrikant data through these tools —
+   masked, size-limited, the same data the user could read in the UI — and, with stage 3, create a `spec_change`
+   request that a human reviews in the inbox. It cannot start, stop or decide anything, cannot read secrets or
+   connections, and a sandboxed CLI cannot reach any host except its LLM API and the listener. The whole design is
+   reviewed in the threat model ("Chat copilot"). What the model
+   reads also goes to the LLM provider; that is the provider's trust, unchanged by this section. Stage 3 replaced the
+   old proposal path (a fenced YAML spec in the answer and `apply <project>`) with `create_spec_change`.
+
+## Stage 3: `spec_change` (amendment 2026-12-07)
+
+Decision 11 says where a spec change is decided; this section settles the subject, the review, the effect, the
+reconciler, the old proposals and how a rejection reaches the next suggestion.
+
+1. **The subject** is `{spec: {project, source, path, repo}, source_revision, base_hash, base, content, result_hash,
+   changes, reason}`: the spec's identity and source (`projects_dir` or `target_repo`; the path relative to the
+   projects directory or the repository), the commit the target repository's checkout is at (empty for the projects
+   directory, whose hash identifies the base), `base_hash` (sha256 of the file bytes the creator read), the base
+   text, the complete new text, its hash (the expected result) and a value-free list of changes.
+   - **Creators send a patch or the whole text.** `{base_hash, patch | content, reason?}`; the patch is the shape the
+     spec editor uses (`loops` merged per loop, `remove_loops`, `description`, `max_parallel`). The kind renders the
+     complete new spec from the file at `base_hash` (the round-trip merge keeps comments and order), validates
+     exactly those bytes (the full spec validation) and stores them. Complete or refused (decision 3): a stale
+     `base_hash`, an invalid spec, a renamed project, no change, more than 256 KiB.
+   - **Masked values.** Agents read specs masked (ADR 0064): `***redacted***` for a secret key's value, `[REDACTED]`
+     for a secret pattern inside a text. A patch value that is exactly what the creator read takes the spec's own
+     value — from the same item only: the same key, the list element with the same `name`, or the one element that
+     is equal once masked (never by position: reordered steps keep their own secrets). A mask anywhere else (in a
+     changed text, in an element that moved, where the spec has no value) is refused with "re-enter it". A line the
+     change adds or changes that still holds a mask is refused, for a patch and a complete text alike.
+   - **Secrets (decision 3).** Refused: secret-shaped strings in the lines the change adds (comments included), and a
+     literal value the change adds or changes under a secret-looking key. A reference (`${NAME}`) holds no secret;
+     removing or keeping one is never refused.
+   - **The source must be one fabrikant can change.** A spec from a `FABRIKANT_PROJECTS_PATH` folder or the bundled
+     examples is refused. On Kubernetes (the server in a pod) a projects-directory spec is refused (decision 11).
+2. **The review** shows the whole unified diff of the file and the complete new spec beside it (decision 3), rendered
+   from the subject. Values of secret-looking keys are shown as a fingerprinted mask (ADR 0066), secret patterns
+   redacted. *Deviation from "shown whole":* the masked values are only ones the change keeps or removes — an added
+   or changed one is refused — so the mask never hides part of the change; it hides an existing secret from the
+   page. A line whose text changed while its masked text stayed the same is marked "secret value changed". The subject itself is stored whole, secrets the spec already holds included (they are in the spec file
+   anyway).
+3. **Projects directory: the response decides, an external effect with a reconciler (decision 13).** Reject needs a
+   note (decision 5). An approval records `approved`, then writes under the spec's write lock with a compare-and-set
+   on the file hash: base → written atomically after validating the bytes (`.bak` kept); already the result hash →
+   done without writing; anything else → `stale`. The idempotency key is the expected result hash; the reconciler
+   compares the file's hash with it (equal → applied; otherwise the effect is applied again, which ends `failed`
+   after a restart when the spec moved on).
+4. **Target repository: the pull request decides (decision 11).** When the request is stored, fabrikant commits the
+   complete spec to the branch `fabrikant/spec-change/<request id>` on the code host (started at the commit the spec
+   was read from, `source_revision`; the commit carries `Fabrikant-Decision: <id>`) and opens a pull request against
+   the default branch; its number and URL go into the request's server-set `context`. Starting at the read commit,
+   not at the default branch's head, keeps a newer upstream change to the spec from being reverted by the pull
+   request: the host merges three ways and shows a conflict. The branch, derived from the request id, is the
+   idempotency key: a crash or a passing host failure (no answer, 5xx) between storing the request and opening the
+   pull request leaves it pending, and the mirror finds the branch's pull request or opens it; a host that refuses
+   for good ends the request `failed`, and a branch left without its pull request is deleted. The mirror (the
+   server's light reconcile, about every two minutes) asks the host: merged → `applied` (decided by `host:<login>`,
+   the note links the pull request, the result names the merge commit), closed → `rejected`; a request whose host
+   calls fail is logged and backed off (doubling, at most an hour). A response in fabrikant is refused (409) and the
+   inbox shows the request without response controls; a withdrawal closes the pull request with a comment.
+   - *Open question:* the stale check is the local checkout at creation. A spec that moved on upstream shows up as a
+     conflict on the host, not as `stale`. Comparing the host's file with `base_hash` needs a "read a file at a ref"
+     port operation (ADR 0076), not built.
+5. **A rejection steers the next suggestion.** The chat copilot's system prompt carries the latest decided
+   `spec_change` requests of each project (applied or rejected, up to three) as `<human_decision>` blocks — the
+   channel of stage 2: rendered from the store, holding only what the human decided and wrote (outcome, note, who,
+   when), with a nonce made for the chat request and a fixed header; the agent-written reason follows as untrusted
+   context. An MCP session reads the note from `get_decision_request` (decision 5).
+6. **The old proposals end.** At server start, pending JSON proposals (ADR 0064) whose base still matches become
+   pending `spec_change` requests (`context.migrated_from`); the others are closed as rejected by `migration` with the
+   reason. Decided proposals stay as a read-only archive (their base is gone, so they cannot become complete
+   requests). Removed without deprecated wrappers, because a second decision path is what decision 1 ends: the chat's
+   `apply <project>` and its yaml proposals, `/api/spec-proposals*`, the proposal path of the inbox,
+   `fabrikant proposals`, and the MCP tools `propose_spec_change`/`list_spec_proposals`. MCP clients create a
+   `spec_change` with `create_decision_request`, still only with `--allow-spec-write`; the chat copilot with its one
+   write tool, `create_spec_change` ("Chat copilot", 1), only for a logged-in `operator` (or `admin`), as
+   `chat:<user>` — the request's `source` and requester name the session user ("Chat copilot", 2).
+7. **The conventions of `step_run` apply** ("Stage 2: `step_run`"): a rejection without a note is refused with 400
+   (`NoteRequired`), a secret-shaped note is refused, the decision reaches prompts through the kind's
+   `prompt_block` (the chat's `<human_decision>` blocks of 5), and a check that cannot be made keeps the decision
+   closed — an unreadable spec file makes the request stale, never written. Unlike a `step_run`, a human may
+   withdraw a `spec_change`: no run ends with it. Its status labels stay the plain statuses (`applied` = written or
+   merged).
+8. **Not part of this stage:** the server policy of decision 7 (limits per source, `self_approval`, #343) — the
+   chat's requests are bounded by its token's call budget only; specs managed in the database (decision 11).
+
 ## Amendments
 
 - **ADR 0010 / 0017:** dynamic gates and `approval_when` create `step_run` requests instead of their own approval
@@ -481,8 +756,13 @@ to the kind.
 - **ADR 0059:** an escalation is a `human_input` request; the issue label and comment are its notification. An
   `access` escalation (§5a) is an `access_grant` request; appending URLs to an open request becomes a new
   request that replaces it.
-- **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5).
-- **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
+- **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5). The chat copilot's tools are
+  served over HTTP on a listener of its own, only to logged-in users, with a token per chat request bound to the
+  user and the ADR 0030 roles ("Chat copilot", 2 and 3): the hosted profile, built for this one scope.
+  Spec-write proposals (`propose_spec_change`, `fabrikant proposals`) are replaced by `spec_change` requests
+  ("Stage 3"); `--allow-spec-write` now gates creating them.
+- **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10); since stage 3 the JSON
+  proposals and their endpoints are gone, a spec change is a `spec_change` request ("Stage 3").
 
 ## Not decided here
 

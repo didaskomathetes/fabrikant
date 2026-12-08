@@ -9,6 +9,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from helpers import approve_gate
 from pg_support import sqlite_only
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.exc import IntegrityError
@@ -406,7 +407,7 @@ def test_engine_pause_approve_resume_on_sql_store(sql, projects_dir):
     assert stored["vars"]["issue_number"] == "42" and stored["approval"]["step"] == "gated"
     assert sql.get(rec["id"]).approval.status.value == "pending"  # type: ignore[union-attr]
 
-    sql.approve(name, rec["id"], stored, actor="ann")
+    approve_gate(name, rec["id"], "ann")  # its step_run request (ADR 0078 stage 2)
     done = engine.run_loop(name, "t", resume_id=rec["id"])
     assert done["status"] == "pass"
     final = sql.get_record(rec["id"], name)

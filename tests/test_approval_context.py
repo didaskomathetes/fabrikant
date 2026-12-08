@@ -12,7 +12,7 @@ import os
 import urllib.request
 
 import pytest
-from helpers import stored_run
+from helpers import approve_gate, gate_context, stored_run
 
 from fabrikant import llm
 from fabrikant.chat import _approval_detail
@@ -260,7 +260,7 @@ def test_run_loop_step_approval_records_context(runs_dir, projects_dir, tmp_path
     )
     rec = run_loop("appr_step", "s", trigger="on_issue:#99")
     assert rec["status"] == "needs_approval"
-    appr = rec["approval"]
+    appr = gate_context(rec)  # the run's approval record, or its step_run request's subject (ADR 0078)
     assert appr["reason"] == "step"
     assert appr["step"] == "gated"
     assert appr["what"] == "Shell-Befehl: echo x"
@@ -287,7 +287,7 @@ def test_run_loop_step_approval_substitutes_run_vars(runs_dir, projects_dir, tmp
         "appr_vars", "s", trigger="on_issue:#42", initial_vars={"issue_number": "42", "label": "needs approval"}
     )
     assert rec["status"] == "needs_approval"
-    assert rec["approval"]["what"] == 'Shell-Befehl: gh issue edit 42 --add-label "needs approval"'
+    assert gate_context(rec)["what"] == 'Shell-Befehl: gh issue edit 42 --add-label "needs approval"'
     log = _log_text(runs_dir, "appr_vars", rec["id"])
     assert 'was: Shell-Befehl: gh issue edit 42 --add-label "needs approval"' in log
 
@@ -321,6 +321,7 @@ def test_run_loop_resume_restores_vars(runs_dir, projects_dir, tmp_path):
     assert reloaded["vars"]["issue_number"] == "42"
     assert reloaded["vars"]["label"] == "needs approval"
     # Resume: der gepauste Step läuft mit den aufgelösten Variablen
+    approve_gate("appr_resume", rec["id"])
     rec2 = run_loop("appr_resume", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     gated = next(s for s in rec2["steps"] if s["name"] == "gated")
@@ -375,6 +376,7 @@ def test_run_loop_resume_restores_llm_injected_vars(runs_dir, projects_dir, tmp_
     # Beide Quellen (Trigger-Vars + LLM-Output) sind im Record persistiert
     assert rec["vars"]["issue_number"] == "62"
     assert rec["vars"]["label"] == "ready to develop"
+    approve_gate("triage_resume", rec["id"])
     rec2 = run_loop("triage_resume", "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     gated = next(s for s in rec2["steps"] if s["name"] == "apply-label")
@@ -394,7 +396,7 @@ def test_run_loop_tier_gate_records_context(runs_dir, projects_dir, tmp_path):
     )
     rec = run_loop("appr_tier", "s", trigger="on_issue:#5")
     assert rec["status"] == "needs_approval"
-    appr = rec["approval"]
+    appr = gate_context(rec)
     assert appr["reason"] == "tier"
     assert appr["tier"] == 2
     assert appr["issue"] == "https://github.com/o/r/issues/5"
@@ -492,8 +494,8 @@ def test_run_loop_approval_reason_in_record_and_log(runs_dir, projects_dir, tmp_
     )
     rec = run_loop("appr_why", "s", initial_vars={"label": "needs approval", "reasoning": "ändert ADR 0017"})
     assert rec["status"] == "needs_approval"
-    assert rec["approval"]["why"] == "ändert ADR 0017"
-    assert rec["approval"]["condition"] == "label = needs approval"
+    assert gate_context(rec)["why"] == "ändert ADR 0017"
+    assert gate_context(rec)["condition"] == "label = needs approval"
     assert "warum: ändert ADR 0017" in _log_text(runs_dir, "appr_why", rec["id"])
 
 
@@ -525,7 +527,7 @@ def test_approval_detail_persisted_in_record_json(runs_dir, projects_dir, tmp_pa
     from fabrikant import get_run
 
     reloaded = get_run(rec["id"], "appr_json")
-    assert reloaded["approval"]["issue"] == "https://github.com/o/r/issues/3"
+    assert gate_context(reloaded)["issue"] == "https://github.com/o/r/issues/3"
     assert stored_run(rec["id"], "appr_json")["approval"]["step"] == "g"
 
 

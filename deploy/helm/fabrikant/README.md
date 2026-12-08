@@ -143,6 +143,18 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values \
 The server's account may then create, watch, exec into and delete pods in the step namespace, nothing else. Needs a
 network plugin that enforces NetworkPolicies and an image with the `k8s` extra.
 
+**Chat CLI providers** (ADR 0078 "Chat copilot", [chat](../../../docs/chat.md#cli-providers-and-the-sandbox)) run in
+chat pods with a profile of their own. `chatMcp.enabled` opens the chat MCP listener (a port, the Service
+`<release>-chat-mcp`, a NetworkPolicy that admits the port only from the step namespace's chat proxy; it needs
+`auth.mode` local or oidc) and points the server at the chat proxy; enable the matching profile in the step chart:
+
+```bash
+helm upgrade steps deploy/helm/fabrikant-steps -n fabrikant-steps --reuse-values \
+  --set chat.enabled=true --set chat.mcpUrl=http://fabrikant-chat-mcp.fabrikant.svc:8766
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set chatMcp.enabled=true
+helm test steps -n fabrikant-steps   # both profiles: the step pods' and the chat pods' isolation
+```
+
 Connections created in the web UI (ADR 0052) live in the server's state database; a step pod/worker without that
 database does not see them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`,
 `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it with `provider: <env-provider>`

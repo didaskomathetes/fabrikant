@@ -1,0 +1,81 @@
+{{- if .Values.chat.enabled }}
+{{- $installation := toString .Values.installation }}
+{{- $name := include "steps.fullname" . }}
+{{- $policy := .Values.networkPolicy }}
+{{- $chat := .Values.chat }}
+# Chat pods (ADR 0078 "Chat copilot") may only talk to the chat egress proxy: not to the step proxy, no DNS, no API
+# server, no LAN, no metadata. The namespace's default deny covers everything else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-chat-to-proxy
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation | quote }}
+    matchExpressions:
+      - {key: fabrikant.dev/component, operator: In, values: {{ include "steps.chatComponents" . }}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation | quote }}
+              fabrikant.dev/component: chat-egress-proxy
+      ports:
+        - {protocol: TCP, port: 8888}
+---
+# The chat proxy accepts only chat pods; it resolves names, reaches the internet on 80/443 (no private ranges, the
+# allowlist narrows it to the chat CLIs' API hosts) and the server's chat MCP listener — no other port of the server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-chat-proxy
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation | quote }}
+      fabrikant.dev/component: chat-egress-proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $installation | quote }}
+            matchExpressions:
+              - {key: fabrikant.dev/component, operator: In, values: {{ include "steps.chatComponents" . }}}
+      ports:
+        - {protocol: TCP, port: 8888}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.namespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $policy.dns.podSelector | nindent 14 }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml $policy.blockedCidrs | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 80}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $chat.mcpNamespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $chat.mcpPodSelector | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ $chat.mcpPort }}}
+{{- end }}

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from fabrikant import auth
+from fabrikant.copilot import mcp_http
 from fabrikant.routes import Route, find_route
 from fabrikant.server import INTAKE_PATH_PREFIXES, ROUTES
 
@@ -47,10 +48,9 @@ EXPECTED_ACCESS = {
         "GET /api/retry-chains",
         "GET /api/llm",
         "GET /api/connections",
-        "GET /api/spec-proposals",
-        "GET /api/spec-proposals/<id>",
         "GET /api/kpis",
         "GET /api/kpis/costs",
+        "GET /api/kpis/dashboard",
         "GET /api/metrics",
     ],
     OPER: [
@@ -65,8 +65,6 @@ EXPECTED_ACCESS = {
         "POST /api/retry-chains/retry-now",
         "POST /api/chat",
         "POST /api/chat/cancel",
-        "POST /api/spec-proposals/<id>/apply",
-        "POST /api/spec-proposals/<id>/reject",
         "POST /api/decision-requests",
         "POST /api/decision-requests/<id>/respond",
         "POST /api/decision-requests/<id>/withdraw",
@@ -99,6 +97,11 @@ def test_every_route_has_the_expected_access():
 
 def test_exactly_the_intake_routes_skip_the_auth_checks():
     assert sorted(r.prefix for r in ROUTES if r.signed) == sorted(INTAKE_PATH_PREFIXES)
+
+
+def test_the_chat_mcp_endpoint_is_not_on_the_main_server():
+    # It has its own listener (ADR 0078 "Chat copilot"): the HTTP API never serves it.
+    assert find_route(ROUTES, "POST", mcp_http.PATH) is None
 
 
 @pytest.mark.parametrize("route", ROUTES, ids=_key)

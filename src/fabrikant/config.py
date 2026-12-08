@@ -545,8 +545,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
-    EnvVar("FABRIKANT_MCP_ALLOW_APPROVALS", _R, "Truthy: the MCP server offers approve and reject"),
-    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: the MCP server offers spec change proposals"),
+    EnvVar(
+        "FABRIKANT_MCP_ALLOW_APPROVALS",
+        _R,
+        "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
+    ),
+    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),
@@ -575,6 +579,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_URL",
+        _L,
+        "Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs "
+        "authentication)",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_LISTEN",
+        _L,
+        "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
+        "network; needs authentication",
+    ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
@@ -594,6 +610,23 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
         "`required`",
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_UNREACHABLE",
+        _X,
+        "Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_MCP",
+        _X,
+        "Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_CHAT_PROXY_URL",
+        _X,
+        "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
     ),
     EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
     EnvVar(
@@ -640,6 +673,38 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),
+    EnvVar(
+        "FABRIKANT_CHAT_SANDBOX_NETWORK",
+        _X,
+        "Docker network of the chat copilot's CLI containers",
+        "`fabrikant-chat-sandbox`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_TOKEN",
+        _X,
+        "Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory)",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_CHAT_SANDBOX_SUBNET", _X, "Subnet of the chat sandbox network", "`172.29.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_SUBNET",
+        _X,
+        "Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker)",
+        "`172.30.0.0/16`",
+    ),
+    EnvVar("FABRIKANT_CHAT_EGRESS_PORT", _X, "Host port of the chat egress proxy", "`8898`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_PROXY_URL",
+        _X,
+        "Proxy URL as the chat containers see it",
+        "the fabrikant chat egress proxy",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_ALLOWLIST",
+        _X,
+        "Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host",
+    ),
     EnvVar("FABRIKANT_ENV_FILE", _H, "Env file with the GitHub tokens", "`~/.config/fabrikant/fabrikant.env`"),
     EnvVar(
         "FABRIKANT_COMMIT_VIA", _H, "How commits are pushed: `git` or `api` (the project's `commit_via` wins)", "`git`"

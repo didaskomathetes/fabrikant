@@ -54,6 +54,28 @@ networkPolicy:
   # Further egress rules of the proxy (NetworkPolicyEgressRule), e.g. for a model server in your network.
   proxyExtraEgress: []
 
+# The chat copilot's CLI pods (ADR 0078 "Chat copilot"): a profile of their own. Chat pods (component
+# `chat-sandbox`) reach only the chat egress proxy, whose allowlist is the chat CLIs' API hosts and the server's
+# chat MCP listener — nothing of the steps' allowlist; step pods cannot reach the chat proxy or the listener.
+chat:
+  # Deploy the chat egress proxy and the chat NetworkPolicies.
+  enabled: false
+  # The chat MCP listener as the chat proxy reaches it (FABRIKANT_CHAT_MCP_URL of the server), e.g.
+  # http://fabrikant-chat-mcp.fabrikant.svc:8766. Required when enabled.
+  mcpUrl: ""
+  # Where the listener runs: the server pods (NetworkPolicy peer of the chat proxy's egress).
+  mcpNamespaceSelector: {kubernetes.io/metadata.name: fabrikant}
+  # Labels of the server pods.
+  mcpPodSelector: {app.kubernetes.io/name: fabrikant}
+  # Port of the listener (the server chart's chatMcp.port).
+  mcpPort: 8766
+  # Domains in addition to the chat CLIs' API hosts (e.g. your Copilot plan's host).
+  allowlist: []
+  # Requests and limits of the chat proxy pod.
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 256Mi}
+
 # The accounts that create execution pods here (the server's ServiceAccount), e.g.
 #   - {name: fabrikant, namespace: fabrikant}
 # They get a Role limited to pods and pods/exec in this namespace.

@@ -357,15 +357,18 @@ class GitHubProvider(Provider, SignedPush):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         """Commit ``files`` to ``branch`` via the Git Data API (blobs → tree → commit → ref).
 
         Returns the new commit SHA. GitHub signs commits created by an app this way
-        (``commit_via: api``, ADR 0010). If ``branch`` does not exist and
-        ``start_branch`` is given, the new branch is based on ``start_branch``.
+        (``commit_via: api``, ADR 0010). If ``branch`` does not exist, the new branch is
+        based on the commit ``start_sha``, else on ``start_branch``.
         """
         head = self._branch_head(ref, branch)
-        if head is None and start_branch:
+        exists = head is not None
+        if not exists and start_sha:
+            head = start_sha
+        elif not exists and start_branch:
             head = self._branch_head(ref, start_branch)
         base_tree = self._commit_tree(ref, head) if head else ""
         entries: list[dict[str, Any]] = []
@@ -387,8 +390,15 @@ class GitHubProvider(Provider, SignedPush):
         if author:
             payload["author"] = author
         commit = self._api("POST", "/git/commits", payload)
-        self._set_ref(ref, branch, commit["sha"], exists=head is not None)
+        self._set_ref(ref, branch, commit["sha"], exists=exists)  # a new branch: created, not moved
         return str(commit["sha"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._api("DELETE", f"/repos/{ref}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 422):  # already gone
+                raise
 
     def _branch_head(self, ref: str, branch: str) -> str | None:
         try:

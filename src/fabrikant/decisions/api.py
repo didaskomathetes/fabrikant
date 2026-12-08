@@ -16,7 +16,8 @@ from typing import Any
 from ..i18n import t
 from ..runmodel import DecisionStatus
 from . import service
-from .model import Actor, DecisionRequest, RequestInvalid
+from .kinds import get_kind
+from .model import Actor, DecisionRequest, RequestForbidden, RequestInvalid
 from .store import DEFAULT_PAGE, Query
 
 STATUS_OPEN = "open"
@@ -68,12 +69,14 @@ def parse_query(params: Mapping[str, str]) -> Query:
 
 
 def list_item(req: DecisionRequest) -> dict[str, Any]:
-    """Compact list form: no subject, with the one-line summary and the kind's name of the status (decision 12)."""
+    """Compact list form: no subject, with the one-line summary, the kind's name of the status (decision 12) and,
+    for a ``stale`` request, its stored reason (``stale_reason``; ``None`` otherwise)."""
     return {
         **req.to_dict(subject=False),
         "summary": service.summary(req),
         "status_label": service.status_label(req),
         "stale": req.status is DecisionStatus.STALE,
+        "stale_reason": service.stale_reason_of(req),
     }
 
 
@@ -91,6 +94,8 @@ def create_payload(body: Mapping[str, Any], actor: Actor, *, source: str | None 
         raise RequestInvalid(t("decisions.create_needs_kind_subject"))
     if context is not None and not isinstance(context, Mapping):
         raise RequestInvalid(t("decisions.context_invalid"))
+    if not get_kind(kind).client_creatable:
+        raise RequestForbidden(t("decisions.create_engine_only", kind=kind))
     req = service.create(
         kind, subject, actor=actor, source=source, project=project or None, run_id=run_id or None, context=context
     )
