@@ -65,8 +65,8 @@ def test_chat_tools_reach_the_cli_only_in_memory(agent_runtime, temp_root, monke
     provider = {"name": cli, "url": "", "cli": cli, "model": "m", "key": ""}
     access = llm_cli.McpAccess("http://host.docker.internal:8765/api/chat/mcp", token, ("get_spec",))
 
-    if agent_runtime == "kubernetes":  # no per-execution egress profile there yet: refused, never on the agents' egress
-        with pytest.raises(llm_cli.LlmCliError, match="egress"):
+    if agent_runtime == "kubernetes":  # no chat proxy configured here: refused, never on the steps' egress proxy
+        with pytest.raises(llm_cli.LlmCliError, match="FABRIKANT_K8S_CHAT_PROXY_URL"):
             llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)
         return
     answer = llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)["text"]
