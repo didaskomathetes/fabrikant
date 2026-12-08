@@ -13,7 +13,8 @@ the [ADRs](adr/README.md); the plan is in the [roadmap](roadmap.md).
   (`src/fabrikant/`).
 - The conductor is deterministic code, not an LLM; agents are replaceable workers ([backends](backends.md)).
 - Git projects run in **isolated worktrees**; the main checkout is never touched ([operations](operations.md#parallel-runs-and-worktrees-adr-0028)).
-- **Never push to protected branches** (`main`/`master` are hard-blocked); results go out as a branch + PR.
+- **Never push to protected branches** (`main`/`master`, the default branch, `protected_branches`); a run pushes to
+  its one bound branch, results go out as a branch + PR.
 - One project = one spec; one loop = ordered steps; one run = a record in the run store + a log ([runs](runs.md)).
 - **Autonomy with gates:** loops run on their own; only steps marked `approval: true` (or tier 2+ loops) pause
   the run until a human approves ([steps](steps.md#gates-approval-and-tiers)).

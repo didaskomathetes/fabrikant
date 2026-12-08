@@ -6,10 +6,10 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 
 | Type     | Fields                                                        | Behavior |
 |----------|---------------------------------------------------------------|----------|
-| `shell`  | `cmd`, `workdir`, `env`, `timeout` (default 600 s), `name`, `failure_kind`, `github_identity`, `sandboxed`, `done_marker` | Run `sh -c`; exit ≠ 0 aborts the loop. `github_identity: dev\|reviewer` runs `gh`/`git` with that role's token (ADR 0010), e.g. to post as the reviewer app. `sandboxed: true` runs the command in the per-run agent container when `FABRIKANT_SANDBOX` is on (ADR 0054) — use it for every step that executes repo code (lint, tests): the container gets a clone of the worktree plus the remote default branch (`--base origin/main` works), fabrikant's `scripts/` read-only at the host path, the scrubbed agent env, the step's `env:` and, with `github_identity`, only that token; file changes come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` it runs on the host. In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself stays relative (the worktree's copy runs); on the host, and whenever the step has a token, the spec directory's helper wins over a same-named script in the worktree. Only helpers named literally in `cmd` are mounted, and paths containing `..` are never resolved. **Token risk:** with `github_identity`, any repo code the step runs (build files, tests, scripts that exist only in the worktree) can read that role's token inside the container; the egress allowlist (ADR 0051) does not protect it, because GitHub is always reachable. Give steps that run untrusted code no identity, or a least-privilege token. `fabrikant validate` and spec loading warn about `github_identity` on agent steps and `sandboxed: true` shell steps (a warning, never an error): limit the token's permissions, or do the GitHub calls in a separate shell step. `failure_kind` (`outcome`\|`transient`\|`environment`) names the [failure class](runs.md#failure-classes-adr-0035) for exit ≠ 0, e.g. `outcome` for test/lint steps. Fixed exit codes take precedence: 126/127 and 78 (`EX_CONFIG`) → `environment`, 75 (`EX_TEMPFAIL`) → `transient` — this is how a script reports the class itself; death by signal (OOM kill, SIGTERM; exit > 128) stays `unknown`. Allowed on shell steps only. `done_marker: true` (opt-in, default false) lets a stdout line `::fabrikant-done::` (exit 0) end the run successfully after this step — see [runs.md](runs.md#verdict-business-result); without it the line is ordinary output |
-| `git`    | `fetch`, `branch`, `track`, `commit: {add, message}`, `push` | Git op; `push` blocks on protected branches; `commit` on a clean tree is a no-op; repository hooks do not run ([security](security.md)) |
-| `pr`     | `repo: owner/name`, `base`, `head`, `title`, `body`          | PR via the GitHub API (token from `GITHUB_TOKEN` / `FABRIKANT_ENV_FILE` / `~/.config/fabrikant/fabrikant.env`). An open PR for `head` → reused; `head` without commits ahead of `base` → no PR, the run ends successfully, follow-up steps `skipped` (the tier gate still applies) |
-| `agent`  | `backend` (e.g. `opencode`), `connection`, `prompt`, `prompt_file`, `workdir`, `endpoint`, `model`, `variant` (`opencode` only: model variant from the opencode config, e.g. reasoning effort), `permissions`, `tools`/`allowed_tools` (`claude_code`: restrict tools and permission rules, see [backends](backends.md#claude_code)), `timeout`, `retries` (session restarts, default 2), `stale_after` (seconds without progress, default 900), `github_identity` — or legacy: `cmd`, `prompt` | Agent task via a pluggable [backend](backends.md) (session + prompt + polling) or an agent CLI. Without `backend`/`cmd` = cleanly skipped. `github_identity: dev\|reviewer` (CLI backends only) sets the role's `GH_TOKEN`/`GITHUB_TOKEN` in the agent process — `gh` (and `git` with `gh` as credential helper) then runs as the builder or QA app instead of as the local user. A `gh` wrapper at the front of the PATH reads the token fresh from `FABRIKANT_ENV_FILE` on every call, so runs with `timeout` > 1h survive the 1h installation token |
+| `shell`  | `cmd`, `workdir`, `env`, `timeout` (default 600 s), `name`, `failure_kind`, `github_identity`, `sandboxed`, `done_marker` | Run `sh -c`; exit ≠ 0 aborts the loop. `github_identity: dev\|reviewer` runs `gh`/`git` with that role's token (ADR 0010), e.g. to post as the reviewer app. `sandboxed: true` runs the command in the per-run agent container when `FABRIKANT_SANDBOX` is on (ADR 0054) — use it for every step that executes repo code (lint, tests): the container gets a clone of the worktree plus the remote default branch (`--base origin/main` works), fabrikant's `scripts/` read-only at the host path, the scrubbed agent env, the step's `env:` and, with `github_identity`, only that token; file changes come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` it runs on the host. In a sandboxed step without `github_identity` a `scripts/…` path the worktree has itself stays relative (the worktree's copy runs); on the host, and whenever the step has a token, the spec directory's helper wins over a same-named script in the worktree (the run log shows each rewrite and warns when the worktree copy differs — use `$PWD/scripts/…` to run the worktree's copy deliberately). Only helpers named literally in `cmd` are mounted, and paths containing `..` are never resolved. **Token risk:** with `github_identity`, any repo code the step runs (build files, tests, scripts that exist only in the worktree) can read that role's token inside the container; the egress allowlist (ADR 0051) does not protect it, because GitHub is always reachable. Give steps that run untrusted code no identity, or a least-privilege token. `fabrikant validate` and spec loading warn about `github_identity` on agent steps and `sandboxed: true` shell steps (a warning, never an error): limit the token's permissions, or do the GitHub calls in a separate shell step. `failure_kind` (`outcome`\|`transient`\|`environment`) names the [failure class](runs.md#failure-classes-adr-0035) for exit ≠ 0, e.g. `outcome` for test/lint steps. Fixed exit codes take precedence: 126/127 and 78 (`EX_CONFIG`) → `environment`, 75 (`EX_TEMPFAIL`) → `transient` — this is how a script reports the class itself; death by signal (OOM kill, SIGTERM; exit > 128) stays `unknown`. Allowed on shell steps only. `done_marker: true` (opt-in, default false) lets a stdout line `::fabrikant-done::` (exit 0) end the run successfully after this step — see [runs.md](runs.md#verdict-business-result); without it the line is ordinary output |
+| `git`    | `fetch`, `branch`, `track`, `commit: {add, message}`, `push` | Git op; `branch` continues the work branch from origin if it exists there (fetched first, unless `track: false`), else starts at `base`; `push` goes only to the run's bound branch, never to a protected one ([push policy](#protected-paths-and-git_push-requests)); `commit` on a clean tree is a no-op; repository hooks do not run ([security](security.md)) |
+| `pr`     | `repo: owner/name`, `base`, `head`, `title`, `body`          | PR via the code host's API (GitHub token from `GITHUB_TOKEN` / `FABRIKANT_ENV_FILE` / `~/.config/fabrikant/fabrikant.env`; GitLab: [configuration](configuration.md#gitlab)). An open PR for `head` → reused; `head` without commits ahead of `base` → no PR, the run ends successfully, follow-up steps `skipped` (the tier gate still applies) |
+| `agent`  | `backend` (e.g. `opencode`), `connection`, `prompt`, `prompt_file`, `workdir`, `endpoint`, `model`, `variant` (`opencode` only: model variant from the opencode config, e.g. reasoning effort), `permissions`, `tools`/`allowed_tools` (`claude_code`: restrict tools and permission rules, see [backends](backends.md#claude_code)), `timeout`, `retries` (session restarts, default 2), `stale_after` (seconds without progress, default 900), `github_identity` — or legacy: `cmd`, `prompt` | Agent task via a pluggable [backend](backends.md) (session + prompt + polling) or an agent CLI. `retries` restarts the session after a transient error (including a truncated stream without `finish_reason`) or a session that ended with prose instead of a result (`prose_failure`); an exhausted context window is not restarted. Without `backend`/`cmd` = cleanly skipped. `github_identity: dev\|reviewer` (CLI backends only) sets the role's `GH_TOKEN`/`GITHUB_TOKEN` in the agent process — `gh` (and `git` with `gh` as credential helper) then runs as the builder or QA app instead of as the local user. A `gh` wrapper at the front of the PATH reads the token fresh from `FABRIKANT_ENV_FILE` on every call, so runs with `timeout` > 1h survive the 1h installation token |
 | `report` | `text`, `write` (optional: file path, relative to the project root) | Message to the run log and/or a report file |
 | `http`   | `url`, `method`, `headers`, `body`, `expect: {status}`, `emit: {var: body\|status}` | HTTP request; the response/status becomes available as a variable for following steps |
 | `llm`    | `prompt`, `schema: {var: type}`, `untrusted: [vars]`, `provider`, `model`, `temperature`, `extra_context` | Structured LLM call; the JSON is validated against the schema, keys become variables. Schema value: a type or `{type, enum, default}` — `enum` = whitelist, `default` makes the key optional. `provider` pins a configured LLM provider (otherwise the active one), `model` overrides the provider model. `untrusted` marks external content as data (prompt-injection protection). Per call, `usage` (tokens + model + provider) is written to the run record (tracing building block for cost exporters) |
@@ -19,10 +19,10 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `verify` | `checks: [{type, ...}]` (each check a normal step def: `shell`\|`http`\|...) | Check-list semantics: all checks are run, output per check goes into the run record. All green → `pass`; one red → `fail` with check name + output. **Caution:** sub-checks have full step semantics — `llm` checks mutate the ctx, `state` checks persist. LLM judges / screenshot diffs may be added later as check types |
 | `issue`  | `action` (`create`\|`edit`\|`label`\|`close`\|`list`\|`block`), `repo`, `number` (except `create`; default `{issue_number}`), `title`, `body`, `labels`, `remove_labels`, `state`, `comment`, `append`, `unless_contains`, `only_if`, `skip_if_empty` | Native GitHub issue operation (REST, no shell/`gh`, no LLM); see [`issue` step](#issue-step) |
 | `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict) → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
-| `pr_review` | `repo`, `pr`, `model` (required), `backend`, `max_rounds` (default 2), `max_findings` (default 5), `fix_backend`/`fix_model`/`fix_variant` (default: last agent step), `fix_timeout` (default 1800 s), `fix_checks: [cmd]`, `fix_check_timeout` (default 900 s) | LLM review of the PR diff + GitHub review; on `changes_requested` the builder (backend/model/variant of the last `agent` step) fixes and pushes. `fix_checks` (e.g. lint + test) run after the fix **before** commit/push; a red check aborts the step (`outcome`), nothing is pushed. `fix_checks_sandboxed: true` runs the `fix_checks` (they execute code the fix agent changed) like a `sandboxed: true` shell step: in the agent container when `FABRIKANT_SANDBOX` is on, without any GitHub identity or token; with the sandbox off they run on the host |
+| `pr_review` | `repo`, `pr`, `model` (required), `backend`, `max_rounds` (default 2), `max_findings` (default 5), `comment_only`, `fix_backend`/`fix_model`/`fix_variant` (default: last agent step), `fix_timeout` (default 1800 s), `fix_checks: [cmd]`, `fix_check_timeout` (default 900 s) | LLM review of the PR diff + GitHub review; on `changes_requested` the builder (backend/model/variant of the last `agent` step) fixes and pushes. `fix_checks` (e.g. lint + test) run after the fix **before** commit/push; a red check aborts the step (`outcome`), nothing is pushed. `comment_only: true` posts every verdict as a COMMENT review that names it: the loop never approves or requests changes. `fix_checks_sandboxed: true` runs the `fix_checks` (they execute code the fix agent changed) like a `sandboxed: true` shell step: in the agent container when `FABRIKANT_SANDBOX` is on, without any GitHub identity or token; with the sandbox off they run on the host. **Read-only review:** the PR text is untrusted, so the review rounds allow `read` and deny `bash`, `edit`, `webfetch`, `websearch` by default (opencode/opencode_cli: deny rules on top of the backend's restrictive policy; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever the backend default is. A reviewer that has to look at files or run commands opts in via `permissions` (opencode) or `tools` (claude_code, copilot) — that re-opens the data path from the PR text to the network and the workdir. copilot has no read-only default (its tool list has no documented read-only set, [backends](backends.md#copilot-github-copilot-cli)); the fix rounds keep the builder defaults |
 | `pr_merge` | `repo`, `pr`, `method` (`squash`\|`merge`\|`rebase`), `update_branch` (default `false`) | Merge a PR. `update_branch: true`: if the PR is behind the base, first `update-branch` (merge the base into the PR) and wait for mergeability; conflict = step red (`outcome`). The update merge commit is **not** tested again (trade-off: otherwise the PR would be stranded behind a moving `main`). GitLab has no update-branch: there the step merges without it, and GitLab refuses a merge that conflicts |
 | `human_gate` | `repo`, `pr` (default `{pr_number}`), `adr_paths`, `max_files` (default 40), `max_lines` (default 1500), `keywords`, `llm` (default `true`), `provider`, `model`, `max_tokens`, `timeout` | Criticality check on the PR diff (ADR 0010): heuristics (ADR paths, diff size, keywords) plus an LLM opinion, fail-closed. Critical → the run pauses (`needs_approval`), otherwise the loop continues autonomously. The pass is persisted, so a resume doesn't repeat the check |
-| `escalation` | `repo`, `item` (default `{pr_number}`, else `{issue_number}`), `label` (default `needs human`) | Escalation to a human (ADR 0059): if the item carries the label, the run pauses with a kind (`blocked`\|`stalled`\|`exhausted`\|`scope`\|`access`) and the reason from the last `fabrikant-escalate` comment. Approve = resume (label removed), reject = give up (label stays). The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`) |
+| `escalation` | `repo`, `item` (default `{pr_number}`, else `{issue_number}`), `label` (default `needs human`), `grant_rounds` | Escalation to a human (ADR 0059, ADR 0078 stage 2): if the item carries the label, the run turns the last `fabrikant-escalate` comment into a `human_input` decision request (kind `blocked`\|`stalled`\|`exhausted`\|`scope`) and waits on it. An answer removes the label and reaches later runs on the item as trusted input; give up (reject) keeps the label. The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`) ([escalations](runs.md#escalations-human_input-requests)) |
 
 ## Keys per step type
 
@@ -36,7 +36,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | Type | Required | Optional |
 |---|---|---|
 | `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `sandboxed`, `workdir` |
-| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `protected`, `base` |
+| `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `detach`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
 | `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `github_identity`, `workdir`, `permissions`, `retries`, `stale_after` |
 | `report` | — | `text`, `write` |
@@ -46,7 +46,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `state` | `key` | `action`, `value`, `file` |
 | `verify` | `checks` | — |
 | `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
-| `pr_review` | `repo`, `model` | `extra_context`, `timeout`, `protected`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `fix_checks_sandboxed`, `fix_commit`, `pr` |
+| `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `allowed_mentions`, `fix_checks_sandboxed`, `comment_only`, `fix_commit`, `pr` |
 | `pr_merge` | — | `repo`, `method`, `pr`, `update_branch` |
 | `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
@@ -57,13 +57,14 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 ## `issue` step
 
-Deterministic issue operations over the GitHub REST API (ADR 0018). All string fields are `{vars}`-substituted
+Deterministic issue operations over the code host's REST API (ADR 0018; GitHub, or GitLab with the limits in
+[configuration](configuration.md#gitlab)). All string fields are `{vars}`-substituted
 and go to the API as a JSON payload — never through a shell, so untrusted text (LLM output, issue body) is safe.
 
 | Field | Applies to | Meaning |
 |-------|------------|---------|
 | `action` | all | `create` \| `edit` \| `label` \| `close` \| `list` \| `block` |
-| `repo` | all | `owner/name` (required) |
+| `repo` | all | `owner/name`; default: project-level `github:` |
 | `number` | `edit`, `label`, `close`, `block` (`list`: omitted) | Issue number; default: variable `issue_number`. `"{pr_number}"` acts on the run's pull request with `edit`, `label` and `close` (on GitLab: the merge request, not the issue with the same number) |
 | `title` | `create` (required), `edit` | Title |
 | `body` | `create`, `edit` | Body; with `edit` + `append: true` appended to the existing body |
@@ -88,7 +89,8 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 - {type: issue, action: close, repo: o/r, number: "{issue_number}", comment: "Duplicate of #65"}
 ```
 
-**Auth:** `GITHUB_TOKEN` (env or `FABRIKANT_ENV_FILE`, developer identity as with `pr`). The token ends up in no
+**Auth:** `GITHUB_TOKEN` (env or `FABRIKANT_ENV_FILE`, developer identity as with `pr`; GitLab:
+`FABRIKANT_GITLAB_TOKEN`). The token ends up in no
 step result; logs and run records are additionally protected by secret masking (`[REDACTED]`). Error → step
 `fail` with the HTTP status.
 
@@ -172,8 +174,11 @@ immediately (run = `fail`). `gate: false` → the failure is noted, the loop con
 the end. Useful for "best-effort" steps (e.g. optional cleanup or notification steps) that shouldn't block the
 rest of the loop.
 
-Every step can have `approval: true` → the run pauses **before** this step with status `needs_approval`. Approve
-via `fabrikant approve <run_id>`, `POST /api/approve` or the button in the UI. Rejecting aborts the run. This
+Every step can have `approval: true` → the run pauses **before** this step with status `needs_approval`, waiting on
+a `step_run` decision request ([run gates](runs.md#run-gates-step_run-requests)). Approve on the request's page in
+the approvals inbox, with `fabrikant approve <run_id>` or `POST /api/approve`. Rejecting needs a note that says why
+(`fabrikant reject <run_id> --note …`) and ends the run; the next run of the loop on the same issue or PR gets the
+note. This
 keeps the human completely out of the loop — stepping in only for the critical actions.
 
 **Conditional gate** (ADR 0017): `approval_when: {label: [needs approval, close]}` pauses only if the run
@@ -186,13 +191,93 @@ spec) and the satisfied **condition**. If a referenced variable is missing, the 
 
 **Risk tiers** (per loop: `tier: 1-4`): T1 runs through automatically after green checks; T2+ ends with a
 synthetic tier approval step (`needs_approval`), even if no single step has `approval: true`. The mapping lives
-in one function (`tier_policy`) — P1/P2 extend it instead of scattering logic.
+in one function — P1/P2 extend it instead of scattering logic.
 
-**Locking** (ADR 0020): all loops of a project share one git worktree and therefore run one after another
-(project lock). A loop with `worktree: false` instead gets an empty workdir per run and its own lock — it runs
-in parallel to all other loops, but never twice. Allowed only without `git`/`pr`/`agent`/`review`/`pr_review`
-steps (spec validation). If the spec changes between lock selection and run, the run falls back to the project
-lock; scratch cleanup errors land in the run log.
+### Protected paths and `git_push` requests
+
+A project can keep paths out of the reach of an agent's push (ADR proposal 0078, stage 1):
+
+```yaml
+push_identity: workflow_pusher            # code-host identity that pushes an approved patch
+protected_paths:
+  - {paths: [.github/workflows], action: decide}
+  - {paths: [deploy/secrets/], action: block}
+```
+
+Every push fabrikant makes is decided by one push policy (`pushpolicy.evaluate`): `git` steps, the fix rounds of
+`pr_review`, relay pushes, `python -m fabrikant.push` and the push of an approved `git_push` request. A path is
+covered when it or a parent directory matches a glob (globs as in relay's `allowed_paths`, relative to the repository
+root); a glob that can never match a repository path fails validation.
+
+- **One branch per run:** a run pushes only to its bound branch. The engine binds it at run start and stores it on
+  the run (`push_branch`, immutable): the branch of the loop's `git` steps (a `git` step with `push` pushes the
+  branch of the last `git` step with a `branch`, up to itself), resolved with the trigger variables; for a
+  `pr_review` fixer without such a step, or an `on_pr` loop without pushing steps, the pull request's head. A
+  push to another branch, or by a run whose template did not resolve, is refused. A resumed run never binds from
+  its variables (they hold step, LLM and agent outputs); only the pull request's head from the code host's answer
+  binds it then. A loop whose pushing steps name different branches fails validation, as does a pushing step
+  (`git` with `push`, `pr_review` with fix rounds) after a `detach: true` checkout: a detached HEAD has no branch.
+  A template whose variables one of the loop's triggers does not pass is warned about at load (runs that trigger
+  starts stay unbound). Start variables are as trusted as whoever starts runs: a manual, API or MCP start passes
+  `initial_vars` and so picks the branch within the template ([security](security.md)).
+- **Protected branches** are never pushed: `protected_branches` (project key, names or globs) ∪ the repository's
+  default branch (asked from the code host, GitHub) ∪ `main`/`master` ∪ branches GitHub rulesets restrict
+  (`pull_request` or `update` rules). The step-level `protected` key is deprecated and has no effect.
+- **The net patch decides:** the paths of the run's own change count, not those of the single commits. The own
+  change is the diff to the head from the push base merged with every published commit the pending commits merge in
+  — so `main` merged into a PR branch (a `pr-conflict` loop) is not the run's change, but a conflict resolution or
+  a reverted upstream change is. In the history, a merge counts only with what differs from the automatic re-merge
+  of its parents. If only the pending history touches a protected path (changed, then reverted), the commits are
+  squashed into one and pushed as usual — no request (the relay refuses instead: its commits are its session chain).
+  The squashed commit has the head's tree, the push base and the merged-in published commits as parents (a merge
+  stays a merge), the squashed commits' messages with their trailers once each, and is refused if that message
+  contains a secret-shaped value. The branch moves only from the planned head: a commit made meanwhile refuses the
+  squash instead of being lost.
+- **`block`:** the push is refused; nothing is pushed.
+- **`decide`:** nothing is pushed; a `git_push` decision request is made whose subject is the patch from the remote
+  base — the push boundary: the remote branch head, or for a new branch the remote commit the pending commits start
+  from; it must be on the remote (reachable from one of its branch heads) and an ancestor of the run's head —
+  merged with the published commits the run merged in (`merged`, also published), to the run's head,
+  with the head commit's message and a `Co-authored-by` for its author. A `git` step's run waits on it
+  ([decision requests](runs.md#decision-requests-adr-proposal-0078)); `pr_review` fails its fix round naming the
+  request (a non-blocking request: the run goes on, an approval still pushes); the relay and
+  `python -m fabrikant.push` refuse (they cannot make one).
+- **Review:** the request's page shows the patch per file, protected files first, each expandable to the full file
+  (base + patch). A patch that cannot be shown whole and as text is refused: over 200,000 characters, a binary
+  change or one that `.gitattributes` makes non-text, a symlink or submodule change on a protected path, a
+  secret-shaped value in an added line or the commit message (refused, not masked; removing a hardcoded secret is
+  allowed), a rename or copy header (pushes are diffed without renames) or a patch that does not apply on its base.
+  A request must name its run (`run_id`; over the API and MCP too) and push that run's bound branch; it is refused
+  like any push for a `block` path or a protected branch, and when its patch touches no `decide` path (the push
+  identity is used only where the policy asks for a decision) — at creation and again before the push. Which
+  files a patch touches — for the policy, the protected marks and the symlink check — is read from the tree the
+  patch produces on its base, not from the patch headers.
+- **Approval:** the policy is checked again, then the patch is applied on its base and pushed as **one** commit (a
+  merge of the `merged` commits, if any) through the code host as
+  `push_identity` (signed by the host), fast-forward only, never forced; the commit message gets the trailer
+  `Fabrikant-Decision: <request id>`, which lets a server restart find a push it did not get to record. The result
+  (`decision_result`, the request's `result`) names the pushed commit sha. If the result differs from the run's own
+  commit the request fails, if the remote moved it becomes `stale`. Intermediate agent commits never reach the
+  remote. The run's local branch then follows the pushed commit, and the resumed `git` step reports the result.
+  A rejection fails the step with the note. If the code host does not answer (e.g. the protected-branch check), the
+  request stays `approved` and is retried in the background with backoff, then the run is woken.
+- **Requirements:** a `decide` rule needs `push_identity` and a code host that can push as a separate identity
+  (GitHub; [configuration](configuration.md#github-identity-and-commits)); otherwise the spec fails when it is
+  loaded. Decision requests need the SQL run store.
+
+The check is enforced for pushes in the server process (`git` steps, `pr_review` fixes, request effects), from the
+project spec and the run record. Child processes (relay, `python -m fabrikant.push`) get the rules, the run's bound
+branch and `protected_branches` through the environment variable `FABRIKANT_PROTECTED_PATHS`, which the process
+itself controls: there the check is cooperative, not an enforcement boundary. Pushes that bypass fabrikant
+(a shell step running `git push` with the builder token) are not checked; the code host covers only workflow files
+(the everyday identity has no right to push them). One push path for every push is issue #338.
+
+**Locking** (ADR 0020, ADR 0028): each run of a loop works in its own git worktree and occupies one of the
+project's `max_parallel` slots ([worktrees](operations.md#parallel-runs-and-worktrees-adr-0028)). A loop with
+`worktree: false` instead gets an empty workdir per run and occupies no slot — it runs in parallel to all other
+loops. Allowed only without `git`/`pr`/`agent`/`review`/`pr_review`
+steps (spec validation). If the spec changes between slot selection and run, the run follows the current spec and
+the run log notes the changed scope; scratch cleanup errors land in the run log.
 
 ## Substitution
 

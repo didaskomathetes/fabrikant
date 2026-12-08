@@ -13,7 +13,14 @@ It installs:
   private and link-local ranges,
 - a **Role** for the accounts that create execution pods (`executor.serviceAccounts`): pods and `pods/exec` in
   this namespace, nothing else,
-- a `helm test` pod that checks from inside the namespace that blocked traffic is blocked.
+- a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
+- with `chat.enabled`, the **chat profile** (ADR 0078 "Chat copilot"): a second proxy whose allowlist is only the
+  chat CLIs' API hosts and the server's chat MCP listener (`chat.mcpUrl`), NetworkPolicies that let chat pods
+  (component `chat-sandbox`) reach only that proxy and that proxy reach only DNS, the internet on 80/443 and the
+  listener's port on the server pods, and a second `helm test` pod that also proves the step proxy unreachable and
+  the listener reachable (it answers 401 without a token). Step pods cannot reach the chat proxy or the listener.
+  One proxy per profile, not one proxy with per-client allowlists: tinyproxy has one filter per instance, and two
+  policies are easier to check. Set `chatMcp.enabled` in the server chart to match.
 
 The execution pods themselves start with an **isolation gate** (an init container of the server's pod manifest):
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and
@@ -58,17 +65,7 @@ The server resolves the proxy's name itself and gives the pods its address: they
 
 ## Values
 
-| Value | Default | Meaning |
-|---|---|---|
-| `installation` | `default` | `FABRIKANT_K8S_INSTALLATION` of the server; the label the policies select |
-| `image.repository`, `image.tag`, `image.digest` | the fabrikant image of the chart's `appVersion` | renders the proxy rules and runs `helm test`; pin it by digest |
-| `egressProxy.allowlist` | `[]` | domains in addition to the built-in allowlist |
-| `egressProxy.image` | the pinned tinyproxy image of the Docker sandbox | |
-| `networkPolicy.dns` | `kube-system` / `k8s-app: kube-dns` | where the proxy resolves names |
-| `networkPolicy.blockedCidrs` | private, loopback, link-local, benchmarking, multicast and reserved ranges | what the proxy may not reach |
-| `networkPolicy.proxyExtraEgress` | `[]` | further egress rules of the proxy (e.g. a model server in your network) |
-| `executor.serviceAccounts` | `[]` | accounts bound to the executor Role (`name`, `namespace`) |
-| `imagePullSecrets`, `runAsUser`, `runAsGroup` | | as usual |
+Every value with type, default and description: [Helm values](../../../docs/helm-values.md) (generated).
 
 ## Limits
 

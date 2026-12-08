@@ -40,6 +40,7 @@ def _no_agent_env(monkeypatch):
         _llm(driver="nope"),
         _llm(endpoint=""),
         _llm(driver="claude", model=""),
+        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model fehlt
     ],
 )
 def test_validate_rejects(conn):
@@ -50,6 +51,31 @@ def test_validate_rejects(conn):
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
     _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
+    # built-in opencode-Provider: kein Endpoint nötig, nur model
+    _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
+
+
+def test_validate_messages_name_the_opencode_driver_once():
+    """The built-in opencode driver is also a CLI driver now: its own message stays, the driver list has it once."""
+    from fabrikant.i18n import t
+
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="opencode", endpoint="", model="").validate()
+    assert str(exc.value) == t("connections.opencode_builtin_needs_model")
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="nope").validate()
+    assert str(exc.value).count("opencode") == 1
+
+
+def test_builtin_opencode_connection_is_an_opencode_cli_provider():
+    conn = _llm(name="free", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="")
+    assert conn.as_llm_provider() == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "key": "",
+    }
 
 
 def test_from_payload_rejects_unknown_kind():
@@ -227,6 +253,94 @@ def test_apply_unknown_connection_or_backend_conflict_raises():
         connections.apply_to_step({"type": "agent", "connection": "nope"})
     with pytest.raises(InvalidConnection, match="passt nicht"):
         connections.apply_to_step({"type": "review", "connection": "oc", "backend": "codex"})
+
+
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker has no server state DB: a UI connection is unknown there — the error says why
+    and what to use instead (env or step fields), instead of only the bare name."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    message = str(exc.value)
+    assert "worker" in message and "state database" in message and "FABRIKANT_AGENT" in message
+
+
+def test_worker_without_a_reachable_state_db_reports_the_cause_instead_of_a_db_error(monkeypatch):
+    """A worker whose state DB is missing/unreadable must not leak a database traceback:
+    the default falls back to env/step fields and an explicit name reports the cause."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    step = {"type": "agent", "prompt": "x"}
+    assert connections.apply_to_step(step) is step
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
+def test_env_agent_connection_resolves_without_a_state_db(monkeypatch):
+    """An unreadable state DB must not hide the env-defined agent connection (Issue #238)."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"})
+    assert (out["backend"], out["endpoint"], out["model"]) == ("opencode", "http://e:1", "p/m")
+
+
+def test_display_only_fallback_hides_env_agent_password_without_a_state_db(monkeypatch):
+    """``with_secret=False`` promises no password; the env fallback must strip the env secret too."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "env-secret-123")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"}, with_secret=False)
+    assert "password" not in out
+    assert connections.resolve_connection(None, AGENT, with_secret=False).secret == ""
+
+
+def test_resolve_default_llm_falls_back_to_env_without_a_state_db(monkeypatch):
+    """A worker's unreadable state DB must not hide the default env LLM provider either."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_URL", "http://env:1/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_MODEL", "m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    conn = connections.resolve_connection(None, LLM)
+    assert conn is not None and (conn.name, conn.source) == ("envllm", Source.ENV)
+
+
+def test_resolve_default_falls_back_to_env_without_a_ui_default(monkeypatch):
+    """A worker's fresh/empty state DB has no default connection; env stays the fallback (ADR 0052)."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_URL", "http://env:1/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_MODEL", "m")
+    assert connections.default_connection(LLM) is None
+    conn = connections.resolve_connection(None, LLM)
+    assert conn is not None and (conn.name, conn.source) == ("envllm", Source.ENV)
+
+
+def test_resolve_prefers_ui_connection_over_env_when_the_state_db_is_healthy(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://env:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    connections.save_connection(_agent(name="env", endpoint="http://ui:1"))
+    assert connections.resolve_connection("env", AGENT).endpoint == "http://ui:1"
 
 
 def test_apply_default_connection_only_when_backend_matches():

@@ -4,12 +4,18 @@
 Amendment 2026-11-22: scope clarified as the *local* profile; hardening and opt-in approvals added;
 hosted profile deferred to a future ADR.
 Amendment 2026-11-23: the transport is the official MCP Python SDK instead of hand-rolled JSON-RPC
-(reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in).
+(reverses the original "zero extra dependencies" decision); spec-write tools added (opt-in); references fixed 2026-12-02.
+Amendment 2026-12-07 (ADR 0078, "Chat copilot"): the hosted profile below is partly built, for the chat copilot
+only — its tool set over HTTP (`POST /api/chat/mcp`, the SDK's streamable-HTTP app) on a listener of its own, only
+with authentication, a token per chat request bound to the logged-in user, and the ADR 0030 roles.
+Amendment 2026-12-07 (ADR 0078, "Stage 3: `spec_change`"): the spec-write proposals
+(`propose_spec_change`, `list_spec_proposals`, `fabrikant proposals`, the JSON store) are replaced by `spec_change`
+decision requests; `--allow-spec-write` gates creating them with `create_decision_request`.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
 
-Roadmap #132 ("Spec as a standard") wants fabrikant's runs, specs and approvals to be
+The roadmap item "Spec as a standard" wants fabrikant's runs, specs and approvals to be
 reachable from *any* MCP-capable agent (Claude Desktop, opencode, a coding agent, a
 custom orchestrator). Today those capabilities are only reachable through the HTTP
 API + web UI (ADR 0030) or the `fabrikant` CLI. An external agent would have to speak
@@ -86,6 +92,13 @@ HTTP server. The hosted profile is out of scope here. The official MCP SDK, now 
 is the basis for it (it provides both transports and an OAuth 2.1 resource-server integration).
 See `docs/threat-model.md`.
 
+*Amendment 2026-12-07 (ADR 0078, "Chat copilot"):* a first, narrow hosted profile exists — the chat copilot's
+tools. It follows the rules above: it refuses to run without authentication (the server does not start with
+`FABRIKANT_CHAT_MCP_URL`/`FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_AUTH=none`), the audit actor is `chat:<user>`,
+and the tools follow the ADR 0030 roles (read tools `viewer`, writes `operator`), checked on every call. Its
+credential is not a client login but a token per chat request, minted for a logged-in user's session and valid only
+on the endpoint's own listener. A general hosted profile (any MCP client, its own login) is still open.
+
 ### Protocol handling
 
 Handshake, version negotiation, `ping`, `tools/list`, `tools/call`, error mapping and malformed
@@ -103,7 +116,7 @@ thin adapter. Actions are audited with actor `mcp`.
 | `list_projects` | `specs.load_projects` | specs |
 | `get_spec` | `load_projects` + `spec_hash` | specs |
 | `get_raw_spec` | `specs.load_spec_raw` + `spec_hash` | specs |
-| `validate_spec` | `specschema.validate_spec` (the #131 JSON schema, on the *expanded* spec) | specs |
+| `validate_spec` | `specschema.validate_spec` (the spec JSON schema, on the *expanded* spec) | specs |
 | `list_runs` | `runs.list_runs` (+ status/limit filter) | runs |
 | `get_run` | `runs.get_run` | runs |
 | `get_run_log` | `runs.get_run_log` (+ `lines` tail) | runs |

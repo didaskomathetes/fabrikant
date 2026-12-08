@@ -7,13 +7,36 @@ later release drops the wrapper and rejects them.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import threading
+import urllib.error
 from typing import Any, NoReturn
 
-from .base import BaseProvider, HostingNotSupported, Issue, Provider, PullRequest, RepoRef
+from ..failures import is_auth_rejection
+from .base import BaseProvider, HostingNotSupported, HostingRefused, Issue, Provider, PullRequest, RepoRef
 
 _log = logging.getLogger(__name__)
+
+
+def _with_auth_translation(method: Any) -> Any:
+    """Wrap a plugin adapter's port call: a rejected credential (401/403) becomes the
+    port error :class:`HostingRefused`; other errors pass through unchanged."""
+
+    @functools.wraps(method)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(*args, **kwargs)
+        except urllib.error.HTTPError as e:
+            if is_auth_rejection(e.code, e.headers):
+                with contextlib.suppress(Exception):  # body read is best-effort
+                    detail = e.read().decode(errors="replace")[:300]
+                raise HostingRefused(int(e.code), str(e), detail) from e
+            raise
+
+    return call
+
 
 # Every public member of the port; what the wrapped adapter has of these replaces the default.
 # `has_credentials` and `sends_dependency_summary` are read through :meth:`CompatProvider._answer`.
@@ -36,13 +59,20 @@ class CompatProvider(BaseProvider):
         self._adapter = adapter
 
     def __getattribute__(self, attribute: str) -> Any:
-        """Port members the adapter has are the adapter's, read on every access; the rest keep the default."""
+        """Port members the adapter has are the adapter's, read on every access; the rest keep the default.
+
+        A wrapped callable is wrapped again: plugin providers raise raw HTTP errors —
+        a rejected credential (401/403) is translated into the port error here, so the
+        core sees only normalized errors (ADR 0076, decision 2)."""
         if attribute in _PORT_MEMBERS:
             adapter = object.__getattribute__(self, "_adapter")
             if attribute == "name":
                 return getattr(adapter, "name", type(adapter).__name__)
             if hasattr(adapter, attribute):
-                return getattr(adapter, attribute)
+                value = getattr(adapter, attribute)
+                if callable(value):
+                    return _with_auth_translation(value)
+                return value
         return object.__getattribute__(self, attribute)
 
     @property

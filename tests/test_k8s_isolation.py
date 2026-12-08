@@ -158,9 +158,9 @@ def test_main_modes(monkeypatch, capsys):
     monkeypatch.setenv(netcheck.PROXY_ENV, "proxy:8888")
     monkeypatch.setattr(netcheck, "run_checks", lambda proxy, api: [netcheck.Check("x", True)])
     assert netcheck.main([]) == 0 and "ok   x" in capsys.readouterr().out
-    monkeypatch.setattr(netcheck, "gate", lambda proxy, api: "")
+    monkeypatch.setattr(netcheck, "gate", lambda proxy, api, **kw: "")
     assert netcheck.main([netcheck.GATE_FLAG]) == 0
-    monkeypatch.setattr(netcheck, "gate", lambda proxy, api: "open")
+    monkeypatch.setattr(netcheck, "gate", lambda proxy, api, **kw: "open")
     monkeypatch.setattr(netcheck, "TERMINATION_LOG", "/nonexistent/dir/log")
     assert netcheck.main([netcheck.GATE_FLAG]) == 1 and "open" in capsys.readouterr().err
     assert netcheck._address("[fd00::1]:8888") == ("fd00::1", 8888) and netcheck._address("x") is None
@@ -193,3 +193,100 @@ def test_the_execution_env_cannot_turn_isolation_off(monkeypatch):
     environ = KubernetesRuntime().process_env(step_env)
     settings = K8sSettings.from_env(ClientProcessEnv.from_environ(environ).client)
     assert settings.isolated and settings.proxy_url == ISOLATED[PROXY_URL_VAR] and settings.installation == "inst"
+
+
+# ── the chat profile (ADR 0078 "Chat copilot") ──
+CHAT_SETTINGS = {**ISOLATED, "FABRIKANT_K8S_CHAT_PROXY_URL": "http://10.0.0.9:8888"}
+
+
+def _chat_request(**kw):
+    from fabrikant.k8s.request import PodRequest
+
+    base = dict(
+        session_id="s1",
+        image="img",
+        ref="r",
+        cmd=("claude",),
+        env_keys=("FABRIKANT_CHAT_MCP_TOKEN",),
+        in_bundle="/b",
+        out_dir="/o",
+        profile="chat",
+        mcp_url="http://mcp.srv.svc:8766",
+    )
+    return PodRequest(**{**base, **kw})
+
+
+def test_chat_pod_has_its_own_label_proxy_and_gate():
+    from fabrikant.k8s import manifests
+
+    settings = K8sSettings.from_env(CHAT_SETTINGS)
+    pod = manifests.execution_pod(settings, _chat_request())
+    assert pod["metadata"]["labels"][manifests.LABEL_COMPONENT] == manifests.CHAT_COMPONENT
+    env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+    assert env["HTTPS_PROXY"] == "http://10.0.0.9:8888" and env["NO_PROXY"] == "localhost,127.0.0.1,::1"
+    gate = {e["name"]: e["value"] for e in pod["spec"]["initContainers"][0]["env"]}
+    step_host, step_port = proxy_address(settings.proxy_url)
+    assert gate == {
+        netcheck.PROXY_ENV: "10.0.0.9:8888",
+        netcheck.UNREACHABLE_ENV: f"{step_host}:{step_port}",
+        netcheck.MCP_ENV: "http://mcp.srv.svc:8766",
+    }
+    # The token travels in the memory-only env file (ADR 0075 §4): only its key is in the request, never in the pod.
+    assert "FABRIKANT_CHAT_MCP_TOKEN" not in str(pod)
+    assert "chat-sandbox" in manifests.selector(settings) and "sandbox" in manifests.selector(settings)
+
+
+def test_step_pods_keep_the_step_proxy():
+    from fabrikant.k8s import manifests
+
+    settings = K8sSettings.from_env(CHAT_SETTINGS)
+    pod = manifests.execution_pod(settings, _chat_request(profile="", mcp_url=""))
+    assert pod["metadata"]["labels"][manifests.LABEL_COMPONENT] == manifests.COMPONENT
+    gate = {e["name"] for e in pod["spec"]["initContainers"][0]["env"]}
+    assert gate == {netcheck.PROXY_ENV}
+
+
+def test_chat_gate_checks():
+    def connects(host, port):
+        return "" if (host, port) == ("step", 8888) else "refused"
+
+    def via(proxy, url):
+        return "HTTP/1.0 401 Unauthorized\r\nServer: fabrikant-chat-mcp Python/3.12"
+
+    checks = netcheck.chat_checks(("chat", 8888), ("step", 8888), "http://mcp:8766", connects, via)
+    assert [(c.name, c.ok) for c in checks] == [
+        ("the step egress proxy is blocked", False),
+        ("the chat MCP endpoint is reachable through the chat proxy", True),
+    ]
+    refused = netcheck.mcp_reachable(
+        ("chat", 8888), "http://mcp:8766", lambda p, u: "HTTP/1.1 403 Filtered\r\nServer: tinyproxy"
+    )
+    assert not refused.ok and "403" in refused.detail
+    problem = netcheck.gate(("chat", 8888), ("api", 443), wait=lambda p, a: "", blocked=list, extra=lambda: checks)
+    assert "step egress proxy" in problem
+
+
+def test_chat_proxy_config_renders_only_the_chat_allowlist(tmp_path, monkeypatch):
+    from fabrikant.k8s import proxyconfig
+
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://fab-chat-mcp.srv.svc:8766")
+    monkeypatch.setenv("FABRIKANT_EGRESS_ALLOWLIST", "agents-only.example")
+    assert proxyconfig.main(["--profile", "chat", str(tmp_path)]) == 0
+    flt = (tmp_path / "filter.txt").read_text()
+    assert "fab-chat-mcp" in flt and "api\\\\.anthropic\\\\.com" in flt.replace("\\", "\\\\")
+    assert "agents-only" not in flt and "github" not in flt.replace("githubcopilot", "")
+    assert proxyconfig.main(["--profile", "x", str(tmp_path)]) == 2
+
+
+def test_chat_proxy_url_is_validated():
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_CHAT_PROXY_URL"):
+        K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_CHAT_PROXY_URL": "https://x"})
+
+
+def test_netcheck_knows_the_mcp_path_without_importing_it():
+    from fabrikant.copilot import mcp_http
+
+    assert netcheck.MCP_PATH == mcp_http.PATH
+    seen = []
+    netcheck.mcp_reachable(("p", 1), "http://mcp:8766/", lambda proxy, url: seen.append(url) or "")
+    assert seen == ["http://mcp:8766/api/chat/mcp"]

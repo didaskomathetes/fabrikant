@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-26, merge #329; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with open PR #332, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout)
+**Status:** Accepted (2026-10-26; proposed 2026-10-23, 2026-10-25 number 0041 → 0047 because of a collision with an open PR, note on the `scripts/` fallback; 2026-11-03 addendum: run worktrees outside the source checkout; 2026-12-06 addendum: host script rewrites stay trusted, worktree copies use `$PWD`); references fixed 2026-12-02
 **Origin:** issue "Specs and prompts outside the Fabrikant repo" (portability). Related: data directory decision (no. 0016, not yet merged;
 `FABRIKANT_DATA` is introduced here minimally as `config.DATA_DIR`), ADR 0001 (dogfooding).
 
@@ -32,7 +32,7 @@ fork or a second instance had to commit specs or search and replace.
 3. **`vars:`** (top-level mapping): `{name}` is replaced in all strings of the spec at load time. If a
    string consists only of `{name}`, the type is preserved (list, number). Only keys from `vars` are replaced;
    all other `{x}` remain runtime variables. Names of the runtime variables (`project`, `root`,
-   `issue_number`, …) are forbidden as `vars` keys. `connection:` references (#156) are follow-up work.
+   `issue_number`, …) are forbidden as `vars` keys. `connection:` references are follow-up work.
 4. **Loop templates:** `templates/<name>.loop.yaml` (search: `<spec-folder>/templates`, `FABRIKANT_DATA/templates`,
    `FABRIKANT_HOME/templates`) with `params:` (defaults; `null` = required) and `loop:`. A project includes one via
    `use: <name>` and `with: {…}`. Precedence of the parameters: `with` > spec `vars` > template default. Further
@@ -89,3 +89,22 @@ principle as above for specs applies to runtime data: it does not belong in the 
   is ephemeral.
 - The legacy root including the lookup can be dropped once no installation has paused
   runs from before 2026-11 anymore.
+
+## Addendum 2026-12-06: Host script rewrites stay trusted, worktree copies use `$PWD`
+
+**Context.** Without the sandbox, a shell step rewrites `scripts/x` to the trusted copy next to the
+spec or in `FABRIKANT_HOME`. A script that changes into its own parent directory (e.g.
+`scripts/lint.sh`) then checks the installation tree instead of the run worktree and can stay green
+although the change under test is broken. Preferring the trusted copy is intentional (ADR 0054):
+a PR could otherwise ship a same-named script that runs on the host with the step's tokens.
+
+**Decision.** The resolution order does not change: on the host the trusted copy still wins.
+Instead, the shell step logs every rewrite (written reference → absolute path) and warns when the
+worktree has a same-named file with different content. Specs that mean the worktree's own script
+write `$PWD/scripts/...`; the resolver leaves such paths alone, so the command runs the checkout's
+copy without weakening the token protection. `projects/fabrikant.fabrikant.yaml` uses this for its
+lint, Sonar, and ADR-check steps.
+
+**Consequences.** A run log makes the chosen copy diagnosable. A step that needs the worktree's
+script must opt in explicitly with `$PWD`; a forgotten prefix still runs the trusted copy, now with
+a visible rewrite and a diff warning.

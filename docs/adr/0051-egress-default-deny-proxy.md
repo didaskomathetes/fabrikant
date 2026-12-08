@@ -2,9 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser)
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02
 **Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
-**Issue:** #519.
 
 ## Context
 
@@ -91,7 +90,7 @@ flowchart LR
 
 - **The shared `opencode serve` process is not protected:** it runs unsandboxed on the
   host with full network access and is the primary agent backend. The proxy only limits
-  agents in `fabrikant-sandbox` (one-shot backends in the per-run sandbox, issue #520); the
+  agents in `fabrikant-sandbox` (one-shot backends in the per-run sandbox, ADR 0054); the
   egress of `opencode serve` stays open without a deployment change.
 - **Allowed domains are channels:** `github.com` including its subdomains (gist, API, uploads) permits,
   with the step's token, write access within that token's scope; the provider APIs

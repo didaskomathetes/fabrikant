@@ -19,7 +19,6 @@ ausblendbar, falls kein Chromium installiert ist.
 from __future__ import annotations
 
 import json
-import threading
 
 import pytest
 from helpers import put_run, stored_run
@@ -228,60 +227,65 @@ def test_project_view_shows_approval_count_badge(page):
     assert "2" in badge.inner_text()
 
 
-def test_approval_badge_expands_list_without_selecting_project(page):
-    """Badge-Klick klappt die Freigabe-Liste auf (neueste zuerst) — ohne das
-    Projekt auszuwählen (stopPropagation)."""
+def test_approval_badge_opens_inbox_filtered_by_project(page):
+    """Badge-Klick öffnet den Freigaben-Eingang, gefiltert aufs Projekt — ohne das
+    Projekt auszuwählen (innerstes data-act gewinnt)."""
     assert page.evaluate("state.selected") is None
     page.click("#projects .apprbadge")
+    page.wait_for_selector("#inbox:not(.hidden) .inboxrow")
     assert page.evaluate("state.selected") is None, "Badge-Klick darf das Projekt nicht auswählen"
-    page.wait_for_selector("#projects .applist .apprline")
-    lines = page.locator("#projects .applist .apprline")
-    assert lines.count() == 2
-    # Neueste zuerst: der 2026-01-02-Run vor dem 2026-01-01-Run.
-    assert RUN_ID_APPROVAL in lines.nth(0).get_attribute("data-run")
-    assert RUN_ID_APPROVAL_OLD in lines.nth(1).get_attribute("data-run")
-    # Zweiter Klick klappt die Liste wieder ein.
-    page.click("#projects .apprbadge")
-    page.wait_for_function("document.querySelector('#projects .applist') === null")
+    assert page.evaluate("location.hash") == "#/requests?project=uitest"
+    assert page.is_hidden("#projects") and page.is_hidden("#detail")
+    assert page.eval_on_selector("#inbox-project", "el => el.value") == "uitest"
+    rows = page.locator("#inbox .inboxrow")
+    assert rows.count() == 2
+    # Älteste zuerst (Standard-Sortierung): der 2026-01-01-Run vor dem 2026-01-02-Run.
+    assert rows.nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL_OLD}"
+    assert rows.nth(1).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
+    # Zurück zur Projektansicht über die Kopfleiste.
+    page.click("#navprojects")
+    page.wait_for_selector("#projects:not(.hidden) .project")
+    assert page.is_hidden("#inbox")
 
 
-def test_approval_list_item_opens_run_modal_with_reason(page):
-    """Klick auf einen Listeneintrag öffnet das Run-Log-Modal mit dem
-    Approval-Kontext (was/warum) wie üblich — inkl. Freigabe-Buttons."""
-    page.click("#projects .apprbadge")
-    page.wait_for_selector("#projects .applist .apprline")
-    page.click("#projects .applist .apprline")
+def test_inbox_item_opens_detail_with_reason_and_run_modal(page):
+    """Klick auf einen Eintrag öffnet die Detailseite mit dem Approval-Kontext (was/warum)
+    und den Freigabe-Buttons; „Run-Log öffnen“ öffnet das Run-Modal wie bisher."""
+    page.click("#inboxlink")
+    page.click(f"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']")
+    page.wait_for_selector("#inbox .inboxdetail .runapproval")
+    assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
+    assert "PR öffnen" in page.inner_text("#inbox .runapproval")
+    assert page.locator("#inbox [data-act=inbox-approve]").count() == 1
+    assert page.locator("#inbox [data-act=inbox-reject]").count() == 1
+    page.click("#inbox [data-act=inbox-run]")
     page.wait_for_selector("#runpanel:not(.hidden)")
     page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    assert page.locator("#runactions button:has-text('freigeben')").count() == 1
-    assert page.locator("#runactions button:has-text('ablehnen')").count() == 1
-    # Approval-Kontext (was) ist gerendert.
-    page.wait_for_selector("#runlog .runapproval")
-    assert "PR öffnen" in page.eval_on_selector("#runlog .runapproval", "el => el.textContent")
+    # The run modal decides nothing itself: it links to where the gate is decided (ADR 0078 stage 2).
+    assert page.locator("#runactions button").count() == 0
+    assert page.locator("#runactions a[data-act=run-to-inbox]").count() == 1
 
 
-def test_approval_list_survives_rerender(page):
-    """Die aufgeklappte Freigabe-Liste überlebt Re-Renders (Auto-Refresh)."""
-    page.click("#projects .apprbadge")
-    page.wait_for_selector("#projects .applist .apprline")
+def test_inbox_list_survives_refresh(page):
+    """Die Inbox-Liste überlebt Auto-Refreshes; die Filterleiste bleibt dabei stehen."""
+    page.click("#inboxlink")
+    page.wait_for_selector("#inbox .inboxrow")
+    page.select_option("#inbox-sort", "newest")
     for _ in range(3):
-        page.evaluate("renderProjects()")
-        page.wait_for_timeout(50)
-    assert page.locator("#projects .applist .apprline").count() == 2
+        page.evaluate("refresh()")
+        page.wait_for_timeout(100)
+    assert page.locator("#inbox .inboxrow").count() == 2
+    assert page.eval_on_selector("#inbox-sort", "el => el.value") == "newest"
+    assert page.locator("#inbox .inboxrow").nth(0).get_attribute("data-id") == f"run:{RUN_ID_APPROVAL}"
 
 
-def test_approval_list_tolerates_non_string_started(page):
-    """Ein Record mit nicht-string `started` (vom Backend toleriert) bricht die
-    Freigabe-Liste nicht ab."""
+def test_inbox_row_tolerates_non_string_requested_at(page):
+    """Ein Eintrag mit nicht-string `requested_at` bricht die Inbox-Liste nicht ab."""
     html = page.evaluate(
-        """() => {
-            state.openApprovals = "p";
-            return approvalList({name: "p", pending_approvals: [
-                {id: "r1", loop: "develop", started: 42, approval: {what: "x"}},
-            ]});
-        }"""
+        """() => inboxRowHtml({kind: "run_gate", id: "run:r1", project: "p", loop: "develop", requested_at: 42,
+                               step: "", reason: "", summary: "x", requested_by: ""})"""
     )
-    assert 'class="apprline"' in html
+    assert 'class="inboxrow"' in html
 
 
 def test_shelved_list_shows_exhausted_chain_with_actions(page, fabrikant_home):
@@ -416,7 +420,12 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     lg.start()
     lg.event("step_start", step_name="step-00", step_type="shell")
     lg.event("prompt", step_name="step-00", step_type="agent", text="do the thing")
-    lg.event("tool_call", step_name="step-00", step_type="agent", tool={"name": "bash", "cmd": "make"})
+    lg.event(
+        "tool_call",
+        step_name="step-00",
+        step_type="agent",
+        tool={"name": "bash", "cmd": "make", "ts": "2001-01-01T00:00:00+00:00"},
+    )
     lg.event("message", step_name="step-00", step_type="agent", text="all good")
     lg.event(
         "step_done",
@@ -447,6 +456,9 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     # Agent-Events als (collapsed) Drill-down
     assert page.locator("#runlog .trace-event").count() == 3
     assert page.locator("#runlog .trace-event-tool_call").count() == 1
+    # Tool-Calls mit der Zeit des Aufrufs (nicht der Event-Schreibzeit, cf. Issue #252)
+    tool_head = page.eval_on_selector("#runlog .trace-event-tool_call summary", "el => el.textContent")
+    assert "2001-01-01T00:00:00+00:00" in tool_head
     # Artefakt-Liste
     assert page.locator("#runlog .trace-artifact").count() == 1
     assert "/tmp/report.md" in page.eval_on_selector("#runlog .trace-artifact", "el => el.textContent")
@@ -482,82 +494,19 @@ def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 0
 
 
-def test_reject_updates_modal_and_removes_buttons(page):
-    """Ablehnen aktualisiert das Modal: Status → rejected, Buttons verschwinden.
-
-    Regression (Issue #50): Nach dem Klick auf "ablehnen" blieb das Modal
-    unverändert (beide Buttons "freigeben"/"ablehnen" sichtbar), obwohl der
-    Run bereits abgelehnt war.
-    """
+def test_run_modal_links_the_gate_instead_of_deciding_it(page):
+    """A waiting run's modal has no approve or reject button (ADR 0078, "Stage 2: ``step_run``", 5): its action is the
+    link to the gate's page in the inbox, where a rejection needs a note."""
     _select_project(page)
     _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    # needs_approval → beide Buttons sind sichtbar.
-    assert page.locator("#runactions button:has-text('freigeben')").count() == 1
-    assert page.locator("#runactions button:has-text('ablehnen')").count() == 1
-    # Ablehnen.
-    page.click("#runactions button:has-text('ablehnen')")
-    # Modal wird aktualisiert: Status rejected, keine Buttons mehr.
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'rejected'")
+    page.wait_for_selector("#runpanel:not(.hidden) #runactions a")
     assert page.locator("#runactions button").count() == 0
-
-
-def test_approve_follows_run_through_resume_race(page, monkeypatch):
-    """Approve: Panel folgt dem Run durch das Resume-Race (needs_approval → running → pass).
-
-    Regression: Nach "freigeben" schrieb der Resume-Worker "running" erst
-    kurz NACH dem POST-Response → das UI-GET sah noch needs_approval, das
-    Polling stoppte, und das Panel fror auf needs_approval ein, obwohl der
-    Run längst lief. Der Server meldet jetzt `resumed: true`, und das UI
-    pollt bedingungslos (mit needs_approval-Grace).
-    """
-    import fabrikant.server as srv
-
-    def fake_resume(proj, rid, approve, actor=None):
-        # Simuliert das Race: der Worker schreibt "running" erst verzögert.
-        def flip():
-            import time
-
-            rec = stored_run(RUN_ID_APPROVAL, "uitest")
-            time.sleep(1.0)
-            rec["status"] = "running"
-            put_run("uitest", rec)
-            time.sleep(1.0)
-            rec["status"] = "pass"
-            rec["finished"] = "2026-01-02T00:00:10Z"
-            put_run("uitest", rec)
-
-        threading.Thread(target=flip, daemon=True).start()
-        return "▶ Approval — setzt fort", True
-
-    monkeypatch.setattr(srv, "_chat_resume", fake_resume)
-    _select_project(page)
-    _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    page.click("#runactions button:has-text('freigeben')")
-    # Panel muss den Run bis pass verfolgen (nicht auf needs_approval einfrieren).
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'pass'", timeout=10000)
-    assert page.locator("#runactions button").count() == 0
-
-
-def test_approve_lock_busy_does_not_poll(page, monkeypatch):
-    """Approve bei belegtem Projekt-Lock: Panel bleibt needs_approval, kein Polling.
-
-    Der Server meldet `resumed: false` → das UI startet kein Polling (der Run
-    wird erst fortgesetzt, wenn das andere Run fertig ist) und zeigt die
-    Begründung aus der Antwort im Chat.
-    """
-    import fabrikant.server as srv
-
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
-    _select_project(page)
-    _open_run(page, RUN_ID_APPROVAL)
-    page.wait_for_selector("#runpanel:not(.hidden)")
-    page.click("#runactions button:has-text('freigeben')")
-    # Status bleibt needs_approval (Run nicht fortgesetzt) …
-    page.wait_for_function("document.querySelector('#runstatus').dataset.status === 'needs_approval'")
-    # … und das UI pollt nicht (kein offener Timer).
-    assert page.evaluate("state.runTimer") is None
+    link = page.locator("#runactions a[data-act=run-to-inbox]")
+    assert link.get_attribute("href") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
+    link.click()
+    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-reject]")
+    assert page.is_hidden("#runpanel")
+    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
 
 
 def _opacity(page, sel):
@@ -802,19 +751,16 @@ def test_resume_updates_detail_while_loop_spec_open(page):
     assert "hidden" not in page.get_attribute("#loopspec-lint", "class")
 
 
-def test_history_reject_from_list_with_confirmation(page):
-    """needs_approval-Run lässt sich aus der Historie ablehnen — erst nach Bestätigung."""
+def test_history_list_links_a_waiting_run_to_its_gate_without_a_one_click_decision(page):
+    """A needs_approval run in the history has no approve/reject buttons, only the link to its gate's page."""
     _open_history(page)
     row = page.locator(f".histrow[data-run='{RUN_ID_APPROVAL}']")
-    assert page.locator(".histrow button").count() == 4  # nur die zwei needs_approval-Runs haben Aktionen
-    page.once("dialog", lambda dlg: dlg.dismiss())
-    row.locator("button:has-text('ablehnen')").click()
-    page.wait_for_timeout(300)
+    assert page.locator(".histrow button").count() == 0
+    assert page.locator(".histrow a[data-act=decide]").count() == 2  # the two needs_approval runs
+    row.locator("a[data-act=decide]").click()
+    page.wait_for_selector("#inbox .inboxdetail [data-act=inbox-reject]")
+    assert page.evaluate("location.hash") == f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest"
     assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
-    page.once("dialog", lambda dlg: dlg.accept())
-    row.locator("button:has-text('ablehnen')").click()
-    page.wait_for_function("document.querySelectorAll('.histrow button').length === 2")
-    assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "rejected"
 
 
 def test_history_row_attributes_survive_quotes(page, fabrikant_home):
@@ -976,3 +922,28 @@ def test_xss_quoted_names_render_clickable_no_exec(xss_page):
     assert page.evaluate("state.selected") == XSS_PROJECT
     # Kein Code wurde ausgeführt (wäre bei Inline-Handler + Breakout-Name der Fall).
     assert page.evaluate("window.__pwned") is None
+
+
+def test_dashboard_is_a_top_level_view_with_charts_and_a_searchable_table(page):
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.click("#navdashboard")
+    page.select_option("#dash-range", "all")
+    page.wait_for_selector("#dash-status")
+    assert page.is_hidden("#projects") and page.is_hidden("#detail")
+    assert page.locator("#dashboard canvas").count() == 7
+    assert page.evaluate("dash.charts.length") == 7
+    assert page.locator(".dashtile").count() == 6
+
+    page.fill("#dash-search", "no-such-loop")
+    assert page.locator(".dashtable tbody tr").inner_text().strip() == "Kein Loop passt zur Suche."
+    page.fill("#dash-search", "uitest")
+    assert page.locator(".dashtable tbody tr").count() >= 1
+    page.click(".dashtable button[data-key='loop']")
+    assert "▼" in page.locator(".dashtable button[data-key='loop']").inner_text()
+
+    page.click("#navprojects")
+    page.wait_for_selector("#dashboard", state="hidden")
+    assert page.is_visible("#projects")
+    assert page.evaluate("dash.charts.length") == 0
+    assert not errors

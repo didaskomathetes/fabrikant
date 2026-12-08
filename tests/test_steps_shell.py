@@ -130,6 +130,18 @@ def test_shell_host_runs_spec_helper_not_worktree_copy(tmp_path, monkeypatch):
         assert "spec-copy" in res["output"] and "worktree-copy" not in res["output"]
 
 
+def test_shell_logs_rewritten_script_and_warns_on_different_worktree_copy(tmp_path, monkeypatch):
+    """The run log shows which trusted path replaced each reference and warns about the side effect."""
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    ctx, spec_dir = _same_named_helper(tmp_path)
+    messages: list[str] = []
+    _step_shell(ctx, {"type": "shell", "cmd": "sh scripts/which.sh"}, messages.append)
+    log = "\n".join(messages)
+    assert str(spec_dir / "scripts" / "which.sh") in log
+    assert "⚠" in log
+    assert str(tmp_path / "work" / "scripts" / "which.sh") in log
+
+
 def test_shell_sandboxed_keeps_worktree_helper_relative(tmp_path, monkeypatch):
     """In the sandbox the worktree's own copy runs (the code under test); the spec checkout's absolute
     path would not exist in the container."""

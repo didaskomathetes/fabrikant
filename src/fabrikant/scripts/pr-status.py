@@ -76,6 +76,13 @@ double posts, wrong merges). This script encapsulates that via `gh`:
   issue-candidates <num> --repo R --out FILE [--closed-days N] [--excerpt N]
       Candidate list for agents (no GitHub access in the sandbox): open issues + issues closed in the
       last N days (no PRs) with title, state, labels, text excerpt → FILE. Untrusted data.
+  linked-issues <num> --repo R
+      Title + body (acceptance criteria) of the issues the PR closes (`Closes/Fixes #N`, resolved
+      by GitHub), JSON, untrusted — `cmd` extra_context of the review-pr loop (ADR 0071 s.2: the
+      review agent holds no token, the host loads the requirements). GitHub-only.
+  quality-report <num> --repo R
+      Latest `fabrikant-quality` comment on the PR (sonar-pr-report), JSON, untrusted —
+      same purpose. GitHub-only.
   threads <num> --repo R
       → open (unresolved) review threads
   resolve-thread <num> --repo R --comment-id <id>
@@ -125,9 +132,23 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-REVIEW_MARKER_RE = re.compile(r"<!-- fabrikant-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
+# Markers are read with the pre-rename prefix too (`fabrik-…`, written before fabrikant was renamed and still
+# on open PRs and issues); they are only ever written as `fabrikant-…`.
+REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
-REPLY_MARKER_RE = re.compile(r"<!-- fabrikant-reply(?: re=([\w,-]+))? -->")
+REPLY_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-reply(?: re=([\w,-]+))? -->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
+
+
+def _strip_markers(text: str) -> str:
+    """Remove every fabrikant marker from agent-controlled text (marker forgery): the only
+    marker in a posted comment is the host's own. Repeated until nothing changes, because removing
+    a marker nested inside another can leave a valid one behind."""
+    while (stripped := _ANY_FABRIKANT_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
 VERDICT_APPROVED = "approved"
 PAGE_SIZE = 100
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -155,7 +176,10 @@ APPROVAL_LABEL = "needs approval"
 HUMAN_LABEL = "needs human"
 ESCALATION_KINDS = ("blocked", "stalled", "exhausted", "scope", "access")
 BUILDER_ESCALATION_KINDS = ("blocked", "scope")  # only these may be set by the builder via draft
-ESCALATE_MARKER_RE = re.compile(r"<!-- fabrikant-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
+ESCALATE_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
+# fabrikant's notification about a human_input request (ADR 0078 stage 2; same format as
+# NOTICE_MARKER in fabrikant/steps/escalation.py): a notice, never review input — the answer is in fabrikant.
+HUMAN_INPUT_NOTICE_RE = re.compile(r"<!-- fabrikant-human-input id=dr_[0-9a-f]+ event=[\w-]+ -->")
 DEFAULT_STALL_ROUNDS = 2
 WAIT_STATES = {
     "BLOCKED": "Branch-Protection blockiert (Pflicht-Review/-Checks) — Mensch nötig",
@@ -503,7 +527,7 @@ def with_verdict_marker(payload: dict, sha: str) -> dict:
     if not _SHA_RE.fullmatch(sha or ""):
         raise ValueError("Review ohne Marker und ohne --sha: reviewter Commit unbekannt")
     marker = f"<!-- fabrikant-review verdict={verdict} sha={sha} -->"
-    return {**payload, "body": f"{_ANY_FABRIKANT_MARKER_RE.sub('', body).rstrip()}\n{marker}"}
+    return {**payload, "body": f"{_strip_markers(body).rstrip()}\n{marker}"}
 
 
 def _insert_before_marker(body: str, section: str) -> str:
@@ -763,7 +787,8 @@ def new_comments(
 ) -> list[dict]:
     """Unanswered foreign comments: no own reply marker in the text, key neither in a
     `re=` marker on the PR nor in the (optional, old) state, no bot receipt (`is_bot_receipt`),
-    no escalation comment of the host (marker; the human answers in the fabrikant gate).
+    no escalation comment of the host (marker; the human answers in the fabrikant gate), no notice about a
+    `human_input` request (the answer reaches the builder from fabrikant, never as a comment).
     `keep_bots` set → bot comments (CI, code review bots) are dropped, except those of these accounts
     (normalized logins, e.g. QA reviewer app and Codex; empty = drop all bots)."""
     done = marker_replied_keys(items) | set(replied or {})
@@ -773,6 +798,7 @@ def new_comments(
         if i["key"] not in done
         and not REPLY_MARKER_RE.search(i["body"])
         and not ESCALATE_MARKER_RE.search(i["body"])  # host notice, not review input
+        and not HUMAN_INPUT_NOTICE_RE.search(i["body"])  # notice about a human_input request (ADR 0078)
         and not is_bot_receipt(i)
         and (keep_bots is None or not i["bot"] or i["author"] in keep_bots)
     ]
@@ -795,7 +821,7 @@ FOLLOWUP_LABEL = "fabrikant-followup"
 MAX_FOLLOWUPS_PER_PR = 2
 MAX_FOLLOWUP_TITLE = 120
 MAX_FOLLOWUP_BODY = 4000
-FOLLOWUP_MARKER_RE = re.compile(r"<!-- fabrikant-followup pr=(\d+) re=([\w,-]+) -->")
+FOLLOWUP_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-followup pr=(\d+) re=([\w,-]+) -->")
 COMPLETED = "completed"
 _FREE_ISSUE_REF_RE = re.compile(r"(?<![\w/&`#])#(\d+)\b")
 _FENCE_RE = re.compile(r"(```.*?```)", re.S)
@@ -829,7 +855,7 @@ class IssueRef:
             raise ValueError(f"{where}: relation {relation!r} nicht erlaubt ({sorted(REF_RELATIONS)})")
         if not isinstance(why, str) or len(why) > MAX_REF_WHY:
             raise ValueError(f"{where}: why muss Text mit höchstens {MAX_REF_WHY} Zeichen sein")
-        return cls(issue, relation, _ANY_FABRIKANT_MARKER_RE.sub("", why).strip())
+        return cls(issue, relation, _strip_markers(why).strip())
 
     @classmethod
     def parse_all(cls, raw: object, where: str) -> tuple[IssueRef, ...]:
@@ -869,7 +895,7 @@ class FollowUp:
             raise ValueError(f"{where}: follow_up.title fehlt oder ist länger als {MAX_FOLLOWUP_TITLE} Zeichen")
         if not isinstance(body, str) or not body.strip() or len(body) > MAX_FOLLOWUP_BODY:
             raise ValueError(f"{where}: follow_up.body fehlt oder ist länger als {MAX_FOLLOWUP_BODY} Zeichen")
-        clean = _ANY_FABRIKANT_MARKER_RE.sub("", body)
+        clean = _strip_markers(body)
         return cls(" ".join(title.split()), FOLLOWUP_MARKER_RE.sub("", clean).strip())
 
 
@@ -928,7 +954,7 @@ class RefContext:
 
 def _safe_title(title: str) -> str:
     """Issue title (untrusted) for a comment: single line, truncated, without markers/mentions/autolinks."""
-    t = " ".join(_ANY_FABRIKANT_MARKER_RE.sub("", title).split())[:MAX_TITLE_IN_REF]
+    t = " ".join(_strip_markers(title).split())[:MAX_TITLE_IN_REF]
     return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("@", "@​"))
 
 
@@ -971,6 +997,43 @@ def resolve_issues(repo: str, numbers: set[int]) -> dict[int, dict]:
         except subprocess.CalledProcessError:
             continue
     return found
+
+
+# ── Review context for the review-pr loop (ADR 0071 s.2) ──
+#
+# The engine posts the review and the review agent holds no host token: it cannot load the linked
+# issue's acceptance criteria or the quality report. These read-only commands do it on the host
+# (`cmd` extra_context entries; their output reaches the prompt as untrusted data). GitHub-only.
+
+QUALITY_MARKER_RE = re.compile(r"<!-- fabrikant-quality sha=[0-9a-f]{7,40} -->")
+MAX_LINKED_ISSUE_BODY_CHARS = 6000
+MAX_QUALITY_REPORT_CHARS = 6000
+
+
+def linked_issues(repo: str, num: int) -> dict:
+    """`linked-issues`: title + body of the issues the PR closes (GitHub's `Closes/Fixes #N`
+    resolution, see closing_issues), each body capped. Untrusted data."""
+    issues = resolve_issues(repo, set(closing_issues(repo, num)))
+    return {
+        "issues": [
+            {
+                "number": issue["number"],
+                "title": str(issue.get("title") or ""),
+                "body": str(issue.get("body") or "")[:MAX_LINKED_ISSUE_BODY_CHARS],
+            }
+            for issue in issues.values()
+        ]
+    }
+
+
+def quality_report(repo: str, num: int) -> dict:
+    """`quality-report`: the latest `fabrikant-quality` comment on the PR, capped; empty report
+    if there is none."""
+    comments = fetch_paged(f"repos/{repo}/issues/{num}/comments")
+    latest = next((c for c in reversed(comments) if QUALITY_MARKER_RE.search(c.get("body") or "")), None)
+    if latest is None:
+        return {"report": "", "reason": "no fabrikant-quality comment"}
+    return {"report": str(latest.get("body") or "")[:MAX_QUALITY_REPORT_CHARS]}
 
 
 def existing_followups(repo: str, num: int) -> dict[str, int]:
@@ -1040,7 +1103,6 @@ DEFAULT_MAX_REPLY_COMMENTS = 5
 DEFAULT_MAX_FIX_ROUNDS = 3
 COMMIT_PLACEHOLDER = "{commit}"
 MAX_REPLY_CHARS = 6000
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrikant-(?:reply|review|escalate|followup)\b[^>]*-->")
 _COMMENT_FIELDS = ("key", "kind", "id", "author", "created", "body", "url", "path", "line", "in_reply_to")
 
 
@@ -1182,7 +1244,7 @@ class ReplyDraft:
         escalate = raw.get("escalate") or ""
         if escalate not in ("", *BUILDER_ESCALATION_KINDS):
             raise ValueError(f"Entwurf für {keys}: escalate {escalate!r} nicht erlaubt ({BUILDER_ESCALATION_KINDS})")
-        body = _ANY_FABRIKANT_MARKER_RE.sub("", body).strip()
+        body = _strip_markers(body).strip()
         where = f"Entwurf für {keys}"
         raw_refs = raw.get("refs")
         refs = IssueRef.parse_all(raw_refs, where)
@@ -1449,8 +1511,8 @@ def escalation_comment(kind: str, why: str) -> str:
     """Text of the escalation comment (visible + marker for the escalation loop)."""
     return (
         f"**fabrikant: an einen Menschen eskaliert** (`{kind}`)\n\n{why}\n\n"
-        "Review, Reply und Merge pausieren, bis das Label entfernt ist. "
-        "Entscheidung im fabrikant-Gate: Fortsetzen, Neu zuschneiden oder Aufgeben.\n\n"
+        "Review, Reply und Merge pausieren, bis die Frage in fabrikant beantwortet ist "
+        "(Freigabe-Inbox; ein Kommentar hier beantwortet sie nicht).\n\n"
         f"{escalate_marker(kind)}"
     )
 
@@ -1667,6 +1729,8 @@ def main(argv: list[str] | None = None) -> int:
             "escalation-check",
             "escalate",
             "issue-candidates",
+            "linked-issues",
+            "quality-report",
         )
     }
     for sp in cmds.values():
@@ -1779,6 +1843,10 @@ def main(argv: list[str] | None = None) -> int:
         result = escalate(repo, num, args.kind, args.why, args.human_label, builder=args.builder)
     elif args.cmd == "issue-candidates":
         result = write_issue_candidates(repo, args.out, closed_days=args.closed_days, excerpt=args.excerpt)
+    elif args.cmd == "linked-issues":
+        result = linked_issues(repo, num)
+    elif args.cmd == "quality-report":
+        result = quality_report(repo, num)
     elif args.cmd == "threads":
         result = open_threads(fetch_threads(repo, num))
     else:

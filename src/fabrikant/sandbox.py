@@ -57,7 +57,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -79,7 +79,13 @@ USER_VAR = "FABRIKANT_SANDBOX_USER"
 PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
+TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
+CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
+CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
+#: Egress profiles of an execution (:meth:`SandboxConfig.for_egress`): agents and shell steps, or the chat copilot.
+EGRESS_AGENT = "agent"
+EGRESS_CHAT = "chat"
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 
@@ -90,6 +96,9 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
+# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
+DEFAULT_TMP_SIZE = "1g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # Marker an jedem Agent-Container (Startup-Sweep)
@@ -100,9 +109,7 @@ UNPRIVILEGED_USER = "10001:10001"
 # patch before applying. The container is untrusted.
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_PATCH_BYTES = 128 * 1024 * 1024
-SMALL_TMPFS_SIZE = "256m"  # /tmp and /home/agent (HOME)
-AGENT_TMPFS = f"/tmp:size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
-SHELL_TMPFS = f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
+SMALL_TMPFS_SIZE = "256m"  # /home/agent (HOME); /tmp is sized by `SandboxConfig.tmp_size`
 # File modes a result must not create: symlink (points out of the worktree) and
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
@@ -221,6 +228,19 @@ class SandboxUnavailable(SandboxError):
     """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
 
 
+class SandboxResultRejected(SandboxError):
+    """The execution's result failed validation (ADR 0054).
+
+    ``retryable`` marks rejections a fresh session can plausibly heal: the worktree keeps its state, so the
+    agent step restarts the session from the same base (ADR 0035). A history rewrite ("does not descend",
+    e.g. the agent amended the base commit) is the typical case; tampering such as touching ``.git`` is not.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
@@ -249,11 +269,14 @@ class SandboxConfig:
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
     work_size: str = DEFAULT_WORK_SIZE
+    tmp_size: str = DEFAULT_TMP_SIZE
     # ADR 0051: egress proxy in the sandbox network. Default = the proxy container started by
     # `fabrikant egress start`; without a running proxy agent HTTP calls fail (fail-closed).
     proxy_url: str = ""
     # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
     helper_scripts: tuple[str, ...] = ()
+    # Egress profile (`EGRESS_AGENT`/`EGRESS_CHAT`, `for_egress`): runtimes without a network name (Kubernetes) read it.
+    egress: str = "agent"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -271,8 +294,25 @@ class SandboxConfig:
             pids_limit=pids_limit,
             network=env.get(NETWORK_VAR, "") or DEFAULT_NETWORK,
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
+            tmp_size=env.get(TMP_SIZE_VAR, "") or DEFAULT_TMP_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
             helper_scripts=_helper_script_dirs(),
+        )
+
+    def for_egress(self, profile: str) -> SandboxConfig:
+        """This configuration for an execution of egress ``profile`` (:data:`EGRESS_AGENT` or :data:`EGRESS_CHAT`).
+
+        A chat container (ADR 0078, "Chat copilot") runs on the chat network behind the chat proxy, whose allowlist
+        holds only the chat CLIs' API hosts and the MCP endpoint; everything else stays as configured."""
+        if profile in ("", EGRESS_AGENT):
+            return self
+        if profile != EGRESS_CHAT:
+            raise SandboxError(t("sandbox.unknown_egress_profile", profile=profile))
+        return replace(
+            self,
+            egress=EGRESS_CHAT,
+            network=os.environ.get(CHAT_NETWORK_VAR, "") or egress.CHAT_SANDBOX_NET,
+            proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
         )
 
     @property
@@ -524,7 +564,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     try:
         _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
     except SandboxError:
-        raise SandboxError(t("sandbox.result_rejected_does_not_descend")) from None
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -543,8 +583,8 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> str | None:
-    """After process end: take over the result and clean up. Error message or None.
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> SandboxError | None:
+    """After process end: take over the result and clean up. The error (typed, see ``SandboxResultRejected``) or None.
 
     The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
     and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
@@ -554,8 +594,10 @@ def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | No
             (stop or _runtime().stop)(ex.session_id)
         apply_result(ex, workdir)
         return None
-    except (SandboxError, OSError) as e:
-        return str(e)
+    except SandboxError as e:
+        return e
+    except OSError as e:
+        return SandboxError(str(e))
     finally:
         discard_exchange(ex, workdir)
 
@@ -622,7 +664,7 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        SHELL_TMPFS if shell else AGENT_TMPFS,
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",

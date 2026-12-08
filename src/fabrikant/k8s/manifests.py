@@ -26,13 +26,16 @@ from typing import Any
 from .. import sandbox
 from . import netcheck
 from .request import PodRequest, pod_name, session_label
-from .settings import K8sSettings, proxy_address
+from .settings import PROFILE_CHAT, K8sSettings, proxy_address
 
 PREFIX = "fabrikant.dev/"
 LABEL_INSTALLATION = f"{PREFIX}installation"
 LABEL_COMPONENT = f"{PREFIX}component"  # selected by the NetworkPolicies of the chart
 LABEL_SESSION = f"{PREFIX}session"
 COMPONENT = "sandbox"
+#: Chat execution pods (ADR 0078 "Chat copilot"): their own NetworkPolicy, only the chat egress proxy.
+CHAT_COMPONENT = "chat-sandbox"
+COMPONENTS = (COMPONENT, CHAT_COMPONENT)
 
 CONTAINER = "sandbox"
 GATE = "isolation-gate"
@@ -86,17 +89,25 @@ def quantity(docker_size: str) -> str:
     return f"{m.group(1)}{m.group(2).upper()}i" if m else docker_size.strip()
 
 
-def labels(settings: K8sSettings, session_id: str | None = None) -> dict[str, str]:
+def component(profile: str) -> str:
+    """The component label of an execution of egress ``profile``."""
+    return CHAT_COMPONENT if profile == PROFILE_CHAT else COMPONENT
+
+
+def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "") -> dict[str, str]:
     """Labels of execution pods; with ``session_id`` those of one execution."""
-    out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: COMPONENT}
+    out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: component(profile)}
     if session_id is not None:
         out[LABEL_SESSION] = session_label(session_id)
     return out
 
 
 def selector(settings: K8sSettings, session_id: str | None = None) -> str:
-    """Label selector of the installation's execution pods (of one session with ``session_id``)."""
-    return ",".join(f"{k}={v}" for k, v in labels(settings, session_id).items())
+    """Label selector of the installation's execution pods of every profile (of one session with ``session_id``)."""
+    parts = [f"{LABEL_INSTALLATION}={settings.installation}", f"{LABEL_COMPONENT} in ({','.join(COMPONENTS)})"]
+    if session_id is not None:
+        parts.append(f"{LABEL_SESSION}={session_label(session_id)}")
+    return ",".join(parts)
 
 
 def _ids(user: str) -> tuple[int, int]:
@@ -122,13 +133,14 @@ def helper_mounts(paths: tuple[str, ...]) -> list[str]:
     return kept
 
 
-def container_env(settings: K8sSettings) -> dict[str, str]:
-    """Fixed, non-secret variables of the container (they win over the execution env, as in Docker)."""
+def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
+    """Fixed, non-secret variables of the container (they win over the execution env, as in Docker); the proxy is
+    the one of the execution's egress profile."""
     env = dict(sandbox.SANDBOX_ENV_OVERRIDES)
-    if settings.proxy_url:
+    if proxy_url := settings.profile_proxy(profile):
         for name, value in (
-            ("HTTP_PROXY", settings.proxy_url),
-            ("HTTPS_PROXY", settings.proxy_url),
+            ("HTTP_PROXY", proxy_url),
+            ("HTTPS_PROXY", proxy_url),
             ("NO_PROXY", sandbox.NO_PROXY_HOSTS),
         ):
             env[name] = value
@@ -136,15 +148,25 @@ def container_env(settings: K8sSettings) -> dict[str, str]:
     return env
 
 
-def gate_container(settings: K8sSettings) -> dict[str, Any]:
-    """Init container that fails the pod unless network isolation is in force (``settings.isolated``)."""
-    host, port = proxy_address(settings.proxy_url)
+def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict[str, Any]:
+    """Init container that fails the pod unless network isolation is in force (``settings.isolated``).
+
+    A chat pod's gate also proves that the step proxy is unreachable and the MCP endpoint reachable through the
+    chat proxy."""
+    profile = req.profile if req else ""
+    host, port = proxy_address(settings.profile_proxy(profile))
+    env = [{"name": netcheck.PROXY_ENV, "value": f"{host}:{port}"}]
+    if profile == PROFILE_CHAT:
+        step_host, step_port = proxy_address(settings.proxy_url)
+        env.append({"name": netcheck.UNREACHABLE_ENV, "value": f"{step_host}:{step_port}"})
+        if req and req.mcp_url:
+            env.append({"name": netcheck.MCP_ENV, "value": req.mcp_url})
     return {
         "name": GATE,
         "image": settings.gate_image,
         "imagePullPolicy": settings.pull_policy,
         "command": netcheck.gate_command(),
-        "env": [{"name": netcheck.PROXY_ENV, "value": f"{host}:{port}"}],
+        "env": env,
         "resources": GATE_RESOURCES,
         "securityContext": CONTAINER_SECURITY,
     }
@@ -164,7 +186,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "secrets": {"emptyDir": {"medium": "Memory", "sizeLimit": str(SECRETS_VOLUME_BYTES)}},
         "work": {"emptyDir": {"sizeLimit": quantity(req.work_size or sandbox.DEFAULT_WORK_SIZE)}},
         "home": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
-        "tmp": {"emptyDir": {"sizeLimit": SMALL_VOLUME}},
+        "tmp": {"emptyDir": {"sizeLimit": quantity(req.tmp_size or sandbox.DEFAULT_TMP_SIZE)}},
         **{vol: {"emptyDir": {"sizeLimit": SMALL_VOLUME}} for vol in helpers},
     }
     mounts = {
@@ -183,7 +205,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "imagePullPolicy": settings.pull_policy,
         "command": ["sh", "-c", HOLD_SCRIPT],
         "workingDir": sandbox.WORK_DIR,
-        "env": [{"name": k, "value": v} for k, v in container_env(settings).items()],
+        "env": [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()],
         "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
         "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
@@ -202,7 +224,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
             "fsGroup": gid,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
-        **({"initContainers": [gate_container(settings)]} if settings.isolated else {}),
+        **({"initContainers": [gate_container(settings, req)]} if settings.isolated else {}),
         "containers": [container],
         "volumes": [{"name": name, **source} for name, source in volumes.items()],
     }
@@ -211,6 +233,6 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": pod_name(req.session_id), "labels": labels(settings, req.session_id)},
+        "metadata": {"name": pod_name(req.session_id), "labels": labels(settings, req.session_id, req.profile)},
         "spec": spec,
     }

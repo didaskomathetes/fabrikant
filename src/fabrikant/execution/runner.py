@@ -36,7 +36,27 @@ def run(
         execution.discard()
         raise
     if not execution.finish():
+        detail = _client_detail(proc)
         if proc.returncode == EX_UNAVAILABLE:
-            raise SandboxUnavailable(t("sandbox.runtime_unavailable", code=proc.returncode))
-        raise SandboxError(t("sandbox.shell_result_missing", code=proc.returncode))
+            raise SandboxUnavailable(_with_detail(t("sandbox.runtime_unavailable", code=proc.returncode), detail))
+        raise SandboxError(_with_detail(t("sandbox.shell_result_missing", code=proc.returncode), detail))
     return proc
+
+
+def _client_detail(proc: subprocess.CompletedProcess[str], max_bytes: int = 8192) -> str:
+    """The client process's stderr (the runtime's own error), truncated; empty when there is none.
+
+    The client forwards the pod's output to its stdout/stderr and writes its own failures (e.g. an
+    evicted pod, a broken exec stream) to stderr. Without this, a runtime failure surfaces only as a
+    bare exit code and the real cause is lost."""
+    err = (proc.stderr or "").strip()
+    if not err:
+        return ""
+    if len(err) > max_bytes:
+        err = "…" + err[-max_bytes:]
+    return err
+
+
+def _with_detail(message: str, detail: str) -> str:
+    """`message` plus the client's stderr on the following lines (when there is any)."""
+    return f"{message}\n{detail}" if detail else message

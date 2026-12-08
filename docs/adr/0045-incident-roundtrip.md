@@ -2,9 +2,9 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13); references fixed 2026-11-26
+**Status:** Accepted (2026-11-13); references fixed 2026-11-26 and 2026-12-02
 **Related:** `docs/roadmap.md` phase 3, ADR 0027 (`on_webhook`), ADR 0011 (approval),
-issue #33 (`on_slack`), #34 (`on_datadog`).
+`on_slack` (ADR 0040), `on_datadog` (not implemented; Datadog as an `on_alert` source: issue #266).
 
 ## Context
 
@@ -58,7 +58,7 @@ flowchart TD
   record, own tier/approval gates) with `alert_*` + `category`. Typical: fix (agent) → `verify` →
   `pr`. Merge stays behind the existing gates (`pr_review`, `human_gate`, `pr_merge`).
   If the hotfix waits for approval (`needs_approval`), the triage run counts as successful.
-- **Scope:** #33 (`on_slack`) and #34 (`on_datadog`) are further intake sources; they can
+- **Scope:** `on_slack` and `on_datadog` (issue #266) are further intake sources; they can
   reuse `alerts.Alert` / `alert_route`, but are not part of this decision.
   No replay protection (as in ADR 0027).
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -83,6 +84,20 @@ def test_get_projects(fabrikant_url):
     data = json.loads(body)
     assert data[0]["name"] == "uitest"
     assert data[0]["loops"][0]["name"] == "t"
+
+
+def test_get_projects_reports_degraded_trigger(fabrikant_url):
+    """A rejected polling credential is visible in the project payload (ADR 0077)."""
+    from fabrikant import trigger_health
+
+    trigger_health.record_failure("uitest", "t", "on_issue", "owner/repo", 401)
+    status, body, _ = _get(f"{fabrikant_url}/api/projects")
+    assert status == 200
+    project = json.loads(body)[0]
+    assert project["degraded"] is True
+    assert project["trigger_health"][0]["trigger"] == "on_issue"
+    assert project["trigger_health"][0]["repo"] == "owner/repo"
+    assert project["trigger_health"][0]["status"] == 401
 
 
 def test_get_projects_includes_pending_approvals(fabrikant_url):
@@ -302,6 +317,36 @@ def test_get_llm(fabrikant_url):
     status, body, _ = _get(f"{fabrikant_url}/api/llm")
     assert status == 200
     assert "providers" in json.loads(body)
+
+
+def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
+    """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
+
+    Not listed (ADR 0052, docs/chat.md): the env agent connection, which the chat cannot call. The built-in
+    opencode connection is listed (the `opencode` CLI provider) but not active by fallback."""
+    from fabrikant import llm
+
+    for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_URL", "http://o/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_MODEL", "m1")
+    LLM = connections.ConnectionKind.LLM
+    connections.save_connection(connections.Connection("oc", LLM, driver=connections.DRIVER_OPENCODE, model="free"))
+    connections.save_connection(
+        connections.Connection("hz", LLM, driver="http", endpoint="http://h/v1", model="q", is_default=True)
+    )
+    try:
+        status, body, _ = _get(f"{fabrikant_url}/api/llm")
+    finally:
+        llm.reset_cache()
+    data = json.loads(body)
+    assert status == 200
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz", "oc"]
+    assert data["active"] == "hz"
 
 
 def test_get_spec_yaml(fabrikant_url):
@@ -540,7 +585,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 def test_post_chat(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None: "antwort")
+    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
     assert status == 200
     assert json.loads(body)["reply"] == "antwort"
@@ -565,7 +610,7 @@ def test_post_chat_cancel_missing(fabrikant_url):
 def test_post_approve(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("ok-resume", True))
+    monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     data = json.loads(body)
@@ -577,7 +622,9 @@ def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
+    monkeypatch.setattr(
+        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
+    )
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     assert json.loads(body)["resumed"] is False
@@ -591,12 +638,20 @@ def test_post_reject_missing(fabrikant_url):
 def test_post_reject(fabrikant_url, monkeypatch):
     import fabrikant.server as srv
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⊘ abgelehnt", False))
-    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", {"project": "uitest", "run_id": RUN_ID})
+    seen = {}
+
+    def decide(proj, rid, approve, note, actor):
+        seen.update(approve=approve, note=note, actor=actor.name)
+        return "⊘ abgelehnt", False
+
+    monkeypatch.setattr(srv, "decide_run_gate", decide)
+    body = {"project": "uitest", "run_id": RUN_ID, "note": "nicht jetzt"}
+    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", body)
     assert status == 200
     data = json.loads(body)
     assert data["reply"] == "⊘ abgelehnt"
     assert data["resumed"] is False
+    assert seen == {"approve": False, "note": "nicht jetzt", "actor": "api:127.0.0.1"}
 
 
 def test_post_llm_missing_provider(fabrikant_url):
@@ -668,6 +723,20 @@ def test_post_state_roundtrip(fabrikant_url):
     assert loop["state"]["state"] == "paused" and loop["effective_state"] == "paused"
     status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "active", "loop": "t"})
     assert status == 200
+
+
+def test_projects_payload_loop_inherits_project_state_until(fabrikant_url):
+    """A paused project hides a loop's own state; the UI needs the effective resume time."""
+    until = "2999-01-01T00:00:00+00:00"
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "until": until})
+    assert status == 200
+    _, body, _ = _get(f"{fabrikant_url}/api/projects")
+    project = json.loads(body)[0]
+    loop = project["loops"][0]
+    assert project["state"] == {"state": "paused", "until": until}
+    assert loop["state"]["state"] == "active"  # own state of the loop stays untouched
+    assert loop["effective_state"] == "paused"  # inherited from the project
+    assert loop["effective_until"] == until
 
 
 def test_post_state_errors(fabrikant_url):
@@ -902,6 +971,22 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 200
     status, _, _ = _req(f"{fabrikant_url}/api/connections/oc", "DELETE")
     assert status == 404
+
+
+def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
+    """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
+    (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""
+    body = {"kind": "llm", "driver": "opencode", "endpoint": "", "model": "deepseek-v4.1-flash-free"}
+    status, resp, _ = _put_conn(fabrikant_url, "free", body)
+    assert status == 200, resp
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    assert json.loads(resp)["drivers"]["llm"].count("opencode") == 1  # selectable as an LLM driver in the UI
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    assert status == 200
+    free = next(p for p in json.loads(resp)["providers"] if p["name"] == "free")
+    assert free == {"name": "free", "url": "", "cli": "opencode", "model": "deepseek-v4.1-flash-free", "has_key": False}
+    status, _, _ = _req(f"{fabrikant_url}/api/llm", "POST", {"provider": "free"}, {"Content-Type": "application/json"})
+    assert status == 200
 
 
 def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_url):

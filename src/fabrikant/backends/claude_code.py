@@ -35,7 +35,7 @@ from ..billing import Billing, from_auth
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, csv_arg
+from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
 
 
 def _opt_csv(value: object) -> str | None:
@@ -60,6 +60,49 @@ RESTRICTED_FLAGS = (
 # ("You cannot dynamically configure MCP servers when an enterprise MCP config is present"). The
 # isolation stays mandatory, so this is a host configuration error, not something a retry heals.
 _MANAGED_MCP_CONFLICT = re.compile(r"enterprise MCP config", re.IGNORECASE)
+
+
+def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
+    """`claude -p` output → (`result` object, tool calls `{tool, input, status, output_chars}`).
+
+    stream-json: one event per line — `assistant` events carry `tool_use` blocks, `user` events the
+    matching `tool_result` blocks, the last `result` event the outcome. A single JSON object (the
+    older `--output-format json`) is the result itself, without tool calls."""
+    try:
+        whole = json.loads(out)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict) and whole.get("type") in (None, "result"):
+        return whole, []
+    result: dict | None = None
+    calls: list[dict] = []
+    by_id: dict[str, dict] = {}
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result":
+            result = event
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name"):
+                raw_args = block.get("input")
+                args: dict = raw_args if isinstance(raw_args, dict) else {}
+                call = {"tool": str(block["name"]), "input": {str(k): cap_tool_arg(v) for k, v in args.items()}}
+                calls.append(call)
+                by_id[str(block.get("id"))] = call
+            elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in by_id:
+                call = by_id[str(block["tool_use_id"])]
+                call["status"] = "error" if block.get("is_error") else "completed"
+                call["output_chars"] = len(str(block.get("content") or ""))
+    return result, calls
 
 
 class ClaudeCodeBackend(OneShotCliBackend):
@@ -112,7 +155,9 @@ class ClaudeCodeBackend(OneShotCliBackend):
         return self.tools is not None or self.allowed_tools is not None
 
     def _build_cmd(self) -> list[str]:
-        cmd = ["claude", "-p", "--output-format", "json", "--model", self.model]
+        # stream-json (needs --verbose): one JSON event per line, so the tool calls are visible; the
+        # last line is the same `result` object that `--output-format json` returns.
+        cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", self.model]
         if self._restricted():
             cmd += RESTRICTED_FLAGS
         if self.tools is not None:
@@ -127,11 +172,13 @@ class ClaudeCodeBackend(OneShotCliBackend):
         return [*cmd, "--permission-mode", "acceptEdits", "--allowedTools", "Bash"]
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        base = {"tokens": TokenCounts().as_poll(), "cost": 0.0, "tools": []}
-        try:
-            d = json.loads(out)
-        except (json.JSONDecodeError, ValueError):
-            d = None
+        d, calls = parse_stream(out)
+        base = {
+            "tokens": TokenCounts().as_poll(),
+            "cost": 0.0,
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
         if not isinstance(d, dict):
             if self._restricted() and _MANAGED_MCP_CONFLICT.search(f"{err}\n{out}"):
                 text = t("backends.claude_code.managed_mcp_conflict", detail=(err or out).strip()[:200])
@@ -156,5 +203,6 @@ class ClaudeCodeBackend(OneShotCliBackend):
             "text": d.get("result", ""),
             "tokens": tokens.as_poll(),
             "cost": float(d.get("total_cost_usd", 0.0) or 0.0),
-            "tools": [],
+            "tools": base["tools"],
+            "tool_calls": calls,
         }

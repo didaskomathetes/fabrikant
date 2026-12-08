@@ -4,6 +4,8 @@ Komplementär zu test_core.py (dort: root-Expansion, verify-Checks). Hier: die
 übrigen Validierungs-Fehlerpfade, damit jeder Zweig von _validate_spec gedeckt ist.
 """
 
+import logging
+
 import pytest
 
 from fabrikant import config, specs
@@ -343,6 +345,7 @@ def test_step_validators_map_covers_all_inline_types():
     """Jeder Step-Type mit Typ-spezifischer Validierung hat einen Eintrag in der Map."""
     assert set(specs._STEP_VALIDATORS) == {
         "shell",
+        "git",
         "http",
         "llm",
         "state",
@@ -644,18 +647,20 @@ def test_approval_loop_spec_valid(tmp_path):
     assert merge[0].get("method") == "squash"
 
 
-def test_retry_cron_warning_printed_once(monkeypatch, capsys):
-    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal."""
-    monkeypatch.setattr(specs, "_printed_retry_warnings", set())
+def test_retry_cron_warning_logged_once(monkeypatch, capsys, caplog):
+    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal, via logging (stderr, stdout bleibt frei)."""
+    monkeypatch.setattr(specs, "_logged_retry_warnings", set())
     spec = {
         "name": "p",
         "retry": {"max": 3, "backoff": ["25m"]},
         "loops": {"l": {"triggers": [{"type": "cron", "cron": "0 * * * *"}]}},
     }
     ldef = spec["loops"]["l"]
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert capsys.readouterr().out.count("Ticks werden übersprungen") == 1
+    with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+    assert capsys.readouterr().out == ""  # stdout bleibt frei (list --json, mcp)
+    assert sum("Ticks werden übersprungen" in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize(
@@ -702,3 +707,12 @@ def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
     check = {"type": "llm", "prompt": "x", "sandboxed": True}
     with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
+def test_pr_review_fix_commit_is_a_message(tmp_path):
+    """`fix_commit` is the commit message of fix rounds: a string validates, a boolean is rejected."""
+    s = _valid_spec(str(tmp_path))
+    step = {"type": "pr_review", "repo": "o/r", "model": "m", "fix_commit": "fix: review of #{issue_number} (auto)"}
+    specs._validate_spec(_step(s, step))  # no raise
+    with pytest.raises(ValueError, match="fix_commit.*is not of type 'string'"):
+        specs._validate_spec(_step(s, {**step, "fix_commit": True}))

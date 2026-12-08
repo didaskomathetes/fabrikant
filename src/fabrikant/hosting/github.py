@@ -15,27 +15,46 @@ for reviews.
 from __future__ import annotations
 
 import base64
+import contextlib
 import re
 import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, NoReturn
 
 from .. import gitops
+from ..failures import is_auth_rejection
 from .base import (
     Comment,
     CompareResult,
     FileChange,
     HostingConfigError,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
+    PushCredential,
     RepoRef,
+    Review,
+    SignedPush,
 )
 from .registry import register_provider
 
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
 _GITHUB_URL = re.compile(r"^(?:https?://|git@)(?:[^@/]+@)?(?P<host>github\.com)[:/](?P<path>.+?)(?:\.git)?/?$")
+
+
+def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
+    """Translate a rejected credential into the port error; other HTTP errors pass through.
+
+    A rate-limited 403 is not a rejected credential and keeps its HTTP error, so the retry
+    classification still treats it as transient. The host's diagnostic body travels on the
+    port error (``detail``): core callers never read the raw response."""
+    if is_auth_rejection(error.code, error.headers):
+        with contextlib.suppress(Exception):  # body read is best-effort
+            detail = error.read().decode(errors="replace")[:300]
+        raise HostingRefused(int(error.code), str(error), detail) from error
+    raise error
 
 
 def _label_names(raw: dict) -> list[str]:
@@ -102,6 +121,7 @@ def _pr_from(raw: dict) -> PullRequest:
         raw=raw,
         from_fork=_is_from_fork(head, base),
         updated_at=str(raw.get("updated_at") or ""),
+        author=str((raw.get("user") or {}).get("login", "")),
     )
 
 
@@ -128,8 +148,32 @@ def _file_from(raw: dict) -> FileChange:
     )
 
 
-class GitHubProvider(Provider):
-    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers."""
+def _review_from(raw: dict) -> Review:
+    user = raw.get("user") or {}
+    return Review(
+        author=str(user.get("login", "")),
+        body=str(raw.get("body") or ""),
+        state=str(raw.get("state", "") or ""),
+        submitted_at=str(raw.get("submitted_at", "") or ""),
+        raw=raw,
+    )
+
+
+# What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+
+
+def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
+    """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
+    return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
+
+
+class GitHubProvider(Provider, SignedPush):
+    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
+
+    :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
+    minted per push, narrowed to the repository and :data:`PUSH_PERMISSIONS`; the commit is rebuilt through the
+    Git Data API, so GitHub signs it."""
 
     sends_dependency_summary = True
 
@@ -150,7 +194,10 @@ class GitHubProvider(Provider):
     def _api(self, method: str, path: str, payload: dict | None = None) -> Any:
         # 4-arg call (no ``accept``): the diff endpoint uses ``accept`` and goes through
         # ``gitops._gh_diff`` directly, so the common path keeps the historical signature.
-        return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        try:
+            return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
@@ -251,10 +298,34 @@ class GitHubProvider(Provider):
         return _parse_list(items, _file_from)
 
     def pr_diff(self, ref, number):
-        return gitops._gh_diff(ref, number, self._token())
+        try:
+            return gitops._gh_diff(ref, number, self._token())
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
-    def post_review(self, ref, number, *, event, body=""):
-        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", {"event": event, "body": body})
+    def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
+        payload: dict[str, Any] = {"event": event, "body": body}
+        if commit_id:  # head binding: tie the review to the reviewed commit
+            payload["commit_id"] = commit_id
+        if comments:
+            payload["comments"] = comments
+        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", payload)
+
+    def list_reviews(self, ref, number):
+        items = self._api("GET", f"/repos/{ref}/pulls/{number}/reviews")
+        return _parse_list(items, _review_from)
+
+    def authenticated_login(self) -> str:
+        return str(self._api("GET", "/user").get("login", ""))
+
+    def default_branch(self, ref: str) -> str:
+        return str((self._api("GET", f"/repos/{ref}") or {}).get("default_branch") or "")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
+        # `administration: read`, which the builder app does not have).
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
 
     def compare(self, ref, base, head):
         res = self._api(
@@ -273,7 +344,10 @@ class GitHubProvider(Provider):
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
-        items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        try:
+            items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
         return [_issue_from(it) for it in (items or [])]
 
     def add_issue_dependency(self, ref, number, *, blocker_id):
@@ -283,15 +357,18 @@ class GitHubProvider(Provider):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         """Commit ``files`` to ``branch`` via the Git Data API (blobs → tree → commit → ref).
 
         Returns the new commit SHA. GitHub signs commits created by an app this way
-        (``commit_via: api``, ADR 0010). If ``branch`` does not exist and
-        ``start_branch`` is given, the new branch is based on ``start_branch``.
+        (``commit_via: api``, ADR 0010). If ``branch`` does not exist, the new branch is
+        based on the commit ``start_sha``, else on ``start_branch``.
         """
         head = self._branch_head(ref, branch)
-        if head is None and start_branch:
+        exists = head is not None
+        if not exists and start_sha:
+            head = start_sha
+        elif not exists and start_branch:
             head = self._branch_head(ref, start_branch)
         base_tree = self._commit_tree(ref, head) if head else ""
         entries: list[dict[str, Any]] = []
@@ -313,8 +390,15 @@ class GitHubProvider(Provider):
         if author:
             payload["author"] = author
         commit = self._api("POST", "/git/commits", payload)
-        self._set_ref(ref, branch, commit["sha"], exists=head is not None)
+        self._set_ref(ref, branch, commit["sha"], exists=exists)  # a new branch: created, not moved
         return str(commit["sha"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._api("DELETE", f"/repos/{ref}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 422):  # already gone
+                raise
 
     def _branch_head(self, ref: str, branch: str) -> str | None:
         try:
@@ -334,6 +418,28 @@ class GitHubProvider(Provider):
             self._api("PATCH", path, {"sha": sha, "force": False})
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp  # stdlib-only module, imported where used
+        from ..secrets import register_secret
+
+        try:
+            app = ghapp.AppIdentity.from_env(identity)
+        except LookupError as e:
+            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+        ref = self.parse_repo(repo)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        register_secret(token)  # masked in every log line from here on
+        return PushCredential(identity=identity, repo=ref.slug, token=token)
+
+    def push_commit(self, root, repo, branch, commit, *, base, create, credential):
+        from ..apicommit import ApiPusher  # apicommit imports the hosting package
+
+        if credential.repo != self.parse_repo(repo).slug:
+            raise HostingConfigError(f"credential for {credential.repo} used for {repo}")
+        pusher = ApiPusher(root, credential.repo, credential.token)
+        return pusher.push_commit(branch, commit, base=base, create=create).sha
 
 
 def _github_factory(repo: str | None, spec: dict, role: str) -> Provider:

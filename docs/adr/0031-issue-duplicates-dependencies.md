@@ -1,6 +1,6 @@
 # ADR 0031: Duplicate and dependency detection in refine, blocker gate in develop
 
-**Status:** Accepted (2026-10-21, merge #250; proposed 2026-10-20)
+**Status:** Accepted (2026-10-21; proposed 2026-10-20); references fixed 2026-12-02
 **Complements:** ADR 0006/0017 (refine loop), ADR 0014/0021 (`on_issue` reconcile),
 ADR 0018 (`issue` step: actions `list` and `block`; new fields for `create` and `close`).
 
@@ -11,10 +11,10 @@ ADR 0018 (`issue` step: actions `list` and `block`; new fields for `create` and 
 - `develop` started every `ready for development` issue immediately. Issues that build on
   another, still open issue ran against a missing base.
 - AI-generated issues often presuppose foundations that **no issue** covers.
-  Field finding 2026-10-20: #19 (Postgres) and #21 (reaper) distinguish deployment profiles
-  `homelab|cloud`. The mechanism exists only as part of #28 (cloud rollout, p3), a
+  Field finding 2026-10-20: the Postgres and reaper issues distinguish deployment profiles
+  `homelab|cloud`. The mechanism exists only as part of the cloud rollout issue (p3), a
   homelab profile not at all. In addition, the already refined issues have no
-  blocker relations: #160 says "Depends on #159" only in the text.
+  blocker relations: the OIDC issue says "Depends on" the auth issue only in the text.
 
 ## Overview
 

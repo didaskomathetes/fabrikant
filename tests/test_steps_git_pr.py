@@ -40,10 +40,11 @@ def test_git_raises_on_error(tmp_path):
         git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref")
 
 
-def test_git_check_false_returns_stderr(tmp_path):
-    # check=False: kein Raise, Output (hier stderr) wird zurückgegeben
-    out = git._git(_ctx(tmp_path), tmp_path, "rev-parse", "--verify", "kein/ref", check=False)
-    assert "not a git repository" in out
+def test_git_returns_stdout_only(tmp_path, monkeypatch):
+    """A warning on stderr of a successful command is not output (empty stdout stays empty)."""
+    done = subprocess.CompletedProcess([], 0, stdout="", stderr="warning: could not open directory 'x/'")
+    monkeypatch.setattr(git, "_run_git", lambda *a, **k: done)
+    assert git._git(_ctx(tmp_path), tmp_path, "status", "--porcelain") == ""
 
 
 # ---------------------------------------------------------------- _step_git
@@ -186,10 +187,10 @@ def test_step_git_commit_clean_tree_is_noop(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError(f"git {' '.join(args)}: On branch main\nnothing to commit, working tree clean")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     res = git._step_git(_ctx(repo), {"commit": {"message": "msg"}})
@@ -211,10 +212,10 @@ def test_step_git_commit_real_error_still_raises(tmp_path, monkeypatch):
     (repo / "new.txt").write_text("x")  # gestagte Änderung → Commit-Pfad wird erreicht
     real_git = git._git
 
-    def _fake_git(ctx, base, *args, check=True):
+    def _fake_git(ctx, base, *args):
         if args[:2] == ("commit", "-m"):
             raise RuntimeError("git commit -m msg: some other failure")
-        return real_git(ctx, base, *args, check=check)
+        return real_git(ctx, base, *args)
 
     monkeypatch.setattr(git, "_git", _fake_git)
     with pytest.raises(RuntimeError, match="some other failure"):
@@ -228,6 +229,17 @@ def test_step_git_push(tmp_path):
     assert "push dev" in res["summary"]
 
 
+def test_step_git_fetch_uses_authenticated_fetch(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    calls = []
+    monkeypatch.setattr(git, "_git_fetch", lambda base, ref=None: calls.append((base, ref)))
+
+    res = git._step_git(_ctx(repo), {"fetch": True})
+
+    assert res["summary"] == "fetch"
+    assert calls == [(repo, None)]
+
+
 def test_step_git_push_protected(tmp_path):
     repo = _make_repo(tmp_path)
     res = git._step_git(_ctx(repo), {"push": True})  # HEAD = main (geschützt)
@@ -236,8 +248,11 @@ def test_step_git_push_protected(tmp_path):
 
 
 def test_step_git_push_custom_protected(tmp_path):
+    from fabrikant.hosting import spec_context
+
     repo = _make_repo(tmp_path)
-    res = git._step_git(_ctx(repo), {"branch": "dev", "push": True, "protected": ["dev"]})
+    with spec_context({"protected_branches": ["dev"]}):  # the project key; the step-level key is deprecated
+        res = git._step_git(_ctx(repo), {"branch": "dev", "push": True})
     assert res["ok"] is False
     assert "dev" in res["summary"]
 
@@ -648,3 +663,90 @@ def test_invalid_base_name_is_rejected(tmp_path):
 
     with pytest.raises(ValueError):
         git._step_git(_ctx(repo), {"branch": "fix/7", "base": "{unset}"})
+
+
+# ---------------------------------------------------------------- _step_git: re-trigger (issue #323)
+def _previous_attempt(tmp_path):
+    """``origin/fabrikant/auto/7`` holds a pushed attempt; the checkout is on main and has no tracking ref,
+    like the fresh worktree of a re-triggered run that only fetched the base."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "checkout", "-q", "-b", "fabrikant/auto/7")
+    (repo / "attempt.txt").write_text("first attempt\n")
+    _sh(repo, "add", ".")
+    _sh(repo, "commit", "-q", "-m", "previous attempt")
+    _sh(repo, "push", "-q", "origin", "fabrikant/auto/7")
+    _sh(repo, "checkout", "-q", "main")
+    _sh(repo, "branch", "-q", "-D", "fabrikant/auto/7")
+    _sh(repo, "update-ref", "-d", "refs/remotes/origin/fabrikant/auto/7")
+    return repo
+
+
+def test_retrigger_continues_the_pushed_work_branch(tmp_path):
+    repo = _previous_attempt(tmp_path)
+
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "previous attempt"
+
+
+def test_retrigger_pushes_a_fast_forward(tmp_path):
+    """The re-triggered run's commit lands on top of the previous attempt; no force-push is needed."""
+    repo = _previous_attempt(tmp_path)
+    origin = _sh(repo, "remote", "get-url", "origin")
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+    (repo / "fix.txt").write_text("fix\n")
+
+    res = git._step_git(_ctx(repo), {"commit": {"message": "second attempt"}, "push": True})
+
+    assert res["ok"] is True
+    assert _sh(origin, "log", "--format=%s", "fabrikant/auto/7").splitlines()[:2] == [
+        "second attempt",
+        "previous attempt",
+    ]
+
+
+def test_stale_tracking_ref_of_a_deleted_branch_is_not_continued(tmp_path):
+    """The remote branch was deleted (e.g. on merge): a new attempt starts at the base again."""
+    repo = _previous_attempt(tmp_path)
+    _sh(repo, "fetch", "-q", "origin", "+refs/heads/fabrikant/auto/7:refs/remotes/origin/fabrikant/auto/7")
+    _sh(repo, "push", "-q", "origin", "--delete", "fabrikant/auto/7")
+
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+    assert _sh(repo, "for-each-ref", "refs/remotes/origin/fabrikant/auto/7") == ""
+
+
+def test_unreachable_origin_fails_instead_of_starting_at_the_base(tmp_path, monkeypatch):
+    """A remote failure must not pass for "no previous attempt" (that would discard it on the next push)."""
+    repo = _make_repo(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    monkeypatch.setenv("FABRIKANT_ENV_FILE", "/nonexistent/.env")
+    _sh(repo, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+
+    with pytest.raises(RuntimeError, match="git ls-remote"):
+        git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "base": "main"})
+
+
+def test_without_origin_the_local_tracking_ref_is_used(tmp_path):
+    """A local project without an `origin` remote keeps working from the local tracking ref."""
+    repo = _make_repo(tmp_path)
+    _sh(repo, "remote", "remove", "origin")
+    (repo / "later.txt").write_text("later")
+    _sh(repo, "add", ".")
+    _sh(repo, "commit", "-q", "-m", "later")
+    _sh(repo, "update-ref", "refs/remotes/origin/work", "HEAD~1")
+
+    res = git._step_git(_ctx(repo), {"branch": "work"})
+
+    assert res["summary"] == "branch work"
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"
+
+
+def test_track_false_does_not_ask_the_remote(tmp_path, monkeypatch):
+    repo = _previous_attempt(tmp_path)
+    monkeypatch.setattr(git, "sync_tracking_ref", lambda *_args: pytest.fail("remote queried"))
+
+    git._step_git(_ctx(repo), {"branch": "fabrikant/auto/7", "track": False, "base": "main"})
+
+    assert _sh(repo, "log", "-1", "--format=%s") == "c1"

@@ -9,6 +9,7 @@ import pytest
 
 from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
+from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
@@ -107,6 +108,51 @@ def test_config_carries_secret_only_in_content(conn):
     assert "sk-123" not in repr(cfg)
 
 
+def test_config_from_builtin_opencode_connection(conn):
+    """Built-in opencode provider (free models): no custom provider block, no endpoint,
+    no egress host check — opencode routes `opencode/<model>` internally."""
+    conn["conn"] = _conn(driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    cfg = OpenCodeConfig.from_connection("lan/deepseek-v4.1-flash-free")
+    assert cfg.builtin and cfg.provider == "opencode"
+    assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
+    data = json.loads(cfg.content())
+    assert "provider" not in data  # kein custom Provider-Block
+    assert data["model"] == "opencode/deepseek-v4.1-flash-free"
+    assert data["share"] == "disabled" and data["autoupdate"] is False
+    # Modell der Verbindung als Default
+    assert OpenCodeConfig.from_connection("lan").model == "deepseek-v4.1-flash-free"
+
+
+@pytest.mark.parametrize(
+    ("conn_model", "ref", "model_ref"),
+    [
+        ("deepseek-v4.1-flash-free", "lan", "opencode/deepseek-v4.1-flash-free"),
+        ("opencode/deepseek-v4.1-flash-free", "lan", "opencode/deepseek-v4.1-flash-free"),
+        ("anthropic/claude-sonnet-5-5", "lan", "anthropic/claude-sonnet-5-5"),
+        ("x", "lan/anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"),
+    ],
+)
+def test_builtin_connection_model_reads_as_in_the_chat(conn, conn_model, ref, model_ref):
+    """One model format per connection: the agent step reads a built-in connection's model like the chat
+    (`opencode_model_ref`), never as `opencode/<provider>/<model>`."""
+    from fabrikant import llm_cli
+
+    conn["conn"] = _conn(driver="opencode", endpoint="", model=conn_model)
+    cfg = OpenCodeConfig.from_connection(ref)
+    model = ref.partition("/")[2] or conn_model
+    assert cfg.model_ref == model_ref == llm_cli._OpenCodeChat(model, "s.md").model
+    assert json.loads(cfg.content())["model"] == model_ref
+
+
+def test_builtin_opencode_connection_ignores_egress_allowlist(conn, monkeypatch):
+    """Der eingebaute Provider hat kein Endpoint → kein Egress-Host-Check (opencode.ai ist
+    ohnehin auf der Allowlist; der Check würde hier leer laufen)."""
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    conn["conn"] = _conn(driver="opencode", endpoint="", model="kimi-k3.1-pro-free")
+    cfg = OpenCodeConfig.from_connection("lan/kimi-k3.1-pro-free")
+    assert cfg.builtin and cfg.model_ref == "opencode/kimi-k3.1-pro-free"
+
+
 @pytest.mark.parametrize(
     ("conn_value", "ref", "error"),
     [
@@ -119,6 +165,48 @@ def test_config_errors(conn, conn_value, ref, error):
     conn["conn"] = conn_value
     with pytest.raises(connections.InvalidConnection, match=error):
         OpenCodeConfig.from_connection(ref)
+
+
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker pod has no server state DB: a UI-defined LLM connection is unknown there.
+    The error must name the cause instead of only suggesting <connection>/<model>."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    message = str(exc.value)
+    assert "state database" in message and "worker" in message
+    assert "FABRIKANT_LLM_PROVIDERS" in message and "FABRIKANT_LLM_<NAME>_URL" in message
+    assert "FABRIKANT_LLM_<NAME>_MODEL" in message and "<env-provider>/<model>" in message
+
+
+def test_unknown_connection_without_a_reachable_state_db_explains_the_cause(monkeypatch):
+    """Also when the state DB cannot even be opened, the lookup reports an unknown connection
+    with the worker hint instead of a database traceback."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("llama/model")
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
+def test_complete_env_provider_resolves_without_a_state_db(monkeypatch):
+    """A worker's unreadable state DB must not hide a complete env provider (Issue #238):
+    with URL and MODEL set, the provider is registered and its model reference resolves."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "llama")
+    monkeypatch.setenv("FABRIKANT_LLM_LLAMA_URL", ENDPOINT)
+    monkeypatch.setenv("FABRIKANT_LLM_LLAMA_MODEL", "qwen")
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "llm.example")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    cfg = OpenCodeConfig.from_connection("llama/qwen-big")
+    assert (cfg.provider, cfg.model, cfg.base_url) == ("llama", "qwen-big", "https://llm.example/v1")
 
 
 def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
@@ -151,9 +239,14 @@ def test_parse_events_sums_usage_and_collects_text():
             _event("step_finish", type="step-finish", tokens={"input": 50, "output": 7}),
         ]
     )
-    text, tokens, cost, tools, error = parse_events(out)
+    text, tokens, cost, tools, error, step_finishes = parse_events(out)
     assert text == "Fertig." and tools == ["read"] and error == ""
     assert tokens == {"input": 162, "output": 15, "cache_read": 10, "cache_write": 2} and cost == 0.25
+    # Per model call its own context size (per-call view; the sum double-counts the cache).
+    assert step_finishes == [
+        {"tokens": {"input": 112, "output": 8, "cache_read": 10, "cache_write": 2}},
+        {"tokens": {"input": 50, "output": 7, "cache_read": 0, "cache_write": 0}},
+    ]
 
 
 def test_parse_events_error_message():
@@ -189,6 +282,23 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
     assert be._parse(err, "", 0) == {**be._parse(err, "", 0), "status": "failed", "text": "rate limited"}
 
 
+def test_parse_exit_1_with_prose_marks_prose_failure(conn):
+    """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
+    Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""
+    prose_out = "\n".join([_event("text", type="text", text="Ich habe den Diff geprüft, alles okay.")])
+    failed = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 1)
+    assert failed["status"] == "failed"
+    assert failed["prose_failure"] is True
+    assert "Ich habe den Diff geprüft" in failed["model_output"]
+    # Mit Error-Event (oder stderr) bleibt es ein echter Backend-Fehler:
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "warn\n", 1)
+    err_out = json.dumps({"type": "error", "error": "model not found"})
+    assert "prose_failure" not in OpenCodeCliBackend(model="lan/qwen")._parse(err_out, "", 1)
+    # Exit 0 mit Prose: done, keine Marker.
+    done = OpenCodeCliBackend(model="lan/qwen")._parse(prose_out, "", 0)
+    assert done["status"] == "done" and "prose_failure" not in done
+
+
 def test_env_requires_create_task():
     with pytest.raises(RuntimeError, match="create_task"):
         OpenCodeCliBackend(model="lan/qwen")._env()
@@ -200,3 +310,73 @@ def test_create_switches_to_cli_in_sandbox(monkeypatch):
     assert type(create_backend("codex", {}, "", "m", 900)).__name__ == "CodexBackend"  # ohne Variante: unverändert
     monkeypatch.setenv(sandbox.ENABLE_VAR, "0")
     assert isinstance(create_backend("opencode", {}, "http://x", "lan/qwen", 900), OpenCodeBackend)
+
+
+def test_parse_tool_calls_keeps_arguments_capped():
+    """Tool parts → name, capped arguments, status, result size, start time; parallel to `tools`."""
+    long = "x" * 1000
+    out = "\n".join(
+        [
+            _event(
+                "tool_use",
+                type="tool",
+                tool="bash",
+                state={"status": "completed", "input": {"command": long}, "output": "ok\n", "time": {"start": 0}},
+            ),
+            _event("tool_use", type="tool", tool="read"),
+            _event("text", type="text", text="x"),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert [c["tool"] for c in calls] == parse_events(out)[3] == ["bash", "read"]
+    assert calls[0]["input"]["command"] == "x" * TOOL_ARG_MAX + "…"
+    assert calls[0]["status"] == "completed" and calls[0]["output_chars"] == 3
+    assert calls[0]["ts"] == "1970-01-01T00:00:00+00:00"
+    assert calls[1] == {"tool": "read", "input": {}}
+
+
+def test_parse_tool_calls_skips_malformed_and_odd_input():
+    """Garbage lines, non-dict events/parts and nameless tools are skipped; odd field types are dropped."""
+    out = "\n".join(
+        [
+            "not json",
+            "",
+            json.dumps([1, 2]),
+            json.dumps("str"),
+            json.dumps({"type": "tool_use", "part": "oops"}),
+            _event("tool_use", type="tool"),  # no tool name
+            _event("tool_use", type="tool", tool="a", state="running"),
+            _event("tool_use", type="tool", tool="b", state={"input": ["x"], "time": 5, "output": 7}),
+            _event("tool_use", type="tool", tool="c", state={"time": {"start": "soon"}, "output": ""}),
+            _event("tool_use", type="tool", tool="d", state={"input": {"n": 3, "l": [1]}, "status": "error"}),
+        ]
+    )
+    calls = opencode_cli.parse_tool_calls(out)
+    assert calls == [
+        {"tool": "a", "input": {}},
+        {"tool": "b", "input": {}},
+        {"tool": "c", "input": {}, "output_chars": 0},
+        {"tool": "d", "input": {"n": 3, "l": [1]}, "status": "error"},
+    ]
+    assert [c["tool"] for c in calls] == parse_events(out)[3]
+
+
+def test_parse_tool_calls_preserves_order_and_matches_parse_events():
+    out = "\n".join(_event("tool_use", type="tool", tool=name) for name in ("b", "a", "b", "c"))
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == ["b", "a", "b", "c"]
+    assert [c["tool"] for c in opencode_cli.parse_tool_calls(out)] == parse_events(out)[3]
+    assert opencode_cli.parse_tool_calls("") == []
+
+
+def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    be = OpenCodeCliBackend(model="lan/qwen")
+    tool = _event("tool_use", type="tool", tool="bash", state={"input": {"command": "ls"}, "status": "completed"})
+    expected = [{"tool": "bash", "input": {"command": "ls"}, "status": "completed"}]
+    done = be._parse(tool + "\n" + _event("text", type="text", text="ok"), "", 0)
+    assert done["status"] == "done" and done["tools"] == ["bash"] and done["tool_calls"] == expected
+    crashed = be._parse(tool, "boom", 1)
+    assert crashed["status"] == "failed" and crashed["tool_calls"] == expected
+    err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
+    errored = be._parse(err, "", 0)
+    assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected

@@ -1,11 +1,12 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20, merge #238; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee, #237/PR #328; amended 2026-11-28: corrections to match the implementation)
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
+**Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
 ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
-**Note:** Listed as “ADR 0019” in issue #181/#190; the number was already taken on main by
+**Note:** Listed as “ADR 0019” in the original issue and PR; the number was already taken on main by
 pause/resume/disable (moved to 0023 during the rebase, and to 0028 in the
 number cleanup of 2026-10-20).
 
@@ -77,7 +78,7 @@ stateDiagram-v2
   parallelism additionally — for real parallelism it must be > 1.
 - More disk space and `git fetch` load (one worktree per run); concurrent runs
   of the same project must not check out the same branch (branch names per
-  issue/run, cf. #25; dedup covers the normal case).
+  issue/run; dedup covers the normal case).
 - The slot counter is process-local: `fabrikant approve` (CLI) does not count against a
   running server. The agent state, in contrast, is locked across processes.
 - Other files in `state/` (e.g. `reply-<n>.md`, `review-<n>.json`) are
@@ -93,7 +94,7 @@ and deleted only after agent state merge and worktree cleanup (run end, pause) o
 worktree removal. The heartbeat renews only its own lease (token); if the lease is
 gone or has been taken over, it does not recreate it. Writing/renewing/deleting the lease run
 under a project-wide `flock` (`gitops.lease_lock`, `<WORKTREES_DIR>/<project>.lock`);
-the lock is host-local, multiple instances/hosts are handled by #280. In cleanup, only the
+the lock is host-local, multiple instances/hosts are handled by issue #86. In cleanup, only the
 check + the claim (“check lease → remove lease”) run under `lease_lock`; the actual
 removal of the worktree (`remove_worktree`, under `repo_lock`) happens **outside** of
 `lease_lock`, so that `lease_lock` is never held across the acquisition of `repo_lock`
@@ -115,7 +116,7 @@ This way, a second process (server, `fabrikant run`/`approve`) no longer deletes
 running runs. **Still open** and not supported: slots (`max_parallel`),
 dedup and priority waiters (`runs.claim_run`) are process-local; parallel processes on
 the same project can exceed the slot limit and start the same trigger
-twice. Cross-process slots/dedup are a follow-up topic (#280). Limitation: the PID check
+twice. Cross-process slots/dedup are a follow-up topic (issue #86). Limitation: the PID check
 only applies on the same host.
 
 ## Specs without `repo:`
@@ -127,7 +128,7 @@ specs (`runs.max_parallel_for`, a configured higher value is ignored).
 
 **Known Gap:** The problem exists only with a shared file system (single-machine/
 homelab operation). With container-based runs (sandbox per run with its own checkout,
-cf. #20) it goes away; the sync-back of changes for repo-less specs remains
+ADR 0054) it goes away; the sync-back of changes for repo-less specs remains
 open there.
 
 ## Amendment 2026-11-28: `exclusive_group`
@@ -165,9 +166,30 @@ issue/PR (for example review and reply on one PR).
 - **`repo_lock` duration:** it can be held longer than ~600 s, because `git fetch` retries transient errors. The
   lease timeout does not depend on it.
 - **Lease storage:** leases remain files; the SQL run store (ADR 0034) does not replace them.
-- **Issue references:** the issue and PR numbers in the text above (except in the `exclusive_group` amendment)
-  refer to the tracker used before the repository was imported, not to this repository. Cross-process slots and
-  dedup (cited as #280) are not covered by this ADR.
+- **Issue references:** cross-process slots and dedup are not covered by this ADR (issue #86).
 - **Sandbox:** the per-run agent sandbox (ADR 0054) works on its own clone and applies the result to the host
   worktree. Specs without `repo:` remain fixed at `max_parallel: 1`.
 
+## Amendment 2026-12-08: loop-level `max_parallel`
+
+A loop that uses a host-wide resource (for example a local docker compose stack with a fixed project name, container
+names and ports) must run at most once at a time across all issues/PRs. The project's `max_parallel` and
+`exclusive_group` (per issue/PR) do not cover that, so a loop can set its own `max_parallel` (integer ≥ 1; no loop
+limit by default). It mirrors the project slots:
+
+- **Both limits apply.** A claim needs a free project slot (worktree loops) and a free loop slot. The loop slots are
+  the loop's claimed runs (`runs.loop_limits`, counted from the active claim keys).
+- **Trigger runs** over the loop limit are dropped like those over the project limit; with `reconcile` they fire again
+  on the next poll, since no run record was written.
+- **Manual, chat and API runs and approved resumes** wait for a free loop slot on their own thread (no pool worker,
+  ADR 0015) and keep their approval: a resume continues the paused run and asks for nothing again.
+- **Paused runs** (`needs_approval`) hold no loop slot, as they hold no project slot.
+- **`worktree: false` and `lane: system` loops** are limited too: the limit is about the loop, not the worktree or the
+  pool, and the system lane's cap stays a separate limit.
+- **Priority:** a queued run that waits only for its loop slot does not count as a priority waiter of the project, so
+  trigger runs of other loops are not held back (as for `exclusive_group` waits); trigger runs of the same loop yield
+  to it. Once the loop slot is free but the project is full, it waits with priority like any queued run.
+- **Visibility:** `/api/schedule` lists each loop with its own limit under `queue.loops` (`limit`, `running`,
+  `waiting`); the schedule view shows it next to the project slots.
+- **Process-local**, like slots, dedup and `exclusive_group`: the guarantee holds only within one fabrikant process
+  (issue #86).

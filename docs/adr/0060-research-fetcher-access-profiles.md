@@ -4,9 +4,9 @@
 
 **Status:** Accepted (2026-11-19); proposed (2026-11-16)
 Amendment 2026-11-22: in-process detector for stage C, scan verdict never grants capability, redirect
-re-approval.
+re-approval; references fixed 2026-12-02.
 **Amends:** ADR 0037 (relay tasks), ADR 0051 (egress proxy), ADR 0054 (per-run sandbox),
-ADR 0059 (`needs human` escalation, PR #122).
+ADR 0059 (`needs human` escalation).
 **Uses:** ADR 0030 (roles), ADR 0050 (agent env allowlist), ADR 0052 (named connections).
 
 With this, this ADR extends ADR 0037: the handoff status enum `active|blocked|done` by

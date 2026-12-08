@@ -60,7 +60,7 @@ class ExchangeExecution:
         # Checked before finish_exchange removes the exchange: the client has returned, the execution is done.
         has_result = os.path.lexists(self.exchange.result_bundle)
         if error := sandbox.finish_exchange(self.exchange, self.top, self.transport.stop):
-            raise sandbox.SandboxError(error)
+            raise error
         return has_result
 
     def discard(self) -> None:
@@ -81,7 +81,7 @@ def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     # Before `worktree_root` resolves the path: a link in `request.workdir` must not lead the exchange
     # out of its worktree (the resolved root would be the other repository's).
     sandbox.reject_escaping_symlinks(request.workdir)
-    cfg = sandbox.SandboxConfig.from_env()
+    cfg = sandbox.SandboxConfig.from_env().for_egress(request.egress)
     cmd = list(request.cmd)
     if request.shell_step:
         top = sandbox.worktree_root(request.workdir)

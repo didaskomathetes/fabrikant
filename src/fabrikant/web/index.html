@@ -8,7 +8,15 @@
 </head>
 <body>
 <header>
-  <div class="logo">FABRIKANT<span class="sub" data-i18n="logo.sub">Software factory · agentic loops</span></div>
+  <div class="hdr-left">
+    <div class="logo">FABRIKANT<span class="sub" data-i18n="logo.sub">Software factory · agentic loops</span></div>
+    <nav class="topnav">
+      <a id="navprojects" href="#/" class="active" data-i18n="nav.projects">Projects</a>
+      <a id="inboxlink" href="#/requests"><span data-i18n="nav.approvals">Approvals</span> <span id="inboxcount" class="inboxcount hidden">0</span></a>
+      <a id="navmemory" href="#/memory" data-i18n="nav.memory">Memory</a>
+      <a id="navdashboard" href="#/dashboard" data-i18n="nav.dashboard">Dashboard</a>
+    </nav>
+  </div>
   <div class="hdr-right">
     <div id="health" class="health">…</div>
     <button id="langtoggle" class="ghost" title="Switch language" data-i18n-title="header.lang">DE</button>
@@ -16,7 +24,6 @@
     <button id="settingstoggle" class="ghost" title="Settings" data-i18n-title="header.settings">⚙</button>
     <button id="chattoggle" class="ghost" data-i18n="header.chat">✉ chat</button>
     <button id="schattoggle" class="ghost" data-i18n="header.schedule">📅 schedule</button>
-    <button id="kpitoggle" class="ghost" data-i18n="header.kpis">📊 KPIs</button>
   </div>
 </header>
 <div id="loginview" class="hidden">
@@ -37,6 +44,9 @@
   <section id="detail" class="col right">
     <div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">Select a project</div>
   </section>
+  <section id="inbox" class="col inboxview hidden" aria-live="polite"></section>
+  <section id="memory" class="col inboxview memoryview hidden" aria-live="polite"></section>
+  <section id="dashboard" class="col dashview hidden"></section>
 </main>
 <div id="runbackdrop" class="runbackdrop hidden"></div>
 <div id="runpanel" class="runpanel hidden" role="dialog" aria-modal="true" aria-labelledby="runtitle">
@@ -65,14 +75,6 @@
   </div>
   <div id="settingsbody"></div>
 </div>
-<div id="proposalbackdrop" class="runbackdrop hidden"></div>
-<div id="proposalpanel" class="runpanel proposalpanel hidden" role="dialog" aria-modal="true" aria-labelledby="proposaltitle">
-  <div class="runbar">
-    <span id="proposaltitle" data-i18n="proposals.title">Spec change proposal</span>
-    <button class="ghost" title="close (Esc)" data-i18n-title="run.close" data-act="prop-close">✕</button>
-  </div>
-  <div id="proposalbody"></div>
-</div>
 <div id="chatpanel" class="chatpanel hidden">
   <div class="chatbar">
     <span><span data-i18n="chat.title">fabrikant-copilot</span> <span style="color:var(--dim);font-size:11px" data-i18n="chat.helpHint">· `help` for commands</span></span>
@@ -81,6 +83,7 @@
         <span class="llm-label" data-i18n="chat.llm">LLM</span>
         <select id="llmselect"></select>
       </label>
+      <button id="llmhint" class="ghost" hidden data-i18n="llm.setup" data-i18n-title="llm.setupTitle">⚙ set up</button>
       <button id="chatclose" class="ghost">✕</button>
     </span>
   </div>
@@ -98,18 +101,13 @@
   <div id="schedform"></div>
   <div id="schedbody" class="schedbody"></div>
 </div>
-<div id="kpipanel" class="schedpanel hidden">
-  <div class="chatbar">
-    <span data-i18n="kpis.title">Factory KPIs</span>
-    <span class="chatbar-right"><button id="kpiclose" class="ghost">✕</button></span>
-  </div>
-  <div id="kpibody" class="schedbody"></div>
-</div>
 <footer>
   <span id="clock"></span> · 127.0.0.1 · <a href="/api/health" id="foothealth" data-i18n="footer.api">api</a>
 </footer>
 <div id="graphctx" class="graphctx hidden"></div>
 <script src="/vendor/cytoscape.min.js"></script>
+<script src="/vendor/chart.umd.min.js"></script>
+<script src="/dashboard.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

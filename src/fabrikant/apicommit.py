@@ -42,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, gitops, netretry
+from . import gitops, netretry, pushpolicy
 from .failures import GitError, classify_exception, exit_code
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
@@ -216,6 +216,23 @@ class ApiPusher:
         self._sync_local(branch, result.sha)
         return result
 
+    def push_commit(self, branch: str, commit: str, *, base: str, create: bool) -> PushResult:
+        """Recreate the single local ``commit`` (first parent ``base``; a merge's further parents are on the remote
+        already) as a signed commit and move ``branch`` to it.
+
+        For an approved decision request (ADR proposal 0078): fast-forward only, never forced. ``create``: the
+        branch must not exist on GitHub yet; otherwise its head there must still be ``base``. The local branch is
+        not touched (the caller aligns it)."""
+        remote = self.remote_head(branch)
+        if (remote is not None) if create else (remote != base):
+            msg = t("apicommit.branch_moved", branch=branch, base=base[:12], remote=(remote or "-")[:12])
+            raise GitError(msg, msg)
+        result = PushResult(branch=branch, sha=commit)
+        result.sha = result.replaced[commit] = self._recreate(commit, result)
+        result.commits = 1
+        self._set_ref(branch, result.sha, exists=not create, force=False)
+        return result
+
     def _recreate(self, commit: str, result: PushResult) -> str:
         parents = self.git("rev-list", "--parents", "-n", "1", commit).split()[1:]
         if not parents:
@@ -272,21 +289,11 @@ class ApiPusher:
     def _sync_local(self, branch: str, sha: str) -> None:
         """Set the local branch to the signed commits; index/working tree stay (same tree)."""
         self.fetch(branch)
-        checkout = self._checkout_dir(branch)
+        checkout = pushpolicy.checkout_dir(self.root, branch)
         if checkout:  # also another worktree: there the index/working tree stay consistent
             _git(checkout, "reset", "--soft", sha)
         else:
             self.git("update-ref", f"refs/heads/{branch}", sha)
-
-    def _checkout_dir(self, branch: str) -> Path | None:
-        """Worktree directory in which `branch` is checked out (None: nowhere)."""
-        current: Path | None = None
-        for line in self.git("worktree", "list", "--porcelain").splitlines():
-            if line.startswith("worktree "):
-                current = Path(line.removeprefix("worktree "))
-            elif line == f"branch refs/heads/{branch}":
-                return current
-        return None
 
 
 def push_branch(
@@ -295,20 +302,19 @@ def push_branch(
     *,
     force: bool = False,
     repo: str | None = None,
-    protected: list[str] | None = None,
 ) -> str:
     """Push `branch` — via `git push origin` or (project `commit_via: api`) via the API. Returns a summary.
 
-    Protected branches (`protected`, default `config.PROTECTED_DEFAULT`) and detached HEAD are refused.
-    `commit_via: api` is GitHub-specific (GitHub signs the API commits); on other
-    hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
+    The shared push helper. The push policy decides first (:func:`fabrikant.pushpolicy.authorize`, ADR proposal 0078):
+    only to the run's bound branch, never to a protected branch (`PushRefused`); a `block` path in the net patch
+    raises `PushBlocked`, a `decide` path `PushNeedsDecision` (nothing pushed); protected paths only in the pending
+    history squash the pending commits into one first. `commit_via: api` is GitHub-specific (GitHub signs the API
+    commits); on other hosts it raises `HostingNotSupported` (documented gap, ADR 0062)."""
 
     root = Path(root)
-    if branch == "HEAD" or branch in (protected or config.PROTECTED_DEFAULT):
-        msg = t("apicommit.blocked_push_to_protected_branch", branch=branch)
-        raise GitError(msg, msg)
+    pushpolicy.authorize(root, branch)
     if gitops.commit_via() != gitops.COMMIT_VIA_API:
-        _git(root, "push", *(["--force-with-lease"] if force else []), "origin", branch)
+        gitops._git_push(root, branch, force=force)
         return f"push {branch}"
     remote_url = repo or _git(root, "remote", "get-url", "origin")
     # Decide on the host before a provider (and its credentials) is built.
