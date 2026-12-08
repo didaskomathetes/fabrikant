@@ -955,7 +955,8 @@ class RefContext:
 def _safe_title(title: str) -> str:
     """Issue title (untrusted) for a comment: single line, truncated, without markers/mentions/autolinks."""
     t = " ".join(_strip_markers(title).split())[:MAX_TITLE_IN_REF]
-    return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("@", "@​"))
+    # A title is plain text: no entity of it may decode (`&commat;name` would mention).
+    return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("&", "&\u200b").replace("@", "@\u200b"))
 
 
 def defuse_issue_refs(text: str, allowed: set[int]) -> str:

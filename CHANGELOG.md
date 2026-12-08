@@ -288,6 +288,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Text quoted or posted on a code host is inert in forms that still got through: GitHub linked URLs despite the
+  defusing, and mentioned people after a non-ASCII letter, `_` or `.` and through `&commat;`-style entities (escalation
+  notices, PR reviews, issue titles in comments); escalation notices also no longer cross-reference GitLab merge
+  requests (`!12`) or epics (`&5`).
 - A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
   transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
   error text (it would quote prompts and replies).
