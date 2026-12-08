@@ -431,13 +431,18 @@
         "endpoint": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend endpoint override." },
         "connection": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: named connection (ADR 0052) providing the backend credentials; unknown names are a warning, not an error (host state)." },
         "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
-        "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write)." },
+        "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write). pr_review: review rounds default to read-only." },
         "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
         "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD; prefer the env var or a connection over a password in the spec)." },
         "tools": {
           "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "agent (claude_code, copilot): restrict the available tools. claude_code: hard limit on the built-ins that exist, passed to --tools (e.g. [Read, Grep, Edit]; MCP tools unaffected); copilot: --allow-tool value (default: all tools)."
+        },
+        "available_tools": {
+          "x-types": ["agent", "review", "pr_review"],
+          "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+          "description": "agent (copilot): hard limit on the tools that exist, passed to --available-tools (tool names, e.g. [view, glob, grep]). The run then never gets --allow-all-tools: approvals are tools (default: read), built-in MCP servers are off. pr_review: review rounds default to view, glob, grep."
         },
         "allowed_tools": {
           "x-types": ["agent", "review", "pr_review"],
@@ -466,7 +471,7 @@
             },
             "additionalProperties": false
           },
-          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied)."
+          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; shell, edit, web, subagent, skill and outside-workdir permissions denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },

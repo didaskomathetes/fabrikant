@@ -78,6 +78,7 @@ from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .i18n import t as _t
+from .memory import api as memory_api
 from .routes import Route, find_route
 from .runmeta import run_meta
 from .runmodel import DecisionStatus
@@ -117,6 +118,7 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 DECISIONS_PATH = "/api/decision-requests"
+MEMORIES_PATH = "/api/memories"
 APPROVALS_PATH = "/api/approvals"
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
@@ -328,6 +330,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if payload is not None:
             actor = self._decision_actor
             self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
+
+    # ---- project memory (ADR 0079): read by every signed-in user; written only through memory_change requests ----
+    def _list_memories(self) -> None:
+        """GET /api/memories"""
+        self._decision_response(lambda: memory_api.list_payload(self._query_params()))
+
+    def _get_memory(self, memory_id: str) -> None:
+        """GET /api/memories/<id>: the current version, the version history and open requests."""
+        self._decision_response(lambda: memory_api.detail_payload(memory_id))
 
     def _get_approvals(self) -> None:
         """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
@@ -1705,6 +1716,22 @@ ROUTES: tuple[Route, ...] = (
         _H._withdraw_decision,
         "Withdraw a pending request (its source or an operator); wakes the waiting run",
         body='{"reason"?}',
+    ),
+    # Project memory (ADR 0079)
+    Route(
+        "GET",
+        MEMORIES_PATH,
+        _H._list_memories,
+        "Project memories: the current version of each, newest first, without the body; `status` `active` (default), "
+        "`expired` or `all`, `project`, `kind`; keyset-paged → `{items, next_cursor}`. Written only through "
+        "`memory_change` decision requests",
+        query="project=&status=&kind=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
+        f"{MEMORIES_PATH}/<id>",
+        _H._get_memory,
+        "One memory: `memory` (the current version), `history` (every version, newest first) and `open_requests`",
     ),
     # KPIs
     Route(

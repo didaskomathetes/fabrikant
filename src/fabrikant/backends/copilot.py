@@ -10,6 +10,14 @@ Permissions: default `--allow-all-tools` (agent edits files + shell).
 REAL isolation (non-root user, container, VM) is a DEPLOYMENT
 prerequisite, not a config option. Override: `step.tools` /
 `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`.
+Hard limit: `step.available_tools` (tool names, e.g. `view,glob,grep`) →
+`--available-tools=<list>` — only those tools exist for the model. Such a
+restricted run never gets `--allow-all-tools`: approvals are `step.tools`
+or `read` (not the env default), and the built-in MCP servers (e.g. the
+GitHub one) are off. In `-p` mode the CLI loads no repository hooks and no
+workspace MCP servers (`.mcp.json`, `.github/mcp.json`) of an untrusted
+folder; the switches that would (`COPILOT_ALLOW_ALL`,
+`GITHUB_COPILOT_PROMPT_MODE_*`) are not on the agent env allowlist (ADR 0050).
 
 Auth: `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained
 PAT with "Copilot Requests") — deployment environment, not spec.
@@ -53,6 +61,13 @@ _STATUS_COMPLETED = "completed"
 _STATUS_FAILED = "failed"
 # Key for a tool's free-text (non-object) arguments, e.g. `apply_patch`'s patch.
 _RAW_ARGS_KEY = "input"
+#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
+#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
+COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
+# Restricted run (`available_tools`): approve reads only unless the step names approvals itself.
+RESTRICTED_DEFAULT_APPROVALS = "read"
+# Restricted run: no built-in MCP servers (e.g. the GitHub one) next to the hard tool limit.
+RESTRICTED_FLAGS = ("--disable-builtin-mcps",)
 
 
 def _jsonl_events(out: str):
@@ -116,13 +131,35 @@ class CopilotBackend(OneShotCliBackend):
 
     name = "copilot"
 
-    def __init__(self, endpoint: str = "", model: str = "", stale_after: int = 900, tools: str | None = None):
+    def __init__(
+        self,
+        endpoint: str = "",
+        model: str = "",
+        stale_after: int = 900,
+        tools: str | None = None,
+        available_tools: str | None = None,
+    ):
         # opencode uses `provider/model`; `copilot --model` wants only the model.
         super().__init__(endpoint, model.removeprefix("anthropic/").strip(), stale_after)
-        self.tools = (tools or os.environ.get("FABRIKANT_COPILOT_TOOLS", "")).strip()
+        # None = no hard limit (all tools exist); a value = only these tools exist (restricted run).
+        self.available_tools = None if available_tools is None else available_tools.strip()
+        if self.available_tools is not None:
+            # Restricted: never the env's builder approvals — only what the step names, else reads.
+            self.tools = (tools or "").strip() or RESTRICTED_DEFAULT_APPROVALS
+        else:
+            self.tools = (tools or os.environ.get("FABRIKANT_COPILOT_TOOLS", "")).strip()
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> CopilotBackend:
+        available = step.get("available_tools")
+        if available is not None:
+            return cls(
+                endpoint,
+                model,
+                stale_after=stale_after,
+                tools=csv_arg(step.get("tools")) or None,
+                available_tools=csv_arg(available),
+            )
         tools = (csv_arg(step.get("tools")) or os.environ.get("FABRIKANT_COPILOT_TOOLS", "")).strip()
         return cls(endpoint, model, stale_after=stale_after, tools=tools or None)
 
@@ -134,6 +171,16 @@ class CopilotBackend(OneShotCliBackend):
         cmd = ["copilot", "--output-format", "json", "--no-ask-user"]
         if self.model:
             cmd += ["--model", self.model]
+        if self.available_tools is not None:
+            # Restricted: a hard limit on the tools that exist, approvals only for those named — never
+            # `--allow-all-tools`. An empty list means "no tools at all": copilot reads an empty value as no
+            # filter, so it gets a name that matches no tool.
+            return [
+                *cmd,
+                f"--available-tools={self.available_tools or COPILOT_NO_TOOLS}",
+                f"--allow-tool={self.tools}",
+                *RESTRICTED_FLAGS,
+            ]
         if self.tools:
             cmd += [f"--allow-tool={self.tools}"]
         else:

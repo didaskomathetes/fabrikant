@@ -66,9 +66,12 @@ READ_TOOLS = {
     "list_approvals",
     "list_decision_requests",
     "get_decision_request",
+    "list_memories",
+    "get_memory",
 }
-# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078).
-DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request"}
+# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078); propose_memory is
+# such a request (ADR 0079).
+DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request", "propose_memory"}
 #: Removed with ADR 0078 "Stage 2: step_run": an agent never decides a run gate, not even when opted in.
 DECIDING_TOOLS = {"approve_run", "reject_run"}
 

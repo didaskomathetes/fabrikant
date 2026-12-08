@@ -53,7 +53,7 @@ from urllib.parse import urlsplit
 from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
-from .backends.copilot import CopilotBackend
+from .backends.copilot import COPILOT_NO_TOOLS, CopilotBackend
 from .backends.opencode_cli import (
     CONFIG_CONTENT_VAR,
     ISOLATION_ENV,
@@ -81,9 +81,6 @@ MCP_SERVER_NAME = "fabrikant"
 MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
 _MCP_URL_SCHEMES = ("http", "https")
 _MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_]+")
-#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
-#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
-COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
 _CLAUDE_MCP_FORMAT = (
     '{"mcpServers":{"' + MCP_SERVER_NAME + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}'

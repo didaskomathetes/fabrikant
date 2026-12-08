@@ -44,6 +44,8 @@ EXPECTED_ACCESS = {
         "GET /api/decision-requests",
         "GET /api/decision-requests/<id>",
         "GET /api/decision-requests/<id>/file",
+        "GET /api/memories",
+        "GET /api/memories/<id>",
         "GET /api/schedule",
         "GET /api/retry-chains",
         "GET /api/llm",

@@ -22,3 +22,12 @@ def _js_string_array(name: str) -> set[str]:
 )
 def test_failed_statuses_match_runmodel(js_name, server):
     assert _js_string_array(js_name) == {s.value for s in server}
+
+
+def test_memory_kinds_and_list_statuses_match_the_server():
+    """The memory view's filters (ADR 0079) offer exactly the server's kinds and list statuses."""
+    from fabrikant.memory.api import LIST_STATUSES
+    from fabrikant.memory.model import KINDS
+
+    assert _js_string_array("MEMORY_KINDS") == set(KINDS)
+    assert _js_string_array("MEMORY_STATUSES") == set(LIST_STATUSES)

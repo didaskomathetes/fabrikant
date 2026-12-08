@@ -8,6 +8,28 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
+  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
+  "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
+  `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
+  scope bindings and tags are data, validated against the default scope types (a project memory without bindings is
+  bound to `{type: project}`, a global one has none); tags are stored sorted, text is NFC-normalised, and one active
+  version per memory is enforced by a partial unique index. `run_memory_refs` exists for the injection of stage 3.
+  Runs are not given memories yet.
+  - A memory is written only through a `memory_change` decision request: `create`, `update` (a new version; made on
+    the `base_version`/`base_hash` the creator read, refused when stale, `stale` when the memory moved before the
+    response) and `expire`. Validated (kind, title ≤ 200, body ≤ 4 000 characters, scopes, tags, `valid_until`; a
+    global memory cannot bind `project`), secret-shaped values and invisible or control characters (bidi overrides,
+    zero-width and tag characters, `\r`) refused; an internal effect written in the response's transaction. The
+    inbox review shows the entry, the diff against the current version and similar active memories of the project (a
+    word match; full-text ranking follows in stage 2). Only a human operator decides; a rejection needs a note.
+  - Agents propose with the MCP tool `propose_memory` and read with `list_memories`/`get_memory`; the chat copilot has
+    the same tools (`propose_memory` for a logged-in `operator` and up, as `chat:<user>`).
+  - The **Memory** view in the web UI (list by project, status and kind; a memory's page with every version), `GET
+    /api/memories[/<id>]` for every signed-in user, and `fabrikant memory list|show`.
+  - Nothing deletes a memory yet: `expire` is the only way out of use, so the history stays complete. Deletion
+    follows separately.
+
 - Loop-level `max_parallel` (issue #387, ADR 0028 amendment 2026-12-08): at most n runs of a loop at once across all
   issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide docker compose stack. The project limit still
   applies. Trigger runs over the limit are dropped and fire again on the next poll; manual, chat and API runs and
@@ -270,6 +292,13 @@ All notable changes to fabrikant are documented here. The format follows
   defusing, and mentioned people after a non-ASCII letter, `_` or `.` and through `&commat;`-style entities (escalation
   notices, PR reviews, issue titles in comments); escalation notices also no longer cross-reference GitLab merge
   requests (`!12`) or epics (`&5`).
+- A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
+  transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
+  error text (it would quote prompts and replies).
+- Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
+  carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
+  fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
+  passwords on a page with a certificate error.
 - Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
   fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
   the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick
