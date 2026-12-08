@@ -1578,7 +1578,8 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         "/api/schedule",
         _H._get_schedule,
-        "Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; "
+        "Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process "
+        "(`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; "
         "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops "
         "with their own `max_parallel`: limit, running, waiting)",
     ),
