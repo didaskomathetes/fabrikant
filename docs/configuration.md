@@ -215,6 +215,8 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   With `skip_blocked: true` an `on_issue` poll on GitLab starts nothing: the `develop` template has the parameter
   `skip_blocked` (default `true`), set it to `false` there;
 - `update_branch` of `pr_merge`: on GitLab the step merges without it, and GitLab refuses a merge that conflicts;
+- merge queues (`queue` of `pr_merge`): GitLab merge trains are not supported; `queue: always` fails with a clear
+  message, `queue: auto` merges directly as before;
 - the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
   with the review marker for `escalation-check` to find it;

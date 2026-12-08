@@ -9,6 +9,8 @@ Amendment 2026-11-03: identities can be overridden per project
 (`github_env_file`); optional GitHub-signed commits (`commit_via: api`).
 Addendum 2026-11-04 (ADR 0013 stage 2): AC verification in `pr_review`
 (structured `acceptance` verdict, `unmet` → `changes_requested`); references fixed 2026-12-02.
+Amended 2026-12-08 (#399): with a GitHub merge queue on the base, `pr_merge` enqueues the PR instead of
+merging it; GitHub merges it after the queue's checks.
 
 ## Context
 
@@ -87,6 +89,10 @@ config:
   pushes, re-review; default `max_rounds: 2`). If it is still
   `changes_requested` afterwards → step fails.
 - `pr_merge`: squash merge via the developer token after approval.
+  *(Amended 2026-12-08, #399: when the base branch requires a merge queue, the developer token adds the PR to the
+  queue, bound to the approved head (`expectedHeadOid`), and GitHub creates the merge with the queue's method once
+  the queue's checks pass. Branch protection stays the merge gate; GitHub enforces it when the PR enters the queue.
+  The step passes with the verdict `queued` and does not wait; see [steps](../steps.md#pr_merge-and-merge-queues).)*
 - `human_gate`: criticality check on the PR diff. Heuristics (ADR paths,
   diff size, keywords) **and** LLM opinion. Critical → run pauses
   (`needs_approval`), a human approves via `fabrikant approve`. Not critical →

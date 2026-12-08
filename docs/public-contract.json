@@ -522,6 +522,7 @@
   "spec/$defs/step/protected": {"types": ["boolean"]},
   "spec/$defs/step/provider": {"types": ["string"]},
   "spec/$defs/step/push": {"types": ["boolean"]},
+  "spec/$defs/step/queue": {"types": ["string"], "values": ["\"always\"", "\"auto\"", "\"never\""]},
   "spec/$defs/step/remove_labels": {"types": ["array"]},
   "spec/$defs/step/remove_labels/[]": {"types": ["string"]},
   "spec/$defs/step/repo": {"types": ["string"]},

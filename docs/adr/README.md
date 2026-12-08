@@ -30,7 +30,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0006](0006-issue-refine-loop.md) | Issue refine loop (replaces triage) | Accepted; personal name replaced by GitHub handle 2026-11-26 |
 | [0008](0008-shell-untrusted-input-env.md) | Shell steps with untrusted input — `env:` instead of inline substitution | Accepted (amended 2026-11-03: trust default `extra_context`); references fixed 2026-12-02 |
 | [0009](0009-run-id-response.md) | `run_id` before worker start + `resumed` flag in the API | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
-| [0010](0010-dual-identity-pr-pipeline.md) | Dual-identity PR pipeline (builder ≠ reviewer, human only when critical) | Accepted; amendment 2026-10-27: concrete identities = config; amendment 2026-11-03: per-project identities, signed API commits; references fixed 2026-12-02 |
+| [0010](0010-dual-identity-pr-pipeline.md) | Dual-identity PR pipeline (builder ≠ reviewer, human only when critical) | Accepted; amendment 2026-10-27: concrete identities = config; amendment 2026-11-03: per-project identities, signed API commits; references fixed 2026-12-02; amended 2026-12-08: `pr_merge` enqueues into a merge queue (#399) |
 | [0011](0011-approval-request-protocol.md) | Approval request protocol (ADR PR stacked on the original PR) | Accepted; references fixed 2026-12-02 |
 | [0012](0012-agent-transient-backend-errors.md) | Agent step resilient to transient backend errors | Accepted |
 | [0013](0013-issue-closing-ac-verification.md) | Issue closing + verification of acceptance criteria | Accepted (stages 0–2; stage 3 optional); references fixed 2026-11-26; personal name replaced by GitHub handle 2026-11-26 |

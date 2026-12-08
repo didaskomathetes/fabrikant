@@ -20,7 +20,7 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `issue`  | `action` (`create`\|`edit`\|`label`\|`close`\|`list`\|`block`), `repo`, `number` (except `create`; default `{issue_number}`), `title`, `body`, `labels`, `remove_labels`, `state`, `comment`, `append`, `unless_contains`, `only_if`, `skip_if_empty` | Native GitHub issue operation (REST, no shell/`gh`, no LLM); see [`issue` step](#issue-step) |
 | `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict) → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
 | `pr_review` | `repo`, `pr`, `model` (required), `backend`, `max_rounds` (default 2), `max_findings` (default 5), `comment_only`, `fix_backend`/`fix_model`/`fix_variant` (default: last agent step), `fix_timeout` (default 1800 s), `fix_checks: [cmd]`, `fix_check_timeout` (default 900 s) | LLM review of the PR diff + GitHub review; on `changes_requested` the builder (backend/model/variant of the last `agent` step) fixes and pushes. `fix_checks` (e.g. lint + test) run after the fix **before** commit/push; a red check aborts the step (`outcome`), nothing is pushed. `comment_only: true` posts every verdict as a COMMENT review that names it: the loop never approves or requests changes. `fix_checks_sandboxed: true` runs the `fix_checks` (they execute code the fix agent changed) like a `sandboxed: true` shell step: in the agent container when `FABRIKANT_SANDBOX` is on, without any GitHub identity or token; with the sandbox off they run on the host. **Read-only review:** the PR text is untrusted, so the review rounds run read-only on every backend, whatever the backend default is (opencode/opencode_cli: `read` allowed, shell, edit, web, subagent and skill permissions denied; claude_code: built-ins limited to `Read`, `Grep`, `Glob`; copilot: `--available-tools` limited to `view`, `glob`, `grep`, no `--allow-all-tools`; codex: `--sandbox read-only`), see [backends](backends.md#read-only-review-rounds-pr_review). A backend without a read-only default makes the step refuse to start unless it sets `tools` or `permissions`. A reviewer that has to run commands opts in via `permissions` (opencode), `tools` (claude_code, copilot), `available_tools` (copilot) or `sandbox` (codex) — that re-opens the data path from the PR text to the network and the workdir. The fix rounds keep the builder defaults |
-| `pr_merge` | `repo`, `pr`, `method` (`squash`\|`merge`\|`rebase`), `update_branch` (default `false`) | Merge a PR. `update_branch: true`: if the PR is behind the base, first `update-branch` (merge the base into the PR) and wait for mergeability; conflict = step red (`outcome`). The update merge commit is **not** tested again (trade-off: otherwise the PR would be stranded behind a moving `main`). GitLab has no update-branch: there the step merges without it, and GitLab refuses a merge that conflicts |
+| `pr_merge` | `repo`, `pr`, `method` (`squash`\|`merge`\|`rebase`), `update_branch` (default `false`), `queue` (`auto`\|`always`\|`never`, default `auto`) | Merge a PR. `update_branch: true`: if the PR is behind the base, first `update-branch` (merge the base into the PR) and wait for mergeability; conflict = step red (`outcome`). The update merge commit is **not** tested again (trade-off: otherwise the PR would be stranded behind a moving `main`). GitLab has no update-branch: there the step merges without it, and GitLab refuses a merge that conflicts. A base branch with a GitHub **merge queue** gets the PR enqueued instead of merged (verdict `queued`); see [`pr_merge` and merge queues](#pr_merge-and-merge-queues) |
 | `human_gate` | `repo`, `pr` (default `{pr_number}`), `adr_paths`, `max_files` (default 40), `max_lines` (default 1500), `keywords`, `llm` (default `true`), `provider`, `model`, `max_tokens`, `timeout` | Criticality check on the PR diff (ADR 0010): heuristics (ADR paths, diff size, keywords) plus an LLM opinion, fail-closed. Critical → the run pauses (`needs_approval`), otherwise the loop continues autonomously. The pass is persisted, so a resume doesn't repeat the check |
 | `escalation` | `repo`, `item` (default `{pr_number}`, else `{issue_number}`), `label` (default `needs human`), `grant_rounds` | Escalation to a human (ADR 0059, ADR 0078 stage 2): if the item carries the label, the run turns the last `fabrikant-escalate` comment into a `human_input` decision request (kind `blocked`\|`stalled`\|`exhausted`\|`scope`) and waits on it. An answer removes the label and reaches later runs on the item as trusted input; give up (reject) keeps the label. The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`) ([escalations](runs.md#escalations-human_input-requests)) |
 
@@ -47,13 +47,62 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `verify` | `checks` | — |
 | `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
 | `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `allowed_mentions`, `fix_checks_sandboxed`, `comment_only`, `fix_commit`, `pr` |
-| `pr_merge` | — | `repo`, `method`, `pr`, `update_branch` |
+| `pr_merge` | — | `repo`, `method`, `pr`, `update_branch`, `queue` |
 | `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
 
 <!-- [[[end]]] -->
+
+## `pr_merge` and merge queues
+
+When the base branch's ruleset requires a GitHub merge queue (rule `merge_queue`), GitHub refuses a direct merge
+(HTTP 405 "Changes must be made through the merge queue"). `pr_merge` then adds the PR to the queue instead
+(GraphQL `enqueuePullRequest`, with `expectedHeadOid` = the head the step read, so a head that moved after the
+approval is never queued). GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
+and it merges the PR once the queue's checks pass on the PR merged with the latest base.
+
+| `queue` | Without a queue | With a queue |
+|---|---|---|
+| `auto` (default) | direct merge, exactly as before: no extra request | the first direct merge is refused (405); the step confirms the queue (rules API), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch enqueue at once |
+| `always` | `environment` failure, nothing merged | the queue is detected first (rules API, same cache), then the PR is enqueued; the merge API is never called |
+| `never` | direct merge | `environment` failure that says the base requires a merge queue (no bare 405) |
+
+**The step does not wait for the queue.** It passes as soon as the PR is in the queue, with the verdict `queued`
+("queued in the merge queue (position N)") in the run log, the run record (`steps[].verdict`, the UI badge) and the
+API. A queue can take up to its check timeout (60 minutes is common) per entry; holding a worker for that long would
+block other runs, so the outcome is read by the next run on the PR instead:
+
+| Next run finds | Step result |
+|---|---|
+| PR still in the queue | pass, `queued` ("already in the merge queue (position N) [STATE]"); nothing is enqueued twice |
+| PR merged | pass, `merged` ("merged by the merge queue") |
+| queue removed the PR, no push since | fail (`outcome`), verdict `removed`, with GitHub's reason (`RemovedFromMergeQueueEvent.reason`, e.g. failed checks in the merge group, a conflict, a timeout) |
+| queue removed the PR, a push or update-branch since | enqueued again (new head) |
+
+A removed head is not queued again by fabrikant: an `outcome` failure is not retried by `retry.on: [transient]`, so
+there is no tight re-enqueue loop. The PR's next change (a fix push, `update-branch`, conflict resolution) gives a new
+head that the next run queues; a person can also re-add the PR on GitHub. An enqueue that GitHub refuses (moved head,
+missing approval, not mergeable) is an `outcome` failure with GitHub's message.
+
+With a queue the queue's merge method applies: a `method` that differs from it is a warning (`⚠` in the run log, a
+note in the summary). `update_branch: true` is skipped with a note: the queue already tests the PR merged with the
+latest base.
+
+**Update-branch loops.** A merge queue gives what "require branches to be up to date before merging" gives, without
+updating each PR branch. A loop that keeps PRs current (e.g. `pr-status.py sync-base` on a cron) should therefore:
+
+- never update a PR that is in the queue: `update-branch` gives it a new head, and GitHub drops it from the queue.
+  `sync-base --merge-queue keep` does that (action `queued`);
+- usually not update behind PRs at all: `sync-base --merge-queue skip` also leaves behind PRs to the queue (action
+  `queue_managed`). Conflicts are labelled in both modes, since the queue cannot merge a conflicting PR. Keep updating
+  (`keep`) only while the branch protection still requires up-to-date branches outside the queue.
+
+Without `--merge-queue`, `sync-base` behaves as before and asks GitHub nothing more.
+
+**GitLab:** merge trains are not supported yet. `queue: auto` merges directly as before; `queue: always` fails with
+"merge trains are not supported", never a silent direct merge.
 
 ## `issue` step
 

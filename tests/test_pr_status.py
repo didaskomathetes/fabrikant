@@ -925,6 +925,63 @@ def test_sync_base_other_http_errors_propagate(mod, fake_gh):
         mod.sync_base(REPO, 7)
 
 
+def _queue_response(*, queue: bool, entry: dict | None = None) -> dict:
+    pr = {"mergeQueue": {"id": "MQ_1"} if queue else None, "mergeQueueEntry": entry}
+    return {"data": {"repository": {"pullRequest": pr}}}
+
+
+@pytest.mark.parametrize("mode", ["keep", "skip"])
+def test_sync_base_never_updates_a_queued_pr(mod, fake_gh, mode):
+    """Issue #399: update-branch gives a queued PR a new head, which drops it from the merge queue."""
+    responses, calls = fake_gh
+    responses["graphql"] = _queue_response(queue=True, entry={"state": "QUEUED", "position": 2})
+    responses["-X DELETE"] = ""
+    responses["compare/main..."] = {"behind_by": 3}
+    responses["repos/o/r/pulls/7"] = _rest_pr(state="behind", labels=(mod.CONFLICT_LABEL,))
+    out = mod.sync_base(REPO, 7, merge_queue=mode)
+    assert out["action"] == "queued" and "2" in out["reason"]
+    assert not _calls_with(calls, "update-branch")
+    assert _calls_with(calls, f"labels/{mod.CONFLICT_LABEL}")  # not in conflict: a stale label goes
+
+
+def test_sync_base_skip_leaves_behind_prs_to_the_queue(mod, fake_gh):
+    responses, calls = fake_gh
+    responses["graphql"] = _queue_response(queue=True)
+    responses["compare/main..."] = {"behind_by": 3}
+    responses["repos/o/r/pulls/7"] = _rest_pr(state="behind")
+    assert mod.sync_base(REPO, 7, merge_queue="skip")["action"] == "queue_managed"
+    assert not _calls_with(calls, "update-branch")
+
+
+@pytest.mark.parametrize(("mode", "queue"), [("keep", True), ("skip", False)])
+def test_sync_base_queue_modes_still_update(mod, fake_gh, mode, queue):
+    """keep updates a behind PR outside the queue; without a queue on the base both modes update as before."""
+    responses, calls = fake_gh
+    responses["graphql"] = _queue_response(queue=queue)
+    responses["update-branch"] = ""
+    responses["compare/main..."] = {"behind_by": 1}
+    responses["repos/o/r/pulls/7"] = _rest_pr(state="behind")
+    assert mod.sync_base(REPO, 7, merge_queue=mode)["action"] == "updated"
+    assert _calls_with(calls, "update-branch")
+
+
+def test_sync_base_queue_mode_asks_only_when_an_update_is_due(mod, fake_gh):
+    responses, calls = fake_gh
+    responses["compare/main..."] = {"behind_by": 0}
+    responses["repos/o/r/pulls/7"] = _rest_pr()
+    assert mod.sync_base(REPO, 7, merge_queue="skip")["action"] == "up_to_date"
+    assert not _calls_with(calls, "graphql")
+
+
+def test_cli_sync_base_merge_queue_flag(mod, fake_gh, capsys):
+    responses, _ = fake_gh
+    responses["graphql"] = _queue_response(queue=True)
+    responses["compare/main..."] = {"behind_by": 2}
+    responses["repos/o/r/pulls/7"] = _rest_pr(state="behind")
+    assert mod.main(["sync-base", "7", "--repo", REPO, "--merge-queue", "skip"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "queue_managed"
+
+
 def test_cli_sync_base(mod, fake_gh, capsys):
     responses, _ = fake_gh
     responses["compare/main..."] = {"behind_by": 0}

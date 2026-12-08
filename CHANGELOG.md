@@ -8,6 +8,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
+  the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read) instead of merging, and
+  passes with the verdict `queued`; GitHub creates the signed merge after the queue's checks. A later run on the PR
+  reports `merged`, leaves a queued PR alone, or fails (`outcome`, verdict `removed`) with GitHub's reason when the
+  queue removed the PR; the same head is not queued again. New step option `queue: auto | always | never` (default
+  `auto`: merge directly as before, enqueue after GitHub's merge-queue refusal and remember the queue per repo and
+  branch for 10 minutes; `always`: detect first, fail without a queue; `never`: a clear error instead of HTTP 405).
+  With a queue a different `method` is a warning and `update_branch` is skipped. The hosting port gains
+  `merge_queue`, `merge_queue_status` and `enqueue_pr` (GitLab: not supported, merge trains are a documented gap).
+  `pr-status.py sync-base --merge-queue keep|skip` stops update-branch loops from pushing queued PRs out of the queue
+  (`keep`) or from updating behind PRs the queue tests anyway (`skip`). Without a queue nothing changes.
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
   "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,

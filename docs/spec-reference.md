@@ -147,6 +147,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
+| `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |

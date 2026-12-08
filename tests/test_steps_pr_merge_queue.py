@@ -1,0 +1,466 @@
+"""Step pr_merge with a merge queue (issue #399): detection, enqueue, idempotency, removal, no-queue regression."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from helpers import http_error
+
+from fabrikant import gitops
+from fabrikant.hosting import (
+    BaseProvider,
+    EnqueueRejected,
+    GitHubProvider,
+    GitLabProvider,
+    HostingNotSupported,
+    MergeQueue,
+    MergeQueueEntry,
+    MergeQueueStatus,
+    PullRequest,
+    RepoRef,
+)
+from fabrikant.steps import pr_merge
+
+REPO = "o/r"
+HEAD = "a" * 40
+MOVED = "b" * 40
+QUEUE_REFUSAL = b'{"message": "Repository rule violations found\\n\\nChanges must be made through the merge queue"}'
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache():
+    pr_merge.clear_queue_cache()
+    yield
+    pr_merge.clear_queue_cache()
+
+
+class QueueHost(BaseProvider):
+    """A code host in memory with GitHub's merge-queue semantics.
+
+    A base branch in ``queues`` refuses direct merges (HTTP 405, like a ruleset ``merge_queue`` rule); enqueueing
+    checks the expected head and is the only way in. ``calls`` records every port call in order."""
+
+    name = "queuehost"
+
+    def __init__(self, queues: dict[str, MergeQueue] | None = None):
+        self.queues = dict(queues or {})
+        self.head = HEAD
+        self.base = "main"
+        self.entry: MergeQueueEntry | None = None
+        self.merged = False
+        self.removed_reason = ""
+        self.calls: list[str] = []
+        self.move_head_on_get = False  # a push lands between reading the PR and enqueueing
+
+    def parse_repo(self, ref):
+        owner, _, name = ref.partition("/")
+        return RepoRef("host.example", owner, name)
+
+    def create_issue(self, ref, title, body="", labels=None):  # pragma: no cover - not used
+        raise NotImplementedError
+
+    def get_issue(self, ref, number):  # pragma: no cover - not used
+        raise NotImplementedError
+
+    def edit_issue(self, ref, number, **_kw):  # pragma: no cover - not used
+        raise NotImplementedError
+
+    def create_pr(self, ref, *, title, head, base, body=""):  # pragma: no cover - not used
+        raise NotImplementedError
+
+    def commit_files(self, *a, **kw):  # pragma: no cover - not used
+        raise NotImplementedError
+
+    def get_pr(self, ref, number):
+        self.calls.append("get_pr")
+        pr = PullRequest(
+            number, "t", "", "open", [], f"https://host.example/o/r/pull/{number}", "f", self.head, self.base
+        )
+        if self.move_head_on_get:
+            self.head = MOVED
+        return pr
+
+    def merge_pr(self, ref, number, *, method="squash", sha=None):
+        self.calls.append("merge_pr")
+        if self.base in self.queues:
+            raise http_error(405, "https://host.example/merge", "Method Not Allowed", body=QUEUE_REFUSAL)
+        self.merged = True
+        return PullRequest(number, "t", "", "closed", [], "https://host.example/m", "f", self.head, self.base)
+
+    def update_branch(self, ref, number, *, expected_head_sha=None):
+        self.calls.append("update_branch")
+
+    def merge_queue(self, ref, branch):
+        self.calls.append("merge_queue")
+        return self.queues.get(branch)
+
+    def merge_queue_status(self, ref, number):
+        self.calls.append("merge_queue_status")
+        return MergeQueueStatus(entry=self.entry, merged=self.merged, removed_reason=self.removed_reason)
+
+    def enqueue_pr(self, ref, number, *, expected_head_sha):
+        self.calls.append(f"enqueue_pr:{expected_head_sha}")
+        if expected_head_sha != self.head:
+            raise EnqueueRejected("Head sha didn't match expected head sha")
+        if self.entry is None:
+            self.entry = MergeQueueEntry("QUEUED", position=2)
+        return self.entry
+
+
+SQUASH_QUEUE = {"main": MergeQueue(merge_method="squash", check_timeout_minutes=60)}
+
+
+def _run(host: QueueHost, monkeypatch, step: dict | None = None, emitted: list[str] | None = None) -> dict:
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
+    sink = emitted.append if emitted is not None else None
+    return pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": REPO, **(step or {})}, sink)
+
+
+# ---------------------------------------------------------------- no queue: the old direct merge
+
+
+def test_no_queue_auto_merges_directly_without_extra_requests(monkeypatch):
+    host = QueueHost()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and "verdict" not in res
+    assert host.calls == ["merge_pr"]  # no detection, no read: byte-for-byte the old request sequence
+
+
+def test_no_queue_never_merges_directly(monkeypatch):
+    host = QueueHost()
+    assert _run(host, monkeypatch, {"queue": "never"})["ok"] is True
+    assert host.calls == ["merge_pr"]
+
+
+def test_queue_on_another_branch_keeps_direct_merge(monkeypatch):
+    """A queue known for `release` of the same repo does not turn a merge into `main` into an enqueue."""
+    host = QueueHost({"release": MergeQueue("squash")})
+    host.base = "release"
+    assert _run(host, monkeypatch, {"queue": "always"})["verdict"] == "queued"
+    host.base, host.entry = "main", None
+    host.calls.clear()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and "verdict" not in res
+    assert host.calls == ["get_pr", "merge_pr"]
+
+
+# ---------------------------------------------------------------- enqueue
+
+
+def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert "#7" in res["summary"] and "2" in res["summary"]
+    assert host.calls == ["merge_pr", "get_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+
+
+def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    _run(host, monkeypatch)
+    host.calls.clear()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.calls == ["get_pr", "merge_queue_status"]  # cached queue, already queued: no merge, no enqueue
+    assert "QUEUED" in res["summary"]
+
+
+def test_always_detects_first_and_never_calls_the_merge_api(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert "merge_pr" not in host.calls
+    assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_detection_is_cached_per_repo_and_branch(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    _run(host, monkeypatch, {"queue": "always"})
+    _run(host, monkeypatch, {"queue": "always"})
+    assert host.calls.count("merge_queue") == 1
+    monkeypatch.setattr(pr_merge, "_QUEUE_CACHE_TTL_S", -1)  # expired: asked again
+    pr_merge.clear_queue_cache()
+    _run(host, monkeypatch, {"queue": "always"})
+    _run(host, monkeypatch, {"queue": "always"})
+    assert host.calls.count("merge_queue") == 3
+
+
+def test_moved_head_is_refused(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    host.move_head_on_get = True
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "Head sha" in res["summary"]
+    assert host.entry is None  # nothing queued
+
+
+def test_already_merged_by_the_queue_is_confirmed(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    host.merged = True
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is True and res["verdict"] == "merged"
+    assert not any(c.startswith("enqueue_pr") for c in host.calls)
+
+
+def test_removed_from_queue_fails_with_reason_and_is_not_requeued(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    host.removed_reason = "failed status checks"
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is False and res["failure_kind"] == "outcome" and res["verdict"] == "removed"
+    assert "failed status checks" in res["summary"] and "#7" in res["summary"]
+    assert not any(c.startswith("enqueue_pr") for c in host.calls)
+
+
+def test_method_conflict_and_update_branch_are_warnings(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    emitted: list[str] = []
+    res = _run(host, monkeypatch, {"queue": "always", "method": "merge", "update_branch": True}, emitted)
+    assert res["ok"] is True
+    assert "update_branch" not in host.calls
+    assert len(emitted) == 2 and all(line.lstrip().startswith("⚠") for line in emitted)
+    assert "'merge'" in res["summary"] and "'squash'" in res["summary"]
+
+
+def test_matching_method_is_no_warning(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    emitted: list[str] = []
+    _run(host, monkeypatch, {"queue": "always", "method": "squash"}, emitted)
+    assert emitted == []
+
+
+# ---------------------------------------------------------------- modes and errors
+
+
+def test_never_with_queue_is_a_clear_environment_error(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch, {"queue": "never"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert "queue: never" in res["summary"] and "405" not in res["summary"]
+    assert host.entry is None
+
+
+def test_always_without_queue_merges_nothing(monkeypatch):
+    host = QueueHost()
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert "main" in res["summary"]
+    assert "merge_pr" not in host.calls and not host.merged
+
+
+def test_invalid_queue_mode(monkeypatch):
+    res = _run(QueueHost(), monkeypatch, {"queue": "sometimes"})
+    assert res["ok"] is False and res["failure_kind"] == "environment" and "sometimes" in res["summary"]
+
+
+def test_enqueue_host_error_is_classified(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+
+    def boom(ref, number, *, expected_head_sha):
+        raise http_error(502, "https://host.example/graphql", "Bad Gateway")
+
+    host.enqueue_pr = boom  # type: ignore[method-assign]
+    res = _run(host, monkeypatch, {"queue": "always"})
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+
+
+def test_other_405_stays_the_old_refusal(monkeypatch):
+    host = QueueHost()
+
+    def refuse(ref, number, *, method="squash", sha=None):
+        host.calls.append("merge_pr")
+        raise http_error(405, "u", "Method Not Allowed", body=b'{"message": "Pull Request is not mergeable"}')
+
+    host.merge_pr = refuse  # type: ignore[method-assign]
+    res = _run(host, monkeypatch)
+    assert res["ok"] is False and res["failure_kind"] == "outcome" and "HTTP 405" in res["summary"]
+    assert host.calls == ["merge_pr"]
+
+
+# ---------------------------------------------------------------- GitLab: no merge trains
+
+
+def test_gitlab_reports_merge_queue_unsupported():
+    gl = GitLabProvider(host="gitlab.example")
+    for call in (
+        lambda: gl.merge_queue(REPO, "main"),
+        lambda: gl.merge_queue_status(REPO, 1),
+        lambda: gl.enqueue_pr(REPO, 1, expected_head_sha=HEAD),
+    ):
+        with pytest.raises(HostingNotSupported, match="merge trains"):
+            call()
+
+
+def test_always_on_gitlab_fails_clearly_without_merging(monkeypatch):
+    gl = GitLabProvider(host="gitlab.example")
+    merged: list[int] = []
+    monkeypatch.setattr(
+        gl, "get_pr", lambda ref, n: PullRequest(n, "t", "", "opened", [], "u", "f", HEAD, "main"), raising=False
+    )
+    monkeypatch.setattr(gl, "merge_pr", lambda *a, **kw: merged.append(1), raising=False)
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: gl)
+    res = pr_merge._step_pr_merge({"pr_number": "4"}, {"repo": REPO, "queue": "always"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert "merge trains" in res["summary"]
+    assert merged == []
+
+
+# ---------------------------------------------------------------- GitHub adapter (stubbed REST + GraphQL)
+
+# Recorded shape of `GET /repos/{o}/{r}/rules/branches/main` on a repo with a merge-queue ruleset.
+RULES = [
+    {"type": "deletion", "parameters": None},
+    {"type": "required_signatures", "parameters": None},
+    {
+        "type": "merge_queue",
+        "parameters": {
+            "check_response_timeout_minutes": 60,
+            "grouping_strategy": "ALLGREEN",
+            "max_entries_to_build": 3,
+            "max_entries_to_merge": 1,
+            "merge_method": "SQUASH",
+            "min_entries_to_merge": 1,
+            "min_entries_to_merge_wait_minutes": 0,
+        },
+    },
+]
+
+
+def _status(entry=None, merged=False, last=None) -> dict:
+    nodes = [last] if last else []
+    pr = {"merged": merged, "mergeQueueEntry": entry, "timelineItems": {"nodes": nodes}}
+    return {"data": {"repository": {"pullRequest": pr}}}
+
+
+class FakeGitHub:
+    """`gitops._gh_api` stub: REST by path, GraphQL by the operation in the query."""
+
+    def __init__(self, *, rules=None, status=None, enqueue=None, merge_exc=None):
+        self.rules = RULES if rules is None else rules
+        self.status = status or _status()
+        self.enqueue = enqueue or {
+            "data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}
+        }
+        self.merge_exc = merge_exc
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def __call__(self, method, url, token, payload=None, accept=None):
+        path = url.removeprefix("https://api.github.com")
+        self.calls.append((method, path, payload))
+        if path == "/graphql":
+            query = (payload or {}).get("query", "")
+            if "enqueuePullRequest" in query:
+                return self.enqueue
+            if "mergeQueueEntry" in query:
+                return self.status
+            return {"data": {"repository": {"pullRequest": {"id": "PR_node"}}}}
+        if "/rules/branches/" in path:
+            return self.rules
+        if path.endswith("/merge"):
+            if self.merge_exc:
+                raise self.merge_exc
+            return {"merged": True}
+        return {
+            "number": 7,
+            "state": "open",
+            "html_url": "https://github.com/o/r/pull/7",
+            "head": {"sha": HEAD},
+            "base": {"ref": "main"},
+        }
+
+    def graphql(self) -> list[dict]:
+        return [p for m, path, p in self.calls if path == "/graphql" and p is not None]
+
+
+@pytest.fixture
+def github(monkeypatch):
+    def make(**kw) -> FakeGitHub:
+        fake = FakeGitHub(**kw)
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", fake)
+        return fake
+
+    return make
+
+
+def test_github_merge_queue_from_rules(github):
+    fake = github()
+    assert GitHubProvider().merge_queue(REPO, "release/1") == MergeQueue(
+        merge_method="squash", check_timeout_minutes=60
+    )
+    assert fake.calls[-1][1] == "/repos/o/r/rules/branches/release%2F1"
+
+
+def test_github_no_merge_queue_rule(github):
+    github(rules=RULES[:2])
+    assert GitHubProvider().merge_queue(REPO, "main") is None
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (
+            _status(entry={"state": "AWAITING_CHECKS", "position": 3}),
+            MergeQueueStatus(entry=MergeQueueEntry("AWAITING_CHECKS", 3)),
+        ),
+        (
+            _status(merged=True, last={"__typename": "RemovedFromMergeQueueEvent", "reason": "merged"}),
+            MergeQueueStatus(merged=True),
+        ),
+        (
+            _status(
+                last={"__typename": "RemovedFromMergeQueueEvent", "reason": "failed status checks", "createdAt": "T"}
+            ),
+            MergeQueueStatus(removed_reason="failed status checks", removed_at="T"),
+        ),
+        (
+            _status(last={"__typename": "RemovedFromMergeQueueEvent", "reason": None}),
+            MergeQueueStatus(removed_reason="no reason given"),
+        ),
+        (_status(last={"__typename": "PullRequestCommit"}), MergeQueueStatus()),  # a push after the removal
+        (_status(last={"__typename": "AddedToMergeQueueEvent"}), MergeQueueStatus()),
+    ],
+)
+def test_github_merge_queue_status(github, status, expected):
+    fake = github(status=status)
+    assert GitHubProvider().merge_queue_status(REPO, 7) == expected
+    (query,) = fake.graphql()
+    assert query["variables"] == {"owner": "o", "name": "r", "number": 7}
+    assert "REMOVED_FROM_MERGE_QUEUE_EVENT" in query["query"] and "PULL_REQUEST_COMMIT" in query["query"]
+
+
+def test_github_enqueue_sends_expected_head_oid(github):
+    fake = github()
+    assert GitHubProvider().enqueue_pr(REPO, 7, expected_head_sha=HEAD) == MergeQueueEntry("QUEUED", 1)
+    lookup, mutation = fake.graphql()
+    assert lookup["variables"]["number"] == 7
+    assert mutation["query"].lstrip().startswith("mutation")
+    assert "expectedHeadOid: $head" in mutation["query"] and "jump" not in mutation["query"]
+    assert mutation["variables"] == {"id": "PR_node", "head": HEAD}
+
+
+def test_github_enqueue_graphql_error_is_rejected(github):
+    github(
+        enqueue={
+            "data": {"enqueuePullRequest": None},
+            "errors": [{"message": "Head sha didn't match expected head sha"}],
+        }
+    )
+    with pytest.raises(EnqueueRejected, match="Head sha"):
+        GitHubProvider().enqueue_pr(REPO, 7, expected_head_sha=HEAD)
+
+
+def test_github_step_end_to_end_auto(github):
+    """auto on GitHub: the 405 ruleset refusal → rules API → status → enqueue; the second run only checks."""
+    fake = github(merge_exc=http_error(405, "https://api.github.com/x", "Method Not Allowed", body=QUEUE_REFUSAL))
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": REPO, "method": "squash"})
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert [json.dumps(p["variables"], sort_keys=True) for p in fake.graphql()][-1] == json.dumps(
+        {"head": HEAD, "id": "PR_node"}, sort_keys=True
+    )
+    fake.calls.clear()
+    fake.status = _status(entry={"state": "QUEUED", "position": 1})
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": REPO})
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert not any(path.endswith("/merge") for _, path, _ in fake.calls)
+    assert not any("enqueuePullRequest" in p.get("query", "") for p in fake.graphql())

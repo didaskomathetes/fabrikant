@@ -19,18 +19,35 @@ it, there is no automatic routing. Trade-off: the resulting update-merge commit
 is **not** linted/tested again; the base's branch protection remains the gate.
 On a host without update-branch (GitLab, ADR 0062) the step merges without it: the host merges the target in
 itself, and a conflict makes it refuse the merge (`outcome`).
+
+`queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
+queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
+the verdict `queued`: GitHub merges it once the queue's checks pass. The step never waits for the queue (up to its
+check timeout, an hour on a busy repo) — a later run on the PR confirms (`merged`) or reports the removal
+(`removed`, with GitHub's reason, as an `outcome` failure). A head the queue removed is not queued again: the next
+push or update-branch gives a new head, which is. With a queue, `update_branch` is skipped (the queue tests the PR
+merged with the latest base) and the queue's merge method applies (a different `method` is a warning).
+
+- `auto`: merge directly exactly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms
+  the queue through the rules API, remembers it per repo and branch for `_QUEUE_CACHE_TTL_S`, and enqueues — later
+  merges into that branch enqueue at once. A no-queue repo sees no extra request.
+- `always`: detect the queue first (rules API, cached) and enqueue; no queue, or a host without merge queues
+  (GitLab: merge trains are not supported), is an `environment` failure, never a direct merge.
+- `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
 """
 
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 import urllib.error
+from collections.abc import Callable
 
 from ..context import _substitute
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import HostingNotSupported, Provider, get_provider
-from ..hosting.base import HostingRefused
+from ..hosting.base import EnqueueRejected, HostingError, HostingRefused, MergeQueue, PullRequest
 from ..i18n import t
 from ..runmodel import FailureKind
 
@@ -39,6 +56,20 @@ _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conf
 _UPDATE_CONFLICT_STATUS = 422  # update-branch: merge conflict or stale expected_head_sha
 _UPDATE_WAIT_TIMEOUT_S = 120  # GitHub recomputes head/mergeability asynchronously after update-branch
 _UPDATE_POLL_INTERVAL_S = 3
+
+QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
+_QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
+_QUEUE_CACHE_TTL_S = 600  # a ruleset change takes effect within this time
+_QUEUE_REFUSAL_STATUS = 405  # GitHub: "Changes must be made through the merge queue" (a ruleset violation)
+_QUEUE_REFUSAL_TEXT = "merge queue"
+# Step verdicts on the merge-queue path (run record, UI badge, run search); the direct merge reports none.
+VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
+
+Emit = Callable[[str], None]
+
+# Merge queue per (provider, repo, branch): (expiry on the monotonic clock, queue or None = merges go directly).
+_queue_cache: dict[tuple[str, str, str], tuple[float, MergeQueue | None]] = {}
+_queue_cache_lock = threading.Lock()
 
 
 class _UpdateBranchError(Exception):
@@ -103,7 +134,7 @@ def _update_branch_if_behind(provider: Provider, repo: str, pr_number: int) -> s
     return _wait_for_updated_head(provider, repo, pr_number, head)
 
 
-def _step_pr_merge(ctx: dict, step: dict) -> dict:
+def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     repo = str(step.get("repo") or "").strip()
     if not repo:
         raise ConfigError(t("steps.pr_merge.pr_merge_repo_owner_name"))
@@ -113,12 +144,32 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
             t("steps.pr_merge.pr_merge_method_invalid_allowed", method=method, v2=", ".join(_MERGE_METHODS)),
             FailureKind.ENVIRONMENT,
         )
+    queue_mode = str(step.get("queue") or QUEUE_AUTO).strip().lower()
+    if queue_mode not in _QUEUE_MODES:
+        return failed(
+            t("steps.pr_merge.queue_invalid", mode=queue_mode, allowed=", ".join(_QUEUE_MODES)),
+            FailureKind.ENVIRONMENT,
+        )
     provider = get_provider(repo)
     raw = _substitute(str(step.get("pr") or ""), ctx).strip() or str(ctx.get("pr_number") or "").strip()
     if not raw.isdigit():
         # Mostly comes from the context (e.g. no PR created beforehand) — no environment error.
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
+    merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None))
+    if queue_mode == QUEUE_ALWAYS:
+        return merge.required()
+    if queue_mode == QUEUE_AUTO and _repo_has_known_queue(provider, repo):
+        queued = merge.if_known()
+        if queued is not None:
+            return queued
+    return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge)
+
+
+def _merge_directly(
+    provider: Provider, repo: str, pr_number: int, step: dict, method: str, queue_mode: str, merge: _QueueMerge
+) -> dict:
+    """The direct merge (the behaviour without a merge queue); a merge-queue refusal hands over to the queue."""
     sha: str | None = None
     note = ""
     if step.get("update_branch"):
@@ -146,6 +197,10 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
         detail = ""
         with contextlib.suppress(Exception):  # body read is best-effort
             detail = e.read().decode()[:300]
+        if _is_queue_refusal(e.code, detail):
+            if queue_mode == QUEUE_NEVER:
+                return failed(t("steps.pr_merge.queue_never_refused", pr_number=pr_number), FailureKind.ENVIRONMENT)
+            return merge.after_refusal()
         return failed(
             t("steps.pr_merge.pr_merge_merge_rejected_http", v1=e.code, detail=detail),
             _merge_refusal(e),
@@ -157,6 +212,175 @@ def _step_pr_merge(ctx: dict, step: dict) -> dict:
         )
 
     return {"ok": True, "summary": f"PR #{pr_number} gemerged ({method}) {res.url}{note}"}
+
+
+# ---------------------------------------------------------------- merge queue (issue #399)
+
+
+def _is_queue_refusal(status: int, detail: str) -> bool:
+    """GitHub's answer to a direct merge into a branch whose ruleset requires a merge queue."""
+    return status == _QUEUE_REFUSAL_STATUS and _QUEUE_REFUSAL_TEXT in detail.lower()
+
+
+def _provider_key(provider: Provider) -> str:
+    # duck-typed plugin hosts may lack `name` (hosting.compat wraps them only where get_provider builds them)
+    return str(getattr(provider, "name", "") or type(provider).__name__)
+
+
+def _cache_key(provider: Provider, repo: str, branch: str) -> tuple[str, str, str]:
+    return (_provider_key(provider), repo.lower(), branch)
+
+
+def _cached_queue(provider: Provider, repo: str, branch: str) -> tuple[bool, MergeQueue | None]:
+    """(known, queue) from the cache; an expired entry is unknown."""
+    with _queue_cache_lock:
+        hit = _queue_cache.get(_cache_key(provider, repo, branch))
+    if hit is None or hit[0] <= time.monotonic():
+        return False, None
+    return True, hit[1]
+
+
+def _remember_queue(provider: Provider, repo: str, branch: str, queue: MergeQueue | None) -> None:
+    with _queue_cache_lock:
+        _queue_cache[_cache_key(provider, repo, branch)] = (time.monotonic() + _QUEUE_CACHE_TTL_S, queue)
+
+
+def _repo_has_known_queue(provider: Provider, repo: str) -> bool:
+    """Whether a branch of ``repo`` is known (cached, unexpired) to require a merge queue — without a request."""
+    now = time.monotonic()
+    name, slug = _provider_key(provider), repo.lower()
+    with _queue_cache_lock:
+        return any(k[0] == name and k[1] == slug and v[0] > now and v[1] is not None for k, v in _queue_cache.items())
+
+
+def clear_queue_cache() -> None:
+    """Forget every detected merge queue (tests; a changed ruleset otherwise applies after the TTL)."""
+    with _queue_cache_lock:
+        _queue_cache.clear()
+
+
+def detect_merge_queue(provider: Provider, repo: str, branch: str) -> MergeQueue | None:
+    """The merge queue ``branch`` requires (``None``: none), cached per repo and branch for a short time.
+
+    Raises what the host raises (:class:`HostingNotSupported` on a host without merge queues)."""
+    known, queue = _cached_queue(provider, repo, branch)
+    if not known:
+        queue = provider.merge_queue(repo, branch)
+        _remember_queue(provider, repo, branch, queue)
+    return queue
+
+
+def _host_failure(e: Exception, pr_number: int) -> dict:
+    """A host error on the merge-queue path → step failure (ADR 0035 class from the error type)."""
+    if isinstance(e, HostingRefused):
+        return failed(
+            t("steps.pr_merge.queue_host_error", pr_number=pr_number, detail=f"HTTP {e.status}"), e.failure_kind
+        )
+    if isinstance(e, urllib.error.HTTPError):
+        return failed(
+            t("steps.pr_merge.queue_host_error", pr_number=pr_number, detail=f"HTTP {e.code}"),
+            classify_http(e.code, e.headers),
+        )
+    if isinstance(e, HostingNotSupported):
+        return failed(t("steps.pr_merge.queue_unsupported", detail=str(e)), FailureKind.ENVIRONMENT)
+    return failed(t("steps.pr_merge.queue_host_error", pr_number=pr_number, detail=str(e)), FailureKind.UNKNOWN)
+
+
+_HOST_ERRORS = (HostingError, urllib.error.HTTPError)
+
+
+class _QueueMerge:
+    """The merge-queue path of one ``pr_merge`` step: detect the queue, then enqueue or report the queue's state."""
+
+    def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit):
+        self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
+
+    def required(self) -> dict:
+        """``queue: always``: the base must have a merge queue; anything else fails, nothing merges directly."""
+        try:
+            pr = self.provider.get_pr(self.repo, self.pr_number)
+            queue = detect_merge_queue(self.provider, self.repo, pr.base_ref)
+        except _HOST_ERRORS as e:
+            return _host_failure(e, self.pr_number)
+        if queue is None:
+            return failed(
+                t("steps.pr_merge.queue_always_without_queue", pr_number=self.pr_number, branch=pr.base_ref),
+                FailureKind.ENVIRONMENT,
+            )
+        return self.enqueue(pr, queue)
+
+    def if_known(self) -> dict | None:
+        """``queue: auto`` with a queue already detected for this repo: enqueue if the PR's base has it, else
+        ``None`` (merge directly). A failed read falls back to the direct merge, which reports the host's answer."""
+        try:
+            pr = self.provider.get_pr(self.repo, self.pr_number)
+        except _HOST_ERRORS:
+            return None
+        known, queue = _cached_queue(self.provider, self.repo, pr.base_ref)
+        return self.enqueue(pr, queue) if known and queue is not None else None
+
+    def after_refusal(self) -> dict:
+        """``queue: auto``: the host refused the direct merge because the base requires a merge queue."""
+        try:
+            pr = self.provider.get_pr(self.repo, self.pr_number)
+        except _HOST_ERRORS as e:
+            return _host_failure(e, self.pr_number)
+        try:
+            queue = self.provider.merge_queue(self.repo, pr.base_ref) or MergeQueue()
+        except _HOST_ERRORS:
+            queue = MergeQueue()  # the refusal is proof enough; only the queue's merge method stays unknown
+        _remember_queue(self.provider, self.repo, pr.base_ref, queue)
+        return self.enqueue(pr, queue)
+
+    def enqueue(self, pr: PullRequest, queue: MergeQueue) -> dict:
+        """Idempotent: a merged PR is confirmed, a queued one left alone, a removed head reported; else enqueue."""
+        notes = self._notes(queue)
+        try:
+            status = self.provider.merge_queue_status(self.repo, self.pr_number)
+        except _HOST_ERRORS as e:
+            return _host_failure(e, self.pr_number)
+        n = self.pr_number
+        if status.merged:
+            return self._passed(t("steps.pr_merge.queue_merged", pr_number=n), VERDICT_MERGED)
+        if status.entry is not None:
+            text = t("steps.pr_merge.queue_already", pr_number=n, position=_position(status.entry.position))
+            return self._passed(f"{text} [{status.entry.state}]{notes}", VERDICT_QUEUED)
+        if status.removed_reason:
+            return failed(
+                t("steps.pr_merge.queue_removed", pr_number=n, reason=status.removed_reason),
+                FailureKind.OUTCOME,
+                verdict=VERDICT_REMOVED,
+            )
+        if not pr.head_sha:
+            return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
+        try:
+            entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
+        except EnqueueRejected as e:
+            return failed(t("steps.pr_merge.queue_rejected", pr_number=n, detail=e.detail[:300]), FailureKind.OUTCOME)
+        except _HOST_ERRORS as e:
+            return _host_failure(e, n)
+        text = t("steps.pr_merge.queue_queued", pr_number=n, position=_position(entry.position))
+        return self._passed(f"{text}{notes} {pr.url}".rstrip(), VERDICT_QUEUED)
+
+    def _notes(self, queue: MergeQueue) -> str:
+        """What the queue overrides in the step definition: warnings in the run log, notes in the summary."""
+        notes = []
+        asked = str(self.step.get("method") or "").strip().lower()
+        if asked and queue.merge_method and asked != queue.merge_method:
+            notes.append(t("steps.pr_merge.queue_method_ignored", method=asked, queue_method=queue.merge_method))
+        if self.step.get("update_branch"):
+            notes.append(t("steps.pr_merge.queue_no_update_branch"))
+        for note in notes:
+            self.emit(f"  ⚠ {note}")
+        return "".join(f" ({note})" for note in notes)
+
+    @staticmethod
+    def _passed(summary: str, verdict: str) -> dict:
+        return {"ok": True, "summary": summary, "verdict": verdict}
+
+
+def _position(position: int | None) -> str:
+    return str(position) if position is not None else "?"
 
 
 def _merge_refusal(e: urllib.error.HTTPError) -> Failure:

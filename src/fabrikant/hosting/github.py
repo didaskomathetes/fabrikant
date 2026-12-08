@@ -26,10 +26,15 @@ from ..failures import is_auth_rejection
 from .base import (
     Comment,
     CompareResult,
+    EnqueueRejected,
     FileChange,
     HostingConfigError,
+    HostingError,
     HostingRefused,
     Issue,
+    MergeQueue,
+    MergeQueueEntry,
+    MergeQueueStatus,
     Provider,
     PullRequest,
     PushCredential,
@@ -157,6 +162,83 @@ def _review_from(raw: dict) -> Review:
         submitted_at=str(raw.get("submitted_at", "") or ""),
         raw=raw,
     )
+
+
+# -- merge queue (GraphQL; field names from docs.github.com/en/graphql/reference) ----------------------------------
+MERGE_QUEUE_RULE = "merge_queue"  # ruleset rule type: merges into the branch must go through a merge queue
+REMOVED_REASON_MERGED = "merged"  # GitHub also logs a removal when the queue merged the pull request
+_REMOVED_EVENT = "RemovedFromMergeQueueEvent"
+_NO_REASON = "no reason given"
+
+# The last queue event or head change of the pull request: a removal is "for the current head" only when no
+# commit or force push came after it.
+_MERGE_QUEUE_STATUS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      merged
+      mergeQueueEntry { state position }
+      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
+                                         PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes { __typename ... on RemovedFromMergeQueueEvent { reason createdAt } }
+      }
+    }
+  }
+}
+"""
+_PR_ID_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } }
+}
+"""
+# No `jump`: fabrikant never puts a pull request in front of others.
+_ENQUEUE_MUTATION = """
+mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
+    mergeQueueEntry { state position }
+  }
+}
+"""
+
+
+def _graphql_errors(res: Any) -> str:
+    """The GraphQL ``errors`` of a response as one line ("" when there are none)."""
+    errors = res.get("errors") if isinstance(res, dict) else None
+    if not errors:
+        return ""
+    return "; ".join(str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors)
+
+
+def _entry_from(raw: Any) -> MergeQueueEntry | None:
+    if not isinstance(raw, dict) or not raw.get("state"):
+        return None
+    position = raw.get("position")
+    return MergeQueueEntry(state=str(raw["state"]), position=position if type(position) is int else None)
+
+
+def _merge_queue_from_rules(rules: Any) -> MergeQueue | None:
+    for rule in rules if isinstance(rules, list) else []:
+        if isinstance(rule, dict) and rule.get("type") == MERGE_QUEUE_RULE:
+            params = rule.get("parameters") or {}
+            timeout = params.get("check_response_timeout_minutes")
+            return MergeQueue(
+                merge_method=str(params.get("merge_method") or "").lower(),
+                check_timeout_minutes=timeout if type(timeout) is int else None,
+            )
+    return None
+
+
+def _status_from(pr: dict) -> MergeQueueStatus:
+    entry = _entry_from(pr.get("mergeQueueEntry"))
+    merged = pr.get("merged") is True
+    nodes = (pr.get("timelineItems") or {}).get("nodes") or []
+    last = nodes[-1] if nodes and isinstance(nodes[-1], dict) else {}
+    reason, at = "", ""
+    if entry is None and not merged and last.get("__typename") == _REMOVED_EVENT:
+        raw_reason = str(last.get("reason") or "").strip()
+        if raw_reason.lower() != REMOVED_REASON_MERGED:
+            reason, at = raw_reason or _NO_REASON, str(last.get("createdAt") or "")
+    return MergeQueueStatus(entry=entry, merged=merged, removed_reason=reason, removed_at=at)
 
 
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
@@ -292,6 +374,41 @@ class GitHubProvider(Provider, SignedPush):
     def update_branch(self, ref, number, *, expected_head_sha=None):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}
         self._api("PUT", f"/repos/{ref}/pulls/{number}/update-branch", payload)
+
+    # -- merge queue -----------------------------------------------------------
+    def merge_queue(self, ref, branch):
+        # The rules that apply to the branch (rulesets; `metadata: read`), like :meth:`branch_rules`.
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return _merge_queue_from_rules(rules)
+
+    def merge_queue_status(self, ref, number):
+        pr = self._pull_request_node(ref, number, _MERGE_QUEUE_STATUS_QUERY)
+        return _status_from(pr)
+
+    def enqueue_pr(self, ref, number, *, expected_head_sha):
+        pr_id = str(self._pull_request_node(ref, number, _PR_ID_QUERY).get("id") or "")
+        if not pr_id:
+            raise HostingError(f"{ref}#{number}: pull request not found")
+        res = self._api(
+            "POST", "/graphql", {"query": _ENQUEUE_MUTATION, "variables": {"id": pr_id, "head": expected_head_sha}}
+        )
+        errors = _graphql_errors(res)
+        if errors:  # moved head, not mergeable, missing review, ...: GitHub answers 200 with `errors`
+            raise EnqueueRejected(errors)
+        payload = ((res or {}).get("data") or {}).get("enqueuePullRequest") or {}
+        return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
+
+    def _pull_request_node(self, ref: str, number: int, query: str) -> dict:
+        r = self.parse_repo(ref)
+        variables = {"owner": r.owner, "name": r.name, "number": int(number)}
+        res = self._api("POST", "/graphql", {"query": query, "variables": variables})
+        errors = _graphql_errors(res)
+        if errors:
+            raise HostingError(f"GraphQL: {errors}")
+        pr = (((res or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
+        if not isinstance(pr, dict):
+            raise HostingError(f"{ref}#{number}: pull request not found")
+        return pr
 
     def pr_files(self, ref, number):
         items = self._api("GET", f"/repos/{ref}/pulls/{number}/files")

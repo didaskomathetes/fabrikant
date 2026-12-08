@@ -64,6 +64,17 @@ class HostingNotSupported(HostingError, NotImplementedError):
     """
 
 
+class EnqueueRejected(HostingError):
+    """The host refused to add a pull request to the merge queue (:meth:`Provider.enqueue_pr`).
+
+    A result, not a credential problem: e.g. the head moved away from ``expected_head_sha``, the pull request is
+    not mergeable, or a required review is missing. ``detail`` is the host's message."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
 # --------------------------------------------------------------------------- data types
 
 
@@ -200,6 +211,42 @@ class CompareResult:
     behind_by: int | None
     diff: str = ""
     files: list[FileChange] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MergeQueue:
+    """The merge queue a branch requires (GitHub: the ruleset rule ``merge_queue``).
+
+    ``merge_method`` (``squash``/``merge``/``rebase``) is how the queue merges, whatever the caller asks for;
+    ``""`` when the host does not say."""
+
+    merge_method: str = ""
+    check_timeout_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class MergeQueueEntry:
+    """A pull request's place in a merge queue.
+
+    ``state`` is the host's entry state (GitHub ``MergeQueueEntryState``: ``QUEUED``, ``AWAITING_CHECKS``,
+    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported."""
+
+    state: str
+    position: int | None = None
+
+
+@dataclass(frozen=True)
+class MergeQueueStatus:
+    """Where a pull request stands with the merge queue of its base (:meth:`Provider.merge_queue_status`).
+
+    ``entry``: its place while it is queued, else ``None``. ``merged``: the pull request is merged.
+    ``removed_reason``: the queue removed the pull request and its head has not changed since (the host's reason,
+    e.g. failed checks in the merge group); ``""`` when it was not removed, or a push came after the removal."""
+
+    entry: MergeQueueEntry | None = None
+    merged: bool = False
+    removed_reason: str = ""
+    removed_at: str = ""
 
 
 @dataclass
@@ -419,6 +466,24 @@ class Provider(ABC):
 
     @abstractmethod
     def update_branch(self, ref: str, number: int, *, expected_head_sha: str | None = None) -> None: ...
+
+    # -- merge queue (optional; GitHub only so far) ----------------------------
+    def merge_queue(self, ref: str, branch: str) -> MergeQueue | None:
+        """The merge queue ``branch`` requires, or ``None`` when merges into it go directly.
+
+        Default: not supported (GitLab merge trains are a documented gap)."""
+        raise HostingNotSupported(f"{self.name}: merge_queue")
+
+    def merge_queue_status(self, ref: str, number: int) -> MergeQueueStatus:
+        """Where pull request ``number`` stands with its base's merge queue. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: merge_queue_status")
+
+    def enqueue_pr(self, ref: str, number: int, *, expected_head_sha: str) -> MergeQueueEntry:
+        """Add pull request ``number`` to its base's merge queue; the host merges it once the queue's checks pass.
+
+        The host refuses (:class:`EnqueueRejected`) when the head is no longer ``expected_head_sha``, so a head
+        nobody approved is never queued. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: enqueue_pr")
 
     @abstractmethod
     def pr_files(self, ref: str, number: int) -> list[FileChange]: ...
