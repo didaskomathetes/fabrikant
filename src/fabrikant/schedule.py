@@ -7,6 +7,8 @@
 - One-time overrides (one-off runs) live in `state/onetime-runs.json` (atomic,
   pattern like `pause.py`); the scheduler fires due entries in `tick()` like
   manual runs (ADR 0019: `paused` does not block manual runs, `disabled` does).
+- The scheduler records each cron fire (`record_cron_fire`); the outlook shows the
+  last one per loop next to the next due time (#389).
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,6 +31,41 @@ ONETIME_RETRY_DELAY = timedelta(minutes=1)
 ONETIME_MAX_ATTEMPTS = 5
 
 _lock = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class CronFire:
+    """One cron fire of the scheduler: when it fired, the cron minute it fired for, and how late (catch-up, #389)."""
+
+    at: datetime
+    due: datetime
+
+    @property
+    def late_s(self) -> int:
+        """Seconds between the due cron minute and the fire (0 when the tick hit the minute itself)."""
+        return max(int((self.at - self.due).total_seconds()), 0)
+
+    def to_dict(self) -> dict:
+        """JSON form for the schedule outlook."""
+        out = {k: v.isoformat(timespec="seconds") for k, v in asdict(self).items()}
+        return {**out, "late_s": self.late_s}
+
+
+_cron_fires: dict[tuple[str, str], CronFire] = {}  # (project, loop) -> last fire of this server process
+_cron_fires_lock = threading.Lock()
+
+
+def record_cron_fire(project: str, loop: str, fire: CronFire) -> None:
+    """Remember the last cron fire of a loop (in memory, per server process; the scheduler thread writes)."""
+    with _cron_fires_lock:
+        _cron_fires[(project, loop)] = fire
+
+
+def last_cron_fire(project: str, loop: str) -> CronFire | None:
+    """The last cron fire of a loop since server start, or None."""
+    with _cron_fires_lock:
+        return _cron_fires.get((project, loop))
+
 
 _WHEN_REL_RE = re.compile(
     r"^in\s+(\d+)\s*(sec|secs|sek|s|min|mins|minute|minuten|m|h|hr|std|stdn|stunde|stunden|d|day|days|tag|tage)$",
@@ -250,8 +288,9 @@ _NEVER = "9999-12-31T23:59:59"
 def outlook(specs: dict[str, dict] | None = None, records: list[dict] | None = None, project: str = "") -> dict:
     """The cron outlook (schedule view, ``GET /api/schedule``, the copilot's ``get_schedule``).
 
-    ``loops``: every loop with a cron trigger — its next fire times (cron semantics like the scheduler), last run,
-    effective state and scheduled one-time, sorted by the next run; ``onetime``: every scheduled override. Only
+    ``loops``: every loop with a cron trigger — its next fire times (cron semantics like the scheduler) with
+    ``next_due`` the first of them, the last cron fire of this server process (``last_fire``: ``at``, ``due``,
+    ``late_s``), last run, effective state and scheduled one-time, sorted by the next run; ``onetime``: every scheduled override. Only
     ``project``'s loops when it is given. ``specs``/``records``: already loaded projects and run records."""
     now_local = datetime.now()
     specs = load_projects() if specs is None else specs
@@ -270,12 +309,16 @@ def outlook(specs: dict[str, dict] | None = None, records: list[dict] | None = N
             expr = next((str(t.get("cron", "")) for t in ldef.get("triggers") or [] if t.get("type") == "cron"), "")
             if not expr:
                 continue
+            nxt = [d.isoformat(timespec="seconds") for d in next_cron_times(expr, now_local, OUTLOOK_NEXT)]
+            fire = last_cron_fire(name, lname)
             loops.append(
                 {
                     "project": name,
                     "loop": lname,
                     "cron": expr,
-                    "next": [d.isoformat(timespec="seconds") for d in next_cron_times(expr, now_local, OUTLOOK_NEXT)],
+                    "next": nxt,
+                    "next_due": nxt[0] if nxt else None,
+                    "last_fire": fire.to_dict() if fire else None,
                     "last": last.get(lname),
                     "effective_state": pause.effective_state(name, lname),
                     "onetime": onetime_by_loop.get((name, lname)),

@@ -678,7 +678,7 @@
           "enum": ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"],
           "description": "Trigger kind."
         },
-        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time)." },
+        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time). A due minute a slow scheduler tick jumped over fires late, once (see docs/triggers.md)." },
         "on_start": { "x-types": ["cron"], "type": "boolean", "description": "cron: fire once when the scheduler starts (default false)." },
         "glob": { "x-types": ["on_file"], "type": "string", "description": "on_file: glob pattern relative to the project root (default *)." },
         "debounce": { "x-types": ["on_file"], "$ref": "#/$defs/numeric", "description": "on_file: seconds the newest mtime must be stable before firing (>= 0, default 60)." },

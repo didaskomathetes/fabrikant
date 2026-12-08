@@ -7,7 +7,18 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
 - **cron** — 5 fields (`min hour dom mon dow`, `*`, `*/n`, `a-b`, lists). `on_start: true` additionally fires
   once after server start (or on the first tick after a resume) — e.g. for `token-refresh`, so that after a
   server pause no loop starts with an expired 1h token. Until this run is done (max. 2 min), the project's other
-  triggers (cron, file, issue and PR polls) wait
+  triggers (cron, file, issue and PR polls) wait.
+  **Catch-up (#389):** the scheduler remembers the minute it last evaluated each cron trigger. If a tick took longer
+  than a minute and jumped over a due minute (say `:00` of `*/30`), the next tick fires it late, once, and logs
+  `cron <project>/<loop> fired late by N s`. Several minutes missed in one gap fire once (the latest). The look-back
+  is bounded to twice the cron's shortest interval (1 h if that can't be computed), so a long gap fires at most once.
+  There is no catch-up for the time before the server started or while the loop was paused or disabled: the first
+  evaluation then counts only the current minute. For loops like `token-refresh`, combine the schedule with
+  `on_start: true`; that covers the restart and the resume, catch-up covers slow ticks while the server runs.
+  Each tick evaluates the cron triggers of all projects before any polls; the polls (file, issue, PR, Slack) stop
+  20 s after the tick start, and the rest continue first in the next tick. A tick slower than 30 s logs a warning
+  with its slowest trigger. `GET /api/schedule` shows per cron loop `next_due` and `last_fire` (`at`, `due`,
+  `late_s`, since server start)
 - **on_file** — fires when a file in the glob (relative to `root`) changes and has been stable for `debounce`
   seconds
 - **on_issue** — polls the code host, GitHub or GitLab (`repo` from spec or trigger, optional `labels`), starts the loop for every new
