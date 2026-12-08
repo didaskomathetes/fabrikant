@@ -48,11 +48,13 @@ from .i18n import t
 from .memory import api as memory_api
 from .memory.model import MemoryKind
 from .runs import (
+    awaits_human,
     get_run,
     get_run_log,
     list_runs,
     load_records,
     pending_approvals,
+    queued_resumes,
     reap_orphaned_runs,
 )
 from .secrets import redact_for_agent, redact_secret_keys, redact_text
@@ -224,13 +226,31 @@ class PoolStatus(BaseModel):
     system_queue: int = 0  # `lane: system` trigger runs waiting for a lane slot
 
 
+class QueuedResumeBrief(BaseModel):
+    """An approved run waiting for a slot in ``queue_status`` (mirrors ``runs.QueuedResume``)."""
+
+    id: str
+    project: str
+    loop: str
+    trigger: str = ""
+    approved_by: str | None = None
+    approved_at: str = ""
+    waits_for: str  # loop | project | run
+    limit: int
+    running: int
+    position: int
+    waiting: int
+
+
 class QueueStatus(BaseModel):
-    """Result of ``queue_status``."""
+    """Result of ``queue_status``. ``needs_approval`` = runs awaiting a human decision; ``queued_resumes`` = runs
+    already approved that wait for a project or loop slot (still status ``needs_approval`` in the record)."""
 
     pool: PoolStatus
     running: list[RunBrief]
     queued: list[RunBrief]
     needs_approval: list[RunBrief]
+    queued_resumes: list[QueuedResumeBrief]
 
 
 class ApprovalInfo(BaseModel):
@@ -426,22 +446,28 @@ def get_run_log_tool(run_id: _RunId, project: _OptProject = None, lines: _LogLin
 
 
 def queue_status() -> QueueStatus:
-    """Worker-pool + run-queue snapshot (running / queued / needs_approval)."""
+    """Worker-pool + run-queue snapshot (running / queued / needs_approval = awaiting a human / queued_resumes =
+    approved, waiting for a slot)."""
     records = load_records()
 
-    def brief(status: str) -> list[RunBrief]:
-        return [RunBrief(**{k: r.get(k) for k in RunBrief.model_fields}) for r in records if r.get("status") == status]
+    def brief(keep: Callable[[dict], bool]) -> list[RunBrief]:
+        return [RunBrief(**{k: r.get(k) for k in RunBrief.model_fields}) for r in records if keep(r)]
 
     return QueueStatus(
         pool=PoolStatus(**engine.pool_status()),
-        running=brief("running"),
-        queued=brief("queued"),
-        needs_approval=brief("needs_approval"),
+        running=brief(lambda r: r.get("status") == "running"),
+        queued=brief(lambda r: r.get("status") == "queued"),
+        needs_approval=brief(awaits_human),
+        queued_resumes=[
+            QueuedResumeBrief.model_validate({k: v for k, v in e.items() if k in QueuedResumeBrief.model_fields})
+            for e in queued_resumes(records, load_projects())
+        ],
     )
 
 
 def list_approvals(project: _OptProject = None) -> ApprovalList:
-    """Open approval requests: runs in status ``needs_approval``, newest first."""
+    """Open approval requests: runs awaiting a human decision (not the approved ones waiting for a slot), newest
+    first."""
     approvals = [
         ApprovalInfo(
             id=r["id"],

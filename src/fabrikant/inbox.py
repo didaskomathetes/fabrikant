@@ -58,7 +58,6 @@ class InboxItem:
     requested_by: who asked (run, agent, trigger).
     stale:        cannot be applied as shown any more; ``None`` = not known.
     stale_reason: why a ``stale`` request no longer applies (stored when it went stale); ``None`` otherwise.
-    queued:       a run gate was approved but the run waits for a free slot.
     decided_by, decided_at, note, result:
                   the decision of a past request (who, when, the human's note, what the effect did or why not).
     """
@@ -78,7 +77,6 @@ class InboxItem:
     requested_by: str = ""
     stale: bool | None = None
     stale_reason: str | None = None
-    queued: bool = False
     decided_by: str | None = None
     decided_at: str | None = None
     note: str | None = None
@@ -141,12 +139,12 @@ def run_item(record: Mapping) -> InboxItem:
         reason=_str(approval, "reason"),
         summary=SUMMARY_SEP.join(parts),
         requested_by=_str(record, "trigger"),
-        queued=bool(record.get("approval_queued")),
     )
 
 
 def _run_items(project: str | None) -> Iterable[InboxItem]:
-    """Run gates; a run that waits on a decision request is listed as that request."""
+    """Run gates that await a human (:func:`runs.awaits_human`); a run that waits on a decision request is listed as
+    that request. An approved run waiting for a slot is decided: it is not listed (issue #397)."""
     records = select_pending_approvals(STORE.load_records(project, RunStatus.NEEDS_APPROVAL))
     return [run_item(r) for r in records if not waiting_on(r)]
 

@@ -515,6 +515,10 @@ a { color: var(--run); }
   border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 13px; }
 #chatinput:focus { outline: none; border-color: var(--accent, #7ee787); }
 .badge.needs_approval { background: #57606a; color: #e3b341; }
+/* Approved, waiting for a project or loop slot (issue #397): decided, so not the approval colours */
+.badge.approval_queued { color: var(--dim); border-color: var(--run); border-style: dashed; }
+.ploopstatus.approval_queued { color: var(--dim); }
+.apprbadge.queuedbadge { background: var(--panel2); color: var(--dim); border: 1px dashed var(--run); cursor: default; }
 
 .statebadge { font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 8px; border: 1px solid var(--dim); color: var(--dim); }
 .statebadge.paused { color: var(--run); border-color: var(--run); }

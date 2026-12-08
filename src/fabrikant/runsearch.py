@@ -37,6 +37,7 @@ class RunRow(TypedDict):
     verdict: str  # business outcome (runmodel.Run.verdict), "" if none
     cost: CostSummary  # Consumption from the step usages (issue #126)
     decision_request: str  # the request a waiting run is decided on (ADR 0078), "" if none
+    approval_queued: str  # approved, waiting for a slot since (ISO time; issue #397), "" otherwise
 
 
 class RunPage(TypedDict):
@@ -83,6 +84,7 @@ def _row(run: Run) -> RunRow:
         "decision_request": run.approval.decision_request
         if run.approval and run.status is RunStatus.NEEDS_APPROVAL
         else "",
+        "approval_queued": run.approval_queued if run.status is RunStatus.NEEDS_APPROVAL else "",
     }
 
 
@@ -102,7 +104,8 @@ def search_runs(
     q: every word must occur (case-insensitive, as substring) in run id, loop, trigger, status,
     note or a step summary. date_from/date_to: ISO date (`to` as a pure
     date = whole day inclusive) or time, compared in UTC. status, failure_kind: comma-separated
-    (failure_kind hits only failed runs).
+    (failure_kind hits only failed runs); status ``needs_approval`` hits the runs awaiting a human, ``approval_queued``
+    the approved ones waiting for a slot (both stored as ``needs_approval``, issue #397).
     → {"runs": [...], "next_cursor": str | None}. ValueError on an invalid date/cursor.
 
     Records with an unknown status cannot be represented in the model and are therefore

@@ -84,15 +84,18 @@ from .runmeta import run_meta
 from .runmodel import DecisionStatus
 from .runs import (
     LOCK_KEY_SEP,
+    awaits_human,
     get_run,
     get_run_log,
     get_run_log_path,
+    is_queued_resume,
     last_run_per_loop,
     list_runs,
     load_records,
     loop_limits,
     max_parallel_for,
     parse_runs,
+    queued_resumes,
     reap_orphaned_runs,
     select_pending_approvals,
     slot_snapshot,
@@ -630,6 +633,10 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
             if decision := _waiting_decision(r):
                 r = {**r, "decision": decision}
+            if is_queued_resume(r):
+                project = str(r.get("project") or "")
+                line = queued_resumes(load_records(project), {project: load_projects().get(project) or {}})
+                r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:
@@ -1240,6 +1247,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 exhausted_by_project.setdefault(c.project, []).append(c)
         pending_spec_changes = _pending_spec_changes()  # one query for every project
         degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
+        snap = slot_snapshot()  # one snapshot for every project's queued resumes
         for name, spec in load_projects().items():
             if spec.get("_error"):
                 projects.append({"name": name, "error": spec["_error"]})
@@ -1266,16 +1274,16 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 )
             repo = spec.get("repo") or {}
             degraded = degraded_by_project.get(name, [])
-            # Open approval requests (needs_approval) for the project view:
+            # Open approval requests (runs awaiting a human, runs.awaits_human) for the project view:
             # count + expandable list (newest first). Compact projection
-            # — the full record comes via /api/run/<id> when the modal opens.
+            # — the full record comes via /api/run/<id> when the modal opens. Approved runs waiting for a
+            # slot are not among them: they are `queued_resumes` (issue #397).
             approvals = [
                 {
                     "id": r["id"],
                     "loop": r.get("loop", ""),
                     "started": r.get("started", ""),
                     "approval": r.get("approval") or {},
-                    "approval_queued": r.get("approval_queued", ""),
                 }
                 for r in select_pending_approvals(records)
             ]
@@ -1295,6 +1303,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "state": pause.get_state(name),
                     "loops": loops,
                     "pending_approvals": approvals,
+                    "queued_resumes": queued_resumes(records, {name: spec}, snap),
                     "shelved": shelved,
                     "pending_spec_changes": pending_spec_changes.get(name, []),
                 }
@@ -1309,7 +1318,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         submission time + rough start estimate: `now` (slot/worker free),
         `worker` (queue in the worker pool), `slot` (claim: max_parallel or
         active run of the same loop/issue). `approval` = paused runs waiting for
-        approval. `pool`/`projects` = worker and slot context. `loops` = every loop with its own
+        a human decision (:func:`runs.awaits_human`). `queued_resumes` = approved runs waiting for a project or loop
+        slot (:func:`runs.queued_resumes`: what they wait for, limit, place in line, who approved and when; issue
+        #397). `pool`/`projects` = worker and slot context. `loops` = every loop with its own
         `max_parallel`: `limit`, `running` (claimed runs) and `waiting` (queued manual/chat/API runs and
         approved resumes) in this process.
         `records`/`specs` are passed through by the caller (one load per poll)."""
@@ -1358,7 +1369,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                         "note": str(rec.get("note") or ""),
                     }
                 )
-            elif status == "needs_approval":
+            elif awaits_human(rec):
                 approval.append(
                     {
                         "id": str(rec.get("id") or ""),
@@ -1397,7 +1408,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             )
         queued.sort(key=lambda e: (e["queued_at"], e["project"], e["loop"]))
 
-        names = {e["project"] for e in running + queued + approval}
+        resumes = queued_resumes(records, specs, snap)
+        names = {e["project"] for e in running + queued + approval + resumes}
         for scope in snap["priority_waiters"]:
             names.add(scope.split(LOCK_KEY_SEP, 1)[0])
         projects = []
@@ -1419,6 +1431,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             "running": running,
             "queued": queued,
             "approval": approval,
+            "queued_resumes": resumes,
             "priority_waiters": snap["priority_waiters"],
         }
 
@@ -1481,7 +1494,13 @@ ROUTES: tuple[Route, ...] = (
         query="code=&state=",
     ),
     # Projects, specs, templates
-    Route("GET", "/api/projects", _H._get_projects, "Projects + loops + last run + github/notify"),
+    Route(
+        "GET",
+        "/api/projects",
+        _H._get_projects,
+        "Projects + loops + last run + github/notify; `pending_approvals` = runs awaiting a human decision, "
+        "`queued_resumes` = approved runs waiting for a slot (as in `/api/schedule`)",
+    ),
     Route(
         "GET",
         f"{_PROJECT}/spec",
@@ -1545,7 +1564,8 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>",
         _H._get_run,
         "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
-        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound)",
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run "
+        "waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`)",
         query="project=",
     ),
     Route(
@@ -1592,7 +1612,9 @@ ROUTES: tuple[Route, ...] = (
         "Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process "
         "(`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; "
         "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops "
-        "with their own `max_parallel`: limit, running, waiting)",
+        "with their own `max_parallel`: limit, running, waiting). `queue.approval` = runs awaiting a human decision; "
+        "`queue.queued_resumes` = approved runs waiting for a slot (`waits_for` loop/project/run, `limit`, `running`, "
+        "`position`, `waiting`, `approved_by`, `approved_at`)",
     ),
     Route(
         "POST",

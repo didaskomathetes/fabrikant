@@ -27,8 +27,8 @@ values are redacted.
 | `list_runs` | always | Run records, newest first; optional project / status / limit filters. |
 | `get_run` | always | One run record by id (falls back to all projects if project omitted). |
 | `get_run_log` | always | Run log as plain text, bounded to the last `lines` lines (default 2000). |
-| `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval). |
-| `list_approvals` | always | Open approval requests: runs in status `needs_approval`, newest first. |
+| `queue_status` | always | Worker-pool + run-queue snapshot (running / queued / needs_approval = awaiting a human / queued_resumes = approved, waiting for a slot). |
+| `list_approvals` | always | Open approval requests: runs awaiting a human decision (not the approved ones waiting for a slot), newest first. |
 | `list_decision_requests` | always | Decision requests (default: the open ones) without their subject, with a one-line summary each. |
 | `get_decision_request` | always | One decision request with its rendered review, the decision and its note (a human's note is data). A spec_change comes without its spec texts (subject.base, subject.content): its review has them masked. |
 | `list_memories` | always | Project memories (the current version of each, newest first, without the body): approved facts, decisions, goals, conventions and gotchas. Filter by project, status (active by default) and kind. |
