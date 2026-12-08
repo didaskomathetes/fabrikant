@@ -300,8 +300,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._decision_response(lambda: decision_api.create_payload(payload, self._decision_actor))
 
     def _get_decision(self, request_id: str) -> None:
-        """GET /api/decision-requests/<id>: the request with its rendered review."""
-        self._decision_response(lambda: decision_service.detail(request_id))
+        """GET /api/decision-requests/<id>: the request with its rendered review; a pending request found stale is
+        stored ``stale`` and its waiting run ended."""
+        self._decision_response(lambda: decision_service.detail(request_id, wake=wake_waiting_run))
 
     def _get_decision_file(self, request_id: str) -> None:
         """GET /api/decision-requests/<id>/file?path=: a full file, base + patch, changed lines marked."""
@@ -1640,7 +1641,11 @@ ROUTES: tuple[Route, ...] = (
         body='{"kind","subject","project"?,"context"?}',
     ),
     Route(
-        "GET", _DECISION, _H._get_decision, "One request with its rendered review and, while pending, `stale_reason`"
+        "GET",
+        _DECISION,
+        _H._get_decision,
+        "One request with its rendered review and `stale_reason`; a pending one found stale is stored `stale` "
+        "(its run ends)",
     ),
     Route(
         "GET",

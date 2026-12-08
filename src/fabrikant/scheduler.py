@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
-from .decisions import spec_change
+from .decisions import spec_change, staleness
 from .decisions.model import DecisionsUnsupported
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
@@ -36,7 +36,8 @@ from .specs import load_projects
 from .steps import _notify, escalation
 from .steps.notify import alert_summary
 
-#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2).
+#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
+#: of the other pending decision requests (#378).
 HUMAN_INPUT_RECONCILE_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
@@ -441,7 +442,9 @@ class Scheduler(threading.Thread):
             with project_github(spec):  # Polls with the project's tokens
                 self._tick_project(name, spec, now, local)
         if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
-            self._reconcile_human_input(projects)
+            with staleness.host_lookups():  # one host lookup per item and branch for the whole poll
+                self._reconcile_human_input(projects)
+                self._reconcile_stale_requests()
             self._mirror_spec_changes(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
@@ -458,6 +461,20 @@ class Scheduler(threading.Thread):
             escalation.reconcile_open_requests(projects)
         except Exception as e:  # noqa: BLE001 — the triggers keep running
             print(_t("scheduler.human_input_reconcile_failed", e=e))
+
+    @staticmethod
+    def _reconcile_stale_requests() -> None:
+        """Pending decision requests whose subject no longer applies become ``stale`` and their runs end (ADR 0078,
+        #378): a moved ``git_push`` branch, a merged PR or a new head of a ``step_run`` gate, a changed spec file.
+        A host error leaves a request pending. Never stops the tick."""
+        from .chat import wake_waiting_run
+
+        try:
+            staleness.reconcile_pending(wake=wake_waiting_run)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.stale_reconcile_failed", e=e))
 
     def _mirror_spec_changes(self, projects: dict) -> None:
         """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,

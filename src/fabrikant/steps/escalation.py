@@ -670,44 +670,30 @@ def reconcile_open_requests(projects: dict) -> list[str]:
       again.
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
-    from ..decisions import human_input, store
-    from ..decisions.model import DecisionError, DecisionsUnsupported
-    from ..gitops import project_github
-    from ..hosting import spec_context
-    from ..runmodel import DecisionStatus
+    from ..decisions import human_input, staleness
+    from ..decisions.model import DecisionsUnsupported
 
     try:
         pending = _pending_human_input()
     except DecisionsUnsupported:
         return []
     acted: list[str] = []
-    for req in pending:
-        spec = projects.get(req.project or "")
-        if not spec or spec.get("_error") or not human_input.is_escalation(req):
-            continue  # a question asked over the API or MCP: no host side effects
-        s = req.subject
-        repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
-        label = escalation_label(spec, repo)
-        try:
-            with project_github(spec), spec_context(spec):
-                provider = get_provider(repo, spec)
-                item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-            if str(item.state or "").lower() in ("closed", "merged"):
-                try:
-                    done = store.decision_store().transition(
-                        req.id,
-                        DecisionStatus.STALE,
-                        expect=[DecisionStatus.PENDING],
-                        decided_by="system:reconcile",
-                        decided_at=store.utc_now(),
-                        result=t("escalation.item_closed"),
-                    )
-                except DecisionError:
-                    continue
-                acted.append(req.id)
-                _wake(done)
-            elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
-                acted.append(req.id)
-        except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
-            print(t("escalation.reconcile_failed", id=req.id, error=e))
+    with staleness.host_lookups():
+        for req in pending:
+            spec = projects.get(req.project or "")
+            if not spec or spec.get("_error") or not human_input.is_escalation(req):
+                continue  # a question asked over the API or MCP: no host side effects
+            s = req.subject
+            repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
+            label = escalation_label(spec, repo)
+            try:
+                item = human_input.fetch_item(spec, repo, number, pull_request=pull_request)
+                if human_input.is_closed(item):
+                    # The one stale transition (compare-and-set, reason and time stored, the run woken once).
+                    if staleness.mark_stale(req, t("escalation.item_closed"), wake=_wake) is not None:
+                        acted.append(req.id)
+                elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
+                    acted.append(req.id)
+            except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
+                print(t("escalation.reconcile_failed", id=req.id, error=e))
     return acted

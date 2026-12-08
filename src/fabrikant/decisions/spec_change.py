@@ -413,6 +413,7 @@ class SpecChange(Kind):
     blocks = False
     effect = EffectClass.EXTERNAL
     server_context = frozenset({CONTEXT_PR})
+    reconcile_stale = True  # a PROJECTS_DIR spec whose file changed is stale (a local read; a target repo: never)
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         return build_subject(subject, project=project)

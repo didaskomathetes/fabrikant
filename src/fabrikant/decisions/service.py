@@ -31,6 +31,7 @@ from ..failures import classify_exception
 from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact, secret_shapes
+from . import staleness
 from . import store as _store
 from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, get_kind
 from .model import (
@@ -41,6 +42,7 @@ from .model import (
     RequestConflict,
     RequestForbidden,
     RequestInvalid,
+    StaleCheckFailed,
     new_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
@@ -126,31 +128,47 @@ def respondable(req: DecisionRequest) -> bool:
     return req.is_open and not get_kind(req.kind).response_refused(req)
 
 
-def detail(request_id: str) -> dict[str, Any]:
-    """The request with its rendered review, its summary and — while pending — whether it went stale."""
+def detail(request_id: str, *, wake: Waker | None = None, settle: bool = True) -> dict[str, Any]:
+    """The request with its rendered review, its summary and its ``stale_reason``.
+
+    While pending, the stale check runs (:mod:`~fabrikant.decisions.staleness`): a request that went stale is stored
+    ``stale`` at once (compare-and-set) and its waiting run woken with ``wake`` (it ends). A check that cannot be made
+    is shown as the reason (it keeps approval closed) and changes nothing. ``settle=False`` only shows (an agent's
+    read: no side effects). A request that is ``stale`` already shows its stored reason."""
     req = get(request_id)
+    check = staleness.Check()
+    if req.is_open:
+        if settle:
+            req, check = staleness.settle(req, wake=wake)
+        else:
+            check = staleness.check(req)
     kind = get_kind(req.kind)
     out = req.to_dict()
     out["summary"] = kind.summary(req)
     out["status_label"] = kind.status_label(req.status)
     out["review"] = kind.review(req)
-    out["stale_reason"] = ""
     out["response_refused"] = kind.response_refused(req) if req.is_open else ""
     # Decided, but its run still waits on it: the wake was dropped (loop disabled, worker not started) — "Resume".
     out["run_waits"] = bool(req.status is S.APPLIED and req.blocks and _run_waits_on(req))
+    out["stale_reason"] = stale_reason_of(req)
     if req.is_open:
-        try:
-            out["stale_reason"] = kind.stale_reason(req)
-        except Exception as e:  # noqa: BLE001 — a failed check is shown, not hidden
-            out["stale_reason"] = t("decisions.stale_check_failed", error=_redact(str(e)))
+        out["stale_reason"] = check.reason or (
+            t("decisions.stale_check_failed", error=check.error) if check.error else ""
+        )
     return out
+
+
+def stale_reason_of(req: DecisionRequest) -> str | None:
+    """The stored reason of a ``stale`` request (``None`` for any other status): what the list shows."""
+    return (req.result or "") if req.status is S.STALE else None
 
 
 def detail_for_agent(request_id: str) -> dict[str, Any]:
     """:func:`detail` as an agent may read it: the kind's :meth:`~fabrikant.decisions.kinds.Kind.agent_subject`
-    in place of the subject (the caller still masks the whole for agents)."""
+    in place of the subject (the caller still masks the whole for agents). An agent's read changes nothing: a stale
+    request is stored stale by a human's read, a response or the server's reconcile."""
     req = get(request_id)
-    out = detail(request_id)
+    out = detail(request_id, settle=False)
     out["subject"] = get_kind(req.kind).agent_subject(req)
     return out
 
@@ -209,8 +227,10 @@ def respond(
     The kind reads ``response`` (:meth:`~fabrikant.decisions.kinds.Kind.parse_response`): approve/reject, or for
     ``human_input`` an answer (a choice or free text). ``give_up`` is the explicit rejection — the only way to give
     up a ``human_input`` question (the text "reject" is an answer there). A rejection needs a ``note``; an approval
-    or an answer may carry one. An approval first checks the subject is still current (else ``stale``), then applies
-    it: ``applied`` with the result, or ``failed`` with the reason — for an ``internal`` kind in the transaction that
+    or an answer may carry one. An approval first checks the subject is still current: a stale one is stored
+    ``stale`` (:func:`~fabrikant.decisions.staleness.mark_stale`, its run woken to end), a check that cannot be made
+    refuses the approval for now (:class:`~fabrikant.decisions.model.StaleCheckFailed`). Then it applies it:
+    ``applied`` with the result, or ``failed`` with the reason — for an ``internal`` kind in the transaction that
     records the response. A transient failure of an ``external`` effect leaves it ``approved``: ``retry`` is called
     (no run is woken until recovery settles it); without one, the next server start recovers it."""
     if actor.kind is ActorKind.MACHINE:
@@ -231,8 +251,13 @@ def respond(
     decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": answer.value, "note": text or None}
     if answer.reject:
         req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
-    elif reason := kind.stale_reason(req):
-        req = ds.transition(req.id, S.STALE, expect=[S.PENDING], result=reason, **decided)
+    elif (check := staleness.check(req)).unknown:  # never approved on an unknown state, never stale either
+        raise StaleCheckFailed(t("decisions.stale_check_failed", error=check.error))
+    elif check.stale:
+        stale = staleness.mark_stale(req, check.reason, wake=wake)
+        if stale is None:  # decided meanwhile: the other decision stands
+            raise RequestConflict(t("decisions.conflict", id=req.id, status=ds.require(req.id).status))
+        return stale
     elif kind.effect is EffectClass.INTERNAL:  # pending → applied in one transaction: nothing to recover
         req = _apply_internal(ds, kind, req, S.PENDING, decided)
     else:

@@ -28,6 +28,7 @@ from . import store as _store
 from .kinds import EffectClass, Kind, ParsedResponse, register_kind
 from .model import DecisionRequest, RequestInvalid, Response
 from .runlink import human_decision_block
+from .staleness import cached
 
 KIND = "human_input"
 #: ADR 0059 escalation kinds a ``human_input`` request carries (``access`` is ``access_grant``, decision 2).
@@ -155,6 +156,9 @@ class HumanInput(Kind):
     # The escalation marker is fabrikant's; a creator's `label` is ignored too (the label comes from the project's
     # escalation config, and only for fabrikant's own escalations).
     server_context = frozenset({ESCALATION_CONTEXT, "label"})
+    # The escalation reconcile (steps.escalation.reconcile_open_requests) checks open escalations; its step resumes
+    # on a stale request to clean up the label, so the run is woken, not ended.
+    stale_ends_run = False
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
         if unknown := sorted(set(subject) - FIELDS):
@@ -247,23 +251,34 @@ class HumanInput(Kind):
 
 def item_closed(req: DecisionRequest) -> bool:
     """Whether the request's item is closed or merged on the code host (raises if the host cannot be asked)."""
-    item = _fetch_item(req)
-    return str(item.state or "").lower() in ("closed", "merged")
+    return is_closed(_fetch_item(req))
 
 
 def _fetch_item(req: DecisionRequest) -> Any:
-    from ..gitops import project_github
-    from ..hosting import get_provider, spec_context
     from ..specs import load_projects
 
     spec = load_projects().get(req.project or "") or {}
     s = req.subject
-    with project_github(spec), spec_context(spec):
-        provider = get_provider(s["repo"], spec)
-        number = int(s["item"]["number"])
-        return (
-            provider.get_pr(s["repo"], number) if s["item"]["type"] == "pr" else provider.get_issue(s["repo"], number)
-        )
+    return fetch_item(spec, str(s["repo"]), int(s["item"]["number"]), pull_request=s["item"]["type"] == "pr")
+
+
+def fetch_item(spec: Mapping[str, Any], repo: str, number: int, *, pull_request: bool) -> Any:
+    """The PR or issue ``repo#number`` from the code host, with the project's credentials; cached within a stale
+    reconcile poll (:func:`~fabrikant.decisions.staleness.cached`). Raises if the host cannot be asked."""
+    from ..gitops import project_github
+    from ..hosting import get_provider, spec_context
+
+    def fetch() -> Any:
+        with project_github(dict(spec)), spec_context(dict(spec)):
+            provider = get_provider(repo, dict(spec))
+            return provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
+
+    return cached(("item", str(spec.get("name") or ""), repo, "pr" if pull_request else "issue", number), fetch)
+
+
+def is_closed(item: Any) -> bool:
+    """Whether a host item is closed or merged."""
+    return str(getattr(item, "state", "") or "").lower() in ("closed", "merged")
 
 
 def item_requests(

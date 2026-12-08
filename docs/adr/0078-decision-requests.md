@@ -3,7 +3,8 @@
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
-the chat copilot's read-only tools; stage 3, `spec_change`)
+the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
+and ends the waiting run)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -183,6 +184,14 @@ flowchart LR
    or when the effect runs) or `withdrawn` (the source cancelled it). A request that is still `approved` (its
    effect running or being reconciled, 13) does not wake the run. Waiting on other events (a check run that completes) can
    reuse it later and is not decided here.
+   *(Amended 2026-12-08, #378: staleness is stored, never only shown. A pending request whose subject no longer
+   applies becomes `stale` wherever that is noticed — when the request is read (its page, `requests show`), at a
+   response, and in the server's light reconcile (about every two minutes, beside the `human_input` one; host
+   lookups cached per poll) — as a compare-and-set from `pending` that stores the reason and the time, so an
+   approval racing it either wins or is refused. A check that cannot be made (the host does not answer) is unknown,
+   never stale. The waiting run then ends `rejected` with a log line naming the request and the reason, instead of
+   resuming into its step, so the loop's next trigger redoes the work on the new state; an escalation run still
+   resumes, to clean up its label (stage 2 `human_input`, 5). The list (12) carries the stored `stale_reason`.)*
 
 7. **Policy is server configuration.** Which sources may create which kinds, limits per run or chat session
    (e.g. `memory_change: {max_pending_per_run: 3}`, so reviews are not trained into click-through), and whether
@@ -500,7 +509,10 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
    run waits and on what; everything that is decided lives in the subject only.
 3. **The response** is approve (a note is optional) or reject (a note is required: `respond` refuses a rejection
    without one with `400`, for every caller). Internal effect (decision 13): `pending → applied` or
-   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request. People see
+   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request *(amended 2026-12-08,
+   #378: or, for a run triggered by a PR or an issue, once the item was closed or merged after the request — unless
+   the loop's `on_pr` trigger fires on closed PRs — or, for `reconcile: head`, once the PR's head moved off the head
+   the run was triggered for; an item the host cannot be asked about counts as current)*. People see
    `applied` as "approved". The run is woken once:
    - **applied:** the run resumes at the gate and runs the step without a second gate; `approved_by` is the
      decider, and the `decision_*` variables carry the response and the note.
