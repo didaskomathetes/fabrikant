@@ -1313,5 +1313,7 @@ def test_gitlab_commit_files_start_sha_and_delete_branch(monkeypatch):
 
 
 def test_port_default_has_no_delete_branch():
+    from fabrikant.hosting.base import Provider
+
     with pytest.raises(HostingNotSupported):
-        BaseProvider.delete_branch(GitHubProvider(), "o/n", "b")
+        Provider.delete_branch(GitHubProvider(), "o/n", "b")  # the port's default, not GitHub's
