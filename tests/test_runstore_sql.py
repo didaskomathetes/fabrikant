@@ -5,6 +5,7 @@ Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt
 
 import json
 import logging
+import re
 
 import pytest
 from alembic import command
@@ -415,7 +416,8 @@ def test_session_log_warns_once_per_run_and_never_logs_event_content(sql, caplog
             log.event("message", text="private reply")
 
     assert len(caplog.records) == 1
-    assert "InvalidRecordError, IntegrityError" in caplog.text
+    # The driver's class differs per database: sqlite3.IntegrityError, psycopg.errors.ForeignKeyViolation.
+    assert re.search(r"InvalidRecordError, (IntegrityError|ForeignKeyViolation)", caplog.text)
     assert "private reply" not in caplog.text
     assert caplog.records[0].exc_info is None
 
