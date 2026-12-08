@@ -558,7 +558,10 @@ async function refreshInbox() {
     inbox.error = e.detail || e.message;
   }
   renderInboxCount();
-  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) renderInboxRows();
+  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) {
+    syncInboxKindSelect();
+    renderInboxRows();
+  }
 }
 
 // Past decisions of the current filter; `reset` starts at the first page, else the next page is appended.
@@ -578,6 +581,7 @@ async function loadPast(reset) {
   } catch (e) {
     inbox.pastError = e.detail || e.message;
   }
+  syncInboxKindSelect();
   renderInboxRows();
 }
 
@@ -591,9 +595,48 @@ function renderInboxCount() {
   $("#inboxlink").title = t("inbox.navTitle", { n });
 }
 
+// options: [value, text, title?]; a title becomes the option's tooltip.
+function inboxSelectOptions(value, options) {
+  return options
+    .map(([v, text, title]) => `<option value="${esc(v)}"${title ? ` title="${esc(title)}"` : ""}${v === value ? " selected" : ""}>${esc(text)}</option>`)
+    .join("");
+}
+
 function inboxSelect(id, label, value, options) {
-  const opts = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
-  return `<label>${esc(label)} <select id="${id}">${opts}</select></label>`;
+  return `<label>${esc(label)} <select id="${id}">${inboxSelectOptions(value, options)}</select></label>`;
+}
+
+// Kind filter options: every request kind, plus the legacy run_gate pseudo-kind (a run paused before gates
+// became decision requests) only while such an item is listed or it is the selected filter (#395). Kinds
+// the server lists that the UI does not know are offered too. No two options share a label: a duplicate
+// label gets its kind appended.
+function inboxKindOptions(r) {
+  const list = r.status === INBOX_OPEN ? visibleInboxItems() : inbox.past || [];
+  const listed = new Set(list.map((i) => i.kind));
+  const kinds = new Set(INBOX_KINDS.filter((k) => k !== INBOX_RUN_GATE || listed.has(k) || r.kind === k));
+  for (const k of listed) kinds.add(k);
+  if (r.kind) kinds.add(r.kind);
+  const seen = new Set();
+  const options = [["", t("inbox.all")]];
+  for (const k of kinds) {
+    let label = inboxKindLabel(k);
+    if (seen.has(label)) label = `${label} (${k})`;
+    seen.add(label);
+    options.push([k, label, tOr(`inbox.kindHint.${k}`, "")]);
+  }
+  return options;
+}
+
+// After a refresh: update the kind filter's options in place, but only when they change (rewriting an
+// open select would close it).
+function syncInboxKindSelect() {
+  const sel = $("#inbox-kind");
+  if (!sel || !inbox.route) return;
+  const html = inboxSelectOptions(inbox.route.kind, inboxKindOptions(inbox.route));
+  if (sel.dataset.opts !== html) {
+    sel.innerHTML = html;
+    sel.dataset.opts = html;
+  }
 }
 
 // List page: the filter bar is rendered per route (an auto-refresh must not close an open
@@ -603,19 +646,17 @@ function renderInbox() {
   const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
   for (const i of inbox.items || []) if (i.project) names.add(i.project);
   if (r.project) names.add(r.project);
-  const kinds = new Set(INBOX_KINDS);
-  for (const i of inbox.items || []) kinds.add(i.kind);
-  if (r.kind) kinds.add(r.kind);
   const all = [["", t("inbox.all")]];
   const open = r.status === INBOX_OPEN;
   $("#inbox").innerHTML = `<div class="inboxhead"><h2>${esc(t(open ? "inbox.title" : "inbox.titlePast"))}</h2></div>
     <div class="histfilters inboxfilters">
       ${inboxSelect("inbox-status", t("inbox.filter.status"), r.status, INBOX_STATUSES.map((s) => [s, t(`inbox.status.${s}`)]))}
       ${inboxSelect("inbox-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
-      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, all.concat([...kinds].map((k) => [k, inboxKindLabel(k)])))}
+      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, inboxKindOptions(r))}
       ${open ? inboxSelect("inbox-sort", t("inbox.sort"), inbox.sort, Object.keys(INBOX_SORTS).map((s) => [s, t(`inbox.sortBy.${s}`)])) : ""}
     </div>
     <div id="inbox-rows"></div>`;
+  syncInboxKindSelect();
   renderInboxRows();
 }
 
