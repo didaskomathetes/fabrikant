@@ -668,3 +668,12 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .drrespond textarea { font-family: var(--mono); font-size: 12px; background: var(--panel2); color: var(--text); border: 1px solid var(--line); padding: 6px; }
 .pdexpand { float: right; font-size: 11px; padding: 0 6px; }
 .pdfullfile .lineno { display: inline-block; min-width: 4em; color: var(--dim); user-select: none; }
+
+/* A decision being sent (issue #377): its controls are disabled, the clicked one spins beside its busy label. */
+button[aria-busy="true"] { cursor: progress; }
+button[aria-busy="true"]::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; vertical-align: -1px;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: fabrikant-spin .8s linear infinite;
+}
+@keyframes fabrikant-spin { to { transform: rotate(360deg); } }

@@ -325,6 +325,8 @@
   "inbox.back": "alle Freigaben",
   "inbox.openRun": "Run-Log öffnen",
   "inbox.decided": "Diese Anfrage ist nicht mehr offen.",
+  "decision.sending": "wird gesendet …",
+  "decision.pushing": "wird gepusht …",
   "inbox.unknownKind": "unbekannte Art von Anfrage: {kind}",
   "inbox.titlePast": "Freigaben — vergangene Entscheidungen",
   "inbox.filter.status": "Status",
