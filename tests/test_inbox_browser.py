@@ -12,6 +12,8 @@ from helpers import put_run, stored_run
 from test_ui_browser import (  # noqa: F401
     RUN_ID_APPROVAL,
     RUN_ID_APPROVAL_OLD,
+    RUN_RECORD_APPROVAL,
+    RUN_RECORD_APPROVAL_OLD,
     fabrikant_home,
     fabrikant_url,
     page,
@@ -148,6 +150,43 @@ def test_filter_by_project_kind_and_legacy_links(page, fabrikant_url, two_projec
     assert page.evaluate("location.hash") == "#/requests?kind=run_gate"
     _goto(page, fabrikant_url, f"#/approvals/run_gate/{RUN_ID_APPROVAL}?project=uitest")  # an older link
     page.wait_for_selector("#inbox [data-act=inbox-approve]")
+
+
+def _kind_options(page) -> list[tuple[str, str, str]]:
+    return page.evaluate(
+        "[...document.querySelectorAll('#inbox-kind option')].map((o) => [o.value, o.textContent, o.title])"
+    )
+
+
+def _assert_unique_labels(options) -> None:
+    labels = [label for _value, label, _title in options]
+    assert len(labels) == len(set(labels)), labels
+
+
+def test_kind_filter_offers_the_legacy_run_gate_only_when_one_is_listed(page, fabrikant_url, two_projects):
+    """#395: without a legacy paused run there is no run_gate option; no two kind options share a label."""
+    for record in (RUN_RECORD_APPROVAL, RUN_RECORD_APPROVAL_OLD):
+        put_run("uitest", {**record, "status": "pass"})
+    _open_inbox(page)
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 1")
+    options = _kind_options(page)
+    values = [v for v, _label, _title in options]
+    assert "run_gate" not in values
+    assert {"git_push", "human_input", "step_run", "spec_change"} <= set(values)
+    _assert_unique_labels(options)
+    _goto(page, fabrikant_url, "#/requests?kind=run_gate")  # a deep link keeps its filter selectable
+    page.wait_for_function("document.querySelector('#inbox-kind').value === 'run_gate'")
+    _assert_unique_labels(_kind_options(page))
+
+
+def test_kind_filter_labels_the_legacy_run_gate_apart_from_step_run(page, fabrikant_url, two_projects):
+    """#395: with a legacy paused run both run_gate and step_run are offered, with distinct labels."""
+    _open_inbox(page)
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 3")
+    options = {v: (label, title) for v, label, title in _kind_options(page)}
+    assert options["run_gate"][0] != options["step_run"][0]
+    assert options["run_gate"][1]  # the tooltip explains the legacy kind
+    _assert_unique_labels(_kind_options(page))
 
 
 def test_request_page_shows_per_file_diff_protected_first(page, fabrikant_url, two_projects):

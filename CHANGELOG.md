@@ -288,6 +288,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The approvals inbox's kind filter no longer lists "run gate" twice (#395): the legacy `run_gate` pseudo-kind (a run
+  paused before gates became decision requests) is labelled "run gate (legacy)" / "Run-Gate (alt)" with a tooltip,
+  and is offered only while such a run is in the current list or it is the selected filter. No two kind options share
+  a label; a test keeps the `inbox.kind.*` labels unique per language.
+
 - Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
   fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
   the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick
