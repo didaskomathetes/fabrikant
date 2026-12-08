@@ -253,3 +253,19 @@ def test_a_bundled_spec_cannot_change(tmp_path, monkeypatch):
         spec_change.spec_source("demo")
     with pytest.raises(RequestInvalid, match="unknown project"):
         spec_change.spec_source("nope")
+
+
+@pytest.mark.parametrize("request_id", ["main", "dr_../../main", "dr_ABC", "dr_1234567\nx", "dr_"])
+def test_a_target_request_writes_only_its_own_branch(request_id):
+    """M5: the branch is written outside the push service, so anything but fabrikant/spec-change/<request id> is
+    refused before the host is asked."""
+    import dataclasses
+
+    from fabrikant.decisions.model import DecisionRequest
+
+    req = DecisionRequest(
+        id="dr_" + "a" * 24, kind="spec_change", source="s", subject={}, requested_by="s", requested_at="t"
+    )
+    assert spec_change.branch_name(req) == "fabrikant/spec-change/dr_" + "a" * 24
+    with pytest.raises(RequestInvalid, match="fabrikant/spec-change"):
+        spec_change.branch_name(dataclasses.replace(req, id=request_id))

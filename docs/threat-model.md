@@ -93,7 +93,7 @@ Boundaries that matter, in order of how much they carry:
 | Per-run agent container (cap-drop, read-only, limits) | 1, 2 | ADR 0054 | Opt-in; image/host-exec points open |
 | Fetcher: approval by domain/URL, SSRF guard, scan stages A/B/C (C = in-process detector; scan is signal only, a verdict never grants capability), quarantine, ledger | 4 | ADR 0060 | Accepted (2026-11-19) |
 | Chat copilot: tools only for logged-in users (no tools with auth `none`, the API token or `fabrikant chat`); one read-only tool set (specs, runs, logs, schedule, decision requests; nothing that starts, pauses or decides, no connections or secrets), masked and size-limited, RBAC per tool checked in the registry, acting as `chat:<user>` that never responds; CLI providers only in the sandbox, behind a chat egress profile of their own (Docker network + proxy; Kubernetes chat pods + chat proxy + NetworkPolicies, verified by the isolation gate and `helm test`), reaching the tools on a listener of their own (only `POST /api/chat/mcp`) with a token per chat request bound to the user (memory only, hash in the server, expiry, call budget); at most two chat CLI executions per user; HTTP providers get the same tools as function calling, run in-process | 1, 3 | ADR 0078 "Chat copilot", ADR 0064 "Profiles" | Docker and Kubernetes |
-| Spec changes are `spec_change` decision requests (ADR 0078 stage 3): complete subject, stale `base_hash` and introduced secrets refused, only a human operator decides (a projects-directory spec: written on approval with a compare-and-set on its hash; a target-repository spec: its pull request's merge decides); the old JSON proposals and their endpoints are gone | 2, 3 | ADR 0078 | Stage 3 |
+| Spec changes are `spec_change` decision requests (ADR 0078 stage 3): complete subject, stale `base_hash`, introduced secrets and masked values on changed lines refused, only a human operator decides (a projects-directory spec: written on approval with a compare-and-set on its hash; a target-repository spec: its pull request's merge decides); the old JSON proposals and their endpoints are gone. A target-repository request commits to the branch `fabrikant/spec-change/<request id>` and opens its pull request **when it is created**, through the code-host API, outside the push service and `protected_paths`: a second push path (#338) | 2, 3 | ADR 0078 | Stage 3 |
 | MCP server: stdio only; `--read-only` wins over every opt-in; no approve/reject tools at all (run gates are decision requests only humans decide, ADR 0078; `--allow-approvals` has no effect); `spec_change` requests (`--allow-spec-write`) are off by default; secret-looking values masked; spec changes only as requests a human decides. Other mutating tools (e.g. `start_run`) are on by default unless `--read-only` | 3 | ADR 0064 | Accepted (amended 2026-11-23) |
 
 ## 6. Known gaps and residual risk
@@ -113,7 +113,7 @@ Ordered by how much damage they allow.
    - *Today:* only the local profile exists for general MCP clients; the chat copilot's tools are a narrow hosted
      profile (authentication required, a token per chat request bound to the user, roles). MCP cannot approve
      or reject at all (ADR 0078: run gates are `step_run` decision requests, decided by a human
-     principal only), and spec changes go through proposals a human applies.
+     principal only), and spec changes go through `spec_change` requests a human decides.
 2. **The chat copilot reads text that others wrote.** Specs, run logs and decision requests carry issue text,
    agent output and PR titles; a model that follows injected instructions in them can at worst read more
    fabrikant data through its tools — masked, size-limited, the same the user could read in the UI — and answer
@@ -164,8 +164,10 @@ listener (#365). With Docker, `docker inspect` shows it while the container live
 **Prompt injection** (issue text in run logs, agent output, spec comments). The worst case: the model reads more
 fabrikant data (masked, the same the user sees in the UI) and answers the user with it, or — with `spec_change`
 (#364) and an `operator` — creates a request that a human must approve in the inbox, where the whole diff is shown.
-It cannot start, stop or decide anything, read secrets or connections, or reach any host but its API and the
-listener. Residual: masking is pattern-based; a reviewer can approve their own chat's request (`self_approval`,
+For a spec in a target repository that request already writes to the code host before anyone decides: a commit with
+the complete new spec on `fabrikant/spec-change/<request id>` and a pull request (see "Interactions"); CI that runs on
+pull requests runs on it. It cannot start, stop or decide anything, read secrets or connections, or reach any host
+but its API and the listener. Residual: masking is pattern-based; a reviewer can approve their own chat's request (`self_approval`,
 #343); a human who approves without reading can accept a harmful spec (shell steps).
 
 **Exfiltration paths.** The LLM provider (by design; choose the provider as you would for the data). The chat proxy
@@ -187,7 +189,14 @@ it).
 
 **Interactions.** ADR 0075 stage 3: chat pods are created by the server's client process like step pods; when the
 run orchestrator creates pods, the chat profile and the memory-only token channel go with it. #338 (one push path):
-not touched — the chat writes no refs (`spec_change` of a target repository opens a PR through the code host, #364).
+**a second push path.** A `spec_change` of a target repository (#364) writes a ref at request creation — a commit of
+the complete spec to `fabrikant/spec-change/<request id>` and a pull request, with the server's hosting credential
+through the code-host API — outside the push service and its `protected_paths` check, and a prompt injection in the
+chat of an `operator` can trigger it. Bounds: the branch name is derived from the server-made request id only and
+checked against that pattern before anything is written (never a default or protected branch, never a name the
+creator picks); the commit changes one file, the spec at the path fabrikant resolved, with content that validated,
+adds no secret and holds no mask; it starts at the commit the spec was read from; merging stays a human's act on the
+host, under its branch protection. Tracked on #338 until every ref write goes through the push service.
 #341: auth `none` is the local-operator convention, and there the chat has no tools at all; with authentication on,
 `fabrikant chat` (the CLI) gets no tools either, so a host shell user is never a chat principal.
 

@@ -72,6 +72,8 @@ RESULT_MAX_CHARS = 2_000
 DIFF_CONTEXT_LINES = 3
 GIT_TIMEOUT_S = 10
 BRANCH_PREFIX = "fabrikant/spec-change/"
+#: The only branches a target-repository request writes (``dr_`` and the hex of a request id).
+BRANCH_RE = re.compile(re.escape(BRANCH_PREFIX) + r"dr_[0-9a-f]{8,64}")
 #: Set in a Kubernetes pod: the server's disk does not survive it, so ``PROJECTS_DIR`` is not a durable source.
 KUBERNETES_ENV = "KUBERNETES_SERVICE_HOST"
 #: ``context`` keys only fabrikant sets: the pull request of a target-repository request.
@@ -524,8 +526,12 @@ def _host(req: DecisionRequest) -> Any:
 
 
 def branch_name(req: DecisionRequest) -> str:
-    """The idempotency key of a target-repository request: its branch on the code host."""
-    return BRANCH_PREFIX + req.id
+    """The idempotency key of a target-repository request: its branch on the code host, ``fabrikant/spec-change/``
+    and the server-made request id — refused if it is anything else (this writes a ref outside the push service)."""
+    branch = BRANCH_PREFIX + req.id
+    if not BRANCH_RE.fullmatch(branch):
+        raise RequestInvalid(t("spec_change.bad_branch", branch=branch))
+    return branch
 
 
 def ensure_pull_request(req: DecisionRequest) -> dict[str, Any]:

@@ -1023,6 +1023,7 @@ MESSAGES: dict[str, str] = {
     "server.chat_mcp_listening": "[fabrikant] Chat-MCP-Endpunkt (nur POST /api/chat/mcp, nur Chat-Tokens): http://{address}",
     "k8s.runtime.no_chat_proxy": "Chat-Ausführungen auf Kubernetes brauchen den Chat-Egress-Proxy der Step-Chart ({var}): nie den Proxy der Steps",
     "chat.cli_busy": "✖ Du hast schon {limit} Chat-Anfragen auf einem CLI-Provider laufen: warte, bis eine fertig ist, oder brich eine ab.",
+    "spec_change.bad_branch": "der Branch '{branch}' wird nicht geschrieben: eine Spec-Änderung schreibt nur fabrikant/spec-change/<Anfrage-ID>",
     "spec_change.base_hash_required": "base_hash nötig: der `_hash` der gelesenen Spec (get_spec)",
     "spec_change.commit_message": "fabrikant: Spec-Änderung für {project}\n\nFabrikant-Decision: {id}",
     "spec_change.decided_on_host": "diese Spec liegt in einem Ziel-Repository: das Mergen oder Schließen ihres Pull Requests auf dem Code-Host entscheidet ({url})",
