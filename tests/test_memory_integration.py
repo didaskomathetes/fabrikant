@@ -27,7 +27,7 @@ from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 from fabrikant import auth, cli, config, mcp_server
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.copilot import tools
-from fabrikant.decisions import memory_change, service
+from fabrikant.decisions import memory_change, service, staleness
 from fabrikant.decisions import store as decision_store
 from fabrikant.decisions.model import (
     Actor,
@@ -278,11 +278,14 @@ def test_a_stale_update_is_refused_at_creation(project):
 
 def test_an_update_that_lost_the_race_becomes_stale_and_writes_nothing(project):
     mid = _create()
-    first, second = _update(mid, body="first"), _update(mid, body="second")
+    first, second, third = (_update(mid, body=body) for body in ("first", "second", "third"))
     assert _approve(first).status is S.APPLIED
-    assert "version 2" in service.detail(second.id)["stale_reason"]
     lost = _approve(second)
     assert lost.status is S.STALE and "version 2" in (lost.result or "")
+    shown = service.detail(third.id)  # a human's read stores it stale (#378)
+    assert shown["status"] == S.STALE and "version 2" in shown["stale_reason"]
+    with pytest.raises(RequestConflict):
+        _approve(third)
     assert [v.content.body for v in memory_store().history(mid)] == [CONTENT["body"], "first"]
 
 
@@ -334,10 +337,22 @@ def test_project_rules(project):
 
 
 def test_a_request_made_for_a_run_records_the_run(project):
+    from helpers import put_run
+
+    put_run(project, {"id": "20261208-build", "loop": "t", "status": "pass", "started": "2026-12-08T00:00:00"})
     req = memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, run_id="20261208-build")
     assert req.subject["source_run_id"] == "20261208-build"
     _approve(req)
     assert _current(req.subject["memory_id"])["source_run_id"] == "20261208-build"
+
+
+@pytest.mark.parametrize("run_id", ["no-such-run", "20261208-elsewhere", "bad\nid"])
+def test_a_proposal_cannot_claim_a_run_that_is_not_this_projects(project, run_id):
+    from helpers import put_run
+
+    put_run("other", {"id": "20261208-elsewhere", "loop": "t", "status": "pass", "started": "2026-12-08T00:00:00"})
+    with pytest.raises(RequestInvalid, match="existing run"):
+        memory_change.propose(AGENT, op="create", project=project, memory=CONTENT, run_id=run_id)
 
 
 # ---------------------------------------------------------------- d. hard delete
@@ -372,8 +387,9 @@ def test_hard_delete_removes_every_version_and_the_refs_stay(project):
     assert memory_store().run_refs("20261208-000000-t") == [
         {"run_id": "20261208-000000-t", "memory_id": mid, "version": 2, "content_hash": v2["content_hash"]}
     ]
-    assert "deleted" in service.detail(pending.id)["stale_reason"]
-    assert _approve(pending).status is S.STALE
+    assert staleness.reconcile_pending() == [pending.id]  # nobody has to open it
+    stored = service.get(pending.id)
+    assert stored.status is S.STALE and "deleted" in (stored.result or "")
     with pytest.raises(MemoryNotFound):
         memory_api.delete_payload(mid, admin)
 

@@ -1144,7 +1144,7 @@ MESSAGES: dict[str, str] = {
     "memory.bad_limit": "limit must be a number, got '{limit}'",
     "memory.delete_forbidden": "{actor} may not delete memories: a hard delete needs a person with the admin role",
     "memory_change.reason_invalid": "reason must be a text of at most {limit} characters",
-    "memory_change.source_run_invalid": "source_run_id must be a run id",
+    "memory_change.source_run_invalid": "source_run_id must be the id of an existing run of the memory's project",
     "memory_change.unknown_project": "unknown project: {project}",
     "memory_change.memory_id_required": "update and expire need memory_id (mem_…)",
     "memory_change.not_found": "memory not found: {id}",
