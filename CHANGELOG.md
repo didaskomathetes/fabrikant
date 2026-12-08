@@ -298,7 +298,10 @@ All notable changes to fabrikant are documented here. The format follows
   filter `approval_queued` (`needs_approval` now finds only runs awaiting a human); the run view and the modal show
   who approved and when plus the place in line; MCP `queue_status` has `queued_resumes`; `fabrikant runs` and `runs
   show` print `approval_queued`.
-
+- The approvals inbox's kind filter no longer lists "run gate" twice (#395): the legacy `run_gate` pseudo-kind (a run
+  paused before gates became decision requests) is labelled "run gate (legacy)" / "Run-Gate (alt)" with a tooltip,
+  and is offered only while such a run is in the current list or it is the selected filter. No two kind options share
+  a label; a test keeps the `inbox.kind.*` labels unique per language.
 - Text quoted or posted on a code host is inert in forms that still got through: GitHub linked URLs despite the
   defusing, and mentioned people after a non-ASCII letter, `_` or `.` and through `&commat;`-style entities (escalation
   notices, PR reviews, issue titles in comments); escalation notices also no longer cross-reference GitLab merge
