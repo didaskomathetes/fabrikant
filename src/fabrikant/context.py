@@ -45,13 +45,14 @@ def missing_vars(text: str, ctx: Mapping[str, object]) -> list[str]:
     return sorted({name for name in _PLACEHOLDER_RE.findall(text) if name not in ctx})
 
 
-# Prompt tags that separate data from instructions (`<untrusted>`, `<context>`). Neutralized
-# in the content so text cannot close a block or fake a "trusted" block.
-_PROMPT_TAG_RE = re.compile(r"<(?=\s*/?\s*(?:untrusted|context)\b)", re.IGNORECASE)
+# Prompt tags that separate data from instructions (`<untrusted>`, `<context>`, and `<human_decision>`: a human's
+# answer to a `human_input` request, ADR 0078). Neutralized in the content so text cannot close a block or fake a
+# "trusted" one.
+_PROMPT_TAG_RE = re.compile(r"<(?=\s*/?\s*(?:untrusted|context|human_decision)\b)", re.IGNORECASE)
 
 
 def neutralize_prompt_tags(text: str) -> str:
-    """Replaces ``<`` before ``untrusted``/``context`` tags (opening and closing) with ``&lt;``."""
+    """Replaces ``<`` before ``untrusted``/``context``/``human_decision`` tags (opening and closing) with ``&lt;``."""
     return _PROMPT_TAG_RE.sub("&lt;", text)
 
 

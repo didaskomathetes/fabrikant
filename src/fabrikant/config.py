@@ -382,6 +382,22 @@ def configured_workers() -> int:
     return int(os.environ.get("FABRIKANT_WORKERS", str(DEFAULT_WORKERS)))
 
 
+DEFAULT_SYSTEM_WORKERS = (
+    2  # Concurrency cap of the system lane (`lane: system`), overridable via FABRIKANT_SYSTEM_WORKERS
+)
+# Launcher shutdown: wait this long for running system-lane work (queued work is dropped). Clearly shorter than the
+# pod's grace period (Helm `terminationGracePeriodSeconds`, default 30 s) so killing the step process groups
+# afterwards still happens before SIGKILL; tests/test_system_lane.py checks the margin.
+SYSTEM_LANE_DRAIN_S = 20.0
+SHUTDOWN_KILL_MARGIN_S = 10.0  # grace period left after the drain for killing step processes and exiting
+SYSTEM_LANE_STEP_TIMEOUT_S = 120  # default timeout of shell steps in `lane: system` loops (shell default: 600)
+
+
+def configured_system_workers() -> int:
+    """Concurrency cap of the system lane (FABRIKANT_SYSTEM_WORKERS, default :data:`DEFAULT_SYSTEM_WORKERS`)."""
+    return int(os.environ.get("FABRIKANT_SYSTEM_WORKERS", str(DEFAULT_SYSTEM_WORKERS)))
+
+
 LAUNCHER_ENV = "FABRIKANT_LAUNCHER"
 DEFAULT_LAUNCHER = "inprocess"  # Execution substrate for runs (launcher.registry)
 
@@ -474,7 +490,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH`",
         "`127.0.0.1`",
     ),
-    EnvVar("FABRIKANT_URL", _S, "Base URL of the running API, used by the relay dispatcher", "`http://127.0.0.1:8321`"),
+    EnvVar(
+        "FABRIKANT_URL",
+        _S,
+        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
+        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "`http://127.0.0.1:8321`",
+    ),
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
     EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),
@@ -507,12 +529,28 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "a key file under the state directory",
         secret=True,
     ),
-    EnvVar("FABRIKANT_WORKERS", _R, "Worker pool size for trigger runs", "`4`"),
+    EnvVar(
+        "FABRIKANT_WORKERS",
+        _R,
+        "Worker pool size for trigger runs (loops with `lane: system` use the system lane instead)",
+        "`4`",
+    ),
+    EnvVar(
+        "FABRIKANT_SYSTEM_WORKERS",
+        _R,
+        "Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's "
+        "own queue, never in the worker pool",
+        "`2`",
+    ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
-    EnvVar("FABRIKANT_MCP_ALLOW_APPROVALS", _R, "Truthy: the MCP server offers approve and reject"),
-    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: the MCP server offers spec change proposals"),
+    EnvVar(
+        "FABRIKANT_MCP_ALLOW_APPROVALS",
+        _R,
+        "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
+    ),
+    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),
@@ -541,6 +579,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_URL",
+        _L,
+        "Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs "
+        "authentication)",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_LISTEN",
+        _L,
+        "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
+        "network; needs authentication",
+    ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
         "FABRIKANT_SANDBOX_RUNTIME",
@@ -560,6 +610,23 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
         "`required`",
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_UNREACHABLE",
+        _X,
+        "Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_MCP",
+        _X,
+        "Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_CHAT_PROXY_URL",
+        _X,
+        "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
     ),
     EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
     EnvVar(
@@ -606,6 +673,38 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),
+    EnvVar(
+        "FABRIKANT_CHAT_SANDBOX_NETWORK",
+        _X,
+        "Docker network of the chat copilot's CLI containers",
+        "`fabrikant-chat-sandbox`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_TOKEN",
+        _X,
+        "Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory)",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_CHAT_SANDBOX_SUBNET", _X, "Subnet of the chat sandbox network", "`172.29.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_SUBNET",
+        _X,
+        "Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker)",
+        "`172.30.0.0/16`",
+    ),
+    EnvVar("FABRIKANT_CHAT_EGRESS_PORT", _X, "Host port of the chat egress proxy", "`8898`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_PROXY_URL",
+        _X,
+        "Proxy URL as the chat containers see it",
+        "the fabrikant chat egress proxy",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_ALLOWLIST",
+        _X,
+        "Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host",
+    ),
     EnvVar("FABRIKANT_ENV_FILE", _H, "Env file with the GitHub tokens", "`~/.config/fabrikant/fabrikant.env`"),
     EnvVar(
         "FABRIKANT_COMMIT_VIA", _H, "How commits are pushed: `git` or `api` (the project's `commit_via` wins)", "`git`"
@@ -634,6 +733,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_PROJECT_ENV_FILE",
         _H,
         "Marks the env file as project-specific for subprocesses of a run",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_PROTECTED_PATHS",
+        _H,
+        "The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: "
+        "`python -m fabrikant.push` enforces them (ADR proposal 0078)",
         internal=True,
     ),
     EnvVar(

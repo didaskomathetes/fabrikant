@@ -19,6 +19,8 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
+- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
+  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
 """
 
 from __future__ import annotations
@@ -634,7 +636,7 @@ class GitLabProvider(Provider):
         raise HostingNotSupported("gitlab: native issue dependencies (GitHub-only, ADR 0031)")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         actions = []
         for f in files:
             if f.get("deleted"):
@@ -642,7 +644,10 @@ class GitLabProvider(Provider):
             else:
                 actions.append({"action": "create", "file_path": f["path"], "content": f["content"]})
         payload: dict[str, Any] = {"branch": branch, "commit_message": message, "actions": actions}
-        if start_branch:
+        if start_sha:
+            # branch does not exist yet — base it on the commit ``start_sha`` (GitLab creates it)
+            payload["start_sha"] = start_sha
+        elif start_branch:
             # branch does not exist yet — base it on ``start_branch`` (GitLab creates it)
             payload["start_branch"] = start_branch
         if author:
@@ -650,6 +655,15 @@ class GitLabProvider(Provider):
             payload["author_email"] = author.get("email", "")
         res = self._request("POST", f"/projects/{self._pid(ref)}/repository/commits", payload)
         return str(res["id"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._request(
+                "DELETE", f"/projects/{self._pid(ref)}/repository/branches/{urllib.parse.quote(branch, safe='')}"
+            )
+        except urllib.error.HTTPError as e:
+            if e.code != 404:  # already gone
+                raise
 
     # -- git over HTTP ---------------------------------------------------------
     def git_http_headers(self, remote: str) -> dict[str, str]:

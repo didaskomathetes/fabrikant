@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from .decisions import spec_change, staleness
+from .decisions.model import DecisionsUnsupported
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -31,8 +33,12 @@ from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
-from .steps import _notify
+from .steps import _notify, escalation
 from .steps.notify import alert_summary
+
+#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
+#: of the other pending decision requests (#378).
+HUMAN_INPUT_RECONCILE_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -405,11 +411,23 @@ class Scheduler(threading.Thread):
                 except Exception as e:
                     print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
+    @staticmethod
+    def _wake_decided(key: str) -> None:
+        """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
+        from .chat import wake_decided_runs
+
+        project, _, loop = key.partition("/")
+        try:
+            wake_decided_runs(project, loop or None)
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; "Resume" or a restart wakes them
+            print(_t("scheduler.wake_decided_failed", key=key, e=e))
+
     def tick(self):
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
-        pause.resume_expired()
+        for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
+            self._wake_decided(key)
         now = config.utcnow()
         local = datetime.now()
         # The one-time store (schedule view) must not block cron/file/issue/PR.
@@ -423,6 +441,11 @@ class Scheduler(threading.Thread):
                 continue
             with project_github(spec):  # Polls with the project's tokens
                 self._tick_project(name, spec, now, local)
+        if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
+            with staleness.host_lookups():  # one host lookup per item and branch for the whole poll
+                self._reconcile_human_input(projects)
+                self._reconcile_stale_requests()
+            self._mirror_spec_changes(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
         try:
@@ -430,6 +453,38 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError) as e:  # z. B. defekter Ketten-Store: Trigger laufen weiter
             print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
+
+    def _reconcile_human_input(self, projects: dict) -> None:
+        """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
+        item makes it stale. Never stops the tick."""
+        try:
+            escalation.reconcile_open_requests(projects)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.human_input_reconcile_failed", e=e))
+
+    @staticmethod
+    def _reconcile_stale_requests() -> None:
+        """Pending decision requests whose subject no longer applies become ``stale`` and their runs end (ADR 0078,
+        #378): a moved ``git_push`` branch, a merged PR or a new head of a ``step_run`` gate, a changed spec file.
+        A host error leaves a request pending. Never stops the tick."""
+        from .chat import wake_waiting_run
+
+        try:
+            staleness.reconcile_pending(wake=wake_waiting_run)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.stale_reconcile_failed", e=e))
+
+    def _mirror_spec_changes(self, projects: dict) -> None:
+        """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,
+        a closed one rejects it. Never stops the tick."""
+        try:
+            spec_change.mirror_pull_requests(projects)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.spec_change_mirror_failed", e=e))
 
     def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, minute: str, local: datetime) -> None:
         """Cron trigger: at most one fire per minute.

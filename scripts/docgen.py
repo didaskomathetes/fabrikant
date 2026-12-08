@@ -181,7 +181,6 @@ def render_mcp() -> str:
     offered = {
         mcp_server.Gate.READ: "always",
         mcp_server.Gate.MUTATING: "unless `--read-only`",
-        mcp_server.Gate.APPROVAL: "with `--allow-approvals`",
         mcp_server.Gate.SPEC_WRITE: "with `--allow-spec-write`",
     }
     rows = []

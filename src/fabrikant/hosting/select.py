@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .base import GITHUB_HOST, Provider, repo_host
+from .base import GITHUB_HOST, Provider, SignedPush, repo_host
 from .compat import as_provider
 from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
 from .registry import get_factory
@@ -94,6 +94,14 @@ def provider_for_remote(remote: str, spec: dict | None = None) -> Provider:
     spec = spec if spec is not None else current_spec()
     kind = str(spec.get(HOSTING_KEY) or "").strip().lower() or _infer_kind(remote, spec)
     return as_provider(get_factory(kind)(None, spec, "dev"))
+
+
+def signed_push_host(spec: dict | None = None, remote: str | None = None) -> SignedPush | None:
+    """The project's code host as :class:`SignedPush` (ADR proposal 0078, decision 9), ``None`` if its adapter
+    lacks the capability. ``remote``: the project's origin URL, which picks the host when ``hosting:`` is unset."""
+    spec = spec if spec is not None else current_spec()
+    provider = provider_for_remote(remote, spec) if remote else get_provider(spec=spec)
+    return provider if isinstance(provider, SignedPush) else None
 
 
 def subprocess_env(spec: dict | None = None) -> dict[str, str]:

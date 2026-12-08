@@ -914,3 +914,27 @@ def test_cron_chain_pending_tolerates_corrupt_store(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     spec = {"loops": {"l": {"triggers": [{"type": "cron", "cron": "* * * * *"}]}}}
     assert _cron_chain_pending("p", "l", spec) is False
+
+
+# ---------------------------------------------------------------- the stale check of decision requests (#378)
+def test_tick_checks_pending_requests_for_staleness_every_reconcile(projects_dir, monkeypatch):
+    from fabrikant import chat
+    from fabrikant.decisions import staleness
+
+    calls = []
+    monkeypatch.setattr(staleness, "reconcile_pending", lambda wake=None: calls.append(wake) or [])
+    s = _FakeSched()
+    for _ in range(scheduler.HUMAN_INPUT_RECONCILE_TICKS):
+        s.tick()
+    assert calls == [chat.wake_waiting_run]  # once per reconcile period, ending runs with the server's waker
+
+
+def test_a_failing_stale_check_never_stops_the_tick(monkeypatch, capsys):
+    from fabrikant.decisions import staleness
+
+    def broken(wake=None):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(staleness, "reconcile_pending", broken)
+    Scheduler._reconcile_stale_requests()
+    assert "database is locked" in capsys.readouterr().out

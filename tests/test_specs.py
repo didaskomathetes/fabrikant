@@ -345,6 +345,7 @@ def test_step_validators_map_covers_all_inline_types():
     """Jeder Step-Type mit Typ-spezifischer Validierung hat einen Eintrag in der Map."""
     assert set(specs._STEP_VALIDATORS) == {
         "shell",
+        "git",
         "http",
         "llm",
         "state",

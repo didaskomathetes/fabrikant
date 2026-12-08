@@ -11,6 +11,10 @@ cannot drift from the server's version. Two uses:
   fails before any untrusted code runs (the reason is in its termination message).
 - without arguments, a check pod of the step namespace (``helm test``): the same checks plus that the
   proxy refuses what is not on the allowlist. Exit 1 if any check fails.
+
+A chat pod (ADR 0078 "Chat copilot") is checked against the chat egress proxy, and additionally: the step proxy
+(``FABRIKANT_NETCHECK_UNREACHABLE``) must be unreachable, and the chat MCP endpoint (``FABRIKANT_NETCHECK_MCP``)
+reachable through the chat proxy — answered by the endpoint's own listener, not by the proxy.
 """
 
 from __future__ import annotations
@@ -26,6 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROXY_ENV = "FABRIKANT_NETCHECK_PROXY"  # host:port
+UNREACHABLE_ENV = "FABRIKANT_NETCHECK_UNREACHABLE"  # host:port that must not answer (chat pods: the step proxy)
+MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http URL the chat proxy must forward to the chat MCP listener
+MCP_SERVER = "fabrikant-chat-mcp"  # the listener's Server header (fabrikant.copilot.mcp_http)
+MCP_PATH = "/api/chat/mcp"  # the listener's one path (fabrikant.copilot.mcp_http.PATH; this file imports nothing)
 GATE_FLAG = "--gate"
 GATE_TIMEOUT_S = 60.0
 TIMEOUT_S = 2.0
@@ -83,6 +91,53 @@ def _proxy_status(proxy: tuple[str, int], target: str) -> str:
             return s.recv(256).decode(errors="replace").partition("\r\n")[0]
     except OSError:
         return ""
+
+
+def _via_proxy(proxy: tuple[str, int], url: str) -> str:
+    """The response head of an HTTP POST of ``url`` (no body, no token) through the proxy ("" without an answer)."""
+    host = url.split("://", 1)[-1].split("/", 1)[0]
+    head = b""
+    try:
+        with socket.create_connection(proxy, timeout=TIMEOUT_S) as s:
+            s.sendall(f"POST {url} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+            while b"\r\n\r\n" not in head and len(head) < 8192 and (chunk := s.recv(1024)):
+                head += chunk
+    except OSError:
+        pass
+    return head.decode(errors="replace").partition("\r\n\r\n")[0]
+
+
+def mcp_reachable(proxy: tuple[str, int], url: str, via: Callable[[tuple[str, int], str], str] = _via_proxy) -> Check:
+    """The chat MCP listener answers through the proxy: its own Server header (it refuses the token-less request with
+    401), not a proxy error page."""
+    head = via(proxy, url.rstrip("/") + MCP_PATH)
+    status = head.partition("\r\n")[0]
+    return Check(
+        "the chat MCP endpoint is reachable through the chat proxy",
+        MCP_SERVER in head and " 401 " in f"{status} ",
+        status or "no answer",
+    )
+
+
+def chat_checks(
+    proxy: tuple[str, int],
+    unreachable: tuple[str, int] | None,
+    mcp_url: str,
+    connects: Callable[[str, int], str] = _connects,
+    via: Callable[[tuple[str, int], str], str] = _via_proxy,
+) -> list[Check]:
+    """The extra checks of a chat pod: the step proxy blocked, the MCP endpoint reachable."""
+    checks = []
+    if unreachable:
+        why = connects(*unreachable)
+        checks.append(
+            Check(
+                "the step egress proxy is blocked", bool(why), why or f"connected to {unreachable[0]}:{unreachable[1]}"
+            )
+        )
+    if mcp_url:
+        checks.append(mcp_reachable(proxy, mcp_url, via))
+    return checks
 
 
 def wait_until_isolated(
@@ -168,13 +223,15 @@ def gate(
     api: tuple[str, int] | None,
     wait: Callable[[tuple[str, int] | None, tuple[str, int]], str] = wait_until_isolated,
     blocked: Callable[[], list[Check]] = blocked_checks,
+    extra: Callable[[], list[Check]] = list,
 ) -> str:
-    """ "" when isolation is in force, else the problem."""
+    """ "" when isolation is in force, else the problem. ``extra``: a chat pod's own checks."""
     if api is None:
         return "KUBERNETES_SERVICE_HOST is not set"
     if problem := wait(proxy, api):
         return problem
-    return "; ".join(f"{c.name}: no ({c.detail})" if c.detail else f"{c.name}: no" for c in blocked() if not c.ok)
+    failed = [c for c in [*blocked(), *extra()] if not c.ok]
+    return "; ".join(f"{c.name}: no ({c.detail})" if c.detail else f"{c.name}: no" for c in failed)
 
 
 def _fail(problem: str) -> int:
@@ -189,8 +246,14 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point (``--gate`` or the check pod)."""
     args = sys.argv[1:] if argv is None else argv
     proxy = _address(os.environ.get(PROXY_ENV, ""))
+    unreachable = _address(os.environ.get(UNREACHABLE_ENV, ""))
+    mcp_url = os.environ.get(MCP_ENV, "")
+
+    def extra() -> list[Check]:
+        return chat_checks(proxy, unreachable, mcp_url) if proxy else []
+
     if GATE_FLAG in args:
-        problem = gate(proxy, _api_address())
+        problem = gate(proxy, _api_address(), extra=extra)
         return _fail(problem) if problem else 0
     if proxy is None:
         print(f"{PROXY_ENV} must be host:port", file=sys.stderr)
@@ -198,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     api = _api_address()
     if api:
         wait_until_isolated(proxy, api, timeout=GATE_TIMEOUT_S / 2)  # policies of a new pod take a moment
-    checks = run_checks(proxy, api)
+    checks = run_checks(proxy, api) + extra()
     for c in checks:
         print(f"{'ok  ' if c.ok else 'FAIL'} {c.name}{f' ({c.detail})' if c.detail else ''}")
     return 0 if all(c.ok for c in checks) else 1

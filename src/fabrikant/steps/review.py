@@ -28,7 +28,7 @@ from ..review_worktree import discarding_changes
 from ..runmodel import AcceptanceStatus, FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
-from .extra_context import render_extra_context
+from .extra_context import render_extra_context, with_human_decision
 
 _REVIEW_TEMPLATE = (
     "You are an independent reviewer with a fresh context. You were NOT part of the work below.\n"
@@ -161,7 +161,7 @@ def _step_review(ctx: dict, step: dict, emit) -> dict:
         prompt = _substitute(pf.read_text(encoding="utf-8").strip(), ctx)
     else:
         prompt = _REVIEW_TEMPLATE.replace("{target}", target)
-    prompt += render_extra_context(ctx, step, emit)
+    prompt = with_human_decision(prompt + render_extra_context(ctx, step, emit), ctx)
     backend = _resolve_backend(step)
     res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
     if not res.get("ok"):

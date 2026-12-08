@@ -137,7 +137,7 @@ from pathlib import Path
 REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|changes_requested) sha=([0-9a-f]{40}) -->")
 REPLY_MARKER = "<!-- fabrikant-reply -->"  # old form without keys (still recognized)
 REPLY_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-reply(?: re=([\w,-]+))? -->")
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
 
 
 def _strip_markers(text: str) -> str:
@@ -177,6 +177,9 @@ HUMAN_LABEL = "needs human"
 ESCALATION_KINDS = ("blocked", "stalled", "exhausted", "scope", "access")
 BUILDER_ESCALATION_KINDS = ("blocked", "scope")  # only these may be set by the builder via draft
 ESCALATE_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-escalate kind=(\w+)(?: re=([\w,-]+))? -->")
+# fabrikant's notification about a human_input request (ADR 0078 stage 2; same format as
+# NOTICE_MARKER in fabrikant/steps/escalation.py): a notice, never review input — the answer is in fabrikant.
+HUMAN_INPUT_NOTICE_RE = re.compile(r"<!-- fabrikant-human-input id=dr_[0-9a-f]+ event=[\w-]+ -->")
 DEFAULT_STALL_ROUNDS = 2
 WAIT_STATES = {
     "BLOCKED": "Branch-Protection blockiert (Pflicht-Review/-Checks) — Mensch nötig",
@@ -784,7 +787,8 @@ def new_comments(
 ) -> list[dict]:
     """Unanswered foreign comments: no own reply marker in the text, key neither in a
     `re=` marker on the PR nor in the (optional, old) state, no bot receipt (`is_bot_receipt`),
-    no escalation comment of the host (marker; the human answers in the fabrikant gate).
+    no escalation comment of the host (marker; the human answers in the fabrikant gate), no notice about a
+    `human_input` request (the answer reaches the builder from fabrikant, never as a comment).
     `keep_bots` set → bot comments (CI, code review bots) are dropped, except those of these accounts
     (normalized logins, e.g. QA reviewer app and Codex; empty = drop all bots)."""
     done = marker_replied_keys(items) | set(replied or {})
@@ -794,6 +798,7 @@ def new_comments(
         if i["key"] not in done
         and not REPLY_MARKER_RE.search(i["body"])
         and not ESCALATE_MARKER_RE.search(i["body"])  # host notice, not review input
+        and not HUMAN_INPUT_NOTICE_RE.search(i["body"])  # notice about a human_input request (ADR 0078)
         and not is_bot_receipt(i)
         and (keep_bots is None or not i["bot"] or i["author"] in keep_bots)
     ]
@@ -1506,8 +1511,8 @@ def escalation_comment(kind: str, why: str) -> str:
     """Text of the escalation comment (visible + marker for the escalation loop)."""
     return (
         f"**fabrikant: an einen Menschen eskaliert** (`{kind}`)\n\n{why}\n\n"
-        "Review, Reply und Merge pausieren, bis das Label entfernt ist. "
-        "Entscheidung im fabrikant-Gate: Fortsetzen, Neu zuschneiden oder Aufgeben.\n\n"
+        "Review, Reply und Merge pausieren, bis die Frage in fabrikant beantwortet ist "
+        "(Freigabe-Inbox; ein Kommentar hier beantwortet sie nicht).\n\n"
         f"{escalate_marker(kind)}"
     )
 

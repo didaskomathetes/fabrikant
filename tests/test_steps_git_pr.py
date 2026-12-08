@@ -248,8 +248,11 @@ def test_step_git_push_protected(tmp_path):
 
 
 def test_step_git_push_custom_protected(tmp_path):
+    from fabrikant.hosting import spec_context
+
     repo = _make_repo(tmp_path)
-    res = git._step_git(_ctx(repo), {"branch": "dev", "push": True, "protected": ["dev"]})
+    with spec_context({"protected_branches": ["dev"]}):  # the project key; the step-level key is deprecated
+        res = git._step_git(_ctx(repo), {"branch": "dev", "push": True})
     assert res["ok"] is False
     assert "dev" in res["summary"]
 

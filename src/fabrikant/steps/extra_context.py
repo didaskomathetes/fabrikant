@@ -30,11 +30,13 @@ order; what no longer fits is truncated or omitted, the log warns).
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..context import _cap, _substitute, prompt_block, step_workdir, untrusted_blocks
+from ..decisions.runlink import GATE_DECISIONS_CTX, HUMAN_ANSWER_CTX, HumanAnswer
 from ..gitops import process_env
 from ..i18n import t as _t
 from ..secrets import _redact
@@ -194,3 +196,26 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
     if as_context:
         out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in as_context)
     return out + untrusted_blocks(untrusted)
+
+
+# A `<human_decision>` tag anywhere in a prompt before the engine appends the real block (trigger text substituted
+# into a template, an agent's output carried on): neutralized, so only the engine's block reads as the human's answer.
+_HUMAN_DECISION_TAG_RE = re.compile(r"<(?=\s*/?\s*human_decision\b)", re.IGNORECASE)
+
+
+def with_human_decision(prompt: str, ctx: dict) -> str:
+    """``prompt`` with the trusted human decisions of the run appended (ADR 0078, "Stage 2"): the answer of the run's
+    item (``human_input``) and the ``step_run`` decisions that steer it (an earlier attempt's rejection, the note of
+    the approval it resumed from).
+
+    The engine puts the decided requests with the run's nonce under ``HUMAN_ANSWER_CTX`` and ``GATE_DECISIONS_CTX``
+    (objects: run variables cannot forge them); each block is rendered from the request by its kind, never from
+    ``decision_*`` variables. Any ``<human_decision>`` tag already in ``prompt`` is neutralized first."""
+    from ..decisions.kinds import get_kind  # loads the kind modules only here
+
+    prompt = _HUMAN_DECISION_TAG_RE.sub("&lt;", prompt)
+    answer = ctx.get(HUMAN_ANSWER_CTX)
+    given = [answer] if isinstance(answer, HumanAnswer) else []
+    gates = ctx.get(GATE_DECISIONS_CTX)
+    given += [g for g in gates if isinstance(g, HumanAnswer)] if isinstance(gates, tuple) else []
+    return prompt + "".join(get_kind(g.request.kind).prompt_block(g.request, g.nonce) for g in given)

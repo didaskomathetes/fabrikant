@@ -132,6 +132,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "retry_after": _TEXT,
     "retry_of": _TEXT,
     "replay_of": _TEXT,
+    "push_branch": _TEXT,
     "golden": _TEXT,
     "attempt": _INT,
     "trigger_key": _TEXT,
@@ -182,6 +183,7 @@ _APPROVAL_FIELDS: Mapping[str, str] = {
     "pr": _TEXT,
     "pr_title": _TEXT,
     "tier": _INT,
+    "decision_request": _TEXT,
 }
 
 _TYPE_CHECKS: Mapping[str, Callable[[Any], bool]] = {

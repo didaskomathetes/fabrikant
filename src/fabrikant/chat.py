@@ -3,31 +3,51 @@
 from __future__ import annotations
 
 import contextlib
-import re
+import secrets
 import threading
+import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import auth, config, pause
+from . import auth, config, llm_cli, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
-from .engine import reject_run, run_loop, spawn_priority_worker, start_priority_run
+from .decisions import service as decisions
+from .decisions import spec_change, step_run
+from .decisions.kinds import get_kind
+from .decisions.model import (
+    Actor,
+    ActorKind,
+    DecisionError,
+    DecisionRequest,
+    DecisionsUnsupported,
+    NoteRequired,
+    RequestConflict,
+    RequestForbidden,
+    valid_request_id,
+)
+from .decisions.runlink import REQUEST_ROUTE, request_link, waiting_on
+from .decisions.store import MAX_PAGE, Query
+from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
+from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
-from .specs import _validate_spec, load_projects, load_spec, spec_path
+from .specs import load_projects, spec_path
 from .steps import _notify
 from .steps.notify import ChannelResult, alert_summary
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .copilot.scope import ChatScope
 
 _CHAT_MAX_TOKENS = 8000
 # Config hint for the copilot (details: docstring of `llm`). CLI providers
 # need their name in FABRIKANT_LLM_PROVIDERS — `_CLI` alone is not enough.
 _CHAT_TIMEOUT_S = 180
 
-_pending_specs: dict[str, tuple[str, Path]] = {}  # projekt -> (yaml-text, pfad)
-_pending_guard = threading.Lock()
 
 # In-flight chat requests: req_id -> {"cancel": Event}
 # Makes it possible to cancel a running chat request (UI button / POST /api/chat/cancel).
@@ -93,10 +113,13 @@ def _chat_set_state(parts: list[str], actor: str | None = None) -> str:
     if len(parts) < 2:
         return t("chat.state_format")
     loop = parts[2] if len(parts) > 2 else None
+    state = _VERB_STATE[parts[0].lower()]
     try:
-        pause.set_state(parts[1], loop, _VERB_STATE[parts[0].lower()], actor=f"chat:{actor}" if actor else "chat")
+        pause.set_state(parts[1], loop, state, actor=f"chat:{actor}" if actor else "chat")
     except ValueError as e:
         return f"✖ {e}"
+    if state != pause.DISABLED:
+        wake_decided_runs(parts[1], loop)
     scope = f"{parts[1]}/{loop}" if loop else parts[1]
     return f"✔ {scope}: {_VERB_STATE[parts[0].lower()]}"
 
@@ -114,6 +137,9 @@ def _approval_detail(ctx: dict | None) -> str:
 # repeated approve and on requeue after restart (ADR 0015).
 _resume_workers: set[str] = set()
 _resume_guard = threading.Lock()
+#: Runs whose decided request arrived while their own resume worker still held them (the worker's run paused at its
+#: next gate, and that gate was decided before the pause was written): woken once the worker lets go.
+_rewake: dict[str, DecisionRequest] = {}
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
@@ -128,6 +154,16 @@ def _revoke_approval(project: str, run_id: str) -> None:
     has meanwhile been decided (resumed/rejected), it stays unchanged."""
     with contextlib.suppress(PreconditionError):
         STORE.revoke_approval(project, run_id)
+
+
+def _release_resume_worker(run_id: str) -> None:
+    """The resume worker of ``run_id`` is done with it: allow a new one, and wake the run if its next gate was decided
+    while this worker still held it (:data:`_rewake`)."""
+    with _resume_guard:
+        _resume_workers.discard(run_id)
+        again = _rewake.pop(run_id, None)
+    if again is not None:
+        wake_waiting_run(again)
 
 
 def _start_resume_worker(project: str, run: dict) -> bool:
@@ -148,8 +184,7 @@ def _start_resume_worker(project: str, run: dict) -> bool:
         _resume_workers.add(run_id)
 
     def discard() -> None:
-        with _resume_guard:
-            _resume_workers.discard(run_id)
+        _release_resume_worker(run_id)
 
     def work(held: RunClaim) -> None:
         try:
@@ -188,15 +223,21 @@ def _start_resume_worker(project: str, run: dict) -> bool:
     return True
 
 
-def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = None) -> tuple[str, bool]:
-    """Approve/reject a needs_approval run.
+def _chat_resume(
+    project: str, run_id: str, approve: bool, actor: str | None = None, note: str = ""
+) -> tuple[str, bool]:
+    """Approve/reject a ``needs_approval`` run that has no decision request of its own (a run gate with the JSON run
+    store, or before the migration of ADR 0078 stage 2); a run that waits on a request is decided on the request
+    (:func:`decide_run_gate`) — here it only gets its link, or, when its request is decided but its wake was lost,
+    woken again.
 
     Returns (reply, resumed): resumed=True if a resume worker for the
     run exists — NOT that it has already written "running" to disk.
     If the project is at its limit (max_parallel), the approval is persisted as
     `approval_queued` and the worker waits for a slot (ADR 0015);
     the run stays needs_approval until then. False = thread start error.
-    actor: user name for the audit (``approved_by``/``rejected_by`` in the run record)."""
+    actor: user name for the audit (``approved_by``/``rejected_by`` in the run record). A rejection needs ``note``
+    (ADR 0078 decision 5), stored with the run as ``decision_note``."""
     run = get_run(run_id, project)
     if not run:
         return t("chat.run_not_found", run_id=run_id), False
@@ -206,11 +247,24 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     run.setdefault("approved_by", None)
     run.setdefault("rejected_by", None)
     detail = _approval_detail(run.get("approval") or {})
+    request_id = waiting_on(run)
+    if request_id:
+        decided = _decided_request(request_id)
+        if approve and decided is not None:
+            # Decided, but the waker's resume was dropped (loop paused or disabled meanwhile, thread start failed):
+            # wake it into the decision. No run approval is recorded — the request's response is the decision.
+            return _resume_decided(project, run, decided)
+        # The run waits on a decision request (ADR proposal 0078): only the request's response wakes it, given on
+        # the request's page (or `fabrikant requests`), where what is decided is shown.
+        return t("chat.run_waits_on_request", run_id=run["id"], link=request_link(request_id)), False
     if not approve:
+        note = (note or "").strip()
+        if not note:
+            return t("chat.reject_note_required", run_id=run["id"]), False
         # Atomic rejection (rules out a concurrent resume, ADR 0034) incl. cleanup
         # and retry-chain booking.
         try:
-            run = reject_run(project, run, actor, lambda msg: _append_run_log(project, run_id, msg))
+            run = reject_run(project, run, actor, lambda msg: _append_run_log(project, run_id, msg), note=note)
         except PreconditionError as e:
             return t("chat.cannot_reject", run_id=run["id"], error=e), False
         return t("chat.rejected", run_id=run["id"], detail=detail), False
@@ -240,15 +294,208 @@ def _chat_resume(project: str, run_id: str, approve: bool, actor: str | None = N
     return t("chat.approval_resuming", run_id=run["id"], step=run.get("waiting_step", "?"), detail=detail), True
 
 
+def decide_run_gate(
+    project: str,
+    run_id: str,
+    approve: bool,
+    note: object,
+    *,
+    actor: Actor,
+    wake: decisions.Waker | None = None,
+) -> tuple[str, bool]:
+    """``POST /api/approve|reject`` and ``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7): a
+    thin wrapper over the decision request the run waits on.
+
+    Only a human operator decides (``RequestForbidden``: the API token and agents never do), a rejection needs a
+    ``note`` (``NoteRequired``, ``400``). A run that waits on a pending ``step_run`` request gets ``respond`` for
+    ``actor`` — the request's waker resumes or ends the run; a run that waits on a request of another kind is
+    decided on that request's page (``RequestConflict`` with its link). A run without a request (JSON store) keeps
+    the run approval (:func:`_chat_resume`). ``wake``: the request's waker (default: the server's,
+    :func:`wake_waiting_run`). Returns (reply, resumed) like :func:`_chat_resume`."""
+    if actor.kind is ActorKind.MACHINE:
+        raise RequestForbidden(t("decisions.respond_machine", actor=actor.name))
+    if not actor.may_respond:
+        raise RequestForbidden(t("decisions.respond_forbidden", actor=actor.name))
+    if note is not None and not isinstance(note, str):
+        raise NoteRequired(t("decisions.note_invalid"))
+    text = (note or "").strip()
+    if not approve and not text:
+        raise NoteRequired(t("decisions.note_required"))
+    run = get_run(run_id, project)
+    pending = pending_request(run) if run else None
+    if pending is None:
+        return _chat_resume(project, run_id, approve, actor=actor.name, note=text)
+    if pending.kind != step_run.KIND:
+        raise RequestConflict(t("chat.run_waits_on_request", run_id=run_id, link=request_link(pending.id)))
+    response = "approve" if approve else "reject"
+    req = decisions.respond(pending.id, response, text or None, actor=actor, wake=wake or wake_waiting_run)
+    if approve and step_run.ends_run(req):  # the approval found the gate no longer current (stale) or failed
+        return t("chat.gate_not_approved", run_id=run_id, id=req.id, status=req.status, result=req.result or "-"), False
+    if approve:
+        return t("chat.gate_approved", run_id=run_id, id=req.id, status=decisions.status_label(req)), True
+    return t("chat.gate_rejected", run_id=run_id, id=req.id), False
+
+
+def pending_request(run: dict) -> DecisionRequest | None:
+    """The pending decision request the run waits on (``None``: none, or decided already)."""
+    request_id = waiting_on(run)
+    if not request_id:
+        return None
+    try:
+        req = decisions.get(request_id)
+    except DecisionError:
+        return None
+    return req if req.is_open else None
+
+
+def _resume_decided(project: str, run: dict, req: DecisionRequest) -> tuple[str, bool]:
+    """Wake a run whose decision request is decided (its step reads the outcome; a ``step_run`` that was not approved
+    ends it); ``(reply, resumed)``."""
+    if step_run.ends_run(req):
+        if not _end_gate(project, run, req):
+            return t("chat.not_needs_approval", run_id=run["id"], status="-"), False
+        return t("chat.gate_ended", run_id=run["id"], id=req.id, status=req.status), False
+    with _resume_guard:
+        if run["id"] in _resume_workers:
+            return t("chat.already_approved", run_id=run["id"], project=project), True
+    if not _start_resume_worker(project, run):
+        return t("chat.thread_start_failed", run_id=run["id"]), False
+    return t("chat.request_decided_resuming", run_id=run["id"], id=req.id), True
+
+
+def _end_gate(project: str, run: dict, req: DecisionRequest) -> bool:
+    """End the run whose ``step_run`` request was not approved (``rejected``); False if it no longer waits."""
+    try:
+        end_rejected_gate(project, run, req, lambda msg: _append_run_log(project, run["id"], msg))
+    except PreconditionError:
+        return False
+    return True
+
+
+def _arg(parts: list[str]) -> str:
+    """The first argument of a chat command ("" without one)."""
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _gate_link(run_id: str, project_hint: str) -> str:
+    """Chat ``approve|reject <run>``: never a decision (ADR 0078 decision 5) — the link to where it is decided: the
+    request the run waits on, else the run gate's inbox page (JSON store)."""
+    run = get_run(run_id, None) or (get_run(run_id, project_hint) if project_hint else None)
+    if not run:
+        return t("chat.run_not_found", run_id=run_id)
+    if run.get("status") != "needs_approval":
+        return t("chat.not_needs_approval", run_id=run["id"], status=run.get("status"))
+    request_id = waiting_on(run)
+    if request_id:
+        return t("chat.gate_needs_page", run_id=run["id"], link=request_link(request_id))
+    from .relay.config import fabrikant_url
+
+    return t("chat.gate_needs_page", run_id=run["id"], link=f"{fabrikant_url()}/{REQUEST_ROUTE}run:{run['id']}")
+
+
+def wake_waiting_run(req: DecisionRequest) -> None:
+    """Waker of the server (ADR proposal 0078, decision 6): wake the run that waits on the decided ``req`` — resume
+    it, or end it ``rejected`` if its ``step_run`` request was not approved (at once: no run slot is needed).
+
+    No-op when no run waits on it any more (ended meanwhile, or never paused). A worker that does not start
+    (one already runs, or the thread failed) is logged; the run stays ``needs_approval`` and approving it resumes it
+    (:func:`_chat_resume`)."""
+    if not req.run_id or not req.project or req.is_open:
+        return
+    run = get_run(req.run_id, req.project)
+    if not run or waiting_on(run) != req.id:
+        return
+    if step_run.ends_run(req):
+        _end_gate(req.project, run, req)
+        return
+    with _resume_guard:
+        if req.run_id in _resume_workers:  # its worker is still returning from the pause: it wakes the run then
+            _rewake[req.run_id] = req
+            return
+    if not _start_resume_worker(req.project, run):
+        print(t("chat.wake_not_started", run_id=req.run_id, id=req.id))
+
+
+def runs_waiting_on_decided(project: str | None = None, loop: str | None = None) -> list[tuple[dict, DecisionRequest]]:
+    """``needs_approval`` runs (of ``project``/``loop``) whose decision request already has its final outcome: their
+    wake was dropped (the loop was disabled, the worker did not start, the process ended) — each with its request."""
+    found = []
+    for run in list_runs(project, limit=None):
+        if run.get("status") != "needs_approval" or (loop and run.get("loop") != loop):
+            continue
+        request_id = waiting_on(run)
+        decided = _decided_request(request_id) if request_id else None
+        if decided is not None:
+            found.append((run, decided))
+    return found
+
+
+def wake_decided_runs(project: str | None = None, loop: str | None = None) -> list[str]:
+    """Wake every run of ``project``/``loop`` that waits on a decided request (:func:`runs_waiting_on_decided`) —
+    after the loop or project is enabled or unpaused, or its pause expired. Returns the run ids woken."""
+    woken = []
+    for run, req in runs_waiting_on_decided(project, loop):
+        if pause.manual_block_reason(run["project"], run["loop"]):
+            continue  # still disabled (e.g. the project, when only the loop was enabled)
+        wake_waiting_run(req)
+        woken.append(run["id"])
+    return woken
+
+
+def _decided_request(request_id: str) -> DecisionRequest | None:
+    """The request if it has its final outcome (an ``approved`` one is still being applied or reconciled)."""
+    try:
+        req = decisions.get(request_id)
+    except DecisionError:
+        return None
+    return None if req.is_open or req.status is DecisionStatus.APPROVED else req
+
+
+def recover_decisions() -> list[str]:
+    """Reconcile decision requests whose effect a crash interrupted, waking each waiting run once and logging each
+    settled request. Blocks until every request it found is settled (an unreachable host is retried, see
+    :func:`fabrikant.decisions.service.recover`). Returns the request ids."""
+
+    def settled(req: DecisionRequest) -> None:
+        print(t("server.decision_recovered", id=req.id))
+
+    try:
+        return [req.id for req in decisions.recover(wake=wake_waiting_run, on_settled=settled)]
+    except DecisionsUnsupported:
+        return []
+    except Exception as e:  # noqa: BLE001 — a background thread: report, the next start tries again
+        print(t("server.decision_recovery_failed", error=e))
+        return []
+
+
+def start_decision_recovery() -> threading.Thread:
+    """Run :func:`recover_decisions` in a background thread (server start): HTTP serves at once, while a request
+    whose host is unreachable stays ``approved`` and is retried."""
+    thread = threading.Thread(target=recover_decisions, daemon=True, name="fabrikant-decision-recovery")
+    thread.start()
+    return thread
+
+
 def requeue_approved_runs() -> list[str]:
-    """Starts resume workers for approved runs that are still waiting (server start).
+    """Wakes approved runs that are still waiting (server start).
 
     Without this, an approval that was still waiting for a run slot at restart
-    would be lost (the run would hang in needs_approval). Returns the run ids."""
+    would be lost (the run would hang in needs_approval). The same holds for a run whose decision request reached
+    its outcome just before a restart (a crash between the response and the wake): it is resumed, or ended if its
+    ``step_run`` request was not approved. A request still ``approved`` is left to :func:`recover_decisions`, which
+    settles it first (resuming into it would report a failure while the push may have happened). Returns the run
+    ids."""
     started = []
     for run in list_runs(limit=None):
-        queued = run.get("status") == "needs_approval" and run.get("approval_queued")
-        if queued and _start_resume_worker(run["project"], run):
+        if run.get("status") != "needs_approval":
+            continue
+        request_id = waiting_on(run)
+        decided = _decided_request(request_id) if request_id else None
+        if decided is not None and step_run.ends_run(decided):
+            if _end_gate(run["project"], run, decided):
+                started.append(run["id"])
+            continue
+        if (run.get("approval_queued") or decided is not None) and _start_resume_worker(run["project"], run):
             started.append(run["id"])
     return started
 
@@ -276,84 +523,187 @@ def _chat_alert_test(project: str | None) -> str:
     return alert_summary(sent_all)
 
 
-def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id: str = "") -> str | None:
-    """OpenAI-compatible endpoint (active provider). Without config → None.
+#: Runs per project the context summary looks at for the latest status of each loop.
+_SUMMARY_RUNS = 30
 
-    ``cancel_event``: if set → the running LLM read is aborted
-    (connection closed) and '⊘ cancelled' is returned."""
-    prov = llm_registry.active_provider()
-    if not prov:
-        return None
-    specs = load_projects()
-    spec_text = "\n\n".join(
-        f"### {p['name']}\n```yaml\n{Path(p['_path']).read_text()}\n```" for p in specs.values() if not p.get("_error")
-    )
-    fails = []
-    for name in specs:
-        for r in list_runs(name, limit=5):
-            if r["status"] in ("fail", "error"):
-                logf = config.RUNS_DIR / name / f"{r['id']}.log"
-                tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-25:]) if logf.is_file() else ""
-                fails.append(f"### {r['id']} ({r['loop']})\n{tail}")
-                if len(fails) >= 2:
-                    break
-    sys_prompt = (
-        f"{t('chat.sys_prompt')}\n\n{t('chat.sys_specs_header')}\n{spec_text}\n\n"
-        f"{t('chat.sys_fails_header')}\n" + ("\n".join(fails) if fails else t("chat.sys_no_fails"))
-    )
-    if cancel_event is not None and cancel_event.is_set():
-        return t("chat.cancelled")
+
+def _context_summary(specs: dict[str, dict]) -> str:
+    """What the copilot's prompt says about the factory (ADR 0078, "Chat copilot", 5): projects, loops and the
+    latest status of each loop, the number of open decision requests. Specs, logs and requests themselves are
+    read through the tools — nothing here is spec text."""
+    lines = []
+    for name, spec in specs.items():
+        if spec.get("_error"):
+            lines.append(t("chat.summary_broken", name=name))
+            continue
+        latest: dict[str, str] = {}
+        for r in list_runs(name, _SUMMARY_RUNS):
+            latest.setdefault(str(r.get("loop")), str(r.get("status")))
+        loops = ", ".join(f"{loop} ({latest.get(loop, '-')})" for loop in spec.get("loops") or {})
+        lines.append(f"- {name}: {loops or '-'}")
     try:
+        open_requests = len(decisions.list_requests(Query(statuses=[DecisionStatus.PENDING], limit=MAX_PAGE)).items)
+        lines.append(t("chat.summary_requests", count=open_requests))
+    except DecisionError:
+        pass  # the JSON run store holds no requests
+    return ("\n".join(lines) or t("chat.no_projects")) + _earlier_decisions(specs)
+
+
+def _earlier_decisions(specs: dict[str, dict]) -> str:
+    """Humans' decisions on earlier spec changes, per project (ADR 0078, "Stage 3: ``spec_change``"): trusted
+    ``<human_decision>`` blocks rendered from the store — a rejection's note steers the next suggestion. The blocks
+    carry a nonce made for this chat request; the header says so."""
+    nonce = secrets.token_hex(8)
+    blocks: list[str] = []
+    try:
+        for name, spec in specs.items():
+            if not spec.get("_error"):
+                blocks += [get_kind(r.kind).prompt_block(r, nonce) for r in spec_change.recent_decisions(name)]
+    except DecisionError:
+        return ""  # the JSON run store holds no requests
+    if not blocks:
+        return ""
+    return "\n\n" + t("chat.decisions_header", nonce=nonce) + "\n" + "\n".join(blocks)
+
+
+def _cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _ask_copilot(
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+) -> tuple[str | None, str]:
+    """The copilot's answer → ``(text, finish_reason)``; with ``scope`` (a logged-in user) with its tools.
+
+    A CLI provider runs only in the sandbox, behind the chat egress proxy; with tools it reaches them over MCP with a
+    token for this request. An HTTP provider gets them as function calling, run in-process as the same principal
+    (ADR 0078, "Chat copilot"). Without ``scope`` there are no tools at all (ADR 0064 "Profiles")."""
+    from .copilot import fncall, mcp_http  # local: the tools read through mcp_server, which imports this module
+
+    if prov.get("cli"):
+        if reason := mcp_http.cli_unavailable_reason(with_tools=scope is not None):
+            raise CopilotRefused(t("chat.cli_refused", name=prov["name"], reason=reason))
+        with _cli_slot(scope.user if scope else ""):
+            return _ask_cli(prov, sys_prompt, message, scope, cancel_event)
+    if scope is None:
         res = llm_registry.complete(
+            prov, sys_prompt, message, max_tokens=_CHAT_MAX_TOKENS, timeout=_CHAT_TIMEOUT_S, cancel_event=cancel_event
+        )
+        return res["text"], res["finish_reason"]
+    try:
+        ans = fncall.answer(
             prov,
             sys_prompt,
             message,
-            # 8000: Qwen3 thinking tokens + complete spec (YAML block) must fit,
-            # otherwise the proposal is truncated and not applicable.
-            max_tokens=_CHAT_MAX_TOKENS,
+            scope=scope,
             timeout=_CHAT_TIMEOUT_S,
+            max_tokens=_CHAT_MAX_TOKENS,
             cancel_event=cancel_event,
         )
+    except fncall.Cancelled:
+        raise CopilotRefused(t("chat.cancelled")) from None
+    return ans.text, ans.finish_reason
+
+
+#: Chat CLI executions (containers or pods) one user may have at once; more are refused, so one session cannot
+#: churn the sandbox runtime.
+CLI_CHATS_PER_USER = 2
+_cli_chats: dict[str, int] = {}
+_cli_chats_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _cli_slot(user: str) -> Iterator[None]:
+    """A slot for one chat CLI execution of ``user`` (``""``: chats without a login share one budget)."""
+    with _cli_chats_guard:
+        if _cli_chats.get(user, 0) >= CLI_CHATS_PER_USER:
+            raise CopilotRefused(t("chat.cli_busy", limit=CLI_CHATS_PER_USER))
+        _cli_chats[user] = _cli_chats.get(user, 0) + 1
+    try:
+        yield
+    finally:
+        with _cli_chats_guard:
+            _cli_chats[user] -= 1
+
+
+def _ask_cli(
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+) -> tuple[str | None, str]:
+    """A CLI provider in the chat sandbox; with ``scope`` it reaches the tools over MCP with a token for this
+    request, revoked when it ends."""
+    from .copilot import mcp_http
+    from .copilot import scope as copilot_scope
+
+    common = {"max_tokens": _CHAT_MAX_TOKENS, "timeout": _CHAT_TIMEOUT_S, "cancel_event": cancel_event}
+    if scope is None:
+        res = llm_registry.complete(prov, sys_prompt, message, chat_sandbox=True, **common)
+        return res["text"], res["finish_reason"]
+    with copilot_scope.minted(scope) as token:
+        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token, tuple(sorted(scope.tools)))
+        res = llm_registry.complete(prov, sys_prompt, message, mcp=access, **common)
+    return res["text"], res["finish_reason"]
+
+
+class CopilotRefused(Exception):
+    """The copilot does not answer (a CLI provider without the sandbox, a cancelled request): the message says why."""
+
+
+def _llm_chat(
+    message: str, cancel_event: threading.Event | None = None, req_id: str = "", tool_user: Principal | None = None
+) -> str | None:
+    """The copilot (active provider) answers ``message``. Without a provider → None.
+
+    ``tool_user``: the logged-in user of a session (never auth mode ``none``, never the API token). Only then does the
+    copilot get its tools, narrowed to the user's role (ADR 0030) and acting as ``chat:<user>``; otherwise it answers
+    from the summary and the reply says that tools need a login.
+    ``cancel_event``: if set → '⊘ cancelled' is returned (an HTTP call ends in the background, a CLI is killed)."""
+    from .copilot import scope as copilot_scope
+    from .copilot import tools as copilot_tools
+
+    prov = llm_registry.active_provider()
+    if not prov:
+        return None
+    sys_prompt = f"{t('chat.sys_prompt')}\n\n{t('chat.sys_summary_header')}\n{_context_summary(load_projects())}"
+    if _cancelled(cancel_event):
+        return t("chat.cancelled")
+    scope = None
+    # A CLI the tools cannot reach answers without them for everyone (llm_cli.CLIS_WITHOUT_TOOLS), not refused.
+    tools_reach = not prov.get("cli") or llm_cli.offers_tools(prov["cli"])
+    if tools_reach and tool_user is not None and auth.mode() != auth.MODE_NONE and tool_user.role in auth.ROLES:
+        scope = copilot_scope.for_user(
+            tool_user,
+            req_id,
+            copilot_tools.tools_for(tool_user.role),
+            time.monotonic() + _CHAT_TIMEOUT_S + copilot_scope.TTL_MARGIN_S,
+        )
+    try:
+        text, finish_reason = _ask_copilot(prov, sys_prompt, message, scope, cancel_event)
+    except CopilotRefused as e:
+        return str(e)
     except Exception as e:
-        if cancel_event is not None and cancel_event.is_set():
+        if _cancelled(cancel_event):
             return t("chat.cancelled")
         return t("chat.llm_failed", error=e)
-    if not res["text"]:
-        return t("chat.llm_empty", reason=res["finish_reason"])
-    text = res["text"].strip()
-    # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
-    # at the end is a truncation that can still yield a complete, usable YAML.
-    m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
-    truncated = False
-    if not m:
-        m = re.search(r"```ya?ml\n(.*)", text, re.S)
-        truncated = m is not None
-    if m:
-        try:
-            import yaml
-
-            data2 = yaml.safe_load(m.group(1))
-            if isinstance(data2, dict) and data2.get("name"):
-                name = data2["name"]
-                p = spec_path(name)
-                if not Path(data2.get("root", "")).is_dir():
-                    return t("chat.proposal_missing_root", name=name, root=data2.get("root"), text=text)
-                _validate_spec(data2)
-                with _pending_guard:
-                    _pending_specs[name] = (m.group(1).strip(), p)
-                text += t("chat.proposal_valid", name=name, path=p)
-                if truncated:
-                    text += t("chat.proposal_truncated_recovered", name=name)
-            elif truncated:
-                text += t("chat.proposal_truncated")
-        except Exception as e:
-            # An unterminated fence that does not parse is still just truncated;
-            # keep the actionable retry hint instead of a parse error.
-            text += t("chat.proposal_truncated") if truncated else t("chat.proposal_invalid", error=e)
-    return text
+    if not text:
+        return t("chat.llm_empty", reason=finish_reason)
+    if scope is not None:
+        note = ""
+    elif tools_reach:
+        note = t("chat.tools_need_login")
+    else:
+        note = t("chat.tools_not_for_cli", cli=prov["cli"])
+    return text.strip() + note
 
 
-def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal | None = None) -> str:
+def _chat(
+    message: str,
+    project_hint: str = "",
+    req_id: str = "",
+    who: Principal | None = None,
+    tool_user: Principal | None = None,
+) -> str:
+    """A chat message: a command, or the copilot. ``who`` audits commands; ``tool_user`` is the logged-in user whose
+    session gives the copilot its tools (see :func:`_llm_chat`)."""
     m = message.strip()
     low = m.lower()
     parts = m.split()
@@ -403,40 +753,22 @@ def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal
         if not f:
             return t("chat.log_not_found", run_id=rid)
         return "```\n" + "\n".join(f.read_text(encoding="utf-8").splitlines()[-40:]) + "\n```"
-    if low.startswith(("approve ", "freigeben ")):
-        rid = parts[1] if len(parts) > 1 else ""
-        run_rec = get_run(rid, None)
-        reply, _ = _chat_resume(run_rec["project"] if run_rec else project_hint, rid, True, actor=actor)
-        return reply
-    if low.startswith(("reject ", "ablehnen ")):
-        rid = parts[1] if len(parts) > 1 else ""
-        run_rec = get_run(rid, None)
-        reply, _ = _chat_resume(run_rec["project"] if run_rec else project_hint, rid, False, actor=actor)
-        return reply
+    if low.startswith(("approve ", "freigeben ", "reject ", "ablehnen ")):
+        # Nothing is decided by a chat message (ADR proposal 0078, decision 5): the chat links where it is decided.
+        rid = _arg(parts)
+        if valid_request_id(rid):
+            return t("chat.request_needs_page", id=rid, link=request_link(rid))
+        return _gate_link(rid, project_hint)
     if low.startswith(_STATE_VERBS):
         return _chat_set_state(parts, actor=actor)
     if low.startswith("alert test"):
         return _chat_alert_test(parts[2] if len(parts) > 2 else None)
-    if low.startswith("apply "):
-        if who and not who.allows(auth.ADMIN):
-            return t("chat.admin_required")
-        name = parts[1]
-        with _pending_guard:
-            pend = _pending_specs.get(name)
-        if not pend:
-            return t("chat.no_proposal", name=name)
-        text, p = pend
-        p.write_text(text + "\n")
-        _validate_spec(load_spec(p))
-        with _pending_guard:
-            _pending_specs.pop(name, None)
-        return t("chat.spec_updated", path=p)
     # otherwise: LLM (cancellable via the in-flight registry)
     if not req_id:
         req_id = config.now_id()
     cancel_event = _register_chat(req_id)
     try:
-        ans = _llm_chat(message, cancel_event, req_id)
+        ans = _llm_chat(message, cancel_event, req_id, tool_user)
     finally:
         _finish_chat(req_id)
     if ans is None:

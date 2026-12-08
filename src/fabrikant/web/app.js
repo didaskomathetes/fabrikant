@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openApprovals: null, openProposals: null, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
 // Last loaded run record of the open panel — basis for the log toggle
 // (formatted view ↔ raw log) and for the refresh after approve/reject.
 let runPanelRec = null;
@@ -87,6 +87,10 @@ function i18nApply() {
     renderDetail(state.selected);
   }
   if (state.online !== undefined) setHealth(state.online);
+  renderInboxCount();
+  renderDashboard();
+  if (inbox.route && inbox.route.id) renderInboxDetail();
+  else if (inbox.route) renderInbox();
   if (runPanelRec) {
     // Re-label status badge + actions; log/transcript tab (live stream,
     // content) stays untouched — only the overview gets re-rendered.
@@ -147,6 +151,7 @@ let oidcRedirected = false;
 
 function showLogin() {
   applySession({ mode: auth.mode, user: null, role: null, csrf: "" });
+  clearLlm(); // signed out: the previous user's model list must not stay visible
   // OIDC: no form, straight to the IdP (ADR 0046); on failure the callback shows an error page.
   if (auth.mode === "oidc" && !oidcRedirected) {
     oidcRedirected = true;
@@ -160,8 +165,13 @@ async function initSession() {
   } catch (e) {
     /* server offline — the health indicator shows that */
   }
-  if (sessionReady()) refresh();
-  else showLogin();
+  if (sessionReady()) {
+    refresh();
+    refreshLlm(); // here, not only at page load: after a login the chat's model list is readable only now
+    applyRoute(); // also after a login: a deep link opened before it is loaded now
+  } else {
+    showLogin();
+  }
 }
 
 async function doLogin(ev) {
@@ -206,10 +216,7 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project": selectProject(d.name); break;
-    case "toggle-approvals": toggleApprovals(d.name); break;
-    case "open-run": openRun(d.run); break;
-    case "toggle-proposals": toggleProposals(d.name); break;
-    case "open-proposal": openProposal(d.id); break;
+    case "nav": break; // a link (badge → approvals inbox): the browser follows it
     case "toggle-shelved": toggleShelved(d.name); break;
     case "shelved-retry":
     case "shelved-dismiss":
@@ -255,15 +262,6 @@ function onGraphCtxClick(e) {
   if (d.act === "ctx-run") graphCtxRun();
   else if (d.act === "ctx-edit") graphCtxEdit();
   else if (d.act === "set-state") { hideGraphCtx(); setRunState(d.name, d.loop || null, d.to); }
-}
-
-// Approval buttons of the run modal (no value needed: runApprove reads id/project
-// from the title).
-function onRunActionsClick(e) {
-  const el = e.target.closest("[data-act]");
-  if (!el) return;
-  if (el.dataset.act === "run-approve") runApprove(true);
-  else if (el.dataset.act === "run-reject") runApprove(false);
 }
 
 // Schedule panel: run now, one-time form (⏱ open, set, close)
@@ -348,6 +346,7 @@ async function refresh(opts = {}) {
   }
   setHealth(true);
   renderProjects();
+  refreshInbox();
   // Re-render the detail view only if no loop spec is open and no graph is open
   // — otherwise
   // the auto-refresh (5 s) would discard the open spec. The
@@ -367,12 +366,10 @@ function renderProjects() {
     }
     return `<div class="project ${p.name === state.selected ? "active" : ""}"
         data-act="select-project" data-name="${esc(p.name)}">
-      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${proposalBadge(p)}${shelvedBadge(p)}</div>
+      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
-      ${approvalList(p)}
-      ${proposalList(p)}
       ${shelvedList(p)}
     </div>`;
   }).join("");
@@ -392,62 +389,23 @@ function loopSummary(p) {
   }).join("") + `</div>`;
 }
 
-// Open approval requests (needs_approval): badge with count in the project view.
-// Click (stopPropagation: the project is NOT selected) expands the list.
+// Open decisions in the project view: badges with counts. They are secondary entries into the
+// approvals inbox (top-level page, see below), filtered by the project — the inbox replaced the
+// per-project lists and the spec-proposal modal (spec changes are spec_change requests since ADR 0078 stage 3).
+function inboxBadge(p, n, cls, title, icon, kind) {
+  if (!n) return "";
+  return `<a class="apprbadge ${cls}" href="${esc(inboxHash({ project: p.name, kind }))}" data-act="nav"
+      title="${esc(title)}">${icon} ${n}</a>`;
+}
+
 function approvalBadge(p) {
   const n = (p.pending_approvals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge" title="${esc(t("approvals.badgeTitle", { n }))}"
-      data-act="toggle-approvals" data-name="${esc(p.name)}">⏸ ${n}</span>`;
+  return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
 }
 
-// Expanded list of open approvals (newest first). Clicking an
-// entry opens the run-log modal — the approval context (what/why) is
-// rendered there as usual (formatRun → formatApproval).
-function approvalList(p) {
-  const appr = p.pending_approvals || [];
-  if (!appr.length || state.openApprovals !== p.name) return "";
-  return `<div class="applist">` + appr.map((a) => {
-    const ap = a.approval || {};
-    const what = [ap.condition, ap.why || ap.pr_title || ap.what || ap.reason].filter(Boolean).join(" · ");
-    return `<div class="apprline" title="${esc(t("approvals.openRun"))}" data-act="open-run" data-run="${esc(a.id)}">
-      <span class="apprloop">${esc(a.loop)}</span>
-      <span class="apprtime">${esc(fmtDateTime(a.started))}</span>
-      <span class="apprwhat">${esc(what)}</span>
-    </div>`;
-  }).join("") + `</div>`;
-}
-
-function toggleApprovals(name) {
-  state.openApprovals = state.openApprovals === name ? null : name;
-  renderProjects();
-}
-
-// Spec change proposals (ADR 0066): badge with count, expandable list, diff modal
-// with apply/reject. The server computes the diff (GET /api/spec-proposals/<id>).
-const PROPOSALS_API = "/api/spec-proposals";
-const proposalUi = { diff: null, error: "" };
-
-function proposalBadge(p) {
-  const n = (p.pending_proposals || []).length;
-  if (!n) return "";
-  return `<span class="apprbadge propbadge" title="${esc(t("proposals.badgeTitle", { n }))}"
-      data-act="toggle-proposals" data-name="${esc(p.name)}">✎ ${n}</span>`;
-}
-
-function proposalList(p) {
-  const list = p.pending_proposals || [];
-  if (!list.length || state.openProposals !== p.name) return "";
-  return `<div class="applist">` + list.map((pr) => `<div class="apprline" data-act="open-proposal" data-id="${esc(pr.id)}">
-      <span class="apprloop">${esc(pr.proposed_by)}</span>
-      <span class="apprtime">${esc(fmtDateTime(pr.created))}</span>
-      <span class="apprwhat">${esc(pr.changes.join(", "))}</span>
-    </div>`).join("") + `</div>`;
-}
-
-function toggleProposals(name) {
-  state.openProposals = state.openProposals === name ? null : name;
-  renderProjects();
+function specChangeBadge(p) {
+  const n = (p.pending_spec_changes || []).length;
+  return inboxBadge(p, n, "propbadge", t("specChange.badgeTitle", { n }), "✎", SPEC_CHANGE);
 }
 
 // Line diff (unified) in red/green; `@@` headers dimmed.
@@ -458,67 +416,674 @@ function diffHtml(lines) {
   }).join("") + `</pre>`;
 }
 
-function loopChangeHtml(c) {
-  const body = c.kind === "changed" ? diffHtml(c.diff)
-    : diffHtml((c.kind === "added" ? c.after : c.before).split("\n").filter(Boolean).map((l) => (c.kind === "added" ? "+" : "-") + l));
-  return `<details class="proploop"><summary><span class="propkind ${esc(c.kind)}">${esc(t(`proposals.kind.${c.kind}`))}</span> ${esc(c.name)}</summary>${body}</details>`;
+// ---- Approvals inbox (ADR proposal 0078): every decision of the instance on one page ----
+// A top-level view next to the project view (header nav "Approvals (n)"). Hash routes:
+// #/requests[?project=&kind=&status=] = list, #/requests/<id>[?project=] = one item; ids are namespaced:
+// dr_… (a decision request) and run:<id> (a run gate). #/approvals… (older links) still work. The list
+// (GET /api/approvals) is compact; the detail loads the request with its rendered review, or the run. Past decisions (status ≠ open) exist for decision requests and page by
+// cursor ("load more").
+const INBOX_API = "/api/approvals";
+const DECISIONS_API = "/api/decision-requests";
+const INBOX_ROUTE = "#/requests";
+const INBOX_LEGACY_ROUTE = "#/approvals";
+const SPEC_CHANGE = "spec_change";
+const INBOX_RUN_GATE = "run_gate";
+const RUN_PREFIX = "run:";
+const HUMAN_INPUT = "human_input";
+const STEP_RUN = "step_run";
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, SPEC_CHANGE, INBOX_RUN_GATE];
+const INBOX_OPEN = "open";
+const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
+const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
+const INBOX_PAST_COLUMNS = ["kind", "project", "what", "status", "decidedBy", "decidedAt", "note"];
+const INBOX_PAGE = 50;
+const RUN_PENDING = "needs_approval";
+const MS_MIN = 60e3;
+const MS_HOUR = 60 * MS_MIN;
+const AGE_HOURS_MAX = 48; // up to 48 h the age reads in hours, then in days
+const tsOf = (iso) => Date.parse(iso) || 0;
+const byAge = (a, b) => tsOf(a.requested_at) - tsOf(b.requested_at);
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const INBOX_SORTS = {
+  oldest: byAge,
+  newest: (a, b) => byAge(b, a),
+  project: (a, b) => byText(a.project || "", b.project || "") || byAge(a, b),
+  kind: (a, b) => INBOX_KINDS.indexOf(a.kind) - INBOX_KINDS.indexOf(b.kind) || byAge(a, b),
+};
+// items: open items (null = not loaded yet). past: decided requests of the current filter, with next cursor.
+// decided: ids decided here — hidden until the server stops listing them (a resumed run leaves needs_approval
+// only shortly after the POST).
+const inbox = {
+  items: null, error: "", sort: "oldest", route: null, listHash: INBOX_ROUTE,
+  past: null, pastCursor: null, pastKey: "", pastError: "",
+  detail: null, detailError: "", actionError: "", detailSeq: 0, decided: new Set(), files: {},
+};
+
+// Viewers see decisions but cannot take them (the server enforces it too).
+const canDecideApprovals = () => auth.role !== "viewer";
+const inboxKindLabel = (kind) => tOr(`inbox.kind.${kind}`, kind);
+const isRequestId = (id) => /^dr_[0-9a-f]+$/.test(id);
+
+function inboxHash({ project = "", kind = "", id = "", status = "" } = {}) {
+  const qs = new URLSearchParams();
+  if (project) qs.set("project", project);
+  if (kind && !id) qs.set("kind", kind);
+  if (status && status !== INBOX_OPEN && !id) qs.set("status", status);
+  // The namespace colon (run:…) stays readable; everything else is escaped.
+  const path = id ? `${INBOX_ROUTE}/${encodeURIComponent(id).replace(/%3A/g, ":")}` : INBOX_ROUTE;
+  const q = qs.toString();
+  return q ? `${path}?${q}` : path;
 }
 
-function proposalHtml(d) {
-  const canDecide = d.status === "pending" && !d.error && auth.role !== "viewer";
-  const n = d.counts || {};
-  const fields = d.fields.map((f) => `<div class="propfield"><b>${esc(f.name)}</b> ${esc(f.before || "–")} → ${esc(f.after || "–")}</div>`).join("");
-  return `<div class="propmeta">${esc(d.project)} · ${esc(t("proposals.by", { who: d.proposed_by }))} · ${esc(fmtDateTime(d.created))}
-      · ${esc(t(`proposals.status.${d.status}`))}${d.decided_by ? ` (${esc(d.decided_by)})` : ""}</div>
-    ${d.stale ? `<div class="proposal-warn">${esc(t("proposals.stale"))}</div>` : ""}
-    ${d.error ? `<div class="proposal-warn">${esc(d.error)}</div>` : ""}
-    ${d.status === "pending" && !d.error ? `<div class="propsummary">${esc(t("proposals.summary", { added: n.added, changed: n.changed, removed: n.removed }))}</div>` : ""}
-    ${fields}${d.loops.map(loopChangeHtml).join("")}
-    <div class="proposal-err">${esc(proposalUi.error)}</div>
-    ${canDecide ? `<div class="propactions">
-      <button class="run" data-act="prop-apply"${d.stale ? " disabled" : ""}>${esc(t("proposals.apply"))}</button>
-      <button class="ghost" data-act="prop-reject">${esc(t("proposals.reject"))}</button></div>` : ""}`;
-}
-
-function renderProposal() {
-  $("#proposalbody").innerHTML = proposalUi.diff ? proposalHtml(proposalUi.diff) : `<div class="proposal-err">${esc(proposalUi.error)}</div>`;
-}
-
-async function openProposal(id) {
-  Object.assign(proposalUi, { diff: null, error: "" });
-  $("#proposalbackdrop").classList.remove("hidden");
-  $("#proposalpanel").classList.remove("hidden");
+// Inbox route of `hash` ({id, project, kind, status}; id "" = the list) or null (project view).
+function parseRoute(hash) {
+  const [path, query = ""] = hash.split("?");
+  const base = [INBOX_ROUTE, INBOX_LEGACY_ROUTE].find((b) => path === b || path.startsWith(`${b}/`));
+  if (!base) return null;
+  const qs = new URLSearchParams(query);
+  let parts;
   try {
-    proposalUi.diff = await api(`${PROPOSALS_API}/${encodeURIComponent(id)}`);
-  } catch (e) {
-    proposalUi.error = e.detail || e.message;
+    parts = path.slice(base.length + 1).split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    parts = []; // malformed escape → the list
   }
-  renderProposal();
+  // Older links: #/approvals/<kind>/<id> (an old spec proposal is a spec_change request now: the list).
+  let id = parts.length > 1 ? (parts[0] === "spec_proposal" ? "" : RUN_PREFIX + parts[1]) : parts[0] || "";
+  if (base === INBOX_LEGACY_ROUTE && parts.length === 1) id = "";
+  const status = INBOX_STATUSES.includes(qs.get("status")) ? qs.get("status") : INBOX_OPEN;
+  return { id, project: qs.get("project") || "", kind: id ? "" : qs.get("kind") || "", status };
 }
 
-function closeProposal() {
-  $("#proposalbackdrop").classList.add("hidden");
-  $("#proposalpanel").classList.add("hidden");
+// "12 min" / "5 h" / "3 d" since `iso`.
+function fmtAge(iso) {
+  const ms = Date.now() - tsOf(iso);
+  if (!tsOf(iso) || ms < 0) return "";
+  if (ms < MS_HOUR) return t("inbox.age.min", { n: Math.floor(ms / MS_MIN) });
+  const h = Math.floor(ms / MS_HOUR);
+  return h < AGE_HOURS_MAX ? t("inbox.age.hours", { n: h }) : t("inbox.age.days", { n: Math.floor(h / 24) });
 }
 
-async function decideProposal(action) {
-  const d = proposalUi.diff;
-  if (!d || !confirm(t(`proposals.confirm.${action}`, { project: d.project }))) return;
+function applyRoute() {
+  const r = parseRoute(location.hash);
+  inbox.route = r;
+  inbox.actionError = "";
+  const dashRoute = parseDashRoute(location.hash);
+  const projectView = !r && !dashRoute;
+  $("#inbox").classList.toggle("hidden", !r);
+  $("#dashboard").classList.toggle("hidden", !dashRoute);
+  $("#projects").classList.toggle("hidden", !projectView);
+  $("#detail").classList.toggle("hidden", !projectView);
+  $("#navprojects").classList.toggle("active", projectView);
+  $("#inboxlink").classList.toggle("active", !!r);
+  $("#navdashboard").classList.toggle("active", !!dashRoute);
+  if (dashRoute) openDashboard(dashRoute);
+  else closeDashboard();
+  if (!r) return;
+  if (r.id) {
+    loadInboxDetail(r);
+  } else {
+    inbox.listHash = location.hash;
+    renderInbox();
+    if (r.status === INBOX_OPEN) refreshInbox();
+    else loadPast(true);
+  }
+}
+
+async function refreshInbox() {
   try {
-    await api(`${PROPOSALS_API}/${encodeURIComponent(d.id)}/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    closeProposal();
-    await refresh({ force: true });
+    const data = await api(INBOX_API);
+    inbox.items = data.items || [];
+    inbox.error = "";
+    const listed = new Set(inbox.items.map((i) => i.id));
+    for (const k of inbox.decided) if (!listed.has(k)) inbox.decided.delete(k);
   } catch (e) {
-    proposalUi.error = e.detail || e.message;
-    renderProposal();
+    inbox.error = e.detail || e.message;
+  }
+  renderInboxCount();
+  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) renderInboxRows();
+}
+
+// Past decisions of the current filter; `reset` starts at the first page, else the next page is appended.
+async function loadPast(reset) {
+  const r = inbox.route;
+  const key = `${r.status}|${r.project}|${r.kind}`;
+  if (reset || inbox.pastKey !== key) Object.assign(inbox, { past: null, pastCursor: null, pastKey: key, pastError: "" });
+  const qs = new URLSearchParams({ status: r.status, limit: String(INBOX_PAGE) });
+  if (r.project) qs.set("project", r.project);
+  if (r.kind) qs.set("kind", r.kind);
+  if (inbox.pastCursor) qs.set("cursor", inbox.pastCursor);
+  try {
+    const data = await api(`${INBOX_API}?${qs}`);
+    if (inbox.pastKey !== key) return; // the filter changed meanwhile
+    inbox.past = (inbox.past || []).concat(data.items || []);
+    inbox.pastCursor = data.next_cursor || null;
+  } catch (e) {
+    inbox.pastError = e.detail || e.message;
+  }
+  renderInboxRows();
+}
+
+const visibleInboxItems = () => (inbox.items || []).filter((i) => !inbox.decided.has(i.id));
+
+function renderInboxCount() {
+  const n = visibleInboxItems().length;
+  const el = $("#inboxcount");
+  el.textContent = String(n);
+  el.classList.toggle("hidden", !n);
+  $("#inboxlink").title = t("inbox.navTitle", { n });
+}
+
+function inboxSelect(id, label, value, options) {
+  const opts = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
+  return `<label>${esc(label)} <select id="${id}">${opts}</select></label>`;
+}
+
+// List page: the filter bar is rendered per route (an auto-refresh must not close an open
+// select), the rows on every refresh.
+function renderInbox() {
+  const r = inbox.route;
+  const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
+  for (const i of inbox.items || []) if (i.project) names.add(i.project);
+  if (r.project) names.add(r.project);
+  const kinds = new Set(INBOX_KINDS);
+  for (const i of inbox.items || []) kinds.add(i.kind);
+  if (r.kind) kinds.add(r.kind);
+  const all = [["", t("inbox.all")]];
+  const open = r.status === INBOX_OPEN;
+  $("#inbox").innerHTML = `<div class="inboxhead"><h2>${esc(t(open ? "inbox.title" : "inbox.titlePast"))}</h2></div>
+    <div class="histfilters inboxfilters">
+      ${inboxSelect("inbox-status", t("inbox.filter.status"), r.status, INBOX_STATUSES.map((s) => [s, t(`inbox.status.${s}`)]))}
+      ${inboxSelect("inbox-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
+      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, all.concat([...kinds].map((k) => [k, inboxKindLabel(k)])))}
+      ${open ? inboxSelect("inbox-sort", t("inbox.sort"), inbox.sort, Object.keys(INBOX_SORTS).map((s) => [s, t(`inbox.sortBy.${s}`)])) : ""}
+    </div>
+    <div id="inbox-rows"></div>`;
+  renderInboxRows();
+}
+
+function renderInboxRows() {
+  const el = $("#inbox-rows");
+  if (!el) return;
+  const r = inbox.route;
+  if (r.status !== INBOX_OPEN) {
+    el.innerHTML = pastRowsHtml();
+    return;
+  }
+  const items = visibleInboxItems()
+    .filter((i) => (!r.project || i.project === r.project) && (!r.kind || i.kind === r.kind))
+    .sort(INBOX_SORTS[inbox.sort]);
+  if (inbox.error) el.innerHTML = `<div class="proposal-err">${esc(inbox.error)}</div>`;
+  else if (inbox.items === null) el.innerHTML = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (!items.length) el.innerHTML = `<div class="histempty">${esc(t("inbox.empty"))}</div>`;
+  else el.innerHTML = `<table class="inboxtable"><thead><tr>${INBOX_COLUMNS.map((c) => `<th>${esc(t(`inbox.col.${c}`))}</th>`).join("")}</tr></thead>
+    <tbody>${items.map(inboxRowHtml).join("")}</tbody></table>`;
+}
+
+function inboxRowHtml(i) {
+  const source = i.run_id ? `${i.loop ? `${i.loop} · ` : ""}${i.run_id}` : i.id;
+  const flags = (i.stale ? badge(t("inbox.stale"), "stale") : "") + (i.queued ? badge(t("inbox.queued"), "queued") : "");
+  const href = inboxHash({ id: i.id, project: i.project || "" });
+  return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}">
+    <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
+    <td>${esc(i.project || t("inbox.global"))}</td>
+    <td class="inboxsrc">${esc(source)}</td>
+    <td>${esc(i.step)}${i.reason ? ` <span class="inboxdim">(${esc(i.reason)})</span>` : ""}</td>
+    <td class="inboxwhat">${esc(i.summary)} ${flags}</td>
+    <td>${esc(i.requested_by)}</td>
+    <td class="inboxage" title="${esc(fmtDateTime(i.requested_at))}">${esc(fmtAge(i.requested_at))}</td>
+  </tr>`;
+}
+
+function pastRowsHtml() {
+  if (inbox.pastError) return `<div class="proposal-err">${esc(inbox.pastError)}</div>`;
+  if (inbox.past === null) return `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  if (!inbox.past.length) return `<div class="histempty">${esc(t("inbox.emptyPast"))}</div>`;
+  const rows = inbox.past.map((i) => {
+    const href = inboxHash({ id: i.id, project: i.project || "" });
+    const why = [i.note, i.result].filter(Boolean).join(" — ");
+    return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-id="${esc(i.id)}">
+      <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
+      <td>${esc(i.project || t("inbox.global"))}</td>
+      <td class="inboxwhat">${esc(i.summary)}</td>
+      <td>${badge(requestStatusLabel(i), i.status)}</td>
+      <td class="inboxby">${esc(i.decided_by || "")}</td>
+      <td class="inboxage">${esc(i.decided_at ? fmtDateTime(i.decided_at) : "")}</td>
+      <td class="inboxnote">${esc(why)}</td>
+    </tr>`;
+  }).join("");
+  const more = inbox.pastCursor ? `<button class="ghost" data-act="inbox-more">${esc(t("inbox.more"))}</button>` : "";
+  return `<table class="inboxtable inboxpast"><thead><tr>${INBOX_PAST_COLUMNS.map((c) => `<th>${esc(t(`inbox.col.${c}`))}</th>`).join("")}</tr></thead>
+    <tbody>${rows}</tbody></table>${more}`;
+}
+
+async function loadInboxDetail(r) {
+  Object.assign(inbox, { detail: null, detailError: "", files: {} });
+  const seq = ++inbox.detailSeq;
+  renderInboxDetail();
+  try {
+    let data;
+    if (isRequestId(r.id)) data = await api(`${DECISIONS_API}/${encodeURIComponent(r.id)}`);
+    else if (r.id.startsWith(RUN_PREFIX)) {
+      const qs = r.project ? `?project=${encodeURIComponent(r.project)}` : "";
+      data = await api(`/api/run/${encodeURIComponent(r.id.slice(RUN_PREFIX.length))}${qs}`);
+    } else throw new Error(t("inbox.unknownKind", { kind: r.id }));
+    if (seq === inbox.detailSeq) inbox.detail = data;
+  } catch (e) {
+    if (seq === inbox.detailSeq) inbox.detailError = e.detail || e.message;
+  }
+  if (seq === inbox.detailSeq) renderInboxDetail();
+}
+
+// Run gate: the run's approval context, its issue/PR, approve/reject and a way into the full run log.
+function runDecisionHtml(rec) {
+  const pending = rec.status === RUN_PENDING;
+  const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
+  const waitsOn = rec.approval?.decision_request;
+  // A run gate without a request (JSON run store): the same note box as a request — a rejection needs it.
+  const decide = pending && !waitsOn && canDecideApprovals();
+  const noteBox = decide ? `<div class="drrespond">
+      <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
+      <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea></div>` : "";
+  const buttons = decide
+    ? `<button class="run" data-act="inbox-approve" data-decision="${esc(rec.id)}">${esc(t("history.approve"))}</button>
+       <button class="ghost" data-act="inbox-reject" data-decision="${esc(rec.id)}">${esc(t("history.reject"))}</button>` : "";
+  const waits = pending && waitsOn
+    ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
+  return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
+    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
+    ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
+    ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
+    ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval, rec.decision) : ""}${waits}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>${noteBox}
+    <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("inbox.openRun"))}</button></div>`;
+}
+
+// A decision request: what is decided (rendered by the server from the subject), its decision once taken, and —
+// while pending — approve/reject with a note (required to reject).
+function requestDecisionHtml(d) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const pending = d.status === "pending";
+  const meta = [
+    row(t("inbox.col.by"), esc(d.requested_by)),
+    row(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
+  ];
+  if (d.run_id) {
+    meta.push(row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
+  }
+  const decision = pending ? "" : `<div class="runapproval drdecision"><div class="appr-title">${esc(t("inbox.decision"))}</div>
+      ${[
+        row(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
+        d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
+        d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
+        d.kind === HUMAN_INPUT && d.status === "applied" ? row(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
+        d.note ? row(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
+        d.result ? row(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
+      ].join("")}</div>`;
+  const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
+    : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
+    : d.kind === SPEC_CHANGE ? specChangeReviewHtml(d.review || {})
+    : d.kind === STEP_RUN ? stepRunReviewHtml(d.review || {}, d)
+    : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
+  // A spec in a target repository is decided by merging its pull request: the inbox only mirrors it.
+  const canAct = pending && canDecideApprovals() && !d.response_refused;
+  const actions = canAct && d.kind === HUMAN_INPUT ? humanInputActionsHtml(d) : canAct ? `<div class="drrespond">
+      <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
+      <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
+      <div class="propactions">
+        <button class="run" data-act="dr-approve" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
+        <button class="ghost" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("history.reject"))}</button>
+      </div></div>` : "";
+  // Decided, but its run still waits (the wake was dropped: loop disabled, worker not started): wake it.
+  const resume = d.run_waits && canDecideApprovals() ? `<div class="propactions drresume">
+      <span class="inboxdim">${esc(t("run.decidedStillWaiting"))}</span>
+      <button class="run" data-act="run-resume" data-decision="${esc(d.run_id)}" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(t("run.resume"))}</button></div>` : "";
+  return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
+    <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>${resume}
+    ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
+    ${pending && d.response_refused ? `<div class="proposal-warn drelsewhere">${esc(d.response_refused)}</div>` : ""}
+    <div class="runapproval">${meta.join("")}</div>
+    ${decision}${review}
+    <div class="proposal-err">${esc(inbox.actionError)}</div>${actions}`;
+}
+
+// step_run review (ADR 0078 stage 2): the gate the run waits at — loop, step, why it pauses (approval: true, the
+// approval_when expression and the values that matched it, a gate the step set, human_gate's critical reasons, the
+// tier gate), the step's permissions and the run's issue/PR. `why` and a dynamic gate's `what` can be agent-made:
+// every value is escaped, links only as http(s).
+function stepRunReviewHtml(rv, d) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
+  const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
+  const values = rv.values ? Object.entries(rv.values).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
+  const step = `${esc(rv.step || "")}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
+  return `<div class="runapproval srgate">
+      <div class="appr-title">${esc(t("inbox.gateTitle", { loop: rv.loop || "", step: rv.step || "" }))}</div>
+      ${row(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
+      ${row(t("inbox.col.step"), step)}
+      ${row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
+      ${when ? row(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
+      ${values ? row(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
+      ${rv.condition && !values ? row(t("approval.condition"), esc(rv.condition)) : ""}
+      ${rv.why ? row(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? row(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.permissions || []).map((p) => row(t("approval.permissions"), esc(p))).join("")}
+      ${rv.tier != null ? row(t("approval.tier"), esc(rv.tier)) : ""}
+      ${rv.trigger ? row(t("inbox.trigger"), esc(rv.trigger)) : ""}
+      ${rv.issue ? row(t("approval.issue"), link(rv.issue)) : ""}
+      ${rv.pr ? row(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
+    </div>`;
+}
+
+// A request's status as its kind names it (human_input: "answered" for applied, "given up" for rejected).
+const requestStatusLabel = (r) => tOr(`inbox.status.${r.kind}.${r.status}`, t(`inbox.status.${r.status}`));
+
+// human_input review (ADR 0078 stage 2): the question, why it is asked, the options, the item and links. The
+// subject is partly agent-made (the escalation's reason): every value is escaped, links only as http(s).
+function humanInputReviewHtml(rv) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
+  const item = rv.item || {};
+  const itemText = `${item.type === "pr" ? "PR" : t("inbox.issue")} #${item.number ?? ""}${item.title ? ` — ${item.title}` : ""}`;
+  return `<div class="runapproval hiquestion">
+      <div class="appr-title hiq">${esc(rv.question || "")}</div>
+      ${row(t("approval.kind"), badge(rv.kind || "", "hikind"))}
+      ${row(t("inbox.item"), link(item.url || "", itemText))}
+      ${rv.repo ? row(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
+      ${rv.why ? row(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? row(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.links || []).length ? row(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
+    </div>`;
+}
+
+// Answer controls of a human_input request: one button per choice, a free-text answer, a note, and give up
+// (reject with a note). The answer is sent as {response, note}; the server checks everything again.
+function humanInputActionsHtml(d) {
+  const choices = (d.review?.choices || []).map((c) =>
+    `<button class="run hichoice" data-act="dr-choice" data-decision="${esc(d.id)}" data-choice="${esc(c)}"${d.stale_reason ? " disabled" : ""}>${esc(c)}</button>`).join("");
+  return `<div class="drrespond hirespond">
+      ${choices ? `<div class="propactions hichoices"><span class="appr-k">${esc(t("inbox.choices"))}</span>${choices}</div>` : ""}
+      <label for="dr-answer">${esc(t("inbox.answerLabel"))}</label>
+      ${d.review?.posted ? `<p class="hipublic">${esc(t("inbox.answerPublic"))}</p>` : ""}
+      <textarea id="dr-answer" rows="3" placeholder="${esc(t(d.review?.posted ? "inbox.answerPlaceholderPosted" : "inbox.answerPlaceholder"))}"></textarea>
+      <label for="dr-note">${esc(t("inbox.answerNoteLabel"))}</label>
+      <textarea id="dr-note" rows="2" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
+      <div class="propactions">
+        <button class="run" data-act="dr-answer" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("inbox.answerSend"))}</button>
+        <button class="ghost" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("inbox.giveUp"))}</button>
+      </div></div>`;
+}
+
+// spec_change review (ADR 0078 stage 3): the spec and its source, the reason (agent-written), the whole diff of
+// the file and the complete new spec beside it; secret values the change keeps or removes are masked by the server.
+// A target-repository spec links its pull request, where the decision happens.
+function specChangeReviewHtml(rv) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const spec = rv.spec || {};
+  const pr = rv.pull_request || {};
+  const prLink = /^https?:\/\//.test(pr.url || "")
+    ? `<a class="scpr" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">#${esc(pr.number ?? "")}</a>` : esc(t("specChange.prPending"));
+  return `<div class="runapproval scmeta">
+      ${row(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
+      ${spec.repo ? row(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
+      ${rv.decided_on_host ? row(t("specChange.pullRequest"), prLink) : ""}
+      ${row(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
+      ${rv.reason ? row(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
+      ${row(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
+    </div>
+    <div class="scgrid">
+      <div class="scdiff"><div class="appr-k">${esc(t("specChange.diff"))}</div>${diffHtml(rv.diff || [])}</div>
+      <div class="scfull"><div class="appr-k">${esc(t("specChange.newSpec"))}</div><pre class="propdiff scnew">${esc(rv.content || "")}</pre></div>
+    </div>`;
+}
+
+// git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
+// per file — protected ones open, the rest closed — each expandable to the full file (base + patch, changed lines
+// marked). All of it is agent-made text: escaped by esc/diffHtml.
+function gitPushReviewHtml(rv) {
+  const files = rv.files || [];
+  const anyProtected = files.some((f) => f.protected);
+  const mark = (f) => (f.protected ? `<span class="pdprot">${esc(t("approval.protected"))}</span> ` : "");
+  const stat = (f) => `<span class="pdadd">+${f.additions}</span> <span class="pddel">−${f.deletions}</span>`;
+  const overview = files.length > 1 ? `<ul class="pdlist">${files.map((f, i) =>
+    `<li><a href="javascript:void 0" data-act="pd-jump" data-i="${i}">${mark(f)}<code>${esc(f.path)}</code></a> ${stat(f)}</li>`).join("")}</ul>` : "";
+  const body = (f) => {
+    const full = inbox.files[f.path];
+    if (!full) return diffHtml(f.patch.split("\n").filter((ln) => !/^(diff --git|index |--- |\+\+\+ )/.test(ln)));
+    if (full.error) return `<div class="proposal-err">${esc(full.error)}</div>`;
+    if (full.loading) return `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+    return fullFileHtml(full);
+  };
+  const sections = files.map((f, i) => `<details class="pdfile" data-i="${i}" data-path="${esc(f.path)}"${!anyProtected || f.protected ? " open" : ""}>
+      <summary>${mark(f)}<code>${esc(f.path)}</code> ${stat(f)}
+        ${f.deleted ? "" : `<button type="button" class="ghost pdexpand" data-act="pd-file" data-path="${esc(f.path)}">${esc(t(inbox.files[f.path] ? "inbox.showDiff" : "inbox.fullFile"))}</button>`}</summary>
+      ${body(f)}</details>`).join("");
+  const branch = `${esc(rv.branch || "")}${rv.new_branch ? ` <span class="inboxdim">(${esc(t("inbox.newBranch"))})</span>` : ""}`;
+  return `<div class="appr-diffwrap"><div class="pdbar"><span class="appr-k">${esc(t("approval.diff"))} · ${esc(t("approval.files", { n: files.length }))}</span>
+      <button type="button" class="pdfull" data-act="appr-diff-full" title="${esc(t("approval.diffFull"))}">⤢</button></div>
+    <div class="appr-row"><span class="appr-k">${esc(t("inbox.branch"))}</span><span class="appr-v">${branch} · ${esc(t("inbox.base"))} <code>${esc((rv.base_sha || "").slice(0, 12))}</code></span></div>
+    <pre class="pdhead drmessage">${esc(rv.message || "")}</pre>${overview}${sections}</div>`;
+}
+
+// Full file with the changed lines marked (line numbers 1-based).
+function fullFileHtml(full) {
+  const changed = new Set(full.changed_lines || []);
+  const lines = full.content.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return `<pre class="propdiff pdfullfile">${lines.map((ln, i) =>
+    `<span class="${changed.has(i + 1) ? "add" : ""}"><span class="lineno">${i + 1}</span>${esc(ln)}\n</span>`).join("")}</pre>`;
+}
+
+async function toggleFullFile(path) {
+  const d = inbox.detail;
+  if (!d) return;
+  if (inbox.files[path]) {
+    delete inbox.files[path];
+    renderInboxDetail();
+    return;
+  }
+  inbox.files[path] = { loading: true };
+  renderInboxDetail();
+  try {
+    inbox.files[path] = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}/file?path=${encodeURIComponent(path)}`);
+  } catch (e) {
+    inbox.files[path] = { error: e.detail || e.message };
+  }
+  renderInboxDetail();
+}
+
+function renderInboxDetail() {
+  const r = inbox.route;
+  const d = inbox.detail;
+  let body;
+  if (inbox.detailError) body = `<div class="proposal-err">${esc(inbox.detailError)}</div>`;
+  else if (!d) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (isRequestId(r.id)) body = requestDecisionHtml(d);
+  else body = runDecisionHtml(d);
+  const note = $("#dr-note")?.value || ""; // keep a note (and an answer) being typed across re-renders
+  const answer = $("#dr-answer")?.value || "";
+  $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
+  if (note && $("#dr-note")) $("#dr-note").value = note;
+  if (answer && $("#dr-answer")) $("#dr-answer").value = answer;
+  applyDecisionBusy();
+}
+
+const postJson = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+// Decisions being sent (issue #377), keyed by request id or run id → {act, choice, label}. Every decision control
+// carries data-decision="<key>": while its key is in flight, all of them are disabled and the clicked one (its act
+// and choice) shows the busy label with aria-busy. Each render of the inbox page and the run modal re-applies this,
+// so a refresh() during the request cannot re-enable a control; the map is also the re-entry guard.
+const decisionsInFlight = new Map();
+
+function applyDecisionBusy() {
+  for (const el of document.querySelectorAll("button[data-decision]")) {
+    const f = decisionsInFlight.get(el.dataset.decision);
+    const marked = "idle" in el.dataset; // its state before the request: {disabled, text}
+    if (f && !marked) {
+      el.dataset.idle = JSON.stringify({ disabled: el.disabled, text: el.textContent });
+      el.disabled = true;
+      if (el.dataset.act === f.act && (el.dataset.choice ?? "") === f.choice) {
+        el.setAttribute("aria-busy", "true");
+        el.textContent = f.label;
+      }
+    } else if (!f && marked) {
+      const idle = JSON.parse(el.dataset.idle);
+      delete el.dataset.idle;
+      el.disabled = idle.disabled;
+      el.textContent = idle.text;
+      el.removeAttribute("aria-busy");
+    }
   }
 }
 
-function onProposalClick(e) {
-  const act = e.target.closest("[data-act]")?.dataset.act;
-  if (act === "prop-apply") decideProposal("apply");
-  else if (act === "prop-reject") decideProposal("reject");
-  else if (act === "prop-close") closeProposal();
+const decisionBusy = (key) => decisionsInFlight.has(key);
+
+// Send one decision: `send` runs at most once at a time per key (a second click sends nothing), with the controls
+// of that key disabled and the clicked one busy until it settles. git_push approve says what takes the time.
+async function sendDecision(key, { act, choice = "", push = false }, send) {
+  if (decisionBusy(key)) return;
+  decisionsInFlight.set(key, { act, choice, label: t(push ? "decision.pushing" : "decision.sending") });
+  applyDecisionBusy();
+  try {
+    await send();
+  } finally {
+    decisionsInFlight.delete(key);
+    applyDecisionBusy();
+  }
+}
+
+// Answer a decision request: reject needs a note (the server checks it too), approve may carry one.
+async function respondRequest(approve) {
+  const d = inbox.detail;
+  if (!d || decisionBusy(d.id)) return;
+  const note = ($("#dr-note")?.value || "").trim();
+  if (!approve && !note) {
+    inbox.actionError = t("inbox.noteRequired");
+    renderInboxDetail();
+    $("#dr-note")?.focus();
+    return;
+  }
+  const giveUp = !approve && d.kind === HUMAN_INPUT;
+  const question = giveUp ? t("inbox.confirmGiveUp", { id: d.id })
+    : approve ? t("inbox.confirmApprove", { id: d.id }) : t("inbox.confirmReject", { id: d.id });
+  if (!confirm(question)) return;
+  // Give up is an explicit action: a human_input response is always an answer (the text "reject" too).
+  const act = { act: approve ? "dr-approve" : "dr-reject", push: approve && d.kind === "git_push" };
+  await sendResponse(d, act, giveUp ? { action: "give_up", note } : { response: approve ? "approve" : "reject", note });
+}
+
+// Answer a human_input request with a choice (button) or the free text; the note is optional.
+async function answerRequest(choice) {
+  const d = inbox.detail;
+  if (!d || decisionBusy(d.id)) return;
+  const answer = (choice ?? $("#dr-answer")?.value ?? "").trim();
+  if (!answer) {
+    inbox.actionError = t("inbox.answerRequired");
+    renderInboxDetail();
+    $("#dr-answer")?.focus();
+    return;
+  }
+  if (!confirm(t("inbox.confirmAnswer", { id: d.id, answer }))) return;
+  const act = choice == null ? { act: "dr-answer" } : { act: "dr-choice", choice };
+  await sendResponse(d, act, { response: answer, note: ($("#dr-note")?.value || "").trim() });
+}
+
+async function sendResponse(d, act, body) {
+  await sendDecision(d.id, act, async () => {
+    try {
+      const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, body);
+      inbox.decided.add(d.id);
+      inbox.actionError = "";
+      inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));
+    } catch (e) {
+      inbox.actionError = e.detail || e.message;
+    }
+  });
+  renderInboxDetail();
+  refresh();
+}
+
+// Approve or reject a run gate via its endpoints, then back to the list.
+async function inboxDecide(ok) {
+  const r = inbox.route;
+  const d = inbox.detail;
+  if (!r?.id || !d || decisionBusy(d.id)) return;
+  const note = ($("#dr-note")?.value || "").trim();
+  if (!ok && !note) {
+    inbox.actionError = t("inbox.noteRequired");
+    renderInboxDetail();
+    $("#dr-note")?.focus();
+    return;
+  }
+  if (!confirm(t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") }))) return;
+  let sent = false;
+  await sendDecision(d.id, { act: ok ? "inbox-approve" : "inbox-reject" }, async () => {
+    try {
+      await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id, note });
+      sent = true;
+    } catch (e) {
+      inbox.actionError = e.detail || e.message;
+    }
+  });
+  if (!sent) {
+    renderInboxDetail();
+    return;
+  }
+  inbox.actionError = "";
+  inbox.decided.add(r.id);
+  location.hash = inbox.listHash; // hashchange → the list is rendered and reloaded
+  refresh();
+}
+
+function onInboxClick(e) {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  switch (el.dataset.act) {
+    case "inbox-open": location.hash = el.dataset.href; break;
+    case "inbox-more": loadPast(false); break;
+    case "inbox-approve": inboxDecide(true); break;
+    case "inbox-reject": inboxDecide(false); break;
+    case "dr-approve": respondRequest(true); break;
+    case "dr-reject": respondRequest(false); break;
+    case "dr-answer": answerRequest(null); break;
+    case "dr-choice": answerRequest(el.dataset.choice); break;
+    case "pd-file": e.preventDefault(); toggleFullFile(el.dataset.path); break;
+    case "inbox-run": openRun(el.dataset.run, el.dataset.project || undefined); break;
+    case "run-resume": resumeDecidedRun(el.dataset.project, el.dataset.run); break;
+  }
+}
+
+// A run whose request is decided but whose wake was dropped: POST /api/approve wakes it into the decision (operators
+// only; the request's response stays the decision — no new approval is recorded).
+async function resumeDecidedRun(project, runId) {
+  if (decisionBusy(runId)) return;
+  let message = "";
+  await sendDecision(runId, { act: "run-resume" }, async () => {
+    try {
+      message = (await postJson("/api/approve", { project, run_id: runId })).reply || "";
+      inbox.actionError = "";
+    } catch (e) {
+      message = inbox.actionError = e.detail || e.message;
+    }
+  });
+  if (message) alert(message);
+  if (inbox.detail?.id) inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(inbox.detail.id)}`).catch(() => inbox.detail);
+  if (runPanelRec?.id === runId) {
+    const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`).catch(() => null);
+    if (rec) setRunRecord(rec);
+  }
+  if (location.hash.startsWith("#/requests")) renderInboxDetail();
+  refresh();
+}
+
+function onInboxChange(e) {
+  const id = e.target.id;
+  if (id === "inbox-sort") {
+    inbox.sort = e.target.value;
+    renderInboxRows();
+  } else if (["inbox-project", "inbox-kind", "inbox-status"].includes(id)) {
+    location.hash = inboxHash({ project: $("#inbox-project").value, kind: $("#inbox-kind").value, status: $("#inbox-status").value });
+  }
 }
 
 // Exhausted retry chains ("shelved", ADR 0036, decision 6): like
@@ -806,8 +1371,7 @@ function renderHistoryList() {
         ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
       </span>
       ${r.status === "needs_approval" ? `<span class="histactions">
-        <button class="run" data-act="approve">${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="reject">${esc(t("history.reject"))}</button>
+        <a class="histdecide" href="${esc(decideHash(r))}" data-act="decide">${esc(t("run.decideInInbox"))} →</a>
       </span>` : ""}
     </div>`).join("") : `<div class="histempty">${esc(t("history.empty"))}</div>`;
   // Don't rewrite an unchanged list (no flicker / hover loss on auto-refresh).
@@ -822,23 +1386,15 @@ function onHistoryClick(e) {
   if (!row) return;
   const { run, project } = row.dataset;
   if (act.dataset.act === "open") openRun(run, project);
-  else histApprove(project, run, act.dataset.act === "approve");
+  // "decide" is a plain link into the inbox: the browser follows it.
 }
 
-// Approve/reject directly from the list (with confirmation); same API as chat/modal.
-async function histApprove(project, runId, ok) {
-  const action = t(ok ? "history.approve" : "history.reject");
-  if (!confirm(t("history.confirm", { runId, action }))) return;
-  try {
-    await api(ok ? "/api/approve" : "/api/reject", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, run_id: runId }),
-    });
-  } catch (e) {
-    alert(t(ok ? "history.approveFailed" : "history.rejectFailed", { error: e.message }));
-  }
-  refresh();
+// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else (JSON run store)
+// its run gate in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
+// happen on that page.
+function decideHash(rec) {
+  const request = rec.approval?.decision_request || rec.decision_request; // run record or run list row
+  return inboxHash({ project: rec.project || "", id: request || `${RUN_PREFIX}${rec.id}` });
 }
 
 // Optional initial variables (K=V, one per line) for manual runs —
@@ -885,14 +1441,9 @@ async function startRun(project, loop) {
   }
 }
 
-// Polls a specific run by id (robust against the start race).
-// Run id in the title: runApprove() reads it from there for /api/approve|reject.
-// Without the id the buttons in the live panel (needs_approval) would be inactive.
-// opts.graceNeedsApproval: after an approval the resume worker writes
-// "running" only shortly AFTER the POST → needs_approval is here a
-// transitional status, not a gate. Without the flag the polling stops at the gate,
-// because the run (correctly) pauses there.
-async function pollRunById(project, runId, opts = {}) {
+// Polls a specific run by id (robust against the start race) until it leaves running/queued; a run that pauses at
+// a gate stops the polling: it waits for a human.
+async function pollRunById(project, runId) {
   clearTimeout(state.runTimer);
   try {
     const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
@@ -902,8 +1453,7 @@ async function pollRunById(project, runId, opts = {}) {
   } catch (e) { /* ignore */ }
   const st = $("#runstatus").dataset.status;
   // queued: a manual run waits with priority for the project lock (ADR 0015).
-  const keep = st === "running" || st === "queued" || (opts.graceNeedsApproval && st === "needs_approval");
-  if (keep) state.runTimer = setTimeout(() => pollRunById(project, runId, opts), 1500);
+  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => pollRunById(project, runId), 1500);
   refresh();
 }
 
@@ -2332,7 +2882,7 @@ function formatSpecVal(v) {
 }
 
 // Approval context in the run modal — same order as engine.approval_lines.
-function formatApproval(ctx) {
+function formatApproval(ctx, decision) {
   if (!ctx) return "";
   const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${k}</span><span class="appr-v">${vHtml}</span></div>`;
   const rows = [];
@@ -2344,9 +2894,27 @@ function formatApproval(ctx) {
   if (ctx.issue) rows.push(row(t("approval.issue"), link(ctx.issue, ctx.issue)));
   if (ctx.pr) rows.push(row(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
   if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
+  if (ctx.decision_request) {
+    rows.push(row(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
+    if (decision?.summary) rows.push(row(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
+  }
   if (!rows.length) return "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;
 }
+
+document.addEventListener("click", (e) => {
+  const jump = e.target.closest("[data-act='pd-jump']");
+  if (jump) {
+    e.preventDefault();
+    const sec = jump.closest(".appr-diffwrap").querySelector(`.pdfile[data-i="${jump.dataset.i}"]`);
+    if (sec) { sec.open = true; sec.scrollIntoView({ block: "start", behavior: "smooth" }); }
+  }
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act='appr-diff-full']");
+  if (btn) btn.closest(".appr-diffwrap").classList.toggle("full");
+});
 
 // Issue/PR of the run with links (rec.meta comes from the server, see runmeta.py).
 function formatRunMeta(meta) {
@@ -2424,7 +2992,10 @@ function formatRun(rec) {
   if (rec.status === "queued") out += `<div class="runapproval"><div class="appr-title">${esc(t("run.queued"))}</div></div>`;
   if (rec.status === "needs_approval") {
     if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
-    out += formatApproval(rec.approval);
+    out += formatApproval(rec.approval, rec.decision);
+    // The decision lives in the approvals inbox: link the run's entry there — the decision request it waits on,
+    // else its run gate.
+    out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
   for (const s of rec.steps || []) {
     out += `<div class="runstep ${esc(s.status)}">
@@ -2446,6 +3017,7 @@ function formatRun(rec) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
   else if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
@@ -2846,17 +3418,15 @@ function openRunPanel(title, status) {
   renderRunActions(status);
 }
 
+// A waiting run links to where it is decided (decideHash); the panel itself has no approve or reject.
 function renderRunActions(status) {
-  $("#runactions").innerHTML = status === "needs_approval"
-    ? `<button class="run" data-act="run-approve">${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="run-reject">${esc(t("history.reject"))}</button>` : "";
-}
-
-function runApprove(ok) {
-  const id = $("#runtitle").textContent.match(/· (\S+)$/);
-  if (!id) return;
-  const proj = $("#runtitle").textContent.split(" / ")[0];
-  chatApprove(proj, id[1], ok);
+  const rec = runPanelRec;
+  const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
+  $("#runactions").innerHTML = status !== "needs_approval" || !rec ? ""
+    : decided && canDecideApprovals()
+      ? `<button class="run" data-act="run-resume" data-decision="${esc(rec.id)}" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
+      : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
+  applyDecisionBusy();
 }
 
 function openRun(id, project) {
@@ -2878,7 +3448,8 @@ function closeRun() {
 // ---- Settings: connections (ADR 0052) ----
 let connData = { connections: [], drivers: { agent: [], llm: [] } };
 
-const canEditConnections = () => auth.mode !== "local" || auth.role === "admin";
+// Connection writes are admin-only (auth.required_role); without auth (mode none) everybody is admin.
+const canEditConnections = () => auth.mode === "none" || auth.role === "admin";
 
 async function openSettings() {
   $("#settingsbackdrop").classList.remove("hidden");
@@ -3115,57 +3686,53 @@ async function chatSend(e) {
   refresh();
 }
 
-async function chatApprove(project, runId, ok) {
-  try {
-    const r = await api(ok ? "/api/approve" : "/api/reject", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, run_id: runId }),
-    });
-    chatAdd("fabrikant", r.reply);
-    // Update the modal immediately: new status + buttons gone + fresh log.
-    // Without this refresh, "approve"/"reject" would stay visible even though
-    // the run was rejected (or continued).
-    try {
-      const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
-      openRunPanel(`${rec.project} / ${rec.loop} · ${runId}`, rec.status);
-      setRunRecord(rec);
-      $("#runlog").scrollTop = $("#runlog").scrollHeight;
-      // Approve: the resume worker writes "running" only shortly AFTER the
-      // POST → the GET here often still returns needs_approval. Poll
-      // unconditionally (with grace), otherwise the panel freezes on needs_approval
-      // although the run is long running. If the project lock is held, the
-      // worker waits server-side (approval_queued) — the polling picks up the
-      // switch to running. resumed=false (thread-start error): no polling.
-      if (ok && r.resumed) pollRunById(project, runId, { graceNeedsApproval: true });
-    } catch (e) { /* panel stays open; the auto-refresh picks up the status */ }
-  } catch (e) {
-    chatAdd("fabrikant", `✖ ${e.message}`);
-  }
-  refresh();
-}
-
 // ---- LLM providers ----
 /** Placeholder entry of the disabled dropdown; `data-i18n` lets a language switch retranslate it. */
 function llmPlaceholder(key, text) {
   return `<option value="" data-i18n="${key}">${esc(text)}</option>`;
 }
 
+// Sequence number of the latest refreshLlm()/clearLlm(): calls overlap (chat open, setLlm, login), and a
+// slower, older response must not overwrite a newer one.
+let llmSeq = 0;
+
+/** Empty, disabled dropdown without hint (signed out); also drops any refresh still in flight. */
+function clearLlm() {
+  llmSeq++;
+  const sel = $("#llmselect");
+  if (!sel) return;
+  sel.innerHTML = "";
+  sel.disabled = true;
+  $("#llmhint").hidden = true;
+}
+
+// Lists exactly what the chat can switch between (GET /api/llm: LLM providers, not agent connections).
+// Called whenever the session becomes usable, connections change and the chat opens.
 async function refreshLlm() {
   const sel = $("#llmselect");
   if (!sel) return;
+  const hint = $("#llmhint");
+  const seq = ++llmSeq;
   try {
     const data = await api("/api/llm");
+    if (seq !== llmSeq) return; // a newer call is (or was) in flight: its answer counts
     const providers = data.providers || [];
     const prev = sel.value || data.active;
-    sel.innerHTML = providers.map((p) =>
+    // Listed but none active (the built-in opencode connection is never active by fallback): a "choose" entry
+    // first, so the dropdown does not show a provider the chat would not use and picking it fires `change`.
+    const choose = providers.length && !data.active ? llmPlaceholder("llm.choose", t("llm.choose")) : "";
+    sel.innerHTML = choose + providers.map((p) =>
       `<option value="${esc(p.name)}"${p.name === data.active ? " selected" : ""}>${esc(p.name)} · ${esc(p.model)}</option>`
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
-    if (!sel.value && prev) sel.value = prev;
+    if (!sel.value && prev && data.active) sel.value = prev;
     sel.disabled = !providers.length;
+    // Nothing selectable: point to Settings — only for whoever can add a connection there.
+    hint.hidden = providers.length > 0 || !canEditConnections();
   } catch (e) {
+    if (seq !== llmSeq) return;
     sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
+    hint.hidden = true;
   }
 }
 
@@ -3260,52 +3827,6 @@ async function refreshSchedule() {
     return;
   }
   if (state.schedOpen) renderSchedule();
-}
-
-// KPI panel (Issue #127): factory KPIs per project from GET /api/kpis.
-function fmtKpiRate(r) {
-  return r === null || r === undefined ? "—" : `${Math.round(r * 100)} %`;
-}
-
-function renderKpiRow(name, k) {
-  const ct = k.cycle_time_s || {};
-  const cycle = ct.avg === null || ct.avg === undefined ? "—" : fmtDur(Math.round(ct.avg));
-  const rt = k.runtime_s || {};
-  const runtime = rt.count ? `${fmtDur(Math.round(rt.avg))} / ${fmtDur(Math.round(rt.total))}` : "—";
-  return `<div class="schedrow">
-    <div class="schedrow-main"><span class="schedname">${esc(name)}</span></div>
-    <span title="${esc(t("kpis.runsTitle"))}">${esc(t("kpis.runs"))}: ${k.passed || 0} ✔ / ${k.failed || 0} ✖ (${k.runs || 0})</span>
-    <span title="${esc(t("kpis.runtimeTitle"))}">${esc(t("kpis.runtime"))}: ${esc(runtime)}</span>
-    <span title="${esc(t("kpis.costTitle"))}">${esc(t("kpis.cost"))}: ${esc(fmtCost(k.cost) || "—")}</span>
-    <span title="${esc(t("kpis.cycleTitle"))}">${esc(t("kpis.cycle"))}: ${esc(cycle)} (${ct.count || 0})</span>
-    <span title="${esc(t("kpis.vetoTitle"))}">${esc(t("kpis.veto"))}: ${esc(fmtKpiRate(k.judge_veto_rate))}</span>
-    <span title="${esc(t("kpis.escapeTitle"))}">${esc(t("kpis.escape"))}: ${esc(fmtKpiRate(k.defect_escape_rate))}
-      (${k.defects_caught}/${k.defects_escaped})</span>
-  </div>`;
-}
-
-async function refreshKpis() {
-  let data;
-  try {
-    data = await api("/api/kpis");
-  } catch (e) {
-    $("#kpibody").innerHTML = `<div class="sched-err">${esc(t("kpis.loadFailed", { error: e.message }))}</div>`;
-    return;
-  }
-  const names = Object.keys(data.projects || {});
-  const rows = names.flatMap((p) => [
-    renderKpiRow(p, data.projects[p]),
-    ...Object.entries(data.projects[p].loops || {}).map(([l, k]) => renderKpiRow(`${p}/${l}`, k)),
-  ]);
-  $("#kpibody").innerHTML = names.length
-    ? renderKpiRow(t("kpis.total"), data.total) + rows.join("")
-    : `<div class="sched-empty">${esc(t("kpis.empty"))}</div>`;
-}
-
-function setKpis(open) {
-  $("#kpipanel").classList.toggle("hidden", !open);
-  $("#kpitoggle").classList.toggle("active", open);
-  if (open) refreshKpis();
 }
 
 // One-time form (⏱ button of a row). Rebuilt only on open/close —
@@ -3403,12 +3924,15 @@ function setChat(open) {
   $("#chatpanel").classList.toggle("hidden", !open);
   document.body.classList.toggle("chat-open", open);
 }
-$("#chattoggle").addEventListener("click", () => setChat($("#chatpanel").classList.contains("hidden")));
+$("#chattoggle").addEventListener("click", () => {
+  const open = $("#chatpanel").classList.contains("hidden");
+  setChat(open);
+  if (open && sessionReady()) refreshLlm(); // picks up connections changed elsewhere
+});
+$("#llmhint").addEventListener("click", openSettings);
 $("#chatclose").addEventListener("click", () => setChat(false));
 $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").classList.contains("hidden")));
 $("#schedclose").addEventListener("click", () => setSchedule(false));
-$("#kpitoggle").addEventListener("click", () => setKpis($("#kpipanel").classList.contains("hidden")));
-$("#kpiclose").addEventListener("click", () => setKpis(false));
 $("#chatform").addEventListener("submit", chatSend);
 $("#llmselect").addEventListener("change", (e) => setLlm(e.target.value));
 $("#langtoggle").addEventListener("click", toggleLang);
@@ -3420,8 +3944,7 @@ document.querySelectorAll("#runtabs button").forEach((b) => {
 });
 $("#runbackdrop").addEventListener("click", closeRun);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("#proposalpanel").classList.contains("hidden")) closeProposal();
-  else if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
+  if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
 });
 $("#loginform").addEventListener("submit", doLogin);
@@ -3431,10 +3954,19 @@ $("#logout").addEventListener("click", doLogout);
 $("#projects").addEventListener("click", onProjectsClick);
 $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
-$("#runactions").addEventListener("click", onRunActionsClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
-$("#proposalpanel").addEventListener("click", onProposalClick);
-$("#proposalbackdrop").addEventListener("click", closeProposal);
+$("#inbox").addEventListener("click", onInboxClick);
+$("#runactions").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act=run-resume]");
+  if (el) resumeDecidedRun(el.dataset.project, el.dataset.run);
+});
+$("#inbox").addEventListener("change", onInboxChange);
+$("#dashboard").addEventListener("click", onDashboardClick);
+$("#dashboard").addEventListener("change", onDashboardChange);
+$("#dashboard").addEventListener("input", onDashboardInput);
+window.addEventListener("hashchange", applyRoute);
+// Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
+document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and
 // apply it (static + dynamic views). The chat greeting is content —
@@ -3445,5 +3977,5 @@ const i18nReady = i18nLoad().then(() => {
   chatAdd("fabrikant", t("chat.greeting"));
 });
 // Start only after the catalogs: otherwise the first refresh() renders raw keys.
-i18nReady.then(initSession).then(() => sessionReady() ? refreshLlm() : 0);
+i18nReady.then(initSession);
 setInterval(() => i18n.ready && sessionReady() && refresh(), 5000);

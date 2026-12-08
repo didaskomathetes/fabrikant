@@ -92,19 +92,20 @@ import os
 import re
 import time
 
-from .. import config
+from .. import pushtarget
 from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..pushpolicy import PushNeedsDecision, PushRefused
 from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
-from .extra_context import render_extra_context
-from .git import STAGE_ALL, _git
+from .extra_context import render_extra_context, with_human_decision
+from .git import STAGE_ALL, _git, request_push_decision
 from .review import (
     _REVIEW_TEMPLATE,
     DEFAULT_REVIEW_BACKEND,
@@ -173,7 +174,7 @@ REVIEW_MARKER_RE = re.compile(r"<!-- fabrik(?:ant)?-review verdict=(approved|cha
 # Mirrors `_ANY_FABRIKANT_MARKER_RE` in `pr-status.py` (a standalone script — no import): any
 # fabrikant marker. Agent text (summary, findings, suggestions) is stripped of these before
 # posting, so the only marker in a posted review is the engine's own (marker forgery).
-_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup)\b[^>]*-->")
+_ANY_FABRIKANT_MARKER_RE = re.compile(r"<!--\s*fabrik(?:ant)?-(?:reply|review|escalate|followup|human-input)\b[^>]*-->")
 REVIEW_EVENTS = {"approved": "APPROVE", "changes_requested": "REQUEST_CHANGES"}
 COMMENT_EVENT = "COMMENT"  # own PRs (the host allows only comment reviews there) and `comment_only`
 MAX_INLINE = 10  # more inline comments = noise; the rest ends up in the summary
@@ -621,6 +622,7 @@ def _review_diff(
         + _requirements(ctx)
         + render_extra_context(ctx, step, emit)
     )
+    prompt = with_human_decision(prompt, ctx)
     backend = _resolve_backend(step)
     review_step = _reviewer_step(step, backend)  # read-only by default
     res: dict = {}
@@ -676,6 +678,7 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
         + _requirements(ctx)
         + render_extra_context(ctx, step, emit)
     )
+    prompt = with_human_decision(prompt, ctx)
     fix_step = _fix_step(ctx, step)
     res = _step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
     if not res.get("ok"):
@@ -690,9 +693,12 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     _git(ctx, base, "add", STAGE_ALL)
     _git(ctx, base, "commit", "-m", _substitute(step.get("fix_commit", "fabrikant: review fixes ({run_id})"), ctx))
     branch = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-    if branch in (step.get("protected") or config.PROTECTED_DEFAULT) or branch == "HEAD":
-        return failed(t("steps.pr_review.pr_review_blocked_fix_push", branch=branch), FailureKind.ENVIRONMENT)
-    pushed = push_branch(base, branch, protected=step.get("protected") or config.PROTECTED_DEFAULT)
+    try:
+        pushed = push_branch(base, branch)  # the push policy: the run's branch, never a protected one
+    except PushRefused as e:
+        return failed(t("steps.pr_review.pr_review_blocked_fix_push", branch=branch, reason=e), FailureKind.ENVIRONMENT)
+    except PushNeedsDecision as needs:  # protected paths (ADR proposal 0078): a request, not a wait
+        return request_push_decision(ctx, needs, wait=False)
     sha = _git(ctx, base, "rev-parse", "HEAD")  # after API push: the signed commit
     return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
 
@@ -730,6 +736,8 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
             )
         # Head binding (ADR 0071 s.2): the commit we review — a push during the review invalidates it.
         pr = dev_provider.get_pr(repo, pr_number)
+        if (target := pushtarget.current()) is not None:
+            target.bind_pr_head(pr.head_ref)  # an unbound PR loop: the host names the branch its fixes go to
         head_sha = pr.head_sha
         diff = dev_provider.pr_diff(repo, pr_number)
         emit(f"  Review round {round_i + 1}/{max_rounds + 1} (PR #{pr_number}, Diff {len(diff)} chars)")

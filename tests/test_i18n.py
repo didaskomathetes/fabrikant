@@ -25,7 +25,7 @@ def _catalog(lang: str) -> dict[str, str]:
 
 
 def _app_js() -> str:
-    return (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    return "\n".join((WEB_DIR / name).read_text(encoding="utf-8") for name in ("app.js", "dashboard.js"))
 
 
 def _index_html() -> str:

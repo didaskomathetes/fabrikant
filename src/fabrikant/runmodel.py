@@ -3,7 +3,7 @@
 Run, step, approval, usage and review result are immutable dataclasses with
 enums for all status values — independent of persistence. Allowed status transitions
 live in exactly one table per state machine (``RUN_TRANSITIONS``, ``STEP_TRANSITIONS``,
-``APPROVAL_TRANSITIONS``); :func:`check_transition` enforces them and raises
+``APPROVAL_TRANSITIONS``, ``DECISION_TRANSITIONS``); :func:`check_transition` enforces them and raises
 :class:`InvalidTransition`.
 """
 
@@ -63,6 +63,21 @@ class ApprovalReason(StrEnum):
     ESCALATION = "escalation"
 
 
+class DecisionStatus(StrEnum):
+    """State of a decision request (ADR proposal 0078, decision 1).
+
+    ``APPROVED`` and ``APPLIED`` are separate: an approved effect can still fail. ``STALE``: the subject no longer
+    applies; ``WITHDRAWN``: its source cancelled it."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    APPLIED = "applied"
+    FAILED = "failed"
+    STALE = "stale"
+    WITHDRAWN = "withdrawn"
+
+
 class FailureKind(StrEnum):
     """Class of a failed step/run (ADR 0035); determines the reaction, not the source."""
 
@@ -85,7 +100,8 @@ _A = ApprovalStatus
 # Allowed run transitions (ADR 0034 no. 2). Terminal: pass, fail, error, rejected.
 RUN_TRANSITIONS: Mapping[RunStatus, frozenset[RunStatus]] = {
     _S.QUEUED: frozenset({_S.RUNNING, _S.ERROR}),  # ERROR: start failed (unknown loop, worker start)
-    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR}),  # ERROR also: reaper, stale check
+    # ERROR also: reaper, stale check. REJECTED: a resumed run finds its gate's request rejected (ADR 0078 step_run).
+    _S.RUNNING: frozenset({_S.NEEDS_APPROVAL, _S.PASS, _S.FAIL, _S.ERROR, _S.REJECTED}),
     _S.NEEDS_APPROVAL: frozenset({_S.RUNNING, _S.REJECTED, _S.ERROR}),  # RUNNING = resume after approve
     _S.PASS: frozenset(),
     _S.FAIL: frozenset(),
@@ -111,6 +127,20 @@ APPROVAL_TRANSITIONS: Mapping[ApprovalStatus, frozenset[ApprovalStatus]] = {
     _A.QUEUED: frozenset({_A.APPROVED, _A.REJECTED, _A.PENDING}),
     _A.APPROVED: frozenset(),
     _A.REJECTED: frozenset(),
+}
+
+_D = DecisionStatus
+# Allowed decision-request transitions. ``APPROVED → STALE``: the subject moved between approval and effect.
+DECISION_TRANSITIONS: Mapping[DecisionStatus, frozenset[DecisionStatus]] = {
+    # An internal-effect kind goes from `pending` straight to `applied` (or `failed`) in one transaction (ADR 0078,
+    # decisions 1 and 13); `approved` is the recorded start of an external effect.
+    _D.PENDING: frozenset({_D.APPROVED, _D.APPLIED, _D.FAILED, _D.REJECTED, _D.STALE, _D.WITHDRAWN}),
+    _D.APPROVED: frozenset({_D.APPLIED, _D.FAILED, _D.STALE}),
+    _D.REJECTED: frozenset(),
+    _D.APPLIED: frozenset(),
+    _D.FAILED: frozenset(),
+    _D.STALE: frozenset(),
+    _D.WITHDRAWN: frozenset(),
 }
 
 TERMINAL_RUN_STATUSES = frozenset(s for s, targets in RUN_TRANSITIONS.items() if not targets)
@@ -272,6 +302,12 @@ class Approval:
     condition: str = ""
     why: str = ""
     tier: int | None = None
+    #: The decision request the run waits on (ADR 0078): it holds what is decided; "" for a run approval of its own.
+    decision_request: str = ""
+
+
+#: Record field (and column) of a run's bound push branch (ADR proposal 0078, decision 8; :mod:`fabrikant.pushtarget`).
+PUSH_BRANCH_FIELD = "push_branch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +336,7 @@ class Run:
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     retry_of: str = ""  # Run id of the previous attempt (ADR 0036); "" = no retry
     replay_of: str = ""  # Run id of the original if this is a replay (ADR 0061); "" = no replay
+    push_branch: str = ""  # the one branch this run may push to, bound at start (ADR proposal 0078); "" = none
     golden: str = ""  # Golden name this run is the baseline of (ADR 0068); "" = not a golden
 
     attempt: int = 0  # 0-based attempt number (ADR 0036); 0 = first run

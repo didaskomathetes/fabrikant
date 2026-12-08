@@ -119,7 +119,7 @@ def execute(
     The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens."""
     settings = settings.with_proxy_ip()  # the pod has no DNS
     name, ns = pod_name(req.session_id), settings.namespace
-    env = env_file(req.env_keys, environ, manifests.container_env(settings))
+    env = env_file(req.env_keys, environ, manifests.container_env(settings, req.profile))
     if len(env) > manifests.SECRETS_VOLUME_BYTES:
         raise cluster.ClusterError(t("k8s.client.env_too_large", size=len(env), limit=manifests.SECRETS_VOLUME_BYTES))
     # Inside the exchange's private directory: removed with the exchange even when this process is killed.
