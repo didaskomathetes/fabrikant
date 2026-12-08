@@ -322,6 +322,7 @@ def test_viewer_sees_requests_without_controls(fabrikant_url, two_projects, monk
         pg.click("#loginform button[type=submit]")
         pg.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
         assert pg.locator("#inbox [data-act=dr-approve], #inbox [data-act=dr-reject], #inbox #dr-note").count() == 0
+        pg.wait_for_function("document.querySelector('#login-pass').value === ''")
         browser.close()
 
 

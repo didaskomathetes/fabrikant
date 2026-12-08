@@ -42,12 +42,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import config
-from ..context import _substitute
+from ..context import _substitute, neutralize_prompt_tags
 from ..decisions.model import DecisionRequest
 from ..decisions.runlink import DECISION_CTX
 from ..failures import ConfigError
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..secrets import secret_shapes
 
 COMMENTS_PER_PAGE = 100
@@ -159,24 +160,25 @@ def _where(request_id: str, *, open_request: bool = True) -> str:
 #: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
 #: the inbox.
 NOTICE_QUOTE_MAX_CHARS = 3000
-_ZWSP = "\u200b"
 # What the code host would turn into a side effect or active content, and how it is made inert. A zero-width space
 # breaks a token without changing what people read; it is inserted inside code spans too (a code span cannot be told
 # apart reliably from an unclosed backtick, and a missed one would ping or link).
 _NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # `@name` / `@org/team` would ping people (not an e-mail address: a word character before `@`).
-    (re.compile(r"(?<!\w)@(?=[A-Za-z0-9])"), "@" + _ZWSP),
-    # `#123`, `org/repo#123` and `GH-123` would cross-reference the item: a backlink on it.
-    (re.compile(r"#(?=\d)"), "#" + _ZWSP),
-    (re.compile(r"\b(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + _ZWSP),
+    # `@name` / `@org/team` would ping people.
+    (re.compile(MENTION_AT + r"(?=[A-Za-z0-9])"), "@" + ZWSP),
+    # `#123`, `org/repo#123`, `GH-123` and GitLab's `!123` (merge request) and `&123` (epic) would cross-reference
+    # the item: a backlink on it.
+    (re.compile(r"([#!&])(?=\d)"), r"\g<1>" + ZWSP),
+    (re.compile(r"(?<![A-Za-z0-9])(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + ZWSP),
     # `[text](url)`, `[text][ref]` and `![alt](src)` (an image is fetched by every reader) render no link or image.
     (re.compile(r"!(?=\[)"), r"\\!"),
     (re.compile(r"\["), r"\\["),
-    # `https://…` and `www.…` would be autolinked.
-    (re.compile(r"(?<=://)|(?<=\bwww\.)", re.IGNORECASE), _ZWSP),
+    # `https://…` and `www.…` would be autolinked; the break has to come before `://` and the dot, GitHub still
+    # links an address with a zero-width space after them.
+    (re.compile(r"(?=://)"), ZWSP),
+    (re.compile(r"(?<![A-Za-z0-9])(www)(?=\.)", re.IGNORECASE), r"\g<1>" + ZWSP),
     # `<` that starts an HTML tag, comment or `<url>` autolink: a forged marker, `<!--` hiding text,
-    # `</blockquote>`, `<details>`, and the `<human_decision>` prompt tag (builders read PR comments; same `&lt;` as
-    # fabrikant.context.neutralize_prompt_tags).
+    # `</blockquote>`, `<details>`.
     (re.compile(r"<(?=[!/?A-Za-z])"), "&lt;"),
 )
 
@@ -184,6 +186,8 @@ _NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
 def _neutralize(text: str) -> str:
     """Quoted request text made inert: no mention pings, cross-references, links, images, HTML tags or comments
     (markers, prompt tags)."""
+    # Builders read PR comments: prompt tags go first, also the spaced forms (`< /human_decision>`).
+    text = defuse_at_entities(neutralize_prompt_tags(text))
     for pattern, replacement in _NEUTRALIZERS:
         text = pattern.sub(replacement, text)
     return text

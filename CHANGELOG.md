@@ -292,7 +292,17 @@ All notable changes to fabrikant are documented here. The format follows
   paused before gates became decision requests) is labelled "run gate (legacy)" / "Run-Gate (alt)" with a tooltip,
   and is offered only while such a run is in the current list or it is the selected filter. No two kind options share
   a label; a test keeps the `inbox.kind.*` labels unique per language.
-
+- Text quoted or posted on a code host is inert in forms that still got through: GitHub linked URLs despite the
+  defusing, and mentioned people after a non-ASCII letter, `_` or `.` and through `&commat;`-style entities (escalation
+  notices, PR reviews, issue titles in comments); escalation notices also no longer cross-reference GitLab merge
+  requests (`!12`) or epics (`&5`).
+- A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
+  transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
+  error text (it would quote prompts and replies).
+- Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
+  carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
+  fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
+  passwords on a page with a certificate error.
 - Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
   fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
   the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick

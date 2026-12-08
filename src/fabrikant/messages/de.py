@@ -509,6 +509,7 @@ MESSAGES: dict[str, str] = {
     "server.base_hash_must_be_a": "base_hash muss ein String sein",
     "server.vars_must_be_an_object": "vars muss ein Objekt (K=V) sein",
     "sessionlog.fabrikant_sessionlog_orphan_run_not": "[fabrikant] sessionlog: Orphan-Run {session_id} nicht aktualisiert: {e}",
+    "sessionlog.fabrikant_sessionlog_sql_write_failed": "[fabrikant] sessionlog: SQL-Schreiben für Run {session_id} fehlgeschlagen ({error}); dieser und weitere fehlgeschlagene Einträge liegen in {path}",
     "slack.on_slack_token_does_not": "{where}: on_slack token gehört nicht ins Spec — token_env (Env-Name) verwenden",
     "slack.on_slack_needs_token_env": "{where}: on_slack braucht token_env (Name der Env-Variable mit dem Bot-Token)",
     "slack.on_slack_needs_channels_non": "{where}: on_slack braucht channels (nicht-leere Whitelist von Channel-IDs wie C0123ABC)",
