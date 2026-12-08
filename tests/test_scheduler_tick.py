@@ -154,6 +154,172 @@ def test_tick_cron_on_start_fires_on_first_tick_after_resume(projects_dir, tmp_p
     assert fired == ["cron"]
 
 
+# ---------------------------------------------------------------- cron catch-up and tick order (#389)
+def _tick_at_time(monkeypatch, s, t: datetime) -> None:
+    """One tick at the local time `t` (seconds included: a slow tick ends mid-minute)."""
+
+    class _Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t
+
+    monkeypatch.setattr(scheduler, "datetime", _Fixed)
+    monkeypatch.setattr(scheduler.config, "utcnow", lambda: t.replace(tzinfo=UTC))
+    s.tick()
+
+
+def _recorded_cron(monkeypatch) -> list[str]:
+    fired: list[str] = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(f"{n}/{ln}"))
+    return fired
+
+
+def test_cron_slow_tick_across_due_minute_fires_once_late(projects_dir, tmp_path, monkeypatch, capsys):
+    """Regression (#389): a 90 s tick jumped over 10:00 and token-refresh (*/30) never fired; 401s for 90 min."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 59, 30))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 0))  # the tick before took 90 s
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 2))
+    assert fired == ["p/l"]
+    assert "Cron p/l 60 s verspätet gefeuert (fällig 10:00)" in capsys.readouterr().out
+    fire = scheduler.schedule.last_cron_fire("p", "l")
+    assert (fire.due, fire.late_s) == (datetime(2026, 12, 8, 10, 0), 60)
+
+
+def test_cron_two_missed_minutes_in_one_tick_fire_once(projects_dir, tmp_path, monkeypatch):
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 29))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1))  # 9:30 and 10:00 passed in between
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 2))
+    assert fired == ["p/l"]
+    assert scheduler.schedule.last_cron_fire("p", "l").due == datetime(2026, 12, 8, 10, 0)  # the latest one
+
+
+def test_cron_catchup_is_bounded_after_a_long_stop(projects_dir, tmp_path, monkeypatch):
+    """No catch-up storm: a long gap fires at most once, and only a minute within 2x the cron's shortest interval."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 15, 7))  # 10 due minutes passed: one fire
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 15, 8))
+    assert fired == ["p/l"]
+    assert scheduler.schedule.last_cron_fire("p", "l").due == datetime(2026, 12, 8, 15, 0)
+
+
+def test_cron_catchup_ignores_minutes_older_than_the_window():
+    # Shortest interval 1 h → window 2 h; the last due minute (10:00 the day before) is 22 h old.
+    assert scheduler.due_cron_minute("0 9,10 * * *", datetime(2026, 12, 7, 8, 0), datetime(2026, 12, 8, 8, 0)) is None
+    assert scheduler.due_cron_minute("0 9,10 * * *", datetime(2026, 12, 8, 8, 0), datetime(2026, 12, 8, 10, 30)) == (
+        datetime(2026, 12, 8, 10, 0)
+    )
+
+
+def test_cron_first_evaluation_after_start_has_no_catchup(projects_dir, tmp_path, monkeypatch):
+    """After a server start only the current minute counts (plus `on_start`): nothing missed while it was down."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    _tick_at_time(monkeypatch, _FakeSched(), datetime(2026, 12, 8, 10, 1))
+    assert fired == []
+
+
+def test_cron_clock_going_back_counts_the_current_minute_only():
+    """DST fall-back: the local clock jumps back an hour; the repeated hour's due minutes still fire."""
+    assert scheduler.due_cron_minute("*/30 * * * *", datetime(2026, 10, 25, 2, 59), datetime(2026, 10, 25, 2, 0)) == (
+        datetime(2026, 10, 25, 2, 0)
+    )
+
+
+def test_cron_paused_loop_does_not_catch_up_after_resume(projects_dir, tmp_path, monkeypatch):
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    paused = {"v": False}
+    monkeypatch.setattr(scheduler.pause, "trigger_blocked", lambda n, ln: paused["v"])
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 59))
+    paused["v"] = True
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))  # due while paused: skipped
+    paused["v"] = False
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 2))  # resumed: 10:00 is not caught up
+    assert fired == []
+
+
+def _poll_and_cron_specs(projects_dir, tmp_path) -> None:
+    """Project a (polled first by name) with an on_pr loop, project b with a cron loop."""
+    step = '    steps:\n      - {type: shell, cmd: "true"}\n'
+    for name, trigger in (("a", "{type: on_pr, repo: o/a}"), ("b", '{type: cron, cron: "* * * * *"}')):
+        root = tmp_path / name
+        root.mkdir()
+        (projects_dir / f"{name}.fabrikant.yaml").write_text(
+            f"name: {name}\nroot: {root}\nloops:\n  l:\n    triggers:\n      - {trigger}\n" + step
+        )
+
+
+def _slow_polls(monkeypatch, s, events: list[str], took: float) -> None:
+    """Every PR poll of `s` takes `took` seconds on a fake monotonic clock."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock["t"])
+
+    def slow_poll(n, ln, spec, trig):
+        events.append(f"poll {n}/{ln}")
+        clock["t"] += took
+
+    monkeypatch.setattr(s, "_check_pr", slow_poll)
+
+
+def test_tick_evaluates_crons_of_all_projects_before_the_polls(projects_dir, tmp_path, monkeypatch):
+    """A slow poll of project a must not delay project b's cron in the same tick (#389)."""
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    events: list[str] = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: events.append(f"cron {n}/{ln}"))
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, events, took=90)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert events == ["cron b/l", "poll a/l"]
+
+
+def test_tick_slower_than_threshold_logs_a_warning_with_the_slowest_trigger(
+    projects_dir, tmp_path, monkeypatch, capsys
+):
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, [], took=45)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert "WARNUNG: Scheduler-Tick dauerte 45 s (langsamster: a/l on_pr, 45 s)" in capsys.readouterr().out
+
+
+def test_tick_fast_does_not_warn(projects_dir, tmp_path, monkeypatch, capsys):
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, [], took=1)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert "Scheduler-Tick dauerte" not in capsys.readouterr().out
+
+
+def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, tmp_path, monkeypatch, capsys):
+    """Polls past the budget wait for the next tick and go first there: a slow repo cannot starve the others."""
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    (projects_dir / "c.fabrikant.yaml").write_text(
+        f"name: c\nroot: {tmp_path / 'b'}\nloops:\n  l:\n    triggers:\n      - {{type: on_pr, repo: o/c}}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+    )
+    _recorded_cron(monkeypatch)
+    events: list[str] = []
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, events, took=scheduler.POLL_BUDGET_S)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert events == ["poll a/l"]
+    assert "1 Trigger-Poll(s) laufen im nächsten Tick weiter" in capsys.readouterr().out
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0, 30))
+    assert events == ["poll a/l", "poll c/l"]
+
+
 def _start_gate_spec(projects_dir, tmp_path) -> None:
     """token-refresh (on_start) + relay-dispatch (Cron jede Minute) + PR-Poll in einem Projekt."""
     root = tmp_path / "proj"

@@ -177,7 +177,7 @@ What starts a loop. `type` selects the trigger kind; the per-type fields are lis
 | Field | Type | Status | Description |
 |---|---|---|---|
 | `type` | `manual` \| `cron` \| `on_file` \| `on_issue` \| `on_pr` \| `on_webhook` \| `on_alert` \| `on_slack` | required | Trigger kind. |
-| `cron` | string | optional | cron: 5-field cron expression (local time). |
+| `cron` | string | optional | cron: 5-field cron expression (local time). A due minute a slow scheduler tick jumped over fires late, once (see docs/triggers.md). |
 | `on_start` | boolean | optional | cron: fire once when the scheduler starts (default false). |
 | `glob` | string | optional | on_file: glob pattern relative to the project root (default *). |
 | `debounce` | → `numeric` | optional | on_file: seconds the newest mtime must be stable before firing (>= 0, default 60). |

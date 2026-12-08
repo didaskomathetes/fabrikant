@@ -261,6 +261,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
+  fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
+  the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick
+  evaluates the cron triggers of all projects before the code-host polls, the polls stop 20 s into a tick and
+  continue first in the next, and a tick over 30 s logs a warning with its slowest trigger. `GET /api/schedule` shows
+  per cron loop `next_due` and `last_fire`. Before, a slow poll could keep `token-refresh` from firing for 90 minutes.
 - A pending decision request whose subject no longer applies is stored `stale`, not only shown so (#378): a
   `git_push` whose branch moved or whose base no longer matches, a `step_run` of a PR or issue run whose item was
   closed or merged after the request (unless the loop's `on_pr` trigger fires on closed PRs) or, for

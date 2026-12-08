@@ -97,6 +97,8 @@ def test_get_schedule_shape(sched_url):
     assert loop["effective_state"] == "active"
     assert loop["onetime"] is None
     assert loop["last"] is None
+    assert loop["last_fire"] is None  # no cron fire in this server process yet (#389)
+    assert loop["next_due"] == loop["next"][0]
     # Nächste Fire-Zeiten: > now, 10er-Minuten, aufsteigend
     now = datetime.fromisoformat(body["now"])
     assert 0 < len(loop["next"]) <= 5
