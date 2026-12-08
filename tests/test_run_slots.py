@@ -811,3 +811,155 @@ def test_priority_worker_reports_a_claim_that_gave_up(limit, monkeypatch):
     assert failed.wait(5)
     runs.mark_priority_waiter(runs.lock_key("gaveup", "develop"), -1)  # the stubbed claim never took it back
     held.release()
+
+
+# ---------------------------------------------------------------- loop max_parallel (ADR 0028, amendment 2026-12-08)
+def _loop_limit_spec(monkeypatch, project: str, project_limit: int = 5) -> None:
+    """`compose` may run once at a time across all PRs (host-wide resource), `other` has no loop limit."""
+    from fabrikant import specs
+
+    spec = {
+        "repo": {"url": "x"},
+        "max_parallel": project_limit,
+        "loops": {"compose": {"max_parallel": 1}, "other": {}},
+    }
+    monkeypatch.setattr(specs, "load_projects", lambda: {project: spec})
+
+
+def test_loop_limits_reads_loop_option():
+    spec = {"loops": {"a": {"max_parallel": 2}, "b": {}, "c": {"max_parallel": True}, "d": "broken"}}
+    assert runs.loop_limits("x", spec) == {"a": 2}
+    assert runs.loop_limits("x", {"loops": {}}) == {}
+
+
+def test_approved_resumes_of_a_limited_loop_run_one_after_another(limit, monkeypatch):
+    """Issue #387: two approved runs of a `max_parallel: 1` loop for different PRs. The second waits for the
+    first to end, on its own thread (no pool worker), and resumes the paused run instead of asking again."""
+    from fabrikant import chat
+
+    _loop_limit_spec(monkeypatch, "looplim1")
+    limit["n"] = 5
+    _paused("looplim1", "compose", {"pr_number": 1}, run_id="r1")
+    _paused("looplim1", "compose", {"pr_number": 2}, run_id="r2")
+    started = {rid: threading.Event() for rid in ("r1", "r2")}
+    finish = {rid: threading.Event() for rid in ("r1", "r2")}
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_run_loop(project, loop, trigger="manual", resume_id=None, **kwargs):
+        calls.append((trigger, resume_id))
+        assert resume_id is not None
+        started[resume_id].set()
+        assert finish[resume_id].wait(10)
+
+    monkeypatch.setattr(chat, "run_loop", fake_run_loop)
+    assert chat._start_resume_worker("looplim1", stored_run("r1", "looplim1"))
+    assert started["r1"].wait(5)
+    assert chat._start_resume_worker("looplim1", stored_run("r2", "looplim1"))
+    time.sleep(0.2)
+    assert not started["r2"].is_set()  # the loop slot is taken by r1
+    assert engine.pool_status()["busy"] == 0  # the waiting resume holds no worker
+    queued = stored_run("r2", "looplim1")
+    assert queued["status"] == "needs_approval" and queued.get("approval_queued")  # approval kept, queued
+    # Other loops of the project are not held back while the resume waits for its loop slot.
+    other = runs.claim_run("looplim1", "other", {"pr_number": 2})
+    assert other is not None
+    other.release()
+    finish["r1"].set()
+    assert started["r2"].wait(5)
+    finish["r2"].set()
+    assert calls == [("approve", "r1"), ("approve", "r2")]  # resumed, no new run asking for approval
+
+
+def test_paused_run_holds_no_loop_slot(limit, monkeypatch):
+    _loop_limit_spec(monkeypatch, "looplim2")
+    _paused("looplim2", "compose", {"pr_number": 1}, run_id="r1")
+    running = runs.claim_run("looplim2", "compose", {"pr_number": 2})  # the paused run does not count
+    assert running is not None
+    assert runs.claim_run("looplim2", "compose", {"pr_number": 3}) is None  # the running one does
+    running.release()
+    again = runs.claim_run("looplim2", "compose", {"pr_number": 3})
+    assert again is not None
+    again.release()
+
+
+def test_trigger_run_over_loop_limit_is_dropped_and_fires_again(runs_dir, limit, monkeypatch):
+    """Over the loop limit a trigger run is dropped without a run record, so the reconcile poll fires it again;
+    once the slot is free, the same trigger runs."""
+    _loop_limit_spec(monkeypatch, "looplim3")
+    ran: list[str] = []
+    monkeypatch.setattr(engine, "run_loop", lambda project, loop, trigger="", **k: ran.append(trigger))
+    held = runs.claim_run("looplim3", "compose", {"pr_number": 1})
+    assert held is not None
+    events, cbs = _callbacks()
+    engine._safe_run("looplim3", "compose", "on_pr:#2@abc", {"pr_number": 2}, **cbs)
+    assert events["rejected"].wait(5) and not events["claimed"].is_set()
+    assert ran == [] and "on_pr:#2@abc" not in runs.loop_run_triggers("looplim3", "compose")
+    held.release()
+    events, cbs = _callbacks()
+    engine._safe_run("looplim3", "compose", "on_pr:#2@abc", {"pr_number": 2}, **cbs)  # next poll
+    assert events["claimed"].wait(5)
+    deadline = time.monotonic() + 5
+    while not ran and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert ran == ["on_pr:#2@abc"]
+
+
+def test_loop_limit_leaves_other_loops_alone_and_project_limit_applies(limit, monkeypatch):
+    _loop_limit_spec(monkeypatch, "looplim4")
+    limit["n"] = 3
+    compose = runs.claim_run("looplim4", "compose", {"pr_number": 1})
+    assert compose is not None
+    assert runs.claim_run("looplim4", "compose", {"pr_number": 2}) is None  # loop limit
+    others = [runs.claim_run("looplim4", "other", {"pr_number": n}) for n in (1, 2)]
+    assert all(others)  # other loops are unaffected
+    assert runs.claim_run("looplim4", "other", {"pr_number": 3}) is None  # the project limit still applies
+    for c in [compose, *others]:
+        c.release()
+
+
+def test_queued_run_waiting_for_loop_slot_does_not_hold_back_other_loops(limit, monkeypatch):
+    """A queued run that waits only for its loop slot is no priority waiter for the project: trigger runs of
+    other loops go ahead, trigger runs of the same loop yield to it."""
+    _loop_limit_spec(monkeypatch, "looplim5")
+    compose = runs.claim_run("looplim5", "compose", {"pr_number": 1})
+    assert compose is not None
+    got: list = []
+    waiter = _waiter("looplim5", "compose", {"pr_number": 2}, got)
+    waiter.join(0.2)
+    assert waiter.is_alive() and not got
+    assert runs.slot_snapshot()["loop_waiters"] == {"looplim5::compose": 1}
+    other = runs.claim_run("looplim5", "other", {"pr_number": 9})
+    assert other is not None
+    other.release()
+    compose.release()
+    waiter.join(5)
+    assert got and got[0] is not None
+    assert runs.claim_run("looplim5", "compose", {"pr_number": 3}) is None  # the waiter got the slot
+    got[0].release()
+    assert "looplim5::compose" not in runs.slot_snapshot()["loop_waiters"]
+
+
+def test_loop_limit_applies_to_worktree_free_loops(limit, monkeypatch):
+    from fabrikant import specs
+
+    spec = {"repo": {"url": "x"}, "loops": {"sys": {"worktree": False, "lane": "system", "max_parallel": 1}}}
+    monkeypatch.setattr(specs, "load_projects", lambda: {"looplim6": spec})
+    first = runs.claim_run("looplim6", "sys", {"pr_number": 1})
+    assert first is not None and not first.uses_slot
+    assert runs.claim_run("looplim6", "sys", {"pr_number": 2}) is None
+    first.release()
+
+
+def test_loop_max_parallel_spec_validation(tmp_path):
+    from fabrikant.specs import _validate_spec
+
+    def spec(value):
+        return {
+            "root": str(tmp_path),
+            "loops": {"l": {"max_parallel": value, "steps": [{"type": "report", "text": "x"}]}},
+        }
+
+    _validate_spec(spec(1))
+    for bad in (0, -1, "1", True, 1.5):
+        with pytest.raises(ValueError, match="max_parallel"):
+            _validate_spec(spec(bad))

@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Loop-level `max_parallel` (issue #387, ADR 0028 amendment 2026-12-08): at most n runs of a loop at once across all
+  issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide docker compose stack. The project limit still
+  applies. Trigger runs over the limit are dropped and fire again on the next poll; manual, chat and API runs and
+  approved resumes wait without holding a worker and without a new approval; paused runs hold no loop slot. Applies
+  to `worktree: false` and `lane: system` loops too. `/api/schedule` shows `queue.loops` (limit, running, waiting).
 - Dashboard: a top-level view (`#/dashboard`, next to Projects and Approvals) with stat tiles, charts (run status,
   runs and shipped commits over time, approvals, cost and tokens per month, failure classes) and a searchable,
   sortable table per loop, filtered by project and time range. It replaces the KPI side panel. New endpoint
