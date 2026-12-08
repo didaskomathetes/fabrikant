@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact, secret_shapes
 from . import store as _store
-from .kinds import EffectClass, Kind, SubjectStale, get_kind
+from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, get_kind
 from .model import (
     Actor,
     ActorKind,
@@ -43,6 +44,8 @@ from .model import (
     new_request_id,
 )
 from .owner import EffectOwner, effect_live, lease_end, parse_time
+
+log = logging.getLogger("fabrikant.decisions")
 
 S = DecisionStatus
 NOTE_MAX_CHARS = 4_000
@@ -89,7 +92,15 @@ def create(
         context=context,
         blocks=kind_def.blocks if blocks is None else blocks,
     )
-    return ds.insert(req)
+    req = ds.insert(req)
+    try:
+        added = kind_def.on_created(req)
+    except CreationDeferred as e:  # a passing failure: pending, the kind's reconcile completes it
+        log.warning("decision request %s: %s; completed later", req.id, _short(e))
+        return req
+    except Exception as e:  # noqa: BLE001 — the kind could not do its part: the request ends, with the reason
+        return ds.transition(req.id, S.FAILED, expect=[S.PENDING], result=_short(e), decided_at=_store.utc_now())
+    return ds.add_context(req.id, added) if added else req
 
 
 def get(request_id: str) -> DecisionRequest:
@@ -110,6 +121,11 @@ def status_label(req: DecisionRequest) -> str:
     return get_kind(req.kind).status_label(req.status)
 
 
+def respondable(req: DecisionRequest) -> bool:
+    """Whether a response in fabrikant decides ``req`` now (open, and not decided elsewhere, e.g. on the code host)."""
+    return req.is_open and not get_kind(req.kind).response_refused(req)
+
+
 def detail(request_id: str) -> dict[str, Any]:
     """The request with its rendered review, its summary and — while pending — whether it went stale."""
     req = get(request_id)
@@ -119,6 +135,7 @@ def detail(request_id: str) -> dict[str, Any]:
     out["status_label"] = kind.status_label(req.status)
     out["review"] = kind.review(req)
     out["stale_reason"] = ""
+    out["response_refused"] = kind.response_refused(req) if req.is_open else ""
     # Decided, but its run still waits on it: the wake was dropped (loop disabled, worker not started) — "Resume".
     out["run_waits"] = bool(req.status is S.APPLIED and req.blocks and _run_waits_on(req))
     if req.is_open:
@@ -126,6 +143,15 @@ def detail(request_id: str) -> dict[str, Any]:
             out["stale_reason"] = kind.stale_reason(req)
         except Exception as e:  # noqa: BLE001 — a failed check is shown, not hidden
             out["stale_reason"] = t("decisions.stale_check_failed", error=_redact(str(e)))
+    return out
+
+
+def detail_for_agent(request_id: str) -> dict[str, Any]:
+    """:func:`detail` as an agent may read it: the kind's :meth:`~fabrikant.decisions.kinds.Kind.agent_subject`
+    in place of the subject (the caller still masks the whole for agents)."""
+    req = get(request_id)
+    out = detail(request_id)
+    out["subject"] = get_kind(req.kind).agent_subject(req)
     return out
 
 
@@ -200,6 +226,8 @@ def respond(
         raise NoteRequired(t("decisions.note_required"))
     if not req.is_open:
         raise RequestConflict(t("decisions.conflict", id=req.id, status=req.status))
+    if refused := kind.response_refused(req):
+        raise RequestConflict(refused)
     decided = {"decided_by": actor.name, "decided_at": _store.utc_now(), "response": answer.value, "note": text or None}
     if answer.reject:
         req = ds.transition(req.id, S.REJECTED, expect=[S.PENDING], **decided)
@@ -448,4 +476,9 @@ def withdraw(request_id: str, *, actor: Actor, wake: Waker | None = None, reason
         result=reason or None,
     )
     _wake(req, wake)
+    try:
+        if added := get_kind(req.kind).on_withdrawn(req):
+            req = ds.add_context(req.id, added)
+    except Exception as e:  # noqa: BLE001 — best effort: the withdrawal stands
+        log.warning("decision request %s withdrawn, cleaning up failed: %s", req.id, _short(e))
     return req

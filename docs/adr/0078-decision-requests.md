@@ -3,7 +3,7 @@
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
-the chat copilot's read-only tools)
+the chat copilot's read-only tools; stage 3, `spec_change`)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -657,9 +657,85 @@ stage 3 (the one write tool); until then the copilot only reads.
    request that a human reviews in the inbox. It cannot start, stop or decide anything, cannot read secrets or
    connections, and a sandboxed CLI cannot reach any host except its LLM API and the listener. The whole design is
    reviewed in the threat model ("Chat copilot"). What the model
-   reads also goes to the LLM provider; that is the provider's trust, unchanged by this section. Until stage 3
-   replaces it, the old proposal path stays: a fenced YAML spec in the answer waits for `apply <project>` (admin
-   only), and a proposal that contains a masked value is refused, because the tools now show specs masked.
+   reads also goes to the LLM provider; that is the provider's trust, unchanged by this section. Stage 3 replaced the
+   old proposal path (a fenced YAML spec in the answer and `apply <project>`) with `create_spec_change`.
+
+## Stage 3: `spec_change` (amendment 2026-12-07)
+
+Decision 11 says where a spec change is decided; this section settles the subject, the review, the effect, the
+reconciler, the old proposals and how a rejection reaches the next suggestion.
+
+1. **The subject** is `{spec: {project, source, path, repo}, source_revision, base_hash, base, content, result_hash,
+   changes, reason}`: the spec's identity and source (`projects_dir` or `target_repo`; the path relative to the
+   projects directory or the repository), the commit the target repository's checkout is at (empty for the projects
+   directory, whose hash identifies the base), `base_hash` (sha256 of the file bytes the creator read), the base
+   text, the complete new text, its hash (the expected result) and a value-free list of changes.
+   - **Creators send a patch or the whole text.** `{base_hash, patch | content, reason?}`; the patch is the shape the
+     spec editor uses (`loops` merged per loop, `remove_loops`, `description`, `max_parallel`). The kind renders the
+     complete new spec from the file at `base_hash` (the round-trip merge keeps comments and order), validates
+     exactly those bytes (the full spec validation) and stores them. Complete or refused (decision 3): a stale
+     `base_hash`, an invalid spec, a renamed project, no change, more than 256 KiB.
+   - **Masked values.** Agents read specs masked (ADR 0064): `***redacted***` for a secret key's value, `[REDACTED]`
+     for a secret pattern inside a text. A patch value that is exactly what the creator read takes the spec's own
+     value — from the same item only: the same key, the list element with the same `name`, or the one element that
+     is equal once masked (never by position: reordered steps keep their own secrets). A mask anywhere else (in a
+     changed text, in an element that moved, where the spec has no value) is refused with "re-enter it". A line the
+     change adds or changes that still holds a mask is refused, for a patch and a complete text alike.
+   - **Secrets (decision 3).** Refused: secret-shaped strings in the lines the change adds (comments included), and a
+     literal value the change adds or changes under a secret-looking key. A reference (`${NAME}`) holds no secret;
+     removing or keeping one is never refused.
+   - **The source must be one fabrikant can change.** A spec from a `FABRIKANT_PROJECTS_PATH` folder or the bundled
+     examples is refused. On Kubernetes (the server in a pod) a projects-directory spec is refused (decision 11).
+2. **The review** shows the whole unified diff of the file and the complete new spec beside it (decision 3), rendered
+   from the subject. Values of secret-looking keys are shown as a fingerprinted mask (ADR 0066), secret patterns
+   redacted. *Deviation from "shown whole":* the masked values are only ones the change keeps or removes — an added
+   or changed one is refused — so the mask never hides part of the change; it hides an existing secret from the
+   page. A line whose text changed while its masked text stayed the same is marked "secret value changed". The subject itself is stored whole, secrets the spec already holds included (they are in the spec file
+   anyway).
+3. **Projects directory: the response decides, an external effect with a reconciler (decision 13).** Reject needs a
+   note (decision 5). An approval records `approved`, then writes under the spec's write lock with a compare-and-set
+   on the file hash: base → written atomically after validating the bytes (`.bak` kept); already the result hash →
+   done without writing; anything else → `stale`. The idempotency key is the expected result hash; the reconciler
+   compares the file's hash with it (equal → applied; otherwise the effect is applied again, which ends `failed`
+   after a restart when the spec moved on).
+4. **Target repository: the pull request decides (decision 11).** When the request is stored, fabrikant commits the
+   complete spec to the branch `fabrikant/spec-change/<request id>` on the code host (started at the commit the spec
+   was read from, `source_revision`; the commit carries `Fabrikant-Decision: <id>`) and opens a pull request against
+   the default branch; its number and URL go into the request's server-set `context`. Starting at the read commit,
+   not at the default branch's head, keeps a newer upstream change to the spec from being reverted by the pull
+   request: the host merges three ways and shows a conflict. The branch, derived from the request id, is the
+   idempotency key: a crash or a passing host failure (no answer, 5xx) between storing the request and opening the
+   pull request leaves it pending, and the mirror finds the branch's pull request or opens it; a host that refuses
+   for good ends the request `failed`, and a branch left without its pull request is deleted. The mirror (the
+   server's light reconcile, about every two minutes) asks the host: merged → `applied` (decided by `host:<login>`,
+   the note links the pull request, the result names the merge commit), closed → `rejected`; a request whose host
+   calls fail is logged and backed off (doubling, at most an hour). A response in fabrikant is refused (409) and the
+   inbox shows the request without response controls; a withdrawal closes the pull request with a comment.
+   - *Open question:* the stale check is the local checkout at creation. A spec that moved on upstream shows up as a
+     conflict on the host, not as `stale`. Comparing the host's file with `base_hash` needs a "read a file at a ref"
+     port operation (ADR 0076), not built.
+5. **A rejection steers the next suggestion.** The chat copilot's system prompt carries the latest decided
+   `spec_change` requests of each project (applied or rejected, up to three) as `<human_decision>` blocks — the
+   channel of stage 2: rendered from the store, holding only what the human decided and wrote (outcome, note, who,
+   when), with a nonce made for the chat request and a fixed header; the agent-written reason follows as untrusted
+   context. An MCP session reads the note from `get_decision_request` (decision 5).
+6. **The old proposals end.** At server start, pending JSON proposals (ADR 0064) whose base still matches become
+   pending `spec_change` requests (`context.migrated_from`); the others are closed as rejected by `migration` with the
+   reason. Decided proposals stay as a read-only archive (their base is gone, so they cannot become complete
+   requests). Removed without deprecated wrappers, because a second decision path is what decision 1 ends: the chat's
+   `apply <project>` and its yaml proposals, `/api/spec-proposals*`, the proposal path of the inbox,
+   `fabrikant proposals`, and the MCP tools `propose_spec_change`/`list_spec_proposals`. MCP clients create a
+   `spec_change` with `create_decision_request`, still only with `--allow-spec-write`; the chat copilot with its one
+   write tool, `create_spec_change` ("Chat copilot", 1), only for a logged-in `operator` (or `admin`), as
+   `chat:<user>` — the request's `source` and requester name the session user ("Chat copilot", 2).
+7. **The conventions of `step_run` apply** ("Stage 2: `step_run`"): a rejection without a note is refused with 400
+   (`NoteRequired`), a secret-shaped note is refused, the decision reaches prompts through the kind's
+   `prompt_block` (the chat's `<human_decision>` blocks of 5), and a check that cannot be made keeps the decision
+   closed — an unreadable spec file makes the request stale, never written. Unlike a `step_run`, a human may
+   withdraw a `spec_change`: no run ends with it. Its status labels stay the plain statuses (`applied` = written or
+   merged).
+8. **Not part of this stage:** the server policy of decision 7 (limits per source, `self_approval`, #343) — the
+   chat's requests are bounded by its token's call budget only; specs managed in the database (decision 11).
 
 ## Amendments
 
@@ -671,7 +747,10 @@ stage 3 (the one write tool); until then the copilot only reads.
 - **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5). The chat copilot's tools are
   served over HTTP on a listener of its own, only to logged-in users, with a token per chat request bound to the
   user and the ADR 0030 roles ("Chat copilot", 2 and 3): the hosted profile, built for this one scope.
-- **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
+  Spec-write proposals (`propose_spec_change`, `fabrikant proposals`) are replaced by `spec_change` requests
+  ("Stage 3"); `--allow-spec-write` now gates creating them.
+- **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10); since stage 3 the JSON
+  proposals and their endpoints are gone, a spec change is a `spec_change` request ("Stage 3").
 
 ## Not decided here
 

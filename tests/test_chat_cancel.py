@@ -108,47 +108,7 @@ def test_llm_chat_missing_choices_returns_warning(clean_llm, monkeypatch):
     assert res.startswith("⚠")
 
 
-def test_llm_chat_truncated_yaml_warns_and_not_registered(clean_llm, monkeypatch):
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        _fake_urlopen(
-            {
-                "choices": [
-                    {
-                        "message": {"content": "Hier die Spec:\n```yaml\nname: trunc\nloops:\n  a:"},
-                        "finish_reason": "length",
-                    }
-                ]
-            }
-        ),
-    )
-    res = not_none(chat._llm_chat("hi", None, "r9"))
-    assert "abgeschnitten" in res
-    assert "trunc" not in chat._pending_specs
-
-
-def test_llm_chat_valid_proposal_registers_and_applies(clean_llm, monkeypatch, tmp_path, projects_dir):
-    root = tmp_path / "root"
-    root.mkdir()
-    spec_yaml = f"name: prop\nroot: {root}\nloops:\n  lint:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        _fake_urlopen(
-            {"choices": [{"message": {"content": f"Gerne:\n```yaml\n{spec_yaml}```"}, "finish_reason": "stop"}]}
-        ),
-    )
-    res = not_none(chat._llm_chat("ändere die spec", None, "r10"))
-    assert "Vorschlag validiert" in res
-    assert "prop" in chat._pending_specs
-    out = chat._chat("apply prop")
-    assert "aktualisiert" in out
-    assert (projects_dir / "prop.fabrikant.yaml").read_text().startswith("name: prop")
-    assert "prop" not in chat._pending_specs
-
-
-def test_llm_chat_separates_reasoning_and_extracts_proposal(clean_llm, monkeypatch, tmp_path, projects_dir):
+def test_llm_chat_separates_reasoning(clean_llm, monkeypatch, tmp_path, projects_dir):
     root = tmp_path / "root"
     root.mkdir()
     spec_yaml = f"name: reason\nroot: {root}\nloops:\n  lint:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
@@ -172,27 +132,4 @@ def test_llm_chat_separates_reasoning_and_extracts_proposal(clean_llm, monkeypat
     res = not_none(chat._llm_chat("ändere die spec", None, "r11"))
     assert "private chain" not in res
     assert "hidden reasoning" not in res
-    assert "Vorschlag validiert" in res
-    assert "reason" in chat._pending_specs
-    chat._pending_specs.pop("reason", None)
-
-
-def test_llm_chat_unterminated_yaml_fence_recovers_proposal(clean_llm, monkeypatch, tmp_path, projects_dir):
-    root = tmp_path / "root"
-    root.mkdir()
-    spec_yaml = (
-        f"name: prop_trunc\nroot: {root}\nloops:\n  lint:\n    steps:\n      - type: shell\n        cmd: echo hi\n"
-    )
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        _fake_urlopen(
-            {"choices": [{"message": {"content": f"Hier:\n```yaml\n{spec_yaml}"}, "finish_reason": "length"}]}
-        ),
-    )
-    res = not_none(chat._llm_chat("ändere die spec", None, "r12"))
-    assert "Vorschlag validiert" in res
-    assert "abgeschnitten" in res
-    assert "`apply prop_trunc`" in res
-    assert "prop_trunc" in chat._pending_specs
-    chat._pending_specs.pop("prop_trunc", None)
+    assert res.startswith("Hier:")

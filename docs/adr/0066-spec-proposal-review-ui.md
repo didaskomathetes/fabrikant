@@ -1,6 +1,8 @@
 # ADR 0066: Spec-Proposal Review in the Web UI
 
-**Status:** Accepted (2026-11-24; proposed 2026-11-23)
+**Status:** Accepted (2026-11-24; proposed 2026-11-23); superseded in part 2026-12-07 by ADR 0078 "Stage 3:
+`spec_change`": proposals are `spec_change` decision requests reviewed in the approvals inbox (whole file diff and
+the complete new spec, masking as decided here); the proposal endpoints and modal are gone.
 **Relates to:** ADR 0064 (MCP server, spec proposals), ADR 0030 (auth/roles/CSRF), ADR 0055 (UI event handling)
 
 ## Context

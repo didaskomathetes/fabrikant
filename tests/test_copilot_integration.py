@@ -297,16 +297,6 @@ def test_provider_without_function_calling_answers_from_the_summary(stub_llm, pr
     assert "p: build (fail)" in stub_llm.requests[-1]["messages"][0]["content"]
 
 
-def test_old_proposal_path_refuses_masked_values(stub_llm, project):
-    masked_spec = project.read_text().replace(SECRET, MASKED_VALUE)
-    stub_llm.script = [{"content": f"here:\n```yaml\n{masked_spec}```"}]
-
-    reply = chat._chat("change it", tool_user=OPERATOR)
-
-    assert "redacted" in reply
-    assert "p" not in chat._pending_specs
-
-
 # ---------------------------------------------------------------- CLI providers: MCP on its own listener
 
 
@@ -333,7 +323,7 @@ def test_mcp_with_the_chat_token(project, listener):
         result = _mcp(listener, token, lambda c: c.call_tool("get_spec", {"project": "p"}))
 
     assert {t.name for t in listed.tools} == tools.TOOL_NAMES
-    assert all(t.annotations.read_only_hint for t in listed.tools)
+    assert [t.name for t in listed.tools if not t.annotations.read_only_hint] == ["create_spec_change"]
     assert not result.is_error
     assert result.structured_content["loops"]["build"]["steps"][0]["env"]["API_TOKEN"] == MASKED_VALUE
     assert SECRET not in json.dumps(result.structured_content)

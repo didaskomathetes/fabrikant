@@ -14,6 +14,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from . import (
     branches,
     branchprotection,
     config,
+    filelock,
     pushpolicy,
     pushtarget,
     slack,
@@ -180,34 +182,19 @@ def _dump_doc(path: Path, doc: dict) -> str:
 SPEC_BACKUP_SUFFIX = ".bak"
 
 
-def save_spec(
-    name: str, update: SpecUpdate, *, base_hash: str | None = None, dry_run: bool = False, backup: bool = False
-) -> dict:
-    """Saves a :class:`SpecUpdate` into the project's spec file.
+@dataclass(frozen=True)
+class RenderedUpdate:
+    """A :class:`SpecUpdate` rendered against the spec file as it is: the file, its text and hash before, the
+    complete text after (exactly the bytes that would be written) and that text loaded and validated."""
 
-    Flow: load project (unknown → ``KeyError``, broken → ``ValueError``),
-    check optimistic lock (``base_hash`` ≠ current file hash →
-    :class:`SpecConflict`), load the original file round-trip, apply the update
-    (merge loops per loop + ``remove_loops``), check the merged spec via the
-    full :func:`load_spec` path (expand + relay + validation) on a
-    temp file in the same folder — only then write atomically
-    (``os.replace``). On validation errors the file stays untouched.
-    Returns the validated, saved spec (with corrected ``_path``).
+    path: Path
+    base_text: str
+    base_hash: str
+    text: str
+    spec: dict
 
-    ``dry_run``: run every check but leave the file untouched (proposal validation).
-    ``backup``: copy the previous file to ``<file>.bak`` before replacing it.
-    """
-    spec = load_project(name)
-    if not spec:
-        raise KeyError(_t("specs.unknown_project", name=name))
-    if spec.get("_error"):
-        raise ValueError(_t("specs.project_has_a_broken_spec", name=name, v2=spec["_error"]))
-    path = Path(spec["_path"]).resolve()
-    if base_hash is not None and spec_hash(path) != base_hash:
-        raise SpecConflict(_t("specs.spec_was_changed_externally_hash"))
-    doc = _load_doc(path)
-    if not isinstance(doc, dict):
-        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
+
+def _merge_update(doc: dict, update: SpecUpdate) -> None:
     if update.loops is not None:
         # Merge per loop (unknown keys of the existing definition
         # are kept) instead of replacing the whole section.
@@ -221,32 +208,104 @@ def save_spec(
         doc.get("loops", {}).pop(lname, None)
     for key, value in update.project_fields.items():
         doc[key] = value
+
+
+def render_update(name: str, update: SpecUpdate, *, base_hash: str | None = None) -> RenderedUpdate:
+    """Apply ``update`` to the project's spec file in memory and validate the result; nothing is written.
+
+    Unknown project → ``KeyError``, broken spec or invalid result → ``ValueError``, ``base_hash`` ≠ the file's
+    hash → :class:`SpecConflict`. The file is read once: the base text, its hash and the merge come from the same
+    bytes."""
+    spec = load_project(name)
+    if not spec:
+        raise KeyError(_t("specs.unknown_project", name=name))
+    if spec.get("_error"):
+        raise ValueError(_t("specs.project_has_a_broken_spec", name=name, v2=spec["_error"]))
+    path = Path(spec["_path"]).resolve()
+    raw = path.read_bytes()
+    current = hashlib.sha256(raw).hexdigest()
+    if base_hash is not None and current != base_hash:
+        raise SpecConflict(_t("specs.spec_was_changed_externally_hash"))
+    base_text = raw.decode("utf-8")
+    doc = json.loads(base_text) if path.suffix == ".json" else _roundtrip_yaml().load(base_text)
+    if not isinstance(doc, dict):
+        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
+    _merge_update(doc, update)
     merged = _dump_doc(path, doc)
-    # Validation on exactly the bytes that are written (temp file in the
-    # same folder: relative paths like prompt_file resolve identically).
-    # NamedTemporaryFile (unique name) instead of a fixed <file>.tmp: two
-    # parallel PUTs must not share the temp file.
-    tmp: Path
+    saved = validate_spec_text(path, merged)
+    saved["name"] = spec["name"]
+    return RenderedUpdate(path, base_text, current, merged, saved)
+
+
+def validate_spec_text(path: Path, text: str) -> dict:
+    """Load and validate ``text`` as the spec file ``path`` (full :func:`load_spec` path: expand, relay,
+    validation) without touching ``path``: a temp file in the same folder, so relative paths such as
+    ``prompt_file`` resolve identically. Raises like :func:`load_spec`."""
+    tmp = _temp_spec(path, text)
+    try:
+        saved = load_spec(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    saved["_path"] = str(path)
+    return saved
+
+
+def _temp_spec(path: Path, text: str) -> Path:
+    # NamedTemporaryFile (unique name) instead of a fixed <file>.tmp: two parallel writers must not share it.
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as fd:
-        fd.write(merged.encode("utf-8"))
+        fd.write(text.encode("utf-8"))
         tmp = Path(fd.name)
     try:
         os.chmod(tmp, os.stat(path).st_mode)  # preserve the original file's permissions
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def write_spec_text(path: Path, text: str, *, backup: bool = False) -> dict:
+    """Write ``text`` to the spec file ``path`` atomically after validating exactly these bytes; on a validation
+    error the file stays untouched. Returns the validated spec with its new ``_hash``. The caller holds
+    :func:`spec_write_lock` if it compared the file's hash first."""
+    tmp = _temp_spec(path, text)
+    try:
         saved = load_spec(tmp)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
-    if dry_run:
-        tmp.unlink(missing_ok=True)
-        saved["_path"] = str(path)
-        saved["name"] = spec["name"]
-        return saved
     if backup:
         shutil.copy2(path, path.with_name(path.name + SPEC_BACKUP_SUFFIX))
     os.replace(tmp, path)  # atomic: no half-written spec after a crash
     saved["_path"] = str(path)
-    saved["name"] = spec["name"]  # canonical name, not derived from the temp path
     saved["_hash"] = spec_hash(path)  # new hash → basis for the next optimistic lock
+    return saved
+
+
+def spec_write_lock(path: Path) -> AbstractContextManager[None]:
+    """Exclusive lock for a compare-and-set on the spec file ``path`` across processes (the lock file lives in
+    the state directory, never beside the spec)."""
+    key = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
+    return filelock.locked(config.STATE_DIR / "spec-locks" / key)
+
+
+def save_spec(
+    name: str, update: SpecUpdate, *, base_hash: str | None = None, dry_run: bool = False, backup: bool = False
+) -> dict:
+    """Saves a :class:`SpecUpdate` into the project's spec file.
+
+    Flow: :func:`render_update` (load project, optimistic lock on ``base_hash``, round-trip merge — loops per
+    loop + ``remove_loops`` — and the full :func:`load_spec` validation on exactly the bytes that are written),
+    then an atomic write (:func:`write_spec_text`). On validation errors the file stays untouched. Returns the
+    validated, saved spec (with corrected ``_path``).
+
+    ``dry_run``: run every check but leave the file untouched (proposal validation).
+    ``backup``: copy the previous file to ``<file>.bak`` before replacing it.
+    """
+    rendered = render_update(name, update, base_hash=base_hash)
+    if dry_run:
+        return rendered.spec
+    saved = write_spec_text(rendered.path, rendered.text, backup=backup)
+    saved["name"] = rendered.spec["name"]  # canonical name, not derived from the temp path
     return saved
 
 

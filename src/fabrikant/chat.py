@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import re
+import secrets
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import auth, config, llm_cli, pause
@@ -17,7 +16,8 @@ from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
 from .decisions import service as decisions
-from .decisions import step_run
+from .decisions import spec_change, step_run
+from .decisions.kinds import get_kind
 from .decisions.model import (
     Actor,
     ActorKind,
@@ -36,8 +36,7 @@ from .i18n import t
 from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
-from .secrets import contains_masked_value
-from .specs import _validate_spec, load_projects, load_spec, spec_path
+from .specs import load_projects, spec_path
 from .steps import _notify
 from .steps.notify import ChannelResult, alert_summary
 
@@ -49,8 +48,6 @@ _CHAT_MAX_TOKENS = 8000
 # need their name in FABRIKANT_LLM_PROVIDERS — `_CLI` alone is not enough.
 _CHAT_TIMEOUT_S = 180
 
-_pending_specs: dict[str, tuple[str, Path]] = {}  # projekt -> (yaml-text, pfad)
-_pending_guard = threading.Lock()
 
 # In-flight chat requests: req_id -> {"cancel": Event}
 # Makes it possible to cancel a running chat request (UI button / POST /api/chat/cancel).
@@ -549,7 +546,24 @@ def _context_summary(specs: dict[str, dict]) -> str:
         lines.append(t("chat.summary_requests", count=open_requests))
     except DecisionError:
         pass  # the JSON run store holds no requests
-    return "\n".join(lines) or t("chat.no_projects")
+    return ("\n".join(lines) or t("chat.no_projects")) + _earlier_decisions(specs)
+
+
+def _earlier_decisions(specs: dict[str, dict]) -> str:
+    """Humans' decisions on earlier spec changes, per project (ADR 0078, "Stage 3: ``spec_change``"): trusted
+    ``<human_decision>`` blocks rendered from the store — a rejection's note steers the next suggestion. The blocks
+    carry a nonce made for this chat request; the header says so."""
+    nonce = secrets.token_hex(8)
+    blocks: list[str] = []
+    try:
+        for name, spec in specs.items():
+            if not spec.get("_error"):
+                blocks += [get_kind(r.kind).prompt_block(r, nonce) for r in spec_change.recent_decisions(name)]
+    except DecisionError:
+        return ""  # the JSON run store holds no requests
+    if not blocks:
+        return ""
+    return "\n\n" + t("chat.decisions_header", nonce=nonce) + "\n" + "\n".join(blocks)
 
 
 def _cancelled(cancel_event: threading.Event | None) -> bool:
@@ -678,40 +692,7 @@ def _llm_chat(
         note = t("chat.tools_need_login")
     else:
         note = t("chat.tools_not_for_cli", cli=prov["cli"])
-    text = text.strip() + note
-    # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
-    # at the end is a truncation that can still yield a complete, usable YAML.
-    m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
-    truncated = False
-    if not m:
-        m = re.search(r"```ya?ml\n(.*)", text, re.S)
-        truncated = m is not None
-    if m:
-        try:
-            import yaml
-
-            data2 = yaml.safe_load(m.group(1))
-            if isinstance(data2, dict) and data2.get("name") and contains_masked_value(data2):
-                # The tools show specs masked: applying this would write the mask over the real secret.
-                text += t("chat.proposal_masked", name=data2["name"])
-            elif isinstance(data2, dict) and data2.get("name"):
-                name = data2["name"]
-                p = spec_path(name)
-                if not Path(data2.get("root", "")).is_dir():
-                    return t("chat.proposal_missing_root", name=name, root=data2.get("root"), text=text)
-                _validate_spec(data2)
-                with _pending_guard:
-                    _pending_specs[name] = (m.group(1).strip(), p)
-                text += t("chat.proposal_valid", name=name, path=p)
-                if truncated:
-                    text += t("chat.proposal_truncated_recovered", name=name)
-            elif truncated:
-                text += t("chat.proposal_truncated")
-        except Exception as e:
-            # An unterminated fence that does not parse is still just truncated;
-            # keep the actionable retry hint instead of a parse error.
-            text += t("chat.proposal_truncated") if truncated else t("chat.proposal_invalid", error=e)
-    return text
+    return text.strip() + note
 
 
 def _chat(
@@ -782,20 +763,6 @@ def _chat(
         return _chat_set_state(parts, actor=actor)
     if low.startswith("alert test"):
         return _chat_alert_test(parts[2] if len(parts) > 2 else None)
-    if low.startswith("apply "):
-        if who and not who.allows(auth.ADMIN):
-            return t("chat.admin_required")
-        name = parts[1]
-        with _pending_guard:
-            pend = _pending_specs.get(name)
-        if not pend:
-            return t("chat.no_proposal", name=name)
-        text, p = pend
-        p.write_text(text + "\n")
-        _validate_spec(load_spec(p))
-        with _pending_guard:
-            _pending_specs.pop(name, None)
-        return t("chat.spec_updated", path=p)
     # otherwise: LLM (cancellable via the in-flight registry)
     if not req_id:
         req_id = config.now_id()

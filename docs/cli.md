@@ -27,7 +27,6 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
-| `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec change proposals made by agents |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
@@ -73,8 +72,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `serve` | `--host <HOST>` | Bind address (default 127.0.0.1 / FABRIKANT_HOST; otherwise FABRIKANT_AUTH=local) |
 | `mcp` | `--read-only` | Hide and block start_run and the spec-write tools |
 | `mcp` | `--allow-approvals` | No effect any more (agents never decide run gates, ADR 0078); accepted for old launch configurations |
-| `mcp` | `--allow-spec-write` | Offer propose_spec_change and list_spec_proposals (opt-in; a human applies via `fabrikant proposals apply`) |
-| `proposals` | `--yes` | Apply without showing the patch first |
+| `mcp` | `--allow-spec-write` | Let the client ask for spec changes: create_decision_request with kind spec_change (opt-in; a human decides in the approvals inbox) |
 | `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
 | `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text); an escalation's answer is quoted as a comment on its PR or issue (public on a public repository), the --note stays internal |
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
@@ -105,7 +103,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `pause`, `disable`, `resume`: [pause/disable](triggers.md#pause--disable-adr-0019). `user`: local users ([auth](auth.md)).
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
-- `proposals apply` shows the patch and needs `--yes` ([MCP](mcp.md)). `chat`: [chat](chat.md).
+- `requests` lists, shows and decides decision requests, `spec_change` included (ADR 0078). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
   ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers

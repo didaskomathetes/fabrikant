@@ -17,6 +17,11 @@ from ..runmodel import DecisionStatus
 from .model import DecisionRequest, RequestInvalid, Response
 
 
+class CreationDeferred(Exception):
+    """Raised by :meth:`Kind.on_created` when its part failed for a passing reason (the code host did not answer):
+    the request stays pending and the kind's reconcile completes it later, instead of the request ending."""
+
+
 class SubjectStale(Exception):
     """The subject no longer applies (raised by an effect that finds the world moved): the request becomes stale."""
 
@@ -95,6 +100,12 @@ class Kind(ABC):
     def review(self, req: DecisionRequest) -> dict[str, Any]:
         """What the human sees, rendered from the subject alone (display == effect)."""
 
+    def agent_subject(self, req: DecisionRequest) -> dict[str, Any]:
+        """The subject as an agent may read it (MCP, the chat copilot); masked for agents on top. Default: the whole
+        subject. A kind whose subject holds text that the agent masking cannot read (a whole spec file, where a
+        secret sits under a key inside the text) returns less and leaves the rest to its masked review."""
+        return dict(req.subject)
+
     @abstractmethod
     def stale_reason(self, req: DecisionRequest) -> str:
         """Why the subject no longer applies ("" if it still does)."""
@@ -104,6 +115,24 @@ class Kind(ABC):
         """Apply an approved request exactly as its subject says; returns the result (e.g. the pushed commit).
 
         Raises :class:`SubjectStale` if the world moved, any other exception if the effect failed."""
+
+    def response_refused(self, req: DecisionRequest) -> str:
+        """Why no response in fabrikant decides ``req`` ("" if one does): a ``spec_change`` of a target repository
+        is decided by merging its pull request on the code host (decision 11)."""
+        return ""
+
+    def on_created(self, req: DecisionRequest) -> Mapping[str, Any] | None:
+        """Called once the request is stored: what the kind does on creation (a ``spec_change`` of a target
+        repository opens its pull request). Returns server-set ``context`` to add; raising ends the request as
+        ``failed``, except :class:`CreationDeferred` (it stays pending). Must be safe to repeat (a crash before it
+        finished is completed later)."""
+        return None
+
+    def on_withdrawn(self, req: DecisionRequest) -> Mapping[str, Any] | None:
+        """Called once a request was withdrawn: undo what :meth:`on_created` did outside fabrikant (a ``spec_change``
+        closes its pull request). Returns server-set ``context`` to add. Best effort: an error is logged, the
+        withdrawal stands (the kind's reconcile may retry)."""
+        return None
 
     def apply_internal(self, req: DecisionRequest, conn: Any) -> str:
         """The effect of an ``internal`` kind inside the store's write transaction ``conn`` (database writes go
@@ -154,4 +183,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push, human_input, step_run  # noqa: F401
+    from . import git_push, human_input, spec_change, step_run  # noqa: F401

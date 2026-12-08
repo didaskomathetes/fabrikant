@@ -34,7 +34,6 @@ from . import (
     oidc,
     pause,
     procs,
-    proposal_diff,
     retry_chains,
     runsearch,
     sandbox,
@@ -62,6 +61,7 @@ from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
 from .decisions import step_run
+from .decisions import store as decision_store
 from .decisions.model import Actor, DecisionError
 from .decisions.runlink import waiting_on
 from .engine import (
@@ -79,6 +79,7 @@ from .i18n import t
 from .i18n import t as _t
 from .routes import Route, find_route
 from .runmeta import run_meta
+from .runmodel import DecisionStatus
 from .runs import (
     LOCK_KEY_SEP,
     get_run,
@@ -113,10 +114,8 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
         return []
 
 
-PROPOSALS_PATH = "/api/spec-proposals"
 DECISIONS_PATH = "/api/decision-requests"
 APPROVALS_PATH = "/api/approvals"
-UI_ACTOR_PREFIX = "ui:"  # audit actor of decisions taken in the web UI: ``ui:<user>``
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
 
@@ -264,26 +263,6 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return
         self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
 
-    def _proposals_response(self, payload: Callable[[], dict[str, Any]]) -> None:
-        """Answer with ``payload()``; unknown proposal → 404, unreadable or invalid → 400."""
-        try:
-            self._json(payload())
-        except spec_proposals.ProposalNotFound as e:
-            self._json({"error": str(e)}, 404)
-        except ValueError as e:  # includes ProposalError (corrupt record, invalid id) and an unknown status
-            self._json({"error": str(e)}, 400)
-
-    def _list_proposals(self) -> None:
-        """GET /api/spec-proposals[?project=&status=]: metadata list."""
-
-        def payload() -> dict[str, Any]:
-            status = spec_proposals.ProposalStatus(self._query_param("status") or spec_proposals.ProposalStatus.PENDING)
-            project = self._query_param("project") or ""
-            found = [p for p in spec_proposals.list_proposals(status) if not project or p.project == project]
-            return {"proposals": [proposal_diff.proposal_meta(p).to_dict() for p in found]}
-
-        self._proposals_response(payload)
-
     # ---- decision requests (ADR proposal 0078, decision 12) ----
     @property
     def _decision_actor(self) -> Actor:
@@ -363,30 +342,6 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             return {"items": [i.to_dict() for i in items], "count": len(items), "next_cursor": cursor}
 
         self._decision_response(payload)
-
-    def _get_proposal(self, proposal_id: str) -> None:
-        """GET /api/spec-proposals/<id>: one proposal with its diff."""
-        self._proposals_response(lambda: proposal_diff.compute_diff(spec_proposals.get_proposal(proposal_id)).to_dict())
-
-    def _decide_proposal(self, decide: Callable[[str, str], spec_proposals.SpecProposal], proposal_id: str) -> None:
-        """Apply or reject a proposal: same functions as the CLI, audited as ``ui:<user>``."""
-        try:
-            decided = decide(proposal_id, f"{UI_ACTOR_PREFIX}{self._actor or self.client_address[0]}")
-        except spec_proposals.ProposalNotFound as e:
-            self._json({"error": str(e)}, 404)
-            return
-        except spec_proposals.ProposalError as e:
-            self._json({"error": str(e)}, 409)
-            return
-        self._json({"ok": True, "proposal": proposal_diff.proposal_meta(decided).to_dict()})
-
-    def _apply_proposal(self, proposal_id: str) -> None:
-        """POST /api/spec-proposals/<id>/apply"""
-        self._decide_proposal(spec_proposals.apply, proposal_id)
-
-    def _reject_proposal(self, proposal_id: str) -> None:
-        """POST /api/spec-proposals/<id>/reject"""
-        self._decide_proposal(spec_proposals.reject, proposal_id)
 
     def _auth_ok(self) -> bool:
         """Optional bearer token (FABRIKANT_TOKEN). If empty → origin check only."""
@@ -1265,9 +1220,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         for c in _chains_or_empty():  # read once, not per project
             if c.state is retry_chains.ChainState.EXHAUSTED:
                 exhausted_by_project.setdefault(c.project, []).append(c)
-        pending_proposals: dict[str, list[spec_proposals.SpecProposal]] = {}
-        for pr in spec_proposals.list_proposals(spec_proposals.ProposalStatus.PENDING):
-            pending_proposals.setdefault(pr.project, []).append(pr)
+        pending_spec_changes = _pending_spec_changes()  # one query for every project
         degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
         for name, spec in load_projects().items():
             if spec.get("_error"):
@@ -1325,9 +1278,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "loops": loops,
                     "pending_approvals": approvals,
                     "shelved": shelved,
-                    "pending_proposals": [
-                        proposal_diff.proposal_meta(pr).to_dict() for pr in pending_proposals.get(name, [])
-                    ],
+                    "pending_spec_changes": pending_spec_changes.get(name, []),
                 }
             )
         return projects
@@ -1460,7 +1411,6 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
-_PROPOSAL = PROPOSALS_PATH + "/<id>"
 _DECISION = DECISIONS_PATH + "/<id>"
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
@@ -1585,8 +1535,8 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         APPROVALS_PATH,
         _H._get_approvals,
-        "Approvals inbox (ADR proposal 0078): open decision requests, run gates and spec proposals across projects, "
-        "longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`, `proposal:<id>`), each item has `kind`, "
+        "Approvals inbox (ADR proposal 0078): open decision requests and run gates across projects, "
+        "longest-waiting first; ids are namespaced (`dr_…`, `run:<id>`), each item has `kind`, "
         "`project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, "
         "newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result`",
         query="project=&kind=&status=&limit=&cursor=",
@@ -1717,24 +1667,6 @@ ROUTES: tuple[Route, ...] = (
         "Withdraw a pending request (its source or an operator); wakes the waiting run",
         body='{"reason"?}',
     ),
-    # Spec proposals
-    Route(
-        "GET",
-        PROPOSALS_PATH,
-        _H._list_proposals,
-        "Spec-change proposals made by MCP agents (metadata; default status `pending`)",
-        query="project=&status=",
-    ),
-    Route("GET", _PROPOSAL, _H._get_proposal, "One proposal with its diff"),
-    Route(
-        "POST", f"{_PROPOSAL}/apply", _H._apply_proposal, "Apply a proposal, like `fabrikant proposals` ([MCP](mcp.md))"
-    ),
-    Route(
-        "POST",
-        f"{_PROPOSAL}/reject",
-        _H._reject_proposal,
-        "Reject a proposal, like `fabrikant proposals` ([MCP](mcp.md))",
-    ),
     # KPIs
     Route(
         "GET",
@@ -1822,6 +1754,33 @@ def _check_sandbox_runtime() -> None:
         print(f"[fabrikant] removed {n} orphaned sandbox executions")
 
 
+def _pending_spec_changes() -> dict[str, list[dict[str, str]]]:
+    """Pending ``spec_change`` requests per project (id and summary) for the project list's badge; empty without
+    the SQL run store."""
+    out: dict[str, list[dict[str, str]]] = {}
+    try:
+        page = decision_service.list_requests(
+            decision_store.Query(statuses=[DecisionStatus.PENDING], kind="spec_change", limit=decision_store.MAX_PAGE)
+        )
+    except DecisionError:
+        return out
+    for req in page.items:
+        out.setdefault(req.project or "", []).append({"id": req.id, "summary": decision_service.summary(req)})
+    return out
+
+
+def _migrate_spec_proposals() -> None:
+    """Move the old pending JSON spec proposals into ``spec_change`` requests (once; idempotent)."""
+    try:
+        for done in spec_proposals.migrate_pending():
+            if done.request_id:
+                print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
+            else:
+                print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
+    except DecisionError as e:  # the JSON run store: the proposals wait for the SQL store
+        print(t("server.proposals_not_migrated", error=e))
+
+
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
@@ -1850,6 +1809,7 @@ def serve(port: int | None = None, host: str | None = None):
     # its first poll grabs the lock before the queued runs.
     for rid in migrate_waiting_runs():  # ADR 0078 stage 2: open escalation runs wait on a human_input request
         print(t("server.escalation_migrated", run_id=rid))
+    _migrate_spec_proposals()  # ADR 0078 stage 3: the old JSON proposals become spec_change requests
     for rid in step_run.migrate_waiting_runs():  # ADR 0078 stage 2: open run gates wait on a step_run request
         print(t("server.gate_migrated", run_id=rid))
     set_decision_waker(wake_waiting_run)  # a gate decided while its run was still pausing is woken after the pause

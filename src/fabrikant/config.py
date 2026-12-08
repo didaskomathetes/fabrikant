@@ -550,7 +550,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _R,
         "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
     ),
-    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: the MCP server offers spec change proposals"),
+    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),

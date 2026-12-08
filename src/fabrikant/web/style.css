@@ -597,17 +597,11 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .connform .connhint { color: var(--warn); font-size: 0.85em; }
 .connform label.inline { display: flex; gap: 6px; align-items: center; }
 
-/* Spec change proposals: badge, diff (ADR 0066) */
+/* Spec changes (ADR 0078 stage 3): badge, diff beside the complete new spec */
 .propbadge { margin-left: 4px; }
-.propmeta, .propsummary { color: var(--dim); margin-bottom: 8px; }
-.propsummary { color: var(--text); font-weight: 700; }
-.propfield { margin-bottom: 4px; }
-.propkind { font-weight: 700; margin-right: 6px; }
-.propkind.added { color: var(--ok); }
-.propkind.removed { color: var(--err); }
-.propkind.changed { color: var(--warn); }
-.proploop { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 6px; padding: 4px 8px; }
-.proploop summary { cursor: pointer; }
+.scgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-top: 8px; }
+.scgrid pre { max-height: 70vh; overflow: auto; }
+@media (max-width: 900px) { .scgrid { grid-template-columns: minmax(0, 1fr); } }
 .propdiff { margin: 6px 0 2px; white-space: pre-wrap; word-break: break-all; }
 .propdiff .add { color: var(--ok); background: rgba(126, 198, 153, 0.12); display: block; }
 .propdiff .del { color: var(--err); background: rgba(224, 108, 117, 0.12); display: block; }

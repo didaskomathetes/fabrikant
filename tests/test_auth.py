@@ -353,15 +353,6 @@ def test_api_token_skips_origin_check(local_url, monkeypatch):
     assert _req(local_url + "/api/projects/uitest/state", "POST", {"state": "active"}, headers)[0] == 200
 
 
-def test_chat_apply_needs_admin(local_url):
-    out = {}
-    for role in (auth.OPERATOR, auth.ADMIN):
-        _, body, _ = _req(local_url + "/api/chat", "POST", {"message": "apply uitest"}, _login(local_url, role))
-        out[role] = json.loads(body)["reply"]
-    assert "admin" in out[auth.OPERATOR]
-    assert "admin" not in out[auth.ADMIN]  # läuft in den normalen "kein Vorschlag"-Pfad
-
-
 # ---------------------------------------------------------------- Audit
 def test_api_run_start_records_user(local_url, monkeypatch):
     calls = []
