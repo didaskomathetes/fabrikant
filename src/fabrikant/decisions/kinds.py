@@ -183,4 +183,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push, human_input, spec_change, step_run  # noqa: F401
+    from . import git_push, human_input, memory_change, spec_change, step_run  # noqa: F401

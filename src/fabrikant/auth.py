@@ -41,6 +41,7 @@ TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105
 PUBLIC_API = ("/api/health", "/api/login", "/api/session", "/api/login/oidc", "/api/oidc/callback")
 PUBLIC_API_PREFIXES = ("/api/webhook/",)
 CONNECTIONS_PREFIX = "/api/connections"  # writes (PUT/DELETE) admin only (ADR 0052)
+MEMORIES_PREFIX = "/api/memories"  # DELETE (hard delete of a memory) admin only (ADR 0079)
 _ROLE_OVERRIDES = {"/api/logout": VIEWER}  # POST routes below operator
 
 _users_lock = threading.Lock()
@@ -290,6 +291,8 @@ def required_role(method: str, path: str) -> str | None:
     if path in _ROLE_OVERRIDES:
         return _ROLE_OVERRIDES[path]
     if path == "/api/llm" or path.endswith("/branch") or path.startswith(CONNECTIONS_PREFIX):
+        return ADMIN
+    if method == "DELETE" and path.startswith(f"{MEMORIES_PREFIX}/"):
         return ADMIN
     return OPERATOR
 

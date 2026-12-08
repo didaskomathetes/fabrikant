@@ -44,6 +44,8 @@ EXPECTED_ACCESS = {
         "GET /api/decision-requests",
         "GET /api/decision-requests/<id>",
         "GET /api/decision-requests/<id>/file",
+        "GET /api/memories",
+        "GET /api/memories/<id>",
         "GET /api/schedule",
         "GET /api/retry-chains",
         "GET /api/llm",
@@ -73,6 +75,7 @@ EXPECTED_ACCESS = {
         "POST /api/llm",
         "PUT /api/connections/<name>",
         "DELETE /api/connections/<name>",
+        "DELETE /api/memories/<id>",
     ],
     SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
 }

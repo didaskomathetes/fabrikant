@@ -66,10 +66,13 @@ def test_registry_is_read_only_and_excludes_actions():
         "list_decision_requests",
         "get_decision_request",
         "get_schedule",
+        "list_memories",
+        "get_memory",
         "create_spec_change",
+        "propose_memory",
     }
-    # One write: asking a human for a spec change (ADR 0078 stage 3).
-    assert [tool.name for tool in tools.TOOLS if not tool.read_only] == ["create_spec_change"]
+    # The writes ask a human: for a spec change (ADR 0078 stage 3) and for a memory (ADR 0079).
+    assert [tool.name for tool in tools.TOOLS if not tool.read_only] == ["create_spec_change", "propose_memory"]
     for excluded in ("start_run", "approve_run", "reject_run", "create_decision_request", "withdraw_decision_request"):
         assert excluded not in names
 

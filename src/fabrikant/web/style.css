@@ -677,3 +677,18 @@ button[aria-busy="true"]::before {
   animation: fabrikant-spin .8s linear infinite;
 }
 @keyframes fabrikant-spin { to { transform: rotate(360deg); } }
+
+/* Project memory (ADR 0079): the list and a memory's page reuse the inbox layout; content and versions. */
+.memcontent { margin: 6px 0; }
+.memcontent .memhead { margin-bottom: 4px; }
+.memcontent .memtitle { font-weight: 700; color: var(--text); }
+.membody { white-space: pre-wrap; word-break: break-word; background: var(--panel2); border: 1px solid var(--line); padding: 6px; margin: 4px 0; }
+.memversion { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+.memversion summary { cursor: pointer; }
+.memhisthead { font-family: var(--mono); font-size: 13px; margin: 14px 0 4px; }
+.badge.memactive { color: var(--ok); border-color: var(--ok); }
+.badge.memexpired, .badge.memsuperseded { color: var(--dim); border-color: var(--line); }
+.memdanger button.danger { color: var(--err); border-color: var(--err); }
+.mcgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin: 8px 0; }
+.mcreason { white-space: pre-wrap; }
+.mcsimilar { margin: 4px 0; padding-left: 18px; }

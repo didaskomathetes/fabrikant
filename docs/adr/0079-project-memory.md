@@ -1,6 +1,6 @@
 # ADR 0079: Project memory — approved facts and decisions that runs recall
 
-**Status:** Accepted (2026-12-06; proposed 2026-12-04)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04; amended 2026-12-08: the identifiers of decision 1, stage 1)
 **Relates to:** ADR 0078 (decision requests), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
 ADR 0064 (MCP server), ADR 0028 (agent state)
 
@@ -46,6 +46,11 @@ flowchart LR
    system never deletes entries, it only expires or supersedes them, so audit and replay keep working. An admin
    can **hard-delete** an entry (e.g. it holds personal data that must go): all its versions go, and
    `run_memory_refs` keep id, version and content hash, so a replay reports the entry as deleted.
+
+   *Amended 2026-12-08 (stage 1, #380): the identifiers.* Each version row has its own `id` (`mv_…`), which
+   `supersedes_id` names; the memory across its versions is `memory_id` (`mem_…`), and that is the "id" a run
+   reference, the API and the UI use. An expiry also records `expired_at`, `expired_by` and the request
+   (`expire_request_id`); scopes and tags are child rows of a version. Nothing of the decision changes.
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),

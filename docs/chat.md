@@ -31,7 +31,8 @@ The active provider is persisted in `state/active_llm` (survives restarts); the 
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The prompt holds a
 short summary (projects, their loops with the latest run status, the number of open decision requests); the copilot
 reads everything else through its [tools](#tools). It changes a spec only by asking a human: `create_spec_change`
-makes a `spec_change` decision request ([below](#spec-changes)); nothing is written until a human decides. Thinking
+makes a `spec_change` decision request ([below](#spec-changes)); nothing is written until a human decides. The same
+holds for [project memory](memory.md): `propose_memory` makes a `memory_change` request. Thinking
 output (`reasoning_content`/`reasoning` or `<think>…</think>` in the answer) is kept out of the visible answer.
 While an LLM call is running, the chat shows animated
 dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
@@ -60,9 +61,12 @@ The copilot reads fabrikant through one read-only tool set (ADR 0078, "Chat copi
 | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
 | `list_decision_requests`, `get_decision_request` | decision requests, one with its rendered review (a `spec_change` without the spec texts `base`/`content`: its review has the diff and the new spec, masked line by line) |
 | `get_schedule` | the cron outlook: next times, last run, state, one-time overrides |
-| `create_spec_change` | the one write (`operator` and up): a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
+| `list_memories`, `get_memory` | project memories (ADR 0079), one with every version and its `content_hash` |
+| `create_spec_change` | a write (`operator` and up): a `spec_change` request (project, the spec's `_hash`, a patch, a reason) |
+| `propose_memory` | a write (`operator` and up): a `memory_change` request to create, update or expire a memory ([memory](memory.md)) |
 
-Nothing in the set starts, pauses, cancels or decides anything, or reaches connections, providers or secrets.
+The two writes only ask: a human decides each request in the approvals inbox. Nothing in the set starts, pauses,
+cancels or decides anything, or reaches connections, providers or secrets.
 Results are masked like everything fabrikant hands to an agent (secret-looking keys, secret patterns, known secret
 values; best effort) and capped at 24 000 characters: a log is cut to its tail, any other result over the cap is
 refused with a hint to narrow the query. Every call acts as the chat agent `chat:<user>` of the logged-in user (logged

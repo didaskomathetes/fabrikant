@@ -90,6 +90,7 @@ function i18nApply() {
   renderInboxCount();
   if (inbox.route && inbox.route.id) renderInboxDetail();
   else if (inbox.route) renderInbox();
+  if (memoryView.route) renderMemory();
   if (runPanelRec) {
     // Re-label status badge + actions; log/transcript tab (live stream,
     // content) stays untouched — only the overview gets re-rendered.
@@ -430,7 +431,8 @@ const INBOX_RUN_GATE = "run_gate";
 const RUN_PREFIX = "run:";
 const HUMAN_INPUT = "human_input";
 const STEP_RUN = "step_run";
-const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, SPEC_CHANGE, INBOX_RUN_GATE];
+const MEMORY_CHANGE = "memory_change";
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, SPEC_CHANGE, MEMORY_CHANGE, INBOX_RUN_GATE];
 const INBOX_OPEN = "open";
 const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
 const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
@@ -504,13 +506,18 @@ function fmtAge(iso) {
 
 function applyRoute() {
   const r = parseRoute(location.hash);
+  const mr = parseMemoryRoute(location.hash);
   inbox.route = r;
+  memoryView.route = mr;
   inbox.actionError = "";
   $("#inbox").classList.toggle("hidden", !r);
-  $("#projects").classList.toggle("hidden", !!r);
-  $("#detail").classList.toggle("hidden", !!r);
-  $("#navprojects").classList.toggle("active", !r);
+  $("#memory").classList.toggle("hidden", !mr);
+  $("#projects").classList.toggle("hidden", !!(r || mr));
+  $("#detail").classList.toggle("hidden", !!(r || mr));
+  $("#navprojects").classList.toggle("active", !r && !mr);
   $("#inboxlink").classList.toggle("active", !!r);
+  $("#navmemory").classList.toggle("active", !!mr);
+  if (mr) loadMemoryRoute(mr);
   if (!r) return;
   if (r.id) {
     loadInboxDetail(r);
@@ -715,6 +722,7 @@ function requestDecisionHtml(d) {
   const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
     : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
     : d.kind === SPEC_CHANGE ? specChangeReviewHtml(d.review || {})
+    : d.kind === MEMORY_CHANGE ? memoryChangeReviewHtml(d.review || {})
     : d.kind === STEP_RUN ? stepRunReviewHtml(d.review || {}, d)
     : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
   // A spec in a target repository is decided by merging its pull request: the inbox only mirrors it.
@@ -827,6 +835,36 @@ function specChangeReviewHtml(rv) {
       <div class="scdiff"><div class="appr-k">${esc(t("specChange.diff"))}</div>${diffHtml(rv.diff || [])}</div>
       <div class="scfull"><div class="appr-k">${esc(t("specChange.newSpec"))}</div><pre class="propdiff scnew">${esc(rv.content || "")}</pre></div>
     </div>`;
+}
+
+// memory_change review (ADR 0079): the operation, the entry as it would be stored (for an update the current version
+// beside it and the changed fields), the body diff, the requester's reason and similar active entries of the project —
+// a near-duplicate should become an update. Everything is agent-written text: escaped.
+function memoryChangeReviewHtml(rv) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const shown = rv.new || rv.base || {};
+  const link = rv.op === "create" ? `<code>${esc(rv.memory_id || "")}</code>`
+    : `<a class="mcmemory" href="${esc(memoryHash({ id: rv.memory_id }))}">${esc(rv.memory_id || "")}</a>`;
+  const similar = (rv.similar || []).length
+    ? `<ul class="mcsimilar">${rv.similar.map((m) => `<li><a href="${esc(memoryHash({ id: m.memory_id }))}">${esc(m.title)}</a>
+        <span class="inboxdim">(${esc(memoryKindLabel(m.kind))} · v${esc(m.version)} · ${esc((m.shared_words || []).join(", "))})</span></li>`).join("")}</ul>
+       <div class="inboxdim">${esc(t("memoryChange.similarHint"))}</div>`
+    : `<span class="inboxdim">${esc(rv.similar_error || t("memoryChange.noSimilar"))}</span>`;
+  const base = rv.op === "update" && rv.base
+    ? `<div class="mcbase"><div class="appr-k">${esc(t("memoryChange.current", { n: rv.base.version }))}</div>${memoryContentHtml(rv.base)}</div>` : "";
+  return `<div class="runapproval mcmeta">
+      ${row(t("memoryChange.op"), badge(t(`memoryChange.op.${rv.op}`), `mcop ${esc(rv.op)}`))}
+      ${row(t("memoryChange.memory"), link)}
+      ${rv.changes?.length ? row(t("memoryChange.changes"), esc(rv.changes.join(", "))) : ""}
+      ${rv.reason ? row(t("memoryChange.reason"), `<span class="mcreason">${esc(rv.reason)}</span>`) : ""}
+      ${rv.source_run_id ? row(t("memoryChange.sourceRun"), `<code>${esc(rv.source_run_id)}</code>`) : ""}
+    </div>
+    <div class="mcgrid">
+      <div class="mcnew"><div class="appr-k">${esc(t(rv.op === "expire" ? "memoryChange.expiring" : "memoryChange.proposed"))}</div>${memoryContentHtml(shown)}</div>
+      ${base}
+    </div>
+    ${rv.op === "update" && (rv.body_diff || []).length ? `<div class="mcdiff"><div class="appr-k">${esc(t("memoryChange.bodyDiff"))}</div>${diffHtml(rv.body_diff)}</div>` : ""}
+    <div class="runapproval mcsimilarwrap"><div class="appr-title">${esc(t("memoryChange.similar"))}</div>${similar}</div>`;
 }
 
 // git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
@@ -1076,6 +1114,208 @@ function onInboxChange(e) {
     renderInboxRows();
   } else if (["inbox-project", "inbox-kind", "inbox-status"].includes(id)) {
     location.hash = inboxHash({ project: $("#inbox-project").value, kind: $("#inbox-kind").value, status: $("#inbox-status").value });
+  }
+}
+
+// ---- Project memory (ADR 0079): approved facts, decisions, goals, conventions and gotchas that runs recall ----
+// A top-level view beside projects and approvals, readable by every signed-in user. Hash routes:
+// #/memory[?project=&status=&kind=] = the list (the current version of each memory), #/memory/<mem_id> = one memory
+// with its version history and open requests. Memories are written only through memory_change requests (the inbox);
+// an admin can hard-delete one (every version) from its page.
+const MEMORY_ROUTE = "#/memory";
+const MEMORY_API = "/api/memories";
+const MEMORY_STATUSES = ["active", "expired", "all"];
+const MEMORY_KINDS = ["decision", "goal", "convention", "fact", "gotcha"];
+const MEMORY_PAGE = 50;
+const memoryView = { route: null, listHash: MEMORY_ROUTE, items: null, cursor: null, key: "", error: "", detail: null, detailError: "", seq: 0, actionError: "" };
+const memoryKindLabel = (kind) => tOr(`memory.kind.${kind}`, kind);
+const isMemoryId = (id) => /^mem_[0-9a-f]+$/.test(id);
+// A hard delete is an admin's act (the server checks it too); without authentication the local user is the admin.
+const canDeleteMemory = () => auth.mode === "none" || auth.role === "admin";
+
+function memoryHash({ project = "", status = "", kind = "", id = "" } = {}) {
+  if (id) return `${MEMORY_ROUTE}/${encodeURIComponent(id)}`;
+  const qs = new URLSearchParams();
+  if (project) qs.set("project", project);
+  if (status && status !== "active") qs.set("status", status);
+  if (kind) qs.set("kind", kind);
+  const q = qs.toString();
+  return q ? `${MEMORY_ROUTE}?${q}` : MEMORY_ROUTE;
+}
+
+// Memory route of `hash` ({id, project, status, kind}; id "" = the list) or null.
+function parseMemoryRoute(hash) {
+  const [path, query = ""] = hash.split("?");
+  if (path !== MEMORY_ROUTE && !path.startsWith(`${MEMORY_ROUTE}/`)) return null;
+  const qs = new URLSearchParams(query);
+  let id = "";
+  try {
+    id = decodeURIComponent(path.slice(MEMORY_ROUTE.length + 1));
+  } catch {
+    id = "";
+  }
+  const status = MEMORY_STATUSES.includes(qs.get("status")) ? qs.get("status") : "active";
+  const kind = MEMORY_KINDS.includes(qs.get("kind")) ? qs.get("kind") : "";
+  return { id, project: qs.get("project") || "", status, kind };
+}
+
+function loadMemoryRoute(r) {
+  memoryView.actionError = "";
+  if (r.id) {
+    loadMemoryDetail(r.id);
+  } else {
+    memoryView.listHash = location.hash;
+    loadMemoryList(true);
+  }
+}
+
+// The list of the current filter; `reset` starts at the first page, else the next page is appended.
+async function loadMemoryList(reset) {
+  const r = memoryView.route;
+  const key = `${r.project}|${r.status}|${r.kind}`;
+  if (reset || memoryView.key !== key) Object.assign(memoryView, { items: null, cursor: null, key, error: "" });
+  renderMemory();
+  const qs = new URLSearchParams({ status: r.status, limit: String(MEMORY_PAGE) });
+  if (r.project) qs.set("project", r.project);
+  if (r.kind) qs.set("kind", r.kind);
+  if (memoryView.cursor) qs.set("cursor", memoryView.cursor);
+  try {
+    const data = await api(`${MEMORY_API}?${qs}`);
+    if (memoryView.key !== key) return; // the filter changed meanwhile
+    memoryView.items = (memoryView.items || []).concat(data.items || []);
+    memoryView.cursor = data.next_cursor || null;
+  } catch (e) {
+    memoryView.error = e.detail || e.message;
+  }
+  renderMemory();
+}
+
+async function loadMemoryDetail(id) {
+  Object.assign(memoryView, { detail: null, detailError: "" });
+  const seq = ++memoryView.seq;
+  renderMemory();
+  try {
+    if (!isMemoryId(id)) throw new Error(t("memory.badId", { id }));
+    const data = await api(`${MEMORY_API}/${encodeURIComponent(id)}`);
+    if (seq === memoryView.seq) memoryView.detail = data;
+  } catch (e) {
+    if (seq === memoryView.seq) memoryView.detailError = e.detail || e.message;
+  }
+  if (seq === memoryView.seq) renderMemory();
+}
+
+function renderMemory() {
+  const r = memoryView.route;
+  if (!r) return;
+  $("#memory").innerHTML = r.id ? memoryDetailPageHtml() : memoryListPageHtml(r);
+}
+
+function memoryListPageHtml(r) {
+  const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
+  if (r.project) names.add(r.project);
+  const all = [["", t("inbox.all")]];
+  const head = `<div class="inboxhead"><h2>${esc(t("memory.title"))}</h2><p class="inboxdim">${esc(t("memory.intro"))}</p></div>
+    <div class="histfilters inboxfilters">
+      ${inboxSelect("memory-status", t("inbox.filter.status"), r.status, MEMORY_STATUSES.map((s) => [s, t(`memory.status.${s}`)]))}
+      ${inboxSelect("memory-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
+      ${inboxSelect("memory-kind", t("inbox.filter.kind"), r.kind, all.concat(MEMORY_KINDS.map((k) => [k, memoryKindLabel(k)])))}
+    </div>`;
+  let body;
+  if (memoryView.error) body = `<div class="proposal-err">${esc(memoryView.error)}</div>`;
+  else if (memoryView.items === null) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (!memoryView.items.length) body = `<div class="histempty">${esc(t("memory.empty"))}</div>`;
+  else {
+    const rows = memoryView.items.map((m) => {
+      const href = memoryHash({ id: m.memory_id });
+      return `<tr class="inboxrow memoryrow" data-act="memory-open" data-href="${esc(href)}">
+        <td><a class="inboxkind memkind ${esc(m.kind)}" href="${esc(href)}">${esc(memoryKindLabel(m.kind))}</a></td>
+        <td>${esc(m.project || t("inbox.global"))}</td>
+        <td class="inboxwhat memtitle">${esc(m.title)}</td>
+        <td>v${esc(m.version)}</td>
+        <td>${badge(t(`memory.status.${m.status}`), `mem${m.status}`)}</td>
+        <td class="inboxby">${esc(m.approved_by)}</td>
+        <td class="inboxage">${esc(fmtDateTime(m.created_at))}</td>
+      </tr>`;
+    }).join("");
+    const cols = ["kind", "project", "title", "version", "status", "approvedBy", "updated"];
+    body = `<table class="inboxtable memorytable"><thead><tr>${cols.map((c) => `<th>${esc(t(`memory.col.${c}`))}</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody></table>${memoryView.cursor ? `<button class="ghost" data-act="memory-more">${esc(t("inbox.more"))}</button>` : ""}`;
+  }
+  return `${head}<div id="memory-rows">${body}</div>`;
+}
+
+// One version's content: kind, title, body, scope bindings, tags and valid_until — all of it data, escaped.
+function memoryContentHtml(v) {
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const scopes = (v.scopes || []).map((s) => `<code>${esc(s.value ? `${s.type}: ${s.value}` : s.type)}</code>`).join(" ");
+  const tags = (v.tags || []).map((tag) => badge(tag, "memtag")).join(" ");
+  return `<div class="memcontent">
+      <div class="memhead">${badge(memoryKindLabel(v.kind), `memkind ${esc(v.kind)}`)} <span class="memtitle">${esc(v.title)}</span></div>
+      <pre class="membody">${esc(v.body)}</pre>
+      ${row(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(t("memory.wholeProject"))}</span>`)}
+      ${tags ? row(t("memory.tags"), tags) : ""}
+      ${v.valid_until ? row(t("memory.validUntil"), esc(v.valid_until)) : ""}
+    </div>`;
+}
+
+function memoryDetailPageHtml() {
+  const back = `<a class="inboxback" href="${esc(memoryView.listHash)}">← ${esc(t("memory.back"))}</a>`;
+  if (memoryView.detailError) return `<div class="inboxdetail">${back}<div class="proposal-err">${esc(memoryView.detailError)}</div></div>`;
+  const d = memoryView.detail;
+  if (!d) return `<div class="inboxdetail">${back}<div class="histempty">${esc(t("inbox.loading"))}</div></div>`;
+  const m = d.memory;
+  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
+  const reqLink = (id) => (id ? `<a href="${esc(inboxHash({ id }))}">${esc(id)}</a>` : "—");
+  const history = d.history.map((v) => `<details class="memversion" data-version="${esc(v.version)}"${v.version === m.version ? " open" : ""}>
+      <summary>v${esc(v.version)} ${badge(t(`memory.status.${v.status}`), `mem${v.status}`)} · ${esc(fmtDateTime(v.created_at))} · ${esc(t("memory.approvedByShort", { by: v.approved_by }))}</summary>
+      ${memoryContentHtml(v)}
+      ${row(t("memory.createdBy"), esc(v.created_by))}
+      ${row(t("memory.request"), reqLink(v.request_id))}
+      ${v.source_run_id ? row(t("memory.sourceRun"), `<code>${esc(v.source_run_id)}</code>`) : ""}
+      ${v.expired_at ? row(t("memory.expiredAt"), `${esc(fmtDateTime(v.expired_at))} · ${esc(v.expired_by || "")} · ${reqLink(v.expire_request_id)}`) : ""}
+      ${row(t("memory.contentHash"), `<code>${esc(v.content_hash.slice(0, 16))}</code>`)}
+    </details>`).join("");
+  const open = d.open_requests.length
+    ? `<div class="runapproval memopen"><div class="appr-title">${esc(t("memory.openRequests"))}</div>
+        ${d.open_requests.map((q) => `<div><a href="${esc(inboxHash({ id: q.id }))}">${esc(q.summary)}</a> <span class="inboxdim">(${esc(q.requested_by)})</span></div>`).join("")}</div>` : "";
+  const del = canDeleteMemory() ? `<div class="propactions memdanger">
+      <button class="ghost danger" data-act="memory-delete">${esc(t("memory.delete"))}</button>
+      <span class="inboxdim">${esc(t("memory.deleteHint"))}</span></div>` : "";
+  return `<div class="inboxdetail">${back}
+    <h2>${esc(t("memory.detailTitle"))} · ${esc(m.project || t("inbox.global"))}</h2>
+    <div class="runmeta">${esc(m.memory_id)} · v${esc(m.version)} · ${badge(t(`memory.status.${m.status}`), `mem${m.status}`)}</div>
+    <p class="inboxdim">${esc(t("memory.writeHint"))}</p>
+    ${open}
+    <h3 class="memhisthead">${esc(t("memory.history"))}</h3>${history}
+    <div class="proposal-err">${esc(memoryView.actionError)}</div>${del}</div>`;
+}
+
+async function deleteMemory() {
+  const m = memoryView.detail?.memory;
+  if (!m || !confirm(t("memory.confirmDelete", { id: m.memory_id, n: memoryView.detail.history.length }))) return;
+  try {
+    await api(`${MEMORY_API}/${encodeURIComponent(m.memory_id)}`, { method: "DELETE" });
+  } catch (e) {
+    memoryView.actionError = e.detail || e.message;
+    renderMemory();
+    return;
+  }
+  location.hash = memoryHash({ project: m.project || "" });
+}
+
+function onMemoryClick(e) {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  switch (el.dataset.act) {
+    case "memory-open": location.hash = el.dataset.href; break;
+    case "memory-more": loadMemoryList(false); break;
+    case "memory-delete": deleteMemory(); break;
+  }
+}
+
+function onMemoryChange(e) {
+  if (["memory-project", "memory-status", "memory-kind"].includes(e.target.id)) {
+    location.hash = memoryHash({ project: $("#memory-project").value, status: $("#memory-status").value, kind: $("#memory-kind").value });
   }
 }
 
@@ -4002,6 +4242,8 @@ $("#runactions").addEventListener("click", (e) => {
   if (el) resumeDecidedRun(el.dataset.project, el.dataset.run);
 });
 $("#inbox").addEventListener("change", onInboxChange);
+$("#memory").addEventListener("click", onMemoryClick);
+$("#memory").addEventListener("change", onMemoryChange);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
 document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
