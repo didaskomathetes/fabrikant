@@ -679,7 +679,9 @@ def reject_run(
         rejected = {"decision_status": RunStatus.REJECTED.value, "decision_response": "reject", "decision_note": note}
         run["vars"] = {**(run.get("vars") or {}), **rejected}
     run = STORE.reject(project, run_id, run, actor)
-    if note or decision is not None:
+    if decision is not None and decision.status is DecisionStatus.STALE:
+        emit(_stale_line(decision))
+    elif note or decision is not None:
         reason = decision.note if decision is not None else note
         emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
     errors = cleanup_rejected_run(project, run_id, emit)
@@ -687,6 +689,11 @@ def reject_run(
         run = STORE.update_fields(project, run_id, errors)
     retry_chains.record_run_end(project, run)
     return run
+
+
+def _stale_line(req: DecisionRequest) -> str:
+    """The run-log line of a run that ends because the request it waited on went stale (#378)."""
+    return _t("engine.run_ended_stale", id=req.id, kind=req.kind, reason=req.result or "-")
 
 
 def end_rejected_gate(project: str, run: dict, req: DecisionRequest, emit: Callable[[str], None]) -> dict:
@@ -941,7 +948,10 @@ def _not_granted(rn: _Run, sname: str, grant: _Grant) -> dict | None:
     by = req.decided_by if isinstance(req, DecisionRequest) else None
     rn.record["status"] = RunStatus.REJECTED.value
     rn.record["rejected_by"] = by
-    rn.emit(_t("engine.gate_rejected", step=sname, id=approval.decision_request, by=by or "-"))
+    if isinstance(req, DecisionRequest) and req.status is DecisionStatus.STALE:
+        rn.emit(_stale_line(req))
+    else:
+        rn.emit(_t("engine.gate_rejected", step=sname, id=approval.decision_request, by=by or "-"))
     return None
 
 

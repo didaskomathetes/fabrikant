@@ -112,6 +112,13 @@ class RequestConflict(DecisionError):
     status = 409
 
 
+class StaleCheckFailed(DecisionError):
+    """An approval whose stale check could not be made (the code host did not answer): refused for now, the request
+    stays pending — a check that cannot be made never opens a decision, and never marks it stale either."""
+
+    status = 503
+
+
 class RequestInvalid(DecisionError):
     """The subject or the response is refused (validation, size, secrets, unknown kind)."""
 
