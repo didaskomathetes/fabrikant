@@ -98,6 +98,7 @@ from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..pushpolicy import PushNeedsDecision, PushRefused
 from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
@@ -281,9 +282,8 @@ def _strip_markers(text: str) -> str:
 # Untrusted agent text (the review text comes from an agent that read the PR — issue pr_review):
 # `@login`/`@org/team` would notify users or teams under the reviewer identity, `![alt](url)` would
 # render an image (tracking pixels). Logins are case-insensitive; the lookbehind keeps mail
-# addresses (`name@host`) intact.
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
-_ZWSP = "\u200b"  # zero-width space: breaks the mention, the text stays readable
+# addresses (`name@host`) intact (see :mod:`fabrikant.inert`).
+_MENTION_RE = re.compile(MENTION_AT + r"(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
 _HTML_IMAGE_RE = re.compile(r"<\s*img\b[^>]*>", re.IGNORECASE)  # raw HTML renders like `![…](…)`
 
 
@@ -296,7 +296,7 @@ def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
     def neutralise(m: re.Match) -> str:
         if m["name"].casefold() in allowed:
             return m[0]
-        return f"@{_ZWSP}{m['name']}"
+        return f"@{ZWSP}{m['name']}"
 
     return _MENTION_RE.sub(neutralise, text)
 
@@ -313,7 +313,7 @@ def _sanitize_agent_text(text: str, allowed_mentions: frozenset[str]) -> str:
     """One rule for all agent-controlled review text (summary, findings, inline comments): no
     fabrikant markers (marker forgery), no notifications (`@mention` neutralised except
     ``allowed_mentions``), no rendered images. ``#123`` references and bare links are untouched."""
-    return _defuse_images(_neutralise_mentions(_strip_markers(text), allowed_mentions))
+    return _defuse_images(_neutralise_mentions(defuse_at_entities(_strip_markers(text)), allowed_mentions))
 
 
 def _code_fence(text: str) -> str:

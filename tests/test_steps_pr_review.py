@@ -1254,7 +1254,7 @@ def test_neutralise_mentions_breaks_mentions_keeps_allowed():
     (case-insensitive); `#123` references and bare links are left as they are."""
     text = "cc @someone and @org/team, see #123 and https://x.test/a (mail: a@b.test)"
     out = pr_review._neutralise_mentions(text, frozenset({"pr-author"}))
-    zwsp = pr_review._ZWSP
+    zwsp = pr_review.ZWSP
     assert f"@{zwsp}someone" in out
     assert f"@{zwsp}org" in out and f"/{zwsp}team" not in out  # only the `@` is broken
     assert "#123" in out and "https://x.test/a" in out and "a@b.test" in out
@@ -1301,7 +1301,7 @@ def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_pat
         }
     )
     payload = _run_with_verdict(monkeypatch, tmp_path, verdict)
-    zwsp = pr_review._ZWSP
+    zwsp = pr_review.ZWSP
     assert f"@{zwsp}someone" in payload["body"] and f"@{zwsp}team" in payload["body"]
     assert f"@{zwsp}org" in payload["body"]
     assert "![img]" not in payload["body"] and "[img](https://x.test/i.png)" in payload["body"]
@@ -1339,7 +1339,7 @@ def test_allowed_mentions_and_pr_author_keep_their_mention(monkeypatch, tmp_path
         lambda m: None,
     )
     body = calls["reviews"][0][1]["body"]
-    assert "@pr-author" in body and "@Operator" in body and pr_review._ZWSP not in body
+    assert "@pr-author" in body and "@Operator" in body and pr_review.ZWSP not in body
 
 
 def test_spec_rejects_non_list_allowed_mentions():

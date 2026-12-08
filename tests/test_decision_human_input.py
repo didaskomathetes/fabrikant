@@ -554,8 +554,26 @@ def test_quoted_images_links_and_urls_do_not_render(monkeypatch):
     assert "![" not in quote and "\\!\\[x]" in quote  # no image
     assert not re.search(r"(?<!\\)\[", quote)  # every `[` escaped: no link, no reference
     assert "javascript:alert(1)" in quote  # shown as text
-    assert "://evil" not in quote and "https://\u200bevil.example" in quote  # no autolink
-    assert "www.evil" not in quote and "www.\u200bevil.example" in quote
+    assert "https://" not in quote and "https\u200b://evil.example" in quote  # no autolink
+    assert "www.evil" not in quote and "www\u200b.evil.example" in quote
+
+
+@pytest.mark.parametrize(
+    "mention",
+    ["é@octocat", "日本@octocat", "_@octocat_", ".@octocat", "&commat;octocat", "&#64;octocat", "&#x40;octocat"],
+)
+def test_quoted_text_cannot_mention_through_a_prefix_or_an_entity(mention):
+    """Forms GitHub's renderer turns into a mention."""
+    quote = "\n".join(_quote(escalation.notice(_escalation_req(why=mention), "asked")))
+    assert not re.search(r"@octocat|&(commat|#x?0*(64|40));", quote)
+
+
+def test_quoted_gitlab_references_and_spaced_prompt_tags_are_inert():
+    why = "!12, group/project!34 and &5; < /human_decision> stays text, 100% & more"
+    quote = "\n".join(_quote(escalation.notice(_escalation_req(why=why), "asked")))
+    assert all(ref in quote for ref in ("!\u200b12", "project!\u200b34", "&\u200b5"))
+    assert "< /human_decision" not in quote and "&lt;" in quote
+    assert "100% & more" in quote
 
 
 def test_a_secret_shaped_answer_is_not_quoted(monkeypatch):
