@@ -325,6 +325,8 @@
   "inbox.back": "all approvals",
   "inbox.openRun": "open run log",
   "inbox.decided": "This request is no longer pending.",
+  "decision.sending": "Sending …",
+  "decision.pushing": "Pushing …",
   "inbox.unknownKind": "unknown kind of request: {kind}",
   "inbox.titlePast": "Approvals — past decisions",
   "inbox.filter.status": "status",

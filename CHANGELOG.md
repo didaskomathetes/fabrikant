@@ -261,6 +261,12 @@ All notable changes to fabrikant are documented here. The format follows
   ("Answer in the fabrikant approvals inbox, request `dr_…` (or `fabrikant requests answer dr_…` …)"), which invited
   a second answer that cannot be given. They name the request in the inbox, linked when `FABRIKANT_URL` is set; the
   `asked` notice is unchanged (#375).
+- Decision buttons in the web UI show that a decision is being sent and send it once (#377): while the POST runs
+  (a `git_push` approval waits for the push), every response control of that request or run is disabled and the
+  clicked one is busy (`aria-busy`, a spinner and "Pushing …" for a `git_push` approval, "Sending …" otherwise). A
+  second click sends nothing, also after a refresh re-rendered the page. This covers approve, reject, give up,
+  answer and the choices of a request, a run gate's approve and reject, and Resume in the inbox and the run modal.
+  On an error the controls come back with the error shown.
 - `copilot` as a tool-less LLM provider (chat, `llm` steps) was offered all its tools: copilot 1.0.108 treats an
   empty `--available-tools` as no filter. It now gets a name that matches no tool.
 - The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page

@@ -678,8 +678,8 @@ function runDecisionHtml(rec) {
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea></div>` : "";
   const buttons = decide
-    ? `<button class="run" data-act="inbox-approve">${esc(t("history.approve"))}</button>
-       <button class="ghost" data-act="inbox-reject">${esc(t("history.reject"))}</button>` : "";
+    ? `<button class="run" data-act="inbox-approve" data-decision="${esc(rec.id)}">${esc(t("history.approve"))}</button>
+       <button class="ghost" data-act="inbox-reject" data-decision="${esc(rec.id)}">${esc(t("history.reject"))}</button>` : "";
   const waits = pending && waitsOn
     ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
@@ -723,13 +723,13 @@ function requestDecisionHtml(d) {
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
       <div class="propactions">
-        <button class="run" data-act="dr-approve"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="dr-reject">${esc(t("history.reject"))}</button>
+        <button class="run" data-act="dr-approve" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
+        <button class="ghost" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("history.reject"))}</button>
       </div></div>` : "";
   // Decided, but its run still waits (the wake was dropped: loop disabled, worker not started): wake it.
   const resume = d.run_waits && canDecideApprovals() ? `<div class="propactions drresume">
       <span class="inboxdim">${esc(t("run.decidedStillWaiting"))}</span>
-      <button class="run" data-act="run-resume" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(t("run.resume"))}</button></div>` : "";
+      <button class="run" data-act="run-resume" data-decision="${esc(d.run_id)}" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(t("run.resume"))}</button></div>` : "";
   return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
     <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>${resume}
     ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
@@ -792,7 +792,7 @@ function humanInputReviewHtml(rv) {
 // (reject with a note). The answer is sent as {response, note}; the server checks everything again.
 function humanInputActionsHtml(d) {
   const choices = (d.review?.choices || []).map((c) =>
-    `<button class="run hichoice" data-act="dr-choice" data-choice="${esc(c)}"${d.stale_reason ? " disabled" : ""}>${esc(c)}</button>`).join("");
+    `<button class="run hichoice" data-act="dr-choice" data-decision="${esc(d.id)}" data-choice="${esc(c)}"${d.stale_reason ? " disabled" : ""}>${esc(c)}</button>`).join("");
   return `<div class="drrespond hirespond">
       ${choices ? `<div class="propactions hichoices"><span class="appr-k">${esc(t("inbox.choices"))}</span>${choices}</div>` : ""}
       <label for="dr-answer">${esc(t("inbox.answerLabel"))}</label>
@@ -801,8 +801,8 @@ function humanInputActionsHtml(d) {
       <label for="dr-note">${esc(t("inbox.answerNoteLabel"))}</label>
       <textarea id="dr-note" rows="2" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
       <div class="propactions">
-        <button class="run" data-act="dr-answer"${d.stale_reason ? " disabled" : ""}>${esc(t("inbox.answerSend"))}</button>
-        <button class="ghost" data-act="dr-reject">${esc(t("inbox.giveUp"))}</button>
+        <button class="run" data-act="dr-answer" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("inbox.answerSend"))}</button>
+        <button class="ghost" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("inbox.giveUp"))}</button>
       </div></div>`;
 }
 
@@ -897,14 +897,58 @@ function renderInboxDetail() {
   $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
   if (note && $("#dr-note")) $("#dr-note").value = note;
   if (answer && $("#dr-answer")) $("#dr-answer").value = answer;
+  applyDecisionBusy();
 }
 
 const postJson = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
+// Decisions being sent (issue #377), keyed by request id or run id → {act, choice, label}. Every decision control
+// carries data-decision="<key>": while its key is in flight, all of them are disabled and the clicked one (its act
+// and choice) shows the busy label with aria-busy. Each render of the inbox page and the run modal re-applies this,
+// so a refresh() during the request cannot re-enable a control; the map is also the re-entry guard.
+const decisionsInFlight = new Map();
+
+function applyDecisionBusy() {
+  for (const el of document.querySelectorAll("button[data-decision]")) {
+    const f = decisionsInFlight.get(el.dataset.decision);
+    const marked = "idle" in el.dataset; // its state before the request: {disabled, text}
+    if (f && !marked) {
+      el.dataset.idle = JSON.stringify({ disabled: el.disabled, text: el.textContent });
+      el.disabled = true;
+      if (el.dataset.act === f.act && (el.dataset.choice ?? "") === f.choice) {
+        el.setAttribute("aria-busy", "true");
+        el.textContent = f.label;
+      }
+    } else if (!f && marked) {
+      const idle = JSON.parse(el.dataset.idle);
+      delete el.dataset.idle;
+      el.disabled = idle.disabled;
+      el.textContent = idle.text;
+      el.removeAttribute("aria-busy");
+    }
+  }
+}
+
+const decisionBusy = (key) => decisionsInFlight.has(key);
+
+// Send one decision: `send` runs at most once at a time per key (a second click sends nothing), with the controls
+// of that key disabled and the clicked one busy until it settles. git_push approve says what takes the time.
+async function sendDecision(key, { act, choice = "", push = false }, send) {
+  if (decisionBusy(key)) return;
+  decisionsInFlight.set(key, { act, choice, label: t(push ? "decision.pushing" : "decision.sending") });
+  applyDecisionBusy();
+  try {
+    await send();
+  } finally {
+    decisionsInFlight.delete(key);
+    applyDecisionBusy();
+  }
+}
+
 // Answer a decision request: reject needs a note (the server checks it too), approve may carry one.
 async function respondRequest(approve) {
   const d = inbox.detail;
-  if (!d) return;
+  if (!d || decisionBusy(d.id)) return;
   const note = ($("#dr-note")?.value || "").trim();
   if (!approve && !note) {
     inbox.actionError = t("inbox.noteRequired");
@@ -917,13 +961,14 @@ async function respondRequest(approve) {
     : approve ? t("inbox.confirmApprove", { id: d.id }) : t("inbox.confirmReject", { id: d.id });
   if (!confirm(question)) return;
   // Give up is an explicit action: a human_input response is always an answer (the text "reject" too).
-  await sendResponse(d, giveUp ? { action: "give_up", note } : { response: approve ? "approve" : "reject", note });
+  const act = { act: approve ? "dr-approve" : "dr-reject", push: approve && d.kind === "git_push" };
+  await sendResponse(d, act, giveUp ? { action: "give_up", note } : { response: approve ? "approve" : "reject", note });
 }
 
 // Answer a human_input request with a choice (button) or the free text; the note is optional.
 async function answerRequest(choice) {
   const d = inbox.detail;
-  if (!d) return;
+  if (!d || decisionBusy(d.id)) return;
   const answer = (choice ?? $("#dr-answer")?.value ?? "").trim();
   if (!answer) {
     inbox.actionError = t("inbox.answerRequired");
@@ -932,18 +977,21 @@ async function answerRequest(choice) {
     return;
   }
   if (!confirm(t("inbox.confirmAnswer", { id: d.id, answer }))) return;
-  await sendResponse(d, { response: answer, note: ($("#dr-note")?.value || "").trim() });
+  const act = choice == null ? { act: "dr-answer" } : { act: "dr-choice", choice };
+  await sendResponse(d, act, { response: answer, note: ($("#dr-note")?.value || "").trim() });
 }
 
-async function sendResponse(d, body) {
-  try {
-    const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, body);
-    inbox.decided.add(d.id);
-    inbox.actionError = "";
-    inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));
-  } catch (e) {
-    inbox.actionError = e.detail || e.message;
-  }
+async function sendResponse(d, act, body) {
+  await sendDecision(d.id, act, async () => {
+    try {
+      const res = await postJson(`${DECISIONS_API}/${encodeURIComponent(d.id)}/respond`, body);
+      inbox.decided.add(d.id);
+      inbox.actionError = "";
+      inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(d.id)}`).catch(() => ({ ...d, ...res.request }));
+    } catch (e) {
+      inbox.actionError = e.detail || e.message;
+    }
+  });
   renderInboxDetail();
   refresh();
 }
@@ -952,7 +1000,7 @@ async function sendResponse(d, body) {
 async function inboxDecide(ok) {
   const r = inbox.route;
   const d = inbox.detail;
-  if (!r?.id || !d) return;
+  if (!r?.id || !d || decisionBusy(d.id)) return;
   const note = ($("#dr-note")?.value || "").trim();
   if (!ok && !note) {
     inbox.actionError = t("inbox.noteRequired");
@@ -961,13 +1009,20 @@ async function inboxDecide(ok) {
     return;
   }
   if (!confirm(t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") }))) return;
-  try {
-    await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id, note });
-  } catch (e) {
-    inbox.actionError = e.detail || e.message;
+  let sent = false;
+  await sendDecision(d.id, { act: ok ? "inbox-approve" : "inbox-reject" }, async () => {
+    try {
+      await postJson(ok ? "/api/approve" : "/api/reject", { project: d.project, run_id: d.id, note });
+      sent = true;
+    } catch (e) {
+      inbox.actionError = e.detail || e.message;
+    }
+  });
+  if (!sent) {
     renderInboxDetail();
     return;
   }
+  inbox.actionError = "";
   inbox.decided.add(r.id);
   location.hash = inbox.listHash; // hashchange → the list is rendered and reloaded
   refresh();
@@ -994,14 +1049,17 @@ function onInboxClick(e) {
 // A run whose request is decided but whose wake was dropped: POST /api/approve wakes it into the decision (operators
 // only; the request's response stays the decision — no new approval is recorded).
 async function resumeDecidedRun(project, runId) {
-  try {
-    const r = await postJson("/api/approve", { project, run_id: runId });
-    inbox.actionError = "";
-    if (r.reply) alert(r.reply);
-  } catch (e) {
-    inbox.actionError = e.detail || e.message;
-    alert(inbox.actionError);
-  }
+  if (decisionBusy(runId)) return;
+  let message = "";
+  await sendDecision(runId, { act: "run-resume" }, async () => {
+    try {
+      message = (await postJson("/api/approve", { project, run_id: runId })).reply || "";
+      inbox.actionError = "";
+    } catch (e) {
+      message = inbox.actionError = e.detail || e.message;
+    }
+  });
+  if (message) alert(message);
   if (inbox.detail?.id) inbox.detail = await api(`${DECISIONS_API}/${encodeURIComponent(inbox.detail.id)}`).catch(() => inbox.detail);
   if (runPanelRec?.id === runId) {
     const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`).catch(() => null);
@@ -3359,8 +3417,9 @@ function renderRunActions(status) {
   const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
   $("#runactions").innerHTML = status !== "needs_approval" || !rec ? ""
     : decided && canDecideApprovals()
-      ? `<button class="run" data-act="run-resume" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
+      ? `<button class="run" data-act="run-resume" data-decision="${esc(rec.id)}" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
       : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
+  applyDecisionBusy();
 }
 
 function openRun(id, project) {
