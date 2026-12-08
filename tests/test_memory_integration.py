@@ -278,11 +278,15 @@ def test_a_stale_update_is_refused_at_creation(project):
 
 def test_an_update_that_lost_the_race_becomes_stale_and_writes_nothing(project):
     mid = _create()
-    first, second = _update(mid, body="first"), _update(mid, body="second")
+    first, second, third = (_update(mid, body=b) for b in ("first", "second", "third"))
     assert _approve(first).status is S.APPLIED
-    assert "version 2" in service.detail(second.id)["stale_reason"]
-    lost = _approve(second)
+    lost = _approve(second)  # the response finds it stale
     assert lost.status is S.STALE and "version 2" in (lost.result or "")
+    # Reading it stores the staleness too (ADR 0078, amended 2026-12-08); a response then has nothing to decide.
+    assert "version 2" in service.detail(third.id)["stale_reason"]
+    assert service.get(third.id).status is S.STALE
+    with pytest.raises(RequestConflict):
+        _approve(third)
     assert [v.content.body for v in memory_store().history(mid)] == [CONTENT["body"], "first"]
 
 
