@@ -425,7 +425,8 @@ function queuedResumeBadge(p) {
 // What an approved, queued run waits for (runs.QueuedResume): "trace-run 1/1, #2 of 2 in line".
 function queuedResumeWaitText(q) {
   const args = { loop: q.loop, project: q.project, running: q.running, limit: q.limit, pos: q.position, n: q.waiting };
-  return t(q.waits_for === "loop" ? "queue.waitsLoop" : q.waits_for === "project" ? "queue.waitsProject" : "queue.waitsRun", args);
+  if (q.waits_for === "loop") return t("queue.waitsLoop", args);
+  return t(q.waits_for === "project" ? "queue.waitsProject" : "queue.waitsRun", args);
 }
 
 // Who approved it and when ("approved by anna · 08.12. 14:02").
