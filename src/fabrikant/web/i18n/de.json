@@ -259,6 +259,7 @@
   "sched.queueSummary": "{workers} Workers · {q} in Queue · {r} aktiv",
   "sched.queueEmpty": "nichts läuft, nichts wartet",
   "sched.slotsTitle": "{name}: {used}/{limit} Slots belegt (max_parallel)",
+  "sched.loopSlotsTitle": "{name}: {used}/{limit} Runs dieses Loops belegt (Loop-max_parallel), {waiting} wartend",
   "sched.qElapsed": "läuft seit {d}",
   "sched.queuedSince": "eingereiht {t}",
   "sched.estNow": "startet als Nächstes",

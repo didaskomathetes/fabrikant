@@ -38,6 +38,7 @@ def sched_home(tmp_path, monkeypatch):
         "  slowloop:\n"
         "    description: slow-loop (Queue-Test, eigener Scope ohne Worktree)\n"
         "    worktree: false\n"
+        "    max_parallel: 1\n"
         "    triggers:\n      - {type: manual}\n"
         "    steps:\n      - type: shell\n        name: a\n"
         f"        cmd: 'for i in $(seq {SLOW_RUN_MAX_POLLS}); do [ -e {home / RELEASE_FILE} ] && break; sleep 0.05; done'\n"
@@ -87,7 +88,7 @@ def test_get_schedule_shape(sched_url):
     assert len(body["loops"]) == 1  # nur der cron-Loop
     # Queue: leer (keine Runs); Pool-Größe ist Modul-Global (Suite-Zustand erlaubt)
     queue = body["queue"]
-    assert set(queue) == {"pool", "projects", "running", "queued", "approval", "priority_waiters"}
+    assert set(queue) == {"pool", "projects", "loops", "running", "queued", "approval", "priority_waiters"}
     assert set(queue["pool"]) == {"workers", "busy", "queue", "beside", "system_workers", "system_busy", "system_queue"}
     assert queue["projects"] == []
     assert queue["running"] == [] and queue["queued"] == [] and queue["approval"] == []
@@ -205,6 +206,26 @@ def test_queue_shows_running_and_waiting(sched_url):
     assert {p["name"] for p in queue["projects"]} == {"sched"}
     proj = queue["projects"][0]
     assert proj["slots_used"] == 0 and proj["slots_limit"] == 1
+
+
+@pytest.mark.run_stores
+def test_queue_shows_loop_limit(sched_url):
+    """Issue #387: a loop with its own `max_parallel` is listed with limit, running and waiting runs."""
+
+    def slowloop_entry() -> dict:
+        _, body = _req(f"{sched_url}/api/schedule")
+        return next(e for e in body["queue"]["loops"] if e["loop"] == "slowloop")
+
+    assert slowloop_entry() == {"project": "sched", "loop": "slowloop", "limit": 1, "running": 0, "waiting": 0}
+    for note in ("first", "second"):
+        status, body = _req(f"{sched_url}/api/runs", "POST", {"project": "sched", "loop": "slowloop", "note": note})
+        assert status in (200, 202), body
+    deadline = time.time() + 10
+    entry = slowloop_entry()
+    while (entry["running"], entry["waiting"]) != (1, 1) and time.time() < deadline:
+        time.sleep(0.1)
+        entry = slowloop_entry()
+    assert entry == {"project": "sched", "loop": "slowloop", "limit": 1, "running": 1, "waiting": 1}
 
 
 @pytest.mark.run_stores
