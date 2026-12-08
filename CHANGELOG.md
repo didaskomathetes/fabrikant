@@ -288,6 +288,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
+  carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
+  fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
+  passwords on a page with a certificate error.
 - Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
   fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
   the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick

@@ -184,8 +184,14 @@ async function doLogin(ev) {
   });
   $("#login-error").textContent = r.ok ? "" : t("login.error");
   if (!r.ok) return;
-  $("#login-pass").value = "";
-  await initSession();
+  // Clear the password only once initSession has hidden the form: Chrome treats a login
+  // form that disappears after a successful fetch as a submitted login and offers to save
+  // what was typed; a form whose password is emptied while still visible looks abandoned.
+  try {
+    await initSession();
+  } finally {
+    $("#login-pass").value = "";
+  }
 }
 
 async function doLogout() {
