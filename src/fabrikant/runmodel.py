@@ -78,6 +78,15 @@ class DecisionStatus(StrEnum):
     WITHDRAWN = "withdrawn"
 
 
+class MemoryStatus(StrEnum):
+    """State of one version of a project memory (ADR 0079, decision 1): the newest version of a memory is ``active``
+    or ``expired``; every older one is ``superseded``. Content never changes in place, only this status."""
+
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    EXPIRED = "expired"
+
+
 class FailureKind(StrEnum):
     """Class of a failed step/run (ADR 0035); determines the reaction, not the source."""
 

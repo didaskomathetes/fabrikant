@@ -92,7 +92,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0011"
+    assert version == "0012"
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -609,4 +609,25 @@ def test_migration_0011_binds_runs_waiting_on_a_git_push_request(tmp_path):
         "other_kind": None,
         "none": None,
     }
+    engine.dispose()
+
+
+def test_migration_0012_adds_the_memory_tables_and_downgrades(tmp_path):
+    """ADR 0079 stage 1: 0011 → 0012 adds the memory tables (runs untouched); the downgrade removes them again."""
+    memory_tables = {"memories", "memory_scopes", "memory_tags", "run_memory_refs"}
+    engine = make_engine(f"sqlite:///{tmp_path / 'mem.db'}")
+    migrate(engine, "0011")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="pass")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert memory_tables <= set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0011")
+    with engine.connect() as conn:
+        assert not memory_tables & set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
     engine.dispose()

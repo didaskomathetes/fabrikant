@@ -1175,8 +1175,75 @@ def test_reviewer_step_defaults_and_opt_in():
     assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
     assert "tools" not in s and base == {}
     assert pr_review._reviewer_step({"tools": "Read"}, "claude_code")["tools"] == "Read"
-    assert "tools" not in pr_review._reviewer_step({}, "copilot")  # no read-only default (docs/backends.md)
+    copilot = pr_review._reviewer_step({}, "copilot")
+    assert "tools" not in copilot and copilot["available_tools"] == pr_review.REVIEWER_TOOLS_COPILOT
+    assert pr_review._reviewer_step({}, "codex")["sandbox"] == pr_review.REVIEWER_SANDBOX_CODEX
     assert pr_review._reviewer_step({"permissions": []}, "opencode")["permissions"] == []
+
+
+def _reviewer_cmd(monkeypatch, backend: str, step: dict | None = None) -> list[str]:
+    """The CLI command line the review round's step def produces on a one-shot backend."""
+    from fabrikant.backends._oneshot import OneShotCliBackend
+    from fabrikant.backends.registry import create_backend
+
+    monkeypatch.setenv("FABRIKANT_COPILOT_TOOLS", "shell,write")  # builder env defaults must not leak in
+    monkeypatch.setenv("FABRIKANT_CODEX_SANDBOX", "danger-full-access")
+    review_step = pr_review._reviewer_step(step or {"model": "m2"}, backend)
+    be = create_backend(backend, review_step, "", "m2", 900)
+    assert isinstance(be, OneShotCliBackend)
+    return be._build_cmd()
+
+
+def test_reviewer_cmd_claude_code_is_read_only(monkeypatch):
+    """claude_code: only Read/Grep/Glob exist, and the workdir's settings, hooks and MCP servers stay off."""
+    from fabrikant.backends.claude_code import RESTRICTED_FLAGS
+
+    cmd = _reviewer_cmd(monkeypatch, "claude_code")
+    assert cmd[cmd.index("--tools") + 1] == pr_review.REVIEWER_TOOLS_CLAUDE_CODE
+    joined = " ".join(cmd)
+    assert " ".join(RESTRICTED_FLAGS) in joined
+    assert "bypassPermissions" not in joined
+
+
+def test_reviewer_cmd_copilot_is_read_only(monkeypatch):
+    """copilot: a hard limit on read-only tools instead of the backend default `--allow-all-tools`."""
+    cmd = _reviewer_cmd(monkeypatch, "copilot")
+    assert f"--available-tools={pr_review.REVIEWER_TOOLS_COPILOT}" in cmd
+    assert "--allow-all-tools" not in cmd
+    assert "--allow-tool=shell,write" not in cmd
+    assert "--disable-builtin-mcps" in cmd
+
+
+def test_reviewer_cmd_codex_is_read_only(monkeypatch):
+    """codex: the read-only sandbox, whatever the installation's builder sandbox is."""
+    cmd = _reviewer_cmd(monkeypatch, "codex")
+    assert cmd[cmd.index("--sandbox") + 1] == pr_review.REVIEWER_SANDBOX_CODEX
+
+
+def test_reviewer_cmd_explicit_opt_in_wins(monkeypatch):
+    """A spec that restricts (or widens) the reviewer itself keeps its choice."""
+    cmd = _reviewer_cmd(monkeypatch, "codex", {"model": "m2", "sandbox": "workspace-write"})
+    assert cmd[cmd.index("--sandbox") + 1] == "workspace-write"
+    cmd = _reviewer_cmd(monkeypatch, "copilot", {"model": "m2", "tools": "shell(git:*)"})
+    assert "--allow-tool=shell(git:*)" in cmd and "--allow-all-tools" not in cmd
+
+
+def test_every_registered_backend_has_a_read_only_reviewer():
+    """A new adapter must declare its read-only review mode (or pr_review refuses it)."""
+    from fabrikant.backends.registry import ADAPTERS
+
+    assert set(ADAPTERS) <= set(pr_review.READ_ONLY_REVIEWER)
+
+
+def test_backend_without_read_only_mode_refuses(monkeypatch, tmp_path):
+    """Fail closed: no read-only default → pr_review refuses before any host call, unless the step restricts."""
+    monkeypatch.delitem(pr_review.READ_ONLY_REVIEWER, "copilot")
+    monkeypatch.setattr(pr_review, "get_provider", lambda *a, **k: pytest.fail("host contacted"))
+    with pytest.raises(ConfigError) as exc:
+        pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "backend": "copilot"}, lambda m: None)
+    assert str(exc.value) == t("steps.pr_review.reviewer_not_read_only", backend="copilot")
+    assert pr_review._reviewer_step({"tools": "view"}, "copilot")["tools"] == "view"
+    assert pr_review._reviewer_step({"permissions": []}, "copilot")["permissions"] == []
 
 
 def test_reviewer_permissions_map_to_opencode_rules():
@@ -1189,7 +1256,7 @@ def test_reviewer_permissions_map_to_opencode_rules():
         assert rules[tool] == {"*": "deny"}
 
 
-@pytest.mark.parametrize("backend", ["claude_code", "copilot", "opencode"])
+@pytest.mark.parametrize("backend", ["claude_code", "copilot", "opencode", "codex"])
 def test_fix_round_is_not_read_only(monkeypatch, tmp_path, backend):
     """The builder keeps its defaults on every backend: no reviewer rules, no read-only tools."""
     _patch(monkeypatch, [CHANGES, APPROVED])
@@ -1198,7 +1265,7 @@ def test_fix_round_is_not_read_only(monkeypatch, tmp_path, backend):
     pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
     fixes = [s for s, p in seen if "You are the developer" in p]
     assert len(fixes) == 1
-    assert "permissions" not in fixes[0] and "tools" not in fixes[0]
+    assert not {"permissions", "tools", "available_tools", "sandbox"} & set(fixes[0])
 
 
 @pytest.mark.parametrize("backend", ["opencode", "claude_code", "copilot"])

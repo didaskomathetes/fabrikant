@@ -91,6 +91,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from dataclasses import dataclass
 
 from .. import pushtarget
 from ..apicommit import push_branch
@@ -153,17 +154,65 @@ _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
 # injected instruction can make the model fetch an attacker URL with repo content in it).
-# Review rounds are read-only by default — these rules are what the step passes when the spec
-# sets no `permissions`. opencode/opencode_cli: deny rules (with step rules present, the
-# backend denies every built-in permission first, so unnamed tools are closed too).
-# claude_code: hard limit on the built-ins that exist (`--tools`). copilot has no read-only
-# default (no documented read-only tool list) — `docs/backends.md`.
-REVIEWER_DENIED_TOOLS = ("bash", "edit", "webfetch", "websearch")
+# Review rounds are read-only by default, on every backend (:data:`READ_ONLY_REVIEWER`); a backend
+# without a read-only default refuses to review unless the spec restricts it itself (fail closed).
+# opencode/opencode_cli: deny rules (with step rules present, the opencode_cli backend denies every
+# built-in permission first, so unnamed built-ins are closed too); the list names the 1.x and 2.x
+# action names of shell, subagents (a subagent runs with its own, wider permissions), skills,
+# code mode and outside-workdir access, plus the web tools.
+REVIEWER_DENIED_TOOLS = (
+    "bash",
+    "shell",
+    "edit",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "task",
+    "subagent",
+    "skill",
+    "execute",
+    "external_directory",
+)
 REVIEWER_PERMISSIONS: tuple[dict[str, str], ...] = (
     {"permission": "read", "pattern": "*", "action": "allow"},  # read-only, not "no tools"
     *({"permission": tool, "pattern": "*", "action": "deny"} for tool in REVIEWER_DENIED_TOOLS),
 )
 REVIEWER_TOOLS_CLAUDE_CODE = "Read,Grep,Glob"  # read-only built-ins (claude_code `--tools`)
+REVIEWER_TOOLS_COPILOT = "view,glob,grep"  # read-only tools (copilot `--available-tools`)
+REVIEWER_SANDBOX_CODEX = "read-only"  # codex `--sandbox`: commands cannot write, no network
+
+
+@dataclass(frozen=True)
+class ReadOnlyDefault:
+    """How a backend's review round is made read-only.
+
+    ``key``/``value``: the step option that restricts the backend's tools and its read-only value.
+    ``opt_in``: step options with which the spec restricts (or widens) the tools itself — any of
+    them set means the spec decided, and the default stays out."""
+
+    key: str
+    value: object
+    opt_in: tuple[str, ...]
+
+    def applies(self, step: dict) -> bool:
+        """True if the spec names none of the options, i.e. the read-only default is needed."""
+        return not any(k in step for k in self.opt_in)
+
+    def step_value(self) -> object:
+        """The value for the step def — a fresh copy of rule lists, so a caller can't change the default."""
+        return [dict(r) for r in self.value] if isinstance(self.value, tuple) else self.value
+
+
+# Backend → read-only default of the review round. A backend missing here has none: `pr_review`
+# refuses to run on it unless the step sets `tools` or `permissions` (:func:`_reviewer_step`).
+READ_ONLY_REVIEWER: dict[str, ReadOnlyDefault] = {
+    "opencode": ReadOnlyDefault("permissions", REVIEWER_PERMISSIONS, ("permissions",)),
+    "claude_code": ReadOnlyDefault("tools", REVIEWER_TOOLS_CLAUDE_CODE, ("tools",)),
+    "copilot": ReadOnlyDefault("available_tools", REVIEWER_TOOLS_COPILOT, ("available_tools", "tools")),
+    "codex": ReadOnlyDefault("sandbox", REVIEWER_SANDBOX_CODEX, ("sandbox",)),
+}
+# Step options that count as an explicit restriction on a backend without a read-only default.
+_EXPLICIT_TOOL_KEYS = ("tools", "permissions")
 
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
@@ -592,16 +641,23 @@ def _review_base_template(step: dict, ctx: dict, emit) -> str:
 
 
 def _reviewer_step(step: dict, backend: str) -> dict:
-    """Step def of the review round: read-only by default (see :data:`REVIEWER_PERMISSIONS`).
+    """Step def of the review round: read-only by default (see :data:`READ_ONLY_REVIEWER`).
 
-    An explicit `permissions` (opencode) or `tools` (claude_code, copilot) in the spec wins —
-    a reviewer that has to look at files or run commands opts in, paying for it (docs/steps.md).
-    Fix rounds keep the builder defaults — they build, test and push."""
+    An explicit restriction in the spec wins — `permissions` (opencode), `tools` (claude_code,
+    copilot), `available_tools` (copilot), `sandbox` (codex): a reviewer that has to run commands
+    opts in, paying for it (docs/steps.md). Fails closed: a backend without a read-only default
+    raises :class:`ConfigError` unless the step sets `tools` or `permissions` itself.
+    Fix rounds keep the builder defaults — they build, test and push (:func:`_fix_step`)."""
     s = dict(step)
-    if "permissions" not in s:
+    if "permissions" not in s:  # opencode rules; other backends ignore the key
         s["permissions"] = [dict(r) for r in REVIEWER_PERMISSIONS]
-    if "tools" not in s and backend == "claude_code":
-        s["tools"] = REVIEWER_TOOLS_CLAUDE_CODE
+    default = READ_ONLY_REVIEWER.get(backend)
+    if default is None:
+        if not any(k in step for k in _EXPLICIT_TOOL_KEYS):
+            raise ConfigError(t("steps.pr_review.reviewer_not_read_only", backend=backend))
+        return s
+    if default.applies(step):
+        s[default.key] = default.step_value()
     return s
 
 
@@ -707,6 +763,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     repo = str(step.get("repo") or "").strip()
     if not repo:
         raise ConfigError(t("steps.pr_review.pr_review_repo_owner_name"))
+    _reviewer_step(step, _resolve_backend(step))  # fail closed before any host call: no read-only reviewer
     # Dual identity (ADR 0010): dev provider for diff/head polling, reviewer provider
     # for posting the review (self-approval is forbidden). GitLab: both use the same token.
     dev_provider = get_provider(repo, role="dev")
