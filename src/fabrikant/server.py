@@ -28,6 +28,7 @@ from . import (
     config,
     connections,
     costs,
+    dashboard,
     inbox,
     kpis,
     metrics,
@@ -639,6 +640,10 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     def _get_costs(self) -> None:
         """GET /api/kpis/costs"""
         self._report_response(costs.costs_report)
+
+    def _get_dashboard(self) -> None:
+        """GET /api/kpis/dashboard"""
+        self._report_response(dashboard.dashboard_report)
 
     def _get_health(self) -> None:
         """GET /api/health"""
@@ -1692,6 +1697,15 @@ ROUTES: tuple[Route, ...] = (
         _H._get_costs,
         "Cost rollup per project (runs, tokens, `cost_usd`, per backend) over the period (`from`/`to` as in the "
         "history, `to` as a date = the whole day) + total; the run list carries `cost` per row",
+        query="project=&from=&to=",
+    ),
+    Route(
+        "GET",
+        "/api/kpis/dashboard",
+        _H._get_dashboard,
+        "Chart data of the dashboard view over the period: `total` (as in `/api/kpis`), `statuses`, `failure_kinds`, "
+        "`series` (per UTC `day` or `month`, see `granularity`), `loops`, `shipped_commits` and `approvals` "
+        "(approved/rejected/pending/rate)",
         query="project=&from=&to=",
     ),
     Route(
