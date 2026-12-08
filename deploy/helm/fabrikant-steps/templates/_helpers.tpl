@@ -50,3 +50,12 @@ readOnlyRootFilesystem: true
 capabilities:
   drop: ["ALL"]
 {{- end }}
+
+{{- define "steps.chatProxyName" -}}
+{{- printf "%s-chat-egress-proxy" (include "steps.fullname" .) }}
+{{- end }}
+
+{{/* Chat pods (fabrikant.k8s.manifests.CHAT_COMPONENT) and their check pod: only the chat proxy. */}}
+{{- define "steps.chatComponents" -}}
+[chat-sandbox, chat-netcheck]
+{{- end }}

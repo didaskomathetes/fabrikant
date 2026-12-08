@@ -6,12 +6,14 @@ Real process handling and, in the ``docker`` runtime, a real agent container; on
 
 from __future__ import annotations
 
+import base64
+import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from fabrikant import connections, llm, llm_cli
+from fabrikant import connections, llm, llm_cli, sandbox
 
 CONTAINER_CWD = "cwd=/work/repo"
 
@@ -31,7 +33,7 @@ def _ask(cli: str, user: str) -> str:
     return llm.complete(provider, "be-brief", user, timeout=120)["text"]
 
 
-@pytest.mark.parametrize("cli", llm_cli.CLIS)
+@pytest.mark.parametrize("cli", sorted(c for c in llm_cli.CLIS if llm_cli.offers_tools(c)))
 def test_cli_gets_system_and_user_prompt(agent_runtime, temp_root, cli):
     answer = _ask(cli, "hello")
 
@@ -49,6 +51,43 @@ def test_concurrent_calls_do_not_share_anything(agent_runtime, temp_root):
     for user, answer in zip(users, answers, strict=True):
         assert f"user={user} " in answer
     assert list(temp_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("cli", sorted(c for c in llm_cli.CLIS if llm_cli.offers_tools(c)))
+def test_chat_tools_reach_the_cli_only_in_memory(agent_runtime, temp_root, monkeypatch, cli):
+    """ADR 0078, "Chat copilot", 2: the token travels as an environment variable, a shell built-in writes the
+    MCP configuration into the container's HOME (0600), the variable is gone before the CLI starts, and the token
+    is in no argument."""
+    if agent_runtime == "host":
+        pytest.skip("the copilot's tools reach a CLI only in the sandbox (see the next test)")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")  # the stand-ins need no network
+    token = "tok-" + "a" * 40
+    provider = {"name": cli, "url": "", "cli": cli, "model": "m", "key": ""}
+    access = llm_cli.McpAccess("http://host.docker.internal:8765/api/chat/mcp", token, ("get_spec",))
+
+    if agent_runtime == "kubernetes":  # no chat proxy configured here: refused, never on the steps' egress proxy
+        with pytest.raises(llm_cli.LlmCliError, match="FABRIKANT_K8S_CHAT_PROXY_URL"):
+            llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)
+        return
+    answer = llm.complete(provider, "be-brief", "hello", timeout=120, mcp=access)["text"]
+
+    fields = dict(part.split("=", 1) for part in answer.split())
+    config = json.loads(base64.b64decode(fields["mcp"]))
+    server = config["mcpServers"][llm_cli.MCP_SERVER_NAME]
+    assert server == {**server, "type": "http", "url": access.url, "headers": {"Authorization": f"Bearer {token}"}}
+    assert fields["env"] == "unset"
+    if cli == "claude":
+        assert fields["args"] == "no"
+        assert fields["mode"] == "600"
+    assert list(temp_root.iterdir()) == []
+
+
+def test_chat_tools_never_reach_a_cli_on_the_host(monkeypatch, temp_root):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    provider = {"name": "claude", "url": "", "cli": "claude", "model": "m", "key": ""}
+
+    with pytest.raises(llm_cli.LlmCliError, match=sandbox.ENABLE_VAR):
+        llm.complete(provider, "s", "u", timeout=5, mcp=llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t"))
 
 
 def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp_root, monkeypatch):
@@ -71,4 +110,19 @@ def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp
     assert "model=opencode/deepseek-v4.1-flash-free agent=fabrikant-chat denied=all" in answer
     assert (CONTAINER_CWD in answer) is (agent_runtime != "host")
     assert res["usage"]["prompt_tokens"] == 7 and res["usage"]["completion_tokens"] == 3
+    assert list(temp_root.iterdir()) == []
+
+
+def test_opencode_chat_runs_in_the_chat_sandbox_without_tools(agent_runtime, temp_root, monkeypatch):
+    """M2 (degraded): a chat call of the opencode CLI runs in the chat sandbox with every permission denied and no
+    MCP configuration."""
+    if agent_runtime != "docker":
+        pytest.skip("the chat sandbox profile: docker")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")  # the stand-ins need no network
+    provider = {"name": "oc", "url": "", "cli": llm_cli.OPENCODE, "model": "m", "key": ""}
+
+    answer = llm.complete(provider, "be-brief", "hello", timeout=120, chat_sandbox=True)["text"]
+
+    assert "system=be-brief user=hello " in answer and "denied=all" in answer
+    assert CONTAINER_CWD in answer
     assert list(temp_root.iterdir()) == []

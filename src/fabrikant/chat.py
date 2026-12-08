@@ -5,11 +5,14 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import auth, config, pause
+from . import auth, config, llm_cli, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
@@ -27,14 +30,19 @@ from .decisions.model import (
     valid_request_id,
 )
 from .decisions.runlink import REQUEST_ROUTE, request_link, waiting_on
+from .decisions.store import MAX_PAGE, Query
 from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_worker, start_priority_run
 from .i18n import t
 from .runmodel import DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
+from .secrets import contains_masked_value
 from .specs import _validate_spec, load_projects, load_spec, spec_path
 from .steps import _notify
 from .steps.notify import ChannelResult, alert_summary
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .copilot.scope import ChatScope
 
 _CHAT_MAX_TOKENS = 8000
 # Config hint for the copilot (details: docstring of `llm`). CLI providers
@@ -518,51 +526,159 @@ def _chat_alert_test(project: str | None) -> str:
     return alert_summary(sent_all)
 
 
-def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id: str = "") -> str | None:
-    """OpenAI-compatible endpoint (active provider). Without config → None.
+#: Runs per project the context summary looks at for the latest status of each loop.
+_SUMMARY_RUNS = 30
 
-    ``cancel_event``: if set → the running LLM read is aborted
-    (connection closed) and '⊘ cancelled' is returned."""
-    prov = llm_registry.active_provider()
-    if not prov:
-        return None
-    specs = load_projects()
-    spec_text = "\n\n".join(
-        f"### {p['name']}\n```yaml\n{Path(p['_path']).read_text()}\n```" for p in specs.values() if not p.get("_error")
-    )
-    fails = []
-    for name in specs:
-        for r in list_runs(name, limit=5):
-            if r["status"] in ("fail", "error"):
-                logf = config.RUNS_DIR / name / f"{r['id']}.log"
-                tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-25:]) if logf.is_file() else ""
-                fails.append(f"### {r['id']} ({r['loop']})\n{tail}")
-                if len(fails) >= 2:
-                    break
-    sys_prompt = (
-        f"{t('chat.sys_prompt')}\n\n{t('chat.sys_specs_header')}\n{spec_text}\n\n"
-        f"{t('chat.sys_fails_header')}\n" + ("\n".join(fails) if fails else t("chat.sys_no_fails"))
-    )
-    if cancel_event is not None and cancel_event.is_set():
-        return t("chat.cancelled")
+
+def _context_summary(specs: dict[str, dict]) -> str:
+    """What the copilot's prompt says about the factory (ADR 0078, "Chat copilot", 5): projects, loops and the
+    latest status of each loop, the number of open decision requests. Specs, logs and requests themselves are
+    read through the tools — nothing here is spec text."""
+    lines = []
+    for name, spec in specs.items():
+        if spec.get("_error"):
+            lines.append(t("chat.summary_broken", name=name))
+            continue
+        latest: dict[str, str] = {}
+        for r in list_runs(name, _SUMMARY_RUNS):
+            latest.setdefault(str(r.get("loop")), str(r.get("status")))
+        loops = ", ".join(f"{loop} ({latest.get(loop, '-')})" for loop in spec.get("loops") or {})
+        lines.append(f"- {name}: {loops or '-'}")
     try:
+        open_requests = len(decisions.list_requests(Query(statuses=[DecisionStatus.PENDING], limit=MAX_PAGE)).items)
+        lines.append(t("chat.summary_requests", count=open_requests))
+    except DecisionError:
+        pass  # the JSON run store holds no requests
+    return "\n".join(lines) or t("chat.no_projects")
+
+
+def _cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _ask_copilot(
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+) -> tuple[str | None, str]:
+    """The copilot's answer → ``(text, finish_reason)``; with ``scope`` (a logged-in user) with its tools.
+
+    A CLI provider runs only in the sandbox, behind the chat egress proxy; with tools it reaches them over MCP with a
+    token for this request. An HTTP provider gets them as function calling, run in-process as the same principal
+    (ADR 0078, "Chat copilot"). Without ``scope`` there are no tools at all (ADR 0064 "Profiles")."""
+    from .copilot import fncall, mcp_http  # local: the tools read through mcp_server, which imports this module
+
+    if prov.get("cli"):
+        if reason := mcp_http.cli_unavailable_reason(with_tools=scope is not None):
+            raise CopilotRefused(t("chat.cli_refused", name=prov["name"], reason=reason))
+        with _cli_slot(scope.user if scope else ""):
+            return _ask_cli(prov, sys_prompt, message, scope, cancel_event)
+    if scope is None:
         res = llm_registry.complete(
+            prov, sys_prompt, message, max_tokens=_CHAT_MAX_TOKENS, timeout=_CHAT_TIMEOUT_S, cancel_event=cancel_event
+        )
+        return res["text"], res["finish_reason"]
+    try:
+        ans = fncall.answer(
             prov,
             sys_prompt,
             message,
-            # 8000: Qwen3 thinking tokens + complete spec (YAML block) must fit,
-            # otherwise the proposal is truncated and not applicable.
-            max_tokens=_CHAT_MAX_TOKENS,
+            scope=scope,
             timeout=_CHAT_TIMEOUT_S,
+            max_tokens=_CHAT_MAX_TOKENS,
             cancel_event=cancel_event,
         )
+    except fncall.Cancelled:
+        raise CopilotRefused(t("chat.cancelled")) from None
+    return ans.text, ans.finish_reason
+
+
+#: Chat CLI executions (containers or pods) one user may have at once; more are refused, so one session cannot
+#: churn the sandbox runtime.
+CLI_CHATS_PER_USER = 2
+_cli_chats: dict[str, int] = {}
+_cli_chats_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _cli_slot(user: str) -> Iterator[None]:
+    """A slot for one chat CLI execution of ``user`` (``""``: chats without a login share one budget)."""
+    with _cli_chats_guard:
+        if _cli_chats.get(user, 0) >= CLI_CHATS_PER_USER:
+            raise CopilotRefused(t("chat.cli_busy", limit=CLI_CHATS_PER_USER))
+        _cli_chats[user] = _cli_chats.get(user, 0) + 1
+    try:
+        yield
+    finally:
+        with _cli_chats_guard:
+            _cli_chats[user] -= 1
+
+
+def _ask_cli(
+    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+) -> tuple[str | None, str]:
+    """A CLI provider in the chat sandbox; with ``scope`` it reaches the tools over MCP with a token for this
+    request, revoked when it ends."""
+    from .copilot import mcp_http
+    from .copilot import scope as copilot_scope
+
+    common = {"max_tokens": _CHAT_MAX_TOKENS, "timeout": _CHAT_TIMEOUT_S, "cancel_event": cancel_event}
+    if scope is None:
+        res = llm_registry.complete(prov, sys_prompt, message, chat_sandbox=True, **common)
+        return res["text"], res["finish_reason"]
+    with copilot_scope.minted(scope) as token:
+        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token, tuple(sorted(scope.tools)))
+        res = llm_registry.complete(prov, sys_prompt, message, mcp=access, **common)
+    return res["text"], res["finish_reason"]
+
+
+class CopilotRefused(Exception):
+    """The copilot does not answer (a CLI provider without the sandbox, a cancelled request): the message says why."""
+
+
+def _llm_chat(
+    message: str, cancel_event: threading.Event | None = None, req_id: str = "", tool_user: Principal | None = None
+) -> str | None:
+    """The copilot (active provider) answers ``message``. Without a provider → None.
+
+    ``tool_user``: the logged-in user of a session (never auth mode ``none``, never the API token). Only then does the
+    copilot get its tools, narrowed to the user's role (ADR 0030) and acting as ``chat:<user>``; otherwise it answers
+    from the summary and the reply says that tools need a login.
+    ``cancel_event``: if set → '⊘ cancelled' is returned (an HTTP call ends in the background, a CLI is killed)."""
+    from .copilot import scope as copilot_scope
+    from .copilot import tools as copilot_tools
+
+    prov = llm_registry.active_provider()
+    if not prov:
+        return None
+    sys_prompt = f"{t('chat.sys_prompt')}\n\n{t('chat.sys_summary_header')}\n{_context_summary(load_projects())}"
+    if _cancelled(cancel_event):
+        return t("chat.cancelled")
+    scope = None
+    # A CLI the tools cannot reach answers without them for everyone (llm_cli.CLIS_WITHOUT_TOOLS), not refused.
+    tools_reach = not prov.get("cli") or llm_cli.offers_tools(prov["cli"])
+    if tools_reach and tool_user is not None and auth.mode() != auth.MODE_NONE and tool_user.role in auth.ROLES:
+        scope = copilot_scope.for_user(
+            tool_user,
+            req_id,
+            copilot_tools.tools_for(tool_user.role),
+            time.monotonic() + _CHAT_TIMEOUT_S + copilot_scope.TTL_MARGIN_S,
+        )
+    try:
+        text, finish_reason = _ask_copilot(prov, sys_prompt, message, scope, cancel_event)
+    except CopilotRefused as e:
+        return str(e)
     except Exception as e:
-        if cancel_event is not None and cancel_event.is_set():
+        if _cancelled(cancel_event):
             return t("chat.cancelled")
         return t("chat.llm_failed", error=e)
-    if not res["text"]:
-        return t("chat.llm_empty", reason=res["finish_reason"])
-    text = res["text"].strip()
+    if not text:
+        return t("chat.llm_empty", reason=finish_reason)
+    if scope is not None:
+        note = ""
+    elif tools_reach:
+        note = t("chat.tools_need_login")
+    else:
+        note = t("chat.tools_not_for_cli", cli=prov["cli"])
+    text = text.strip() + note
     # Spec-Vorschlag? → validieren + pfeilen. A closed fence wins; an open fence
     # at the end is a truncation that can still yield a complete, usable YAML.
     m = re.search(r"```ya?ml\n(.*?)```", text, re.S)
@@ -575,7 +691,10 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
             import yaml
 
             data2 = yaml.safe_load(m.group(1))
-            if isinstance(data2, dict) and data2.get("name"):
+            if isinstance(data2, dict) and data2.get("name") and contains_masked_value(data2):
+                # The tools show specs masked: applying this would write the mask over the real secret.
+                text += t("chat.proposal_masked", name=data2["name"])
+            elif isinstance(data2, dict) and data2.get("name"):
                 name = data2["name"]
                 p = spec_path(name)
                 if not Path(data2.get("root", "")).is_dir():
@@ -595,7 +714,15 @@ def _llm_chat(message: str, cancel_event: threading.Event | None = None, req_id:
     return text
 
 
-def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal | None = None) -> str:
+def _chat(
+    message: str,
+    project_hint: str = "",
+    req_id: str = "",
+    who: Principal | None = None,
+    tool_user: Principal | None = None,
+) -> str:
+    """A chat message: a command, or the copilot. ``who`` audits commands; ``tool_user`` is the logged-in user whose
+    session gives the copilot its tools (see :func:`_llm_chat`)."""
     m = message.strip()
     low = m.lower()
     parts = m.split()
@@ -674,7 +801,7 @@ def _chat(message: str, project_hint: str = "", req_id: str = "", who: Principal
         req_id = config.now_id()
     cancel_event = _register_chat(req_id)
     try:
-        ans = _llm_chat(message, cancel_event, req_id)
+        ans = _llm_chat(message, cancel_event, req_id, tool_user)
     finally:
         _finish_chat(req_id)
     if ans is None:

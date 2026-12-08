@@ -76,5 +76,15 @@ FABRIKANT_K8S_STARTUP_TIMEOUT: {{ $k.startupTimeoutSeconds | toString | quote }}
 FABRIKANT_K8S_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-egress-proxy.%s.svc:8888" $namespace) $k.proxyUrl | quote }}
 FABRIKANT_K8S_GATE_IMAGE: {{ default (include "fabrikant.image" .) $k.gateImage | quote }}
 {{- end }}
+{{- if .Values.chatMcp.enabled }}
+FABRIKANT_K8S_CHAT_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-chat-egress-proxy.%s.svc:8888" $namespace) $k.chatProxyUrl | quote }}
+{{- end }}
+{{- end }}
+{{- if .Values.chatMcp.enabled }}
+{{- if eq .Values.auth.mode "none" }}
+{{- fail "chatMcp.enabled needs auth.mode local or oidc: the chat MCP endpoint never runs without authentication" }}
+{{- end }}
+FABRIKANT_CHAT_MCP_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.chatMcp.port) | quote }}
+FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabrikant.fullname" .) .Release.Namespace (int .Values.chatMcp.port) | quote }}
 {{- end }}
 {{- end }}

@@ -754,18 +754,21 @@ def cmd_agent_env(_args):
 
 
 def cmd_egress(args):
-    """egress start|stop|status — Default-Deny-Egress-Proxy (ADR 0051)."""
+    """egress start|stop|status — Default-Deny-Egress-Proxy (ADR 0051); with ``FABRIKANT_CHAT_MCP_URL`` also the
+    chat copilot's proxy (ADR 0078, "Chat copilot")."""
     from . import egress
 
+    profiles = [egress.AGENT_PROFILE] + ([egress.CHAT_PROFILE] if egress.chat_proxy_wanted() else [])
     try:
-        if args.action == "start":
-            egress.start(egress.EgressConfig.from_env())
-            print(egress.status())
-        elif args.action == "stop":
-            egress.stop()
-            print(t("cli.egress_stopped"))
-        else:
-            print(egress.status())
+        for profile in profiles:
+            if args.action == "start":
+                egress.start(egress.EgressConfig.from_env(profile=profile))
+                print(egress.status(profile))
+            elif args.action == "stop":
+                egress.stop(profile)
+                print(t("cli.egress_stopped"))
+            else:
+                print(egress.status(profile))
     except RuntimeError as e:
         print(t("cli.error", error=e))
         sys.exit(1)

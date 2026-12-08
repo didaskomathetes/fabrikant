@@ -858,12 +858,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
         reply: str | None = None
         who = self._who
+        # The copilot's tools only for a logged-in user (ADR 0064 "Profiles", ADR 0078 "Chat copilot"): a session,
+        # never auth mode `none`, never the shared API token.
+        tool_user = who if auth.mode() != auth.MODE_NONE and not self._via_token else None
         done = threading.Event()
 
         def work():
             nonlocal reply
             try:
-                reply = _chat(msg, project, req_id=req_id, who=who)
+                reply = _chat(msg, project, req_id=req_id, who=who, tool_user=tool_user)
             except Exception as e:
                 reply = f"✖ {e}"
             finally:
@@ -1448,48 +1451,11 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         }
 
     def _schedule_payload(self) -> dict:
-        """GET /api/schedule: cron outlook + one-time overrides (schedule view).
-
-        `loops` = all loops with a cron trigger: next fire times (cron semantics
-        like the scheduler), last run, effective state, scheduled one-time.
-        Sorted by next run; `onetime` = all scheduled overrides."""
-        now_local = datetime.now()
-        onetime = schedule.list_onetimes()
-        onetime_by_loop = {(e["project"], e["loop"]): e for e in onetime}
+        """GET /api/schedule: cron outlook + one-time overrides (schedule view, :func:`schedule.outlook`), plus the
+        run queue."""
         specs = load_projects()
         records = load_records()
-        by_project: dict[str, list[dict]] = {}
-        for rec in records:
-            by_project.setdefault(str(rec.get("project") or ""), []).append(rec)
-        loops: list[dict] = []
-        for name, spec in specs.items():
-            if spec.get("_error"):
-                continue
-            last = last_run_per_loop(parse_runs(by_project.get(name, []), name))
-            for lname, ldef in spec.get("loops", {}).items():
-                cron = next((str(t.get("cron", "")) for t in ldef.get("triggers") or [] if t.get("type") == "cron"), "")
-                if not cron:
-                    continue
-                loops.append(
-                    {
-                        "project": name,
-                        "loop": lname,
-                        "cron": cron,
-                        "next": [d.isoformat(timespec="seconds") for d in schedule.next_cron_times(cron, now_local, 5)],
-                        "last": last.get(lname),
-                        "effective_state": pause.effective_state(name, lname),
-                        "onetime": onetime_by_loop.get((name, lname)),
-                    }
-                )
-        loops.sort(
-            key=lambda loop: (loop["next"][0] if loop["next"] else "9999-12-31T23:59:59", loop["project"], loop["loop"])
-        )
-        return {
-            "now": now_local.isoformat(timespec="seconds"),
-            "loops": loops,
-            "onetime": onetime,
-            "queue": self._queue_payload(records, specs),
-        }
+        return {**schedule.outlook(specs, records), "queue": self._queue_payload(records, specs)}
 
 
 _H = FabrikantHandler
@@ -1865,10 +1831,16 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
+
+    mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
+    if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
+        host_port = listener.server_address[:2]
+        print(t("server.chat_mcp_listening", address=f"{host_port[0]}:{host_port[1]}"))
     if sandbox.sandbox_enabled():
         _check_sandbox_runtime()
     reap_orphaned_runs()  # before scheduler/worker: no 'running' corpses from the previous run

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from fabrikant import auth
+from fabrikant.copilot import mcp_http
 from fabrikant.routes import Route, find_route
 from fabrikant.server import INTAKE_PATH_PREFIXES, ROUTES
 
@@ -99,6 +100,11 @@ def test_every_route_has_the_expected_access():
 
 def test_exactly_the_intake_routes_skip_the_auth_checks():
     assert sorted(r.prefix for r in ROUTES if r.signed) == sorted(INTAKE_PATH_PREFIXES)
+
+
+def test_the_chat_mcp_endpoint_is_not_on_the_main_server():
+    # It has its own listener (ADR 0078 "Chat copilot"): the HTTP API never serves it.
+    assert find_route(ROUTES, "POST", mcp_http.PATH) is None
 
 
 @pytest.mark.parametrize("route", ROUTES, ids=_key)

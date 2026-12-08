@@ -125,6 +125,10 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.containerPort }}
+            {{- if .Values.chatMcp.enabled }}
+            - name: chat-mcp
+              containerPort: {{ .Values.chatMcp.port }}
+            {{- end }}
           # /api/health is public with every auth mode, and GET requests have no Host/Origin check.
           startupProbe:
             httpGet: {path: /api/health, port: http}

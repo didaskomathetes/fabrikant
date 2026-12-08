@@ -2,7 +2,8 @@
 
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
-start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`)
+start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
+the chat copilot's read-only tools)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -549,6 +550,117 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
    `self_approval` (decision 7) stays follow-up #343.
 10. **Not part of this stage:** `access_grant`.
 
+## Chat copilot: read-only tools, always sandboxed (amendment 2026-12-07)
+
+Decision 12 says the chat copilot answers with read-only tools and creates `spec_change` requests on a human's
+request. Until now it had no tools: the server pasted every spec file (unmasked) and the log tails of recent failed
+runs into its prompt, and a CLI provider ran on the host unless `FABRIKANT_SANDBOX=1`. This section settles the
+tools, how each provider reaches them, and the sandbox. It comes before stage 3: a change request is only as
+good as what the copilot could read first. Creating `spec_change` requests is added to the same registry with
+stage 3 (the one write tool); until then the copilot only reads.
+
+1. **One tool registry, read-only.** `fabrikant.copilot.tools` defines the copilot's tools once; both exposures
+   (2, 3) are built from it, so they cannot drift apart:
+
+   | tool | returns |
+   |---|---|
+   | `list_projects` | the projects, their description and loops, or the load error |
+   | `get_spec` | one project's spec (expanded, or `raw: true` for the file as written) and its `_hash` |
+   | `validate_spec` | the schema errors of a project's current spec, or — with a `patch` — of the spec that patch would produce (a dry run: nothing is written) |
+   | `list_runs` | run records, newest first (project, status, limit ≤ 50) |
+   | `get_run` | one run record: status, steps, timings, failure class |
+   | `get_run_log` | the tail of a run's log (≤ 200 lines, ≤ 16 000 characters) |
+   | `list_decision_requests` / `get_decision_request` | requests and one request with its rendered review |
+   | `get_schedule` | the cron outlook: next times, last run, state of each scheduled loop, one-time overrides |
+
+   Excluded, because they act or reveal: starting, pausing, cancelling or replaying runs; creating, withdrawing or
+   responding to requests (an agent never responds, decision 5); the old run approvals; connections, providers
+   and secrets; files other than spec files; alerts and notifications.
+   - **Masking.** Every result passes through the agent redaction of ADR 0064 (`redact_for_agent`: values of
+     secret-looking keys, secret patterns, and the values of known secrets — including the tokens of this
+     section). It is best effort, as in ADR 0064.
+   - **Size limits.** A result is capped at 24 000 characters of JSON. Logs are cut to their tail (the tool says
+     so); any other result over the cap is refused with an error that asks for a narrower query, never shown
+     cut (decision 3's rule for what a human decides does not apply to reading, but a cut JSON document misleads
+     the model).
+   - **Principal.** Every call acts as the chat agent `chat:<user>` (`Actor.agent`): it may read and — with
+     stage 3 — create requests, never respond (decision 5).
+
+2. **Tools only for logged-in users (ADR 0064 "Profiles").** An MCP endpoint over HTTP is a hosted profile, which
+   ADR 0064 says must refuse to run without authentication, name the user in the audit and apply the ADR 0030
+   roles. So: with `FABRIKANT_AUTH=none`, with the API token (`FABRIKANT_TOKEN`) and from `fabrikant chat` the copilot
+   has no tools at all — no function calling, no MCP endpoint, no write tool; it answers from the summary of 6 and
+   says that tools need a login. The server refuses to start when `FABRIKANT_CHAT_MCP_URL` or
+   `FABRIKANT_CHAT_MCP_LISTEN` is set while authentication is off, and the listener answers 404 if it is turned off
+   later. A tool scope exists only for a session user; it carries the user's name and role, and every call acts as
+   `chat:<user>` (also the `source` of what it creates) and is logged with the user.
+   - **RBAC in the registry.** Each tool names the least role (ADR 0030) that may call it: read tools `viewer`, the
+     write tool of stage 3 `operator`. The registry checks it on every call — function calling and MCP alike — and
+     lists only what the role may call. (The chat endpoint itself already needs `operator`.)
+
+3. **CLI providers (`claude`, `copilot`, and later CLIs) reach the tools as an MCP server over HTTP,** with the
+   official MCP SDK (ADR 0064's transport decision): its streamable-HTTP app in stateless JSON mode, called through a
+   small ASGI bridge, so handshake, versions and errors stay the SDK's.
+   - **A listener of its own.** The endpoint is not part of the HTTP API: it is served on a separate listener
+     (`FABRIKANT_CHAT_MCP_LISTEN=host:port`) meant only for the chat containers' network, which serves only
+     `POST /api/chat/mcp` and accepts only chat tokens. The main server never has to bind beyond loopback for it.
+     Docker: bind it to the host side of the chat proxy's own bridge (`fabrikant-chat-egress`), not `docker0`, and set
+     `FABRIKANT_CHAT_MCP_URL=http://host.docker.internal:<port>`. Kubernetes: the server chart's `chatMcp` opens a
+     port, a Service and a NetworkPolicy that admits the port only from the step namespace's chat proxy.
+   - **A token per chat request, bound to the user.** Minted only for a session user's chat request: 256 random bits,
+     kept only as a hash in the server's memory, bound to the scope of 2 (user, role, tools), valid for the chat's
+     timeout plus a margin, revoked when the request ends or is cancelled, capped at 64 tool calls. It authenticates
+     only this listener; the listener accepts nothing else.
+   - **Into the sandbox only in memory.** Docker: an environment variable of the `docker` client process, passed as
+     `-e NAME` without a value (ADR 0054). Kubernetes: the memory-only environment file of ADR 0075 (only the key is
+     in the client's argv, never in the pod spec, a Secret or the API). In the container a shell built-in writes the
+     CLI's MCP configuration into the container's `HOME` (memory), mode 0600, and unsets the variable; the token is
+     never in an argument vector, the exchange repository or a host file. The CLIs get no other tool: `claude` with
+     no built-in tools, `--strict-mcp-config` and only `mcp__fabrikant` allowed; `copilot` without built-in MCPs and
+     with `shell`, `write`, `read`, `url` and `memory` denied.
+   - **Egress of its own.** A chat execution never uses the agents' network or proxy. Docker: an internal network
+     of its own (`fabrikant-chat-sandbox`) behind a second proxy (`fabrikant-chat-egress-proxy`, started by
+     `fabrikant egress start`). Kubernetes: chat pods carry the component `chat-sandbox`; the step chart's `chat`
+     values add a chat proxy (its own Deployment and Service) and NetworkPolicies: chat pods reach only the chat
+     proxy, the chat proxy accepts only chat pods and reaches DNS, the public internet on 80/443 and the server's
+     chat listener port. Step pods cannot reach the chat proxy or the listener (their proxy has no route to private
+     ranges and no allowlist entry for it). One proxy per profile rather than one proxy with per-client allowlists:
+     tinyproxy has one filter per instance, and two policies are easier to read and to test than one with client
+     rules. The chat allowlist is the chat CLIs' API hosts, the listener's host and
+     `FABRIKANT_CHAT_EGRESS_ALLOWLIST`. A chat pod's isolation gate also proves the step proxy unreachable and the
+     listener reachable through the chat proxy (it answers 401 without a token); `helm test` runs the same checks.
+   - **One user cannot churn the runtime:** at most two chat CLI executions per user at a time.
+
+4. **HTTP (OpenAI-compatible) providers get the same tools as function calling.** The server sends the
+   registry's tools (name, description, the JSON schema the SDK derives) with each completion and executes the
+   calls the model returns in-process, as the same principal, with the same masking and limits. The model only
+   ever returns text or tool calls; nothing runs on its behalf except these tools. HTTP providers therefore need
+   no sandbox. A provider without function calling answers from the summary of 6.
+   - **Loop limits.** At most 8 rounds of tool calls and 8 calls per round; the whole chat request stays within the
+     chat timeout (180 s), and the cancel button (`POST /api/chat/cancel`) is checked before every completion and
+     every tool call. When the rounds are used up, one last completion without tools asks for the answer. The CLI
+     providers run their own tool loop; the server bounds it with the same timeout and cancel (the container is
+     killed) and with the token's call cap.
+
+5. **Chat with a CLI provider always runs in the sandbox,** with or without tools: without `FABRIKANT_SANDBOX` and
+   a runtime with a chat profile (Docker, or Kubernetes with the chat proxy) the chat refuses a CLI provider with a
+   message naming what is missing, instead of running it on the host; with tools it also needs the listener and
+   its URL. `llm` steps are not part of this: they keep their behaviour.
+
+6. **The prompt gets a summary, not the data.** The injected context shrinks to a short summary — the projects,
+   their loops and the latest status of each loop, the number of open decision requests — and the copilot reads
+   specs, runs, logs and requests through the tools. Specs no longer reach the prompt unmasked.
+
+7. **Prompt injection.** Specs, run logs and requests contain text that others wrote (issue text in logs, agent
+   output, PR titles). A model that follows such text can at worst read more fabrikant data through these tools —
+   masked, size-limited, the same data the user could read in the UI — and, with stage 3, create a `spec_change`
+   request that a human reviews in the inbox. It cannot start, stop or decide anything, cannot read secrets or
+   connections, and a sandboxed CLI cannot reach any host except its LLM API and the listener. The whole design is
+   reviewed in the threat model ("Chat copilot"). What the model
+   reads also goes to the LLM provider; that is the provider's trust, unchanged by this section. Until stage 3
+   replaces it, the old proposal path stays: a fenced YAML spec in the answer waits for `apply <project>` (admin
+   only), and a proposal that contains a masked value is refused, because the tools now show specs masked.
+
 ## Amendments
 
 - **ADR 0010 / 0017:** dynamic gates and `approval_when` create `step_run` requests instead of their own approval
@@ -556,7 +668,9 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
 - **ADR 0059:** an escalation is a `human_input` request; the issue label and comment are its notification. An
   `access` escalation (§5a) is an `access_grant` request; appending URLs to an open request becomes a new
   request that replaces it.
-- **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5).
+- **ADR 0064:** agents never approve — the opt-in MCP approval tool is removed (5). The chat copilot's tools are
+  served over HTTP on a listener of its own, only to logged-in users, with a token per chat request bound to the
+  user and the ADR 0030 roles ("Chat copilot", 2 and 3): the hosted profile, built for this one scope.
 - **ADR 0066:** the per-project proposal list and modal are replaced by the inbox (10).
 
 ## Not decided here

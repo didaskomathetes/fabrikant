@@ -533,7 +533,7 @@ def test_llm_chat_response(clean_llm, monkeypatch, projects_dir):
         "urlopen",
         lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": "hallo"}}]})),
     )
-    assert chat._llm_chat("hi") == "hallo"
+    assert chat._llm_chat("hi").startswith("hallo")  # without a login: plus the note that tools need one
 
 
 def test_llm_chat_empty_content(clean_llm, monkeypatch, projects_dir):

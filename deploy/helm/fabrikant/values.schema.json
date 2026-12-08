@@ -63,9 +63,18 @@
             "proxyUrl": {"type": "string", "pattern": "^(http://[^/]+:[0-9]+)?$"},
             "gateImage": {"type": "string"},
             "networkIsolation": {"enum": ["required", "off"]},
-            "startupTimeoutSeconds": {"type": "integer", "minimum": 1}
+            "startupTimeoutSeconds": {"type": "integer", "minimum": 1},
+            "chatProxyUrl": {"type": "string", "pattern": "^(http://[^/]+:[0-9]+)?$"}
           }
         }
+      }
+    },
+    "chatMcp": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "chatProxyPodSelector": {"type": "object", "additionalProperties": {"type": "string"}}
       }
     }
   }
