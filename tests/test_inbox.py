@@ -11,7 +11,7 @@ from test_auth import _login, local_url  # noqa: F401
 from test_server_api import APPROVAL_RUN_ID, _req, fabrikant_home, fabrikant_url  # noqa: F401
 
 from fabrikant import auth, inbox, specs
-from fabrikant.decisions import model, store
+from fabrikant.decisions import model, spec_change, store
 from fabrikant.decisions import service as decisions
 from fabrikant.decisions.model import DecisionRequest
 from fabrikant.runmodel import DecisionStatus
@@ -104,7 +104,8 @@ def test_request_item_open_and_decided(fabrikant_home):
     assert past.actions == () and (past.decided_by, past.note, past.status) == ("ann", "why not", "rejected")
 
 
-def test_open_items_kinds_projects_and_order(fabrikant_home, two_projects):
+def test_open_items_kinds_projects_and_order(fabrikant_home, two_projects, monkeypatch):
+    monkeypatch.delenv(spec_change.KUBERNETES_ENV, raising=False)  # not a k8s durability test
     pr = _propose(fabrikant_home)
     items = inbox.open_items()
     # The run that waits on the request is listed as the request, not as a run gate.
@@ -121,7 +122,8 @@ def test_open_items_kinds_projects_and_order(fabrikant_home, two_projects):
 
 
 # ------------------------------------------------------------------ endpoint
-def test_get_approvals_lists_all_kinds(fabrikant_url, fabrikant_home, two_projects):
+def test_get_approvals_lists_all_kinds(fabrikant_url, fabrikant_home, two_projects, monkeypatch):
+    monkeypatch.delenv(spec_change.KUBERNETES_ENV, raising=False)  # not a k8s durability test
     _propose(fabrikant_home)
     status, body, _ = _req(fabrikant_url + APPROVALS)
     assert status == 200
