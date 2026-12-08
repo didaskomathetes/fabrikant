@@ -186,8 +186,11 @@ async function doLogin(ev) {
   // Clear the password only once initSession has hidden the form: Chrome treats a login
   // form that disappears after a successful fetch as a submitted login and offers to save
   // what was typed; a form whose password is emptied while still visible looks abandoned.
-  await initSession();
-  $("#login-pass").value = "";
+  try {
+    await initSession();
+  } finally {
+    $("#login-pass").value = "";
+  }
 }
 
 async function doLogout() {

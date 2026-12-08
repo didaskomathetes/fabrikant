@@ -26,7 +26,9 @@
   </div>
 </header>
 <div id="loginview" class="hidden">
-  <form id="loginform">
+  <!-- app.js submits this by fetch. method/action only matter if a native submit ever happens:
+       a GET would put the credentials in the URL. -->
+  <form id="loginform" method="post" action="/api/login">
     <h2 data-i18n="login.title">Sign in</h2>
     <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" data-i18n-ph="login.user" required>
     <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
