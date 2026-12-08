@@ -1,6 +1,17 @@
 #!/bin/sh
 # Stand-in for the `copilot` CLI as LLM provider (tests/test_llm_cli_integration.py): answers with the
 # prompt it got on stdin and its working directory, on one line.
+previous=
+for arg in "$@"; do
+    if [ "$previous" = "--additional-mcp-config" ]; then
+        # As the chat copilot: report the MCP configuration (base64) and whether the token left the environment.
+        config=${arg#@}
+        cat > /dev/null
+        printf '{"type": "result", "result": "mcp=%s env=%s"}\n' "$(base64 -w0 < "$config")" "${FABRIKANT_CHAT_MCP_TOKEN:-unset}"
+        exit 0
+    fi
+    previous=$arg
+done
 prompt=$(cat | tr '\n' ' ')
 echo "written during an LLM call" > leftover.txt
 printf '{"type": "result", "result": "prompt=%s cwd=%s"}\n' "$prompt" "$(pwd)"

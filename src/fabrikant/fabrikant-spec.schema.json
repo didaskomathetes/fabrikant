@@ -70,7 +70,34 @@
     "protected": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Branch names the loops must not touch (legacy, informational — the engine does not enforce it)."
+      "description": "Branch names the loops must not touch (legacy, informational — the engine does not enforce it; use `protected_branches`)."
+    },
+    "protected_branches": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host; GitHub), `main`, `master` and branches the host's rulesets restrict (GitHub). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests."
+    },
+    "protected_paths": {
+      "type": "array",
+      "description": "Repository paths an agent's push may not change on its own (ADR proposal 0078): every push fabrikant makes is checked. A path is covered if it or a parent directory matches a glob. `block` refuses the push; `decide` turns it into a `git_push` decision request that a human approves in the approvals inbox, after which the patch is pushed as `push_identity`.",
+      "items": {
+        "type": "object",
+        "required": ["paths", "action"],
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Globs relative to the repository root (`.github/workflows/`, `deploy/**`, `*.lock`)."
+          },
+          "action": { "type": "string", "enum": ["block", "decide"], "description": "`block` refuses, `decide` asks a human." }
+        }
+      }
+    },
+    "push_identity": {
+      "type": "string",
+      "description": "Code-host identity that pushes an approved `git_push` request (needed by a `decide` rule). On GitHub a GitHub App configured as <NAME>_APP_ID, <NAME>_APP_KEY_FILE, <NAME>_INSTALLATION_ID; its token is minted per push and never given to agents or steps (ADR proposal 0078)."
     },
     "notify": {
       "type": "object",
@@ -261,6 +288,16 @@
           "description": "Risk tier as spec data (1 = lowest, 4 = highest); mapped to gates/approvals by a single mapping function."
         },
         "retry": { "$ref": "#/$defs/retry" },
+        "lane": {
+          "type": "string",
+          "enum": ["default", "system"],
+          "description": "default = trigger runs wait for a slot in the worker pool (FABRIKANT_WORKERS). system = trigger runs use the system lane, a separate bounded pool (FABRIKANT_SYSTEM_WORKERS, default 2, with its own queue), so short housekeeping loops (token refresh, merge checks) never queue behind long agent runs. The lane's cap is the enforcement: beyond it, system-lane runs wait in the lane's queue. Shell steps without their own timeout get 120 s there. The step allowlist is descriptive, not proof that a loop is light: validation accepts only loops with worktree: false and light steps (shell without sandboxed, http, pr_merge, issue, notify, state, alert_route)."
+        },
+        "max_parallel": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum parallel runs of this loop across all issues/PRs (integer >= 1; default: no loop limit), e.g. 1 for a loop that uses a host-wide resource such as a docker compose stack with fixed names and ports. Applies on top of the project's max_parallel, also to worktree: false and lane: system loops. Same rules as the project slots: a trigger run over the limit is dropped (with reconcile it fires again on the next poll); manual, chat and API runs and approved resumes wait for a free loop slot without holding a worker and without asking again for approval; a run paused for approval holds no loop slot. Per fabrikant process (ADR 0028)."
+        },
         "exclusive_group": {
           "type": "string",
           "description": "Loops with the same group never run at the same time for the same issue/PR (e.g. review-pr + pr-reply). A trigger run blocked this way is dropped like one over max_parallel (with reconcile it fires again on the next poll); queued manual runs and resumes wait. Like max_parallel and the per-loop dedup, the check for running runs is per fabrikant process (one process per project, ADR 0028); a run paused for approval holds its issue/PR across processes."
@@ -372,7 +409,8 @@
         "fetch": { "x-types": ["git"], "type": "boolean", "description": "git: fetch before checkout." },
         "push": { "x-types": ["git"], "type": "boolean", "description": "git: push the branch after commit." },
         "track": { "x-types": ["git"], "type": "boolean", "description": "git: track the branch." },
-        "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "description": "git/pr_review: refuse to touch protected branches." },
+        "detach": { "x-types": ["git"], "type": "boolean", "description": "git: check out the commit of `branch` on origin as a detached HEAD instead of creating a local branch. For read-only loops (review, scan, probe): never collides with another worktree that holds the branch. Not with `commit`, `push` or `track: false`." },
+        "protected": { "x-types": ["git", "pr_review"], "type": "boolean", "deprecated": true, "description": "git/pr_review: deprecated, no effect (a warning at load): protected branches are always refused; configure them with the project key `protected_branches`." },
         "repo": { "x-types": ["pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"], "type": "string", "description": "pr/pr_review/pr_merge/issue/human_gate/escalation: GitHub repo as owner/name (default: project-level github:)." },
         "title": { "x-types": ["pr", "issue"], "type": "string", "description": "pr: PR title. issue (create/edit): issue title. Templates allowed." },
         "body": { "x-types": ["pr", "http", "issue"], "type": "string", "description": "pr: PR body. issue (create/edit): issue body. Templates allowed." },
@@ -571,7 +609,7 @@
         "fallback": { "x-types": ["alert_route"], "type": "string", "description": "alert_route: target loop for unknown categories." },
         "item": { "x-types": ["escalation"], "type": "string", "description": "escalation: the item to escalate (issue/PR reference, template allowed)." },
         "label": { "x-types": ["escalation"], "type": "string", "description": "escalation: label to apply (default: needs human, ADR 0059)." },
-        "grant_rounds": { "x-types": ["escalation"], "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted on approval (integer >= 0)." }
+        "grant_rounds": { "x-types": ["escalation"], "$ref": "#/$defs/numeric", "description": "escalation: fix rounds granted when a human answers (integer >= 0)." }
       },
       "allOf": [
         {
@@ -640,7 +678,7 @@
           "enum": ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"],
           "description": "Trigger kind."
         },
-        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time)." },
+        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time). A due minute a slow scheduler tick jumped over fires late, once (see docs/triggers.md)." },
         "on_start": { "x-types": ["cron"], "type": "boolean", "description": "cron: fire once when the scheduler starts (default false)." },
         "glob": { "x-types": ["on_file"], "type": "string", "description": "on_file: glob pattern relative to the project root (default *)." },
         "debounce": { "x-types": ["on_file"], "$ref": "#/$defs/numeric", "description": "on_file: seconds the newest mtime must be stable before firing (>= 0, default 60)." },

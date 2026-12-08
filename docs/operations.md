@@ -66,8 +66,21 @@ the values a step needs to the execution explicitly; execution pods still get no
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
 / initial testing: `FABRIKANT_WORKERS=1` → all runs serially on a single agent worker (no parallel LLM
-sessions). Daemon threads: Ctrl+C (or SIGTERM/SIGHUP) ends the process immediately without waiting for running
-runs; running shell steps and one-shot agents are terminated together with their process group.
+sessions). Daemon threads: Ctrl+C (or SIGTERM/SIGHUP) ends the process without waiting for running pool runs;
+running shell steps and one-shot agents are terminated together with their process group.
+
+**System lane.** Trigger runs of loops with `lane: system` (light, worktree-less housekeeping such as a token
+refresh or merge checks) do not use the worker pool, so they never queue behind long agent runs, even with
+`FABRIKANT_WORKERS=1`. They run in a second, small bounded pool with its own queue (`FABRIKANT_SYSTEM_WORKERS`,
+default 2): beyond the cap, system-lane runs wait in the lane's queue. The cap is the enforcement. The spec's step
+allowlist for `lane: system` only describes which loops belong there (specs are trusted operator config), it does
+not prove a loop is light. Shell steps in a system-lane loop default to a 120 s timeout instead of 600 s. The
+schedule view and MCP `queue_status` report the lane's cap and its running and queued runs (`system_workers`,
+`system_busy`, `system_queue`). At server end, fabrikant refuses new system-lane work, drops the queued (not yet
+started) system-lane runs, whose triggers fire again after the restart, and waits up to 20 s for the running ones;
+then it terminates all step process groups. A second SIGTERM/SIGHUP/Ctrl+C cuts the wait short, and the step
+processes are terminated anyway. The 20 s stay clearly below the Helm `terminationGracePeriodSeconds` (30 s); keep
+that margin if you lower the grace period.
 
 ## Parallel runs and worktrees (ADR 0028)
 
@@ -90,9 +103,26 @@ same time for the same issue/PR.
 - A run paused for approval holds its issue/PR for the whole group until it is decided; of two paused group-mates on
   the same issue/PR, the older one resumes first. Waiting runs recheck the run store every five seconds, so decisions
   made by another process release them too.
-- Slots, dedup and `exclusive_group` only hold within one fabrikant process: a standalone `fabrikant run`/`approve`
-  next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
+- Slots, dedup, loop limits and `exclusive_group` only hold within one fabrikant process: a standalone
+  `fabrikant run`/`approve` next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
   start a group-mate for the same issue/PR. Don't start loops of a project by CLI while its server is running.
+
+**Loop `max_parallel`** (loop option, integer ≥ 1, ADR 0028 amendment 2026-12-08): at most that many runs of
+the loop at once, across all issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide resource (a local
+docker compose stack with a fixed project name, container names and ports). The project's `max_parallel` still
+applies; both limits must have room.
+
+- Same rules as the project slots: a trigger run over the loop limit is dropped (with `reconcile` it fires again on
+  the next poll); manual, chat and API runs and approved resumes are queued and wait for a free loop slot on their
+  own thread, without holding a pool worker and without asking again for approval.
+- A run paused for approval holds no loop slot; its resume waits for one like any queued run.
+- It applies to every loop that sets it, also `worktree: false` and `lane: system` loops: the limit is about the
+  loop, not the worktree or the pool.
+- While a queued run waits only for its loop slot, trigger runs of the project's other loops are not held back;
+  trigger runs of the same loop yield to it.
+- `/api/schedule` lists every loop with its own limit under `queue.loops` (`limit`, `running`, `waiting`); the
+  schedule view shows them next to the project slots.
+- Like the project slots, the loop limit holds only within one fabrikant process (see above).
 
 ## One-off: label migration (`ready to develop` → `ready for development`)
 

@@ -12,7 +12,7 @@ from ..failures import classify_exception, failed
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context
+from .extra_context import render_extra_context, with_human_decision
 
 # finish_reason=length → one retry with max_tokens × factor. Reasoning models
 # (Qwen3, …) use the budget for thinking and otherwise return empty content.
@@ -196,7 +196,7 @@ def _step_llm(ctx: dict, step: dict, emit) -> dict:
     except _ProviderError as e:
         return failed(str(e), FailureKind.ENVIRONMENT, output="")
     model = (step.get("model") or prov["model"]).strip()
-    prompt = _build_prompt(step, ctx) + render_extra_context(ctx, step, emit)
+    prompt = with_human_decision(_build_prompt(step, ctx) + render_extra_context(ctx, step, emit), ctx)
     untrusted = step.get("untrusted") or []
     emit(
         f"  LLM {model} (prompt {len(prompt)} chars"

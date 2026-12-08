@@ -10,10 +10,13 @@ import threading
 import time
 import traceback
 from collections.abc import Iterator
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from .decisions import spec_change, staleness
+from .decisions.model import DecisionsUnsupported
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -31,8 +34,12 @@ from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
-from .steps import _notify
+from .steps import _notify, escalation
 from .steps.notify import alert_summary
+
+#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
+#: of the other pending decision requests (#378).
+HUMAN_INPUT_RECONCILE_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -43,6 +50,18 @@ PR_SEEN_MAX = 2 * RECONCILE_MAX_PAGES * GH_PER_PAGE  # Retention on_pr-Dedup-His
 # (e.g. if the run hangs in the queue behind busy workers).
 START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
+#: A tick slower than this logs a warning with its slowest trigger (#389).
+SLOW_TICK_S = 30
+#: Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
+#: come first (#389): one slow repository cannot hold back the next cron evaluation.
+POLL_BUDGET_S = 20
+#: Cron catch-up (#389): a cron minute missed between two ticks still fires if it lies within this many times the
+#: cron's shortest interval (`retry_chains.cron_min_interval`), else within ``CRON_CATCHUP_DEFAULT``.
+CRON_CATCHUP_FACTOR = 2
+CRON_CATCHUP_DEFAULT = timedelta(hours=1)
+_MINUTE = timedelta(minutes=1)
+#: Trigger types the poll phase of a tick handles (cron triggers run before them, #389).
+POLL_TRIGGER_TYPES = ("on_file", "on_issue", "on_pr", "on_slack")
 
 
 def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
@@ -293,6 +312,50 @@ def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
     return {n: seen[n] for n in sorted(keep | set(old))}
 
 
+def _catchup_window(expr: str) -> timedelta:
+    """How far back a tick looks for a missed minute of the cron `expr` (#389)."""
+    interval = retry_chains.cron_min_interval(expr)
+    return CRON_CATCHUP_FACTOR * interval if interval else CRON_CATCHUP_DEFAULT
+
+
+def due_cron_minute(expr: str, last: datetime | None, now: datetime) -> datetime | None:
+    """The cron minute a tick at local time `now` fires for, or None (#389).
+
+    `last` is the minute the trigger was last evaluated. The latest matching minute in ``(last, now]`` wins, bounded
+    to the catch-up window (:func:`_catchup_window`), so a tick that took longer than a minute still fires a minute it
+    jumped over, and several missed minutes fire once. Without `last` (first evaluation after server start or after a
+    pause) or when the clock went back (DST), only the current minute counts: no catch-up storm after a stop."""
+    cur = now.replace(second=0, microsecond=0)
+    lower = cur - _MINUTE if last is None or cur < last else max(last, cur - _catchup_window(expr))
+    minute = cur
+    while minute > lower:
+        if cron_matches(expr, minute):
+            return minute
+        minute -= _MINUTE
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PollJob:
+    """One polling trigger (file, issue, PR, Slack) of an active loop in one tick."""
+
+    project: str
+    spec: dict
+    loop: str
+    index: int  # position in the loop's triggers
+    trig: dict
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        """Stable identity across ticks (where a budget-cut poll phase resumes)."""
+        return (self.project, self.loop, self.index)
+
+    @property
+    def label(self) -> str:
+        """For the slow-tick log line."""
+        return f"{self.project}/{self.loop} {self.trig.get('type')}"
+
+
 def _is_start_cron(trig: dict) -> bool:
     """Cron triggers with `on_start: true` (fire once after server start, before the other triggers)."""
     return trig.get("type") == "cron" and bool(trig.get("on_start"))
@@ -358,7 +421,10 @@ class Scheduler(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True, name="fabrikant-scheduler")
-        self._last_cron: dict[tuple, str] = {}  # (proj, loop) -> minute that last fired
+        self._last_cron: dict[tuple, datetime] = {}  # (proj, loop) -> cron minute that last fired
+        self._cron_evaluated: dict[tuple, datetime] = {}  # (proj, loop, cron) -> local minute last evaluated
+        self._poll_resume: tuple | None = None  # _PollJob.key the next poll phase starts at (budget cut)
+        self._slowest: tuple[float, str] = (0.0, "")  # slowest trigger of the current tick (s, label)
         self._seen_files: dict[str, dict] = {}  # "proj:loop:glob" -> {mtime, stable_since, fired}
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
         self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
@@ -405,12 +471,29 @@ class Scheduler(threading.Thread):
                 except Exception as e:
                     print(_t("scheduler.loop_trigger_scan_failed", e=e))
 
+    @staticmethod
+    def _wake_decided(key: str) -> None:
+        """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
+        from .chat import wake_decided_runs
+
+        project, _, loop = key.partition("/")
+        try:
+            wake_decided_runs(project, loop or None)
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; "Resume" or a restart wakes them
+            print(_t("scheduler.wake_decided_failed", key=key, e=e))
+
     def tick(self):
+        """One scheduler pass: one-time runs, then the cron triggers of all projects, then the (slow) polls.
+
+        Crons go first so that a slow code-host poll cannot make them miss their minute (#389); the polls stop at
+        ``POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
+        started = time.monotonic()
+        self._slowest = (0.0, "")
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
-        pause.resume_expired()
-        now = config.utcnow()
+        for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
+            self._wake_decided(key)
         local = datetime.now()
         # The one-time store (schedule view) must not block cron/file/issue/PR.
         try:
@@ -418,11 +501,27 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError, TypeError, KeyError) as e:
             print(_t("scheduler.fabrikant_one_time_runs_not", e=e))
         projects = load_projects()
+        jobs: list[_PollJob] = []
         for name, spec in projects.items():
             if spec.get("_error"):
                 continue
-            with project_github(spec):  # Polls with the project's tokens
-                self._tick_project(name, spec, now, local)
+            loops = self._active_loops(name, spec)
+            with project_github(spec):  # Runs and polls with the project's tokens
+                gate_open = self._tick_crons(name, spec, loops, local)
+            if gate_open:
+                jobs += [
+                    _PollJob(name, spec, lname, i, trig)
+                    for lname, triggers in loops
+                    for i, trig in enumerate(triggers)
+                    if trig.get("type") in POLL_TRIGGER_TYPES
+                ]
+        self._tick_polls(jobs, local, started)
+        if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
+            with self._timed("decision reconcile"):
+                with staleness.host_lookups():  # one host lookup per item and branch for the whole poll
+                    self._reconcile_human_input(projects)
+                    self._reconcile_stale_requests()
+                self._mirror_spec_changes(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
         try:
@@ -430,26 +529,85 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError) as e:  # z. B. defekter Ketten-Store: Trigger laufen weiter
             print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
+        self._warn_slow_tick(time.monotonic() - started)
 
-    def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, minute: str, local: datetime) -> None:
-        """Cron trigger: at most one fire per minute.
+    @contextlib.contextmanager
+    def _timed(self, label: str) -> Iterator[None]:
+        """Measure a block of the tick; the slowest one goes into the slow-tick warning."""
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            took = time.monotonic() - t0
+            if took > self._slowest[0]:
+                self._slowest = (took, label)
 
-        `on_start: true` additionally fires once per server process as soon as the trigger is active
-        (first tick or first tick after resume) — for loops whose result may already be
+    def _warn_slow_tick(self, took: float) -> None:
+        """Warn when a tick took longer than ``SLOW_TICK_S`` (#389): crons are late, polls delayed."""
+        if took > SLOW_TICK_S:
+            slowest_s, slowest = self._slowest
+            print(_t("scheduler.slow_tick", took=round(took), slowest=slowest or "-", slowest_s=round(slowest_s)))
+
+    def _reconcile_human_input(self, projects: dict) -> None:
+        """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
+        item makes it stale. Never stops the tick."""
+        try:
+            escalation.reconcile_open_requests(projects)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.human_input_reconcile_failed", e=e))
+
+    @staticmethod
+    def _reconcile_stale_requests() -> None:
+        """Pending decision requests whose subject no longer applies become ``stale`` and their runs end (ADR 0078,
+        #378): a moved ``git_push`` branch, a merged PR or a new head of a ``step_run`` gate, a changed spec file.
+        A host error leaves a request pending. Never stops the tick."""
+        from .chat import wake_waiting_run
+
+        try:
+            staleness.reconcile_pending(wake=wake_waiting_run)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.stale_reconcile_failed", e=e))
+
+    def _mirror_spec_changes(self, projects: dict) -> None:
+        """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,
+        a closed one rejects it. Never stops the tick."""
+        try:
+            spec_change.mirror_pull_requests(projects)
+        except DecisionsUnsupported:
+            pass  # the JSON run store holds no requests
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.spec_change_mirror_failed", e=e))
+
+    def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, local: datetime) -> None:
+        """Cron trigger: at most one fire per tick and cron minute, with catch-up (#389).
+
+        A matching minute that passed since the last evaluation (a slow tick jumped over it) still fires, once and
+        late (:func:`due_cron_minute`). `on_start: true` additionally fires once per server process as soon as the
+        trigger is active (first tick or first tick after resume) — for loops whose result may already be
         missing at start, e.g. an expired 1h token after a server pause (token-refresh)."""
         key = (name, lname)
-        if self._last_cron.get(key) == minute:
-            return
+        expr = str(trig.get("cron", ""))
+        cur = local.replace(second=0, microsecond=0)
+        due = due_cron_minute(expr, self._cron_evaluated.get((name, lname, expr)), local)
+        self._cron_evaluated[(name, lname, expr)] = cur
+        if due is not None and self._last_cron.get(key) == due:
+            due = None  # another cron trigger of the loop already fired for this minute
         on_start = bool(trig.get("on_start")) and key not in self._started_cron
-        if not (on_start or cron_matches(trig.get("cron", ""), local)):
+        if not (on_start or due):
             return
         self._started_cron.add(key)
-        self._last_cron[key] = minute
+        self._last_cron[key] = due or cur
         # Pending retry chain: skip the tick — the chain
         # plans the next attempt (ADR 0036, decision 2).
         if _cron_chain_pending(name, lname, spec):
             print(_t("scheduler.fabrikant_cron_tick_skipped_retry", name=name, lname=lname))
             return
+        fire = schedule.CronFire(at=local, due=due or cur)
+        if fire.late_s >= _MINUTE.total_seconds():
+            print(_t("scheduler.cron_fired_late", name=name, lname=lname, late=fire.late_s, due=f"{fire.due:%H:%M}"))
+        schedule.record_cron_fire(name, lname, fire)
         if not on_start:
             _safe_run(name, lname, "cron")
             return
@@ -499,38 +657,68 @@ class Scheduler(threading.Thread):
                 outcome = f"neuer Versuch {retry['at']}" if retry else "verworfen"
                 print(_t("scheduler.fabrikant_one_time_not_started", name=name, lname=lname, outcome=outcome, e=e))
 
-    def _tick_project(self, name: str, spec: dict, now: datetime, local: datetime) -> None:
-        """Check the triggers of all loops of a project (cron, file, issue, PR).
+    def _active_loops(self, name: str, spec: dict) -> list[tuple[str, list[dict]]]:
+        """The project's loops whose triggers run: paused/disabled loops get no trigger and no poll (ADR 0019).
+
+        A blocked loop forgets where its crons were last evaluated, so the first tick after a resume fires only a
+        cron due in that minute (plus `on_start`), never the minutes it was paused (#389)."""
+        loops = []
+        for lname, ldef in spec.get("loops", {}).items():
+            if pause.trigger_blocked(name, lname):
+                for key in [k for k in self._cron_evaluated if k[:2] == (name, lname)]:
+                    del self._cron_evaluated[key]
+                continue
+            loops.append((lname, ldef.get("triggers") or []))
+        return loops
+
+    def _tick_crons(self, name: str, spec: dict, loops: list[tuple[str, list[dict]]], local: datetime) -> bool:
+        """Check the cron triggers of a project's active loops; True if its other triggers may run (start gate).
 
         Cron triggers with `on_start` first. As long as their start fire is running (e.g. token-refresh after
         a server pause), all other triggers of the project wait — otherwise they would still read
-        the expired token (401) in the same tick. A deferred cron fires in the next tick of the same
-        minute (`_last_cron` stays untouched until then)."""
-        minute = now.strftime("%Y%m%d%H%M")
-        loops = [
-            (lname, ldef.get("triggers") or [])
-            for lname, ldef in spec.get("loops", {}).items()
-            if not pause.trigger_blocked(name, lname)  # paused/disabled: no trigger, no poll (ADR 0019)
-        ]
+        the expired token (401) in the same tick. A deferred cron fires in a later tick (catch-up, #389)."""
         for lname, triggers in loops:
             for trig in triggers:
                 if _is_start_cron(trig):
-                    self._check_cron(name, lname, spec, trig, minute, local)
+                    with self._timed(f"{name}/{lname} cron"):
+                        self._check_cron(name, lname, spec, trig, local)
         if not self._start_gate_open(name):
-            return
+            return False
         for lname, triggers in loops:
             for trig in triggers:
-                ttype = trig.get("type")
-                if ttype == "cron" and not _is_start_cron(trig):  # Start crons: already checked above
-                    self._check_cron(name, lname, spec, trig, minute, local)
-                elif ttype == "on_file":
-                    self._check_file(name, lname, spec, trig, local)
-                elif ttype == "on_issue":
-                    self._check_issue(name, lname, spec, trig)
-                elif ttype == "on_pr":
-                    self._check_pr(name, lname, spec, trig)
-                elif ttype == "on_slack":
-                    self._check_slack(name, lname, trig)
+                if trig.get("type") == "cron" and not _is_start_cron(trig):  # Start crons: already checked above
+                    with self._timed(f"{name}/{lname} cron"):
+                        self._check_cron(name, lname, spec, trig, local)
+        return True
+
+    def _tick_polls(self, jobs: list[_PollJob], local: datetime, started: float) -> None:
+        """Run the polling triggers after the crons, within ``POLL_BUDGET_S`` of the tick start (#389).
+
+        Polls the budget cuts off run first in the next tick (rotation), so a slow repository delays the others by
+        at most one tick and never starves them; their own poll intervals still apply."""
+        first = next((i for i, job in enumerate(jobs) if job.key == self._poll_resume), 0)
+        self._poll_resume = None
+        ordered = jobs[first:] + jobs[:first]
+        for i, job in enumerate(ordered):
+            if time.monotonic() - started >= POLL_BUDGET_S:
+                self._poll_resume = job.key
+                print(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
+                return
+            with project_github(job.spec), self._timed(job.label):  # Polls with the project's tokens
+                self._poll(job, local)
+
+    def _poll(self, job: _PollJob, local: datetime) -> None:
+        """Dispatch one polling trigger to its check."""
+        name, lname, spec, trig = job.project, job.loop, job.spec, job.trig
+        ttype = trig.get("type")
+        if ttype == "on_file":
+            self._check_file(name, lname, spec, trig, local)
+        elif ttype == "on_issue":
+            self._check_issue(name, lname, spec, trig)
+        elif ttype == "on_pr":
+            self._check_pr(name, lname, spec, trig)
+        elif ttype == "on_slack":
+            self._check_slack(name, lname, trig)
 
     def _check_file(self, name: str, lname: str, spec: dict, trig: dict, local: datetime):
         pattern = str(trig.get("glob", "*"))

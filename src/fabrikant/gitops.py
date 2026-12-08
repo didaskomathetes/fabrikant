@@ -772,15 +772,24 @@ def _gh_request(req: urllib.request.Request) -> bytes:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _gh_api(method: str, url: str, token: str, payload: dict | None = None, accept: str | None = None) -> dict:
+def _gh_api(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict | None = None,
+    accept: str | None = None,
+    *,
+    scheme: str = "token",
+) -> dict:
     """GitHub REST call. `accept` overrides the JSON Accept header
-    (e.g. "application/vnd.github.diff" for PR diffs)."""
+    (e.g. "application/vnd.github.diff" for PR diffs); `scheme` is the Authorization scheme
+    (`Bearer` for a GitHub App JWT)."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode() if payload is not None else None,
         method=method,
         headers={
-            "Authorization": f"token {token}",
+            "Authorization": f"{scheme} {token}",
             "Accept": accept or "application/vnd.github+json",
             "User-Agent": "fabrikant",
             "Content-Type": "application/json",

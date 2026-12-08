@@ -40,6 +40,7 @@ def _no_agent_env(monkeypatch):
         _llm(driver="nope"),
         _llm(endpoint=""),
         _llm(driver="claude", model=""),
+        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model fehlt
     ],
 )
 def test_validate_rejects(conn):
@@ -50,6 +51,31 @@ def test_validate_rejects(conn):
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
     _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
+    # built-in opencode-Provider: kein Endpoint nötig, nur model
+    _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
+
+
+def test_validate_messages_name_the_opencode_driver_once():
+    """The built-in opencode driver is also a CLI driver now: its own message stays, the driver list has it once."""
+    from fabrikant.i18n import t
+
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="opencode", endpoint="", model="").validate()
+    assert str(exc.value) == t("connections.opencode_builtin_needs_model")
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="nope").validate()
+    assert str(exc.value).count("opencode") == 1
+
+
+def test_builtin_opencode_connection_is_an_opencode_cli_provider():
+    conn = _llm(name="free", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="")
+    assert conn.as_llm_provider() == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "key": "",
+    }
 
 
 def test_from_payload_rejects_unknown_kind():

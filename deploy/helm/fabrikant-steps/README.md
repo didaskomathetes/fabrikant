@@ -13,7 +13,14 @@ It installs:
   private and link-local ranges,
 - a **Role** for the accounts that create execution pods (`executor.serviceAccounts`): pods and `pods/exec` in
   this namespace, nothing else,
-- a `helm test` pod that checks from inside the namespace that blocked traffic is blocked.
+- a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
+- with `chat.enabled`, the **chat profile** (ADR 0078 "Chat copilot"): a second proxy whose allowlist is only the
+  chat CLIs' API hosts and the server's chat MCP listener (`chat.mcpUrl`), NetworkPolicies that let chat pods
+  (component `chat-sandbox`) reach only that proxy and that proxy reach only DNS, the internet on 80/443 and the
+  listener's port on the server pods, and a second `helm test` pod that also proves the step proxy unreachable and
+  the listener reachable (it answers 401 without a token). Step pods cannot reach the chat proxy or the listener.
+  One proxy per profile, not one proxy with per-client allowlists: tinyproxy has one filter per instance, and two
+  policies are easier to check. Set `chatMcp.enabled` in the server chart to match.
 
 The execution pods themselves start with an **isolation gate** (an init container of the server's pod manifest):
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and

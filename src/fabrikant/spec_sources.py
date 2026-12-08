@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import config
@@ -106,35 +107,98 @@ def resolve_relative(raw: str | Path, spec_path: str | Path | None) -> Path:
     return config.FABRIKANT_HOME / p
 
 
-def resolve_script_paths(
+@dataclass(frozen=True)
+class ScriptRewrite:
+    """One ``scripts/...`` reference that was replaced by a trusted absolute path.
+
+    ``worktree``/``worktree_differs`` describe a same-named file in the step's worktree: it was
+    *not* run (the trusted copy wins on the host), and its content differs from the trusted copy.
+    """
+
+    written: str
+    resolved: str
+    worktree: str | None = None
+    worktree_differs: bool = False
+
+
+@dataclass(frozen=True)
+class ScriptResolution:
+    """Result of resolving script references: the rewritten command and what changed."""
+
+    command: str
+    rewrites: tuple[ScriptRewrite, ...] = ()
+
+
+def _content_differs(first: Path, second: Path) -> bool:
+    """True if both files are readable and their bytes differ (unreadable: cannot claim a difference)."""
+    try:
+        return first.read_bytes() != second.read_bytes()
+    except OSError:
+        return False
+
+
+def resolve_script_references(
     command: str,
     spec_path: str | Path | None,
+    *,
     workdir: str | Path | None = None,
+    prefer_worktree: bool = False,
     mounts: list[str] | None = None,
-) -> str:
-    """Resolve ``scripts/...`` references in a shell command relative to its spec.
+) -> ScriptResolution:
+    """Resolve ``scripts/...`` references and report every replacement.
 
     Existing paths are made absolute so the shell step can retain the project's
     worktree as its working directory. Missing paths remain unchanged so the
     shell reports the same command-not-found error as before.
 
-    ``workdir`` (worktree-first) is for sandboxed steps only: a script that exists under ``workdir``
-    then stays relative, so the container runs the worktree's own copy (an absolute path into the
-    spec's checkout does not exist there). On the host the caller passes no ``workdir``: the trusted
-    spec-directory helper must win, otherwise a PR could ship a same-named script that runs on the
-    host with the step's tokens.
+    ``prefer_worktree`` is for sandboxed steps without a token: a script that exists under
+    ``workdir`` then stays relative, so the container runs the worktree's own copy (an absolute
+    path into the spec's checkout does not exist there). On the host it stays ``False``: the
+    trusted spec-directory helper must win, otherwise a PR could ship a same-named script that
+    runs on the host with the step's tokens. With ``workdir`` set, each rewrite checks whether the
+    worktree ships a same-named file with different content (reported for a warning).
     """
+
+    rewrites: list[ScriptRewrite] = []
 
     def replace(match: re.Match[str]) -> str:
         raw = match.group(0)
         rel = raw.removeprefix("./")
         if ".." in Path(rel).parts:  # would leave scripts/ (e.g. `scripts/../fabrikant.env`)
             return raw
-        if workdir is not None and (Path(workdir) / rel).is_file():
+        worktree_copy = Path(workdir) / rel if workdir is not None else None
+        if prefer_worktree and worktree_copy is not None and worktree_copy.is_file():
             return raw
         path = resolve_relative(rel, spec_path)
-        if mounts is not None and path.is_file():
+        if not path.is_file():
+            return raw
+        if mounts is not None:
             mounts.append(str(path))
-        return str(path) if path.is_file() else raw
+        differs = worktree_copy is not None and worktree_copy.is_file() and _content_differs(path, worktree_copy)
+        rewrites.append(
+            ScriptRewrite(
+                written=raw,
+                resolved=str(path),
+                worktree=str(worktree_copy) if differs else None,
+                worktree_differs=differs,
+            )
+        )
+        return str(path)
 
-    return _SCRIPT_PATH_RE.sub(replace, command)
+    resolved = _SCRIPT_PATH_RE.sub(replace, command)
+    return ScriptResolution(command=resolved, rewrites=tuple(rewrites))
+
+
+def resolve_script_paths(
+    command: str,
+    spec_path: str | Path | None,
+    workdir: str | Path | None = None,
+    mounts: list[str] | None = None,
+) -> str:
+    """Rewrite ``scripts/...`` references (see :func:`resolve_script_references`).
+
+    Compatibility wrapper: a ``workdir`` means the worktree-first mode of sandboxed steps.
+    """
+    return resolve_script_references(
+        command, spec_path, workdir=workdir, prefer_worktree=workdir is not None, mounts=mounts
+    ).command

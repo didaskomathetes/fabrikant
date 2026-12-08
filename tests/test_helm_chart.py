@@ -239,3 +239,37 @@ def test_wait_script_returns_once_the_database_answers_and_gives_up_after_its_bo
         unused.bind(("127.0.0.1", 0))  # bound, never listening: connections are refused
         result = wait(unused.getsockname()[1], "0")
     assert result.returncode == 1 and "not reachable after 0s" in result.stderr
+
+
+# ── the chat MCP listener (ADR 0078 "Chat copilot") ──
+def test_chat_mcp_listener_is_off_by_default(needs_helm):
+    names = {(o["kind"], o["metadata"]["name"]) for o in _render_all("--set", K8S)}
+    assert not {n for n in names if "chat" in n[1]}
+    _, container, env = _server(_render("--set", K8S))
+    assert "FABRIKANT_CHAT_MCP_LISTEN" not in env and [p["name"] for p in container["ports"]] == ["http"]
+
+
+def test_chat_mcp_listener_has_its_own_port_service_and_policy(needs_helm):
+    by = {(o["kind"], o["metadata"]["name"]): o for o in _render_all("--set", K8S + ",chatMcp.enabled=true")}
+    _, container, env = _server({"Deployment": by[("Deployment", "fabrikant")]})
+    assert env["FABRIKANT_CHAT_MCP_LISTEN"] == "0.0.0.0:8766"
+    assert env["FABRIKANT_CHAT_MCP_URL"] == "http://fabrikant-chat-mcp.default.svc:8766"
+    assert env["FABRIKANT_K8S_CHAT_PROXY_URL"] == "http://steps-fabrikant-steps-chat-egress-proxy.steps.svc:8888"
+    assert {"name": "chat-mcp", "containerPort": 8766} in container["ports"]
+    service = by[("Service", "fabrikant-chat-mcp")]["spec"]
+    assert service["ports"] == [{"name": "chat-mcp", "port": 8766, "targetPort": "chat-mcp"}]
+    policy = by[("NetworkPolicy", "fabrikant-chat-mcp")]["spec"]
+    http, chat = policy["ingress"]
+    assert http == {"ports": [{"protocol": "TCP", "port": 8321}]}  # the HTTP API stays reachable as before
+    peer = chat["from"][0]
+    assert peer["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "steps"}
+    assert peer["podSelector"]["matchLabels"] == {
+        "fabrikant.dev/installation": "default",
+        "fabrikant.dev/component": "chat-egress-proxy",
+    }
+    assert chat["ports"] == [{"protocol": "TCP", "port": 8766}]
+
+
+def test_chat_mcp_listener_needs_authentication(needs_helm):
+    result = _helm("template", "fabrikant", str(CHART), "--set", K8S + ",chatMcp.enabled=true,auth.mode=none")
+    assert result.returncode != 0

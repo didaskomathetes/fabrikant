@@ -57,7 +57,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -81,6 +81,11 @@ NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
 TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
+CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
+CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
+#: Egress profiles of an execution (:meth:`SandboxConfig.for_egress`): agents and shell steps, or the chat copilot.
+EGRESS_AGENT = "agent"
+EGRESS_CHAT = "chat"
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 
@@ -270,6 +275,8 @@ class SandboxConfig:
     proxy_url: str = ""
     # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
     helper_scripts: tuple[str, ...] = ()
+    # Egress profile (`EGRESS_AGENT`/`EGRESS_CHAT`, `for_egress`): runtimes without a network name (Kubernetes) read it.
+    egress: str = "agent"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -290,6 +297,22 @@ class SandboxConfig:
             tmp_size=env.get(TMP_SIZE_VAR, "") or DEFAULT_TMP_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
             helper_scripts=_helper_script_dirs(),
+        )
+
+    def for_egress(self, profile: str) -> SandboxConfig:
+        """This configuration for an execution of egress ``profile`` (:data:`EGRESS_AGENT` or :data:`EGRESS_CHAT`).
+
+        A chat container (ADR 0078, "Chat copilot") runs on the chat network behind the chat proxy, whose allowlist
+        holds only the chat CLIs' API hosts and the MCP endpoint; everything else stays as configured."""
+        if profile in ("", EGRESS_AGENT):
+            return self
+        if profile != EGRESS_CHAT:
+            raise SandboxError(t("sandbox.unknown_egress_profile", profile=profile))
+        return replace(
+            self,
+            egress=EGRESS_CHAT,
+            network=os.environ.get(CHAT_NETWORK_VAR, "") or egress.CHAT_SANDBOX_NET,
+            proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
         )
 
     @property

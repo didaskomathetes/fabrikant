@@ -34,7 +34,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 |---|---|---|
 | `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
 | `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
-| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id |
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
@@ -56,12 +56,13 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store; may contain a password |
 | `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
-| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs |
+| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
+| `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
 | `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
 | `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
-| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Truthy: the MCP server offers approve and reject |
-| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: the MCP server offers spec change proposals |
+| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
+| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
 
 ### Agent backends
 
@@ -90,6 +91,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+| `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
+| `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
 
 ### Agent sandbox and egress proxy
 
@@ -101,6 +104,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
 | `FABRIKANT_K8S_PROXY_URL` | — | Kubernetes runtime: egress proxy `http://host:port` (required with isolation) |
 | `FABRIKANT_K8S_NETWORK_ISOLATION` | `required` | Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies) |
+| `FABRIKANT_K8S_CHAT_PROXY_URL` | — | Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods) |
 | `FABRIKANT_K8S_GATE_IMAGE` | — | Kubernetes runtime: image with `python3` for the isolation gate |
 | `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
 | `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
@@ -122,6 +126,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
 | `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
 | `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
+| `FABRIKANT_CHAT_SANDBOX_NETWORK` | `fabrikant-chat-sandbox` | Docker network of the chat copilot's CLI containers |
+| `FABRIKANT_CHAT_SANDBOX_SUBNET` | `172.29.0.0/16` | Subnet of the chat sandbox network |
+| `FABRIKANT_CHAT_EGRESS_SUBNET` | `172.30.0.0/16` | Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker) |
+| `FABRIKANT_CHAT_EGRESS_PORT` | `8898` | Host port of the chat egress proxy |
+| `FABRIKANT_CHAT_EGRESS_PROXY_URL` | the fabrikant chat egress proxy | Proxy URL as the chat containers see it |
+| `FABRIKANT_CHAT_EGRESS_ALLOWLIST` | — | Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host |
 
 ### Code hosting
 
@@ -138,11 +148,15 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Meaning |
 |---|---|
+| `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
+| `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
+| `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
 
 <!-- [[[end]]] -->
@@ -262,7 +276,10 @@ Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md
 4. The bundled examples in `projects/`
 
 **Paths:** `prompt_file` and `scripts/...` in shell commands are resolved relative to the spec file, then relative
-to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique).
+to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
+step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
+file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
+resolver leaves that spelling alone).
 
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
@@ -298,6 +315,18 @@ the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the
 `REVIEWER_APP_KEY_FILE`, `REVIEWER_INSTALLATION_ID` → `GITHUB_REVIEWER_TOKEN`). One cron line each, every 30
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
 runs.
+
+**Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
+permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a
+`decide` rule in `protected_paths` ([steps](steps.md#protected-paths-and-git_push-requests)) names a
+`push_identity: <name>`, a second GitHub App configured like the others: `<NAME>_APP_ID` (client ID or app ID),
+`<NAME>_APP_KEY_FILE` (PEM key) and `<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment
+(`builder` and `reviewer` are refused as names). Create the app with the repository permissions **Contents: read and
+write**, **Workflows: read and write** and **Metadata: read**, no events, and install it on **only the target
+repository**. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to that
+repository and those permissions, and keeps it in the server process only (never in a file, an environment
+variable, a step or an agent). The code-host capability is `SignedPush` (ADR 0076 ports); hosts without it (GitLab
+today) cannot use `decide`.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

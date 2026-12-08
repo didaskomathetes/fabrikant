@@ -81,7 +81,7 @@ def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     # Before `worktree_root` resolves the path: a link in `request.workdir` must not lead the exchange
     # out of its worktree (the resolved root would be the other repository's).
     sandbox.reject_escaping_symlinks(request.workdir)
-    cfg = sandbox.SandboxConfig.from_env()
+    cfg = sandbox.SandboxConfig.from_env().for_egress(request.egress)
     cmd = list(request.cmd)
     if request.shell_step:
         top = sandbox.worktree_root(request.workdir)

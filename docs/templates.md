@@ -30,7 +30,7 @@ then `fabrikant validate`.
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
 | `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
-| `escalation` | `needs human` items → waiting gate run (ADR 0059) | n/a |
+| `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
 `{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image

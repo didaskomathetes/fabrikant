@@ -35,6 +35,8 @@ class PodRequest:
     work_size: str = ""
     tmp_size: str = ""  # /tmp volume; empty: the sandbox default
     user: str = ""  # "uid:gid"; empty: the unprivileged default
+    profile: str = ""  # egress profile: "" (steps and agents) or "chat" (the chat copilot's CLI, ADR 0078)
+    mcp_url: str = ""  # chat: the MCP endpoint the pod must reach through the chat proxy (its gate checks it)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), separators=(",", ":"))

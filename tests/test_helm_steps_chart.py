@@ -111,3 +111,87 @@ def test_the_proxy_cannot_reach_special_purpose_ranges_by_default(needs_helm):
     }
     expected = {"10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"}
     assert expected | {"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"} <= excepted
+
+
+# ── the chat profile (ADR 0078 "Chat copilot") ──
+CHAT = ["--set", "chat.enabled=true", "--set", "chat.mcpUrl=http://fab-chat-mcp.srv.svc:8766"]
+
+
+def test_chat_profile_is_off_by_default(needs_helm):
+    names = {o["metadata"]["name"] for o in _render()}
+    assert not {n for n in names if "chat" in n}
+
+
+def test_chat_pods_reach_only_the_chat_proxy(needs_helm):
+    policies = _by_name(_render(*CHAT), "NetworkPolicy")
+    chat_label = manifests.labels(K8sSettings(namespace="steps", installation="inst"), profile="chat")
+    to_proxy = policies["steps-fabrikant-steps-chat-to-proxy"]["spec"]
+    components = to_proxy["podSelector"]["matchExpressions"][0]["values"]
+    assert chat_label[manifests.LABEL_COMPONENT] in components
+    assert to_proxy["egress"] == [
+        {
+            "to": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            manifests.LABEL_INSTALLATION: "inst",
+                            manifests.LABEL_COMPONENT: "chat-egress-proxy",
+                        }
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": egress.PROXY_PORT_IN_CONTAINER}],
+        }
+    ]
+    # The steps' policies never select chat pods, so chat pods cannot reach the step proxy (default deny) ...
+    step_components = policies["steps-fabrikant-steps-to-proxy"]["spec"]["podSelector"]["matchExpressions"][0]["values"]
+    assert manifests.CHAT_COMPONENT not in step_components
+    step_proxy_in = policies["steps-fabrikant-steps-proxy"]["spec"]["ingress"][0]["from"][0]["podSelector"]
+    assert manifests.CHAT_COMPONENT not in step_proxy_in["matchExpressions"][0]["values"]
+    # ... and the step proxy cannot reach the MCP listener (only public ranges on 80/443).
+    assert all(
+        "ipBlock" in peer or "namespaceSelector" in peer
+        for rule in policies["steps-fabrikant-steps-proxy"]["spec"]["egress"]
+        for peer in rule["to"]
+    )
+
+
+def test_chat_proxy_reaches_the_mcp_listener_and_nothing_private(needs_helm):
+    spec = _by_name(_render(*CHAT), "NetworkPolicy")["steps-fabrikant-steps-chat-proxy"]["spec"]
+    ingress_components = spec["ingress"][0]["from"][0]["podSelector"]["matchExpressions"][0]["values"]
+    assert set(ingress_components) == {"chat-sandbox", "chat-netcheck"}
+    dns, internet, mcp = spec["egress"]
+    assert "169.254.0.0/16" in internet["to"][0]["ipBlock"]["except"]
+    assert mcp["ports"] == [{"protocol": "TCP", "port": 8766}]
+    assert mcp["to"][0]["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": "fabrikant"}
+
+
+def test_chat_proxy_renders_the_chat_allowlist(needs_helm):
+    deployment = _by_name(_render(*CHAT, "--set", "chat.allowlist[0]=api.business.githubcopilot.com"), "Deployment")[
+        "steps-fabrikant-steps-chat-egress-proxy"
+    ]
+    init = deployment["spec"]["template"]["spec"]["initContainers"][0]
+    assert init["command"][-3:] == ["--profile", "chat", "/etc/tinyproxy"]
+    env = {e["name"]: e.get("value") for e in init["env"]}
+    assert env["FABRIKANT_CHAT_MCP_URL"] == "http://fab-chat-mcp.srv.svc:8766"
+    assert env["FABRIKANT_CHAT_EGRESS_ALLOWLIST"] == "api.business.githubcopilot.com"
+    assert "FABRIKANT_EGRESS_ALLOWLIST" not in env
+
+
+def test_chat_helm_test_checks_the_chat_profile(needs_helm):
+    pod = _by_name(_render(*CHAT), "Pod")["steps-fabrikant-steps-chat-netcheck"]
+    assert pod["metadata"]["labels"][manifests.LABEL_COMPONENT] == "chat-netcheck"
+    env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+    assert "CHAT_EGRESS_PROXY_SERVICE_HOST" in env["FABRIKANT_NETCHECK_PROXY"]
+    assert "STEPS_EGRESS_PROXY_SERVICE_HOST" in env["FABRIKANT_NETCHECK_UNREACHABLE"]
+    assert env["FABRIKANT_NETCHECK_MCP"] == "http://fab-chat-mcp.srv.svc:8766"
+
+
+def test_chat_profile_needs_the_mcp_url(needs_helm):
+    result = subprocess.run(
+        ["helm", "template", "steps", str(CHART), "--set", "chat.enabled=true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "chat.mcpUrl" in result.stderr

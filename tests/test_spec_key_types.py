@@ -136,7 +136,7 @@ def test_every_annotated_step_key_is_read_for_that_type():
     unread = [
         (step_type, key)
         for key, prop in STEP["properties"].items()
-        if prop[docgen.TYPES_KEY] != docgen.ALL_TYPES
+        if prop[docgen.TYPES_KEY] != docgen.ALL_TYPES and not prop.get("deprecated")  # deprecated: accepted, ignored
         for step_type in prop[docgen.TYPES_KEY]
         if key not in read[step_type] and (step_type, key) not in BORROWED_KEYS
     ]

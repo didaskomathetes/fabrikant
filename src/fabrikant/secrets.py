@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -39,6 +40,12 @@ def register_secret(value: str) -> None:
     with _env_lock:
         if len(value) >= MIN_SECRET_LEN and value not in _runtime_secrets:
             _runtime_secrets.append(value)
+
+
+def unregister_secret(value: str) -> None:
+    """Stop masking a value registered with :func:`register_secret` (a short-lived credential that was revoked)."""
+    with _env_lock, contextlib.suppress(ValueError):
+        _runtime_secrets.remove(value)
 
 
 def register_source(source: Callable[[], list[str]]) -> None:
@@ -199,6 +206,30 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1" + REDACTED,
     ),
 )
+
+
+# Literal credentials in text that is to be published (ADR proposal 0078: a reviewed subject is refused, not
+# masked). Narrower than _REDACT_PATTERNS: a reference such as `${{ secrets.TOKEN }}` or `$TOKEN` is no secret.
+_SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "API token",
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
+        ),
+    ),
+    ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("URL credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@$]+:[^\s/@${}]{4,}@", re.I)),
+)
+
+
+def secret_shapes(text: str) -> list[str]:
+    """What looks like a credential in ``text``: a known secret value of this process or a literal of a known
+    shape (private key, AWS key, API token, bearer token, password in a URL). Empty = nothing found."""
+    found = ["known secret value"] if _redact(text) != text else []
+    found += [name for name, pattern in _SECRET_SHAPES if pattern.search(text)]
+    return found
 
 
 def redact_text(text: str) -> str:

@@ -7,7 +7,7 @@ import json
 import os
 import time
 
-from .. import config, sandbox
+from .. import config, pushpolicy, sandbox
 from ..backends import AgentBackend, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -28,7 +28,7 @@ from ..runmodel import FailureKind
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context
+from .extra_context import render_extra_context, with_human_decision
 from .shell import _step_shell
 
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
@@ -71,7 +71,7 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
     if unresolved := unresolved_issue_vars(prompt, ctx):
         emit(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)))
-    prompt = _substitute(prompt, ctx) + render_extra_context(ctx, step, emit)
+    prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
     backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
@@ -279,7 +279,8 @@ def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
             be.extra_env = cleared_tokens()
         elif isinstance(be, OneShotCliBackend):
             # Override inherited global tokens (empty = `gh` ignores them), otherwise `gh` runs as the wrong identity.
-            be.extra_env = {**token_overrides(), **subprocess_env()}
+            # The push policy travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078).
+            be.extra_env = {**token_overrides(), **subprocess_env(), **pushpolicy.subprocess_env()}
         return None
     if not isinstance(be, OneShotCliBackend):
         return _t("steps.agent.github_identity_only_for_cli", v1=be.name)

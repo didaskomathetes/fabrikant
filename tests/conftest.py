@@ -15,7 +15,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sandbox, sessionlog
+from fabrikant import agentenv, config, connections, procs, sandbox, schedule, sessionlog
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -41,7 +41,7 @@ SERVER_POLL_INTERVAL_S = 0.01
 # Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
 # The stand-in agent CLIs in STUB_DIR (also in the stub image).
-STUB_CLIS = ("claude", "copilot")
+STUB_CLIS = ("claude", "copilot", "opencode")
 
 
 def path_without(programs: tuple[str, ...]) -> str:
@@ -166,6 +166,12 @@ def _isolated_proc_registry(monkeypatch):
     """Frische procs-Registry pro Test: Backend-Tests registrieren Fake-Popens (erfundene PIDs),
     die ein späteres `kill_all()` sonst an echte Prozessgruppen schicken würde."""
     monkeypatch.setattr(procs, "_live", set())
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cron_fires(monkeypatch):
+    """Fresh in-memory cron fire registry per test (the schedule outlook's `last_fire`, #389)."""
+    monkeypatch.setattr(schedule, "_cron_fires", {})
 
 
 @pytest.fixture(autouse=True)

@@ -32,8 +32,10 @@ from .base import (
     Issue,
     Provider,
     PullRequest,
+    PushCredential,
     RepoRef,
     Review,
+    SignedPush,
 )
 from .registry import register_provider
 
@@ -157,8 +159,21 @@ def _review_from(raw: dict) -> Review:
     )
 
 
-class GitHubProvider(Provider):
-    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers."""
+# What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+
+
+def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
+    """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
+    return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
+
+
+class GitHubProvider(Provider, SignedPush):
+    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
+
+    :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
+    minted per push, narrowed to the repository and :data:`PUSH_PERMISSIONS`; the commit is rebuilt through the
+    Git Data API, so GitHub signs it."""
 
     sends_dependency_summary = True
 
@@ -303,6 +318,15 @@ class GitHubProvider(Provider):
     def authenticated_login(self) -> str:
         return str(self._api("GET", "/user").get("login", ""))
 
+    def default_branch(self, ref: str) -> str:
+        return str((self._api("GET", f"/repos/{ref}") or {}).get("default_branch") or "")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
+        # `administration: read`, which the builder app does not have).
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
+
     def compare(self, ref, base, head):
         res = self._api(
             "GET",
@@ -333,15 +357,18 @@ class GitHubProvider(Provider):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         """Commit ``files`` to ``branch`` via the Git Data API (blobs → tree → commit → ref).
 
         Returns the new commit SHA. GitHub signs commits created by an app this way
-        (``commit_via: api``, ADR 0010). If ``branch`` does not exist and
-        ``start_branch`` is given, the new branch is based on ``start_branch``.
+        (``commit_via: api``, ADR 0010). If ``branch`` does not exist, the new branch is
+        based on the commit ``start_sha``, else on ``start_branch``.
         """
         head = self._branch_head(ref, branch)
-        if head is None and start_branch:
+        exists = head is not None
+        if not exists and start_sha:
+            head = start_sha
+        elif not exists and start_branch:
             head = self._branch_head(ref, start_branch)
         base_tree = self._commit_tree(ref, head) if head else ""
         entries: list[dict[str, Any]] = []
@@ -363,8 +390,15 @@ class GitHubProvider(Provider):
         if author:
             payload["author"] = author
         commit = self._api("POST", "/git/commits", payload)
-        self._set_ref(ref, branch, commit["sha"], exists=head is not None)
+        self._set_ref(ref, branch, commit["sha"], exists=exists)  # a new branch: created, not moved
         return str(commit["sha"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._api("DELETE", f"/repos/{ref}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 422):  # already gone
+                raise
 
     def _branch_head(self, ref: str, branch: str) -> str | None:
         try:
@@ -384,6 +418,28 @@ class GitHubProvider(Provider):
             self._api("PATCH", path, {"sha": sha, "force": False})
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp  # stdlib-only module, imported where used
+        from ..secrets import register_secret
+
+        try:
+            app = ghapp.AppIdentity.from_env(identity)
+        except LookupError as e:
+            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+        ref = self.parse_repo(repo)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        register_secret(token)  # masked in every log line from here on
+        return PushCredential(identity=identity, repo=ref.slug, token=token)
+
+    def push_commit(self, root, repo, branch, commit, *, base, create, credential):
+        from ..apicommit import ApiPusher  # apicommit imports the hosting package
+
+        if credential.repo != self.parse_repo(repo).slug:
+            raise HostingConfigError(f"credential for {credential.repo} used for {repo}")
+        pusher = ApiPusher(root, credential.repo, credential.token)
+        return pusher.push_commit(branch, commit, base=base, create=create).sha
 
 
 def _github_factory(repo: str | None, spec: dict, role: str) -> Provider:

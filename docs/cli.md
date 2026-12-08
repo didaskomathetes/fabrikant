@@ -27,9 +27,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `runs export <run_id> [--project <PROJECT>]` | Export a single run + session log as JSON |
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
-| `proposals list\|show\|apply\|reject [<id>] [--yes]` | Review spec change proposals made by agents |
-| `approve <run_id> [--project <PROJECT>]` | Approve a needs_approval run (resumes it) |
-| `reject <run_id> [--project <PROJECT>]` | Reject a needs_approval run (ends it) |
+| `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
+| `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
+| `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
+| `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
 | `import-runs` | Import run JSON files into the session log of the JSON run store (ADR 0002) |
 | `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
@@ -70,10 +71,15 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `eval` | `--yes` | Skip the confirmation prompt (required without a TTY) |
 | `serve` | `--port <PORT>` | Port (default 8321 / FABRIKANT_PORT) |
 | `serve` | `--host <HOST>` | Bind address (default 127.0.0.1 / FABRIKANT_HOST; otherwise FABRIKANT_AUTH=local) |
-| `mcp` | `--read-only` | Hide and block start_run, approvals and spec-write tools |
-| `mcp` | `--allow-approvals` | Offer approve_run/reject_run (opt-in: otherwise an agent could bypass human approval) |
-| `mcp` | `--allow-spec-write` | Offer propose_spec_change and list_spec_proposals (opt-in; a human applies via `fabrikant proposals apply`) |
-| `proposals` | `--yes` | Apply without showing the patch first |
+| `mcp` | `--read-only` | Hide and block start_run and the spec-write tools |
+| `mcp` | `--allow-approvals` | No effect any more (agents never decide run gates, ADR 0078); accepted for old launch configurations |
+| `mcp` | `--allow-spec-write` | Let the client ask for spec changes: create_decision_request with kind spec_change (opt-in; a human decides in the approvals inbox) |
+| `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
+| `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text); an escalation's answer is quoted as a comment on its PR or issue (public on a public repository), the --note stays internal |
+| `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
+| `memory` | `--status <STATUS>` | list: active (default), expired or all |
+| `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
+| `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
 | `pause` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
@@ -99,7 +105,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `pause`, `disable`, `resume`: [pause/disable](triggers.md#pause--disable-adr-0019). `user`: local users ([auth](auth.md)).
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
-- `proposals apply` shows the patch and needs `--yes` ([MCP](mcp.md)). `chat`: [chat](chat.md).
+- `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
+- `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
   ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers

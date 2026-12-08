@@ -108,6 +108,51 @@ def test_config_carries_secret_only_in_content(conn):
     assert "sk-123" not in repr(cfg)
 
 
+def test_config_from_builtin_opencode_connection(conn):
+    """Built-in opencode provider (free models): no custom provider block, no endpoint,
+    no egress host check — opencode routes `opencode/<model>` internally."""
+    conn["conn"] = _conn(driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    cfg = OpenCodeConfig.from_connection("lan/deepseek-v4.1-flash-free")
+    assert cfg.builtin and cfg.provider == "opencode"
+    assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
+    data = json.loads(cfg.content())
+    assert "provider" not in data  # kein custom Provider-Block
+    assert data["model"] == "opencode/deepseek-v4.1-flash-free"
+    assert data["share"] == "disabled" and data["autoupdate"] is False
+    # Modell der Verbindung als Default
+    assert OpenCodeConfig.from_connection("lan").model == "deepseek-v4.1-flash-free"
+
+
+@pytest.mark.parametrize(
+    ("conn_model", "ref", "model_ref"),
+    [
+        ("deepseek-v4.1-flash-free", "lan", "opencode/deepseek-v4.1-flash-free"),
+        ("opencode/deepseek-v4.1-flash-free", "lan", "opencode/deepseek-v4.1-flash-free"),
+        ("anthropic/claude-sonnet-5-5", "lan", "anthropic/claude-sonnet-5-5"),
+        ("x", "lan/anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"),
+    ],
+)
+def test_builtin_connection_model_reads_as_in_the_chat(conn, conn_model, ref, model_ref):
+    """One model format per connection: the agent step reads a built-in connection's model like the chat
+    (`opencode_model_ref`), never as `opencode/<provider>/<model>`."""
+    from fabrikant import llm_cli
+
+    conn["conn"] = _conn(driver="opencode", endpoint="", model=conn_model)
+    cfg = OpenCodeConfig.from_connection(ref)
+    model = ref.partition("/")[2] or conn_model
+    assert cfg.model_ref == model_ref == llm_cli._OpenCodeChat(model, "s.md").model
+    assert json.loads(cfg.content())["model"] == model_ref
+
+
+def test_builtin_opencode_connection_ignores_egress_allowlist(conn, monkeypatch):
+    """Der eingebaute Provider hat kein Endpoint → kein Egress-Host-Check (opencode.ai ist
+    ohnehin auf der Allowlist; der Check würde hier leer laufen)."""
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    conn["conn"] = _conn(driver="opencode", endpoint="", model="kimi-k3.1-pro-free")
+    cfg = OpenCodeConfig.from_connection("lan/kimi-k3.1-pro-free")
+    assert cfg.builtin and cfg.model_ref == "opencode/kimi-k3.1-pro-free"
+
+
 @pytest.mark.parametrize(
     ("conn_value", "ref", "error"),
     [

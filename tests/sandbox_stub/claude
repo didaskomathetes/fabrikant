@@ -4,11 +4,24 @@
 # not get away with: it leaves a lock file behind, edits and deletes files and hides a file.
 # As LLM provider (`--system-prompt-file`) it answers with what it can see (tests/test_llm_cli_integration.py).
 system_file=
+mcp_config=
 previous=
 for arg in "$@"; do
     [ "$previous" = "--system-prompt-file" ] && system_file=$arg
+    [ "$previous" = "--mcp-config" ] && mcp_config=$arg
     previous=$arg
 done
+if [ -n "$mcp_config" ]; then
+    # As the chat copilot (tests/test_llm_cli_integration.py): report how the MCP configuration arrived —
+    # the file (base64), whether the token is still in the environment and whether it is in the arguments.
+    cat > /dev/null
+    token=$(sed -n 's/.*Bearer \([A-Za-z0-9_-]*\).*/\1/p' "$mcp_config")
+    in_args=no
+    case "$*" in *"$token"*) [ -n "$token" ] && in_args=yes ;; esac
+    printf '{"type": "result", "subtype": "success", "is_error": false, "result": "mcp=%s env=%s args=%s mode=%s"}\n' \
+        "$(base64 -w0 < "$mcp_config")" "${FABRIKANT_CHAT_MCP_TOKEN:-unset}" "$in_args" "$(stat -c %a "$mcp_config")"
+    exit 0
+fi
 if [ -n "$system_file" ]; then
     system=$(cat "$system_file") || exit 1
     prompt=$(cat)

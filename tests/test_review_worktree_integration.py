@@ -62,7 +62,7 @@ def _fake_github(monkeypatch, repos: _Repos) -> None:
 
     def api(method, url, token, payload=None, accept=None):
         if method == "GET" and url.endswith(f"/pulls/{PR_NUMBER}"):
-            return {"head": {"sha": _git(repos.origin, "rev-parse", BRANCH).strip()}}
+            return {"head": {"sha": _git(repos.origin, "rev-parse", BRANCH).strip(), "ref": BRANCH}}
         if method == "POST" and url.endswith(f"/pulls/{PR_NUMBER}/reviews"):
             repos.reviews.append(payload["event"])
         return {}

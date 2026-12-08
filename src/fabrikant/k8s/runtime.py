@@ -8,6 +8,7 @@ adapter is only the transport. Its client process is :mod:`fabrikant.k8s.client`
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from collections.abc import Mapping
@@ -16,10 +17,19 @@ from typing import TYPE_CHECKING, Any
 from .. import config
 from ..execution import exchange
 from ..i18n import t
-from ..sandbox import SandboxError
+from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest
-from .settings import ISOLATION_VAR, ClientProcessEnv, K8sSettings, SettingsError, client_env
+from .settings import (
+    CHAT_MCP_URL_VAR,
+    CHAT_PROXY_URL_VAR,
+    ISOLATION_VAR,
+    PROFILE_CHAT,
+    ClientProcessEnv,
+    K8sSettings,
+    SettingsError,
+    client_env,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..execution.port import ExecutionRequest
@@ -59,6 +69,11 @@ class KubernetesRuntime:
             raise SandboxError(str(e)) from e
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
+        if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
+            raise SandboxError(t("k8s.runtime.no_egress_profile", profile=request.egress))
+        if request.egress == EGRESS_CHAT and self.settings.isolated and not self.settings.chat_proxy_url:
+            # Chat pods have a NetworkPolicy and proxy of their own (ADR 0078 "Chat copilot"); never the steps' one.
+            raise SandboxError(t("k8s.runtime.no_chat_proxy", var=CHAT_PROXY_URL_VAR))
         return exchange.start(self, request)
 
     def command(
@@ -85,6 +100,8 @@ class KubernetesRuntime:
             work_size=cfg.work_size,
             tmp_size=cfg.tmp_size,
             user=cfg.user,
+            profile=PROFILE_CHAT if cfg.egress == EGRESS_CHAT else "",
+            mcp_url=os.environ.get(CHAT_MCP_URL_VAR, "").strip() if cfg.egress == EGRESS_CHAT else "",
         )
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
