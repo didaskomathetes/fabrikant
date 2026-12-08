@@ -288,6 +288,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
+  transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
+  error text (it would quote prompts and replies).
 - Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
   carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
   fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
