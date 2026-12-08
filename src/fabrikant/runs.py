@@ -1,4 +1,4 @@
-"""Run records: run slots (max_parallel, dedup, priority), directories, list/get.
+"""Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
 Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034) — JSON or
 SQL backend. Run logs (``runs/<project>/<id>.log``) remain files."""
@@ -108,6 +108,9 @@ _active_keys: set[tuple[str, str, str]] = set()
 # Priority waiters per scope (approved resumes, queued manual runs): new
 # trigger runs yield to them, otherwise they starve (ADR 0015).
 _priority_waiters: dict[str, int] = {}
+# Blocking (queued) claims per (project, loop): trigger runs of a loop with its own `max_parallel` yield to them,
+# and the schedule view shows them as the loop's waiting runs (ADR 0028, amendment 2026-12-08).
+_loop_waiters: dict[tuple[str, str], int] = {}
 
 
 def max_parallel_for(project: str, spec: dict | None = None) -> int:
@@ -148,6 +151,36 @@ def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
         for name, lp in loops.items()
         if isinstance(lp, dict) and isinstance((group := lp.get("exclusive_group")), str) and group
     }
+
+
+def loop_limits(project: str, spec: dict | None = None) -> dict[str, int]:
+    """Loop → its own `max_parallel` (loops without one are left out): at most that many runs of the loop at once,
+    across all issues/PRs, on top of the project's limit. Applies to every loop of the project, also
+    ``worktree: false`` and ``lane: system`` loops. Process-local like the project slots (ADR 0028)."""
+    from .specs import load_projects
+
+    try:
+        if spec is None:
+            spec = load_projects().get(project) or {}
+    except (OSError, ValueError) as e:
+        log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
+        return {}
+    loops = spec.get("loops") or {}
+    if not isinstance(loops, dict):
+        return {}
+    return {
+        name: limit
+        for name, lp in loops.items()
+        if isinstance(lp, dict)
+        and isinstance((limit := lp.get("max_parallel")), int)
+        and not isinstance(limit, bool)
+        and limit >= 1
+    }
+
+
+def loop_running(project: str, loop: str) -> int:
+    """Claimed (running) runs of a loop in this process (call under `_slots_cond`); dedup makes keys unique."""
+    return sum(1 for p, lp, _ in _active_keys if p == project and lp == loop)
 
 
 def _group_busy(key: tuple[str, str, str], groups: Mapping[str, str]) -> bool:
@@ -235,14 +268,35 @@ class _ClaimRequest:
     groups: Mapping[str, str]  # loop -> exclusive_group
     blocking: bool
     exclude_run_id: str | None
+    loop_limit: int | None = None  # the loop's own max_parallel; None = no loop limit
 
-    def is_free(self) -> bool:
-        """No active run holds the key or its group and a slot is available (call under `_slots_cond`)."""
+    def _free_apart_from_loop_limit(self) -> bool:
         project = self.key[0]
         return (
             self.key not in _active_keys
             and not _group_busy(self.key, self.groups)
             and (self.limit is None or _slots_used.get(project, 0) < self.limit)
+        )
+
+    def _loop_full(self) -> bool:
+        return self.loop_limit is not None and loop_running(self.key[0], self.key[1]) >= self.loop_limit
+
+    def is_free(self) -> bool:
+        """No active run holds the key or its group and a project and loop slot is available
+        (call under `_slots_cond`)."""
+        return self._free_apart_from_loop_limit() and not self._loop_full()
+
+    def waits_for_loop_slot_only(self) -> bool:
+        """Only the loop's own limit is in the way (call under `_slots_cond`): the claim then waits without
+        holding back trigger runs of the project's other loops."""
+        return self._loop_full() and self._free_apart_from_loop_limit()
+
+    def must_yield(self) -> bool:
+        """A non-blocking claim yields to queued claims of its scope, and to queued runs of its own loop if
+        the loop has a limit (call under `_slots_cond`)."""
+        project, loop, _ = self.key
+        return bool(
+            _priority_waiters.get(self.scope) or (self.loop_limit is not None and _loop_waiters.get((project, loop)))
         )
 
     def paused_loops(self) -> list[str]:
@@ -280,7 +334,7 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float) -> None:
+def _wait_without_priority(scope: str, seconds: float | None) -> None:
     """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
     can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
     _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
@@ -299,10 +353,14 @@ def _take(request: _ClaimRequest) -> bool:
     retry = _StoreRetry(request.key[0], request.blocking)
     while True:
         with _slots_cond:
-            if not (request.is_free() and (request.blocking or not _priority_waiters.get(request.scope))):
+            if not (request.is_free() and (request.blocking or not request.must_yield())):
                 if not request.blocking:
                     return False
-                _slots_cond.wait()
+                if request.waits_for_loop_slot_only():
+                    # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
+                    _wait_without_priority(request.scope, None)
+                else:
+                    _slots_cond.wait()
                 continue
             seen = _release_seq
         pause_for = 0.0
@@ -319,7 +377,7 @@ def _take(request: _ClaimRequest) -> bool:
                 continue
             if seen != _release_seq or not request.is_free():
                 continue
-            if not request.blocking and _priority_waiters.get(request.scope):
+            if not request.blocking and request.must_yield():
                 return False
             _active_keys.add(request.key)
             if request.limit is not None:
@@ -336,7 +394,8 @@ def claim_run(
     registered: bool = False,
     exclude_run_id: str | None = None,
 ) -> RunClaim | None:
-    """Reserves a run (ADR 0028): dedup, `exclusive_group` and slot (max_parallel, worktree loops only).
+    """Reserves a run (ADR 0028): dedup, `exclusive_group`, project slot (max_parallel, worktree loops only) and
+    loop slot (the loop's own max_parallel, :func:`loop_limits`, every loop).
 
     None if for loop + issue/PR a run is already active or paused
     (`needs_approval`) (dedup), another loop of the same `exclusive_group` runs for this
@@ -352,10 +411,13 @@ def claim_run(
     (same `exclusive_group`) is paused for approval on the same issue/PR; it
     does not count as a priority waiter meanwhile. `exclude_run_id` (resume):
     the resumed run itself does not block its own claim. A blocking claim
-    retries run-store errors and raises after `CLAIM_STORE_MAX_ATTEMPTS`."""
+    retries run-store errors and raises after `CLAIM_STORE_MAX_ATTEMPTS`. A blocking claim that waits only
+    for a loop slot does not hold back trigger runs of other loops."""
     scope = lock_key(project, loop)
     if blocking and not registered:
         mark_priority_waiter(scope, +1)
+    if blocking:
+        _mark_loop_waiter(project, loop, +1)
     try:
         resumed = _read_resumed(exclude_run_id, project, _StoreRetry(project, blocking)) if exclude_run_id else None
         item = ((resumed or {}).get("vars") or {}).get(CLAIM_KEY_VAR) or claim_item(variables)
@@ -366,13 +428,25 @@ def claim_run(
             groups=exclusive_groups(project) if item else {},
             blocking=blocking,
             exclude_run_id=exclude_run_id,
+            loop_limit=loop_limits(project).get(loop),
         )
         if not _take(request):
             return None
     finally:
         if blocking:
             mark_priority_waiter(scope, -1)
+            _mark_loop_waiter(project, loop, -1)
     return RunClaim(project, scope, request.key)
+
+
+def _mark_loop_waiter(project: str, loop: str, delta: int) -> None:
+    """Count queued (blocking) claims of a loop (+1 while it waits, -1 when it got or gave up its claim)."""
+    with _slots_cond:
+        n = _loop_waiters.get((project, loop), 0) + delta
+        if n > 0:
+            _loop_waiters[(project, loop)] = n
+        else:
+            _loop_waiters.pop((project, loop), None)
 
 
 def has_priority_waiter(scope: str) -> bool:
@@ -386,12 +460,14 @@ def slot_snapshot() -> dict:
 
     `slots_used`/`priority_waiters` per scope, `active` = active (project, loop,
     dedupe) keys — the UI can derive from them what a waiting run is
-    concretely waiting for (slot free? same loop+issue active?)."""
+    concretely waiting for (slot free? same loop+issue active?). `loop_waiters` = queued runs per
+    ``project::loop`` (manual/chat/API runs, approved resumes)."""
     with _slots_cond:
         return {
             "slots_used": dict(_slots_used),
             "active": [list(k) for k in _active_keys],
             "priority_waiters": {k: v for k, v in _priority_waiters.items() if v},
+            "loop_waiters": {f"{p}{LOCK_KEY_SEP}{lp}": n for (p, lp), n in _loop_waiters.items() if n},
         }
 
 

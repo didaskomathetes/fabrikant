@@ -259,6 +259,7 @@
   "sched.queueSummary": "{workers} workers · {q} in queue · {r} active",
   "sched.queueEmpty": "nothing running, nothing waiting",
   "sched.slotsTitle": "{name}: {used}/{limit} slots in use (max_parallel)",
+  "sched.loopSlotsTitle": "{name}: {used}/{limit} runs of this loop in use (loop max_parallel), {waiting} waiting",
   "sched.qElapsed": "running for {d}",
   "sched.queuedSince": "enqueued {t}",
   "sched.estNow": "next to start",

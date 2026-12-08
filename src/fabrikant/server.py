@@ -89,6 +89,7 @@ from .runs import (
     last_run_per_loop,
     list_runs,
     load_records,
+    loop_limits,
     max_parallel_for,
     parse_runs,
     reap_orphaned_runs,
@@ -1297,7 +1298,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         submission time + rough start estimate: `now` (slot/worker free),
         `worker` (queue in the worker pool), `slot` (claim: max_parallel or
         active run of the same loop/issue). `approval` = paused runs waiting for
-        approval. `pool`/`projects` = worker and slot context.
+        approval. `pool`/`projects` = worker and slot context. `loops` = every loop with its own
+        `max_parallel`: `limit`, `running` (claimed runs) and `waiting` (queued manual/chat/API runs and
+        approved resumes) in this process.
         `records`/`specs` are passed through by the caller (one load per poll)."""
         pool = pool_status()
         snap = slot_snapshot()
@@ -1401,11 +1404,35 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         return {
             "pool": pool,
             "projects": projects,
+            "loops": self._loop_limit_payload(specs, snap),
             "running": running,
             "queued": queued,
             "approval": approval,
             "priority_waiters": snap["priority_waiters"],
         }
+
+    @staticmethod
+    def _loop_limit_payload(specs: dict[str, dict], snap: dict) -> list[dict]:
+        """Loops with their own `max_parallel` (ADR 0028, amendment 2026-12-08): limit, running, waiting."""
+        running: dict[tuple[str, str], int] = {}
+        for project, loop, _item in snap["active"]:
+            running[(project, loop)] = running.get((project, loop), 0) + 1
+        out = []
+        for name in sorted(specs):
+            spec = specs[name] or {}
+            if spec.get("_error"):
+                continue
+            for loop, limit in sorted(loop_limits(name, spec).items()):
+                out.append(
+                    {
+                        "project": name,
+                        "loop": loop,
+                        "limit": limit,
+                        "running": running.get((name, loop), 0),
+                        "waiting": snap["loop_waiters"].get(f"{name}{LOCK_KEY_SEP}{loop}", 0),
+                    }
+                )
+        return out
 
     def _schedule_payload(self) -> dict:
         """GET /api/schedule: cron outlook + one-time overrides (schedule view, :func:`schedule.outlook`), plus the
@@ -1551,8 +1578,10 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         "/api/schedule",
         _H._get_schedule,
-        "Schedule view: all cron loops with next fire times, last run, state + scheduled one-time overrides; "
-        "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context)",
+        "Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process "
+        "(`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; "
+        "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops "
+        "with their own `max_parallel`: limit, running, waiting)",
     ),
     Route(
         "POST",
