@@ -323,7 +323,10 @@ def test_mcp_with_the_chat_token(project, listener):
         result = _mcp(listener, token, lambda c: c.call_tool("get_spec", {"project": "p"}))
 
     assert {t.name for t in listed.tools} == tools.TOOL_NAMES
-    assert [t.name for t in listed.tools if not t.annotations.read_only_hint] == ["create_spec_change"]
+    assert [t.name for t in listed.tools if not t.annotations.read_only_hint] == [
+        "create_spec_change",
+        "propose_memory",
+    ]
     assert not result.is_error
     assert result.structured_content["loops"]["build"]["steps"][0]["env"]["API_TOKEN"] == MASKED_VALUE
     assert SECRET not in json.dumps(result.structured_content)

@@ -73,7 +73,7 @@ files), and the step fails as `outcome`.
 | `opencode` | HTTP (`opencode serve`, 1.19+) | `FABRIKANT_AGENT_MODEL` (provider/id) | needs `FABRIKANT_AGENT_ENDPOINT`; session API, polling; containment via edit/bash permissions (relative to the workdir) |
 | `claude_code` | CLI (`claude -p`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (sonnet/opus) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; JSON output with usage/cost; `endpoint` is ignored |
 | `codex` | CLI (`codex exec --json`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--sandbox` defaults to `workspace-write`, override with `step.sandbox` / `FABRIKANT_CODEX_SANDBOX` |
-| `copilot` | CLI (`copilot`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
+| `copilot` | CLI (`copilot`, one-shot) | `step.model` / `FABRIKANT_AGENT_MODEL` (optional) | CLI must be on the PATH where it runs (see below); prompt via **stdin**; `--allow-all-tools` by default, override with `step.tools` / `FABRIKANT_COPILOT_TOOLS`, hard limit with `step.available_tools`; auth via `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` |
 
 ## opencode (P1)
 
@@ -137,6 +137,9 @@ failure text (deduplicated; codex prints banners, warnings and the prompt before
 - **Sandbox:** default `workspace-write` (bubblewrap). In gateway/service contexts without bubblewrap:
   `FABRIKANT_CODEX_SANDBOX=danger-full-access` — containment then comes from the user/VM/container, not the
   sandbox.
+  `pr_review` review rounds ignore that variable and run `--sandbox read-only`; on a host where the Codex
+  sandbox can't start, the review's commands fail rather than run unconfined — set `sandbox` on the step to decide
+  otherwise (see [read-only review rounds](#read-only-review-rounds-pr_review)).
 - **Tokens yes, cost no:** `codex exec --json` reports tokens per turn (incl. `cached_input_tokens`) but no USD
   cost — the step counts as `unpriced`.
 - **Tool calls in the trace:** completed `command_execution`, `file_change`, `mcp_tool_call` and `web_search` items
@@ -156,9 +159,16 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
 
 - **Permissions:** default `--allow-all-tools` (the agent edits files + shell). Override with `step.tools` /
   `FABRIKANT_COPILOT_TOOLS` (e.g. `shell,write`) → `--allow-tool=<list>`. Real isolation (non-root/container/VM)
-  is a deployment prerequisite, not a config option. Note: the read-only default of `pr_review` review rounds
-  cannot be expressed with copilot — the tool list has no documented read-only set, so a copilot review round
-  runs with the backend default (all tools) unless the step sets `tools` itself.
+  is a deployment prerequisite, not a config option.
+- **Hard tool limit:** `step.available_tools` (list or comma-separated tool names, e.g. `view,glob,grep`) →
+  `--available-tools=<list>`: only those tools exist for the model. Such a restricted run never gets
+  `--allow-all-tools`; approvals are `step.tools` (default `read`, never `FABRIKANT_COPILOT_TOOLS`) and
+  `--disable-builtin-mcps` turns the built-in MCP servers (e.g. GitHub) off. In `-p` mode the CLI loads no
+  repository hooks and no workspace MCP servers (`.mcp.json`, `.github/mcp.json`) of an untrusted folder; the
+  switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS`,
+  `GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP`) are not on the agent env allowlist — don't add them with
+  `FABRIKANT_AGENT_ENV_EXTRA`. MCP servers in the operator's `~/.copilot/mcp-config.json` and plugins are not
+  turned off by the flags: keep that config empty on a host that reviews untrusted PRs.
 - **Model:** `--model <name>` (e.g. `gpt-5.3-codex`, `claude-haiku-4.5`); optional — the CLI has a default model.
   An `anthropic/` prefix (opencode convention) is stripped.
 - **Output:** `--output-format json` → JSONL (one JSON line per event). The schema isn't fully documented, so
@@ -178,6 +188,26 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   Requests", not the OAuth token of `copilot login` or `gh`, which can carry far broader access such as `repo`.
   A successful model reply from sandboxed `copilot` is not verified yet.
 - **Staleness:** like codex — `stale_after` (default 900 s) is the backstop for hung processes.
+
+## Read-only review rounds (`pr_review`)
+
+A `pr_review` review round reads untrusted text (PR diff, issue, comments), so it never runs with the backend's
+full tool set: every backend has a read-only default, and the step refuses to start on a backend without one
+(`ConfigError` before any host call) unless the step restricts the tools itself with `tools` or `permissions`.
+The fix rounds are separate step defs and keep the builder defaults.
+
+| Backend | Read-only default of the review round | Spec opt-in that replaces it |
+|---|---|---|
+| `opencode` (serve and sandbox CLI) | `permissions`: `read` allowed; `bash`/`shell`, `edit`, `webfetch`, `websearch`, `codesearch`, `task`/`subagent`, `skill`, `execute`, `external_directory` denied | `permissions` |
+| `claude_code` | `tools: Read,Grep,Glob` (`--tools`), plus the untrusted-workdir flags (no project settings, hooks or MCP servers) | `tools` |
+| `copilot` | `available_tools: view,glob,grep` (`--available-tools`, approvals `read`, no `--allow-all-tools`, `--disable-builtin-mcps`) | `available_tools` or `tools` |
+| `codex` | `sandbox: read-only` (`--sandbox read-only`: commands can't write, no network), whatever `FABRIKANT_CODEX_SANDBOX` says | `sandbox` |
+
+Known limits: opencode tools from MCP servers configured in the `opencode serve` process are not named by the
+deny rules (keep MCP servers out of a serve process that reviews untrusted PRs); codex still runs shell commands
+(read-only, sandboxed) and loads the MCP servers of the operator's `~/.codex/config.toml`. A read-only reviewer can
+still read files the CLI process can reach and put them into its review text — the per-run sandbox (ADR 0054)
+is what keeps host secrets out of reach.
 
 ## Security layers for agent processes
 
