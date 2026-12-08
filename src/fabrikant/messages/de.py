@@ -948,6 +948,8 @@ MESSAGES: dict[str, str] = {
     "human_input.prompt_by": "Beantwortet von {by} um {at}",
     "escalation.where_link": "Antwort in der fabrikant-Freigabe-Inbox: {link}",
     "escalation.where_id": "Antwort in der fabrikant-Freigabe-Inbox, Anfrage `{id}` (oder `fabrikant requests answer {id}` auf dem Server-Host)",
+    "escalation.closed_where_link": "Anfrage in der fabrikant-Inbox: {link}",
+    "escalation.closed_where_id": "Anfrage `{id}` in der fabrikant-Inbox",
     "escalation.notice_asked": "**fabrikant fragt einen Menschen** (`{kind}`), zitiert wie in der Anfrage:\n\n{question}\n\n{where}\n\nReview, Reply und Merge pausieren bis zur Antwort. Ein Kommentar hier beantwortet die Frage nicht. Das Entfernen des Labels zieht die Frage zurück (außerhalb von fabrikant erledigt).",
     "escalation.notice_answered": "**fabrikant: beantwortet.** Die Frage wurde in fabrikant beantwortet. Runs, die an dieses Item gebunden sind (ihr Trigger nennt diesen PR oder dieses Issue), erhalten die Antwort als vertrauenswürdige Eingabe von fabrikant, nicht aus diesem Kommentar; ein Run, der mehrere Items auf einmal bearbeitet, nicht. {where}",
     "escalation.notice_question": "Frage",

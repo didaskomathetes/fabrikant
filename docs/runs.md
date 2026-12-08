@@ -153,7 +153,8 @@ the state; the `needs human` label and a comment on the item are its notificatio
   `decision_note`, removes the label, grants a fresh round budget and posts a notice that quotes the answer (not the note),
   neutralized and cut like the question — on a public repository that comment is public, so an answer that looks
   like a secret is not quoted ("answer given, see the fabrikant inbox"), and the inbox and
-  `fabrikant requests answer` say that the answer is posted; the answer reaches runs from the store, never from that comment. Every
+  `fabrikant requests answer` say that the answer is posted. The answered and given-up notices name the request
+  (linked when `FABRIKANT_URL` is set) but not how to answer it; the answer reaches runs from the store, never from that comment. Every
   later run on the item — its trigger names it with `pr_number` or `issue_number`, in the trigger's repository (the
   loop's `on_pr`/`on_issue` `repo`, else the project's `github`) — gets the item's latest answer:
   the same `decision_*` variables (only the engine sets them: start variables named `decision_*` are dropped, and

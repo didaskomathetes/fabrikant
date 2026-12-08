@@ -485,6 +485,53 @@ def test_the_answered_notice_quotes_the_answer_neutralized_and_truncated(monkeyp
     assert "#### Answer" not in escalation.notice(req.evolve(response=human_input.GIVE_UP), "given-up")
 
 
+#: The answer instruction of an open request per language: inbox and CLI hint (``escalation.where_*``).
+ANSWER_INSTRUCTION = {
+    "en": ("Answer in the fabrikant approvals inbox", "fabrikant requests answer"),
+    "de": ("Antwort in der fabrikant-Freigabe-Inbox", "fabrikant requests answer"),
+}
+CLOSED_POINTER = {
+    "en": ("Request `{id}` in the fabrikant inbox", "Request in the fabrikant inbox: {link}"),
+    "de": ("Anfrage `{id}` in der fabrikant-Inbox", "Anfrage in der fabrikant-Inbox: {link}"),
+}
+PUBLIC_URL = "https://fab.example"
+
+
+@pytest.mark.parametrize("lang", ["en", "de"])
+@pytest.mark.parametrize("event", ["answered", "given-up"])
+def test_answered_and_given_up_notices_point_to_the_request_without_inviting_an_answer(monkeypatch, lang, event):
+    """#375: once the question is answered or given up the notice names the request (linked with a public base URL)
+    but neither the answer instruction nor the CLI hint, which would invite a second answer."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    req = _escalation_req().evolve(response="go on")
+    by_id, by_link = CLOSED_POINTER[lang]
+    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    plain = escalation.notice(req, event)
+    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    linked = escalation.notice(req, event)
+    link = runlink.public_request_link(req.id)
+    assert by_id.format(id=req.id) in plain and link not in plain
+    assert by_link.format(link=link) in linked
+    for body in (plain, linked):
+        assert not any(instruction in body for instruction in ANSWER_INSTRUCTION[lang])
+
+
+@pytest.mark.parametrize("lang", ["en", "de"])
+def test_the_asked_notice_still_says_where_to_answer(monkeypatch, lang):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    req = _escalation_req()
+    inbox, cli = ANSWER_INSTRUCTION[lang]
+    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    plain = escalation.notice(req, "asked")
+    assert f"{inbox}, " in plain and f"`{cli} {req.id}`" in plain
+    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    linked = escalation.notice(req, "asked")
+    assert f"{inbox}: {runlink.public_request_link(req.id)}" in linked and cli not in linked
+    by_id, by_link = CLOSED_POINTER[lang]
+    assert by_id.format(id=req.id) not in plain
+    assert by_link.format(link=runlink.public_request_link(req.id)) not in linked
+
+
 def test_a_mention_after_an_unclosed_backtick_still_does_not_ping(monkeypatch):
     """A lone backtick is no code span: the mention after it would ping, so every mention gets the zero-width
     space (inside a closed code span too, where it is harmless)."""

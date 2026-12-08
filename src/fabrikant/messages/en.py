@@ -948,6 +948,8 @@ MESSAGES: dict[str, str] = {
     "human_input.prompt_by": "Answered by {by} at {at}",
     "escalation.where_link": "Answer in the fabrikant approvals inbox: {link}",
     "escalation.where_id": "Answer in the fabrikant approvals inbox, request `{id}` (or `fabrikant requests answer {id}` on the server host)",
+    "escalation.closed_where_link": "Request in the fabrikant inbox: {link}",
+    "escalation.closed_where_id": "Request `{id}` in the fabrikant inbox",
     "escalation.notice_asked": "**fabrikant asks a human** (`{kind}`), quoted as written in the request:\n\n{question}\n\n{where}\n\nReview, reply and merge pause until it is answered. A comment here does not answer it. Removing the label withdraws the question (resolved outside fabrikant).",
     "escalation.notice_answered": "**fabrikant: answered.** The question was answered in fabrikant. Runs bound to this item (their trigger names this PR or issue) receive the answer as trusted input from fabrikant, not from this comment; a run that works on several items at once does not. {where}",
     "escalation.notice_question": "Question",

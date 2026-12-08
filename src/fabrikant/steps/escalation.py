@@ -144,12 +144,15 @@ def _notice_marker(request_id: str, event: str) -> str:
     return NOTICE_MARKER.format(id=request_id, event=event)
 
 
-def _where(request_id: str) -> str:
-    """Where to answer: the request's page when a public base URL is configured, otherwise its id."""
+def _where(request_id: str, *, open_request: bool = True) -> str:
+    """Where the request is: its page when a public base URL is configured, otherwise its id. For an open request
+    the text says where to answer it (inbox or CLI); once it is answered or given up only where to find it, so the
+    notice invites no second answer (#375)."""
     from ..decisions.runlink import public_request_link
 
+    prefix = "escalation.where" if open_request else "escalation.closed_where"
     link = public_request_link(request_id)
-    return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    return t(f"{prefix}_link", link=link) if link else t(f"{prefix}_id", id=request_id)
 
 
 #: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
@@ -216,7 +219,7 @@ def notice(req: DecisionRequest, event: str) -> str:
     options) and links the marker comment it was made from, so people without inbox access see what is asked;
     the answered notice quotes the answer (trusted human text; it reaches the work from the store, never from this
     comment) unless it looks like a secret (the comment may be public). Quoted text is neutralized; the marker keeps the comment out of the builder's new comments."""
-    where = _where(req.id)
+    where = _where(req.id, open_request=event == "asked")
     if event == "asked":
         quoted = _quoted(t("escalation.notice_question"), _question_text(req.subject))
         if marker := _marker(req):

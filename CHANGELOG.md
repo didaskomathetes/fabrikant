@@ -257,6 +257,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `answered` and `given-up` notices on an escalated PR or issue no longer end with the answer instruction
+  ("Answer in the fabrikant approvals inbox, request `dr_…` (or `fabrikant requests answer dr_…` …)"), which invited
+  a second answer that cannot be given. They name the request in the inbox, linked when `FABRIKANT_URL` is set; the
+  `asked` notice is unchanged (#375).
 - `copilot` as a tool-less LLM provider (chat, `llm` steps) was offered all its tools: copilot 1.0.108 treats an
   empty `--available-tools` as no filter. It now gets a name that matches no tool.
 - The chat's model dropdown is filled after a login (`FABRIKANT_AUTH=local`/`oidc`): it was loaded only at page
