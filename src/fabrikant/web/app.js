@@ -1121,17 +1121,15 @@ function onInboxChange(e) {
 // A top-level view beside projects and approvals, readable by every signed-in user. Hash routes:
 // #/memory[?project=&status=&kind=] = the list (the current version of each memory), #/memory/<mem_id> = one memory
 // with its version history and open requests. Memories are written only through memory_change requests (the inbox);
-// an admin can hard-delete one (every version) from its page.
+// expiring one is a memory_change request as well (deleting follows in a step of its own).
 const MEMORY_ROUTE = "#/memory";
 const MEMORY_API = "/api/memories";
 const MEMORY_STATUSES = ["active", "expired", "all"];
 const MEMORY_KINDS = ["decision", "goal", "convention", "fact", "gotcha"];
 const MEMORY_PAGE = 50;
-const memoryView = { route: null, listHash: MEMORY_ROUTE, items: null, cursor: null, key: "", error: "", detail: null, detailError: "", seq: 0, actionError: "" };
+const memoryView = { route: null, listHash: MEMORY_ROUTE, items: null, cursor: null, key: "", error: "", detail: null, detailError: "", seq: 0 };
 const memoryKindLabel = (kind) => tOr(`memory.kind.${kind}`, kind);
 const isMemoryId = (id) => /^mem_[0-9a-f]+$/.test(id);
-// A hard delete is an admin's act (the server checks it too); without authentication the local user is the admin.
-const canDeleteMemory = () => auth.mode === "none" || auth.role === "admin";
 
 function memoryHash({ project = "", status = "", kind = "", id = "" } = {}) {
   if (id) return `${MEMORY_ROUTE}/${encodeURIComponent(id)}`;
@@ -1160,7 +1158,6 @@ function parseMemoryRoute(hash) {
 }
 
 function loadMemoryRoute(r) {
-  memoryView.actionError = "";
   if (r.id) {
     loadMemoryDetail(r.id);
   } else {
@@ -1276,29 +1273,12 @@ function memoryDetailPageHtml() {
   const open = d.open_requests.length
     ? `<div class="runapproval memopen"><div class="appr-title">${esc(t("memory.openRequests"))}</div>
         ${d.open_requests.map((q) => `<div><a href="${esc(inboxHash({ id: q.id }))}">${esc(q.summary)}</a> <span class="inboxdim">(${esc(q.requested_by)})</span></div>`).join("")}</div>` : "";
-  const del = canDeleteMemory() ? `<div class="propactions memdanger">
-      <button class="ghost danger" data-act="memory-delete">${esc(t("memory.delete"))}</button>
-      <span class="inboxdim">${esc(t("memory.deleteHint"))}</span></div>` : "";
   return `<div class="inboxdetail">${back}
     <h2>${esc(t("memory.detailTitle"))} · ${esc(m.project || t("inbox.global"))}</h2>
     <div class="runmeta">${esc(m.memory_id)} · v${esc(m.version)} · ${badge(t(`memory.status.${m.status}`), `mem${m.status}`)}</div>
     <p class="inboxdim">${esc(t("memory.writeHint"))}</p>
     ${open}
-    <h3 class="memhisthead">${esc(t("memory.history"))}</h3>${history}
-    <div class="proposal-err">${esc(memoryView.actionError)}</div>${del}</div>`;
-}
-
-async function deleteMemory() {
-  const m = memoryView.detail?.memory;
-  if (!m || !confirm(t("memory.confirmDelete", { id: m.memory_id, n: memoryView.detail.history.length }))) return;
-  try {
-    await api(`${MEMORY_API}/${encodeURIComponent(m.memory_id)}`, { method: "DELETE" });
-  } catch (e) {
-    memoryView.actionError = e.detail || e.message;
-    renderMemory();
-    return;
-  }
-  location.hash = memoryHash({ project: m.project || "" });
+    <h3 class="memhisthead">${esc(t("memory.history"))}</h3>${history}</div>`;
 }
 
 function onMemoryClick(e) {
@@ -1307,7 +1287,6 @@ function onMemoryClick(e) {
   switch (el.dataset.act) {
     case "memory-open": location.hash = el.dataset.href; break;
     case "memory-more": loadMemoryList(false); break;
-    case "memory-delete": deleteMemory(); break;
   }
 }
 

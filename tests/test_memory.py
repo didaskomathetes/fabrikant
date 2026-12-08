@@ -1,5 +1,5 @@
 """Project memory, unit level (ADR 0079 stage 1): the content's validation and hash, the ``memory_change`` subject,
-the review's diff and similarity match, the list query and who may hard-delete.
+the review's diff and similarity match and the list query.
 
 The store, the decision flow, the API and the agent tools are covered end to end in ``test_memory_integration.py``.
 """
@@ -12,9 +12,8 @@ from typing import cast
 
 import pytest
 
-from fabrikant import auth
 from fabrikant.decisions import memory_change
-from fabrikant.decisions.model import Actor, DecisionRequest, RequestInvalid
+from fabrikant.decisions.model import DecisionRequest, RequestInvalid
 from fabrikant.memory import api as memory_api
 from fabrikant.memory.model import (
     BODY_MAX_CHARS,
@@ -262,7 +261,7 @@ def test_summary_names_the_operation_title_and_project():
     )
 
 
-# ---------------------------------------------------------------- list query, cursor, delete rule
+# ---------------------------------------------------------------- list query and cursor
 
 
 def test_list_query_parsing():
@@ -282,22 +281,6 @@ def test_cursor_round_trip_and_garbage():
     for bad in ("not-base64!", "WzEsMl0="):
         with pytest.raises(ValueError):
             MemoryQuery(cursor=bad).where()
-
-
-@pytest.mark.parametrize(
-    ("actor", "allowed"),
-    [
-        (Actor.human("ada", auth.ADMIN), True),
-        (Actor.human("ann", auth.OPERATOR), False),
-        (Actor.human("vera", auth.VIEWER), False),
-        (Actor.human("eve", "root"), False),
-        (Actor.machine("api:token"), False),
-        (Actor.agent("mcp:1"), False),
-        (Actor.agent("chat:ada"), False),
-    ],
-)
-def test_only_a_human_admin_may_hard_delete(actor, allowed):
-    assert memory_api.may_delete(actor) is allowed
 
 
 # ---------------------------------------------------------------- canonical form and hidden characters

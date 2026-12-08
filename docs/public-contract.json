@@ -56,7 +56,7 @@
   "cli/memory/--kind": {"types": ["value"]},
   "cli/memory/--project": {"types": ["value"]},
   "cli/memory/--status": {"types": ["value"]},
-  "cli/memory/<action>": {"required": true, "values": ["delete", "list", "show"]},
+  "cli/memory/<action>": {"required": true, "values": ["list", "show"]},
   "cli/memory/<id>": {},
   "cli/migrate-runs": {},
   "cli/migrate-runs/--db-url": {"types": ["value"]},

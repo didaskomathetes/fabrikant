@@ -28,7 +28,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
-| `memory list\|show\|delete [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version) \| delete <id> (hard delete of every version, as the local admin). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
+| `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
@@ -106,7 +106,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
 - `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
-- `memory` lists and shows project memories and hard-deletes one as the local admin (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
+- `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
   ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers

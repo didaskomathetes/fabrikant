@@ -3,7 +3,7 @@
 Every version of a memory is its own immutable row; ``memory_id`` names the memory across versions, ``supersedes_id``
 the previous version's row; a partial unique index allows one ``active`` version per memory. Scope bindings and tags
 are child rows of a version (removed with it). ``run_memory_refs``
-has no foreign key to ``memories``: an admin's hard delete removes the versions, a run's references stay.
+has no foreign key to ``memories``: a run's references are a record of what it was given, kept as written.
 
 Revision ID: 0012
 Revises: 0011

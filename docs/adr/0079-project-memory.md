@@ -51,6 +51,8 @@ flowchart LR
    `supersedes_id` names; the memory across its versions is `memory_id` (`mem_…`), and that is the "id" a run
    reference, the API and the UI use. An expiry also records `expired_at`, `expired_by` and the request
    (`expire_request_id`); scopes and tags are child rows of a version. Nothing of the decision changes.
+   *Stage 1 builds no hard delete:* `expire` is the only way out of use; deleting is designed again in an amendment
+   of its own.
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),

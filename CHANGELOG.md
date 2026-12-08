@@ -12,7 +12,8 @@ All notable changes to fabrikant are documented here. The format follows
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
   "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
   `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
-  scope bindings and tags are data, validated against the default scope types; tags are stored sorted, text is
+  scope bindings and tags are data, validated against the default scope types (a project memory without bindings is
+  bound to `{type: project}`, a global one has none); tags are stored sorted, text is
   NFC-normalised, and one active version per memory is enforced by a partial unique index. `run_memory_refs` exists for the
   injection of stage 3. Runs are not given memories yet.
   - A memory is written only through a `memory_change` decision request: `create`, `update` (a new version; made on
@@ -25,9 +26,9 @@ All notable changes to fabrikant are documented here. The format follows
   - Agents propose with the MCP tool `propose_memory` and read with `list_memories`/`get_memory`; the chat copilot has
     the same tools (`propose_memory` for a logged-in `operator` and up, as `chat:<user>`).
   - The **Memory** view in the web UI (list by project, status and kind; a memory's page with every version), `GET
-    /api/memories[/<id>]` for every signed-in user, and `fabrikant memory list|show|delete`.
-  - An admin hard-deletes a memory (`DELETE /api/memories/<id>`, the UI, the CLI as the local admin): every version
-    goes, run references stay; operators, agents and the API token cannot.
+    /api/memories[/<id>]` for every signed-in user, and `fabrikant memory list|show`.
+  - Nothing deletes a memory yet: `expire` is the only way out of use, so the history stays complete. Deletion
+    follows separately.
 
 - Spec changes are `spec_change` decision requests (ADR 0078, "Stage 3: `spec_change`"; ADR 0064/0066 amended). The
   creator sends `{base_hash, patch | content, reason?}`; fabrikant stores the complete new spec (validated, the base

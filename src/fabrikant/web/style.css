@@ -688,7 +688,6 @@ button[aria-busy="true"]::before {
 .memhisthead { font-family: var(--mono); font-size: 13px; margin: 14px 0 4px; }
 .badge.memactive { color: var(--ok); border-color: var(--ok); }
 .badge.memexpired, .badge.memsuperseded { color: var(--dim); border-color: var(--line); }
-.memdanger button.danger { color: var(--err); border-color: var(--err); }
 .mcgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin: 8px 0; }
 .mcreason { white-space: pre-wrap; }
 .mcsimilar { margin: 4px 0; padding-left: 18px; }

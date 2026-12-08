@@ -78,7 +78,7 @@ class MemoryUnsupported(DecisionError):
 
 
 class MemoryNotFound(RequestNotFound):
-    """No memory with this id (never existed, or hard-deleted)."""
+    """No memory with this id."""
 
 
 def new_memory_id() -> str:

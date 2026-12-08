@@ -116,7 +116,7 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 DECISIONS_PATH = "/api/decision-requests"
-MEMORIES_PATH = auth.MEMORIES_PREFIX
+MEMORIES_PATH = "/api/memories"
 APPROVALS_PATH = "/api/approvals"
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
@@ -336,18 +336,6 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     def _get_memory(self, memory_id: str) -> None:
         """GET /api/memories/<id>: the current version, the version history and open requests."""
         self._decision_response(lambda: memory_api.detail_payload(memory_id))
-
-    def _delete_memory(self, memory_id: str) -> None:
-        """DELETE /api/memories/<id>: an admin's hard delete of every version (the gate already required admin).
-        Without authentication the local caller is the local admin, as for the other admin settings; the API token
-        never deletes (a machine principal, ADR 0078 decision 5)."""
-        if self._via_token:
-            actor = Actor.machine(f"api:{auth.TOKEN_USER}")
-        elif self._who is not None:
-            actor = Actor.human(self._who.name, self._who.role)
-        else:
-            actor = Actor.human(f"api:{self.client_address[0]}", auth.ADMIN)
-        self._decision_response(lambda: memory_api.delete_payload(memory_id, actor))
 
     def _get_approvals(self) -> None:
         """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
@@ -1705,13 +1693,6 @@ ROUTES: tuple[Route, ...] = (
         f"{MEMORIES_PATH}/<id>",
         _H._get_memory,
         "One memory: `memory` (the current version), `history` (every version, newest first) and `open_requests`",
-    ),
-    Route(
-        "DELETE",
-        f"{MEMORIES_PATH}/<id>",
-        _H._delete_memory,
-        "Hard-delete every version of a memory (admin; a human principal, never `FABRIKANT_TOKEN`); runs keep their "
-        "references (id, version, content hash)",
     ),
     # KPIs
     Route(

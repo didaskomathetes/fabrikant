@@ -2,7 +2,7 @@
 """Browser tests: project memory in the web UI (ADR 0079 stage 1).
 
 - the memory view (header nav): the list with its filters and a memory's page with every version, readable by every
-  signed-in user; the admin's hard delete and no delete control for anyone else;
+  signed-in user, with no delete control (expire, a request, is the only way out of use);
 - a ``memory_change`` request in the approvals inbox: the entry as it would be stored, the diff against the current
   version, similar entries; approve stores it, reject needs a note. Agent-written text stays text.
 """
@@ -74,24 +74,14 @@ def test_the_list_filters_and_opens_a_memory_with_its_versions(page, fabrikant_u
     assert versions.nth(0).get_attribute("data-version") == "2" and versions.nth(0).get_attribute("open") is not None
     assert "Never v1." in versions.nth(0).inner_text() and "src/api/**" in versions.nth(0).inner_text()
     assert "ersetzt" in versions.nth(1).inner_text()  # superseded, in the UI language
-    assert page.locator("#memory [data-act=memory-delete]").count() == 1  # no auth: the local admin
+    assert page.locator("#memory [data-act=memory-delete], #memory button.danger").count() == 0  # no delete path
     assert page.evaluate("window.__pwned") is None
     page.click("#memory .inboxback")
     page.wait_for_selector("#memory .memorytable")
     assert page.url.endswith("#/memory?project=uitest")
 
 
-def test_the_admin_deletes_a_memory_for_good(page, fabrikant_url, fabrikant_home):
-    mid = _create()
-    page.goto(f"{fabrikant_url}/#/memory/{mid}")
-    page.wait_for_selector("#memory [data-act=memory-delete]")
-    page.once("dialog", lambda d: d.accept())
-    page.click("#memory [data-act=memory-delete]")
-    page.wait_for_selector("#memory .memorytable, #memory .histempty")
-    assert memory_store().current(mid) is None
-
-
-def test_a_viewer_reads_memories_without_a_delete_control(fabrikant_url, fabrikant_home, monkeypatch):
+def test_a_signed_in_viewer_reads_a_memory(fabrikant_url, fabrikant_home, monkeypatch):
     from playwright.sync_api import sync_playwright
 
     mid = _create()
@@ -107,7 +97,6 @@ def test_a_viewer_reads_memories_without_a_delete_control(fabrikant_url, fabrika
         pg.click("#loginform button[type=submit]")
         pg.wait_for_selector("#memory .memversion")
         assert CONTENT["body"] in pg.inner_text("#memory .membody")
-        assert pg.locator("#memory [data-act=memory-delete]").count() == 0
         browser.close()
 
 

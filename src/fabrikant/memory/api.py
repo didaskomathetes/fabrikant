@@ -2,8 +2,8 @@
 
 Reading is open to every signed-in user (decision 7): :func:`list_payload` (the current version of each memory,
 filtered by project, status and kind) and :func:`detail_payload` (the current version, every version, and the open
-``memory_change`` requests about it). Writing happens only through ``memory_change`` decision requests; the one
-exception is :func:`delete_payload`, an admin's hard delete of every version (decision 1).
+``memory_change`` requests about it). Writing happens only through ``memory_change`` decision requests; an ``expire`` is the
+only way to take a memory out of use (deleting follows in a step of its own).
 """
 
 from __future__ import annotations
@@ -12,9 +12,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from .. import auth
 from ..decisions import store as decision_store
-from ..decisions.model import Actor, ActorKind, RequestForbidden
 from ..i18n import t
 from ..runmodel import DecisionStatus, MemoryStatus
 from .model import KINDS, MemoryVersion
@@ -96,20 +94,3 @@ def detail_payload(memory_id: str) -> dict[str, Any]:
         "history": [v.to_dict() for v in reversed(history)],
         "open_requests": _open_requests(memory_id, current.project),
     }
-
-
-def may_delete(actor: Actor) -> bool:
-    """Only a person with the admin role hard-deletes (ADR 0079, decision 1): never an agent or the API token, whose
-    holder proves no human presence (ADR 0078, decision 5)."""
-    if actor.kind is not ActorKind.HUMAN or actor.role not in auth.ROLES:
-        return False
-    return auth.Principal(actor.name, actor.role).allows(auth.ADMIN)
-
-
-def delete_payload(memory_id: str, actor: Actor) -> dict[str, Any]:
-    """Hard-delete every version of a memory; ``run_memory_refs`` keep id, version and hash."""
-    if not may_delete(actor):
-        raise RequestForbidden(t("memory.delete_forbidden", actor=actor.name))
-    deleted = memory_store().hard_delete(memory_id)
-    log.warning("memory %s hard-deleted by %s (%d version(s))", memory_id, actor.name, deleted)
-    return {"ok": True, "memory_id": memory_id, "deleted_versions": deleted}

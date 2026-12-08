@@ -5,7 +5,7 @@ ad-hoc decision, a sprint goal, a convention a reviewer had to repeat, a gotcha 
 entry is approved by a human before it is stored; nothing writes a memory directly.
 
 **Stage 1 (this release):** storage, the `memory_change` decision request, the read API, the UI, and proposing from
-agents (stdio MCP) and the chat copilot. Runs are **not** given memories yet: scope matching, expiry events,
+agents (stdio MCP) and the chat copilot. Nothing deletes a memory yet ([below](#deleting)). Runs are **not** given memories yet: scope matching, expiry events,
 full-text recall, injection at run start, the `recall` tool, embeddings and promotion to the repository follow in
 the later stages of issue #380.
 
@@ -18,7 +18,7 @@ the later stages of issue #380.
 | `project` | the project, or none for a global memory |
 | `kind` | `decision`, `goal`, `convention`, `fact` or `gotcha` |
 | `title`, `body` | one line (≤ 200 characters) and the text runs will be given (≤ 4 000 characters) |
-| `scopes` | scope bindings `{type, value}`; empty = the whole project |
+| `scopes` | scope bindings `{type, value}`; a project memory proposed without any is bound to `{type: project}` (before it is hashed); a global memory has none |
 | `tags` | up to 20 short labels, stored sorted and unique |
 | `valid_until` | optional date (`YYYY-MM-DD`) |
 | `status` | `active`, `superseded` (an older version) or `expired` |
@@ -86,12 +86,8 @@ Every signed-in user reads every memory (ADR 0079, decision 7):
   `history` newest first, `open_requests`).
 - **CLI:** `fabrikant memory list [--project] [--status] [--kind]`, `fabrikant memory show <id>`.
 
-## Hard delete
+## Deleting
 
-An admin can delete a memory for good, e.g. when it holds personal data: `DELETE /api/memories/<id>`, the delete
-button on its page, or `fabrikant memory delete <id>` (the CLI acts as the local admin). Every version goes, with its
-scopes and tags; a run's references (`run_memory_refs`: memory id, version, content hash) stay, so a later replay can
-report the entry as deleted. Only a person with the `admin` role deletes — not an operator, not an agent and not the
-API token. The versions are locked before they are deleted, so an update approved at the same moment either waits
-and is deleted with them or finds the memory gone (`stale`). Pending requests about a deleted memory become `stale`. The `memory_change` requests that created its
-versions keep their subjects (the request history is immutable).
+Stage 1 has no delete: `expire` (a `memory_change` request a human approves) is the only way to take a memory out of
+use, so the history of every memory stays complete. Deleting a memory — e.g. one that holds personal data — follows
+in a step of its own, with its own amendment to ADR 0079.

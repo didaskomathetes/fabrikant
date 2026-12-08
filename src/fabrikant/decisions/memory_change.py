@@ -24,6 +24,7 @@ a rejection needs a note.
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import re
 from collections.abc import Mapping
@@ -36,6 +37,7 @@ from ..memory.model import (
     SCOPE_WITHOUT_VALUE,
     MemoryContent,
     MemoryVersion,
+    ScopeBinding,
     clean_text,
     content_hash,
     new_memory_id,
@@ -116,11 +118,17 @@ def _base(subject: Mapping[str, Any], project: str | None) -> MemoryVersion:
     return current
 
 
-def _check_scopes(content: MemoryContent, project: str | None) -> None:
-    """Scope rules that need the memory's project: a global memory has no project to bind to. (Whether an empty
-    binding list stays "the whole project" or becomes an explicit ``project`` binding is decided here, too.)"""
-    if project is None and any(s.type == SCOPE_WITHOUT_VALUE for s in content.scopes):
-        raise RequestInvalid(t("memory_change.project_scope_global"))
+def _scoped(content: MemoryContent, project: str | None) -> MemoryContent:
+    """The content with the scope rules that need the memory's project, applied before it is hashed: a project memory
+    without bindings is bound explicitly to its project (``{type: project}``); a global memory has no project to bind
+    to, so it stays without bindings and a ``project`` binding is refused."""
+    if project is None:
+        if any(s.type == SCOPE_WITHOUT_VALUE for s in content.scopes):
+            raise RequestInvalid(t("memory_change.project_scope_global"))
+        return content
+    if content.scopes:
+        return content
+    return dataclasses.replace(content, scopes=(ScopeBinding(SCOPE_WITHOUT_VALUE),))
 
 
 def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: str | None) -> dict[str, Any]:
@@ -138,7 +146,7 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: st
         if any(key in subject for key in ("memory_id", "base_version", "base_hash")):
             raise RequestInvalid(t("memory_change.create_has_base"))
         memory_id = new_memory_id()
-        new = MemoryContent.parse(subject.get("memory"), today=today)
+        new = _scoped(MemoryContent.parse(subject.get("memory"), today=today), project)
     else:
         base = _base(subject, project)
         memory_id = base.memory_id
@@ -147,11 +155,9 @@ def build_subject(subject: Mapping[str, Any], *, project: str | None, run_id: st
                 raise RequestInvalid(t("memory_change.expire_has_memory"))
             new = None
         else:
-            new = MemoryContent.parse(subject.get("memory"), today=today, base=base.content)
+            new = _scoped(MemoryContent.parse(subject.get("memory"), today=today, base=base.content), project)
             if content_hash(project, new) == base.content_hash:
                 raise RequestInvalid(t("memory_change.no_change"))
-    if new is not None:
-        _check_scopes(new, project)
     # Decision 3: a secret-shaped value in what the request adds is refused, not masked.
     scanned = "\n".join([new.text() if new else "", reason])
     if found := secret_shapes(scanned):

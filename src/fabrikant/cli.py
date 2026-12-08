@@ -615,7 +615,7 @@ def _print_memory_review(review: dict) -> None:
 
 
 def cmd_memory(args):
-    """Project memories (ADR 0079): list | show <id> (every version) | delete <id> (hard delete, as the local admin).
+    """Project memories (ADR 0079): list | show <id> (every version).
     Memories are written through ``memory_change`` decision requests only (``fabrikant requests``)."""
     try:
         if args.action == "list":
@@ -629,7 +629,7 @@ def cmd_memory(args):
         if not args.id:
             print(t("cli.memory_id_required"))
             sys.exit(2)
-        if args.action == "show":
+        if args.action == "show":  # the only other action
             detail = memory_api.detail_payload(args.id)
             for version in detail["history"]:
                 print(
@@ -640,8 +640,6 @@ def cmd_memory(args):
             for req in detail["open_requests"]:
                 print(t("cli.memory_open_request", id=req["id"], summary=req["summary"]))
             return
-        result = memory_api.delete_payload(args.id, Actor.human(_cli_actor(), auth.ADMIN))
-        print(t("cli.memory_deleted", id=args.id, n=result["deleted_versions"]))
     except (DecisionError, ValueError) as e:
         print(t("cli.error", error=e))
         sys.exit(1)
@@ -1008,7 +1006,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_requests)
 
     p = sub.add_parser("memory", help=t("cli.help.memory"))
-    p.add_argument("action", choices=["list", "show", "delete"])
+    p.add_argument("action", choices=["list", "show"])
     p.add_argument("id", nargs="?", default="")
     p.add_argument("--status", default=None, help=t("cli.help.memory_status"))
     p.add_argument("--project", default=None)

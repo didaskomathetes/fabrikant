@@ -8,7 +8,7 @@ b. the decision rules come from the framework: a rejection needs a note, only a 
    agent, the API token or a viewer);
 c. security: a secret is refused, a stale update is refused at creation and becomes stale at the response, a viewer
    cannot propose through the chat, a request about a memory must name its project;
-d. an admin's hard delete removes every version while a run's references stay; nobody else may delete;
+d. nothing deletes a memory: ``expire`` is the only way out of use, and no API, UI or CLI path removes a version;
 e. reading: list (project, status, kind) and detail with history, for every signed-in user; the JSON store reports
    memory as unsupported.
 """
@@ -20,7 +20,7 @@ import json
 import pytest
 from helpers import not_none
 from mcp.server.mcpserver.exceptions import ToolError
-from sqlalchemy import insert, select
+from sqlalchemy import select
 from test_auth import _login, local_url  # noqa: F401
 from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 
@@ -38,10 +38,10 @@ from fabrikant.decisions.model import (
     RequestInvalid,
 )
 from fabrikant.memory import api as memory_api
-from fabrikant.memory.model import MemoryNotFound, MemoryUnsupported
+from fabrikant.memory.model import MemoryUnsupported
 from fabrikant.memory.store import memory_store
 from fabrikant.runmodel import DecisionStatus, MemoryStatus
-from fabrikant.runschema import memories, memory_scopes, memory_tags, run_memory_refs
+from fabrikant.runschema import memories
 from fabrikant.runstore_sql import store_for_url
 
 S = DecisionStatus
@@ -340,58 +340,10 @@ def test_a_request_made_for_a_run_records_the_run(project):
     assert _current(req.subject["memory_id"])["source_run_id"] == "20261208-build"
 
 
-# ---------------------------------------------------------------- d. hard delete
-
-
-def _sql():
-    return store_for_url(config.db_url())
-
-
-def test_hard_delete_removes_every_version_and_the_refs_stay(project):
-    from helpers import put_run
-
-    mid = _create()
-    _approve(_update(mid, body="second"))
-    pending = _update(mid, body="third")
-    put_run(project, {"id": "20261208-000000-t", "loop": "t", "status": "pass", "started": "2026-12-08T00:00:00"})
-    v2 = _current(mid)
-    with _sql().write_tx() as conn:
-        conn.execute(
-            insert(run_memory_refs).values(
-                run_id="20261208-000000-t", memory_id=mid, version=2, content_hash=v2["content_hash"]
-            )
-        )
-    admin = Actor.human("ada", auth.ADMIN)
-    assert memory_api.delete_payload(mid, admin) == {"ok": True, "memory_id": mid, "deleted_versions": 2}
-
-    with pytest.raises(MemoryNotFound):
-        memory_api.detail_payload(mid)
-    with _sql().read_tx() as conn:
-        assert conn.execute(select(memories).where(memories.c.memory_id == mid)).all() == []
-        assert conn.execute(select(memory_scopes)).all() == [] and conn.execute(select(memory_tags)).all() == []
-    assert memory_store().run_refs("20261208-000000-t") == [
-        {"run_id": "20261208-000000-t", "memory_id": mid, "version": 2, "content_hash": v2["content_hash"]}
-    ]
-    assert "deleted" in service.detail(pending.id)["stale_reason"]
-    assert _approve(pending).status is S.STALE
-    with pytest.raises(MemoryNotFound):
-        memory_api.delete_payload(mid, admin)
-
-
-@pytest.mark.parametrize(
-    "actor", [ANN, Actor.human("vera", auth.VIEWER), Actor.machine("api:token"), Actor.agent("chat:ada")]
-)
-def test_only_an_admin_hard_deletes(project, actor):
-    mid = _create()
-    with pytest.raises(RequestForbidden):
-        memory_api.delete_payload(mid, actor)
-    assert _current(mid)["version"] == 1
-
-
 # ---------------------------------------------------------------- HTTP
 
 
-def test_http_every_signed_in_user_reads_only_an_admin_deletes(local_url, project, monkeypatch):
+def test_http_every_signed_in_user_reads_and_nobody_deletes(local_url, project, monkeypatch):
     mid = _create()
     viewer = _login(local_url, auth.VIEWER)
     status, body, _ = _req(f"{local_url}{PATH}?project={project}", headers=viewer)
@@ -402,22 +354,15 @@ def test_http_every_signed_in_user_reads_only_an_admin_deletes(local_url, projec
     assert _req(f"{local_url}{PATH}?status=bogus", headers=viewer)[0] == 400
     assert _req(f"{local_url}{PATH}/mem_{'0' * 24}", headers=viewer)[0] == 404
 
-    for role in (auth.VIEWER, auth.OPERATOR):
-        assert _req(f"{local_url}{PATH}/{mid}", "DELETE", headers=_login(local_url, role))[0] == 403
-    monkeypatch.setenv("FABRIKANT_TOKEN", "machine-token-123")
-    token = {"Authorization": "Bearer machine-token-123"}
-    status, body, _ = _req(f"{local_url}{PATH}/{mid}", "DELETE", headers=token)
-    assert status == 403 and "admin" in json.loads(body)["error"]  # the token is admin, but no person
-    status, body, _ = _req(f"{local_url}{PATH}/{mid}", "DELETE", headers=_login(local_url, auth.ADMIN))
-    assert status == 200 and json.loads(body)["deleted_versions"] == 1
-    assert _req(f"{local_url}{PATH}/{mid}", headers=viewer)[0] == 404
+    # No delete route (deletion follows in a step of its own): not even an admin removes a version.
+    assert _req(f"{local_url}{PATH}/{mid}", "DELETE", headers=_login(local_url, auth.ADMIN))[0] == 404
+    assert _req(f"{local_url}{PATH}/{mid}", headers=viewer)[0] == 200
 
 
-def test_http_without_auth_the_local_caller_reads_and_deletes(fabrikant_url, project):
+def test_http_without_auth_the_local_caller_reads(fabrikant_url, project):
     mid = _create()
     assert json.loads(_req(f"{fabrikant_url}{PATH}")[1])["items"][0]["memory_id"] == mid
-    status, body, _ = _req(f"{fabrikant_url}{PATH}/{mid}", "DELETE", headers={"Origin": fabrikant_url})
-    assert status == 200, body
+    assert _req(f"{fabrikant_url}{PATH}/{mid}", "DELETE", headers={"Origin": fabrikant_url})[0] == 404
 
 
 # ---------------------------------------------------------------- agents: stdio MCP and the chat copilot
@@ -498,7 +443,7 @@ def test_the_chat_masks_and_reports_errors_as_tool_errors(project, monkeypatch):
 # ---------------------------------------------------------------- CLI
 
 
-def test_cli_lists_shows_and_deletes_as_the_local_admin(project, capsys):
+def test_cli_lists_and_shows_and_has_no_delete(project, capsys):
     mid = _create()
     pending = _update(mid, body="second")
     parser = cli.build_parser()
@@ -513,11 +458,8 @@ def test_cli_lists_shows_and_deletes_as_the_local_admin(project, capsys):
     args.func(args)
     out = capsys.readouterr().out
     assert "update" in out and "+second" in out
-    args = parser.parse_args(["memory", "delete", mid])
-    args.func(args)
-    assert "1 version" in capsys.readouterr().out
     with pytest.raises(SystemExit):
-        args.func(args)
+        parser.parse_args(["memory", "delete", mid])
 
 
 # ---------------------------------------------------------------- e. the JSON store
@@ -540,6 +482,10 @@ def test_memory_statuses_match_the_schema():
 
 
 # ---------------------------------------------------------------- review fixes
+
+
+def _sql():
+    return store_for_url(config.db_url())
 
 
 def _all_versions() -> list:
@@ -627,69 +573,30 @@ def test_open_requests_are_found_beyond_the_first_page(project, monkeypatch):
     assert [r["id"] for r in memory_api.detail_payload(mid)["open_requests"]] == [wanted.id]
 
 
-def test_hard_delete_locks_first_and_deletes_by_subquery(project):
-    """The statement order that closes the race with a concurrent update (PostgreSQL, READ COMMITTED): lock the
-    versions, then delete children and versions selected afresh in each statement — never by an id list read before."""
-    from sqlalchemy import event
+def test_a_project_memory_without_scopes_is_bound_to_its_project_before_it_is_hashed(project):
+    """User decision on #382: no scopes = an explicit ``{type: project}`` binding, part of the hash; a global memory
+    stays without bindings."""
+    from fabrikant.memory.model import content_hash
 
-    mid = _create()
-    engine = _sql().engine
-    statements: list[str] = []
+    unscoped = {k: v for k, v in CONTENT.items() if k != "scopes"}
+    req = memory_change.propose(AGENT, op="create", project=project, memory=unscoped)
+    assert req.subject["new"]["scopes"] == [{"type": "project", "value": ""}]
+    _approve(req)
+    stored = not_none(memory_store().current(req.subject["memory_id"]))
+    assert [b.to_dict() for b in stored.content.scopes] == [{"type": "project", "value": ""}]
+    assert stored.content_hash == content_hash(project, stored.content) == req.subject["new"]["content_hash"]
 
-    def capture(conn, cursor, statement, *args):
-        statements.append(" ".join(statement.split()).upper())
+    explicit = memory_change.propose(AGENT, op="create", project=project, memory={**unscoped, "scopes": []})
+    assert explicit.subject["new"]["scopes"] == [{"type": "project", "value": ""}]
+    cleared = _update(stored.memory_id, scopes=[], body="changed")  # clearing the bindings means the project again
+    assert cleared.subject["new"]["scopes"] == [{"type": "project", "value": ""}]
+    with pytest.raises(RequestInvalid, match="leaves the memory as it is"):
+        _update(stored.memory_id, scopes=[])
 
-    event.listen(engine, "before_cursor_execute", capture)
-    try:
-        memory_api.delete_payload(mid, Actor.human("ada", auth.ADMIN))
-    finally:
-        event.remove(engine, "before_cursor_execute", capture)
-    work = [s for s in statements if "MEMOR" in s]
-    assert work[0].startswith("SELECT") and "FROM MEMORIES" in work[0]
-    if engine.dialect.name == "postgresql":
-        assert "FOR UPDATE" in work[0]
-    deletes = [s for s in work if s.startswith("DELETE")]
-    assert [d.split()[2] for d in deletes] == ["MEMORY_SCOPES", "MEMORY_TAGS", "MEMORIES"]
-    assert all("IN (SELECT" in d for d in deletes[:2])
+    glob = memory_change.propose(AGENT, op="create", project=None, memory=unscoped)
+    assert glob.subject["new"]["scopes"] == []
 
 
-def test_hard_delete_also_removes_a_version_an_update_committed_meanwhile(project):
-    """Race: an approved update holds the current version locked and inserts version 2 while the admin deletes. The
-    delete waits for it and removes version 2 as well — no version survives with a dangling ``supersedes_id``."""
-    import dataclasses
-    import threading
-
-    from fabrikant.memory.model import new_version_id
-    from fabrikant.memory.store import MemoryStore
-
-    mid = _create()
-    inserted, errors = threading.Event(), []
-
-    def update() -> None:
-        try:
-            with _sql().write_tx() as conn:
-                current = not_none(MemoryStore.lock_current(conn, mid))
-                MemoryStore.supersede(conn, current.id)
-                MemoryStore.insert(conn, dataclasses.replace(current, id=new_version_id(), version=2))
-                inserted.set()
-                threading.Event().wait(0.5)  # the delete starts while this transaction is open
-        except Exception as e:  # noqa: BLE001 — reported below
-            errors.append(e)
-            inserted.set()
-
-    def remove() -> None:
-        inserted.wait(10)
-        try:
-            memory_api.delete_payload(mid, Actor.human("ada", auth.ADMIN))
-        except Exception as e:  # noqa: BLE001 — reported below
-            errors.append(e)
-
-    threads = [threading.Thread(target=update), threading.Thread(target=remove)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(30)
-    assert errors == []
-    with _sql().read_tx() as conn:
-        assert conn.execute(select(memories).where(memories.c.memory_id == mid)).all() == []
-        assert conn.execute(select(memory_scopes)).all() == [] and conn.execute(select(memory_tags)).all() == []
+def test_kept_bindings_are_not_replaced(project):
+    req = memory_change.propose(AGENT, op="create", project=project, memory=CONTENT)
+    assert req.subject["new"]["scopes"] == CONTENT["scopes"]
