@@ -74,6 +74,7 @@ def test_template_defaults_cover_all_placeholders(name):
     assert unresolved <= {
         "issue_number",
         "issue_title",
+        "issue_body",
         "run_id",
         "pr_number",
         "pr_title",
@@ -298,6 +299,10 @@ def test_commit_add_param_default_and_override(name):
 HOST_SHELL_STEPS = {
     ("review-pr", "escalation-check"),
     ("bugfix-hitm", "intent-scope"),
+    ("bugfix-hitm", "show-test"),
+    ("bugfix-hitm", "snapshot"),
+    ("bugfix-hitm", "root-cause-unchanged"),
+    ("bugfix-hitm", "show-fix"),
     ("bugfix-hitm", "pin-ref"),
     ("bugfix-hitm", "pin-intact"),
     ("bugfix-hitm", "clean-notes"),

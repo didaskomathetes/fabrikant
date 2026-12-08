@@ -677,6 +677,7 @@
   "template/bugfix-hitm/review_context": {},
   "template/bugfix-hitm/reviewer_backend": {},
   "template/bugfix-hitm/reviewer_model": {"required": true},
+  "template/bugfix-hitm/skip_blocked": {},
   "template/bugfix-hitm/test_cmd": {"required": true},
   "template/bugfix-hitm/test_pathspec": {"required": true},
   "template/bugfix-hitm/title_prefix": {},
