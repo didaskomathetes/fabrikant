@@ -103,7 +103,7 @@ resolves models.
    and `opencode-go`). The backend registers the connection under a safe internal name; the
    connection name in the spec and the UI stays as the administrator chose it.
 4. **Per-model pricing:** the optional pricing entries of a `models` entry feed the run cost
-   (the motivation of ADR 0081, proposed). For DB connections they replace the per-connection
+   (the motivation of the proposed run-cost pricing ADR). For DB connections they replace the per-connection
    `FABRIKANT_LLM_<NAME>_COST_JSON` environment variable.
 5. **API and UI:** the `PUT /api/connections/<name>` payload gains `models`; `GET` returns them; the
    settings dialog edits the list; the chat picks the model per provider.
