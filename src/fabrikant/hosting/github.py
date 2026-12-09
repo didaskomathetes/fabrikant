@@ -168,23 +168,28 @@ def _review_from(raw: dict) -> Review:
 MERGE_QUEUE_RULE = "merge_queue"  # ruleset rule type: merges into the branch must go through a merge queue
 REMOVED_REASON_MERGED = "merged"  # GitHub also logs a removal when the queue merged the pull request
 _REMOVED_EVENT = "RemovedFromMergeQueueEvent"
+_ADDED_EVENT = "AddedToMergeQueueEvent"
+_HEAD_CHANGE_EVENTS = frozenset({"PullRequestCommit", "HeadRefForcePushedEvent"})
 _NO_REASON = "no reason given"
 
-# The last queue event or head change of the pull request: a removal is "for the current head" only when no
-# commit or force push came after it.
-_MERGE_QUEUE_STATUS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
+# The recent queue events and head changes of the pull request (oldest first). A removal is "for the current head"
+# only when no commit or force push lies between the pull request's last addition to the queue and the removal:
+# GitHub also dequeues a queued pull request *because* someone pushed to it, and that removal is not a verdict on
+# the new head.
+_TIMELINE_WINDOW = 20
+_MERGE_QUEUE_STATUS_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
       merged
-      mergeQueueEntry { state position }
-      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
-                                         PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
-        nodes { __typename ... on RemovedFromMergeQueueEvent { reason createdAt } }
-      }
-    }
-  }
-}
+      mergeQueueEntry {{ state position }}
+      timelineItems(last: {_TIMELINE_WINDOW}, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
+                                               PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        nodes {{ __typename ... on RemovedFromMergeQueueEvent {{ reason }} }}
+      }}
+    }}
+  }}
+}}
 """
 _PR_ID_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -228,17 +233,28 @@ def _merge_queue_from_rules(rules: Any) -> MergeQueue | None:
     return None
 
 
+def _removal_reason(nodes: list) -> str:
+    """The reason of a removal that applies to the current head ("" = none): the last timeline item is a removal
+    and, going back, the pull request's addition to the queue comes before any commit or force push."""
+    items = [n for n in nodes if isinstance(n, dict)]
+    if not items or items[-1].get("__typename") != _REMOVED_EVENT:
+        return ""
+    for item in reversed(items[:-1]):
+        kind = item.get("__typename")
+        if kind == _ADDED_EVENT:
+            break
+        if kind in _HEAD_CHANGE_EVENTS:
+            return ""  # the push dequeued it: a new head, not a verdict on it
+    reason = str(items[-1].get("reason") or "").strip()
+    return "" if reason.lower() == REMOVED_REASON_MERGED else reason or _NO_REASON
+
+
 def _status_from(pr: dict) -> MergeQueueStatus:
     entry = _entry_from(pr.get("mergeQueueEntry"))
     merged = pr.get("merged") is True
     nodes = (pr.get("timelineItems") or {}).get("nodes") or []
-    last = nodes[-1] if nodes and isinstance(nodes[-1], dict) else {}
-    reason, at = "", ""
-    if entry is None and not merged and last.get("__typename") == _REMOVED_EVENT:
-        raw_reason = str(last.get("reason") or "").strip()
-        if raw_reason.lower() != REMOVED_REASON_MERGED:
-            reason, at = raw_reason or _NO_REASON, str(last.get("createdAt") or "")
-    return MergeQueueStatus(entry=entry, merged=merged, removed_reason=reason, removed_at=at)
+    reason = "" if entry is not None or merged else _removal_reason(nodes)
+    return MergeQueueStatus(entry=entry, merged=merged, removed_reason=reason)
 
 
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.

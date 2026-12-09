@@ -944,6 +944,24 @@ def test_sync_base_never_updates_a_queued_pr(mod, fake_gh, mode):
     assert _calls_with(calls, f"labels/{mod.CONFLICT_LABEL}")  # not in conflict: a stale label goes
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"errors": [{"message": "Something went wrong"}], "data": None},
+        {"data": {"repository": {"pullRequest": None}}},
+    ],
+)
+def test_sync_base_unknown_queue_state_does_not_update(mod, fake_gh, answer):
+    """An answer without the PR must not read as "no queue": that would push a queued PR out of the queue."""
+    responses, calls = fake_gh
+    responses["graphql"] = answer
+    responses["compare/main..."] = {"behind_by": 3}
+    responses["repos/o/r/pulls/7"] = _rest_pr(state="behind")
+    out = mod.sync_base(REPO, 7, merge_queue="keep")
+    assert out["action"] == "pending"
+    assert not _calls_with(calls, "update-branch")
+
+
 def test_sync_base_skip_leaves_behind_prs_to_the_queue(mod, fake_gh):
     responses, calls = fake_gh
     responses["graphql"] = _queue_response(queue=True)

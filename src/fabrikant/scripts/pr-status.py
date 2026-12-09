@@ -484,6 +484,10 @@ query($owner: String!, $name: String!, $num: Int!) {
 """
 
 
+class MergeQueueUnknown(Exception):
+    """The merge-queue state of a PR could not be read."""
+
+
 def fetch_merge_queue(repo: str, num: int) -> tuple[bool, dict | None]:
     """(the PR's base requires a merge queue, the PR's queue entry or None)."""
     owner, name = repo.split("/", 1)
@@ -499,7 +503,10 @@ def fetch_merge_queue(repo: str, num: int) -> tuple[bool, dict | None]:
         "-F",
         f"num={num}",
     )
-    pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if data.get("errors") or not isinstance(pr, dict):
+        # an answer without the PR must not read as "no queue": updating a queued PR drops it from the queue
+        raise MergeQueueUnknown(str(data.get("errors") or "pull request missing in the answer")[:200])
     return pr.get("mergeQueue") is not None, pr.get("mergeQueueEntry")
 
 
@@ -537,7 +544,10 @@ def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL, merge_q
     cmp = _gh_json("api", f"repos/{repo}/compare/{pr['base']['ref']}...{head}")
     result = sync_decision(pr, int(cmp.get("behind_by") or 0))
     if result["action"] == "update" and merge_queue:
-        result = queue_sync_decision(*fetch_merge_queue(repo, num), merge_queue) or result
+        try:
+            result = queue_sync_decision(*fetch_merge_queue(repo, num), merge_queue) or result
+        except MergeQueueUnknown as e:
+            result = {"action": SYNC_PENDING, "reason": f"Merge-Queue-Status unbekannt, kein Update ({e})"}
     if result["action"] == "update":
         try:
             _gh_text("api", "-X", "PUT", f"repos/{repo}/pulls/{num}/update-branch", "-f", f"expected_head_sha={head}")

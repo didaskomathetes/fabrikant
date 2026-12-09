@@ -320,7 +320,7 @@ function kindBadge(rec, failedStatuses = FAILED_RUN_STATUSES) {
 // Verdict badge (business outcome, e.g. relay-audit `fail`) — independent of run status: a
 // green run may have published a negative verdict. Run: verdict of the last step that
 // reported one (mirror of runmodel.Run.verdict); step: its own.
-const VERDICT_TONES = { pass: "good", done: "good", fail: "bad", blocked: "bad" };
+const VERDICT_TONES = { pass: "good", done: "good", merged: "good", fail: "bad", blocked: "bad", removed: "bad" };
 function runVerdict(rec) {
   if (!rec) return "";
   if (rec.verdict) return rec.verdict;

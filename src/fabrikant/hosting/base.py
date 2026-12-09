@@ -246,7 +246,6 @@ class MergeQueueStatus:
     entry: MergeQueueEntry | None = None
     merged: bool = False
     removed_reason: str = ""
-    removed_at: str = ""
 
 
 @dataclass

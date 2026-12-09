@@ -30,7 +30,9 @@ merged with the latest base) and the queue's merge method applies (a different `
 
 - `auto`: merge directly exactly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms
   the queue through the rules API, remembers it per repo and branch for `_QUEUE_CACHE_TTL_S`, and enqueues — later
-  merges into that branch enqueue at once. A no-queue repo sees no extra request.
+  merges into that branch enqueue at once. A no-queue repo sees no extra request — except with `update_branch`:
+  there the step reads the rules first (one request per repo and branch per `_QUEUE_CACHE_TTL_S`), because updating a
+  queued PR would drop it from the queue.
 - `always`: detect the queue first (rules API, cached) and enqueue; no queue, or a host without merge queues
   (GitLab: merge trains are not supported), is an `environment` failure, never a direct merge.
 - `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
@@ -70,6 +72,10 @@ Emit = Callable[[str], None]
 # Merge queue per (provider, repo, branch): (expiry on the monotonic clock, queue or None = merges go directly).
 _queue_cache: dict[tuple[str, str, str], tuple[float, MergeQueue | None]] = {}
 _queue_cache_lock = threading.Lock()
+
+
+class _StaleQueue(Exception):
+    """An enqueue into a cached (possibly outdated) merge queue was rejected."""
 
 
 class _UpdateBranchError(Exception):
@@ -159,8 +165,10 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None))
     if queue_mode == QUEUE_ALWAYS:
         return merge.required()
-    if queue_mode == QUEUE_AUTO and _repo_has_known_queue(provider, repo):
-        queued = merge.if_known()
+    # `update_branch` makes the step ask first: updating a PR that sits in a queue gives it a new head, and
+    # GitHub drops it from the queue (and an update the queue does not need costs a CI run).
+    if queue_mode == QUEUE_AUTO and (step.get("update_branch") or _repo_has_known_queue(provider, repo)):
+        queued = merge.if_queue()
         if queued is not None:
             return queued
     return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge)
@@ -245,6 +253,11 @@ def _remember_queue(provider: Provider, repo: str, branch: str, queue: MergeQueu
         _queue_cache[_cache_key(provider, repo, branch)] = (time.monotonic() + _QUEUE_CACHE_TTL_S, queue)
 
 
+def _forget_queue(provider: Provider, repo: str, branch: str) -> None:
+    with _queue_cache_lock:
+        _queue_cache.pop(_cache_key(provider, repo, branch), None)
+
+
 def _repo_has_known_queue(provider: Provider, repo: str) -> bool:
     """Whether a branch of ``repo`` is known (cached, unexpired) to require a merge queue — without a request."""
     now = time.monotonic()
@@ -309,15 +322,29 @@ class _QueueMerge:
             )
         return self.enqueue(pr, queue)
 
-    def if_known(self) -> dict | None:
-        """``queue: auto`` with a queue already detected for this repo: enqueue if the PR's base has it, else
-        ``None`` (merge directly). A failed read falls back to the direct merge, which reports the host's answer."""
+    def if_queue(self) -> dict | None:
+        """``queue: auto`` and a queue is known or worth asking for: enqueue if the PR's base has one, else ``None``
+        (merge directly, exactly as without queues).
+
+        The queue comes from the cache; with ``update_branch`` an unknown base is detected (one cached rules read).
+        A failed read, or a host without merge queues, falls back to the direct merge, which reports the host's
+        answer. A queue that GitHub rejects the enqueue for may have been removed since it was cached: the entry is
+        dropped and the direct merge decides (a refusal there detects the queue again)."""
         try:
             pr = self.provider.get_pr(self.repo, self.pr_number)
-        except _HOST_ERRORS:
+            if self.step.get("update_branch"):
+                queue = detect_merge_queue(self.provider, self.repo, pr.base_ref)
+            else:
+                known, queue = _cached_queue(self.provider, self.repo, pr.base_ref)
+        except _HOST_ERRORS:  # includes HostingNotSupported
             return None
-        known, queue = _cached_queue(self.provider, self.repo, pr.base_ref)
-        return self.enqueue(pr, queue) if known and queue is not None else None
+        if queue is None:
+            return None
+        try:
+            return self.enqueue(pr, queue, cached=True)
+        except _StaleQueue:
+            _forget_queue(self.provider, self.repo, pr.base_ref)
+            return None
 
     def after_refusal(self) -> dict:
         """``queue: auto``: the host refused the direct merge because the base requires a merge queue."""
@@ -332,8 +359,10 @@ class _QueueMerge:
         _remember_queue(self.provider, self.repo, pr.base_ref, queue)
         return self.enqueue(pr, queue)
 
-    def enqueue(self, pr: PullRequest, queue: MergeQueue) -> dict:
-        """Idempotent: a merged PR is confirmed, a queued one left alone, a removed head reported; else enqueue."""
+    def enqueue(self, pr: PullRequest, queue: MergeQueue, *, cached: bool = False) -> dict:
+        """Idempotent: a merged PR is confirmed, a queued one left alone, a removed head reported; else enqueue.
+
+        ``cached``: ``queue`` may be stale; a rejected enqueue then raises :class:`_StaleQueue` instead of failing."""
         notes = self._notes(queue)
         try:
             status = self.provider.merge_queue_status(self.repo, self.pr_number)
@@ -356,6 +385,8 @@ class _QueueMerge:
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
+            if cached:
+                raise _StaleQueue from e
             return failed(t("steps.pr_merge.queue_rejected", pr_number=n, detail=e.detail[:300]), FailureKind.OUTCOME)
         except _HOST_ERRORS as e:
             return _host_failure(e, n)

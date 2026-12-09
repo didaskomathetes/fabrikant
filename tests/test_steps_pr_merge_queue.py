@@ -52,6 +52,7 @@ class QueueHost(BaseProvider):
         self.removed_reason = ""
         self.calls: list[str] = []
         self.move_head_on_get = False  # a push lands between reading the PR and enqueueing
+        self.reject_enqueue = False  # the host refuses every enqueue (e.g. the queue rule was removed)
 
     def parse_repo(self, ref):
         owner, _, name = ref.partition("/")
@@ -101,6 +102,8 @@ class QueueHost(BaseProvider):
 
     def enqueue_pr(self, ref, number, *, expected_head_sha):
         self.calls.append(f"enqueue_pr:{expected_head_sha}")
+        if self.reject_enqueue:
+            raise EnqueueRejected("Pull request is not in a mergeable state")
         if expected_head_sha != self.head:
             raise EnqueueRejected("Head sha didn't match expected head sha")
         if self.entry is None:
@@ -222,6 +225,49 @@ def test_method_conflict_and_update_branch_are_warnings(monkeypatch):
     assert "'merge'" in res["summary"] and "'squash'" in res["summary"]
 
 
+def test_auto_with_update_branch_enqueues_without_updating_the_branch(monkeypatch):
+    """An update gives a queued PR a new head, and GitHub drops it from the queue: ask for the queue first."""
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch, {"update_branch": True})
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert "update_branch" not in host.calls and "merge_pr" not in host.calls
+    assert host.calls == ["get_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+
+
+def test_auto_with_update_branch_and_no_queue_updates_then_merges(monkeypatch):
+    host = QueueHost()
+    monkeypatch.setattr(pr_merge, "_update_branch_if_behind", lambda *a: host.calls.append("update_branch") or "")
+    res = _run(host, monkeypatch, {"update_branch": True})
+    assert res["ok"] is True and "verdict" not in res and host.merged
+    assert host.calls == ["get_pr", "merge_queue", "update_branch", "merge_pr"]
+
+
+def test_auto_with_update_branch_on_a_host_without_queues_merges_directly(monkeypatch):
+    host = QueueHost()
+    host.merge_queue = lambda ref, branch: (_ for _ in ()).throw(HostingNotSupported("no merge trains"))
+    monkeypatch.setattr(pr_merge, "_update_branch_if_behind", lambda *a: "")
+    assert _run(host, monkeypatch, {"update_branch": True})["ok"] is True and host.merged
+
+
+def test_stale_cached_queue_falls_back_to_the_direct_merge(monkeypatch):
+    """The queue rule was removed after it was cached: GitHub rejects the enqueue; the direct merge decides."""
+    host = QueueHost(SQUASH_QUEUE)
+    _run(host, monkeypatch)  # detects and caches the queue
+    host.queues, host.entry, host.reject_enqueue = {}, None, True
+    host.calls.clear()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and "verdict" not in res and host.merged
+    assert host.calls[-1] == "merge_pr"
+    assert not pr_merge._repo_has_known_queue(host, REPO)
+
+
+def test_enqueue_rejected_without_a_cached_queue_is_an_outcome_failure(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    host.reject_enqueue = True
+    res = _run(host, monkeypatch)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
 def test_matching_method_is_no_warning(monkeypatch):
     host = QueueHost(SQUASH_QUEUE)
     emitted: list[str] = []
@@ -326,8 +372,8 @@ RULES = [
 ]
 
 
-def _status(entry=None, merged=False, last=None) -> dict:
-    nodes = [last] if last else []
+def _status(entry=None, merged=False, last=None, nodes=None) -> dict:
+    nodes = nodes if nodes is not None else [last] if last else []
     pr = {"merged": merged, "mergeQueueEntry": entry, "timelineItems": {"nodes": nodes}}
     return {"data": {"repository": {"pullRequest": pr}}}
 
@@ -411,7 +457,7 @@ def test_github_no_merge_queue_rule(github):
             _status(
                 last={"__typename": "RemovedFromMergeQueueEvent", "reason": "failed status checks", "createdAt": "T"}
             ),
-            MergeQueueStatus(removed_reason="failed status checks", removed_at="T"),
+            MergeQueueStatus(removed_reason="failed status checks"),
         ),
         (
             _status(last={"__typename": "RemovedFromMergeQueueEvent", "reason": None}),
@@ -427,6 +473,31 @@ def test_github_merge_queue_status(github, status, expected):
     (query,) = fake.graphql()
     assert query["variables"] == {"owner": "o", "name": "r", "number": 7}
     assert "REMOVED_FROM_MERGE_QUEUE_EVENT" in query["query"] and "PULL_REQUEST_COMMIT" in query["query"]
+
+
+def _event(kind: str, reason: str | None = None) -> dict:
+    return {"__typename": kind, "reason": reason} if reason is not None else {"__typename": kind}
+
+
+_ADDED, _COMMIT, _PUSH = "AddedToMergeQueueEvent", "PullRequestCommit", "HeadRefForcePushedEvent"
+_REMOVED = "RemovedFromMergeQueueEvent"
+
+
+@pytest.mark.parametrize(
+    ("nodes", "reason"),
+    [
+        ([_event(_COMMIT), _event(_ADDED), _event(_REMOVED, "failed status checks")], "failed status checks"),
+        ([_event(_ADDED), _event(_REMOVED, "failed status checks")], "failed status checks"),
+        ([_event(_REMOVED, "failed status checks")], "failed status checks"),  # addition beyond the window
+        ([_event(_ADDED), _event(_COMMIT), _event(_REMOVED, "failed status checks")], ""),  # the push dequeued it
+        ([_event(_ADDED), _event(_PUSH), _event(_REMOVED, "failed status checks")], ""),
+        ([_event(_ADDED), _event(_REMOVED, "failed status checks"), _event(_COMMIT)], ""),
+        ([_event(_ADDED), _event(_COMMIT), _event(_ADDED), _event(_REMOVED, "x")], "x"),  # queued again, removed again
+    ],
+)
+def test_github_removal_counts_only_for_the_head_that_was_queued(github, nodes, reason):
+    github(status=_status(nodes=nodes))
+    assert GitHubProvider().merge_queue_status(REPO, 7).removed_reason == reason
 
 
 def test_github_enqueue_sends_expected_head_oid(github):

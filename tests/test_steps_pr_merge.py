@@ -129,7 +129,9 @@ def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeabl
 def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
     """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``."""
     calls = []
-    seq = list(pr_seq)
+    # with `update_branch` the step first reads the PR and the base's merge-queue rules (the PR must not be
+    # updated if it is queued): that read takes the first PR of the sequence
+    seq = [pr_seq[0], *pr_seq]
 
     def _api(method, url, token, payload=None, accept=None):
         calls.append((method, url.split("/repos/o/r")[1], payload))
@@ -137,6 +139,8 @@ def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
             if update_exc:
                 raise update_exc
             return {"message": "Updating pull request branch."}
+        if "/rules/branches/" in url:
+            return []  # no merge queue
         if "/compare/" in url:
             return {"behind_by": behind_by}
         if method == "GET":
@@ -187,7 +191,7 @@ def test_update_branch_conflict_before_update(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD, False, "dirty")])
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and res["failure_kind"] == "outcome"
-    assert len(calls) == 1  # kein compare/update/merge
+    assert not any("/compare/" in u or u.endswith(("/update-branch", "/merge")) for _, u, _ in calls)
 
 
 def test_update_branch_unmergeable_after_update(monkeypatch):
@@ -238,6 +242,9 @@ def test_update_branch_unsupported_merges_without_it(monkeypatch):
 
         def update_branch(self, repo, number, *, expected_head_sha=None):
             raise HostingNotSupported("gitlab: update_branch")
+
+        def merge_queue(self, repo, branch):
+            raise HostingNotSupported("gitlab: merge trains")
 
         def merge_pr(self, repo, number, *, method="squash", sha=None):
             merged.append(number)
