@@ -245,8 +245,9 @@ The token exposure stated in the 2026-11-25 amendment becomes a hard gate instea
 through a `sandbox:` block: `image` — the **name** of an operator-configured image, never an image
 reference — and the resource caps `memory` and `cpus`. The deployment maps names to references
 (ideally pinned by digest) with one environment variable per name
-(`FABRIKANT_SANDBOX_IMAGE_<NAME>`); an unknown name is a spec validation error, and nothing from
-the spec reaches the Docker or Kubernetes runtime unresolved. The deployment keeps the defaults
+(`FABRIKANT_SANDBOX_IMAGE_<NAME>`); an unknown name is a spec validation error where the sandbox is
+enabled (a warning elsewhere, since the image is never used there); a run fails closed either way, and
+nothing from the spec reaches the Docker or Kubernetes runtime unresolved. The deployment keeps the defaults
 (`FABRIKANT_SANDBOX_IMAGE`, `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS`) for every project
 and step without overrides, and may bound the overrides (ceiling, follow-up #414).
 
