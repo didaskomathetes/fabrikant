@@ -32,13 +32,15 @@ header {
 .chatbar-right { display: flex; align-items: center; gap: 8px; }
 .llm-sel { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; }
 .llm-label { color: var(--dim); font-size: 11px; letter-spacing: 1px; }
-#llmselect {
+#llmselect, #llmmodelselect {
   background: var(--panel2); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 8px; font-family: var(--mono); font-size: 12px;
   cursor: pointer; max-width: 260px;
 }
-#llmselect:focus { outline: none; border-color: var(--acc); }
-#llmselect:disabled { opacity: .5; cursor: not-allowed; }
+#llmselect:focus, #llmmodelselect:focus { outline: none; border-color: var(--acc); }
+#llmselect:disabled, #llmmodelselect:disabled { opacity: .5; cursor: not-allowed; }
+/* Model picker (ADR 0052 amendment): only for providers that carry a model list. */
+#llmmodelselect.hidden { display: none; }
 main { flex: 1; display: flex; overflow: hidden; }
 .col {
   overflow-y: auto; padding: 14px;
@@ -592,7 +594,7 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .connform { display: grid; grid-template-columns: 130px 1fr; gap: 8px 10px; align-items: center;
   border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; background: var(--panel); }
 .connform h3 { grid-column: 1 / -1; margin: 0; font-size: 13px; }
-.connform input[type=text], .connform input[type=password], .connform select {
+.connform input[type=text], .connform input[type=password], .connform select, .connform textarea {
   width: 100%; box-sizing: border-box; background: #0a0c0e; color: var(--text);
   border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-family: var(--mono); }
 .connform .connbuttons { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }

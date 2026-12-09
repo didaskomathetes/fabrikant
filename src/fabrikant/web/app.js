@@ -76,7 +76,10 @@ function i18nApply() {
   document.title = t("app.title");
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
-  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle);
+    if (el.hasAttribute("aria-label")) el.setAttribute("aria-label", el.title); // controls named only by their title
+  });
   $("#langtoggle").textContent = i18n.lang.toUpperCase();
   renderProjects();
   if (state.selected) {
@@ -3819,7 +3822,8 @@ const connNote = (id, key, text) =>
 
 function connForm(c) {
   const isNew = !c || c.source === "env";
-  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", username: "", secret_set: false, is_default: false };
+  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", models: [], username: "", secret_set: false, is_default: false };
+  connFormBase = cur.models || []; // the stored entries: an unchanged id keeps its pricing fields
   const kindOpts = ["agent", "llm"].map((k) =>
     `<option value="${k}"${cur.kind === k ? " selected" : ""}>${esc(t(`settings.kind.${k}`))}</option>`).join("");
   const field = (id, label, val, extra = "") =>
@@ -3833,6 +3837,12 @@ function connForm(c) {
     field("endpoint", t("settings.endpoint"), cur.endpoint, 'aria-describedby="cf-endpoint-hint"') +
     connNote("cf-endpoint-hint", "settings.endpointHint", t("settings.endpointHint")) +
     field("model", t("settings.model"), cur.model) +
+    // Model list (ADR 0052 amendment): one model id per line, LLM connections only.
+    `<span id="cf-models-row" style="display:contents">` +
+    `<label for="cf-models">${esc(t("settings.models"))}</label>` +
+    `<textarea id="cf-models" rows="3" aria-describedby="cf-models-hint">${esc(connModelsText(connFormBase))}</textarea>` +
+    connNote("cf-models-hint", "settings.modelsHint", t("settings.modelsHint")) +
+    `</span>` +
     `<span id="cf-username-row" style="display:contents">${field("username", t("settings.username"), cur.username)}</span>` +
     `<label for="cf-secret">${esc(t("settings.secret"))}</label><input id="cf-secret" type="password" autocomplete="new-password" ` +
     `placeholder="${esc(cur.secret_set && !isNewOverride(c) ? t("settings.secretKeep") : "")}">` +
@@ -3856,12 +3866,21 @@ function syncSecretHint() {
 // Env connections don't deliver a secret: an override starts without a stored secret.
 const isNewOverride = (c) => !!c && c.source === "env";
 
-// Driver selection and username field depend on the kind (agent/llm).
+// The model entries the open connection form started from (ADR 0052 amendment): an id kept
+// unchanged on save keeps its stored entry (pricing fields and all); a new id becomes {"id": …}.
+let connFormBase = [];
+
+// Model entries → the textarea content (one id per line).
+const connModelsText = (models) =>
+  (models || []).map((m) => (typeof m === "string" ? m : m.id)).filter(Boolean).join("\n");
+
+// Driver selection, username and model-list fields depend on the kind (agent/llm).
 function syncConnDriver(selected) {
   const kind = $("#cf-kind").value;
   $("#cf-driver").innerHTML = (connData.drivers[kind] || []).map((d) =>
     `<option value="${esc(d)}"${d === selected ? " selected" : ""}>${esc(d)}</option>`).join("");
   $("#cf-username-row").style.display = kind === "agent" ? "contents" : "none";
+  $("#cf-models-row").style.display = kind === "llm" ? "contents" : "none";
   syncEndpointHint();
 }
 
@@ -3883,6 +3902,14 @@ async function saveConnection(e) {
   };
   if (val("secret")) body.secret = $("#cf-secret").value;
   if ($("#cf-clear")?.checked) body.clear_secret = true;
+  // LLM connections carry the model list (one id per line); agent connections omit it, so a
+  // stored list survives (the server keeps it when the payload has no `models`).
+  if (body.kind === "llm") {
+    body.models = $("#cf-models").value.split("\n").map((s) => s.trim()).filter(Boolean).map((id) => {
+      const prev = connFormBase.find((m) => (typeof m === "string" ? m : m.id) === id);
+      return prev && typeof prev === "object" ? prev : { id };
+    });
+  }
   try {
     await api(`/api/connections/${encodeURIComponent(val("name"))}`, {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -4034,7 +4061,33 @@ function clearLlm() {
   if (!sel) return;
   sel.innerHTML = "";
   sel.disabled = true;
+  const modelSel = $("#llmmodelselect");
+  if (modelSel) {
+    modelSel.innerHTML = "";
+    modelSel.classList.add("hidden");
+  }
   $("#llmhint").hidden = true;
+}
+
+// Model picker for the chosen provider (ADR 0052 amendment): shown only when that provider
+// carries a models list; the selection mirrors the persisted active model ("" = provider default).
+function renderModelPicker(providers, data) {
+  const sel = $("#llmmodelselect");
+  if (!sel) return;
+  const name = $("#llmselect").value || data.active;
+  const prov = providers.find((p) => p.name === name);
+  const models = (prov && prov.models) || [];
+  if (!models.length) {
+    sel.innerHTML = "";
+    sel.classList.add("hidden");
+    return;
+  }
+  const ids = models.map((m) => (typeof m === "string" ? m : m.id)).filter(Boolean);
+  const active = data.active === name ? data.active_model || (prov && prov.model) || "" : "";
+  if (active && !ids.includes(active)) ids.unshift(active); // an active model outside the list still shows
+  sel.innerHTML = ids.map((id) => `<option value="${esc(id)}"${id === active ? " selected" : ""}>${esc(id)}</option>`).join("");
+  sel.disabled = !data.active;
+  sel.classList.remove("hidden");
 }
 
 // Lists exactly what the chat can switch between (GET /api/llm: LLM providers, not agent connections).
@@ -4057,22 +4110,29 @@ async function refreshLlm() {
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
     if (!sel.value && prev && data.active) sel.value = prev;
     sel.disabled = !providers.length;
+    renderModelPicker(providers, data);
     // Nothing selectable: point to Settings — only for whoever can add a connection there.
     hint.hidden = providers.length > 0 || !canEditConnections();
   } catch (e) {
     if (seq !== llmSeq) return;
     sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
+    const modelSel = $("#llmmodelselect");
+    if (modelSel) {
+      modelSel.innerHTML = "";
+      modelSel.classList.add("hidden");
+    }
     hint.hidden = true;
   }
 }
 
-async function setLlm(name) {
+// Switch the active provider (and optionally its model): one persisted active choice (ADR 0052 §5).
+async function setLlm(name, model = "") {
   try {
     await api("/api/llm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: name }),
+      body: JSON.stringify(model ? { provider: name, model } : { provider: name }),
     });
     await refreshLlm();
   } catch (e) {
@@ -4275,6 +4335,7 @@ $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").c
 $("#schedclose").addEventListener("click", () => setSchedule(false));
 $("#chatform").addEventListener("submit", chatSend);
 $("#llmselect").addEventListener("change", (e) => setLlm(e.target.value));
+$("#llmmodelselect").addEventListener("change", (e) => setLlm($("#llmselect").value, e.target.value));
 $("#langtoggle").addEventListener("click", toggleLang);
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString(i18nLocale()); }, 1000);
