@@ -26,7 +26,7 @@ class _Resp:
         return False
 
 
-def _answer(monkeypatch, status=None, exc=None):
+def _answer(monkeypatch, status: int = 0, exc: Exception | None = None):
     seen = {}
 
     def urlopen(req, timeout):
