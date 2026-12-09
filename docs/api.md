@@ -46,7 +46,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/llm` | GET | — | viewer | LLM providers (with their models, never the key) + active provider/model |
 | `/api/llm` | POST | `{"provider", "model"}` | admin | Set the active LLM provider and model (persisted) |
 | `/api/connections` | GET | — | viewer | Named connections without their secrets, plus the selectable drivers (ADR 0052) |
-| `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it |
+| `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,"models"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; a missing `models` keeps the stored model list |
 | `/api/connections/<name>` | DELETE | — | admin | Delete a connection |
 | `/api/decision-requests?status=&kind=&project=&run_id=&order=&limit=&cursor=` | GET | — | viewer | Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; `all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` overrides); keyset-paged → `{items, next_cursor}` |
 | `/api/decision-requests` | POST | `{"kind","subject","project"?,"context"?}` | operator | Create a decision request; the kind validates the subject (complete or refused) → `{id, status}` |

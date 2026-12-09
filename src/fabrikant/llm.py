@@ -23,7 +23,8 @@ Providers are configured via env (fabrikant.env):
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
 is persisted in ``state/active_llm`` (survives restarts); since the multi-model amendment
-(ADR 0052, 2026-12-09) the persisted choice also carries the provider's model. Without an
+(ADR 0052, 2026-12-09) the persisted choice also carries the provider's model. That model applies
+to the chat only (``active_chat_provider``); ``llm`` steps use the provider's default model. Without an
 explicit choice the default applies (first named provider, otherwise ``default``); the
 built-in opencode connection is never that default, only an explicit choice.
 
@@ -206,9 +207,12 @@ def active_model() -> str:
 
 def set_active(name: str, model: str = "") -> str:
     """Set and persist the active provider (and optionally its model). Raises ValueError for an
-    unknown name. A model outside the provider's list is accepted — the list drives the picker,
+    unknown name or a model id with control characters. A model outside the provider's list is accepted — the list drives the picker,
     it is not a gate (ADR 0052 amendment)."""
     global _active_cache
+    model = model.strip()
+    if model and not connections.valid_model_id(model):
+        raise ValueError(t("llm.model_invalid", model=model))
     with _guard:
         if not get_provider(name):
             known = ", ".join(p["name"] for p in list_providers()) or t("llm.none")
@@ -216,13 +220,23 @@ def set_active(name: str, model: str = "") -> str:
         _ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
         content = f"{name}\n{model}\n" if model else f"{name}\n"
         _ACTIVE_FILE.write_text(content)
-        _active_cache = (name, model.strip())
+        _active_cache = (name, model)
         return name
 
 
 def active_provider() -> dict | None:
-    """Config of the active provider (None = no LLM configured). The persisted active model
-    overrides the provider's default model (``""`` → the default)."""
+    """Config of the active provider with its own default model (None = no LLM configured).
+
+    Used by ``llm`` steps without ``provider:``: the model picked in the chat does not apply to them,
+    so a chat choice cannot silently retarget loop runs (a step overrides via ``model:``)."""
+    with _guard:
+        name, _ = _resolve_active()
+    return get_provider(name) if name else None
+
+
+def active_chat_provider() -> dict | None:
+    """Config of the active provider for the chat: the persisted active model (the chat's model
+    picker, ADR 0052 amendment) overrides the provider's default model (``""`` → the default)."""
     with _guard:
         name, model = _resolve_active()
     if not name:

@@ -369,7 +369,7 @@ def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp
         assert status == 200, body
         data = json.loads(body)
         assert data["active"] == "local" and data["active_model"] == "picked"
-        assert llm.active_provider()["model"] == "picked"  # the override flows into completions
+        assert llm.active_chat_provider()["model"] == "picked"  # the override flows into completions
         # A restart reads the persisted choice back (one provider, one model).
         llm.reset_cache()
         assert llm.active_name() == "local" and llm.active_model() == "picked"
@@ -379,7 +379,15 @@ def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp
         )
         assert status == 200, body
         assert json.loads(body)["active_model"] == ""
-        assert llm.active_provider()["model"] == "default-model"
+        assert llm.active_chat_provider()["model"] == "default-model"
+        # A model id with a control character is rejected (it would corrupt state/active_llm).
+        status, _, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "a\nb"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 400
     finally:
         llm.reset_cache()
 

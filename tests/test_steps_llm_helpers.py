@@ -102,6 +102,23 @@ def test_step_model_override_resolves_from_the_connection_list(provider, monkeyp
     assert seen["model"] == "default-model"  # bare connection → default model
 
 
+def test_unpinned_step_ignores_the_chat_model_pick(provider, monkeypatch):
+    """The model picked in the chat applies to the chat only: an llm step without ``provider:`` runs
+    the active provider's default model; ``model:`` in the step still overrides."""
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    llm.set_active("dummy", "chat-picked")
+    _run({"prompt": "x"})
+    assert seen["model"] == "test-model"
+    _run({"prompt": "x", "model": "step-model"})
+    assert seen["model"] == "step-model"
+
+
 def test_resolve_provider_none_configured(monkeypatch):
     monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: None)
     with pytest.raises(llm_step._ProviderError, match="kein LLM konfiguriert"):

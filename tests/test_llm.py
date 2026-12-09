@@ -128,18 +128,32 @@ def test_set_active_persists(clean_llm_env, monkeypatch):
 
 def test_set_active_persists_provider_and_model(clean_llm_env, monkeypatch):
     """ADR 0052 amendment: one persisted active choice carries provider AND model; the model
-    overrides the provider default in active_provider()."""
+    overrides the provider default for the chat only (active_chat_provider); llm steps keep the default."""
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
     monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
     monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
     llm.set_active("a", "big")
     assert llm.active_model() == "big"
-    assert llm.active_provider()["model"] == "big"  # the override flows into completions
+    assert llm.active_chat_provider()["model"] == "big"  # the chat uses the picked model
+    assert llm.active_provider()["model"] == "m"  # llm steps keep the provider default
     llm.reset_cache()  # simulated restart
     assert llm.active_name() == "a" and llm.active_model() == "big"
     # Without a model the provider default applies again.
     llm.set_active("a")
-    assert llm.active_model() == "" and llm.active_provider()["model"] == "m"
+    assert llm.active_model() == "" and llm.active_chat_provider()["model"] == "m"
+
+
+def test_set_active_normalises_and_rejects_bad_models(clean_llm_env, monkeypatch):
+    """The model is stripped once (file and cache agree); a newline would corrupt the two-line file."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    llm.set_active("a", "  big  ")
+    assert llm._ACTIVE_FILE.read_text() == "a\nbig\n"
+    assert llm.active_model() == "big"
+    with pytest.raises(ValueError, match=r"x\\ny"):
+        llm.set_active("a", "x\ny")
+    assert llm.active_model() == "big"  # unchanged after the rejected call
 
 
 def test_legacy_active_file_without_model_falls_back_to_provider_default(clean_llm_env, monkeypatch):

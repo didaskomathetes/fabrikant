@@ -61,6 +61,12 @@ class Source(StrEnum):
     ENV = "env"
 
 
+def valid_model_id(model_id: str) -> bool:
+    """A model id is usable when it is non-empty and printable (no newline or other control
+    character) — it is sent to the provider and persisted line-based (``state/active_llm``)."""
+    return bool(model_id) and model_id.isprintable()
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """One model of a multi-model connection (ADR 0052 amendment 2026-12-09).
@@ -72,7 +78,8 @@ class ModelSpec:
     """
 
     id: str
-    pricing: dict[str, Any] = field(default_factory=dict)
+    # Excluded from the hash: a dict is unhashable, ``id`` alone identifies the entry.
+    pricing: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def to_payload(self) -> dict[str, Any]:
         """API/DB form: ``id`` plus the pricing fields (the inverse of :meth:`from_payload`)."""
@@ -83,13 +90,15 @@ class ModelSpec:
         """One ``models`` list entry → :class:`ModelSpec`; requires a non-empty ``id``.
 
         Raises:
-            InvalidConnection: the entry is not an object or has no ``id``.
+            InvalidConnection: the entry is not an object, has no ``id`` or an id with control characters.
         """
         if not isinstance(data, Mapping):
             raise InvalidConnection(_t("connections.model_entry_must_be_an_object"))
         model_id = str(data.get("id") or "").strip()
         if not model_id:
             raise InvalidConnection(_t("connections.model_entry_needs_id"))
+        if not valid_model_id(model_id):
+            raise InvalidConnection(_t("connections.model_entry_id_invalid", v1=model_id))
         return cls(id=model_id, pricing={k: v for k, v in data.items() if k != "id"})
 
 
@@ -119,7 +128,7 @@ def _load_models(raw: Any) -> tuple[ModelSpec, ...]:
         return ()
     out = []
     for entry in items:
-        if isinstance(entry, Mapping) and str(entry.get("id") or "").strip():
+        with contextlib.suppress(InvalidConnection):
             out.append(ModelSpec.from_payload(entry))
     return tuple(out)
 

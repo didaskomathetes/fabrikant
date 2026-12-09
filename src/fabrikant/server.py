@@ -1699,8 +1699,9 @@ ROUTES: tuple[Route, ...] = (
         "PUT",
         _CONNECTION,
         _H._connection_put,
-        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it",
-        body='{"kind","secret"?,"clear_secret"?,...}',
+        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; "
+        "a missing `models` keeps the stored model list",
+        body='{"kind","secret"?,"clear_secret"?,"models"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
     # Decision requests (ADR proposal 0078)

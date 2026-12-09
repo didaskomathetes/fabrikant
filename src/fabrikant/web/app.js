@@ -76,7 +76,10 @@ function i18nApply() {
   document.title = t("app.title");
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
-  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle);
+    if (el.hasAttribute("aria-label")) el.setAttribute("aria-label", el.title); // controls named only by their title
+  });
   $("#langtoggle").textContent = i18n.lang.toUpperCase();
   renderProjects();
   if (state.selected) {
