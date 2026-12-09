@@ -648,7 +648,9 @@ class RunStore(BaseRunStore):
     def _files(self, project: str | None) -> Iterator[Path]:
         for d in self._dirs(project):
             if d.is_dir():
-                yield from d.glob("*.json")
+                # sorted: the scan order must not depend on the filesystem (glob order differs
+                # between machines/filesystems; consumers may rely on a stable order).
+                yield from sorted(d.glob("*.json"))
 
     def _read(self, f: Path) -> Run:
         """File → run (cached, see class); :class:`RecordError` on broken JSON/structure.
