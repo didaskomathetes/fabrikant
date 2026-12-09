@@ -540,19 +540,18 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
 
 
 def identity_warnings(spec: dict) -> list[str]:
-    """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
-    ``sandboxed: true`` shell steps; and the deprecated step-level ``protected`` key (protected branches are a
-    project setting now: ``protected_branches``); push branch templates with variables a trigger does not provide
-    (:func:`fabrikant.pushtarget.template_warnings`). Warnings only, never validation errors."""
+    """Deprecated step-level ``protected`` key (protected branches are a project setting now:
+    ``protected_branches``); push branch templates with variables a trigger does not provide
+    (:func:`fabrikant.pushtarget.template_warnings`). Warnings only, never validation errors.
+
+    The ``github_identity`` token-readable warning is a validation error since 0.3.0
+    (see :func:`_validate_step_common`); it is no longer listed here."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if isinstance(ldef, dict):
             found += pushtarget.template_warnings(lname, ldef, spec)
         steps = ldef.get("steps") if isinstance(ldef, dict) else None
         for where, st in _walk_steps(steps, f"loop {lname} step"):
-            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
-            if exposed and st.get("github_identity"):
-                found.append(_t("specs.github_identity_token_readable", where=where))
             if "protected" in st:
                 found.append(
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
@@ -595,12 +594,18 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
+    if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
+        errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
             errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
         elif gid not in GH_TOKEN_ENV:
             errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
+        else:
+            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+            if exposed and not st.get("allow_agent_token"):
+                errs.append(_t("specs.github_identity_requires_opt_in", where=where))
     return errs
 
 

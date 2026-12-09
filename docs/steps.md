@@ -35,10 +35,10 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 | Type | Required | Optional |
 |---|---|---|
-| `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `sandboxed`, `workdir` |
+| `shell` | `cmd` | `failure_kind`, `done_marker`, `timeout`, `env`, `github_identity`, `allow_agent_token`, `sandboxed`, `workdir` |
 | `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `detach`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
-| `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `github_identity`, `workdir`, `permissions`, `retries`, `stale_after` |
+| `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `github_identity`, `allow_agent_token`, `workdir`, `permissions`, `retries`, `stale_after` |
 | `report` | — | `text`, `write` |
 | `http` | `url` | `timeout`, `body`, `method`, `headers`, `expect`, `emit` |
 | `llm` | `prompt` | `extra_context`, `timeout`, `model`, `billing`, `system`, `temperature`, `max_tokens`, `provider`, `schema`, `untrusted` |
