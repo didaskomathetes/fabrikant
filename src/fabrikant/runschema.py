@@ -335,6 +335,9 @@ RECORD_CHILD_TABLES = (
 
 # Named connections (ADR 0052): LLM providers and agent backends, managed in the UI.
 # ``secret`` is Fernet-encrypted (API key or server password), never plaintext.
+# ``models`` (ADR 0052 amendment 2026-12-09): a JSON list of model entries (``id`` plus optional
+# per-model pricing) served by one endpoint/credential set; ``model`` above stays the default model.
+# Stored as JSON text (like ``run_events.data``) — the default store is SQLite, which has no JSONB.
 connections = Table(
     "connections",
     metadata,
@@ -343,6 +346,7 @@ connections = Table(
     Column("driver", Text, nullable=False, server_default=""),
     Column("endpoint", Text, nullable=False, server_default=""),
     Column("model", Text, nullable=False, server_default=""),
+    Column("models", Text, nullable=False, server_default="[]"),
     Column("username", Text, nullable=False, server_default=""),
     Column("secret", Text, nullable=False, server_default=""),
     Column("is_default", Boolean, nullable=False, server_default="0"),

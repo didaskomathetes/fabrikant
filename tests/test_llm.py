@@ -94,6 +94,7 @@ def test_list_providers_includes_builtin_opencode_as_cli(clean_llm_env, monkeypa
         "cli": "opencode",
         "model": "deepseek-v4.1-flash-free",
         "key": "",
+        "models": [],
     }
 
 
@@ -123,6 +124,33 @@ def test_set_active_persists(clean_llm_env, monkeypatch):
     # Persistenz überlebt Cache-Reset (simulierter Neustart)
     llm.reset_cache()
     assert llm.active_name() == "b"
+
+
+def test_set_active_persists_provider_and_model(clean_llm_env, monkeypatch):
+    """ADR 0052 amendment: one persisted active choice carries provider AND model; the model
+    overrides the provider default in active_provider()."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    llm.set_active("a", "big")
+    assert llm.active_model() == "big"
+    assert llm.active_provider()["model"] == "big"  # the override flows into completions
+    llm.reset_cache()  # simulated restart
+    assert llm.active_name() == "a" and llm.active_model() == "big"
+    # Without a model the provider default applies again.
+    llm.set_active("a")
+    assert llm.active_model() == "" and llm.active_provider()["model"] == "m"
+
+
+def test_legacy_active_file_without_model_falls_back_to_provider_default(clean_llm_env, monkeypatch):
+    """The pre-amendment file holds one line (the name); the model stays the provider default."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    llm._ACTIVE_FILE.write_text("a\n")
+    llm.reset_cache()
+    assert llm.active_name() == "a" and llm.active_model() == ""
+    assert llm.active_provider()["model"] == "m"
 
 
 def test_set_active_unknown_raises(clean_llm_env, monkeypatch):

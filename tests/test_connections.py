@@ -6,7 +6,7 @@ import pytest
 from helpers import not_none
 
 from fabrikant import config, connections, llm, secrets
-from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, Source
+from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
 
 AGENT = ConnectionKind.AGENT
 LLM = ConnectionKind.LLM
@@ -75,6 +75,7 @@ def test_builtin_opencode_connection_is_an_opencode_cli_provider():
         "cli": "opencode",
         "model": "deepseek-v4.1-flash-free",
         "key": "",
+        "models": [],
     }
 
 
@@ -194,6 +195,72 @@ def test_delete():
     assert connections.get_connection("oc", AGENT) is None
 
 
+# ---------------------------------------------------------------- Model list (ADR 0052 amendment 2026-12-09)
+def test_models_roundtrip_persists_the_list():
+    models = (ModelSpec(id="qwen-big"), ModelSpec(id="qwen-small", pricing={"input_usd_per_mtok": 0.5}))
+    connections.save_connection(_llm("multi", models=models))
+    got = connections.get_connection("multi", LLM)
+    assert got.models == models  # id + pricing fields survive the DB round trip
+    assert got.model == "m"  # the `model` column stays the default model, independent of the list
+
+
+def test_models_default_empty_for_single_model_connections():
+    connections.save_connection(_llm("single"))
+    assert connections.get_connection("single", LLM).models == ()
+
+
+def test_public_exposes_models_without_the_secret():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"),)))
+    pub = connections.get_connection("multi", LLM).public()
+    assert pub["models"] == [{"id": "a"}]
+    assert "secret" not in pub and pub["secret_set"] is True
+
+
+def test_from_payload_parses_models_and_rejects_bad_ones():
+    conn = Connection.from_payload(
+        "c",
+        "llm",
+        {"driver": "http", "endpoint": "http://e/v1", "model": "m", "models": [{"id": "a"}, {"id": "b", "input": 1}]},
+    )
+    assert conn.models == (ModelSpec(id="a"), ModelSpec(id="b", pricing={"input": 1}))
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": "not-a-list"})
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": [{"no_id": 1}]})
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": ["not-an-object"]})
+
+
+def test_load_models_is_lenient_on_broken_rows():
+    """A stored ``models`` value that cannot be read must not break the listing (empty result)."""
+    assert connections._load_models("") == ()
+    assert connections._load_models("not json") == ()
+    assert connections._load_models('{"id": "a"}') == ()  # a JSON object, not a list
+    assert connections._load_models('[{"id": "a"}, {"no_id": 1}, "junk"]') == (ModelSpec(id="a"),)  # skips bad entries
+
+
+def test_save_without_models_keeps_the_stored_list():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"), ModelSpec(id="b"))))
+    # An update that does not carry models (e.g. only the endpoint changes) must not wipe the list.
+    connections.save_connection(_llm("multi", endpoint="http://other/v1"), keep_models=True)
+    got = connections.get_connection("multi", LLM)
+    assert [m.id for m in got.models] == ["a", "b"]
+    assert got.endpoint == "http://other/v1"
+
+
+def test_save_with_empty_models_clears_the_list():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"),)))
+    connections.save_connection(_llm("multi", models=()))  # keep_models defaults to False → overwrite
+    assert connections.get_connection("multi", LLM).models == ()
+
+
+def test_as_llm_provider_carries_the_models():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"), ModelSpec(id="b"))))
+    prov = llm.get_provider("multi")
+    assert prov["model"] == "m"  # default model
+    assert prov["models"] == [{"id": "a"}, {"id": "b"}]
+
+
 # ---------------------------------------------------------------- Env-Merge
 def test_env_connections_are_read_only_sources(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
@@ -227,7 +294,14 @@ def test_ui_llm_connection_listed_and_default_selected(monkeypatch):
 
 def test_llm_cli_connection_provider_shape():
     connections.save_connection(_llm("cc", driver="claude", endpoint="", secret=""))
-    assert llm.get_provider("cc") == {"name": "cc", "url": "", "cli": "claude", "model": "m", "key": ""}
+    assert llm.get_provider("cc") == {
+        "name": "cc",
+        "url": "",
+        "cli": "claude",
+        "model": "m",
+        "key": "",
+        "models": [],
+    }
 
 
 # ---------------------------------------------------------------- Step-Auflösung

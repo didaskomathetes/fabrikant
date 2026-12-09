@@ -71,6 +71,37 @@ def test_resolve_provider_unknown_pinned(provider):
         llm_step._resolve_provider({"provider": "nope"})
 
 
+def test_step_model_override_resolves_from_the_connection_list(provider, monkeypatch):
+    """ADR 0052 amendment: ``provider: <connection>`` + ``model:`` picks from the connection's
+    model list; a model outside the list passes through unchanged (the list is not a gate);
+    without an override the connection's default model applies."""
+    from fabrikant import connections
+
+    connections.save_connection(
+        connections.Connection(
+            "multi",
+            connections.ConnectionKind.LLM,
+            driver="http",
+            endpoint="http://127.0.0.1:1/v1",
+            model="default-model",
+            models=(connections.ModelSpec(id="listed"),),
+        )
+    )
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x", "provider": "multi", "model": "listed"})
+    assert seen["model"] == "listed"  # from the list
+    _run({"prompt": "x", "provider": "multi", "model": "not-in-list"})
+    assert seen["model"] == "not-in-list"  # outside the list: unchanged pass-through
+    _run({"prompt": "x", "provider": "multi"})
+    assert seen["model"] == "default-model"  # bare connection → default model
+
+
 def test_resolve_provider_none_configured(monkeypatch):
     monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: None)
     with pytest.raises(llm_step._ProviderError, match="kein LLM konfiguriert"):
