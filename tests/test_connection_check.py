@@ -69,12 +69,23 @@ def test_model_list_proves_endpoint_and_key(monkeypatch):
     assert seen["urls"] == ["http://llm.example/v1/models"]
 
 
-def test_wrong_key_is_caught_on_the_model_list(monkeypatch):
-    """A server that answers a GET on chat-completions with 405 before checking the key: the model
-    list still refuses a wrong key, so the test fails instead of reporting 'reachable'."""
-    _answer(monkeypatch, 405, models=401)
+@pytest.mark.parametrize("models", [401, 403])
+def test_refusal_on_the_model_list_alone_passes_unverified(monkeypatch, models):
+    """Some providers (Anthropic) take the bearer key for chat completions but not for their model list:
+    a 401/403 there must not fail a working connection. The endpoint decides; the pass stays unverified
+    and names the refusal, so a wrong key behind a 405-first server still shows up."""
+    seen = _answer(monkeypatch, 405, models=models)
     res = connection_check.check_connection(_http())
-    assert res.ok is False and "401" in res.detail
+    assert res.ok is True and res.verified is False
+    assert str(models) in res.detail and "405" in res.detail
+    assert seen["urls"] == ["http://llm.example/v1/models", "http://llm.example/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_wrong_key_refused_by_model_list_and_endpoint_fails(monkeypatch, status):
+    _answer(monkeypatch, status, models=status)
+    res = connection_check.check_connection(_http())
+    assert res.ok is False and str(status) in res.detail
 
 
 @pytest.mark.parametrize("models", [404, 405, 400])

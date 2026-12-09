@@ -263,6 +263,7 @@ MESSAGES: dict[str, str] = {
     "connection_check.http_not_found": "HTTP {status}: nothing at this URL — check the endpoint",
     "connection_check.http_server_error": "HTTP {status}: the server reports an error",
     "connection_check.http_key_accepted": "endpoint reachable, key accepted (model list, HTTP {status})",
+    "connection_check.http_models_refused": "endpoint reachable (HTTP {status}), but the model list refuses the key (HTTP {models_status}) — the key could not be checked",
     "connection_check.http_reachable": "endpoint reachable (HTTP {status}) — the key could not be checked",
     "connection_check.backend_healthy": "backend {backend} is available",
     "connection_check.backend_unhealthy": "backend {backend} is not available",

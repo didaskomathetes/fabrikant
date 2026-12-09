@@ -88,15 +88,25 @@ def _judge_failure(status: int) -> None:
 
 def _check_http(conn: Connection) -> _Outcome:
     """``GET <base>/models`` proves endpoint and key; without that route, one ping of the endpoint
-    (a chat-completions path answers a GET with 400/405/422: served, but the key is not proven)."""
+    (a chat-completions path answers a GET with 400/405/422: served, but the key is not proven).
+    A 401/403 on the model list alone is not conclusive (some providers, e.g. Anthropic, take the bearer
+    key for chat completions but not for their model list): the endpoint ping decides, and a pass there
+    stays unverified and names the refusal."""
+    models_denied: int | None = None
     if conn.endpoint.strip().rstrip("/").endswith(CHAT_COMPLETIONS_SUFFIX):
         status = _ping(provider_base_url(conn.endpoint) + MODELS_PATH, conn.secret)
-        if status not in _NO_MODELS_ROUTE:
+        if status in _AUTH_STATUSES:
+            models_denied = status
+        elif status not in _NO_MODELS_ROUTE:
             _judge_failure(status)
             if status < HTTPStatus.BAD_REQUEST:
                 return _Outcome(t("connection_check.http_key_accepted", status=status))
     status = _ping(conn.endpoint, conn.secret)
     _judge_failure(status)
+    if models_denied is not None:
+        return _Outcome(
+            t("connection_check.http_models_refused", models_status=models_denied, status=status), verified=False
+        )
     # 2xx on a plain GET proves the key only if the server checks it there; say so either way.
     return _Outcome(t("connection_check.http_reachable", status=status), verified=False)
 
