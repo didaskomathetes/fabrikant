@@ -28,7 +28,10 @@ STEP_MODULES = {t: f"steps.{t}" for t in config.STEP_TYPES if t != "report"}
 SHARED_MODULES = {
     "steps.agent": SESSION_TYPES,
     "steps.shell": ("agent",),  # the legacy `cmd` agent runs through the shell step
-    "specs": ("agent", "shell"),  # _validate_step_common reads cross-type keys (sandboxed, github_identity, allow_agent_token)
+    "specs": (
+        "agent",
+        "shell",
+    ),  # _validate_step_common reads cross-type keys (sandboxed, github_identity, allow_agent_token)
     "steps.llm": ("human_gate",),  # human_gate hands some keys on to the llm step
     "steps.extra_context": ("llm", "agent", "review", "pr_review", "human_gate"),
     "context": ("shell", *SESSION_TYPES),
