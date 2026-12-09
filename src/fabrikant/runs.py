@@ -536,20 +536,29 @@ def last_run_per_loop(runs: Iterable[Run]) -> dict[str, LastRun]:
     }
 
 
-def _started_key(r: dict) -> str:
-    """Sort key: `started` as string (damaged non-strings sort as empty)."""
+def _list_key(r: dict) -> tuple[str, str, str]:
+    """Sort key of ``list_runs``: (started, project, id) — the fields of :func:`runquery.sort_key`.
+
+    Started alone leaves runs that began at the same instant in storage scan order (glob order of
+    the JSON directory, SQLite natural order): the list would flip between calls and machines.
+    The project/id tie-break makes it deterministic — newest first, id descending among equal
+    timestamps."""
     started = r.get("started")
-    return started if isinstance(started, str) else ""
+    return (
+        started if isinstance(started, str) else "",
+        str(r.get("project") or ""),
+        str(r.get("id") or ""),
+    )
 
 
 def list_runs(project: str | None = None, limit: int | None = 50) -> list[dict]:
     """Run records (without steps_output), newest first; limit=None = all."""
-    # Collect all runs, then sort globally by start time and only then
+    # Collect all runs, then sort globally by (started, project, id) and only then
     # truncate. (Formerly: early return per project directory → with several
     # projects the "newest" of the first directory came first, no matter
     # how old they were.)
     out = STORE.load_records(project)
-    out.sort(key=_started_key, reverse=True)
+    out.sort(key=_list_key, reverse=True)
     return out[:limit]
 
 
@@ -692,7 +701,7 @@ def select_pending_approvals(records: Iterable[dict]) -> list[dict]:
     """Records that wait for a human decision (:func:`awaits_human`) with valid `id` from `records`, newest first.
     Approved runs waiting for a slot are not among them (:func:`queued_resumes`)."""
     out = [r for r in records if awaits_human(r) and isinstance(r.get("id"), str) and r["id"]]
-    out.sort(key=_started_key, reverse=True)
+    out.sort(key=_list_key, reverse=True)
     return out
 
 

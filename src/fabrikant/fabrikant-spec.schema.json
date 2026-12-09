@@ -160,6 +160,9 @@
     "relay": {
       "$ref": "#/$defs/relay"
     },
+    "sandbox": {
+      "$ref": "#/$defs/sandbox"
+    },
     "loops": {
       "type": "object",
       "minProperties": 1,
@@ -229,6 +232,26 @@
       "properties": {
         "backend": { "type": "string", "description": "Agent backend name (default: installation default)." },
         "model": { "type": "string", "description": "Model name (default: backend default)." }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "description": "Per-project execution overrides for this project's sandboxed steps; empty fields fall back to the deployment defaults (FABRIKANT_SANDBOX_*).",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "description": "Sandbox image NAME configured by the operator (e.g. \"godot\"); the deployment maps it to its reference (FABRIKANT_SANDBOX_IMAGE_<NAME>, ideally digest-pinned). Never an image reference: a spec can come from a target repository (ADR 0047), so the image choice stays with the operator (#163, ADR 0054 amendment 2026-12-09)."
+        },
+        "memory": {
+          "type": "string",
+          "description": "Memory limit for this project's executions (e.g. \"8g\")."
+        },
+        "cpus": {
+          "type": "string",
+          "description": "CPU limit for this project's executions (e.g. \"4\")."
+        }
       }
     },
     "relay": {
