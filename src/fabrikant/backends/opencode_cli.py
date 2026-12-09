@@ -19,6 +19,7 @@ Claude Code import, no model-catalog download, no auto-update, no sharing.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -27,6 +28,8 @@ from ..i18n import t as _t
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
 from .opencode import opencode_tokens, tool_calls_from_parts
+
+log = logging.getLogger("fabrikant.backends.opencode_cli")
 
 CONFIG_CONTENT_VAR = "OPENCODE_CONFIG_CONTENT"
 # opencode switches in the sandbox: take nothing from the repo or HOME, download nothing.
@@ -51,6 +54,21 @@ WILDCARD, DENY = "*", "deny"
 
 # opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
 OPENCODE_BUILTIN_PROVIDER = "opencode"
+# Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
+# built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
+# registered under a safe internal name instead (ADR 0052 amendment, decision 3).
+OPENCODE_BUILTIN_PROVIDER_IDS = frozenset({OPENCODE_BUILTIN_PROVIDER, "opencode-go"})
+PROVIDER_ALIAS_SUFFIX = "-fabrikant"
+
+
+def safe_provider_name(name: str) -> str:
+    """Connection name → the opencode provider id used in the generated config.
+
+    A name that collides with an opencode built-in provider id (``opencode``, ``opencode-go``) gets a
+    deterministic suffix, so the config registers the connection under a safe internal name instead of
+    shadowing the built-in. The connection name in the spec and the UI stays as the administrator chose
+    it; :func:`OpenCodeConfig.from_connection` logs the mapping for debugging."""
+    return f"{name}{PROVIDER_ALIAS_SUFFIX}" if name in OPENCODE_BUILTIN_PROVIDER_IDS else name
 
 
 def opencode_model_ref(model: str) -> str:
@@ -149,8 +167,13 @@ class OpenCodeConfig:
                 f"opencode (sandbox): endpoint host '{host}' is not on the egress allowlist (ADR 0051) — "
                 f"add the host via {egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
             )
+        # Collision-safe provider id (ADR 0052 amendment): a connection named like an opencode
+        # built-in provider would shadow it; register under a safe internal name and log the mapping.
+        provider = safe_provider_name(name)
+        if provider != name:
+            log.info(_t("backends.opencode_cli.provider_aliased", name=name, provider=provider))
         return cls(
-            provider=name,
+            provider=provider,
             model=model or conn.model,
             base_url=provider_base_url(conn.endpoint),
             api_key=conn.secret,
