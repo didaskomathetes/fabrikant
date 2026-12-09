@@ -66,7 +66,7 @@ The ADR merged first kept its number; the others were moved in merge order:
 | [0049](0049-ui-i18n.md) | UI language — message catalogs de/en, locale formatting | Accepted; references fixed 2026-12-02 |
 | [0050](0050-agent-env-allowlist.md) | Agent env allowlist — agent processes do not inherit `os.environ` | Accepted (2026-12-02; implemented); references fixed 2026-12-02 |
 | [0051](0051-egress-default-deny-proxy.md) | Egress default-deny — agent internet access only through the allowlist proxy | Accepted; references fixed 2026-12-02 |
-| [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06); references fixed 2026-12-02 |
+| [0052](0052-named-connections.md) | Named connections — configuring LLM providers and agent backends in the UI | Accepted (2026-11-06); references fixed 2026-12-02; amendment 2026-12-09 (multi-model connections) |
 | [0053](0053-sonar-pr-project-cleanup.md) | Cleaning up Sonar PR projects after merge/close (Python helper, fail-safe, advisory in the main scan) | Accepted (2026-11-13); references fixed 2026-12-02 |
 | [0054](0054-per-run-agent-sandbox.md) | Per-run agent sandbox — one-shot CLI agents in a Docker container | Under revision (2026-11-06; amended 2026-11-25: shell steps in the sandbox; 2026-11-28: helpers and token exposure; 2026-11-28: github_identity warning, packaged helper scripts, repo-code checks sandboxed; 2026-12-02: `allow_agent_token` opt-in, breaking from 0.3.0); references fixed 2026-12-02 |
 | [0055](0055-ui-delegated-event-handlers.md) | UI without inline event handlers (data-* + delegation) | Accepted (2026-11-13) |
