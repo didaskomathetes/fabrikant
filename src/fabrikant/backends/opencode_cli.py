@@ -13,10 +13,12 @@ It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without 
 The endpoint host must be on the egress allowlist.
 
 Cost and billing: a custom-configured model has no catalog entry, so opencode cannot price it
-and reports `cost: 0` — `FABRIKANT_LLM_<NAME>_COST_JSON` (per-token list prices,
-:class:`ModelCost`) is carried into the model config so the CLI prices the run. The billing
-kind (:func:`connection_billing`) follows the connection: opencode Go endpoint
-(`/inference/go/`) → `subscription`, a secret → `api`, else `unknown`.
+and reports `cost: 0` — `FABRIKANT_LLM_<NAME>_COST_JSON` (list prices in USD per 1M tokens,
+:class:`ModelCost`) is carried into the model config — also for the built-in provider — so the
+CLI prices the run. The billing kind (:func:`connection_billing`) follows the connection:
+opencode Go endpoint (`/inference/go`) → `subscription`, a secret → `api`; a built-in
+`opencode` connection whose env declares the opencode account subscription → `subscription`,
+else `unknown`.
 
 Isolation on top of the sandbox: no project config from the (untrusted) repo, no
 Claude Code import, no model-catalog download, no auto-update, no sharing.
@@ -25,6 +27,7 @@ Claude Code import, no model-catalog download, no auto-update, no sharing.
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -47,12 +50,16 @@ ISOLATION_ENV = {
 }
 OPENAI_COMPATIBLE_PACKAGE = "@ai-sdk/openai-compatible"
 CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
-# Suffix of the env variable with a connection's per-token list prices:
-# FABRIKANT_LLM_<NAME>_COST_JSON (prefix from `llm.env_prefix`).
+# Suffix of the env variable with a connection's list prices (USD per 1M tokens, the unit of
+# the models.dev/opencode `cost`): FABRIKANT_LLM_<NAME>_COST_JSON (prefix from `llm.env_prefix`).
 COST_JSON_SUFFIX = "COST_JSON"
+# Suffix of the env variable declaring the connection's opencode account subscription (Go):
+# FABRIKANT_LLM_<NAME>_SUBSCRIPTION (prefix from `llm.env_prefix`). The sandbox container has
+# no opencode login of its own, so the operator declares the account here.
+SUBSCRIPTION_SUFFIX = "SUBSCRIPTION"
 # opencode Go provider endpoint (https://opencode.ai/inference/go/...): the run consumes
 # the Go subscription instead of an API key's pay-as-you-go balance.
-OPENCODE_GO_PATH = "/inference/go/"
+OPENCODE_GO_PATH = "/inference/go"
 # Without step rules: the container is the boundary — the agent may edit and use the shell.
 DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {"edit": {"*": "allow"}, "bash": {"*": "allow"}}
 # opencode 2.x: the base policy allows EVERYTHING (`*`/`*` allow) and config rules are appended
@@ -120,7 +127,8 @@ def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
 
 @dataclass(frozen=True)
 class ModelCost:
-    """Per-token list prices (USD) of a model, so the opencode CLI prices the run.
+    """List prices (USD per 1M tokens, the unit of the models.dev/opencode `cost`) of a model,
+    so the opencode CLI prices the run.
 
     A custom-configured model has no catalog entry, so opencode cannot price it and reports
     ``cost: 0``; the prices come from the connection's ``FABRIKANT_LLM_<NAME>_COST_JSON``
@@ -134,7 +142,7 @@ class ModelCost:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> ModelCost:
-        """Parse a cost object: ``input``/``output`` required, all prices numbers ≥ 0."""
+        """Parse a cost object: ``input``/``output`` required, all prices finite numbers ≥ 0."""
         values: dict[str, float | None] = {}
         for key in ("input", "output", "cache_read", "cache_write"):
             if key not in data:
@@ -143,8 +151,8 @@ class ModelCost:
                 values[key] = None
                 continue
             value = data[key]
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-                raise ValueError(f"cost '{key}' must be a number >= 0 (is {value!r})")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"cost '{key}' must be a finite number >= 0 (is {value!r})")
             values[key] = float(value)
         cost_in, cost_out = values["input"], values["output"]
         assert cost_in is not None and cost_out is not None  # validated above (required keys)
@@ -161,8 +169,8 @@ class ModelCost:
 
 
 def model_cost(connection_name: str) -> ModelCost | None:
-    """`FABRIKANT_LLM_<NAME>_COST_JSON` → per-token list prices for the connection's provider
-    (unset → ``None``: the CLI then reports ``cost: 0`` for the custom model)."""
+    """`FABRIKANT_LLM_<NAME>_COST_JSON` → list prices (USD per 1M tokens) for the connection's
+    provider (unset → ``None``: the CLI then reports ``cost: 0`` for the model)."""
     var = llm.env_prefix(connection_name) + COST_JSON_SUFFIX
     raw = os.environ.get(var, "").strip()
     if not raw:
@@ -179,16 +187,38 @@ def model_cost(connection_name: str) -> ModelCost | None:
         ) from None
 
 
+def opencode_account_subscription(connection_name: str) -> bool:
+    """Does the connection's env declare an opencode account subscription (Go)?
+
+    `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` (any non-empty value) marks the built-in `opencode`
+    provider connection's account: the sandbox container has no opencode login of its own, so
+    the operator declares the account here — runs on the connection consume the subscription."""
+    var = llm.env_prefix(connection_name) + SUBSCRIPTION_SUFFIX
+    return bool(os.environ.get(var, "").strip())
+
+
+def _is_opencode_go_endpoint(endpoint: str) -> bool:
+    """Is the endpoint the opencode Go provider (:data:`OPENCODE_GO_PATH`, with or without a
+    trailing slash, or below it)? Matched on the URL path segments — not a substring of the
+    whole URL — so a query naming the path or a look-alike path does not count."""
+    path = urlsplit(endpoint).path.rstrip("/")
+    return path == OPENCODE_GO_PATH or path.startswith(OPENCODE_GO_PATH + "/")
+
+
 def connection_billing(conn: connections.Connection) -> Billing:
     """Billing kind of an LLM connection for the opencode sandbox backend.
 
-    opencode Go endpoint (:data:`OPENCODE_GO_PATH`) → ``subscription`` (the run consumes the
-    Go plan); otherwise a connection secret → ``api`` (pay-as-you-go key); else ``unknown``
-    (local model, built-in provider). A Go key on a pay-as-you-go URL is still API billing —
-    the endpoint decides."""
+    Built-in `opencode` provider connection: ``subscription`` when the env declares the
+    opencode account subscription (:func:`opencode_account_subscription`), else ``unknown`` —
+    the sandbox has no opencode login of its own. http connection: opencode Go endpoint
+    (:func:`_is_opencode_go_endpoint`) → ``subscription`` (the run consumes the Go plan);
+    otherwise a connection secret → ``api`` (pay-as-you-go key); else ``unknown`` (local
+    model). A Go key on a pay-as-you-go URL is still API billing — the endpoint decides."""
+    if conn.driver == connections.DRIVER_OPENCODE:
+        return Billing.SUBSCRIPTION if opencode_account_subscription(conn.name) else Billing.UNKNOWN
     if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
         return Billing.UNKNOWN
-    if OPENCODE_GO_PATH in conn.endpoint:
+    if _is_opencode_go_endpoint(conn.endpoint):
         return Billing.SUBSCRIPTION
     return Billing.API if conn.secret else Billing.UNKNOWN
 
@@ -203,7 +233,7 @@ class OpenCodeConfig:
     api_key: str = field(default="", repr=False)
     permissions: dict[str, dict[str, str]] = field(default_factory=dict)
     builtin: bool = False  # opencode's built-in provider (free models): no custom provider block
-    cost: ModelCost | None = None  # per-token list prices (cost accounting for custom models)
+    cost: ModelCost | None = None  # list prices in USD per 1M tokens (models without a catalog entry)
 
     @classmethod
     def from_connection(cls, model_ref: str, permissions: list | None = None) -> OpenCodeConfig:
@@ -220,13 +250,15 @@ class OpenCodeConfig:
             # Built-in opencode provider (free models): opencode routes internally with
             # `apiKey: "public"` — no custom provider block, no endpoint, no egress host check.
             # The model reads as in the chat (`opencode_model_ref`): bare → `opencode/<model>`, never
-            # `opencode/<provider>/<model>`.
+            # `opencode/<provider>/<model>`. Prices still apply (a model override in `content`):
+            # the sandbox has no catalog entry for the model either.
             provider, _, builtin_model = opencode_model_ref(model or conn.model).partition("/")
             return cls(
                 provider=provider,
                 model=builtin_model,
                 permissions=permission_rules(permissions),
                 builtin=True,
+                cost=model_cost(name),
             )
         if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
             raise connections.InvalidConnection(
@@ -258,18 +290,21 @@ class OpenCodeConfig:
         if self.builtin:
             # Built-in opencode provider: no custom provider block — opencode routes the
             # `opencode/<model>` reference internally (free models use `apiKey: "public"`).
-            return json.dumps(
-                {
-                    "model": self.model_ref,
-                    "permission": self.permissions,
-                    "autoupdate": False,
-                    "share": "disabled",
-                }
-            )
+            # With prices: a model override, so the CLI prices the run (the sandbox has no
+            # catalog entry for it and would report `cost: 0`).
+            builtin: dict = {
+                "model": self.model_ref,
+                "permission": self.permissions,
+                "autoupdate": False,
+                "share": "disabled",
+            }
+            if self.cost is not None:
+                builtin["provider"] = {self.provider: {"models": {self.model: {"cost": self.cost.to_config()}}}}
+            return json.dumps(builtin)
         options = {"baseURL": self.base_url} | ({"apiKey": self.api_key} if self.api_key else {})
         model_config: dict = {"name": self.model, "tool_call": True}
         if self.cost is not None:
-            # Per-token list prices: without them opencode cannot price the custom model
+            # List prices (USD per 1M tokens): without them opencode cannot price the model
             # (no catalog entry) and reports `cost: 0`.
             model_config["cost"] = self.cost.to_config()
         provider = {

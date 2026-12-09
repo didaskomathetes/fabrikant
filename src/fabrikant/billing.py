@@ -7,9 +7,9 @@
   local, API key or subscription).
 
 The backends derive the kind from the auth that fabrikant passes to the CLI; the sandboxed opencode
-backend derives it from the LLM connection (opencode Go endpoint → ``subscription``, secret →
-``api``). A step can set it with ``billing:`` in the project spec; for ``llm`` steps that is the
-only way.
+backend derives it from the LLM connection (opencode Go endpoint or a declared opencode account
+subscription → ``subscription``, secret → ``api``). A step can set it with ``billing:`` in the
+project spec; for ``llm`` steps that is the only way.
 """
 
 from __future__ import annotations

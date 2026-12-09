@@ -125,6 +125,17 @@ def test_config_without_cost_env_has_no_cost(conn):
     assert "cost" not in model
 
 
+def test_builtin_config_carries_model_cost_from_env(conn, monkeypatch):
+    """Built-in opencode connection: the sandbox has no catalog entry for the model either —
+    COST_JSON prices it through a model override, so the CLI does not report `cost: 0`."""
+    conn["conn"] = _conn(driver="opencode", endpoint="", model="glm-5.3-flash")
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
+    cfg = OpenCodeConfig.from_connection("lan/glm-5.3-flash")
+    assert cfg.builtin and cfg.cost == opencode_cli.ModelCost(input=0.15, output=0.6)
+    data = json.loads(cfg.content())
+    assert data["provider"]["opencode"]["models"]["glm-5.3-flash"]["cost"] == {"input": 0.15, "output": 0.6}
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -134,6 +145,8 @@ def test_config_without_cost_env_has_no_cost(conn):
         '{"input": 1}',  # output missing
         '{"input": -1, "output": 1}',  # negative price
         '{"input": "cheap", "output": 1}',  # not a number
+        '{"input": NaN, "output": 1}',  # not finite (json.loads parses it)
+        '{"input": Infinity, "output": 1}',  # not finite
     ],
 )
 def test_config_rejects_invalid_cost_env(conn, monkeypatch, raw):
@@ -158,17 +171,29 @@ def test_model_cost_to_config_keeps_only_set_prices():
         (_conn(), Billing.UNKNOWN),  # local/unknown endpoint, no key
         (_conn(secret="sk-1"), Billing.API),  # pay-as-you-go key
         (_conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions"), Billing.SUBSCRIPTION),
+        (_conn(endpoint="https://opencode.ai/inference/go"), Billing.SUBSCRIPTION),  # no trailing slash
         # a Go key on a pay-as-you-go URL is still API billing — the endpoint decides
         (
             _conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions", secret="go-key"),
             Billing.SUBSCRIPTION,
         ),
-        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider
+        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider, no account declared
         (_conn(endpoint="https://proxy.example/inference/other"), Billing.UNKNOWN),
+        # path-segment match: a query or a look-alike path is not the Go provider
+        (_conn(endpoint="https://proxy.example/redirect?next=/inference/go/"), Billing.UNKNOWN),
+        (_conn(endpoint="https://proxy.example/inference/goals"), Billing.UNKNOWN),
     ],
 )
 def test_connection_billing(conn_value, expected):
     assert opencode_cli.connection_billing(conn_value) == expected
+
+
+def test_connection_billing_builtin_subscription_when_declared(monkeypatch):
+    """Built-in opencode connection: the sandbox has no opencode login of its own — the operator
+    declares the account subscription in the env (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`)."""
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.SUBSCRIPTION
 
 
 def test_backend_billing_derives_from_the_connection(conn):
@@ -178,6 +203,14 @@ def test_backend_billing_derives_from_the_connection(conn):
     conn["conn"] = _conn(secret="sk-1")
     assert be.billing() == Billing.API
     conn["conn"] = _conn(endpoint="https://opencode.ai/inference/go/v1")
+    assert be.billing() == Billing.SUBSCRIPTION
+
+
+def test_backend_billing_builtin_subscription_when_declared(conn, monkeypatch):
+    conn["conn"] = _conn(driver="opencode", endpoint="")
+    be = OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash")
+    assert be.billing() == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
     assert be.billing() == Billing.SUBSCRIPTION
 
 
