@@ -221,7 +221,7 @@ class CompareResult:
 
 @dataclass(frozen=True)
 class MergeQueue:
-    """The merge queue a branch requires (GitHub: the ruleset rule ``merge_queue``).
+    """The merge queue a branch requires (GitHub: ``Repository.mergeQueue``, from a ruleset or classic branch protection).
 
     ``merge_method`` (``squash``/``merge``/``rebase``) is how the queue merges, whatever the caller asks for;
     ``""`` when the host does not say."""

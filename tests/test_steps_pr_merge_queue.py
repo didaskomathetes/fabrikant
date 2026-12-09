@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -10,9 +11,11 @@ from helpers import http_error
 from fabrikant import gitops
 from fabrikant.hosting import (
     BaseProvider,
+    CompareResult,
     EnqueueRejected,
     GitHubProvider,
     GitLabProvider,
+    HostingError,
     HostingNotSupported,
     HostingRefused,
     MergeQueue,
@@ -188,7 +191,8 @@ def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
     res = _run(host, monkeypatch)
     assert res["ok"] is True and res["verdict"] == "queued"
     assert "#7" in res["summary"] and "2" in res["summary"]
-    assert host.calls == ["get_pr", "merge_pr", "get_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+    # the PR read before the merge is reused: no second get_pr after the refusal
+    assert host.calls == ["get_pr", "merge_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
 
 
 def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
@@ -228,6 +232,16 @@ def test_moved_head_is_refused(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert "Head sha" in res["summary"]
     assert host.entry is None  # nothing queued
+
+
+def test_push_after_the_reused_read_is_rejected_not_queued(monkeypatch):
+    """`auto` reuses the PR it read before the merge; a push after that read is caught by the host's head check
+    (`expectedHeadOid`), never queued."""
+    host = QueueHost(SQUASH_QUEUE)
+    host.move_head_on_get = True
+    res = _run(host, monkeypatch)
+    assert res["ok"] is False and res["failure_kind"] == "outcome" and "Head sha" in res["summary"]
+    assert host.calls.count("get_pr") == 1 and host.entry is None
 
 
 def test_already_merged_by_the_queue_is_confirmed(monkeypatch):
@@ -322,6 +336,51 @@ def test_trigger_head_matching_the_pr_is_queued(monkeypatch):
     res = _run(host, monkeypatch, {"queue": "always"}, ctx={"pr_number": "7", "pr_head_sha": HEAD})
     assert res["ok"] is True and res["verdict"] == "queued"
     assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_own_checked_head_replaces_the_trigger_head(monkeypatch):
+    """A `pr_review` fix round pushed MOVED and approved it: the queue gets MOVED, not "head moved"."""
+    host = QueueHost(SQUASH_QUEUE)
+    host.head = MOVED
+    ctx = {"pr_number": "7", "pr_head_sha": HEAD, pr_merge.VERIFIED_HEAD_CTX: MOVED}
+    res = _run(host, monkeypatch, {"queue": "always"}, ctx=ctx)
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.calls[-1] == f"enqueue_pr:{MOVED}"
+
+
+def test_push_after_the_own_checked_head_is_not_queued(monkeypatch):
+    """The recorded head binds like the trigger's: anyone else's later push is still refused."""
+    host = QueueHost(SQUASH_QUEUE)
+    host.head = "c" * 40
+    ctx = {"pr_number": "7", "pr_head_sha": HEAD, pr_merge.VERIFIED_HEAD_CTX: MOVED}
+    res = _run(host, monkeypatch, {"queue": "always"}, ctx=ctx)
+    assert res["ok"] is False and res["failure_kind"] == "outcome" and MOVED[:12] in res["summary"]
+    assert not any(c.startswith("enqueue_pr") for c in host.calls)
+
+
+class BehindHost(QueueHost):
+    """The PR is behind its base; update-branch gives it the head MOVED."""
+
+    def compare(self, ref, base, head):
+        return CompareResult(ahead_by=1, behind_by=1)
+
+    def update_branch(self, ref, number, *, expected_head_sha=None):
+        super().update_branch(ref, number, expected_head_sha=expected_head_sha)
+        self.head = MOVED
+
+    def get_pr(self, ref, number):
+        return dataclasses.replace(super().get_pr(ref, number), mergeable=True)
+
+
+def test_own_update_branch_head_is_queued_after_a_refusal(monkeypatch):
+    """`auto` + `update_branch` with a stale "no queue" in the cache: the step updates the branch itself, the direct
+    merge is refused (405), and the queue gets the head the update made, not "head moved"."""
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    host = BehindHost(SQUASH_QUEUE)
+    pr_merge._remember_queue(host, REPO, "main", None)  # stale: the queue was added after this was cached
+    res = _run(host, monkeypatch, {"update_branch": True}, ctx={"pr_number": "7", "pr_head_sha": HEAD})
+    assert res["ok"] is True and res["verdict"] == "queued", res
+    assert "update_branch" in host.calls and host.calls[-1] == f"enqueue_pr:{MOVED}"
 
 
 def test_trigger_head_of_another_pr_is_not_applied(monkeypatch):
@@ -424,23 +483,12 @@ def test_always_on_gitlab_fails_clearly_without_merging(monkeypatch):
 
 # ---------------------------------------------------------------- GitHub adapter (stubbed REST + GraphQL)
 
-# Recorded shape of `GET /repos/{o}/{r}/rules/branches/main` on a repo with a merge-queue ruleset.
-RULES = [
-    {"type": "deletion", "parameters": None},
-    {"type": "required_signatures", "parameters": None},
-    {
-        "type": "merge_queue",
-        "parameters": {
-            "check_response_timeout_minutes": 60,
-            "grouping_strategy": "ALLGREEN",
-            "max_entries_to_build": 3,
-            "max_entries_to_merge": 1,
-            "merge_method": "SQUASH",
-            "min_entries_to_merge": 1,
-            "min_entries_to_merge_wait_minutes": 0,
-        },
-    },
-]
+# `Repository.mergeQueue(branch:)` of a branch with a queue (a ruleset rule or classic branch protection alike).
+QUEUE = {"configuration": {"mergeMethod": "SQUASH", "checkResponseTimeout": 60}}
+# `GET /repos/{o}/{r}/rules/branches/main` without a `merge_queue` rule: what the rules API shows for a queue that
+# classic branch protection requires.
+RULES_WITHOUT_QUEUE = [{"type": "deletion", "parameters": None}, {"type": "required_signatures", "parameters": None}]
+_NO_QUEUE = object()
 
 
 def _status(entry=None, merged=False, last=None, nodes=None) -> dict:
@@ -452,8 +500,8 @@ def _status(entry=None, merged=False, last=None, nodes=None) -> dict:
 class FakeGitHub:
     """`gitops._gh_api` stub: REST by path, GraphQL by the operation in the query."""
 
-    def __init__(self, *, rules=None, status=None, enqueue=None, merge_exc=None):
-        self.rules = RULES if rules is None else rules
+    def __init__(self, *, queue=QUEUE, status=None, enqueue=None, merge_exc=None):
+        self.queue = None if queue is _NO_QUEUE else queue
         self.status = status or _status()
         self.enqueue = enqueue or {
             "data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED", "position": 1}}}
@@ -468,11 +516,13 @@ class FakeGitHub:
             query = (payload or {}).get("query", "")
             if "enqueuePullRequest" in query:
                 return self.enqueue
+            if "mergeQueue(branch" in query:
+                return {"data": {"repository": {"mergeQueue": self.queue}}}
             if "mergeQueueEntry" in query:
                 return self.status
             return {"data": {"repository": {"pullRequest": {"id": "PR_node"}}}}
         if "/rules/branches/" in path:
-            return self.rules
+            return RULES_WITHOUT_QUEUE
         if path.endswith("/merge"):
             if self.merge_exc:
                 raise self.merge_exc
@@ -500,17 +550,36 @@ def github(monkeypatch):
     return make
 
 
-def test_github_merge_queue_from_rules(github):
+def test_github_merge_queue_from_graphql(github):
     fake = github()
     assert GitHubProvider().merge_queue(REPO, "release/1") == MergeQueue(
         merge_method="squash", check_timeout_minutes=60
     )
-    assert fake.calls[-1][1] == "/repos/o/r/rules/branches/release%2F1"
+    (query,) = fake.graphql()
+    assert query["variables"] == {"owner": "o", "name": "r", "branch": "release/1"}
 
 
-def test_github_no_merge_queue_rule(github):
-    github(rules=RULES[:2])
+def test_github_merge_queue_required_by_classic_branch_protection(github):
+    """The rules API lists no `merge_queue` rule for a queue that classic branch protection requires; GraphQL
+    `Repository.mergeQueue` reports it all the same, so the queue is detected and the rules API is not asked."""
+    fake = github()
+    assert GitHubProvider().merge_queue(REPO, "main") is not None
+    assert not any("/rules/branches/" in path for _m, path, _p in fake.calls)
+
+
+def test_github_no_merge_queue(github):
+    github(queue=_NO_QUEUE)
     assert GitHubProvider().merge_queue(REPO, "main") is None
+
+
+def test_github_merge_queue_graphql_error_is_a_host_error(monkeypatch):
+    """GitHub answers GraphQL errors with 200: they must not read as "no queue" (that would merge directly)."""
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(
+        gitops, "_gh_api", lambda *a, **k: {"errors": [{"message": "Resource not accessible by integration"}]}
+    )
+    with pytest.raises(HostingError, match="not accessible"):
+        GitHubProvider().merge_queue(REPO, "main")
 
 
 @pytest.mark.parametrize(

@@ -796,6 +796,7 @@
   "variable/pr_number": {},
   "variable/pr_title": {},
   "variable/pr_updated_at": {},
+  "variable/pr_verified_head_sha": {},
   "variable/project": {},
   "variable/root": {},
   "variable/run_id": {},

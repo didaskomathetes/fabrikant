@@ -10,10 +10,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 - `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
   the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read, which must be the
-  trigger's `pr_head_sha` when the step merges the trigger's PR) instead of merging, and
+  trigger's `pr_head_sha` when the step merges the trigger's PR, or a head the run pushed and checked itself: an
+  approved `pr_review` fix round, the step's own update-branch) instead of merging, and
   passes with the verdict `queued`; GitHub creates the signed merge after the queue's checks. A later run on the PR
   reports `merged`, leaves a queued PR alone, or fails (`outcome`, verdict `removed`) with GitHub's reason when the
-  queue removed the PR; the same head is not queued again. New step option `queue: auto | always | never` (default
+  queue removed the PR; the same head is not queued again. Nothing reports a removal without such a run yet (the
+  issue-triggered templates never run again on their PR); a `dequeued` watcher is planned (#417). The queue is
+  detected with GraphQL `Repository.mergeQueue`, so a queue required by classic branch protection counts too. New step option `queue: auto | always | never` (default
   `auto`: read the PR once — an already merged PR is confirmed as `merged` — then merge directly as before, enqueue
   after GitHub's merge-queue refusal and remember the queue per repo and
   branch for 10 minutes; `always`: detect first, fail without a queue; `never`: a clear error instead of HTTP 405).

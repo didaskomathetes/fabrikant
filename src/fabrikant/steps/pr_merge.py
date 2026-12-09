@@ -23,18 +23,21 @@ itself, and a conflict makes it refuse the merge (`outcome`).
 `queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
 queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
 the verdict `queued`: GitHub merges it once the queue's checks pass. For the trigger's own PR the queued head must
-be the trigger's `pr_head_sha` (the commit earlier steps checked); a push after the trigger is not queued. The step never waits for the queue (up to its
+be the trigger's `pr_head_sha` (the commit earlier steps checked), or a head the run pushed itself and checked again
+(an approving `pr_review` fix round, the step's own update-branch); anyone else's push after the trigger is not
+queued. The step never waits for the queue (up to its
 check timeout, an hour on a busy repo) — a later run on the PR confirms (`merged`) or reports the removal
 (`removed`, with GitHub's reason, as an `outcome` failure). A head the queue removed is not queued again: the next
 push or update-branch gives a new head, which is. With a queue, `update_branch` is skipped (the queue tests the PR
 merged with the latest base) and the queue's merge method applies (a different `method` is a warning).
 
 - `auto`: read the PR once (an already merged PR — merged by the queue — is confirmed as `merged`), then merge
-  directly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms the queue through the
-  rules API, remembers it per repo and branch for `_QUEUE_CACHE_TTL_S`, and enqueues — later merges into that branch
-  enqueue at once. With `update_branch` the step also reads the rules first (one request per repo and branch per
-  `_QUEUE_CACHE_TTL_S`), because updating a queued PR would drop it from the queue.
-- `always`: detect the queue first (rules API, cached) and enqueue; no queue, or a host without merge queues
+  directly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms the queue
+  (`Provider.merge_queue`; GitHub: GraphQL `Repository.mergeQueue`, which sees ruleset and classic branch-protection
+  queues alike), remembers it per repo and branch for `_QUEUE_CACHE_TTL_S` in this process, and enqueues — later merges
+  into that branch from the same process enqueue at once. With `update_branch` the step also asks for the queue first
+  (one request per repo and branch per `_QUEUE_CACHE_TTL_S`), because updating a queued PR would drop it from the queue.
+- `always`: detect the queue first (cached) and enqueue; no queue, or a host without merge queues
   (GitLab: merge trains are not supported), is an `environment` failure, never a direct merge.
 - `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
 """
@@ -67,6 +70,9 @@ _QUEUE_REFUSAL_STATUS = 405  # GitHub: "Changes must be made through the merge q
 _QUEUE_REFUSAL_TEXT = "merge queue"
 # Step verdicts on the merge-queue path (run record, UI badge, run search); the direct merge reports none.
 VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
+# Context variable: a head of the trigger's PR that this run pushed itself and then checked (a `pr_review` fix round
+# it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
+VERIFIED_HEAD_CTX = "pr_verified_head_sha"
 
 Emit = Callable[[str], None]
 
@@ -187,6 +193,8 @@ def _merge_directly(
         try:
             # merge only the freshly updated head
             sha = _update_branch_if_behind(provider, repo, pr_number) or None
+            if sha:
+                merge.accept_own_head(sha)
         except HostingNotSupported:
             note = t("steps.pr_merge.no_update_branch")
         except _UpdateBranchError as e:
@@ -229,7 +237,7 @@ def _merge_directly(
 
 
 def _is_queue_refusal(status: int, detail: str) -> bool:
-    """GitHub's answer to a direct merge into a branch whose ruleset requires a merge queue."""
+    """GitHub's answer to a direct merge into a branch that requires a merge queue."""
     return status == _QUEUE_REFUSAL_STATUS and _QUEUE_REFUSAL_TEXT in detail.lower()
 
 
@@ -287,13 +295,14 @@ def detect_merge_queue(provider: Provider, repo: str, branch: str) -> MergeQueue
 
 
 def _trigger_head(ctx: dict, pr_number: int) -> str:
-    """The head commit the run was triggered for (``pr_head_sha``), if the step merges the trigger's own PR.
+    """The head the merge queue may get for the trigger's own PR ("" for another PR or a run without a PR trigger).
 
-    The merge queue gets this head as ``expectedHeadOid``: earlier steps (checks, gates) judged this commit, so a
-    push after the trigger must not be queued in its place. "" for another PR or a run without a PR trigger."""
+    The trigger's ``pr_head_sha``: earlier steps (checks, gates) judged this commit, so a push after the trigger must
+    not be queued in its place. A head this run pushed itself and checked again (:data:`VERIFIED_HEAD_CTX`, set by an
+    approving ``pr_review`` after its fix rounds) replaces it; a push by anyone else still does not."""
     if str(ctx.get("pr_number") or "").strip() != str(pr_number):
         return ""
-    return str(ctx.get("pr_head_sha") or "").strip()
+    return str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
 
 
 def _host_failure(e: Exception, pr_number: int) -> dict:
@@ -321,6 +330,7 @@ class _QueueMerge:
     def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit, expected_head: str = ""):
         self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
         self.expected_head = expected_head  # the trigger's head ("" = the head the host reports now)
+        self._read: PullRequest | None = None  # the PR as `before_direct_merge` read it (unchanged since)
 
     def required(self) -> dict:
         """``queue: always``: the base must have a merge queue; anything else fails, nothing merges directly."""
@@ -336,6 +346,13 @@ class _QueueMerge:
             )
         return self.enqueue(pr, queue)
 
+    def accept_own_head(self, sha: str) -> None:
+        """``sha`` is a head this step made itself (update-branch from the bound head): bind the queue to it, so a
+        merge-queue refusal after the update queues it instead of failing with "head moved"."""
+        if self.expected_head:
+            self.expected_head = sha
+        self._read = None  # the update changed the PR: read it again
+
     def before_direct_merge(self) -> dict | None:
         """``queue: auto``: one read of the PR before the merge API; ``None`` means merge directly.
 
@@ -348,6 +365,7 @@ class _QueueMerge:
             pr = self.provider.get_pr(self.repo, self.pr_number)
         except _HOST_ERRORS:
             return None
+        self._read = pr
         if pr.merged:
             return self._passed(t("steps.pr_merge.already_merged", pr_number=self.pr_number), VERDICT_MERGED)
         if self.step.get("update_branch") or _repo_has_known_queue(self.provider, self.repo):
@@ -358,10 +376,10 @@ class _QueueMerge:
         """A queue is known or worth asking for: enqueue if the PR's base has one, else ``None`` (merge directly,
         exactly as without queues).
 
-        The queue comes from the cache; with ``update_branch`` an unknown base is detected (one cached rules read).
+        The queue comes from the cache; with ``update_branch`` an unknown base is detected (one cached request).
         A failed read, or a host without merge queues, falls back to the direct merge, which reports the host's
-        answer. A queue that GitHub rejects the enqueue for may have been removed since it was cached: the rules are
-        read again, bypassing the cache. Only when the queue is gone does the direct merge decide; a queue that is
+        answer. A queue that GitHub rejects the enqueue for may have been removed since it was cached: the queue is
+        asked for again, bypassing the cache. Only when the queue is gone does the direct merge decide; a queue that is
         still there makes the rejection the step's result (moved head, not mergeable, missing approval), so a
         rejected head never reaches the queue by the refusal path."""
         try:
@@ -393,11 +411,16 @@ class _QueueMerge:
         )
 
     def after_refusal(self) -> dict:
-        """``queue: auto``: the host refused the direct merge because the base requires a merge queue."""
-        try:
-            pr = self.provider.get_pr(self.repo, self.pr_number)
-        except _HOST_ERRORS as e:
-            return _host_failure(e, self.pr_number)
+        """``queue: auto``: the host refused the direct merge because the base requires a merge queue.
+
+        Reuses the PR read before the merge when nothing changed it since; ``enqueue`` still binds the queue to that
+        head (``expectedHeadOid``), so a push in between is rejected by the host, not queued."""
+        pr = self._read
+        if pr is None:
+            try:
+                pr = self.provider.get_pr(self.repo, self.pr_number)
+            except _HOST_ERRORS as e:
+                return _host_failure(e, self.pr_number)
         try:
             queue = self.provider.merge_queue(self.repo, pr.base_ref) or MergeQueue()
         except _HOST_ERRORS:

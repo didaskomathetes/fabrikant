@@ -114,8 +114,10 @@ def test_head_sync_timeout_fails_without_stale_review(monkeypatch, tmp_path):
 # ---------------------------------------------------------------- Verdict-Pfade
 def test_approves_first_round(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [APPROVED])
-    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx  # nothing pushed: the trigger's head stays the bound one
     assert "approved" in res["summary"]
     assert len(calls["reviews"]) == 1
     token, payload = calls["reviews"][0]
@@ -126,8 +128,11 @@ def test_approves_first_round(monkeypatch, tmp_path):
 
 def test_fix_round_then_approve(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [CHANGES, APPROVED])
-    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
+    # the approved head is the run's own fix push: a later pr_merge may queue it (merge queue head binding)
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
     assert calls["fixes"] == 1
     assert len(calls["reviews"]) == 2
     assert calls["reviews"][0][1]["event"] == "REQUEST_CHANGES"
@@ -135,6 +140,27 @@ def test_fix_round_then_approve(monkeypatch, tmp_path):
     # Fix-Runde hat commited + gepusht
     assert ("add", ":/") in calls["git"]  # repo-weit, nicht nur der Subpfad
     assert ("push", "origin", "dev") in calls["git"]
+
+
+@pytest.mark.parametrize(
+    ("pr_number", "head", "pushed", "recorded"),
+    [
+        (7, PUSHED_SHA, PUSHED_SHA, True),  # own fix push, approved
+        (7, "other", PUSHED_SHA, False),  # someone else's head was approved: never recorded
+        (7, PUSHED_SHA, "", False),  # nothing pushed (round 1)
+        (8, PUSHED_SHA, PUSHED_SHA, False),  # not the trigger's PR: the merge binding does not apply
+    ],
+)
+def test_record_own_head(tmp_path, pr_number, head, pushed, recorded):
+    ctx = _ctx(tmp_path)
+    pr_review._record_own_head(ctx, pr_number, head, pushed)
+    assert (pr_review.VERIFIED_HEAD_CTX in ctx) is recorded
+
+
+def test_verified_head_var_is_reserved():
+    from fabrikant.spec_expand import RESERVED_VARS
+
+    assert pr_review.VERIFIED_HEAD_CTX in RESERVED_VARS
 
 
 def test_review_prompt_includes_issue_requirements(monkeypatch, tmp_path):

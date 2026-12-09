@@ -143,18 +143,18 @@ def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeabl
 def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
     """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``."""
     calls = []
-    # `queue: auto` first reads the PR (already merged?) and, with `update_branch`, the base's merge-queue rules
-    # (the PR must not be updated if it is queued): that read takes the first PR of the sequence
+    # `queue: auto` first reads the PR (already merged?) and, with `update_branch`, the base's merge queue
+    # (GraphQL; the PR must not be updated if it is queued): that read takes the first PR of the sequence
     seq = [pr_seq[0], *pr_seq]
 
     def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"mergeQueue": None}}}  # no merge queue
         calls.append((method, url.split("/repos/o/r")[1], payload))
         if url.endswith("/update-branch"):
             if update_exc:
                 raise update_exc
             return {"message": "Updating pull request branch."}
-        if "/rules/branches/" in url:
-            return []  # no merge queue
         if "/compare/" in url:
             return {"behind_by": behind_by}
         if method == "GET":

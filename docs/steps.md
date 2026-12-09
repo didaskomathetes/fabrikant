@@ -57,18 +57,20 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 ## `pr_merge` and merge queues
 
-When the base branch's ruleset requires a GitHub merge queue (rule `merge_queue`), GitHub refuses a direct merge
+When the base branch requires a GitHub merge queue (a ruleset's `merge_queue` rule or classic branch protection's
+"Require merge queue"), GitHub refuses a direct merge
 (HTTP 405 "Changes must be made through the merge queue"). `pr_merge` then adds the PR to the queue instead
 (GraphQL `enqueuePullRequest`, with `expectedHeadOid` = the head the step read, so a head that moved after the
 approval is never queued). When the step merges the PR that triggered the run, that head must also be the trigger's
-`pr_head_sha` — the commit earlier steps checked: a push after the trigger is an `outcome` failure ("head moved"),
-nothing is queued, and the next run checks the new head. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
+`pr_head_sha` — the commit earlier steps checked — or a head the run pushed itself and checked again: a `pr_review`
+fix round it approved (context variable `pr_verified_head_sha`) or the step's own update-branch. Anyone else's push
+after the trigger is an `outcome` failure ("head moved"), nothing is queued, and the next run checks the new head. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
 and it merges the PR once the queue's checks pass on the PR merged with the latest base.
 
 | `queue` | Without a queue | With a queue |
 |---|---|---|
-| `auto` (default) | one read of the PR, then the direct merge as before | the first direct merge is refused (405); the step confirms the queue (rules API), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch enqueue at once |
-| `always` | `environment` failure, nothing merged | the queue is detected first (rules API, same cache), then the PR is enqueued; the merge API is never called |
+| `auto` (default) | one read of the PR, then the direct merge as before | the first direct merge is refused (405); the step confirms the queue (GraphQL `Repository.mergeQueue`), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch in the same process enqueue at once |
+| `always` | `environment` failure, nothing merged | the queue is detected first (GraphQL, same cache), then the PR is enqueued; the merge API is never called |
 | `never` | direct merge | `environment` failure that says the base requires a merge queue (no bare 405) |
 
 **The step does not wait for the queue.** It passes as soon as the PR is in the queue, with the verdict `queued`
@@ -87,8 +89,18 @@ A removed head is not queued again by fabrikant: an `outcome` failure is not ret
 there is no tight re-enqueue loop. The PR's next change (a fix push, `update-branch`, conflict resolution) gives a new
 head that the next run queues; a person can also re-add the PR on GitHub. An enqueue that GitHub refuses (moved head,
 missing approval, not mergeable) is an `outcome` failure with GitHub's message. This holds for a queue the step
-remembered, too: after a rejection it reads the rules again (bypassing the cache), and only when the queue is gone does
+remembered, too: after a rejection it asks for the queue again (bypassing the cache), and only when the queue is gone does
 it merge directly.
+
+**Nothing reports a removal by itself yet.** The verdicts above need another run of `pr_merge` on the same PR. The
+`develop` and `hotfix` templates are triggered by issues and never run again on their PR, so when the queue removes a
+PR they queued (failed merge-group checks, a conflict, a timeout), the run stays green and the PR stays open until
+someone looks. Watch the queue on GitHub (or its notifications) for such PRs; a watcher that reacts to GitHub's
+`dequeued` event is planned (#417). Do not add a loop that re-runs `pr_merge` on every PR update to close the gap: it
+would also queue PRs nothing in that loop checked.
+
+The queue cache lives in the process that runs the step. The local worker keeps it between runs; on Kubernetes every
+step runs in a new job, so each `auto` run without `update_branch` pays one refused merge (405) before it enqueues.
 
 With a queue the queue's merge method applies: a `method` that differs from it is a warning (`⚠` in the run log, a
 note in the summary). `update_branch: true` is skipped with a note: the queue already tests the PR merged with the

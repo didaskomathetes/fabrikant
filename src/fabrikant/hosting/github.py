@@ -165,7 +165,6 @@ def _review_from(raw: dict) -> Review:
 
 
 # -- merge queue (GraphQL; field names from docs.github.com/en/graphql/reference) ----------------------------------
-MERGE_QUEUE_RULE = "merge_queue"  # ruleset rule type: merges into the branch must go through a merge queue
 REMOVED_REASON_MERGED = "merged"  # GitHub also logs a removal when the queue merged the pull request
 _REMOVED_EVENT = "RemovedFromMergeQueueEvent"
 _ADDED_EVENT = "AddedToMergeQueueEvent"
@@ -190,6 +189,15 @@ query($owner: String!, $name: String!, $number: Int!) {{
     }}
   }}
 }}
+"""
+# The queue a branch requires, from either source (a ruleset's `merge_queue` rule or classic branch protection's
+# "Require merge queue"): `null` when merges into the branch go directly. The rules API only sees rulesets.
+_MERGE_QUEUE_QUERY = """
+query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: $branch) { configuration { mergeMethod checkResponseTimeout } }
+  }
+}
 """
 _PR_ID_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -221,16 +229,16 @@ def _entry_from(raw: Any) -> MergeQueueEntry | None:
     return MergeQueueEntry(state=str(raw["state"]), position=position if type(position) is int else None)
 
 
-def _merge_queue_from_rules(rules: Any) -> MergeQueue | None:
-    for rule in rules if isinstance(rules, list) else []:
-        if isinstance(rule, dict) and rule.get("type") == MERGE_QUEUE_RULE:
-            params = rule.get("parameters") or {}
-            timeout = params.get("check_response_timeout_minutes")
-            return MergeQueue(
-                merge_method=str(params.get("merge_method") or "").lower(),
-                check_timeout_minutes=timeout if type(timeout) is int else None,
-            )
-    return None
+def _merge_queue_from(raw: Any) -> MergeQueue | None:
+    """``Repository.mergeQueue`` → :class:`MergeQueue` (``None``: the branch has no queue)."""
+    if not isinstance(raw, dict):
+        return None
+    config = raw.get("configuration") or {}
+    timeout = config.get("checkResponseTimeout")
+    return MergeQueue(
+        merge_method=str(config.get("mergeMethod") or "").lower(),
+        check_timeout_minutes=timeout if type(timeout) is int else None,
+    )
 
 
 def _removal_reason(nodes: list) -> str:
@@ -393,9 +401,10 @@ class GitHubProvider(Provider, SignedPush):
 
     # -- merge queue -----------------------------------------------------------
     def merge_queue(self, ref, branch):
-        # The rules that apply to the branch (rulesets; `metadata: read`), like :meth:`branch_rules`.
-        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
-        return _merge_queue_from_rules(rules)
+        repo = self._graphql(_MERGE_QUEUE_QUERY, self._repo_vars(ref) | {"branch": branch}).get("repository")
+        if not isinstance(repo, dict):
+            raise HostingError(f"{ref}: repository not found")
+        return _merge_queue_from(repo.get("mergeQueue"))
 
     def merge_queue_status(self, ref, number):
         pr = self._pull_request_node(ref, number, _MERGE_QUEUE_STATUS_QUERY)
@@ -414,14 +423,22 @@ class GitHubProvider(Provider, SignedPush):
         payload = ((res or {}).get("data") or {}).get("enqueuePullRequest") or {}
         return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
 
-    def _pull_request_node(self, ref: str, number: int, query: str) -> dict:
+    def _repo_vars(self, ref: str) -> dict[str, Any]:
         r = self.parse_repo(ref)
-        variables = {"owner": r.owner, "name": r.name, "number": int(number)}
+        return {"owner": r.owner, "name": r.name}
+
+    def _graphql(self, query: str, variables: dict[str, Any]) -> dict:
+        """The ``data`` of a GraphQL query; GraphQL ``errors`` (GitHub answers them with 200) → :class:`HostingError`."""
         res = self._api("POST", "/graphql", {"query": query, "variables": variables})
         errors = _graphql_errors(res)
         if errors:
             raise HostingError(f"GraphQL: {errors}")
-        pr = (((res or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
+        data = res.get("data") if isinstance(res, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    def _pull_request_node(self, ref: str, number: int, query: str) -> dict:
+        repo = self._graphql(query, self._repo_vars(ref) | {"number": int(number)}).get("repository") or {}
+        pr = repo.get("pullRequest") if isinstance(repo, dict) else None
         if not isinstance(pr, dict):
             raise HostingError(f"{ref}#{number}: pull request not found")
         return pr
