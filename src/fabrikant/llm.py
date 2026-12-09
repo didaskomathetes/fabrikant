@@ -22,9 +22,10 @@ Providers are configured via env (fabrikant.env):
     becomes the same CLI provider.
 
 The active provider is switchable at runtime (UI: ``POST /api/llm``) and
-is persisted in ``state/active_llm`` (survives restarts). Without an explicit
-choice the default applies (first named provider, otherwise ``default``); the built-in
-opencode connection is never that default, only an explicit choice.
+is persisted in ``state/active_llm`` (survives restarts); since the multi-model amendment
+(ADR 0052, 2026-12-09) the persisted choice also carries the provider's model. Without an
+explicit choice the default applies (first named provider, otherwise ``default``); the
+built-in opencode connection is never that default, only an explicit choice.
 
 A step can pin its provider via ``provider: <name>`` and override the model
 via ``model: <name>`` (``steps/llm.py``). ``complete()`` is the
@@ -52,7 +53,7 @@ from .tokens import TokenCounts
 log = logging.getLogger("fabrikant.llm")
 _ACTIVE_FILE = config.STATE_DIR / "active_llm"
 _guard = threading.Lock()
-_active_cache: str | None = None  # None = not yet resolved
+_active_cache: tuple[str, str] | None = None  # (name, model); None = not yet resolved
 try:
     _USER_AGENT = f"fabrikant/{importlib.metadata.version('fabrikant')}"
 except importlib.metadata.PackageNotFoundError:  # running from a bare checkout
@@ -167,45 +168,73 @@ def default_name() -> str | None:
     return providers[0]["name"] if providers else None
 
 
-def _read_persisted() -> str | None:
+def _read_persisted() -> tuple[str, str]:
+    """Persisted active choice → ``(name, model)``. A legacy file (one line, written before the
+    multi-model amendment) carries only the provider name; the model stays ``""`` (= provider default)."""
     try:
-        v = _ACTIVE_FILE.read_text().strip()
-        return v or None
+        lines = _ACTIVE_FILE.read_text().splitlines()
     except FileNotFoundError:
-        return None
+        return ("", "")
+    name = lines[0].strip() if lines else ""
+    model = lines[1].strip() if len(lines) > 1 else ""
+    return (name, model)
+
+
+def _resolve_active() -> tuple[str | None, str]:
+    """Active ``(name, model)``: cache → persisted → default. The caller holds ``_guard``."""
+    global _active_cache
+    if _active_cache and get_provider(_active_cache[0]):
+        return _active_cache
+    name, model = _read_persisted()
+    if name and get_provider(name):
+        _active_cache = (name, model)
+        return _active_cache
+    _active_cache = (default_name() or "", "")
+    return _active_cache
 
 
 def active_name() -> str | None:
     """Name of the active provider (cache → persisted → default)."""
-    global _active_cache
     with _guard:
-        if _active_cache and get_provider(_active_cache):
-            return _active_cache
-        persisted = _read_persisted()
-        if persisted and get_provider(persisted):
-            _active_cache = persisted
-            return persisted
-        _active_cache = default_name()
-        return _active_cache
+        name, _ = _resolve_active()
+        return name or None
 
 
-def set_active(name: str) -> str:
-    """Set and persist the active provider. Raises ValueError for an unknown name."""
+def active_model() -> str:
+    """The active model (``""`` = the provider's own default model). Persisted with the provider
+    since the multi-model amendment (ADR 0052, 2026-12-09); one persisted active choice."""
+    with _guard:
+        _, model = _resolve_active()
+        return model
+
+
+def set_active(name: str, model: str = "") -> str:
+    """Set and persist the active provider (and optionally its model). Raises ValueError for an
+    unknown name. A model outside the provider's list is accepted — the list drives the picker,
+    it is not a gate (ADR 0052 amendment)."""
     global _active_cache
     with _guard:
         if not get_provider(name):
             known = ", ".join(p["name"] for p in list_providers()) or t("llm.none")
             raise ValueError(t("llm.llm_provider_unknown_available", name=name, known=known))
         _ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _ACTIVE_FILE.write_text(name + "\n")
-        _active_cache = name
+        content = f"{name}\n{model}\n" if model else f"{name}\n"
+        _ACTIVE_FILE.write_text(content)
+        _active_cache = (name, model.strip())
         return name
 
 
 def active_provider() -> dict | None:
-    """Config of the active provider (None = no LLM configured)."""
-    name = active_name()
-    return get_provider(name) if name else None
+    """Config of the active provider (None = no LLM configured). The persisted active model
+    overrides the provider's default model (``""`` → the default)."""
+    with _guard:
+        name, model = _resolve_active()
+    if not name:
+        return None
+    prov = get_provider(name)
+    if prov is not None and model and model != prov.get("model"):
+        prov = {**prov, "model": model}
+    return prov
 
 
 def reset_cache() -> None:

@@ -191,6 +191,48 @@ def test_backend_billing_unknown_connection(conn, monkeypatch):
     assert OpenCodeCliBackend(endpoint="", model="nope/qwen").billing() == Billing.UNKNOWN
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("opencode", "opencode-fabrikant"),
+        ("opencode-go", "opencode-go-fabrikant"),
+        ("lan", "lan"),  # a normal name is unchanged
+        ("my-llm", "my-llm"),
+    ],
+)
+def test_safe_provider_name(name, expected):
+    """A connection name colliding with an opencode built-in provider id gets a deterministic suffix;
+    any other name is used as the provider id verbatim."""
+    assert opencode_cli.safe_provider_name(name) == expected
+
+
+def test_connection_named_like_builtin_provider_is_not_shadowed(conn, monkeypatch):
+    """Regression #405 / ADR 0052 amendment: a connection named `opencode-go` (an opencode built-in
+    provider id) must be registered under a safe internal name, NOT the built-in id — otherwise the
+    gateway routes the request through the built-in provider's wrong route (HTTP 404)."""
+    colliding = _conn(name="opencode-go")
+    monkeypatch.setattr(
+        connections, "get_connection", lambda name, kind, **_: colliding if name == "opencode-go" else None
+    )
+    cfg = OpenCodeConfig.from_connection("opencode-go/qwen")
+    assert cfg.provider == "opencode-go-fabrikant"  # safe internal name, never the built-in id
+    data = json.loads(cfg.content())
+    assert "opencode-go" not in data["provider"]  # the built-in id is not registered
+    assert list(data["provider"]) == ["opencode-go-fabrikant"]
+    assert data["model"] == "opencode-go-fabrikant/qwen"
+    assert cfg.model_ref == "opencode-go-fabrikant/qwen"  # the CLI --model ref matches the config
+
+
+def test_builtin_driver_connection_keeps_the_builtin_provider(conn, monkeypatch):
+    """The built-in opencode driver (free models) is the one intentional `opencode` provider id —
+    collision-safe naming must not touch it."""
+    builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)
+    cfg = OpenCodeConfig.from_connection("opencode")
+    assert cfg.builtin and cfg.provider == "opencode"
+    assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
+
+
 def test_config_from_builtin_opencode_connection(conn):
     """Built-in opencode provider (free models): no custom provider block, no endpoint,
     no egress host check — opencode routes `opencode/<model>` internally."""

@@ -121,3 +121,32 @@ def test_connection_form_hints(page):
     page.select_option("#cf-driver", other)
     assert page.is_hidden("#cf-endpoint-hint")
     assert page.get_attribute("#cf-endpoint", "placeholder") == ""
+
+
+def test_llm_connection_form_edits_the_model_list(page):
+    """ADR 0052 amendment: the form edits the models list (one id per line, LLM connections only);
+    reopening shows the stored ids, removing a line removes the model."""
+    page.click("#settingstoggle")
+    page.wait_for_selector("text=no connections yet")
+    page.click("#connadd")
+    assert page.is_hidden("#cf-models-row")  # agent connection: no model list
+    page.fill("#cf-name", "multi")
+    page.select_option("#cf-kind", "llm")
+    page.select_option("#cf-driver", "http")
+    page.fill("#cf-endpoint", "http://127.0.0.1:9/v1/chat/completions")
+    page.fill("#cf-model", "small")
+    assert page.is_visible("#cf-models-row")
+    page.fill("#cf-models", "small\nbig")
+    page.click("#connform button[type=submit]")
+    page.wait_for_selector("#connform", state="detached")  # the list reloads and closes the form
+    saved = connections.get_connection("multi", connections.ConnectionKind.LLM)
+    assert [m.id for m in saved.models] == ["small", "big"]
+    assert saved.model == "small"  # the default model stays independent of the list
+
+    page.click("[data-conn-edit=multi]")
+    assert page.input_value("#cf-models") == "small\nbig"
+    page.fill("#cf-models", "big")
+    page.click("#connform button[type=submit]")
+    page.wait_for_selector("#connform", state="detached")
+    saved = connections.get_connection("multi", connections.ConnectionKind.LLM)
+    assert [m.id for m in saved.models] == ["big"]

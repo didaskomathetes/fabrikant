@@ -285,6 +285,10 @@ All notable changes to fabrikant are documented here. The format follows
   like a request's subject: notes reach the waiting run and, for a rejected run gate, the next attempt's agent.
 - Only an agent or the API token withdraws a request as its source by name; a human user whose name equals a source
   (e.g. `run:<id>`) is not that source.
+- **Breaking (0.3.0, ADR 0054 amendment, #49):** a step with `github_identity` on an agent or `sandboxed: true`
+  shell step is now a validation error unless it opts in with `allow_agent_token: true`. The old warning
+  (`specs.github_identity_token_readable`) is gone. Relay-generated agent steps carry the opt-in automatically;
+  bundled templates are unaffected (they do not use `github_identity`).
 
 ### Fixed
 

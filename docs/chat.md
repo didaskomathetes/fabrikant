@@ -27,7 +27,8 @@ configured in `fabrikant.env` and switched in the UI (select at the top right, `
 - **Legacy** (one endpoint, becomes provider `default`): `FABRIKANT_LLM_URL`, `FABRIKANT_LLM_MODEL`, optionally
   `FABRIKANT_LLM_KEY`.
 
-The active provider is persisted in `state/active_llm` (survives restarts); the default is the first configured
+The active provider is persisted in `state/active_llm` (survives restarts; since the multi-model amendment of
+ADR 0052 the persisted choice also carries the model); the default is the first configured
 provider. `llm` steps can pin a provider via `provider:` and override the model via `model:`. The prompt holds a
 short summary (projects, their loops with the latest run status, the number of open decision requests); the copilot
 reads everything else through its [tools](#tools). It changes a spec only by asking a human: `create_spec_change`
@@ -39,7 +40,9 @@ dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediate
 background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
 plus LLM connections from Settings, not agent connections (the chat cannot call them); with none it links admins
 to Settings. The built-in `opencode` connection is listed but never active by fallback: while no provider is active,
-the dropdown starts with "choose a model".
+the dropdown starts with "choose a model". A provider whose connection carries a `models` list (ADR 0052
+amendment) gets a second picker next to it: picking a provider and model sets both as the one persisted active
+choice (`POST /api/llm` with `provider` and `model`).
 
 ### Tools
 
@@ -206,6 +209,12 @@ appears read-only (`env`); a UI connection with the same name overrides it.
 
 - An agent step selects via `connection: <name>`; without it, the connection marked as default applies (if its
   backend matches the step). Precedence: step fields > `connection:` > default > env.
+- An LLM connection can carry a **model list** (`models`: model id plus optional per-model pricing, ADR 0052
+  amendment): the `model` column stays the connection's default model, the chat model picker offers the list, and
+  `model: <connection>/<model>` resolves in agent steps (an `llm` step pins `provider: <connection>` and overrides
+  `model:`). A model outside the list passes through unchanged — the list drives the picker and pricing, not access
+  control. A connection whose name collides with an opencode built-in provider id (`opencode`, `opencode-go`) is
+  registered under a safe internal name in the opencode config (both names are logged).
 - Secrets (API key, server password) are stored Fernet-encrypted in the `connections` table of the state DB
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the
