@@ -704,6 +704,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.queue_always_without_queue": "pr_merge: PR #{pr_number}: `queue: always`, aber Branch '{branch}' hat keine Merge-Queue — nichts gemergt",
     "steps.pr_merge.queue_unsupported": "pr_merge: der Host unterstützt keine Merge-Queue ({detail}) — nichts gemergt",
     "steps.pr_merge.queue_host_error": "pr_merge: PR #{pr_number}: Merge-Queue-Anfrage fehlgeschlagen ({detail})",
+    "steps.pr_merge.already_merged": "PR #{pr_number} ist bereits gemergt (von der Merge-Queue oder von Hand) — nichts zu mergen",
     "steps.pr_merge.queue_merged": "PR #{pr_number} von der Merge-Queue gemergt",
     "steps.pr_merge.queue_already": "PR #{pr_number} ist bereits in der Merge-Queue (Position {position})",
     "steps.pr_merge.queue_queued": "PR #{pr_number} in die Merge-Queue eingereiht (Position {position})",

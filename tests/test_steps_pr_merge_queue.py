@@ -14,6 +14,7 @@ from fabrikant.hosting import (
     GitHubProvider,
     GitLabProvider,
     HostingNotSupported,
+    HostingRefused,
     MergeQueue,
     MergeQueueEntry,
     MergeQueueStatus,
@@ -52,6 +53,7 @@ class QueueHost(BaseProvider):
         self.removed_reason = ""
         self.calls: list[str] = []
         self.move_head_on_get = False  # a push lands between reading the PR and enqueueing
+        self.pr_merged = False  # the PR is already merged (e.g. by the merge queue)
         self.reject_enqueue = False  # the host refuses every enqueue (e.g. the queue rule was removed)
 
     def parse_repo(self, ref):
@@ -76,7 +78,16 @@ class QueueHost(BaseProvider):
     def get_pr(self, ref, number):
         self.calls.append("get_pr")
         pr = PullRequest(
-            number, "t", "", "open", [], f"https://host.example/o/r/pull/{number}", "f", self.head, self.base
+            number,
+            "t",
+            "",
+            "closed" if self.pr_merged else "open",
+            [],
+            f"https://host.example/o/r/pull/{number}",
+            "f",
+            self.head,
+            self.base,
+            raw={"merged": self.pr_merged},
         )
         if self.move_head_on_get:
             self.head = MOVED
@@ -129,11 +140,26 @@ def _run(
 # ---------------------------------------------------------------- no queue: the old direct merge
 
 
-def test_no_queue_auto_merges_directly_without_extra_requests(monkeypatch):
+def test_no_queue_auto_reads_the_pr_once_then_merges_directly(monkeypatch):
     host = QueueHost()
     res = _run(host, monkeypatch)
     assert res["ok"] is True and "verdict" not in res
-    assert host.calls == ["merge_pr"]  # no detection, no read: byte-for-byte the old request sequence
+    assert host.calls == ["get_pr", "merge_pr"]  # one read (already merged?), no queue detection
+
+
+def test_auto_confirms_a_pr_the_queue_merged_without_the_merge_api(monkeypatch):
+    """Seen live: after the queue merged the PR, GitHub answers a merge with 200 `merged: true`."""
+    host = QueueHost(SQUASH_QUEUE)
+    host.pr_merged = True
+    res = _run(host, monkeypatch)
+    assert res["ok"] is True and res["verdict"] == "merged" and "#7" in res["summary"]
+    assert host.calls == ["get_pr"]
+
+
+def test_auto_failed_pr_read_merges_directly(monkeypatch):
+    host = QueueHost()
+    host.get_pr = lambda ref, number: (_ for _ in ()).throw(HostingRefused(502, "bad gateway"))
+    assert _run(host, monkeypatch)["ok"] is True and host.merged
 
 
 def test_no_queue_never_merges_directly(monkeypatch):
@@ -162,7 +188,7 @@ def test_auto_enqueues_after_queue_refusal_with_head_oid(monkeypatch):
     res = _run(host, monkeypatch)
     assert res["ok"] is True and res["verdict"] == "queued"
     assert "#7" in res["summary"] and "2" in res["summary"]
-    assert host.calls == ["merge_pr", "get_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
+    assert host.calls == ["get_pr", "merge_pr", "get_pr", "merge_queue", "merge_queue_status", f"enqueue_pr:{HEAD}"]
 
 
 def test_auto_second_run_skips_the_merge_api_and_is_idempotent(monkeypatch):
@@ -365,7 +391,7 @@ def test_other_405_stays_the_old_refusal(monkeypatch):
     host.merge_pr = refuse  # type: ignore[method-assign]
     res = _run(host, monkeypatch)
     assert res["ok"] is False and res["failure_kind"] == "outcome" and "HTTP 405" in res["summary"]
-    assert host.calls == ["merge_pr"]
+    assert host.calls == ["get_pr", "merge_pr"]
 
 
 # ---------------------------------------------------------------- GitLab: no merge trains

@@ -29,11 +29,11 @@ check timeout, an hour on a busy repo) — a later run on the PR confirms (`merg
 push or update-branch gives a new head, which is. With a queue, `update_branch` is skipped (the queue tests the PR
 merged with the latest base) and the queue's merge method applies (a different `method` is a warning).
 
-- `auto`: merge directly exactly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms
-  the queue through the rules API, remembers it per repo and branch for `_QUEUE_CACHE_TTL_S`, and enqueues — later
-  merges into that branch enqueue at once. A no-queue repo sees no extra request — except with `update_branch`:
-  there the step reads the rules first (one request per repo and branch per `_QUEUE_CACHE_TTL_S`), because updating a
-  queued PR would drop it from the queue.
+- `auto`: read the PR once (an already merged PR — merged by the queue — is confirmed as `merged`), then merge
+  directly as before; GitHub's merge-queue refusal (HTTP 405) is the signal: the step confirms the queue through the
+  rules API, remembers it per repo and branch for `_QUEUE_CACHE_TTL_S`, and enqueues — later merges into that branch
+  enqueue at once. With `update_branch` the step also reads the rules first (one request per repo and branch per
+  `_QUEUE_CACHE_TTL_S`), because updating a queued PR would drop it from the queue.
 - `always`: detect the queue first (rules API, cached) and enqueue; no queue, or a host without merge queues
   (GitLab: merge trains are not supported), is an `environment` failure, never a direct merge.
 - `never`: merge directly; a merge-queue refusal is an `environment` failure that says so.
@@ -170,12 +170,10 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
     merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None), _trigger_head(ctx, pr_number))
     if queue_mode == QUEUE_ALWAYS:
         return merge.required()
-    # `update_branch` makes the step ask first: updating a PR that sits in a queue gives it a new head, and
-    # GitHub drops it from the queue (and an update the queue does not need costs a CI run).
-    if queue_mode == QUEUE_AUTO and (step.get("update_branch") or _repo_has_known_queue(provider, repo)):
-        queued = merge.if_queue()
-        if queued is not None:
-            return queued
+    if queue_mode == QUEUE_AUTO:
+        settled = merge.before_direct_merge()
+        if settled is not None:
+            return settled
     return _merge_directly(provider, repo, pr_number, step, method, queue_mode, merge)
 
 
@@ -338,9 +336,27 @@ class _QueueMerge:
             )
         return self.enqueue(pr, queue)
 
-    def if_queue(self) -> dict | None:
-        """``queue: auto`` and a queue is known or worth asking for: enqueue if the PR's base has one, else ``None``
-        (merge directly, exactly as without queues).
+    def before_direct_merge(self) -> dict | None:
+        """``queue: auto``: one read of the PR before the merge API; ``None`` means merge directly.
+
+        A PR that is already merged (by the merge queue, after an earlier run queued it) is confirmed with the
+        verdict ``merged``: GitHub answers a merge of a merged PR with 200 ``merged: true``, which would read as a
+        direct merge. With ``update_branch``, or a queue known for the repo, the queue path decides: updating a
+        queued PR gives it a new head, and GitHub drops it from the queue. A failed read merges directly, which
+        reports the host's answer."""
+        try:
+            pr = self.provider.get_pr(self.repo, self.pr_number)
+        except _HOST_ERRORS:
+            return None
+        if pr.merged:
+            return self._passed(t("steps.pr_merge.already_merged", pr_number=self.pr_number), VERDICT_MERGED)
+        if self.step.get("update_branch") or _repo_has_known_queue(self.provider, self.repo):
+            return self.if_queue(pr)
+        return None
+
+    def if_queue(self, pr: PullRequest) -> dict | None:
+        """A queue is known or worth asking for: enqueue if the PR's base has one, else ``None`` (merge directly,
+        exactly as without queues).
 
         The queue comes from the cache; with ``update_branch`` an unknown base is detected (one cached rules read).
         A failed read, or a host without merge queues, falls back to the direct merge, which reports the host's
@@ -349,7 +365,6 @@ class _QueueMerge:
         still there makes the rejection the step's result (moved head, not mergeable, missing approval), so a
         rejected head never reaches the queue by the refusal path."""
         try:
-            pr = self.provider.get_pr(self.repo, self.pr_number)
             if self.step.get("update_branch"):
                 queue = detect_merge_queue(self.provider, self.repo, pr.base_ref)
             else:

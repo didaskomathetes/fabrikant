@@ -67,7 +67,7 @@ and it merges the PR once the queue's checks pass on the PR merged with the late
 
 | `queue` | Without a queue | With a queue |
 |---|---|---|
-| `auto` (default) | direct merge, exactly as before: no extra request | the first direct merge is refused (405); the step confirms the queue (rules API), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch enqueue at once |
+| `auto` (default) | one read of the PR, then the direct merge as before | the first direct merge is refused (405); the step confirms the queue (rules API), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch enqueue at once |
 | `always` | `environment` failure, nothing merged | the queue is detected first (rules API, same cache), then the PR is enqueued; the merge API is never called |
 | `never` | direct merge | `environment` failure that says the base requires a merge queue (no bare 405) |
 
@@ -79,7 +79,7 @@ block other runs, so the outcome is read by the next run on the PR instead:
 | Next run finds | Step result |
 |---|---|
 | PR still in the queue | pass, `queued` ("already in the merge queue (position N) [STATE]"); nothing is enqueued twice |
-| PR merged | pass, `merged` ("merged by the merge queue") |
+| PR merged | pass, `merged` ("merged by the merge queue"; with `auto`: "already merged", from the read before the merge API — GitHub answers a merge of a merged PR with 200 `merged: true`) |
 | queue removed the PR, no push since | fail (`outcome`), verdict `removed`, with GitHub's reason (`RemovedFromMergeQueueEvent.reason`, e.g. failed checks in the merge group, a conflict, a timeout) |
 | queue removed the PR, a push or update-branch since | enqueued again (new head) |
 

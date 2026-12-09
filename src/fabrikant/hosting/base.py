@@ -143,6 +143,12 @@ class PullRequest:
         return self.from_fork is False
 
     @property
+    def merged(self) -> bool:
+        """True only if the host reports the request as merged: GitHub's ``merged``/``merged_at``, GitLab's state
+        ``merged``. A closed request, or a host that does not say, is not merged."""
+        return self.state == "merged" or self.raw.get("merged") is True or bool(self.raw.get("merged_at"))
+
+    @property
     def change_key(self) -> str:
         """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
         return change_key(self.updated_at, self.head_sha)

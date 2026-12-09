@@ -9,14 +9,20 @@ from fabrikant import gitops
 from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
+OPEN_PR = {"state": "open", "merged": False, "head": {"sha": "a" * 40, "ref": "f"}, "base": {"ref": "main"}}
 
-def _patch(monkeypatch, response=None, exc=None):
+
+def _patch(monkeypatch, response=None, exc=None, pr=None):
+    """Fake GitHub: the merge answers ``response`` (or raises ``exc``); ``queue: auto`` first reads the PR (``pr``,
+    default open). ``seen`` holds the last call: the merge."""
     seen = {}
 
     def _api(method, url, token, payload=None, accept=None):
         seen.update(method=method, url=url, token=token, payload=payload)
         if exc is not None:
             raise exc
+        if method == "GET":
+            return pr or OPEN_PR
         return response or {}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
@@ -84,6 +90,14 @@ def test_merge_pr_from_step_def(monkeypatch):
     assert "/pulls/4/merge" in seen["url"]
 
 
+def test_already_merged_pr_is_confirmed_without_the_merge_api(monkeypatch):
+    """GitHub answers a merge of a merged PR with 200 `merged: true`: read first, so it does not pass as a merge."""
+    seen = _patch(monkeypatch, {"merged": True}, pr=dict(OPEN_PR, state="closed", merged=True))
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
+    assert res["ok"] is True and res["verdict"] == "merged"
+    assert seen["method"] == "GET"  # no merge call
+
+
 def test_merge_missing_repo_raises():
     with pytest.raises(ValueError, match="repo"):
         pr_merge._step_pr_merge({"pr_number": "1"}, {})
@@ -129,8 +143,8 @@ def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeabl
 def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
     """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``."""
     calls = []
-    # with `update_branch` the step first reads the PR and the base's merge-queue rules (the PR must not be
-    # updated if it is queued): that read takes the first PR of the sequence
+    # `queue: auto` first reads the PR (already merged?) and, with `update_branch`, the base's merge-queue rules
+    # (the PR must not be updated if it is queued): that read takes the first PR of the sequence
     seq = [pr_seq[0], *pr_seq]
 
     def _api(method, url, token, payload=None, accept=None):
@@ -175,7 +189,7 @@ def test_update_branch_not_behind_skips_update(monkeypatch):
 def test_update_branch_disabled_by_default(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
     pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
-    assert [c[0] for c in calls] == ["PUT"]  # nur der Merge
+    assert [c[0] for c in calls] == ["GET", "PUT"]  # read the PR (already merged?), then only the merge
 
 
 def test_update_branch_422_is_conflict(monkeypatch):
