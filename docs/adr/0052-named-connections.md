@@ -4,6 +4,9 @@
 
 **Status:** Accepted (2026-11-06) — with the merge of its implementation PR; together with a warning in `fabrikant validate`
 for an unknown `connection:` and a UI hint for secrets below the masking limit. Proposed 2026-11-04; references fixed 2026-12-02.
+Amendment 2026-12-09: connections may carry a list of models — one endpoint and credential set per provider, a model
+picker in the chat, `<connection>/<model>` resolution everywhere, collision-safe provider naming and optional
+per-model pricing (see the amendment below).
 **Builds on:** ADR 0030 (auth/roles), ADR 0034 (SQL run store), ADR 0049 (UI i18n). Implements the settings requirement from `features.md` (first stage).
 
 ## Context
@@ -73,3 +76,47 @@ flowchart TD
 - The DB file contains encrypted secrets; key and DB do not belong in the same backup without protection.
 - Several fabrikant processes on the same DB only see changes to the masking cache after a restart.
 - `pr_review` fix rounds take over the builder's backend/model (ADR 0010), not the reviewer's connection.
+
+## Amendment 2026-12-09: multi-model connections
+
+**Context.** A provider endpoint serves many models under one credential set: a self-hosted vLLM,
+OpenRouter's catalog, the OpenCode Go subscription. With one `model` per connection, every additional
+model meant editing the connection (losing its default) or duplicating the credentials into a second
+connection. On top of that, the opencode backend used the connection name as the opencode provider id
+verbatim: a connection named `opencode-go` collided with opencode's built-in provider id and the
+gateway routed the request through the wrong route (HTTP 404 for models the built-in catalog does not
+carry). ADR 0022 keeps model choice configuration; this amendment only changes how a connection
+resolves models.
+
+**Decision.**
+
+1. **Model list per connection:** `connections` gains a `models` list (model id plus optional
+   per-model pricing, USD). The existing `model` column stays as the connection's default model.
+   One connection keeps one endpoint and one credential set (`secret`), shared by all its models.
+2. **Resolution `<connection>` / `<connection>/<model>` everywhere:** `<connection>` resolves to the
+   default model, `<connection>/<model>` selects from the list. Chat (provider dropdown gains a model
+   picker per provider), agent steps (`apply_to_step`) and llm steps (`provider:` plus the existing
+   `model:` override) share this resolution. A model outside the list passes through unchanged —
+   the list drives the picker and the pricing, it is not a gate (OpenRouter-style catalogs are large).
+3. **Collision-safe provider naming:** a backend never uses the raw connection name as the provider
+   id when it collides with a built-in provider id of that backend (opencode 2.x carries `opencode`
+   and `opencode-go`). The backend registers the connection under a safe internal name; the
+   connection name in the spec and the UI stays as the administrator chose it.
+4. **Per-model pricing:** the optional pricing entries of a `models` entry feed the run cost
+   (the motivation of ADR 0081, proposed). For DB connections they replace the per-connection
+   `FABRIKANT_LLM_<NAME>_COST_JSON` environment variable.
+5. **API and UI:** the `PUT /api/connections/<name>` payload gains `models`; `GET` returns them; the
+   settings dialog edits the list; the chat picks the model per provider.
+
+**Not part of this amendment.** Drivers beyond OpenAI-compatible HTTP (AWS Bedrock with SigV4/IAM,
+Vertex, Anthropic-native protocols) — each such provider is a driver of its own; connection test;
+per-project assignment.
+
+**Consequences.**
+
+- Existing connections (single `model`, empty list) behave exactly as before; the env contract is
+  unchanged — one model per env provider, several models only via DB connections.
+- The chat's model picker shows the connection's models; picking one sets the active provider plus
+  model together (still one persisted active choice, ADR 0052 §5).
+- Connection names and opencode provider ids diverge: debugging must map the internal name back to
+  the connection (the backend logs both).
