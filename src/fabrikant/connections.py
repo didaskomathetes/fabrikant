@@ -11,6 +11,7 @@ connection values into an agent step so the backends stay unchanged.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -60,6 +61,83 @@ class Source(StrEnum):
     ENV = "env"
 
 
+def valid_model_id(model_id: str) -> bool:
+    """A model id is usable when it is non-empty and printable (no newline or other control
+    character) — it is sent to the provider and persisted line-based (``state/active_llm``)."""
+    return bool(model_id) and model_id.isprintable()
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """One model of a multi-model connection (ADR 0052 amendment 2026-12-09).
+
+    ``id`` is the model id sent to the provider. ``pricing`` carries the optional per-model pricing
+    fields (USD) — stored only, never computed here (that is the proposed run-cost pricing ADR,
+    issue #289). The pricing shape is not decided yet, so the extra fields are kept as an open
+    mapping and round-tripped unchanged rather than typed.
+    """
+
+    id: str
+    # Excluded from the hash: a dict is unhashable, ``id`` alone identifies the entry.
+    pricing: dict[str, Any] = field(default_factory=dict, hash=False)
+
+    def to_payload(self) -> dict[str, Any]:
+        """API/DB form: ``id`` plus the pricing fields (the inverse of :meth:`from_payload`)."""
+        return {"id": self.id, **self.pricing}
+
+    @classmethod
+    def from_payload(cls, data: Any) -> ModelSpec:
+        """One ``models`` list entry → :class:`ModelSpec`; requires a non-empty ``id``.
+
+        Raises:
+            InvalidConnection: the entry is not an object, has no ``id`` or an id with control characters.
+        """
+        if not isinstance(data, Mapping):
+            raise InvalidConnection(_t("connections.model_entry_must_be_an_object"))
+        model_id = str(data.get("id") or "").strip()
+        if not model_id:
+            raise InvalidConnection(_t("connections.model_entry_needs_id"))
+        if not valid_model_id(model_id):
+            raise InvalidConnection(_t("connections.model_entry_id_invalid", v1=model_id))
+        return cls(id=model_id, pricing={k: v for k, v in data.items() if k != "id"})
+
+
+def parse_models(data: Mapping[str, Any]) -> tuple[ModelSpec, ...]:
+    """The ``models`` payload field → tuple of :class:`ModelSpec` (absent/empty → empty tuple).
+
+    A present-but-malformed field (not a list, or an entry without ``id``) raises
+    :class:`InvalidConnection` so the API answers 400 instead of storing garbage."""
+    raw = data.get("models")
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise InvalidConnection(_t("connections.models_must_be_a_list"))
+    return tuple(ModelSpec.from_payload(entry) for entry in raw)
+
+
+def _load_models(raw: Any) -> tuple[ModelSpec, ...]:
+    """DB column → tuple of :class:`ModelSpec`; unreadable/empty → empty tuple (a bad row must not
+    break the listing). Lenient on read: entries without a usable ``id`` are skipped."""
+    if not raw:
+        return ()
+    try:
+        items = raw if isinstance(raw, list) else json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(items, list):
+        return ()
+    out = []
+    for entry in items:
+        with contextlib.suppress(InvalidConnection):
+            out.append(ModelSpec.from_payload(entry))
+    return tuple(out)
+
+
+def _dump_models(models: tuple[ModelSpec, ...]) -> str:
+    """Tuple of :class:`ModelSpec` → the JSON text stored in the ``models`` column."""
+    return json.dumps([m.to_payload() for m in models])
+
+
 @dataclass(frozen=True)
 class Connection:
     """A named connection. ``driver``: agent → backend name; LLM → ``http`` or CLI name."""
@@ -69,6 +147,7 @@ class Connection:
     driver: str = ""
     endpoint: str = ""
     model: str = ""
+    models: tuple[ModelSpec, ...] = ()  # ADR 0052 amendment: the models this connection serves
     username: str = ""
     secret: str = field(default="", repr=False)
     is_default: bool = False
@@ -111,6 +190,7 @@ class Connection:
             "driver": self.driver,
             "endpoint": self.endpoint,
             "model": self.model,
+            "models": [m.to_payload() for m in self.models],
             "username": self.username,
             "secret_set": bool(self.secret) or self.secret_unreadable,
             "secret_unreadable": self.secret_unreadable,
@@ -118,11 +198,13 @@ class Connection:
             "source": self.source.value,
         }
 
-    def as_llm_provider(self) -> dict[str, str]:
-        """Provider dict in the format of :mod:`fabrikant.llm` (``cli`` or ``url``)."""
+    def as_llm_provider(self) -> dict[str, Any]:
+        """Provider dict in the format of :mod:`fabrikant.llm` (``cli`` or ``url``); ``models`` lists
+        the models this connection serves (empty for single-model connections and env providers)."""
+        base: dict[str, Any] = {"models": [m.to_payload() for m in self.models]}
         if self.driver == DRIVER_HTTP:
-            return {"name": self.name, "url": self.endpoint, "model": self.model, "key": self.secret}
-        return {"name": self.name, "url": "", "cli": self.driver, "model": self.model, "key": ""}
+            return base | {"name": self.name, "url": self.endpoint, "model": self.model, "key": self.secret}
+        return base | {"name": self.name, "url": "", "cli": self.driver, "model": self.model, "key": ""}
 
     @classmethod
     def from_payload(cls, name: str, kind: str, data: Mapping[str, Any]) -> Connection:
@@ -141,6 +223,7 @@ class Connection:
             driver=text("driver"),
             endpoint=text("endpoint"),
             model=text("model"),
+            models=parse_models(data),
             username=text("username"),
             secret=str(data.get("secret") or "").strip(),
             is_default=bool(data.get("is_default")),
@@ -236,6 +319,7 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
         driver=row["driver"],
         endpoint=row["endpoint"],
         model=row["model"],
+        models=_load_models(row["models"]),
         username=row["username"],
         secret=secret,
         is_default=bool(row["is_default"]),
@@ -335,8 +419,9 @@ def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: b
         return _env_connection(name, kind, with_secret=with_secret)
 
 
-def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:
+def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models: bool = False) -> Connection:
     """Create/replace a connection (after validation). ``keep_secret``: keep the existing secret.
+    ``keep_models``: keep the existing model list (a payload without ``models`` must not wipe it).
 
     One default per kind: ``is_default`` clears the mark on the others."""
     conn.validate()
@@ -345,16 +430,19 @@ def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connectio
         "driver": conn.driver,
         "endpoint": conn.endpoint,
         "model": conn.model,
+        "models": _dump_models(conn.models),
         "username": conn.username,
         "is_default": conn.is_default,
         "updated_at": config.utcnow().isoformat(),
     }
     t = connections_table
     with _store().write_tx() as db:
-        existing = db.execute(select(t.c.kind, t.c.secret).where(t.c.name == conn.name)).mappings().first()
+        existing = db.execute(select(t.c.kind, t.c.secret, t.c.models).where(t.c.name == conn.name)).mappings().first()
         if existing and existing["kind"] != conn.kind.value:
             raise InvalidConnection(_t("connections.already_exists_as_a_connection", v1=conn.name, v2=existing["kind"]))
         values["secret"] = existing["secret"] if (keep_secret and existing) else encrypt(conn.secret)
+        if keep_models and existing:
+            values["models"] = existing["models"]  # pass the stored JSON text through unchanged
         if conn.is_default:
             db.execute(update(t).where(t.c.kind == conn.kind.value).values(is_default=False))
         if existing:

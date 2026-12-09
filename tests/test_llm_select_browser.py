@@ -90,6 +90,12 @@ def open_page(fabrikant_url):
     return _open
 
 
+def _is_llm_post(response) -> bool:
+    """The answer to the dropdowns' ``POST /api/llm``. Wait on it instead of polling ``fetch`` inside
+    ``page.wait_for_function``: that predicate does not await a returned Promise (truthy at once)."""
+    return response.request.method == "POST" and response.url.endswith("/api/llm")
+
+
 def _wait_options(pg, values):
     pg.wait_for_function(
         "want => JSON.stringify([...document.querySelectorAll('#llmselect option')].map(o => o.value)) === want",
@@ -198,6 +204,50 @@ def test_builtin_opencode_alone_is_listed_but_must_be_chosen(open_page, monkeypa
         pg.select_option("#llmselect", "opencode")
         _wait_options(pg, ["opencode"])
         assert pg.eval_on_selector("#llmselect", "s => s.value") == "opencode"
+
+
+def test_model_picker_sets_the_persisted_provider_and_model(open_page, monkeypatch):
+    """ADR 0052 amendment: a provider whose connection carries a models list gets a model picker next
+    to the provider dropdown; picking a model sets the one persisted active choice (provider + model),
+    and the picker reflects it after a reload. Without a models list there is no picker."""
+    monkeypatch.setenv("FABRIKANT_AUTH", "none")
+    connections.save_connection(
+        connections.Connection(
+            "multi",
+            connections.ConnectionKind.LLM,
+            driver="http",
+            endpoint="http://127.0.0.1:9/v1",
+            model="small",
+            models=(connections.ModelSpec(id="small"), connections.ModelSpec(id="big")),
+            is_default=True,
+        )
+    )
+    with open_page() as pg:
+        _wait_options(pg, ["multi"])
+        pg.wait_for_selector("#llmmodelselect:not(.hidden)")
+        assert pg.eval_on_selector_all("#llmmodelselect option", "os => os.map(o => o.value)") == ["small", "big"]
+        assert pg.eval_on_selector("#llmmodelselect", "s => s.value") == "small"  # the provider default model
+        with pg.expect_response(_is_llm_post):
+            pg.select_option("#llmmodelselect", "big")
+        # One persisted active choice: provider AND model (same process, so the module state shows it).
+        assert llm.active_name() == "multi" and llm.active_model() == "big"
+        assert llm.active_chat_provider()["model"] == "big"  # the chat/completions use the picked model
+        pg.reload()
+        pg.wait_for_selector("#projects .project")
+        pg.click("#chattoggle")
+        pg.wait_for_selector("#llmmodelselect:not(.hidden)")
+        assert pg.eval_on_selector("#llmmodelselect", "s => s.value") == "big"  # survives a reload
+
+    # A provider without a models list shows no picker (single-model connections stay as before).
+    _env_provider(monkeypatch, name="solo")
+    with open_page() as pg:
+        _wait_options(pg, ["solo", "multi"])
+        pg.wait_for_selector("#llmmodelselect:not(.hidden)")  # `multi` (with a list) is still active
+        with pg.expect_response(_is_llm_post):
+            pg.select_option("#llmselect", "solo")
+        assert llm.active_name() == "solo"
+        pg.wait_for_selector("#llmmodelselect.hidden", state="attached")  # the refresh after the switch hides it
+        assert pg.is_hidden("#llmmodelselect")
 
 
 def test_without_chat_provider_points_to_settings(open_page, monkeypatch):
