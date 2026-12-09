@@ -1,4 +1,8 @@
-"""Per-spec sandbox overrides (image/resources): the typed `sandbox:` spec block and `SandboxConfig.for_run`."""
+"""Per-spec sandbox overrides (image/resources): the typed `sandbox:` spec block and `SandboxConfig.for_run`.
+
+`image` is an operator-configured image NAME (#163, ADR 0054 amendment 2026-12-09): the deployment
+maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`); specs never carry raw references.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from fabrikant import sandbox
+from fabrikant import sandbox, specs
 from fabrikant.hosting import spec_context
 
 _SCHEMA = json.loads((Path(sandbox.__file__).parent / "fabrikant-spec.schema.json").read_text(encoding="utf-8"))
@@ -21,25 +25,48 @@ def test_overrides_from_spec_missing_or_invalid_yields_defaults():
 
 
 def test_overrides_from_spec_reads_only_known_fields():
-    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"image": "img:1", "extra": "ignored"}})
-    assert (ov.image, ov.memory, ov.cpus) == ("img:1", "", "")
+    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"image": "godot", "extra": "ignored"}})
+    assert (ov.image, ov.memory, ov.cpus) == ("godot", "", "")
 
 
 def test_overrides_apply_keeps_unset_fields():
     base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
-    out = sandbox.SandboxOverrides(image="img", memory="", cpus="4").apply(base)
-    assert (out.image, out.memory, out.cpus) == ("img", "4g", "4")
+    out = sandbox.SandboxOverrides(image="", memory="", cpus="4").apply(base)
+    assert (out.image, out.memory, out.cpus) == ("base", "4g", "4")
+
+
+def test_apply_resolves_the_image_name_against_the_deployment_config():
+    base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
+    env = {"FABRIKANT_SANDBOX_IMAGE_GODOT": "registry.local/godot@sha256:abc"}
+    out = sandbox.SandboxOverrides(image="godot", memory="8g", cpus="").apply(base, env)
+    assert (out.image, out.memory, out.cpus) == ("registry.local/godot@sha256:abc", "8g", "2")
+
+
+def test_apply_maps_dashed_names_to_underscore_env_vars():
+    env = {"FABRIKANT_SANDBOX_IMAGE_GLG_DEV": "ref:1"}
+    assert sandbox.image_reference_for("glg-dev", env) == "ref:1"
+    assert sandbox.image_name_env_var("glg.dev") == "FABRIKANT_SANDBOX_IMAGE_GLG_DEV"
+
+
+def test_apply_raises_on_a_name_the_deployment_does_not_configure():
+    base = sandbox.SandboxConfig(image="base")
+    with pytest.raises(ValueError, match="godot"):
+        sandbox.SandboxOverrides(image="godot").apply(base, {})
+    # Fail-closed: never silently fall back to the default image.
+    with pytest.raises(ValueError):
+        sandbox.SandboxOverrides(image="godot").apply(base)
 
 
 def test_for_run_without_a_run_spec_equals_env():
     assert sandbox.SandboxConfig.for_run().image == sandbox.SandboxConfig.from_env().image
 
 
-def test_for_run_applies_the_bound_run_spec():
-    spec = {"sandbox": {"image": "godot:1", "memory": "8g", "cpus": "4"}}
+def test_for_run_resolves_the_bound_run_spec_image_name():
+    spec = {"sandbox": {"image": "godot", "memory": "8g", "cpus": "4"}}
+    env = {"FABRIKANT_SANDBOX_IMAGE_GODOT": "registry.local/godot@sha256:abc"}
     with spec_context(spec):
-        cfg = sandbox.SandboxConfig.for_run()
-    assert (cfg.image, cfg.memory, cfg.cpus) == ("godot:1", "8g", "4")
+        cfg = sandbox.SandboxConfig.for_run(env=env)
+    assert (cfg.image, cfg.memory, cfg.cpus) == ("registry.local/godot@sha256:abc", "8g", "4")
 
 
 def test_schema_exposes_the_sandbox_block():
@@ -50,6 +77,15 @@ def test_schema_exposes_the_sandbox_block():
     assert all(value["type"] == "string" for value in block["properties"].values())
 
 
+def test_schema_image_accepts_names_and_rejects_references():
+    block = _SCHEMA["$defs"]["sandbox"]["properties"]["image"]
+    jsonschema.validate("godot", block)
+    jsonschema.validate("glg-dev-2", block)
+    for reference in ("registry.local/img:tag", "img@sha256:abc", "Godot", "9godot", "with_underscore"):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(reference, block)
+
+
 def test_schema_rejects_bad_sandbox_subkeys():
     block = _SCHEMA["$defs"]["sandbox"]
     jsonschema.validate({"image": "x", "memory": "8g", "cpus": "4"}, block)
@@ -58,3 +94,32 @@ def test_schema_rejects_bad_sandbox_subkeys():
         jsonschema.validate({"imag": "x"}, block)  # unknown subkey
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"image": 5}, block)  # non-string
+
+
+def _spec_with_sandbox(sandbox_block: dict, tmp_path) -> dict:
+    """Minimal otherwise-valid spec carrying a `sandbox:` block (`root` is always required)."""
+    return {
+        "name": "p",
+        "root": str(tmp_path),
+        "loops": {"l1": {"steps": [{"type": "shell", "cmd": "echo hi"}]}},
+        "sandbox": sandbox_block,
+    }
+
+
+def test_validate_rejects_an_unknown_image_name(monkeypatch, tmp_path):
+    monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
+    spec = _spec_with_sandbox({"image": "godot"}, tmp_path)
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(spec)
+    assert "godot" in str(exc.value)
+    assert "FABRIKANT_SANDBOX_IMAGE_GODOT" in str(exc.value)
+
+
+def test_validate_accepts_a_configured_image_name(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "registry.local/godot@sha256:abc")
+    specs._validate_spec(_spec_with_sandbox({"image": "godot"}, tmp_path))
+
+
+def test_validate_ignores_sandbox_without_image(monkeypatch, tmp_path):
+    monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
+    specs._validate_spec(_spec_with_sandbox({"memory": "8g"}, tmp_path))

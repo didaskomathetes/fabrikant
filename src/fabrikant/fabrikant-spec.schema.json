@@ -241,7 +241,8 @@
       "properties": {
         "image": {
           "type": "string",
-          "description": "Sandbox image for this project (e.g. a Godot+MCP image); pins its execution container."
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "description": "Sandbox image NAME configured by the operator (e.g. \"godot\"); the deployment maps it to its reference (FABRIKANT_SANDBOX_IMAGE_<NAME>, ideally digest-pinned). Never an image reference: a spec can come from a target repository (ADR 0047), so the image choice stays with the operator (#163, ADR 0054 amendment 2026-12-09)."
         },
         "memory": {
           "type": "string",

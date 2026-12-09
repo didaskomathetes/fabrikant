@@ -80,6 +80,10 @@ PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
 TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
+# Name-to-reference mapping for the per-spec `sandbox.image` (#163, ADR 0054 amendment 2026-12-09):
+# the spec names an operator-configured image; the deployment maps each name to its reference
+# (ideally digest-pinned) with one env var per name — `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`.
+IMAGE_NAME_ENV_PREFIX = "FABRIKANT_SANDBOX_IMAGE_"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
 CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
@@ -324,7 +328,7 @@ class SandboxConfig:
         so there is no import cycle."""
         from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
 
-        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env))
+        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env), env)
 
     @property
     def effective_user(self) -> str:
@@ -341,9 +345,29 @@ class SandboxConfig:
 SANDBOX_SPEC_KEY = "sandbox"
 
 
+def image_name_env_var(name: str) -> str:
+    """The deployment env var that configures the reference for sandbox image ``name``.
+
+    Names are operator configuration (#163, ADR 0054 amendment 2026-12-09): specs name images, never
+    references — a spec can come from a target repository (ADR 0047), and a reference from there would
+    let that repository choose the code running with the installation's pull credentials. Mapping:
+    uppercased, ``-``/``.`` → ``_`` (`godot` → ``FABRIKANT_SANDBOX_IMAGE_GODOT``); spec names cannot
+    contain ``_``, so the mapping is injective."""
+    return IMAGE_NAME_ENV_PREFIX + name.strip().upper().replace("-", "_").replace(".", "_")
+
+
+def image_reference_for(name: str, env: Mapping[str, str] | None = None) -> str:
+    """The deployment reference configured for sandbox image ``name``; "" when the name is unconfigured."""
+    env = os.environ if env is None else env
+    return (env.get(image_name_env_var(name)) or "").strip()
+
+
 @dataclass(frozen=True)
 class SandboxOverrides:
-    """The active run spec's `sandbox:` block, typed; empty strings mean "keep the deployment default"."""
+    """The active run spec's `sandbox:` block, typed; empty fields mean "keep the deployment default".
+
+    ``image`` is an operator-configured image NAME, never a reference (#163, ADR 0047); :meth:`apply`
+    resolves it against the deployment configuration."""
 
     image: str = ""
     memory: str = ""
@@ -361,11 +385,23 @@ class SandboxOverrides:
             cpus=str(raw.get("cpus") or "").strip(),
         )
 
-    def apply(self, cfg: SandboxConfig) -> SandboxConfig:
-        """``cfg`` with the non-empty override fields; the rest stays as configured."""
+    def apply(self, cfg: SandboxConfig, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """``cfg`` with the non-empty override fields; the rest stays as configured.
+
+        The image name is resolved here — nothing from the spec reaches a runtime unresolved. A name
+        the deployment does not configure is an error: spec validation rejects unknown names earlier,
+        this catches an env change between validation and run (fail-closed, never a silent fallback
+        to the default image)."""
+        image = self.image
+        if image:
+            image = image_reference_for(image, env)
+            if not image:
+                raise ValueError(
+                    t("sandbox.image_name_not_configured", name=self.image, env_var=image_name_env_var(self.image))
+                )
         return replace(
             cfg,
-            image=self.image or cfg.image,
+            image=image or cfg.image,
             memory=self.memory or cfg.memory,
             cpus=self.cpus or cfg.cpus,
         )
