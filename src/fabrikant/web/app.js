@@ -3791,10 +3791,10 @@ function connRow(c) {
     c.secret_set ? `<span title="${esc(t("settings.secretSet"))}">🔑</span>` : "",
   ].join(" ");
   const actions = canEditConnections()
-    ? `<button class="ghost" data-conn-test="${esc(c.name)}">${esc(t("settings.test"))}</button> ` +
+    ? `<button class="ghost" data-conn-test="${esc(c.name)}" data-conn-kind="${esc(c.kind)}">${esc(t("settings.test"))}</button> ` +
       `<button class="ghost" data-conn-edit="${esc(c.name)}">${esc(t(c.source === "env" ? "settings.override" : "settings.edit"))}</button>` +
       (c.source === "db" ? ` <button class="ghost" data-conn-del="${esc(c.name)}">${esc(t("settings.delete"))}</button>` : "") +
-      ` <span class="conntestresult" data-conn-result="${esc(c.name)}" role="status"></span>`
+      ` <span class="conntestresult" data-conn-result="${esc(`${c.kind}:${c.name}`)}" role="status"></span>`
     : "";
   return `<tr><td>${esc(c.name)}</td><td>${esc(t(`settings.kind.${c.kind}`))}</td><td>${esc(c.driver)}</td>` +
     `<td>${esc(target)}</td><td>${flags}</td><td class="connactions">${actions}</td></tr>`;
@@ -3924,15 +3924,19 @@ async function saveConnection(e) {
 
 // Settings → Test: one ping (HTTP status / CLI installed / backend health), the outcome shown beside the row.
 async function testConnection(btn) {
+  // Kind + name: an agent and an LLM connection may share a name (env and UI connections).
   const name = btn.dataset.connTest;
-  const out = [...document.querySelectorAll("[data-conn-result]")].find((el) => el.dataset.connResult === name);
+  const kind = btn.dataset.connKind;
+  const out = [...document.querySelectorAll("[data-conn-result]")].find((el) => el.dataset.connResult === `${kind}:${name}`);
   btn.disabled = true;
   out.className = "conntestresult";
   out.textContent = t("settings.testing");
   try {
-    const r = await api(`/api/connections/${encodeURIComponent(name)}/test`, { method: "POST" });
-    out.className = `conntestresult ${r.ok ? "ok" : "fail"}`;
-    out.textContent = `${r.ok ? "✓" : "✗"} ${r.detail} (${r.elapsed_ms} ms)`;
+    const r = await api(`/api/connections/${encodeURIComponent(name)}/test?kind=${encodeURIComponent(kind)}`, { method: "POST" });
+    // ok but not everything checked (the key, or a CLI in the sandbox image): "?" instead of "✓".
+    const state = !r.ok ? "fail" : r.verified === false ? "unverified" : "ok";
+    out.className = `conntestresult ${state}`;
+    out.textContent = `${{ ok: "✓", unverified: "?", fail: "✗" }[state]} ${r.detail} (${r.elapsed_ms} ms)`;
   } catch (err) {
     out.className = "conntestresult fail";
     out.textContent = `✗ ${err.detail || err.message}`;

@@ -26,16 +26,20 @@ class _Resp:
         return False
 
 
-def _answer(monkeypatch, status: int = 0, exc: Exception | None = None):
-    seen = {}
+def _answer(monkeypatch, status: int = 0, exc: Exception | None = None, models: int | None = None):
+    """Fake HTTP: every URL answers ``status``, except ``…/models`` when ``models`` is given.
+    ``seen`` holds the last request plus ``urls``, every URL asked in order."""
+    seen: dict = {"urls": []}
 
     def urlopen(req, timeout):
         seen.update(url=req.full_url, method=req.get_method(), auth=req.get_header("Authorization"), data=req.data)
+        seen["urls"].append(req.full_url)
         if exc is not None:
             raise exc
-        if status >= 400:
-            raise http_error(status, req.full_url, "x", body=b"{}")
-        return _Resp(status)
+        code = models if models is not None and req.full_url.endswith("/models") else status
+        if code >= 400:
+            raise http_error(code, req.full_url, "x", body=b"{}")
+        return _Resp(code)
 
     monkeypatch.setattr(connection_check.httpsafe, "urlopen", urlopen)
     return seen
@@ -55,6 +59,37 @@ def test_http_failure_statuses(monkeypatch, status):
     _answer(monkeypatch, status)
     res = connection_check.check_connection(_http())
     assert res.ok is False and str(status) in res.detail
+
+
+def test_model_list_proves_endpoint_and_key(monkeypatch):
+    """``GET <base>/models`` needs the key: a 2xx there is a verified pass, no endpoint ping follows."""
+    seen = _answer(monkeypatch, 405, models=200)
+    res = connection_check.check_connection(_http())
+    assert res.ok is True and res.verified is True
+    assert seen["urls"] == ["http://llm.example/v1/models"]
+
+
+def test_wrong_key_is_caught_on_the_model_list(monkeypatch):
+    """A server that answers a GET on chat-completions with 405 before checking the key: the model
+    list still refuses a wrong key, so the test fails instead of reporting 'reachable'."""
+    _answer(monkeypatch, 405, models=401)
+    res = connection_check.check_connection(_http())
+    assert res.ok is False and "401" in res.detail
+
+
+@pytest.mark.parametrize("models", [404, 405, 400])
+def test_without_a_model_list_the_endpoint_ping_passes_unverified(monkeypatch, models):
+    seen = _answer(monkeypatch, 405, models=models)
+    res = connection_check.check_connection(_http())
+    assert res.ok is True and res.verified is False  # served, but the key is not proven
+    assert seen["urls"][-1] == "http://llm.example/v1/chat/completions"
+
+
+def test_endpoint_without_chat_completions_suffix_is_only_pinged(monkeypatch):
+    seen = _answer(monkeypatch, 200)
+    res = connection_check.check_connection(_http(endpoint="http://llm.example/api/generate"))
+    assert res.ok is True and res.verified is False
+    assert seen["urls"] == ["http://llm.example/api/generate"]
 
 
 def test_transport_error_is_a_failure_without_the_secret(monkeypatch):
@@ -79,8 +114,10 @@ def test_cli_driver_must_be_installed(monkeypatch):
 
 
 class _Backend:
-    def __init__(self, healthy: bool, diagnosis: str | None = None):
+    def __init__(self, healthy: bool, diagnosis: str | None = None, verified: bool | None = None):
         self._healthy, self._diagnosis = healthy, diagnosis
+        if verified is not None:  # only one-shot CLI backends offer health_verified()
+            self.health_verified = lambda: verified
 
     def health(self):
         return self._healthy
@@ -120,3 +157,22 @@ def test_unreadable_secret_and_invalid_connection_fail_without_raising():
     )
     assert res.ok is False
     assert connection_check.check_connection(Connection("m", ConnectionKind.LLM, "http")).ok is False
+
+
+def test_agent_cli_inside_the_sandbox_image_passes_unverified(monkeypatch):
+    """Under an isolated runtime a one-shot backend cannot see its CLI: health() is True unchecked, so the
+    test must not claim the backend is available."""
+    monkeypatch.setattr(connection_check, "create_backend", lambda *a: _Backend(True, verified=False))
+    res = connection_check.check_connection(_agent())
+    assert res.ok is True and res.verified is False and "opencode" in res.detail
+
+
+@pytest.mark.parametrize(("has_program", "expected"), [(None, False), (True, True), (False, True)])
+def test_oneshot_health_verified_follows_the_runtime(monkeypatch, has_program, expected):
+    from fabrikant.backends import _oneshot
+    from fabrikant.backends.claude_code import ClaudeCodeBackend
+
+    runtime = type("R", (), {"has_program": lambda self, program: has_program})()
+    monkeypatch.setattr(_oneshot, "runtime_for", lambda isolated: runtime)
+    backend = ClaudeCodeBackend.create({}, "", "", 60)
+    assert backend.health_verified() is expected

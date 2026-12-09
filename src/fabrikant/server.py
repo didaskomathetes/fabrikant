@@ -1058,9 +1058,16 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._json({"error": t("api.unknown_connection")}, 404)
 
     def _post_connection_test(self, name: str) -> None:
-        """POST /api/connections/<name>/test: try the stored connection; the outcome (`ok`, `detail`,
-        `elapsed_ms`) is the answer, a failing connection is not an HTTP error."""
-        conn = next((c for c in connections.list_connections() if c.name == name), None)
+        """POST /api/connections/<name>/test?kind=: try the stored connection; the outcome (`ok`, `detail`,
+        `elapsed_ms`, `verified`) is the answer, a failing connection is not an HTTP error. ``kind`` picks
+        between an agent and an LLM connection of the same name (env and UI connections may share one)."""
+        kind = self._query_params().get("kind", "")
+        try:
+            wanted = connections.ConnectionKind(kind) if kind else None
+        except ValueError:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        conn = next((c for c in connections.list_connections(wanted) if c.name == name), None)
         if conn is None:
             self._json({"error": t("api.connection_not_found")}, 404)
             return
@@ -1718,7 +1725,9 @@ ROUTES: tuple[Route, ...] = (
         "POST",
         _CONNECTION + "/test",
         _H._post_connection_test,
-        "Test a stored connection with one ping (HTTP status, CLI installed or backend health; no model call) → `{ok, detail, elapsed_ms}`",
+        "Test a stored connection without a model call (HTTP: model list or one ping; CLI installed; backend health); "
+        "`kind` (`agent`/`llm`) picks between connections of the same name → `{ok, detail, elapsed_ms, verified}`",
+        query="kind=",
     ),
     # Decision requests (ADR proposal 0078)
     Route(

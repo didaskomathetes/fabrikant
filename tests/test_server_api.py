@@ -1032,6 +1032,10 @@ def test_connection_test_endpoint(fabrikant_url, monkeypatch):
     assert "pw-secret-123" not in body and seen  # the stored secret reaches the backend, never the answer
     status, _, _ = _req(f"{fabrikant_url}/api/connections/nope/test", "POST")
     assert status == 404
+    # ``kind`` picks between connections of the same name: `oc` is an agent connection only.
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=agent", "POST")[0] == 200
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=llm", "POST")[0] == 404
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=bogus", "POST")[0] == 404
 
 
 def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):

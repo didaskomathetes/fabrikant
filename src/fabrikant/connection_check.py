@@ -1,9 +1,12 @@
 """Connection test (Settings → Test): does a saved connection work with the stored values and secret?
 
-No model is called. An HTTP LLM connection is pinged once and the status code is judged (401/403 permission, 404
-wrong URL, 5xx server error); a CLI LLM connection must be installed; an agent connection asks its backend whether
-it is available (server reachable and authenticated, or CLI installed). A failure is a *result* (``ok: False`` and a reason), not
-an exception, so the UI can show it next to the connection.
+No model is called. An HTTP LLM connection is asked for its model list (``GET <base>/models``, the
+OpenAI-compatible route that needs the key), falling back to one ping of the endpoint itself; the status
+code is judged (401/403 permission, 404 wrong URL, 5xx server error). A CLI LLM connection must be
+installed; an agent connection asks its backend whether it is available (server reachable and
+authenticated, or CLI installed). A failure is a *result* (``ok: False`` and a reason), not an exception,
+so the UI can show it next to the connection. ``verified: False`` marks an ``ok`` that could not check
+everything (the key, or a CLI inside the sandbox image).
 """
 
 from __future__ import annotations
@@ -16,26 +19,41 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 
 from . import httpsafe, llm, secrets
+from .backends.opencode_cli import CHAT_COMPLETIONS_SUFFIX, provider_base_url
 from .backends.registry import create_backend
 from .connections import DRIVER_HTTP, Connection, ConnectionKind
 from .i18n import t
 
 PING_TIMEOUT_S = 10
 _AUTH_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
-AGENT_STALE_AFTER_S = 60  # the backend is only asked for its health; no session is created
+# The models route is missing or not routed for GET: fall back to the endpoint ping.
+_NO_MODELS_ROUTE = (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED)
+MODELS_PATH = "/models"
+# create_backend() wants a stale-after timeout; the test only calls health(), so its value is irrelevant.
+AGENT_STALE_AFTER_S = 60
 MAX_DETAIL_CHARS = 300
 
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Outcome of a connection test; ``detail`` never contains a secret."""
+    """Outcome of a connection test; ``detail`` never contains a secret. ``verified``: False when the
+    connection answered but something could not be checked (the key, or a CLI inside the sandbox image)."""
 
     ok: bool
     detail: str
     elapsed_ms: int
+    verified: bool = True
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    """A passed check: the note shown to the user and whether everything could be verified."""
+
+    detail: str
+    verified: bool = True
 
 
 def _scrub(text: str, secret: str) -> str:
@@ -58,36 +76,56 @@ def _ping(url: str, key: str) -> int:
         return e.code
 
 
-def _check_llm(conn: Connection) -> str:
-    """No model call: an HTTP driver is pinged once, a CLI driver must be installed. Raises on a problem."""
-    if conn.driver != DRIVER_HTTP:
-        if shutil.which(conn.driver) is None:
-            raise RuntimeError(t("connection_check.cli_missing", cli=conn.driver))
-        return t("connection_check.cli_found", cli=conn.driver)
-    status = _ping(conn.endpoint, conn.secret)
-    # A chat-completions endpoint answers a GET with 405 (or 400/422): that proves the path exists and is served.
+def _judge_failure(status: int) -> None:
+    """Raise for a status that means the connection does not work (permission, wrong URL, server error)."""
     if status in _AUTH_STATUSES:
         raise RuntimeError(t("connection_check.http_denied", status=status))
     if status == HTTPStatus.NOT_FOUND:
         raise RuntimeError(t("connection_check.http_not_found", status=status))
     if status >= HTTPStatus.INTERNAL_SERVER_ERROR:
         raise RuntimeError(t("connection_check.http_server_error", status=status))
-    return t("connection_check.http_reachable", status=status)
 
 
-def _check_agent(conn: Connection) -> str:
-    """Ask the backend for its health → a short note; raises if it is unhealthy."""
+def _check_http(conn: Connection) -> _Outcome:
+    """``GET <base>/models`` proves endpoint and key; without that route, one ping of the endpoint
+    (a chat-completions path answers a GET with 400/405/422: served, but the key is not proven)."""
+    if conn.endpoint.strip().rstrip("/").endswith(CHAT_COMPLETIONS_SUFFIX):
+        status = _ping(provider_base_url(conn.endpoint) + MODELS_PATH, conn.secret)
+        if status not in _NO_MODELS_ROUTE:
+            _judge_failure(status)
+            if status < HTTPStatus.BAD_REQUEST:
+                return _Outcome(t("connection_check.http_key_accepted", status=status))
+    status = _ping(conn.endpoint, conn.secret)
+    _judge_failure(status)
+    # 2xx on a plain GET proves the key only if the server checks it there; say so either way.
+    return _Outcome(t("connection_check.http_reachable", status=status), verified=False)
+
+
+def _check_llm(conn: Connection) -> _Outcome:
+    """No model call: an HTTP driver is probed, a CLI driver must be installed. Raises on a problem."""
+    if conn.driver != DRIVER_HTTP:
+        if shutil.which(conn.driver) is None:
+            raise RuntimeError(t("connection_check.cli_missing", cli=conn.driver))
+        return _Outcome(t("connection_check.cli_found", cli=conn.driver))
+    return _check_http(conn)
+
+
+def _check_agent(conn: Connection) -> _Outcome:
+    """Ask the backend for its health → a short note; raises if it is unhealthy. A backend that cannot
+    see its CLI (sandbox image) passes unverified."""
     step = {"backend": conn.driver, "username": conn.username, "password": conn.secret}
     backend = create_backend(conn.driver, step, conn.endpoint, conn.model, AGENT_STALE_AFTER_S)
     if not backend.health():
         raise RuntimeError(backend.diagnose() or t("connection_check.backend_unhealthy", backend=conn.driver))
-    return t("connection_check.backend_healthy", backend=conn.driver)
+    verified = getattr(backend, "health_verified", lambda: True)()
+    if not verified:
+        return _Outcome(t("connection_check.backend_unverified", backend=conn.driver), verified=False)
+    return _Outcome(t("connection_check.backend_healthy", backend=conn.driver))
 
 
 def _failure_text(e: Exception) -> str:
-    if isinstance(e, urllib.error.HTTPError):
-        return f"HTTP {e.code} {e.reason}"
-    if isinstance(e, urllib.error.URLError):
+    """A failure → its reason (transport errors carry it in ``reason``)."""
+    if isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError):
         return str(e.reason)
     return str(e) or type(e).__name__
 
@@ -99,8 +137,9 @@ def check_connection(conn: Connection) -> CheckResult:
         if conn.secret_unreadable:
             raise RuntimeError(t("connections.connection_secret_cannot_be_decrypted", v1=conn.name))
         conn.validate()
-        detail = _check_agent(conn) if conn.kind is ConnectionKind.AGENT else _check_llm(conn)
-        ok = True
+        outcome = _check_agent(conn) if conn.kind is ConnectionKind.AGENT else _check_llm(conn)
+        detail, ok, verified = outcome.detail, True, outcome.verified
     except Exception as e:  # noqa: BLE001 - every failure of a driver is a test result
-        detail, ok = _failure_text(e), False
-    return CheckResult(ok, _scrub(detail, conn.secret), round((time.monotonic() - started) * 1000))
+        detail, ok, verified = _failure_text(e), False, True
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    return CheckResult(ok, _scrub(detail, conn.secret), elapsed_ms, verified)
