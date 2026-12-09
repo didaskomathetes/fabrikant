@@ -58,6 +58,8 @@ WS_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export GODOT_AI_HTTP_CAPABILITY="$HTTP_CAP"
 export GODOT_AI_WS_TOKEN="$WS_TOKEN"
 export GODOT_AI_CAPABILITY_DIR="$RUN_DIR/cap"
+# Telemetry off via env (the `--disable-telemetry` flag exists only on the attach CLI).
+export GODOT_AI_DISABLE_TELEMETRY=1
 
 # 1) Xvfb — the editor and the game render into this virtual display.
 Xvfb ":$DISPLAY_NUM" -screen 0 1280x720x24 -nolisten tcp >"$RUN_DIR/xvfb.log" 2>&1 &
@@ -68,13 +70,16 @@ while [ ! -e "/tmp/.X11-unix/X$DISPLAY_NUM" ] && [ "$i" -lt 50 ]; do i=$((i + 1)
 
 # 2) godot-ai HTTP MCP server — binds :HTTP_PORT (streamable HTTP) + :WS_PORT (editor WS).
 "$GODOT_PY" -m godot_ai --transport streamable-http --port "$HTTP_PORT" --ws-port "$WS_PORT" \
-    --disable-telemetry >"$RUN_DIR/server.log" 2>&1 &
+    >"$RUN_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
 while ! port_open "$HTTP_PORT"; do
     i=$((i + 1))
-    kill -0 "$SERVER_PID" 2>/dev/null || fail "godot-ai server exited early (see $RUN_DIR/server.log)"
-    [ "$i" -lt $((SERVER_WAIT * 5)) ] || fail "godot-ai server did not bind :$HTTP_PORT in ${SERVER_WAIT}s (see $RUN_DIR/server.log)"
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        tail -20 "$RUN_DIR/server.log" >&2 || true
+        fail "godot-ai server exited early (see $RUN_DIR/server.log)"
+    fi
+    [ "$i" -lt $((SERVER_WAIT * 5)) ] || { tail -20 "$RUN_DIR/server.log" >&2 || true; fail "godot-ai server did not bind :$HTTP_PORT in ${SERVER_WAIT}s (see $RUN_DIR/server.log)"; }
     sleep 0.2
 done
 log "MCP server up: http://127.0.0.1:$HTTP_PORT/mcp (editor WS :$WS_PORT)"
@@ -91,7 +96,10 @@ LIBGL_ALWAYS_SOFTWARE=1 godot --editor --path "$PROJECT" >"$RUN_DIR/editor.log" 
 EDITOR_PID=$!
 i=0
 while [ "$i" -lt $((EDITOR_LIVENESS * 2)) ]; do
-    kill -0 "$EDITOR_PID" 2>/dev/null || fail "Godot editor exited early (see $RUN_DIR/editor.log)"
+    if ! kill -0 "$EDITOR_PID" 2>/dev/null; then
+        tail -20 "$RUN_DIR/editor.log" >&2 || true
+        fail "Godot editor exited early (see $RUN_DIR/editor.log)"
+    fi
     grep -q "MCP" "$RUN_DIR/editor.log" 2>/dev/null && break
     i=$((i + 1))
     sleep 0.5
