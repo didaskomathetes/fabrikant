@@ -22,7 +22,8 @@ itself, and a conflict makes it refuse the merge (`outcome`).
 
 `queue: auto | always | never` (default `auto`): merge queues (issue #399). When the base branch requires a merge
 queue, the step adds the PR to the queue (`enqueue_pr`, bound to the head it read) instead of merging, and passes with
-the verdict `queued`: GitHub merges it once the queue's checks pass. The step never waits for the queue (up to its
+the verdict `queued`: GitHub merges it once the queue's checks pass. For the trigger's own PR the queued head must
+be the trigger's `pr_head_sha` (the commit earlier steps checked); a push after the trigger is not queued. The step never waits for the queue (up to its
 check timeout, an hour on a busy repo) — a later run on the PR confirms (`merged`) or reports the removal
 (`removed`, with GitHub's reason, as an `outcome` failure). A head the queue removed is not queued again: the next
 push or update-branch gives a new head, which is. With a queue, `update_branch` is skipped (the queue tests the PR
@@ -75,7 +76,11 @@ _queue_cache_lock = threading.Lock()
 
 
 class _StaleQueue(Exception):
-    """An enqueue into a cached (possibly outdated) merge queue was rejected."""
+    """An enqueue into a cached (possibly outdated) merge queue was rejected; ``detail`` is the host's message."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
 
 
 class _UpdateBranchError(Exception):
@@ -162,7 +167,7 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
         # Mostly comes from the context (e.g. no PR created beforehand) — no environment error.
         return failed(t("steps.pr_merge.pr_merge_pr_number_cannot", raw=raw), FailureKind.UNKNOWN)
     pr_number = int(raw)
-    merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None))
+    merge = _QueueMerge(provider, repo, pr_number, step, emit or (lambda _line: None), _trigger_head(ctx, pr_number))
     if queue_mode == QUEUE_ALWAYS:
         return merge.required()
     # `update_branch` makes the step ask first: updating a PR that sits in a queue gives it a new head, and
@@ -283,6 +288,16 @@ def detect_merge_queue(provider: Provider, repo: str, branch: str) -> MergeQueue
     return queue
 
 
+def _trigger_head(ctx: dict, pr_number: int) -> str:
+    """The head commit the run was triggered for (``pr_head_sha``), if the step merges the trigger's own PR.
+
+    The merge queue gets this head as ``expectedHeadOid``: earlier steps (checks, gates) judged this commit, so a
+    push after the trigger must not be queued in its place. "" for another PR or a run without a PR trigger."""
+    if str(ctx.get("pr_number") or "").strip() != str(pr_number):
+        return ""
+    return str(ctx.get("pr_head_sha") or "").strip()
+
+
 def _host_failure(e: Exception, pr_number: int) -> dict:
     """A host error on the merge-queue path → step failure (ADR 0035 class from the error type)."""
     if isinstance(e, HostingRefused):
@@ -305,8 +320,9 @@ _HOST_ERRORS = (HostingError, urllib.error.HTTPError)
 class _QueueMerge:
     """The merge-queue path of one ``pr_merge`` step: detect the queue, then enqueue or report the queue's state."""
 
-    def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit):
+    def __init__(self, provider: Provider, repo: str, pr_number: int, step: dict, emit: Emit, expected_head: str = ""):
         self.provider, self.repo, self.pr_number, self.step, self.emit = provider, repo, pr_number, step, emit
+        self.expected_head = expected_head  # the trigger's head ("" = the head the host reports now)
 
     def required(self) -> dict:
         """``queue: always``: the base must have a merge queue; anything else fails, nothing merges directly."""
@@ -328,8 +344,10 @@ class _QueueMerge:
 
         The queue comes from the cache; with ``update_branch`` an unknown base is detected (one cached rules read).
         A failed read, or a host without merge queues, falls back to the direct merge, which reports the host's
-        answer. A queue that GitHub rejects the enqueue for may have been removed since it was cached: the entry is
-        dropped and the direct merge decides (a refusal there detects the queue again)."""
+        answer. A queue that GitHub rejects the enqueue for may have been removed since it was cached: the rules are
+        read again, bypassing the cache. Only when the queue is gone does the direct merge decide; a queue that is
+        still there makes the rejection the step's result (moved head, not mergeable, missing approval), so a
+        rejected head never reaches the queue by the refusal path."""
         try:
             pr = self.provider.get_pr(self.repo, self.pr_number)
             if self.step.get("update_branch"):
@@ -342,9 +360,22 @@ class _QueueMerge:
             return None
         try:
             return self.enqueue(pr, queue, cached=True)
-        except _StaleQueue:
-            _forget_queue(self.provider, self.repo, pr.base_ref)
+        except _StaleQueue as stale:
+            return self._after_stale_rejection(pr, stale)
+
+    def _after_stale_rejection(self, pr: PullRequest, stale: _StaleQueue) -> dict | None:
+        """An enqueue into a cached queue was rejected: re-detect; ``None`` (merge directly) only without a queue."""
+        _forget_queue(self.provider, self.repo, pr.base_ref)
+        try:
+            queue = detect_merge_queue(self.provider, self.repo, pr.base_ref)
+        except _HOST_ERRORS:
+            queue = MergeQueue()  # unknown: never fall through to a direct merge of a rejected head
+        if queue is None:
             return None
+        return failed(
+            t("steps.pr_merge.queue_rejected", pr_number=self.pr_number, detail=stale.detail[:300]),
+            FailureKind.OUTCOME,
+        )
 
     def after_refusal(self) -> dict:
         """``queue: auto``: the host refused the direct merge because the base requires a merge queue."""
@@ -382,11 +413,21 @@ class _QueueMerge:
             )
         if not pr.head_sha:
             return failed(t("steps.pr_merge.queue_no_head", pr_number=n), FailureKind.UNKNOWN)
+        if self.expected_head and self.expected_head != pr.head_sha:
+            return failed(
+                t(
+                    "steps.pr_merge.queue_head_moved",
+                    pr_number=n,
+                    expected=self.expected_head[:12],
+                    head=pr.head_sha[:12],
+                ),
+                FailureKind.OUTCOME,
+            )
         try:
             entry = self.provider.enqueue_pr(self.repo, n, expected_head_sha=pr.head_sha)
         except EnqueueRejected as e:
             if cached:
-                raise _StaleQueue from e
+                raise _StaleQueue(e.detail) from e
             return failed(t("steps.pr_merge.queue_rejected", pr_number=n, detail=e.detail[:300]), FailureKind.OUTCOME)
         except _HOST_ERRORS as e:
             return _host_failure(e, n)

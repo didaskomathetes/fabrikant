@@ -709,6 +709,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.queue_queued": "PR #{pr_number} in die Merge-Queue eingereiht (Position {position})",
     "steps.pr_merge.queue_removed": "pr_merge: PR #{pr_number} aus der Merge-Queue entfernt: {reason} — derselbe Head wird nicht erneut eingereiht; ein Push oder update-branch reiht den neuen Head ein (oder auf GitHub erneut hinzufügen)",
     "steps.pr_merge.queue_rejected": "pr_merge: PR #{pr_number}: die Merge-Queue hat den PR abgelehnt (Head bewegt, nicht mergebar oder nicht approved): {detail}",
+    "steps.pr_merge.queue_head_moved": "pr_merge: PR #{pr_number}: der Head ist von {expected} (dem Commit, den dieser Run geprüft hat) auf {head} gewandert — nicht eingereiht; der nächste Run prüft den neuen Head",
     "steps.pr_merge.queue_no_head": "pr_merge: PR #{pr_number}: der Host meldet keinen Head-Commit — nicht eingereiht",
     "steps.pr_merge.queue_method_ignored": "method '{method}' ignoriert: die Merge-Queue merged mit '{queue_method}'",
     "steps.pr_merge.queue_no_update_branch": "update_branch übersprungen: die Merge-Queue testet den PR gemergt mit der aktuellen Base",

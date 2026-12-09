@@ -60,7 +60,9 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 When the base branch's ruleset requires a GitHub merge queue (rule `merge_queue`), GitHub refuses a direct merge
 (HTTP 405 "Changes must be made through the merge queue"). `pr_merge` then adds the PR to the queue instead
 (GraphQL `enqueuePullRequest`, with `expectedHeadOid` = the head the step read, so a head that moved after the
-approval is never queued). GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
+approval is never queued). When the step merges the PR that triggered the run, that head must also be the trigger's
+`pr_head_sha` — the commit earlier steps checked: a push after the trigger is an `outcome` failure ("head moved"),
+nothing is queued, and the next run checks the new head. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
 and it merges the PR once the queue's checks pass on the PR merged with the latest base.
 
 | `queue` | Without a queue | With a queue |
@@ -84,7 +86,9 @@ block other runs, so the outcome is read by the next run on the PR instead:
 A removed head is not queued again by fabrikant: an `outcome` failure is not retried by `retry.on: [transient]`, so
 there is no tight re-enqueue loop. The PR's next change (a fix push, `update-branch`, conflict resolution) gives a new
 head that the next run queues; a person can also re-add the PR on GitHub. An enqueue that GitHub refuses (moved head,
-missing approval, not mergeable) is an `outcome` failure with GitHub's message.
+missing approval, not mergeable) is an `outcome` failure with GitHub's message. This holds for a queue the step
+remembered, too: after a rejection it reads the rules again (bypassing the cache), and only when the queue is gone does
+it merge directly.
 
 With a queue the queue's merge method applies: a `method` that differs from it is a warning (`⚠` in the run log, a
 note in the summary). `update_branch: true` is skipped with a note: the queue already tests the PR merged with the

@@ -114,10 +114,16 @@ class QueueHost(BaseProvider):
 SQUASH_QUEUE = {"main": MergeQueue(merge_method="squash", check_timeout_minutes=60)}
 
 
-def _run(host: QueueHost, monkeypatch, step: dict | None = None, emitted: list[str] | None = None) -> dict:
+def _run(
+    host: QueueHost,
+    monkeypatch,
+    step: dict | None = None,
+    emitted: list[str] | None = None,
+    ctx: dict | None = None,
+) -> dict:
     monkeypatch.setattr(pr_merge, "get_provider", lambda repo: host)
     sink = emitted.append if emitted is not None else None
-    return pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": REPO, **(step or {})}, sink)
+    return pr_merge._step_pr_merge(ctx or {"pr_number": "7"}, {"repo": REPO, **(step or {})}, sink)
 
 
 # ---------------------------------------------------------------- no queue: the old direct merge
@@ -259,6 +265,45 @@ def test_stale_cached_queue_falls_back_to_the_direct_merge(monkeypatch):
     assert res["ok"] is True and "verdict" not in res and host.merged
     assert host.calls[-1] == "merge_pr"
     assert not pr_merge._repo_has_known_queue(host, REPO)
+
+
+def test_rejected_enqueue_into_a_cached_queue_that_still_exists_fails_without_merging(monkeypatch):
+    """A rejection (moved head, missing approval) is the result: it never falls through to the refusal path, which
+    would read the PR again and queue whatever head it has then."""
+    host = QueueHost(SQUASH_QUEUE)
+    _run(host, monkeypatch)  # detects and caches the queue
+    host.entry, host.reject_enqueue = None, True
+    host.calls.clear()
+    res = _run(host, monkeypatch)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "not in a mergeable state" in res["summary"]
+    assert "merge_pr" not in host.calls
+    assert host.calls.count("merge_queue") == 1  # re-detected, bypassing the cache
+    assert pr_merge._repo_has_known_queue(host, REPO)  # the queue stays known
+
+
+def test_trigger_head_is_the_head_the_queue_gets(monkeypatch):
+    """The run checked `pr_head_sha`; a push after the trigger is not queued in its place."""
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch, {"queue": "always"}, ctx={"pr_number": "7", "pr_head_sha": MOVED})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert MOVED[:12] in res["summary"] and HEAD[:12] in res["summary"]
+    assert not any(c.startswith("enqueue_pr") for c in host.calls) and host.entry is None
+
+
+def test_trigger_head_matching_the_pr_is_queued(monkeypatch):
+    host = QueueHost(SQUASH_QUEUE)
+    res = _run(host, monkeypatch, {"queue": "always"}, ctx={"pr_number": "7", "pr_head_sha": HEAD})
+    assert res["ok"] is True and res["verdict"] == "queued"
+    assert host.calls[-1] == f"enqueue_pr:{HEAD}"
+
+
+def test_trigger_head_of_another_pr_is_not_applied(monkeypatch):
+    """The step merges PR 7, the trigger was PR 8: its head says nothing about PR 7."""
+    host = QueueHost(SQUASH_QUEUE)
+    ctx = {"pr_number": "8", "pr_head_sha": MOVED}
+    res = _run(host, monkeypatch, {"queue": "always", "pr": "7"}, ctx=ctx)
+    assert res["ok"] is True and res["verdict"] == "queued"
 
 
 def test_enqueue_rejected_without_a_cached_queue_is_an_outcome_failure(monkeypatch):
