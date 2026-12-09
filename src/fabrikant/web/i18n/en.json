@@ -244,6 +244,8 @@
   "settings.edit": "Edit",
   "settings.override": "Override",
   "settings.delete": "Delete",
+  "settings.test": "Test",
+  "settings.testing": "testing…",
   "settings.save": "Save",
   "settings.cancel": "Cancel",
   "settings.confirmDelete": "Delete connection '{name}'?",
