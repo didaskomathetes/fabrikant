@@ -160,6 +160,9 @@
     "relay": {
       "$ref": "#/$defs/relay"
     },
+    "sandbox": {
+      "$ref": "#/$defs/sandbox"
+    },
     "loops": {
       "type": "object",
       "minProperties": 1,
@@ -229,6 +232,25 @@
       "properties": {
         "backend": { "type": "string", "description": "Agent backend name (default: installation default)." },
         "model": { "type": "string", "description": "Model name (default: backend default)." }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "description": "Per-project execution overrides for this project's sandboxed steps; empty fields fall back to the deployment defaults (FABRIKANT_SANDBOX_*).",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "description": "Sandbox image for this project (e.g. a Godot+MCP image); pins its execution container."
+        },
+        "memory": {
+          "type": "string",
+          "description": "Memory limit for this project's executions (e.g. \"8g\")."
+        },
+        "cpus": {
+          "type": "string",
+          "description": "CPU limit for this project's executions (e.g. \"4\")."
+        }
       }
     },
     "relay": {

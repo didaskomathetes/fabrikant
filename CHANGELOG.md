@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Per-project sandbox overrides: an optional top-level `sandbox:` block (`image`, `memory`, `cpus`) in a project spec
+  overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps — e.g. pinning a
+  heavier Godot+MCP execution image (engine, MCP server, software rendering) for a game project while every other
+  project stays on the lightweight sandbox image, with the extra cores and memory software rendering needs. Empty or
+  missing fields keep the deployment defaults, so existing specs are unaffected.
+
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
   "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,

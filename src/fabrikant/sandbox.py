@@ -315,6 +315,17 @@ class SandboxConfig:
             proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
         )
 
+    @classmethod
+    def for_run(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """The env configuration plus the active run spec's `sandbox:` overrides (image and resources).
+
+        The engine binds the run spec for the whole run (``hosting.spec_context``); outside a run there is no
+        spec, so this equals :meth:`from_env`. The hosting import is local: hosting does not import sandbox,
+        so there is no import cycle."""
+        from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
+
+        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env))
+
     @property
     def effective_user(self) -> str:
         """Execution user in the container: explicitly set, otherwise host uid:gid — unless fabrikant
@@ -323,6 +334,41 @@ class SandboxConfig:
             return self.user
         uid = os.getuid()
         return UNPRIVILEGED_USER if uid == 0 else f"{uid}:{os.getgid()}"
+
+
+# Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
+# run spec and `SandboxConfig.for_run` reads it. Empty fields keep the deployment defaults (`FABRIKANT_SANDBOX_*`).
+SANDBOX_SPEC_KEY = "sandbox"
+
+
+@dataclass(frozen=True)
+class SandboxOverrides:
+    """The active run spec's `sandbox:` block, typed; empty strings mean "keep the deployment default"."""
+
+    image: str = ""
+    memory: str = ""
+    cpus: str = ""
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, object] | None) -> SandboxOverrides:
+        """Parse ``spec[SANDBOX_SPEC_KEY]``; a missing or non-mapping block yields all-empty defaults."""
+        raw = (spec or {}).get(SANDBOX_SPEC_KEY)
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls(
+            image=str(raw.get("image") or "").strip(),
+            memory=str(raw.get("memory") or "").strip(),
+            cpus=str(raw.get("cpus") or "").strip(),
+        )
+
+    def apply(self, cfg: SandboxConfig) -> SandboxConfig:
+        """``cfg`` with the non-empty override fields; the rest stays as configured."""
+        return replace(
+            cfg,
+            image=self.image or cfg.image,
+            memory=self.memory or cfg.memory,
+            cpus=self.cpus or cfg.cpus,
+        )
 
 
 @dataclass(frozen=True)
