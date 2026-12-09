@@ -76,6 +76,7 @@ EXPECTED_ACCESS = {
         "POST /api/llm",
         "PUT /api/connections/<name>",
         "DELETE /api/connections/<name>",
+        "POST /api/connections/<name>/test",
     ],
     SIGNED: ["POST /api/webhook/<project>/<loop>", "POST /api/alert/<project>/<loop>"],
 }

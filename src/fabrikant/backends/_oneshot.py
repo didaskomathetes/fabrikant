@@ -152,6 +152,15 @@ class OneShotCliBackend:
     def unhealthy_kind(self) -> FailureKind:
         return FailureKind.ENVIRONMENT  # unhealthy here means: CLI missing, or the sandbox runtime misconfigured
 
+    def health_verified(self) -> bool:
+        """Can :meth:`health` actually see the CLI? False under an isolated runtime, which takes the CLI
+        from its image and cannot look into it before a session runs: there ``health()`` is True unchecked.
+        Used by the connection test (Settings → Test) so it does not report an unchecked CLI as available."""
+        try:
+            return runtime_for(sandbox.sandbox_enabled()).has_program(self._cli()) is not None
+        except sandbox.SandboxError:
+            return True  # health() already reports this misconfiguration
+
     def _cli_problem(self) -> str | None:
         """Why the CLI cannot be started where the session will run, or None.
 
