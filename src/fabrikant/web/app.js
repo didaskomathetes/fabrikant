@@ -3791,8 +3791,10 @@ function connRow(c) {
     c.secret_set ? `<span title="${esc(t("settings.secretSet"))}">🔑</span>` : "",
   ].join(" ");
   const actions = canEditConnections()
-    ? `<button class="ghost" data-conn-edit="${esc(c.name)}">${esc(t(c.source === "env" ? "settings.override" : "settings.edit"))}</button>` +
-      (c.source === "db" ? ` <button class="ghost" data-conn-del="${esc(c.name)}">${esc(t("settings.delete"))}</button>` : "")
+    ? `<button class="ghost" data-conn-test="${esc(c.name)}" data-conn-kind="${esc(c.kind)}">${esc(t("settings.test"))}</button> ` +
+      `<button class="ghost" data-conn-edit="${esc(c.name)}">${esc(t(c.source === "env" ? "settings.override" : "settings.edit"))}</button>` +
+      (c.source === "db" ? ` <button class="ghost" data-conn-del="${esc(c.name)}">${esc(t("settings.delete"))}</button>` : "") +
+      ` <span class="conntestresult" data-conn-result="${esc(`${c.kind}:${c.name}`)}" role="status"></span>`
     : "";
   return `<tr><td>${esc(c.name)}</td><td>${esc(t(`settings.kind.${c.kind}`))}</td><td>${esc(c.driver)}</td>` +
     `<td>${esc(target)}</td><td>${flags}</td><td class="connactions">${actions}</td></tr>`;
@@ -3920,6 +3922,29 @@ async function saveConnection(e) {
   refreshLlm();
 }
 
+// Settings → Test: one ping (HTTP status / CLI installed / backend health), the outcome shown beside the row.
+async function testConnection(btn) {
+  // Kind + name: an agent and an LLM connection may share a name (env and UI connections).
+  const name = btn.dataset.connTest;
+  const kind = btn.dataset.connKind;
+  const out = [...document.querySelectorAll("[data-conn-result]")].find((el) => el.dataset.connResult === `${kind}:${name}`);
+  btn.disabled = true;
+  out.className = "conntestresult";
+  out.textContent = t("settings.testing");
+  try {
+    const r = await api(`/api/connections/${encodeURIComponent(name)}/test?kind=${encodeURIComponent(kind)}`, { method: "POST" });
+    // ok but not everything checked (the key, or a CLI in the sandbox image): "?" instead of "✓".
+    const state = !r.ok ? "fail" : r.verified === false ? "unverified" : "ok";
+    out.className = `conntestresult ${state}`;
+    out.textContent = `${{ ok: "✓", unverified: "?", fail: "✗" }[state]} ${r.detail} (${r.elapsed_ms} ms)`;
+  } catch (err) {
+    out.className = "conntestresult fail";
+    out.textContent = `✗ ${err.detail || err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function deleteConnection(name) {
   if (!confirm(t("settings.confirmDelete", { name }))) return;
   try {
@@ -3938,7 +3963,9 @@ $("#settingsbackdrop").addEventListener("click", closeSettings);
 $("#settingsbody").addEventListener("click", (e) => {
   const edit = e.target.closest("[data-conn-edit]");
   const del = e.target.closest("[data-conn-del]");
-  if (edit) connForm(connData.connections.find((c) => c.name === edit.dataset.connEdit));
+  const test = e.target.closest("[data-conn-test]");
+  if (test) testConnection(test);
+  else if (edit) connForm(connData.connections.find((c) => c.name === edit.dataset.connEdit));
   else if (del) deleteConnection(del.dataset.connDel);
   else if (e.target.id === "connadd") connForm(null);
   else if (e.target.id === "cf-cancel") $("#connformbox").innerHTML = "";

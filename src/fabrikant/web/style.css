@@ -731,3 +731,8 @@ button[aria-busy="true"]::before {
   .dashgrid { grid-template-columns: minmax(0, 1fr); }
   .dashpanel.wide { grid-column: auto; }
 }
+
+.conntestresult { margin-left: 6px; font-size: 12px; color: var(--dim); }
+.conntestresult.ok { color: var(--ok); }
+.conntestresult.fail { color: var(--err); }
+.conntestresult.unverified { color: var(--warn); }
