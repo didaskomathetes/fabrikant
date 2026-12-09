@@ -5,7 +5,7 @@
 **Status:** Accepted (2026-11-06) — with the merge of its implementation PR; together with a warning in `fabrikant validate`
 for an unknown `connection:` and a UI hint for secrets below the masking limit. Proposed 2026-11-04; references fixed 2026-12-02.
 Amendment 2026-12-09: connections may carry a list of models — one endpoint and credential set per provider, a model
-picker in the chat, `<connection>/<model>` resolution everywhere, collision-safe provider naming and optional
+picker in the chat, bare-`<connection>` or `<connection>/<model>` resolution everywhere, collision-safe provider naming and optional
 per-model pricing (see the amendment below).
 **Builds on:** ADR 0030 (auth/roles), ADR 0034 (SQL run store), ADR 0049 (UI i18n). Implements the settings requirement from `features.md` (first stage).
 
@@ -93,7 +93,7 @@ resolves models.
 1. **Model list per connection:** `connections` gains a `models` list (model id plus optional
    per-model pricing, USD). The existing `model` column stays as the connection's default model.
    One connection keeps one endpoint and one credential set (`secret`), shared by all its models.
-2. **Resolution `<connection>` / `<connection>/<model>` everywhere:** `<connection>` resolves to the
+2. **Resolution — bare `<connection>` or `<connection>/<model>`:** `<connection>` resolves to the
    default model, `<connection>/<model>` selects from the list. Chat (provider dropdown gains a model
    picker per provider), agent steps (`apply_to_step`) and llm steps (`provider:` plus the existing
    `model:` override) share this resolution. A model outside the list passes through unchanged —
