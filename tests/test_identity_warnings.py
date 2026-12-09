@@ -8,8 +8,6 @@ sandboxed shell step is a validation error unless it opts in with
 
 from __future__ import annotations
 
-import logging
-
 import pytest
 import yaml
 
@@ -19,7 +17,13 @@ from fabrikant.i18n import t
 AGENT = {"type": "agent", "prompt": "x", "github_identity": "dev"}
 AGENT_OPTIN = {"type": "agent", "prompt": "x", "github_identity": "dev", "allow_agent_token": True}
 SANDBOXED = {"type": "shell", "cmd": "true", "sandboxed": True, "github_identity": "reviewer"}
-SANDBOXED_OPTIN = {"type": "shell", "cmd": "true", "sandboxed": True, "github_identity": "reviewer", "allow_agent_token": True}
+SANDBOXED_OPTIN = {
+    "type": "shell",
+    "cmd": "true",
+    "sandboxed": True,
+    "github_identity": "reviewer",
+    "allow_agent_token": True,
+}
 QUIET = [
     {"type": "agent", "prompt": "x"},
     {"type": "shell", "cmd": "true", "github_identity": "dev"},
