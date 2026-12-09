@@ -288,8 +288,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- The sandboxed opencode backend no longer records `billing` unknown on paid connections (issue #289,
-  ADR 0081): billing is derived from the connection — the opencode Go endpoint (`/inference/go`,
+- The sandboxed opencode backend no longer records `billing` unknown on paid connections (issue #289):
+  billing is derived from the connection — the opencode Go endpoint (`/inference/go`,
   matched on path segments) or a declared opencode account subscription
   (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) → `subscription`, a secret → `api`, else `unknown`; a step's
   `billing:` still wins. Cost follows ADR 0002: fabrikant injects no prices — a `cost` is recorded

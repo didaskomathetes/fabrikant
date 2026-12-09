@@ -110,7 +110,7 @@ def test_config_carries_secret_only_in_content(conn):
 
 
 def test_config_never_injects_prices(conn, monkeypatch):
-    """ADR 0002/0081: fabrikant injects no prices — `cost` is taken over only when the CLI
+    """ADR 0002: fabrikant injects no prices — `cost` is taken over only when the CLI
     reports one itself. The config carries no `cost` key, even if a price env is set (ignored)."""
     monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
     cfg = OpenCodeConfig.from_connection("lan/qwen")

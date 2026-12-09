@@ -12,7 +12,7 @@ as `baseURL`, `apiKey` only if the connection has a secret) plus the step's perm
 It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without a value in argv.
 The endpoint host must be on the egress allowlist.
 
-Cost and billing (ADR 0002, ADR 0081): fabrikant never injects prices — the backend reports
+Cost and billing (ADR 0002): fabrikant never injects prices — the backend reports
 raw data and an external exporter prices it. A `cost` is taken over only when the CLI reports
 one itself (a provider it supports); a custom-configured model has no catalog entry, so
 opencode reports `cost: 0` and `cost_usd` stays unpriced by design. Token counts (input,
