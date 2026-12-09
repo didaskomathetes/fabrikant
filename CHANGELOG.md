@@ -288,14 +288,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- The sandboxed opencode backend no longer records `cost_usd` NULL and `billing` unknown on paid
-  connections (issue #289, ADR 0081): `FABRIKANT_LLM_<NAME>_COST_JSON` (list prices in USD per 1M
-  tokens — the unit of the models.dev/opencode `cost`) is carried into the model config, for http
-  and built-in `opencode` connections alike, so the CLI prices the run itself; without prices the
-  run stays unpriced (no invented numbers). Billing is derived from the connection: the opencode
-  Go endpoint (`/inference/go`, matched on path segments) or a declared opencode account
-  subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) → `subscription`, a secret → `api`, else
-  `unknown`; a step's `billing:` still wins.
+- The sandboxed opencode backend no longer records `billing` unknown on paid connections (issue #289,
+  ADR 0081): billing is derived from the connection — the opencode Go endpoint (`/inference/go`,
+  matched on path segments) or a declared opencode account subscription
+  (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) → `subscription`, a secret → `api`, else `unknown`; a step's
+  `billing:` still wins. Cost follows ADR 0002: fabrikant injects no prices — a `cost` is recorded
+  only when the CLI reports one itself; a custom-configured model has no catalog entry, so the run
+  stays unpriced by design (token counts — input, output, cache read/write — are always recorded as
+  the efficiency metric; an external exporter prices raw tokens).
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
   (`runs.awaits_human`, mirrored as `awaitsHuman` in the web UI): the project card counts only runs awaiting a human

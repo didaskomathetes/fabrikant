@@ -109,14 +109,14 @@ def test_config_carries_secret_only_in_content(conn):
     assert "sk-123" not in repr(cfg)
 
 
-def test_config_carries_model_cost_from_env(conn, monkeypatch):
-    """Cost accounting: `FABRIKANT_LLM_<NAME>_COST_JSON` → opencode model config `cost`,
-    so the CLI prices the run instead of reporting `cost: 0` (no catalog entry for custom models)."""
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6, "cache_read": 0.02}')
+def test_config_never_injects_prices(conn, monkeypatch):
+    """ADR 0002/0081: fabrikant injects no prices — `cost` is taken over only when the CLI
+    reports one itself. The config carries no `cost` key, even if a price env is set (ignored)."""
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
     cfg = OpenCodeConfig.from_connection("lan/qwen")
     model = json.loads(cfg.content())["provider"]["lan"]["models"]["qwen"]
-    assert model["cost"] == {"input": 0.15, "output": 0.6, "cache_read": 0.02}
-    assert cfg.cost == opencode_cli.ModelCost(input=0.15, output=0.6, cache_read=0.02)
+    assert "cost" not in model
+    assert "cost" not in json.dumps(cfg.content())
 
 
 def test_config_without_cost_env_has_no_cost(conn):
@@ -125,44 +125,16 @@ def test_config_without_cost_env_has_no_cost(conn):
     assert "cost" not in model
 
 
-def test_builtin_config_carries_model_cost_from_env(conn, monkeypatch):
-    """Built-in opencode connection: the sandbox has no catalog entry for the model either —
-    COST_JSON prices it through a model override, so the CLI does not report `cost: 0`."""
+def test_builtin_config_has_no_provider_override(conn, monkeypatch):
+    """Built-in opencode connection: no custom provider block and no price override — a bare
+    model config; a CLI-reported `cost` (if any) is taken over from the events, not injected."""
     conn["conn"] = _conn(driver="opencode", endpoint="", model="glm-5.3-flash")
     monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
     cfg = OpenCodeConfig.from_connection("lan/glm-5.3-flash")
-    assert cfg.builtin and cfg.cost == opencode_cli.ModelCost(input=0.15, output=0.6)
+    assert cfg.builtin
     data = json.loads(cfg.content())
-    assert data["provider"]["opencode"]["models"]["glm-5.3-flash"]["cost"] == {"input": 0.15, "output": 0.6}
-
-
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "{not json",
-        "[]",  # not an object
-        '{"output": 1}',  # input missing
-        '{"input": 1}',  # output missing
-        '{"input": -1, "output": 1}',  # negative price
-        '{"input": "cheap", "output": 1}',  # not a number
-        '{"input": NaN, "output": 1}',  # not finite (json.loads parses it)
-        '{"input": Infinity, "output": 1}',  # not finite
-    ],
-)
-def test_config_rejects_invalid_cost_env(conn, monkeypatch, raw):
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", raw)
-    with pytest.raises(connections.InvalidConnection, match="COST_JSON"):
-        OpenCodeConfig.from_connection("lan/qwen")
-
-
-def test_model_cost_to_config_keeps_only_set_prices():
-    assert opencode_cli.ModelCost(input=1.0, output=2.0).to_config() == {"input": 1.0, "output": 2.0}
-    assert opencode_cli.ModelCost(input=1.0, output=2.0, cache_read=0.1, cache_write=0.2).to_config() == {
-        "input": 1.0,
-        "output": 2.0,
-        "cache_read": 0.1,
-        "cache_write": 0.2,
-    }
+    assert "provider" not in data
+    assert "cost" not in json.dumps(data)
 
 
 @pytest.mark.parametrize(

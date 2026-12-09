@@ -577,13 +577,6 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_<NAME>_MODEL", _L, "Model of the provider"),
     EnvVar("FABRIKANT_LLM_<NAME>_KEY", _L, "API key of an HTTP provider", secret=True),
     EnvVar(
-        "FABRIKANT_LLM_<NAME>_COST_JSON",
-        _L,
-        "List prices in USD per 1M tokens (the unit of the models.dev/opencode `cost`) of the "
-        "provider's model — cost accounting of the sandboxed opencode backend "
-        '(`{"input": …, "output": …}`; `cache_read`/`cache_write` optional)',
-    ),
-    EnvVar(
         "FABRIKANT_LLM_<NAME>_SUBSCRIPTION",
         _L,
         "Any value declares the connection's opencode account a subscription (Go) login — the "

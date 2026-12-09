@@ -88,7 +88,6 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
 | `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
 | `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
-| `FABRIKANT_LLM_<NAME>_COST_JSON` | — | List prices in USD per 1M tokens (the unit of the models.dev/opencode `cost`) of the provider's model — cost accounting of the sandboxed opencode backend (`{"input": …, "output": …}`; `cache_read`/`cache_write` optional) |
 | `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` | — | Any value declares the connection's opencode account a subscription (Go) login — the sandboxed opencode backend records runs on a built-in `opencode` connection as `subscription` billing (the sandbox has no opencode login of its own) |
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
