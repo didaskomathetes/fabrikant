@@ -173,6 +173,7 @@
   "env/FABRIKANT_LANG": {},
   "env/FABRIKANT_LAUNCHER": {},
   "env/FABRIKANT_LLM_<NAME>_CLI": {},
+  "env/FABRIKANT_LLM_<NAME>_COST_JSON": {},
   "env/FABRIKANT_LLM_<NAME>_KEY": {},
   "env/FABRIKANT_LLM_<NAME>_MODEL": {},
   "env/FABRIKANT_LLM_<NAME>_URL": {},

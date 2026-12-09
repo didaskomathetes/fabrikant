@@ -49,11 +49,15 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
   | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode) | only `CLAUDE_CODE_OAUTH_TOKEN` |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
-  | `opencode`, `llm` | – | – (provider-dependent: set it in the spec) |
+  | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go/`) |
+  | `opencode` (serve), `llm` | – | – (provider-dependent: set it in the spec) |
 
   Anything else is `unknown`. A step can pin it with `billing: api |
-  subscription | unknown`; for `opencode` and `llm` steps that is the only
-  source. The UI shows subscription cost as `≈ $x API-equiv. (subscription
+  subscription | unknown`; for `llm` steps that is the only source. The sandboxed `opencode`
+  backend reports `cost_usd` only when the connection carries per-token list prices
+  (`FABRIKANT_LLM_<NAME>_COST_JSON`) — a custom-configured model has no catalog entry, so
+  without prices opencode reports `cost: 0` and the run stays unpriced. The UI shows
+  subscription cost as `≈ $x API-equiv. (subscription
   limit)`. Fabrikant cannot see how much of a plan limit is left. Codex reports a
   reached workspace/member limit or depleted credits as an error, which is
   classified as `environment` (no announced reset).
@@ -273,7 +277,11 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `provider/model`); 2.x additionally `FABRIKANT_AGENT_PASSWORD`. With `FABRIKANT_SANDBOX=1`: no `serve` — one
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
-set), whose host must be on the egress allowlist. A connection with the built-in `opencode` driver (free models)
+set), whose host must be on the egress allowlist. Cost accounting: `FABRIKANT_LLM_<NAME>_COST_JSON`
+(per-token list prices, e.g. `{"input": 0.15, "output": 0.6}`) is carried into the provider config, so
+opencode prices the run — without it a custom model has no catalog entry and the CLI reports `cost: 0`.
+Billing follows the connection (opencode Go endpoint `/inference/go/` → `subscription`, secret → `api`);
+a step's `billing:` wins. A connection with the built-in `opencode` driver (free models)
 uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the
 chat); the same connection also serves chat and `llm` steps through
 `opencode run` ([chat](chat.md#opencode-as-llm-provider)). Step `permissions` are restrictive: listed patterns apply, all

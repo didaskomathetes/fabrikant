@@ -13,6 +13,7 @@ from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
+from fabrikant.billing import Billing
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -106,6 +107,83 @@ def test_config_carries_secret_only_in_content(conn):
     cfg = OpenCodeConfig.from_connection("lan/qwen")
     assert json.loads(cfg.content())["provider"]["lan"]["options"]["apiKey"] == "sk-123"
     assert "sk-123" not in repr(cfg)
+
+
+def test_config_carries_model_cost_from_env(conn, monkeypatch):
+    """Cost accounting: `FABRIKANT_LLM_<NAME>_COST_JSON` → opencode model config `cost`,
+    so the CLI prices the run instead of reporting `cost: 0` (no catalog entry for custom models)."""
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6, "cache_read": 0.02}')
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    model = json.loads(cfg.content())["provider"]["lan"]["models"]["qwen"]
+    assert model["cost"] == {"input": 0.15, "output": 0.6, "cache_read": 0.02}
+    assert cfg.cost == opencode_cli.ModelCost(input=0.15, output=0.6, cache_read=0.02)
+
+
+def test_config_without_cost_env_has_no_cost(conn):
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    model = json.loads(cfg.content())["provider"]["lan"]["models"]["qwen"]
+    assert "cost" not in model
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{not json",
+        "[]",  # not an object
+        '{"output": 1}',  # input missing
+        '{"input": 1}',  # output missing
+        '{"input": -1, "output": 1}',  # negative price
+        '{"input": "cheap", "output": 1}',  # not a number
+    ],
+)
+def test_config_rejects_invalid_cost_env(conn, monkeypatch, raw):
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", raw)
+    with pytest.raises(connections.InvalidConnection, match="COST_JSON"):
+        OpenCodeConfig.from_connection("lan/qwen")
+
+
+def test_model_cost_to_config_keeps_only_set_prices():
+    assert opencode_cli.ModelCost(input=1.0, output=2.0).to_config() == {"input": 1.0, "output": 2.0}
+    assert opencode_cli.ModelCost(input=1.0, output=2.0, cache_read=0.1, cache_write=0.2).to_config() == {
+        "input": 1.0,
+        "output": 2.0,
+        "cache_read": 0.1,
+        "cache_write": 0.2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("conn_value", "expected"),
+    [
+        (_conn(), Billing.UNKNOWN),  # local/unknown endpoint, no key
+        (_conn(secret="sk-1"), Billing.API),  # pay-as-you-go key
+        (_conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions"), Billing.SUBSCRIPTION),
+        # a Go key on a pay-as-you-go URL is still API billing — the endpoint decides
+        (
+            _conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions", secret="go-key"),
+            Billing.SUBSCRIPTION,
+        ),
+        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider
+        (_conn(endpoint="https://proxy.example/inference/other"), Billing.UNKNOWN),
+    ],
+)
+def test_connection_billing(conn_value, expected):
+    assert opencode_cli.connection_billing(conn_value) == expected
+
+
+def test_backend_billing_derives_from_the_connection(conn):
+    """`billing()` runs before `create_task`: it resolves the connection itself."""
+    be = OpenCodeCliBackend(endpoint="", model="lan/qwen")
+    assert be.billing() == Billing.UNKNOWN
+    conn["conn"] = _conn(secret="sk-1")
+    assert be.billing() == Billing.API
+    conn["conn"] = _conn(endpoint="https://opencode.ai/inference/go/v1")
+    assert be.billing() == Billing.SUBSCRIPTION
+
+
+def test_backend_billing_unknown_connection(conn, monkeypatch):
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
+    assert OpenCodeCliBackend(endpoint="", model="nope/qwen").billing() == Billing.UNKNOWN
 
 
 def test_config_from_builtin_opencode_connection(conn):

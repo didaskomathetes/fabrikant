@@ -576,6 +576,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_<NAME>_CLI", _L, "Command-line provider instead of a URL"),
     EnvVar("FABRIKANT_LLM_<NAME>_MODEL", _L, "Model of the provider"),
     EnvVar("FABRIKANT_LLM_<NAME>_KEY", _L, "API key of an HTTP provider", secret=True),
+    EnvVar(
+        "FABRIKANT_LLM_<NAME>_COST_JSON",
+        _L,
+        "Per-token list prices (USD) of the provider's model — cost accounting of the sandboxed "
+        'opencode backend (`{"input": …, "output": …}`; `cache_read`/`cache_write` optional)',
+    ),
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),

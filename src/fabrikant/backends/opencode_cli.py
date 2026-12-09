@@ -12,6 +12,12 @@ as `baseURL`, `apiKey` only if the connection has a secret) plus the step's perm
 It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without a value in argv.
 The endpoint host must be on the egress allowlist.
 
+Cost and billing: a custom-configured model has no catalog entry, so opencode cannot price it
+and reports `cost: 0` — `FABRIKANT_LLM_<NAME>_COST_JSON` (per-token list prices,
+:class:`ModelCost`) is carried into the model config so the CLI prices the run. The billing
+kind (:func:`connection_billing`) follows the connection: opencode Go endpoint
+(`/inference/go/`) → `subscription`, a secret → `api`, else `unknown`.
+
 Isolation on top of the sandbox: no project config from the (untrusted) repo, no
 Claude Code import, no model-catalog download, no auto-update, no sharing.
 """
@@ -19,10 +25,13 @@ Claude Code import, no model-catalog download, no auto-update, no sharing.
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .. import connections, egress
+from .. import connections, egress, llm
+from ..billing import Billing
 from ..i18n import t as _t
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
@@ -38,6 +47,12 @@ ISOLATION_ENV = {
 }
 OPENAI_COMPATIBLE_PACKAGE = "@ai-sdk/openai-compatible"
 CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
+# Suffix of the env variable with a connection's per-token list prices:
+# FABRIKANT_LLM_<NAME>_COST_JSON (prefix from `llm.env_prefix`).
+COST_JSON_SUFFIX = "COST_JSON"
+# opencode Go provider endpoint (https://opencode.ai/inference/go/...): the run consumes
+# the Go subscription instead of an API key's pay-as-you-go balance.
+OPENCODE_GO_PATH = "/inference/go/"
 # Without step rules: the container is the boundary — the agent may edit and use the shell.
 DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {"edit": {"*": "allow"}, "bash": {"*": "allow"}}
 # opencode 2.x: the base policy allows EVERYTHING (`*`/`*` allow) and config rules are appended
@@ -104,6 +119,81 @@ def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
 
 
 @dataclass(frozen=True)
+class ModelCost:
+    """Per-token list prices (USD) of a model, so the opencode CLI prices the run.
+
+    A custom-configured model has no catalog entry, so opencode cannot price it and reports
+    ``cost: 0``; the prices come from the connection's ``FABRIKANT_LLM_<NAME>_COST_JSON``
+    (opencode model config ``cost``: ``input``/``output`` required, ``cache_read``/
+    ``cache_write`` optional)."""
+
+    input: float
+    output: float
+    cache_read: float | None = None
+    cache_write: float | None = None
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, object]) -> ModelCost:
+        """Parse a cost object: ``input``/``output`` required, all prices numbers ≥ 0."""
+        values: dict[str, float | None] = {}
+        for key in ("input", "output", "cache_read", "cache_write"):
+            if key not in data:
+                if key in ("input", "output"):
+                    raise ValueError(f"cost needs '{key}': {dict(data)!r}")
+                values[key] = None
+                continue
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"cost '{key}' must be a number >= 0 (is {value!r})")
+            values[key] = float(value)
+        cost_in, cost_out = values["input"], values["output"]
+        assert cost_in is not None and cost_out is not None  # validated above (required keys)
+        return cls(input=cost_in, output=cost_out, cache_read=values["cache_read"], cache_write=values["cache_write"])
+
+    def to_config(self) -> dict[str, float]:
+        """opencode model config ``cost`` (unset cache prices stay out)."""
+        cost: dict[str, float] = {"input": self.input, "output": self.output}
+        if self.cache_read is not None:
+            cost["cache_read"] = self.cache_read
+        if self.cache_write is not None:
+            cost["cache_write"] = self.cache_write
+        return cost
+
+
+def model_cost(connection_name: str) -> ModelCost | None:
+    """`FABRIKANT_LLM_<NAME>_COST_JSON` → per-token list prices for the connection's provider
+    (unset → ``None``: the CLI then reports ``cost: 0`` for the custom model)."""
+    var = llm.env_prefix(connection_name) + COST_JSON_SUFFIX
+    raw = os.environ.get(var, "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("must be a JSON object")
+        return ModelCost.from_mapping(data)
+    except ValueError as e:
+        raise connections.InvalidConnection(
+            f"opencode (sandbox): {var} is invalid ({e}) — expected e.g. "
+            '{"input": 0.15, "output": 0.6, "cache_read": 0.02, "cache_write": 0.0}'
+        ) from None
+
+
+def connection_billing(conn: connections.Connection) -> Billing:
+    """Billing kind of an LLM connection for the opencode sandbox backend.
+
+    opencode Go endpoint (:data:`OPENCODE_GO_PATH`) → ``subscription`` (the run consumes the
+    Go plan); otherwise a connection secret → ``api`` (pay-as-you-go key); else ``unknown``
+    (local model, built-in provider). A Go key on a pay-as-you-go URL is still API billing —
+    the endpoint decides."""
+    if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
+        return Billing.UNKNOWN
+    if OPENCODE_GO_PATH in conn.endpoint:
+        return Billing.SUBSCRIPTION
+    return Billing.API if conn.secret else Billing.UNKNOWN
+
+
+@dataclass(frozen=True)
 class OpenCodeConfig:
     """Minimal opencode config for a run: one provider from an LLM connection + permissions."""
 
@@ -113,6 +203,7 @@ class OpenCodeConfig:
     api_key: str = field(default="", repr=False)
     permissions: dict[str, dict[str, str]] = field(default_factory=dict)
     builtin: bool = False  # opencode's built-in provider (free models): no custom provider block
+    cost: ModelCost | None = None  # per-token list prices (cost accounting for custom models)
 
     @classmethod
     def from_connection(cls, model_ref: str, permissions: list | None = None) -> OpenCodeConfig:
@@ -155,6 +246,7 @@ class OpenCodeConfig:
             base_url=provider_base_url(conn.endpoint),
             api_key=conn.secret,
             permissions=permission_rules(permissions),
+            cost=model_cost(name),
         )
 
     @property
@@ -175,11 +267,16 @@ class OpenCodeConfig:
                 }
             )
         options = {"baseURL": self.base_url} | ({"apiKey": self.api_key} if self.api_key else {})
+        model_config: dict = {"name": self.model, "tool_call": True}
+        if self.cost is not None:
+            # Per-token list prices: without them opencode cannot price the custom model
+            # (no catalog entry) and reports `cost: 0`.
+            model_config["cost"] = self.cost.to_config()
         provider = {
             "npm": OPENAI_COMPATIBLE_PACKAGE,
             "name": self.provider,
             "options": options,
-            "models": {self.model: {"name": self.model, "tool_call": True}},
+            "models": {self.model: model_config},
         }
         return json.dumps(
             {
@@ -271,6 +368,13 @@ class OpenCodeCliBackend(OneShotCliBackend):
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
         return "opencode"
+
+    def billing(self) -> Billing:
+        """Billing kind from the LLM connection (:func:`connection_billing`); a step's
+        ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
+        name = self.model.strip().partition("/")[0]
+        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
+        return connection_billing(conn) if conn is not None else Billing.UNKNOWN
 
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout

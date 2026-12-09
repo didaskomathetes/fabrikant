@@ -74,12 +74,16 @@ def _named_providers() -> list[str]:
     return [n.strip() for n in raw.split(",") if n.strip()]
 
 
-def _provider_cfg(name: str) -> dict | None:
-    """Config of a named provider from FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}.
+def env_prefix(name: str) -> str:
+    """Env variable prefix of a named provider (``llama-cpp`` → ``FABRIKANT_LLM_LLAMA_CPP_``).
 
-    The name is normalized for the env prefix (``llama-cpp`` → ``LLAMA_CPP``),
-    since env variables cannot carry hyphens as shell names."""
-    prefix = "FABRIKANT_LLM_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_"
+    The name is normalized for the prefix, since env variables cannot carry hyphens as shell names."""
+    return "FABRIKANT_LLM_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_"
+
+
+def _provider_cfg(name: str) -> dict | None:
+    """Config of a named provider from FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}."""
+    prefix = env_prefix(name)
     url = _env(prefix + "URL")
     cli = _env(prefix + "CLI")
     model = _env(prefix + "MODEL")

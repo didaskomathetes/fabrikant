@@ -3,10 +3,13 @@
 - ``api``: billed per token (API key) — ``cost_usd`` is real money.
 - ``subscription``: subscription login (Claude/ChatGPT plan, Copilot) — consumes usage limits/credits;
   ``cost_usd`` is only the API list-price equivalent.
-- ``unknown``: not derivable (e.g. opencode: depends on the provider — local, API key or subscription).
+- ``unknown``: not derivable (e.g. opencode serve or ``llm`` steps: depends on the provider —
+  local, API key or subscription).
 
-The backends derive the kind from the auth that fabrikant passes to the CLI. A step can set it with
-``billing:`` in the project spec; for opencode that is the only way.
+The backends derive the kind from the auth that fabrikant passes to the CLI; the sandboxed opencode
+backend derives it from the LLM connection (opencode Go endpoint → ``subscription``, secret →
+``api``). A step can set it with ``billing:`` in the project spec; for ``llm`` steps that is the
+only way.
 """
 
 from __future__ import annotations

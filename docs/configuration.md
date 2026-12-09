@@ -88,6 +88,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
 | `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
 | `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_COST_JSON` | — | Per-token list prices (USD) of the provider's model — cost accounting of the sandboxed opencode backend (`{"input": …, "output": …}`; `cache_read`/`cache_write` optional) |
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
