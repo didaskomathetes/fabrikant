@@ -599,6 +599,7 @@ MESSAGES: dict[str, str] = {
     "specs.must_be_a_path_string": "{v1} must be a path (string) (is {gef!r})",
     "specs.max_parallel_must_be_int": "max_parallel must be int >= 1 (is {mp!r})",
     "specs.sandbox_image_name_not_configured": "sandbox.image '{name}': the deployment does not configure this image name — set {env_var} to its reference",
+    "specs.sandbox_image_name_unconfigured_warning": "sandbox.image '{name}': not configured in this environment ({env_var} is not set) — a spec error once the sandbox is on",
     "specs.loops_at_least_one_loop": "loops: at least one loop required",
     "specs.poll_must_be_a_finite": "{where}: poll must be a finite number >= 0 (seconds) (is {value!r})",
     "specs.must_be_an_integer_1": "{where}: {key} must be an integer >= 1 (is {value!r})",

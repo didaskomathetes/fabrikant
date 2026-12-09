@@ -540,10 +540,26 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
             yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
 
 
+def _unconfigured_sandbox_image(spec: dict) -> str:
+    """The spec's ``sandbox.image`` name when this process's deployment config has no reference for it, else "".
+
+    The answer depends on the environment, not on the spec alone: where the spec is validated without the
+    deployment's ``FABRIKANT_SANDBOX_IMAGE_<NAME>`` (a developer machine, a target repository's CI) or with
+    the sandbox off, the name is unconfigured but harmless; :func:`_validate_spec` makes it an error only
+    when the sandbox is on, :func:`identity_warnings` reports it otherwise. A run still fails closed
+    (:meth:`fabrikant.sandbox.SandboxOverrides.apply`)."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    name = block.get("image") if isinstance(block, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    return "" if sandbox.image_reference_for(name.strip()) else name.strip()
+
+
 def identity_warnings(spec: dict) -> list[str]:
     """Deprecated step-level ``protected`` key (protected branches are a project setting now:
     ``protected_branches``); push branch templates with variables a trigger does not provide
-    (:func:`fabrikant.pushtarget.template_warnings`). Warnings only, never validation errors.
+    (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` name this environment does not
+    configure while the sandbox is off. Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -557,6 +573,10 @@ def identity_warnings(spec: dict) -> list[str]:
                 found.append(
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
                 )
+    if (name := _unconfigured_sandbox_image(spec)) and not sandbox.sandbox_enabled():
+        found.append(
+            _t("specs.sandbox_image_name_unconfigured_warning", name=name, env_var=sandbox.image_name_env_var(name))
+        )
     return found
 
 
@@ -825,20 +845,10 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
-    # `sandbox.image` names an operator-configured image (#163, ADR 0054 amendment): the name must
-    # resolve in the deployment config — an unknown name is a spec error, and nothing from the spec
-    # reaches a runtime unresolved.
-    sb = spec.get(sandbox.SANDBOX_SPEC_KEY)
-    if isinstance(sb, dict):
-        name = sb.get("image")
-        if isinstance(name, str) and name.strip() and not sandbox.image_reference_for(name.strip()):
-            errs.append(
-                _t(
-                    "specs.sandbox_image_name_not_configured",
-                    name=name.strip(),
-                    env_var=sandbox.image_name_env_var(name.strip()),
-                )
-            )
+    # `sandbox.image` names an operator-configured image (#163, ADR 0054 amendment): with the sandbox on, an
+    # unconfigured name is a spec error; with it off the image is never used, so only a warning (identity_warnings).
+    if (name := _unconfigured_sandbox_image(spec)) and sandbox.sandbox_enabled():
+        errs.append(_t("specs.sandbox_image_name_not_configured", name=name, env_var=sandbox.image_name_env_var(name)))
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
     loops = spec.get("loops")

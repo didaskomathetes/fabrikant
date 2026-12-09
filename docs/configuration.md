@@ -112,7 +112,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
-| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for a project spec's `sandbox.image` name (e.g. `FABRIKANT_SANDBOX_IMAGE_GODOT` for `godot`); specs name images, the deployment maps names to references (#163, ideally digest-pinned) |
+| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
 | `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |

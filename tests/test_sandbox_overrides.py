@@ -106,20 +106,40 @@ def _spec_with_sandbox(sandbox_block: dict, tmp_path) -> dict:
     }
 
 
-def test_validate_rejects_an_unknown_image_name(monkeypatch, tmp_path):
+def test_validate_rejects_an_unknown_image_name_with_the_sandbox_on(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
     spec = _spec_with_sandbox({"image": "godot"}, tmp_path)
     with pytest.raises(ValueError) as exc:
         specs._validate_spec(spec)
     assert "godot" in str(exc.value)
     assert "FABRIKANT_SANDBOX_IMAGE_GODOT" in str(exc.value)
+    assert specs.identity_warnings(spec) == []  # an error, not also a warning
 
 
-def test_validate_accepts_a_configured_image_name(monkeypatch, tmp_path):
+def test_unknown_image_name_with_the_sandbox_off_is_only_a_warning(monkeypatch, tmp_path):
+    """Validated without the deployment's env (developer machine, target repo CI) or with the sandbox off,
+    the name is never used: the spec stays valid and the warning names the missing variable."""
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
+    spec = _spec_with_sandbox({"image": "godot"}, tmp_path)
+    specs._validate_spec(spec)
+    (warning,) = specs.identity_warnings(spec)
+    assert "godot" in warning and "FABRIKANT_SANDBOX_IMAGE_GODOT" in warning
+
+
+@pytest.mark.parametrize("sandbox_on", ["1", ""])
+def test_validate_accepts_a_configured_image_name(monkeypatch, tmp_path, sandbox_on):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", sandbox_on)
     monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "registry.local/godot@sha256:abc")
-    specs._validate_spec(_spec_with_sandbox({"image": "godot"}, tmp_path))
+    spec = _spec_with_sandbox({"image": "godot"}, tmp_path)
+    specs._validate_spec(spec)
+    assert specs.identity_warnings(spec) == []
 
 
 def test_validate_ignores_sandbox_without_image(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
-    specs._validate_spec(_spec_with_sandbox({"memory": "8g"}, tmp_path))
+    spec = _spec_with_sandbox({"memory": "8g"}, tmp_path)
+    specs._validate_spec(spec)
+    assert specs.identity_warnings(spec) == []
