@@ -48,6 +48,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/connections` | GET | — | viewer | Named connections without their secrets, plus the selectable drivers (ADR 0052) |
 | `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it |
 | `/api/connections/<name>` | DELETE | — | admin | Delete a connection |
+| `/api/connections/<name>/test` | POST | — | admin | Test a stored connection with one ping (HTTP status, CLI installed or backend health; no model call) → `{ok, detail, elapsed_ms}` |
 | `/api/decision-requests?status=&kind=&project=&run_id=&order=&limit=&cursor=` | GET | — | viewer | Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; `all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` overrides); keyset-paged → `{items, next_cursor}` |
 | `/api/decision-requests` | POST | `{"kind","subject","project"?,"context"?}` | operator | Create a decision request; the kind validates the subject (complete or refused) → `{id, status}` |
 | `/api/decision-requests/<id>` | GET | — | viewer | One request with its rendered review and `stale_reason`; a pending one found stale is stored `stale` (its run ends) |

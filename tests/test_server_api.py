@@ -973,6 +973,24 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 404
 
 
+def test_connection_test_endpoint(fabrikant_url, monkeypatch):
+    from fabrikant import connection_check
+
+    _put_conn(fabrikant_url, "oc", CONN_BODY)
+    seen = []
+    monkeypatch.setattr(
+        connection_check,
+        "create_backend",
+        lambda *a: seen.append(a) or type("B", (), {"health": lambda self: True, "diagnose": lambda self: None})(),
+    )
+    status, body, _ = _req(f"{fabrikant_url}/api/connections/oc/test", "POST")
+    data = json.loads(body)
+    assert status == 200 and data["ok"] is True and isinstance(data["elapsed_ms"], int)
+    assert "pw-secret-123" not in body and seen  # the stored secret reaches the backend, never the answer
+    status, _, _ = _req(f"{fabrikant_url}/api/connections/nope/test", "POST")
+    assert status == 404
+
+
 def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
     """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
     (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""

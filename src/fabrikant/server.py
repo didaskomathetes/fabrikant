@@ -58,6 +58,7 @@ from .chat import (
     wake_decided_runs,
     wake_waiting_run,
 )
+from .connection_check import check_connection
 from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
@@ -1054,6 +1055,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": t("api.unknown_connection")}, 404)
 
+    def _post_connection_test(self, name: str) -> None:
+        """POST /api/connections/<name>/test: try the stored connection; the outcome (`ok`, `detail`,
+        `elapsed_ms`) is the answer, a failing connection is not an HTTP error."""
+        conn = next((c for c in connections.list_connections() if c.name == name), None)
+        if conn is None:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        self._json(check_connection(conn).as_dict())
+
     def _connection_put(self, name: str) -> None:
         """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
         ``clear_secret: true`` deletes it."""
@@ -1690,6 +1700,12 @@ ROUTES: tuple[Route, ...] = (
         body='{"kind","secret"?,"clear_secret"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    Route(
+        "POST",
+        _CONNECTION + "/test",
+        _H._post_connection_test,
+        "Test a stored connection with one ping (HTTP status, CLI installed or backend health; no model call) → `{ok, detail, elapsed_ms}`",
+    ),
     # Decision requests (ADR proposal 0078)
     Route(
         "GET",
