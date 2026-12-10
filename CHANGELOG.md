@@ -8,6 +8,30 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
+  execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
+  payload, the container-side clone, (with `--docker IMAGE`) the whole `docker run`, and (with `--k8s` and a
+  reachable cluster) the Kubernetes pod phases — pod create, pod start and the transfer upload — on a built or an
+  existing repository, so the cost of an execution can be attributed (bundle, transfer, pod start, clone) instead
+  of guessed.
+
+- `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
+  the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read, which must be the
+  trigger's `pr_head_sha` when the step merges the trigger's PR, or a head the run pushed and checked itself: an
+  approved `pr_review` fix round, the step's own update-branch) instead of merging, and
+  passes with the verdict `queued`; GitHub creates the signed merge after the queue's checks. A later run on the PR
+  reports `merged`, leaves a queued PR alone, or fails (`outcome`, verdict `removed`) with GitHub's reason when the
+  queue removed the PR; the same head is not queued again. Nothing reports a removal without such a run yet (the
+  issue-triggered templates never run again on their PR); a `dequeued` watcher is planned (#417). The queue is
+  detected with GraphQL `Repository.mergeQueue`, so a queue required by classic branch protection counts too. New step option `queue: auto | always | never` (default
+  `auto`: read the PR once — an already merged PR is confirmed as `merged` — then merge directly as before, enqueue
+  after GitHub's merge-queue refusal and remember the queue per repo and
+  branch for 10 minutes; `always`: detect first, fail without a queue; `never`: a clear error instead of HTTP 405).
+  With a queue a different `method` is a warning and `update_branch` is skipped. The hosting port gains
+  `merge_queue`, `merge_queue_status` and `enqueue_pr` (GitLab: not supported, merge trains are a documented gap).
+  `pr-status.py sync-base --merge-queue keep|skip` stops update-branch loops from pushing queued PRs out of the queue
+  (`keep`) or from updating behind PRs the queue tests anyway (`skip`). Without a queue nothing changes.
+
 - Per-project sandbox overrides: an optional top-level `sandbox:` block (`image`, `memory`, `cpus`) in a project spec
   overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
   operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
@@ -265,6 +289,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
+  full repository history. A step without a diff base gets the state as one parentless commit; a step whose
+  scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
+  rebuilt (tree, message, author kept) above one parentless boundary commit carrying the merge-base tree, so
+  `git merge-base` and three-dot diffs keep working in the container while the history below the boundary
+  stays on the host. Large repositories transfer their current state instead of their whole history (the
+  ~134 MB full-history bundle of a deep repository shrinks to the size of its state), deleted files and old
+  secrets stay on the host (ADR 0054 residual risk), and the transfer no longer blocks cancel and timeouts.
+  The exchange checks are unchanged: fsck'd fetch, descent from the base commit, path/mode rules, size caps.
 - **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
   commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
   GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
@@ -299,6 +332,19 @@ All notable changes to fabrikant are documented here. The format follows
   bundled templates are unaffected (they do not use `github_identity`).
 
 ### Fixed
+
+- `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
+  common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
+  from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —
+  `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails the step.
+  The posted review, the run record and the fix prompt never carry an empty `- [severity]` line again.
+- Settings → connections no longer blows up the layout when a test result is long: the result text
+  wraps on its own line under the buttons (the action cell no longer stretches the table out of the
+  panel). The connection form also stops showing two conflicting free-text fields for LLM
+  connections: the model list is edited as rows (`+`/`−`, one id per row) and a row's radio picks
+  the default model, which is what the server stores as `model` (the wire field stays `model` — a
+  rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
+  saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper

@@ -323,7 +323,7 @@ function kindBadge(rec, failedStatuses = FAILED_RUN_STATUSES) {
 // Verdict badge (business outcome, e.g. relay-audit `fail`) — independent of run status: a
 // green run may have published a negative verdict. Run: verdict of the last step that
 // reported one (mirror of runmodel.Run.verdict); step: its own.
-const VERDICT_TONES = { pass: "good", done: "good", fail: "bad", blocked: "bad" };
+const VERDICT_TONES = { pass: "good", done: "good", merged: "good", fail: "bad", blocked: "bad", removed: "bad" };
 function runVerdict(rec) {
   if (!rec) return "";
   if (rec.verdict) return rec.verdict;
@@ -3836,12 +3836,19 @@ function connForm(c) {
     `<label for="cf-driver">${esc(t("settings.driver"))}</label><select id="cf-driver"></select>` +
     field("endpoint", t("settings.endpoint"), cur.endpoint, 'aria-describedby="cf-endpoint-hint"') +
     connNote("cf-endpoint-hint", "settings.endpointHint", t("settings.endpointHint")) +
+    // Agent connections keep the free-text model field; LLM connections edit the model list below
+    // instead (the checked row is the default model — no second free-text field, ADR 0052 amendment).
+    `<span id="cf-model-row" style="display:contents">` +
     field("model", t("settings.model"), cur.model) +
-    // Model list (ADR 0052 amendment): one model id per line, LLM connections only.
+    `</span>` +
     `<span id="cf-models-row" style="display:contents">` +
-    `<label for="cf-models">${esc(t("settings.models"))}</label>` +
-    `<textarea id="cf-models" rows="3" aria-describedby="cf-models-hint">${esc(connModelsText(connFormBase))}</textarea>` +
+    `<label id="cf-models-label">${esc(t("settings.models"))}</label>` +
+    `<span class="connmodels-cell">` +
+    `<span id="cf-modelslist" role="group" aria-labelledby="cf-models-label" aria-describedby="cf-models-hint"></span>` +
+    `<button type="button" class="ghost" id="cf-modeladd" data-i18n-title="settings.addModel" ` +
+    `aria-label="${esc(t("settings.addModel"))}" title="${esc(t("settings.addModel"))}">+</button>` +
     connNote("cf-models-hint", "settings.modelsHint", t("settings.modelsHint")) +
+    `</span>` +
     `</span>` +
     `<span id="cf-username-row" style="display:contents">${field("username", t("settings.username"), cur.username)}</span>` +
     `<label for="cf-secret">${esc(t("settings.secret"))}</label><input id="cf-secret" type="password" autocomplete="new-password" ` +
@@ -3852,6 +3859,7 @@ function connForm(c) {
     `<div class="connbuttons"><button class="run" type="submit">${esc(t("settings.save"))}</button>` +
     `<button class="ghost" type="button" id="cf-cancel">${esc(t("settings.cancel"))}</button><span class="connerror" id="cf-error"></span></div></form>`;
   syncConnDriver(cur.driver);
+  connInitModelRows(cur);
   $("#cf-secret").addEventListener("input", syncSecretHint);
   $("#cf-driver").addEventListener("change", syncEndpointHint);
 }
@@ -3870,16 +3878,73 @@ const isNewOverride = (c) => !!c && c.source === "env";
 // unchanged on save keeps its stored entry (pricing fields and all); a new id becomes {"id": …}.
 let connFormBase = [];
 
-// Model entries → the textarea content (one id per line).
-const connModelsText = (models) =>
-  (models || []).map((m) => (typeof m === "string" ? m : m.id)).filter(Boolean).join("\n");
+// Id of a stored model entry (older payloads carry plain strings).
+const connModelId = (m) => (typeof m === "string" ? m : m.id);
 
-// Driver selection, username and model-list fields depend on the kind (agent/llm).
+// Unique per row: the radio and the remove button are named after their row's id field
+// (aria-labelledby reads the field's current value: "default small", "Remove model small").
+let connModelRowSeq = 0;
+
+// One row of the LLM model-list editor: id field, default radio, remove button. A row added while
+// no row is the default becomes the default, so the radio always shows what saving will store.
+function connAddModelRow(id, checked) {
+  const n = ++connModelRowSeq;
+  const row = document.createElement("div");
+  row.className = "connmodelrow";
+  row.innerHTML =
+    `<input type="text" class="cm-id" id="cm-id-${n}" value="${esc(id)}" autocomplete="off" aria-label="${esc(t("settings.model"))}">` +
+    `<label class="inline cm-default"><input type="radio" name="cf-modeldefault" aria-labelledby="cm-def-${n} cm-id-${n}"> ` +
+    `<span id="cm-def-${n}" data-i18n="settings.default">${esc(t("settings.default"))}</span></label>` +
+    `<button type="button" class="ghost cm-del" id="cm-del-${n}" data-i18n-title="settings.removeModel" ` +
+    `aria-label="${esc(t("settings.removeModel"))}" aria-labelledby="cm-del-${n} cm-id-${n}" ` +
+    `title="${esc(t("settings.removeModel"))}">−</button>`;
+  const list = $("#cf-modelslist");
+  const hasDefault = !!list.querySelector("input[type=radio]:checked");
+  list.appendChild(row);
+  if (checked || !hasDefault) row.querySelector("input[type=radio]").checked = true;
+  return row;
+}
+
+// Seed the editor from the stored list; a current default model that is not listed yet is added
+// first so saving keeps it. The radio starts on the stored default, else on the first row.
+function connInitModelRows(cur) {
+  const ids = (cur.models || []).map(connModelId).filter(Boolean);
+  if (cur.model && !ids.includes(cur.model)) ids.unshift(cur.model);
+  for (const id of ids) connAddModelRow(id, id === cur.model);
+}
+
+// The editor rows → the `models` payload and the default `model`. Ids are trimmed and
+// de-duplicated (first row wins); an id kept from the stored list keeps its entry (pricing
+// fields and all), a new id becomes {"id": …}. The default is the checked row, else the first.
+// A single-model connection (empty stored list) whose editor holds only its default model stays
+// a single-model connection: the list goes back as empty (ADR 0052 amendment: existing
+// connections behave as before — no one-entry model picker appears just because the form was saved).
+function connModelsPayload() {
+  const seen = new Set();
+  const rows = [];
+  for (const r of document.querySelectorAll("#cf-modelslist .connmodelrow")) {
+    const id = r.querySelector(".cm-id").value.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, def: r.querySelector("input[type=radio]").checked });
+  }
+  const models = rows.map(({ id }) => {
+    const prev = connFormBase.find((m) => connModelId(m) === id);
+    return prev && typeof prev === "object" ? prev : { id };
+  });
+  const model = (rows.find((r) => r.def) || rows[0])?.id || "";
+  const stillSingle = !connFormBase.length && models.length === 1 && models[0].id === model
+    && Object.keys(models[0]).length === 1;
+  return { model, models: stillSingle ? [] : models };
+}
+
+// Driver selection, username, model field and model-list editor depend on the kind (agent/llm).
 function syncConnDriver(selected) {
   const kind = $("#cf-kind").value;
   $("#cf-driver").innerHTML = (connData.drivers[kind] || []).map((d) =>
     `<option value="${esc(d)}"${d === selected ? " selected" : ""}>${esc(d)}</option>`).join("");
   $("#cf-username-row").style.display = kind === "agent" ? "contents" : "none";
+  $("#cf-model-row").style.display = kind === "agent" ? "contents" : "none";
   $("#cf-models-row").style.display = kind === "llm" ? "contents" : "none";
   syncEndpointHint();
 }
@@ -3897,18 +3962,18 @@ async function saveConnection(e) {
   e.preventDefault();
   const val = (id) => $(`#cf-${id}`).value.trim();
   const body = {
-    kind: val("kind"), driver: val("driver"), endpoint: val("endpoint"), model: val("model"),
+    kind: val("kind"), driver: val("driver"), endpoint: val("endpoint"),
     username: val("username"), is_default: $("#cf-default").checked,
   };
   if (val("secret")) body.secret = $("#cf-secret").value;
   if ($("#cf-clear")?.checked) body.clear_secret = true;
-  // LLM connections carry the model list (one id per line); agent connections omit it, so a
-  // stored list survives (the server keeps it when the payload has no `models`).
   if (body.kind === "llm") {
-    body.models = $("#cf-models").value.split("\n").map((s) => s.trim()).filter(Boolean).map((id) => {
-      const prev = connFormBase.find((m) => (typeof m === "string" ? m : m.id) === id);
-      return prev && typeof prev === "object" ? prev : { id };
-    });
+    // LLM connections always send the full edited list (the form has no free-text model field
+    // for them). Agent connections omit `models`, so a stored list survives (the server keeps it
+    // when the payload has no `models`).
+    Object.assign(body, connModelsPayload());
+  } else {
+    body.model = val("model");
   }
   try {
     await api(`/api/connections/${encodeURIComponent(val("name"))}`, {
@@ -3964,11 +4029,22 @@ $("#settingsbody").addEventListener("click", (e) => {
   const edit = e.target.closest("[data-conn-edit]");
   const del = e.target.closest("[data-conn-del]");
   const test = e.target.closest("[data-conn-test]");
+  const addModel = e.target.closest("#cf-modeladd");
+  const delModel = e.target.closest(".cm-del");
   if (test) testConnection(test);
   else if (edit) connForm(connData.connections.find((c) => c.name === edit.dataset.connEdit));
   else if (del) deleteConnection(del.dataset.connDel);
   else if (e.target.id === "connadd") connForm(null);
   else if (e.target.id === "cf-cancel") $("#connformbox").innerHTML = "";
+  else if (addModel) connAddModelRow("", false).querySelector(".cm-id").focus();
+  else if (delModel) {
+    const row = delModel.closest(".connmodelrow");
+    const wasDefault = row.querySelector("input[type=radio]").checked;
+    row.remove();
+    // A removed default hands the radio to the first remaining row, so the default stays set.
+    const rest = [...document.querySelectorAll("#cf-modelslist input[type=radio]")];
+    if (wasDefault && rest.length && !rest.some((r) => r.checked)) rest[0].checked = true;
+  }
 });
 $("#settingsbody").addEventListener("submit", saveConnection);
 $("#settingsbody").addEventListener("change", (e) => { if (e.target.id === "cf-kind") syncConnDriver(""); });
@@ -4086,7 +4162,7 @@ function renderModelPicker(providers, data) {
     sel.classList.add("hidden");
     return;
   }
-  const ids = models.map((m) => (typeof m === "string" ? m : m.id)).filter(Boolean);
+  const ids = models.map(connModelId).filter(Boolean);
   const active = data.active === name ? data.active_model || (prov && prov.model) || "" : "";
   if (active && !ids.includes(active)) ids.unshift(active); // an active model outside the list still shows
   sel.innerHTML = ids.map((id) => `<option value="${esc(id)}"${id === active ? " selected" : ""}>${esc(id)}</option>`).join("");

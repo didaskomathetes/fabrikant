@@ -225,7 +225,10 @@ Can be enabled individually; see the ADRs.
   proxy (only agents in `fabrikant-sandbox`).
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
-  egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
+  egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
+  shallow (#148): the worktree state instead of the repository history; a step that diffs against a ref gets
+  a grafted history above one parentless boundary commit (the merge-base tree), so merge-base and three-dot
+  diffs keep working in the container — deleted files and old secrets stay on the host — the result
   comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
   through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
   another repository. The other host content is
@@ -236,7 +239,10 @@ Can be enabled individually; see the ADRs.
   and git; template with claude-code, codex, copilot, opencode, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
-  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
+  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). Where the
+  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times every phase (bundle, transfer
+  payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a built or an existing
+  repository (#148).
 - **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
   sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
   (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
