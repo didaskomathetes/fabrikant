@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
-
 from fabrikant import engine
 
 
-@pytest.mark.run_stores
 def test_agent_step_records_builder_model_and_backend(runs_dir, projects_dir, tmp_path, monkeypatch):
     root = tmp_path / "root"
     root.mkdir()
@@ -31,7 +28,6 @@ def test_agent_step_records_builder_model_and_backend(runs_dir, projects_dir, tm
     assert seen["last_agent_variant"] == "medium"
 
 
-@pytest.mark.run_stores
 def test_default_repo_reaches_dispatched_step_and_verify_checks(runs_dir, projects_dir, tmp_path, monkeypatch):
     root = tmp_path / "root"
     root.mkdir()
@@ -53,7 +49,6 @@ def test_default_repo_reaches_dispatched_step_and_verify_checks(runs_dir, projec
     assert "repo" not in seen["verify"]["checks"][1]
 
 
-@pytest.mark.run_stores
 def test_default_repo_reaches_nested_check_through_real_dispatcher(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Real dispatcher + verify handler: a pr_merge check nested in verify gets the project's github:."""
     from fabrikant.steps import pr_merge

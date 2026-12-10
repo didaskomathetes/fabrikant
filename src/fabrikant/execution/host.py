@@ -51,3 +51,7 @@ class HostRuntime:
     def has_program(self, program: str) -> bool:
         """The command runs here: the server's own ``PATH`` decides."""
         return shutil.which(program) is not None
+
+    def egress_allowlist_env(self) -> None:
+        """No proxy of its own; the server's env is the allowlist (as for Docker)."""
+        return None

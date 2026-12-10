@@ -170,8 +170,6 @@ def _migrate_one(path: Path, proposal: SpecProposal) -> Migrated:
             server_context={MIGRATED_FROM: proposal.id},
         )
     except DecisionError as e:
-        if e.status == 501:  # the JSON run store holds no requests: leave the proposal for a later start
-            raise
         proposal.status, proposal.decided_by, proposal.decided, proposal.reason = (
             ProposalStatus.REJECTED,
             MIGRATION_ACTOR,

@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-13); references fixed 2026-12-02
+**Status:** Accepted (2026-11-13); references fixed 2026-12-02; amended 2026-12-10: SQL-only run store (#420)
 **Affects:** ADR 0034 (SQLite/Postgres storage), follow-up issues (Postgres registry/queue; cloud profile, epic #114)
 
 ## Context
@@ -21,7 +21,7 @@ feature flag in the business logic.
    `profiles.compose`); the business logic receives ready-made adapters and does not know the profile name.
 3. **Extensible.** New ports (secrets, queue, worker) and adapters are registered, the
    selection logic stays unchanged. For now only the port `storage`: `homelab` = local store
-   (run JSONs + SQLite session log), `cloud` = placeholder (`NotImplementedError`, follow-up issues).
+   (the SQL run store, ADR 0034), `cloud` = placeholder (`NotImplementedError`, follow-up issues).
 4. **Safeguard:** `tests/test_profiles.py` fails if a profile name or `Profile` shows up in the code
    outside `profiles.py` and `cli.py` (composition root).
 

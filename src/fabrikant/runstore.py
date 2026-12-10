@@ -1,20 +1,20 @@
-"""Run store (ADR 0034): operations with precondition, JSON backend and active backend (``STORE``).
+"""Run store (ADR 0034): operations with precondition, record parsing and the shared ``STORE``.
 
-:class:`BaseRunStore` defines the operations backend-neutrally; :class:`RunStore` is the
-JSON backend (`runs/<project>/<id>.json`), :class:`fabrikant.runstore_sql.SqlRunStore` the relational one
-(step 3). ``STORE`` delegates at call time to the backend chosen via ``FABRIKANT_RUN_STORE``.
+:class:`BaseRunStore` defines the operations backend-neutrally; the only backend is
+:class:`fabrikant.runstore_sql.SqlRunStore` (the JSON backend was removed in 0.3.0, #62; JSON
+history migrates via ``fabrikant migrate-runs``). ``STORE`` resolves the SQL store at call time.
 
 Step 1 (read access): loading is tolerant of legacy data but never silent: a
 record that cannot be mapped into the model is reported with a reason (:class:`LoadReport`).
 
 Step 2 (write access): all run-record write operations run as a transaction with
-precondition via the store (ADR 0034 no. 2): project lock → read on-disk state → check
-precondition (allowed status transition per ``RUN_TRANSITIONS``, optionally expected on-disk status
-``expect`` as compare-and-set) → write redacted atomically (temp file + `Path.replace`).
+precondition via the store (ADR 0034 no. 2): read stored state → check
+precondition (allowed status transition per ``RUN_TRANSITIONS``, optionally expected stored status
+``expect`` as compare-and-set) → write redacted.
 The same status is an allowed "transition" only for non-terminal statuses (checkpoints,
 approve updates); a terminal record is not overwritten again. An illegal or stale transition raises
 :class:`PreconditionError` and leaves the record unchanged. Outside the store no
-run JSON is written directly any more.
+run record is written directly any more.
 
 Defaults for missing or wrongly typed fields:
 
@@ -43,19 +43,15 @@ Defaults for missing or wrongly typed fields:
 
 from __future__ import annotations
 
-import contextlib
-import json
-import threading
-import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar
 
-from . import config, filelock
+from . import config
 from .failures import Failure, parse_kind
 from .i18n import t
 from .runmodel import (
@@ -79,13 +75,9 @@ from .runmodel import (
     Usage,
     VerifyCheck,
 )
-from .runquery import RunQuery, sort_key
-from .secrets import _redact_record
+from .runquery import RunQuery
 
 _E = TypeVar("_E", bound=Enum)
-
-# Lock file per project directory (``<name>.lock``, no ``*.json`` → never loaded as a record).
-_PROJECT_LOCK = ".runs"
 
 
 class RecordError(ValueError):
@@ -93,16 +85,16 @@ class RecordError(ValueError):
 
 
 class RunStoreError(Exception):
-    """Error writing a run record (broken on-disk state, I/O)."""
+    """Error writing a run record (invalid record, store or I/O failure)."""
 
 
 class PreconditionError(RunStoreError):
-    """Precondition of a write operation violated: the run's on-disk status (or state)
+    """Precondition of a write operation violated: the run's stored status (or state)
     does not allow the transition. The record stays unchanged (ADR 0034 no. 2)."""
 
 
 def _require_status(raw: dict, run_id: str, status: RunStatus) -> None:
-    """On-disk status must be ``status`` (otherwise :class:`PreconditionError`)."""
+    """Stored status must be ``status`` (otherwise :class:`PreconditionError`)."""
     actual = raw.get("status")
     if actual != status.value:
         raise PreconditionError(
@@ -111,12 +103,12 @@ def _require_status(raw: dict, run_id: str, status: RunStatus) -> None:
 
 
 def valid_run_id(run_id: str) -> bool:
-    """Run ids land directly in the file path (`runs/<project>/<id>.json|log`) → reject path traversal."""
+    """Run ids reach paths and the log file name (`runs/<project>/<id>.log`, archive paths) → reject path traversal."""
     return bool(run_id) and "/" not in run_id and "\\" not in run_id and ".." not in run_id
 
 
 def valid_project(project: str) -> bool:
-    """Project names end up as a path component under RUNS_DIR → allow only a single segment."""
+    """Project names end up as a path component (run logs, archive) → allow only a single segment."""
     return bool(project) and project not in (".", "..") and "/" not in project and "\\" not in project
 
 
@@ -383,7 +375,7 @@ Mutation = Callable[[dict | None], dict]
 
 
 class BaseRunStore(ABC):
-    """Backend-neutral run-store operations (ADR 0034 no. 3).
+    """The run-store contract (ADR 0034 no. 3), implemented by the SQL store.
 
     Every write operation is a :data:`Mutation` that the backend executes atomically in :meth:`_modify`:
     read stored state exclusively → check precondition → write redacted. An
@@ -391,7 +383,7 @@ class BaseRunStore(ABC):
     unchanged. Read operations return raw records (``dict``, for engine/API) or the
     typed model (:class:`~fabrikant.runmodel.Run`)."""
 
-    # ------------------------------------------------------------ Backend-Primitive
+    # ------------------------------------------------------------ Backend primitives
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
@@ -411,7 +403,7 @@ class BaseRunStore(ABC):
     def load_report(self, project: str | None = None) -> tuple[list[Run], LoadReport]:
         """Load all runs typed; those that cannot be mapped land in the report with reason."""
 
-    # ------------------------------------------------------------ Lesen
+    # ------------------------------------------------------------ Reading
     def load_all(self, project: str | None = None) -> list[Run]:
         """All loadable runs (unsorted); unloadable records are skipped (see :meth:`load_report`)."""
         return self.load_report(project)[0]
@@ -424,22 +416,18 @@ class BaseRunStore(ABC):
         except (RecordError, RunStoreError):
             return None
 
+    @abstractmethod
     def loop_triggers(self, project: str, loop: str, statuses: tuple[str, ...] | None = None) -> set[str]:
         """Trigger strings of all runs of ``project``/``loop`` (optionally only with one of the ``statuses``)."""
-        return {
-            str(r.get("trigger", ""))
-            for r in self.load_records(project)
-            if r.get("loop") == loop and (statuses is None or r.get("status") in statuses)
-        }
 
+    @abstractmethod
     def search(self, query: RunQuery) -> list[Run]:
-        """Hits of ``query``, newest first (:func:`~fabrikant.runquery.sort_key`), at most
-        ``query.limit + 1`` (the surplus one indicates a next page).
+        """Hits of ``query`` (same semantics as :meth:`RunQuery.matches`), newest first
+        (:func:`~fabrikant.runquery.sort_key`), at most ``query.limit + 1`` (the surplus one indicates a
+        next page).
 
         Records with an unknown status cannot be represented in the model and are therefore not
         in the hits (visible only via :meth:`load_report`, ADR 0034)."""
-        hits = sorted(filter(query.matches, self.load_all(query.project)), key=sort_key, reverse=True)
-        return hits[: query.limit + 1]
 
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
@@ -616,200 +604,21 @@ def _check_ids(project: str, run_id: str) -> None:
         raise RunStoreError(t("runstore.invalid_run_id", run_id=run_id))
 
 
-# File identity for the parse cache: (mtime_ns, size, inode).
-FileStamp = tuple[int, int, int]
+class _LazySqlStore:
+    """Resolves the SQL store lazily on every attribute access.
 
-
-class RunStore(BaseRunStore):
-    """JSON backend: run records under ``runs_dir`` (default ``config.RUNS_DIR``, at call time).
-
-    Writes run under a project lock (lock file + thread lock) and write atomically
-    (temp file + `Path.replace`).
-
-    Reading caches parsed runs per file, valid as long as ``(mtime_ns, size, inode)`` stays the same:
-    search/lists would otherwise rescan all records on every request (JSON + ``parse_run`` ≈ O(n)).
-    Atomic writes create a new inode, so external changes are noticed too."""
-
-    def __init__(self, runs_dir: Path | None = None):
-        self._runs_dir = runs_dir
-        self._parsed: dict[Path, tuple[FileStamp, Run]] = {}
-        self._parsed_lock = threading.Lock()
-
-    @property
-    def root(self) -> Path:
-        """Root directory of the records."""
-        return self._runs_dir or config.RUNS_DIR
-
-    def _dirs(self, project: str | None) -> list[Path]:
-        if project:
-            return [self.root / project] if valid_project(project) else []
-        return sorted(self.root.iterdir()) if self.root.is_dir() else []
-
-    def _files(self, project: str | None) -> Iterator[Path]:
-        for d in self._dirs(project):
-            if d.is_dir():
-                # sorted: the scan order must not depend on the filesystem (glob order differs
-                # between machines/filesystems; consumers may rely on a stable order).
-                yield from sorted(d.glob("*.json"))
-
-    def _read(self, f: Path) -> Run:
-        """File → run (cached, see class); :class:`RecordError` on broken JSON/structure.
-        Other I/O errors propagate."""
-        try:
-            st = f.stat()
-        except FileNotFoundError:
-            raise RecordError("file vanished") from None
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-        cached = self._parsed.get(f)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
-        run = self._parse_file(f)
-        with self._parsed_lock:
-            self._parsed[f] = (stamp, run)
-        return run
-
-    @staticmethod
-    def _parse_file(f: Path) -> Run:
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise RecordError("file vanished") from None
-        except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
-            raise RecordError(t("runstore.not_valid_json", e=e)) from e
-        if not isinstance(data, dict):
-            raise RecordError(t("runstore.expected_object_is", v1=type(data).__name__))
-        return parse_run(data, f.parent.name)
-
-    def load_report(self, project: str | None = None) -> tuple[list[Run], LoadReport]:
-        """Load all records; unloadable ones land in the report with reason instead of being silently lost."""
-        runs: list[Run] = []
-        report = LoadReport()
-        seen: set[Path] = set()
-        for f in self._files(project):
-            seen.add(f)
-            try:
-                runs.append(self._read(f))
-            except RecordError as e:
-                report.failures.append(LoadFailure(f, str(e)))
-        self._forget_unseen(set(self._dirs(project)), seen)
-        report.loaded = len(runs)
-        return runs, report
-
-    def _forget_unseen(self, scanned: set[Path], seen: set[Path]) -> None:
-        """Remove cache entries of deleted records (file in a scanned directory but no longer there)."""
-        with self._parsed_lock:
-            for f in [f for f in self._parsed if f.parent in scanned and f not in seen]:
-                del self._parsed[f]
-
-    def get_record(self, run_id: str, project: str | None = None) -> dict | None:
-        """Raw record by id (``project`` = storage location); corrupt record → :class:`RunStoreError`."""
-        if not valid_run_id(run_id):
-            return None
-        for d in self._dirs(project):
-            raw = self._read_raw(d / f"{run_id}.json") if d.is_dir() else None
-            if raw is not None:
-                raw["project"] = d.name
-                return raw
-        return None
-
-    def load_records(self, project: str | None = None, status: RunStatus | None = None) -> list[dict]:
-        out = []
-        for f in self._files(project):
-            try:
-                r = json.loads(f.read_text(encoding="utf-8"))
-            except (
-                ValueError,
-                FileNotFoundError,
-            ) as e:  # broken JSON / race with deletion; other I/O errors propagate
-                print(t("runstore.fabrikant_run_record_skipped", v1=f.name, e=e))
-                continue
-            if not isinstance(r, dict):
-                print(t("runstore.fabrikant_run_record_skipped_expected", v1=f.name, v2=type(r).__name__))
-                continue
-            if status is not None and r.get("status") != status.value:
-                continue
-            r.pop("steps_output", None)
-            r["project"] = f.parent.name  # Storage location takes precedence (like parse_run)
-            out.append(r)
-        return out
-
-    def raw_records(self) -> Iterator[tuple[Path, dict | RunStoreError]]:
-        """Every record file raw, sorted (migration source, #278): (path, record) or
-        (path, error with reason) for broken files; ones deleted meanwhile drop out."""
-        for f in sorted(self._files(None)):
-            try:
-                raw = self._read_raw(f)
-            except RunStoreError as e:
-                yield f, e
-                continue
-            if raw is not None:
-                yield f, raw
-
-    # ------------------------------------------------------------ Write access
-    def _path(self, project: str, run_id: str) -> Path:
-        """Path of the run record; invalid project/run ids raise :class:`RunStoreError`."""
-        _check_ids(project, run_id)
-        return self.root / project / f"{run_id}.json"
-
-    def _read_raw(self, path: Path) -> dict | None:
-        """Raw on-disk record (dict) or None if the file is missing. Broken JSON → :class:`RunStoreError`."""
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
-            raise RunStoreError(f"corrupt run record {path.name}: {e}") from e
-        if not isinstance(data, dict):
-            raise RunStoreError(t("runstore.broken_run_record_expected_object", v1=path.name, v2=type(data).__name__))
-        return data
-
-    def _atomic_write(self, path: Path, record: dict) -> None:
-        """Write a record atomically (temp file + `Path.replace`); `OSError` propagates.
-
-        Redaction happens **in place**: the passed record loses its secrets, so that
-        no in-memory state (e.g. the engine's `rn.record`) carries tokens that only the on-disk copy
-        would have masked."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _redact_record(record)
-        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
-
-    def _lock(self, project: str) -> contextlib.AbstractContextManager[None]:
-        """Exclusive lock for all records of a project (``runs/<project>/.runs.lock``).
-
-        One lock per project instead of per run: the lock file and the thread lock in
-        :mod:`fabrikant.filelock` exist only once per project (not per run id, which would never
-        be cleaned up). The protected sections are short (read + atomic write)."""
-        return filelock.locked(self.root / project / _PROJECT_LOCK)
-
-    def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
-        path = self._path(project, run_id)
-        with self._lock(project):
-            record = mutate(self._read_raw(path))
-            self._atomic_write(path, record)
-        return record
-
-
-class ActiveRunStore:
-    """Delegates every access to the configured backend (``FABRIKANT_RUN_STORE``, at call time).
-
-    Modules bind ``STORE`` at import; the backend (JSON or SQL, :func:`fabrikant.config.run_store_backend`)
-    is only resolved on attribute access — tests and switching (#278) need no re-import."""
+    ``config.db_url()`` is read at call time (tests swap the URL per test), and the SQL store is
+    created — and migrated — once per DB URL (:func:`fabrikant.runstore_sql.store_for_url`), so
+    modules can bind :data:`STORE` at import without importing SQLAlchemy eagerly."""
 
     def backend(self) -> BaseRunStore:
-        """Active backend; the SQL store is created (and migrated) once per DB URL."""
-        if config.run_store_backend() == config.RUN_STORE_SQL:
-            from .runstore_sql import store_for_url  # local: load SQLAlchemy only when used
+        from .runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 
-            return store_for_url(config.db_url())
-        return _JSON_STORE
+        return store_for_url(config.db_url())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.backend(), name)
 
 
-_JSON_STORE = RunStore()
-
 # Shared store instance: runs are only read and written via the store (ADR 0034).
-STORE: Any = ActiveRunStore()
+STORE: Any = _LazySqlStore()

@@ -32,7 +32,11 @@ JSON verdict contract (safeguard for local models, cf. #80): local
 reviewer models (e.g. Qwen via opencode/llama.cpp) occasionally deliver no
 valid JSON verdict (unescaped characters in the JSON). `_parse_verdict` is tolerant
 (first `{` to last `}`); additionally an unparseable verdict is retried a bounded
-number of times (`VERDICT_RETRIES`) before the round counts as failed. The same
+number of times (`VERDICT_RETRIES`) before the round counts as failed. A finding
+without usable text — no `text` under any of the common keys (`description`,
+`title`, …) or an empty prose entry — invalidates the verdict the same way: it is
+retried, so the posted review and the fix round never carry an empty `- [severity]`
+line. The same
 applies to a session that exited non-zero but delivered prose without an error event
 (`prose_failure` — a local model that ends with review text); its failure class is
 `outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
@@ -108,6 +112,7 @@ from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
+from .pr_merge import VERIFIED_HEAD_CTX
 from .review import (
     _REVIEW_TEMPLATE,
     DEFAULT_REVIEW_BACKEND,
@@ -759,6 +764,14 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
 
 
+def _record_own_head(ctx: dict, pr_number: int, head_sha: str, pushed_sha: str) -> None:
+    """After an approval: if the approved head is this run's own fix push on the trigger's PR, record it as checked
+    (:data:`~fabrikant.steps.pr_merge.VERIFIED_HEAD_CTX`), so a later ``pr_merge`` may queue it instead of failing
+    with "head moved". A head someone else pushed is never recorded."""
+    if pushed_sha and head_sha == pushed_sha and str(ctx.get("pr_number") or "").strip() == str(pr_number):
+        ctx[VERIFIED_HEAD_CTX] = head_sha
+
+
 def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     repo = str(step.get("repo") or "").strip()
     if not repo:
@@ -850,6 +863,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
             review_field["findings"] = []
             review_field["summary"] = ""
         if effective_verdict == "approved":
+            _record_own_head(ctx, pr_number, head_sha, pushed_sha)
             return {
                 "ok": True,
                 "summary": f"approved (round {round_i + 1}) · {review_field['summary']}".strip(" ·"),

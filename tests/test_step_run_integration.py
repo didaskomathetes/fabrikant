@@ -11,7 +11,7 @@ b. reject with a note → the run ends rejected at once, the note is stored with
    later approval; other items get nothing;
 c. reject without a note → ``400`` from ``respond`` and from the legacy ``/api/reject``, an error from the CLI;
 d. the API token (``FABRIKANT_TOKEN``), agents and the chat cannot decide; the engine alone creates ``step_run``;
-e. the ``approval_when``, ``human_gate`` and tier-gate variants;
+e. the ``approval_when``, ``human_gate`` and tier-gate variants; a gate whose request cannot be made fails the run;
 f. a run paused on an old run approval is migrated to a request at server start (once), and deciding it wakes it;
 g. a restart while waiting wakes nothing; a crash between the response and the wake is caught at the next start,
    which wakes the run exactly once.
@@ -373,6 +373,19 @@ def test_e_the_tier_gate_becomes_a_request(project, response, status):
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == status, final
     assert final["vars"]["decision_status"] == ("applied" if status == "pass" else "rejected")
+
+
+def test_e_a_gate_whose_request_cannot_be_made_fails_the_run(project, monkeypatch):
+    """A gate never opens because its request failed (#62): the creation error propagates out of the pause,
+    the step ends ``error`` and with it the run — it does not park on an approval without a request."""
+
+    def _store_down(*args, **kwargs):
+        raise RuntimeError("decision store down")
+
+    monkeypatch.setattr(step_run, "create_for_gate", _store_down)
+    rec = run_loop(PROJECT, "gated", trigger="on_issue:#42", initial_vars={"issue_number": "42"})
+    assert rec["status"] == "error", rec
+    assert "decision_request" not in (rec.get("approval") or {})
 
 
 # ── f. migration of a run paused on an old approval ────────────────────────

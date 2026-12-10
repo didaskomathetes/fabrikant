@@ -62,6 +62,26 @@ a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other age
 (`connection: env`). Stage 3 will resolve connections in the run orchestrator, which has the database, and hand only
 the values a step needs to the execution explicitly; execution pods still get no database access (ADR 0075).
 
+### Egress allowlist: one value, one place
+
+Each installation has one egress allowlist value (ADR 0051, amendment 2026-12-10):
+
+- **Kubernetes:** the Helm value `egressProxy.allowlist` of
+  [deploy/helm/fabrikant-steps](../deploy/helm/fabrikant-steps/README.md) (`chat.allowlist` for the chat proxy).
+  Add a host and run `helm upgrade`; it restarts the proxy, which renders its filter at start. Execution pods need
+  no restart. The server checks an LLM connection's endpoint host against the same value: it reads the chart's
+  ConfigMap through the Kubernetes API (the chart's Role grants `get` on it; the value is reused for 30 s), so a
+  missing host fails when the connection is resolved. A missing or unreadable ConfigMap fails that check closed,
+  as the proxy does not start without it either.
+- **Docker:** `FABRIKANT_EGRESS_ALLOWLIST` (or `FABRIKANT_EGRESS_ALLOWLIST_FILE`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST`
+  for the chat proxy) in the server's env. Run `fabrikant egress start` to replace the proxy with the new filter.
+  The same variable feeds the endpoint-host check, so a missing host fails when the connection is resolved
+  (`… is not on the egress allowlist`).
+
+When a sandboxed session fails with `403 Filtered`, fabrikant appends a hint naming the setting and the restart for
+the current runtime, and the host when it knows it (an opencode connection's endpoint). Otherwise the proxy log
+names the refused host.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development

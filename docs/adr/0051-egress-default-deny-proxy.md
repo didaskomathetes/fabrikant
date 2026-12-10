@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation
 **Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
 
 ## Context
@@ -101,3 +101,27 @@ flowchart LR
   proxy). One network per run is a possible follow-up.
 - **The proxy** is a single point of failure and security-critical: image updates only by
   digest and with a test against the real proxy.
+
+## Amendment 2026-12-10: one allowlist value per installation (#426)
+
+On Kubernetes the allowlist was set in several places that could disagree (issue #239): the server's
+`FABRIKANT_EGRESS_ALLOWLIST`, used for the pre-flight check of an LLM connection's endpoint host, and the steps
+chart's proxy values.
+
+1. **One value per installation feeds every consumer.** On Kubernetes that is the steps chart value
+   `egressProxy.allowlist`, rendered once into a ConfigMap that the proxy's init container reads to render the
+   filter. The chat proxy keeps its own list, `chat.allowlist`. On Docker it stays the server's
+   `FABRIKANT_EGRESS_ALLOWLIST` (plus `FABRIKANT_EGRESS_ALLOWLIST_FILE`), which the proxy and the pre-flight
+   check both read. Execution pods do not get the value: nothing in them reads it.
+2. **The server's pre-flight reads the same value.** The endpoint-host check of an LLM connection runs on the
+   server and asks the sandbox runtime where its proxy's allowlist comes from: on Kubernetes the runtime reads
+   that ConfigMap through the Kubernetes API (the steps chart grants the server's account `get` on it alone; the
+   value is reused for 30 s), on Docker it is the process env. The server's own `FABRIKANT_EGRESS_ALLOWLIST` is
+   not consulted on Kubernetes. A missing or unreadable ConfigMap fails the check closed with a message naming
+   it, as the proxy, whose init container needs it, does not start without it either. Hosts the pre-flight
+   cannot know (a tool's download, an MCP server) still fail in the session with `ERR_PROXY_TUNNEL: 403
+   Filtered`; fabrikant appends a hint naming the setting and how to apply it (`helm upgrade` on Kubernetes,
+   `fabrikant egress start` on Docker), plus the host when known.
+3. **The one value is the installation's baseline.** It does not rule out future scoped, additive grants on top
+   of it (a host allowed for one run, for one spec or loop, or ad hoc through a decision request). They are not
+   implemented; #431 tracks them.

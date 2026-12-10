@@ -49,7 +49,7 @@ piece sits behind a port, so deployments (local, server, cluster) differ only in
 | Sandbox | optional per-run agent container (`FABRIKANT_SANDBOX=1`), ADR 0054 exchange | `sandbox.py` |
 | Sandbox runtime port | where an execution runs: host, Docker (ADR 0075); the core imports no adapter | `execution/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
-| Run store | JSON or SQL backend, session logs | `runstore.py`, `runstore_sql.py` |
+| Run store | SQL store (SQLite or PostgreSQL), session log | `runstore.py`, `runstore_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |
 
 ## Usage in practice

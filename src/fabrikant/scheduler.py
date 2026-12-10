@@ -16,7 +16,6 @@ from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
 from .decisions import spec_change, staleness
-from .decisions.model import DecisionsUnsupported
 from .engine import _safe_run, start_priority_run
 from .gitops import project_github
 from .hosting import (
@@ -565,8 +564,6 @@ class Scheduler(threading.Thread):
 
         try:
             staleness.reconcile_pending(wake=wake_waiting_run)
-        except DecisionsUnsupported:
-            pass  # the JSON run store holds no requests
         except Exception as e:  # noqa: BLE001 — the triggers keep running
             print(_t("scheduler.stale_reconcile_failed", e=e))
 
@@ -575,8 +572,6 @@ class Scheduler(threading.Thread):
         a closed one rejects it. Never stops the tick."""
         try:
             spec_change.mirror_pull_requests(projects)
-        except DecisionsUnsupported:
-            pass  # the JSON run store holds no requests
         except Exception as e:  # noqa: BLE001 — the triggers keep running
             print(_t("scheduler.spec_change_mirror_failed", e=e))
 

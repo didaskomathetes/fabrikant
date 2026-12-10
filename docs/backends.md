@@ -32,13 +32,13 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
   | Backend | input/output | cache_read | cache_write | USD |
   |---|---|---|---|---|
   | `claude_code` | ✓ | ✓ | ✓ | ✓ (`total_cost_usd`) |
-  | `opencode` (API + CLI) | ✓ (reasoning counts as output) | ✓ | ✓ | ✓ |
+  | `opencode` (API + CLI) | ✓ (reasoning counts as output) | ✓ | ✓ | ✓ when opencode reports a cost (`0` = unknown, see below) |
   | `codex` | ✓ | ✓ (`cached_input_tokens`) | ✓ (`cache_write_input_tokens`) | – (credits/limits only in the rollout file, not in `--json`) |
   | `copilot` | – (only `premium_requests`) | – | – | – |
-  | `llm` step, HTTP | ✓ | ✓ (`prompt_tokens_details.cached_tokens`) | – | – |
+  | `llm` step, HTTP | ✓ | ✓ (`prompt_tokens_details.cached_tokens`) | ✓ where reported (`prompt_tokens_details.cache_write_tokens`) | – |
 
-  Usage without `cost_usd` counts as `unpriced_steps`, and the summed cost
-  is then a lower bound.
+  Token usage is recorded for every run, whatever the billing. Usage without
+  `cost_usd` counts as `unpriced_steps`, and the summed cost is then a lower bound.
 - **Billing (`usage.billing`).** `cost_usd` is computed from API list prices.
   It is only real money when the CLI runs on an API key. On a subscription
   login it is an API-equivalent estimate, and the run uses up plan limits or
@@ -49,12 +49,16 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
   | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode) | only `CLAUDE_CODE_OAUTH_TOKEN` |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
-  | `opencode`, `llm` | – | – (provider-dependent: set it in the spec) |
+  | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go`) or the env declares the opencode account subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) |
+  | `opencode` (serve), `llm` | – | – (provider-dependent: set it in the spec) |
 
   Anything else is `unknown`. A step can pin it with `billing: api |
-  subscription | unknown`; for `opencode` and `llm` steps that is the only
-  source. The UI shows subscription cost as `≈ $x API-equiv. (subscription
-  limit)`. Fabrikant cannot see how much of a plan limit is left. Codex reports a
+  subscription | unknown`; for `llm` steps that is the only source. `cost_usd`
+  is recorded only as far as the agent reports a real cost. opencode reports
+  `cost: 0` for a model it has no price for (every custom-configured model) and
+  when the endpoint charged nothing (opencode Go within the plan limits); such
+  runs keep `cost_usd` unknown, never a fake `0` (issue #289). The UI shows
+  subscription cost as `≈ $x API-equiv. (subscription limit)`. Fabrikant cannot see how much of a plan limit is left. Codex reports a
   reached workspace/member limit or depleted credits as an error, which is
   classified as `environment` (no announced reset).
 
@@ -225,7 +229,10 @@ Can be enabled individually; see the ADRs.
   proxy (only agents in `fabrikant-sandbox`).
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
-  egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle, the result
+  egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
+  shallow (#148): the worktree state instead of the repository history; a step that diffs against a ref gets
+  a grafted history above one parentless boundary commit (the merge-base tree), so merge-base and three-dot
+  diffs keep working in the container — deleted files and old secrets stay on the host — the result
   comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
   through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
   another repository. The other host content is
@@ -236,7 +243,10 @@ Can be enabled individually; see the ADRs.
   and git; template with claude-code, codex, copilot, opencode, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
-  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`).
+  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). Where the
+  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times every phase (bundle, transfer
+  payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a built or an existing
+  repository (#148).
 - **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
   sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
   (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
@@ -258,7 +268,8 @@ Can be enabled individually; see the ADRs.
   namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
-  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
+  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and
+  `get` on the steps chart's egress allowlist ConfigMap there.
   Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
   64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
   step namespace chart [`deploy/helm/fabrikant-steps`](../deploy/helm/fabrikant-steps/README.md) (egress proxy,
@@ -273,9 +284,15 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `provider/model`); 2.x additionally `FABRIKANT_AGENT_PASSWORD`. With `FABRIKANT_SANDBOX=1`: no `serve` — one
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
-set), whose host must be on the egress allowlist. A connection with the built-in `opencode` driver (free models)
+set), whose host must be on the egress allowlist. Token usage is always recorded; `cost_usd` only
+when the CLI reports a cost (`cost: 0` for a custom model or a request the endpoint did not charge
+→ unknown, see [design notes](#design-notes)).
+Billing follows the connection (opencode Go endpoint `/inference/go` → `subscription`, secret → `api`);
+a step's `billing:` wins. A connection with the built-in `opencode` driver (free models)
 uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the
-chat); the same connection also serves chat and `llm` steps through
+chat); its billing is `subscription` when `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` declares the opencode account
+subscription (the sandbox container has no opencode login of its own), else `unknown`. The same connection also
+serves chat and `llm` steps through
 `opencode run` ([chat](chat.md#opencode-as-llm-provider)). Step `permissions` are restrictive: listed patterns apply, all
 others of the same permission are `deny`. Legacy agent steps can instead use `cmd:` with any agent CLI (e.g.
 `claude -p {prompt_file}`).

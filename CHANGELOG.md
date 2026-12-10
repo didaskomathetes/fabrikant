@@ -8,6 +8,39 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
+  chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
+  listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small
+  prefix (never wider than `/24`) within the private ranges only (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`; loopback, link-local and other special-purpose ranges are rejected), with explicit ports, and
+  the default-deny behaviour is unchanged without the value. Each entry makes that host reachable for every agent
+  whose name allowlist (`egressProxy.allowlist`) includes it; a private-network host must be in both lists
+  (docs/security.md).
+
+- Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
+  execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
+  payload, the container-side clone, (with `--docker IMAGE`) the whole `docker run`, and (with `--k8s` and a
+  reachable cluster) the Kubernetes pod phases — pod create, pod start and the transfer upload — on a built or an
+  existing repository, so the cost of an execution can be attributed (bundle, transfer, pod start, clone) instead
+  of guessed.
+
+- `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
+  the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read, which must be the
+  trigger's `pr_head_sha` when the step merges the trigger's PR, or a head the run pushed and checked itself: an
+  approved `pr_review` fix round, the step's own update-branch) instead of merging, and
+  passes with the verdict `queued`; GitHub creates the signed merge after the queue's checks. A later run on the PR
+  reports `merged`, leaves a queued PR alone, or fails (`outcome`, verdict `removed`) with GitHub's reason when the
+  queue removed the PR; the same head is not queued again. Nothing reports a removal without such a run yet (the
+  issue-triggered templates never run again on their PR); a `dequeued` watcher is planned (#417). The queue is
+  detected with GraphQL `Repository.mergeQueue`, so a queue required by classic branch protection counts too. New step option `queue: auto | always | never` (default
+  `auto`: read the PR once — an already merged PR is confirmed as `merged` — then merge directly as before, enqueue
+  after GitHub's merge-queue refusal and remember the queue per repo and
+  branch for 10 minutes; `always`: detect first, fail without a queue; `never`: a clear error instead of HTTP 405).
+  With a queue a different `method` is a warning and `update_branch` is skipped. The hosting port gains
+  `merge_queue`, `merge_queue_status` and `enqueue_pr` (GitLab: not supported, merge trains are a documented gap).
+  `pr-status.py sync-base --merge-queue keep|skip` stops update-branch loops from pushing queued PRs out of the queue
+  (`keep`) or from updating behind PRs the queue tests anyway (`skip`). Without a queue nothing changes.
+
 - Per-project sandbox overrides: an optional top-level `sandbox:` block (`image`, `memory`, `cpus`) in a project spec
   overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
   operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
@@ -17,8 +50,7 @@ All notable changes to fabrikant are documented here. The format follows
   software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
 
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
-  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
-  "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
+  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
   `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
   scope bindings and tags are data, validated against the default scope types (a project memory without bindings is
   bound to `{type: project}`, a global one has none); tags are stored sorted, text is NFC-normalised, and one active
@@ -156,7 +188,7 @@ All notable changes to fabrikant are documented here. The format follows
     escalation run notice it, re-read the request first and never set the label again. A closed item makes its
     request `stale`. A label set again by hand after the latest marker was decided asks a fresh manual question
     instead of the old builder question; the earlier answer stays. Escalation runs paused on a run approval before this release
-    are migrated to a request at server start. With the JSON run store the step keeps the run approval.
+    are migrated to a request at server start.
   - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
     transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were
     two transactions), so recovery has nothing to recover; a row left `approved` by an earlier version is completed
@@ -164,7 +196,7 @@ All notable changes to fabrikant are documented here. The format follows
 - git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
 - `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher refuses new system-lane work, drops queued (not yet started) system-lane runs, whose triggers fire again after the restart, waits up to 20 s for the running ones, and then terminates every step process group.
 - Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
-  (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
+  (table `decision_requests`, run store migration `0009`).
   The first kind is `git_push`:
   - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Pushes
     fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) are checked: `block` refuses,
@@ -265,6 +297,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
+  full repository history. A step without a diff base gets the state as one parentless commit; a step whose
+  scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
+  rebuilt (tree, message, author kept) above one parentless boundary commit carrying the merge-base tree, so
+  `git merge-base` and three-dot diffs keep working in the container while the history below the boundary
+  stays on the host. Large repositories transfer their current state instead of their whole history (the
+  ~134 MB full-history bundle of a deep repository shrinks to the size of its state), deleted files and old
+  secrets stay on the host (ADR 0054 residual risk), and the transfer no longer blocks cancel and timeouts.
+  The exchange checks are unchanged: fsck'd fetch, descent from the base commit, path/mode rules, size caps.
 - **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
   commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
   GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
@@ -300,10 +341,45 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
+  `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
+  the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run
+  `helm upgrade`, which restarts the proxy. On Kubernetes the server checks an LLM connection's endpoint host
+  against that ConfigMap (read through the API) instead of its own `FABRIKANT_EGRESS_ALLOWLIST`; the steps chart's
+  executor Role now grants `get` on it, so upgrade the steps chart with the server. A missing or unreadable
+  ConfigMap fails the check closed. A `403 Filtered` failure of a sandboxed session gets a hint
+  naming the setting for the current runtime (`egressProxy.allowlist`/`chat.allowlist` and `helm upgrade` on
+  Kubernetes, `FABRIKANT_EGRESS_ALLOWLIST`/`FABRIKANT_CHAT_EGRESS_ALLOWLIST` and `fabrikant egress start` on
+  Docker). It also names the host when the backend knows it and the host is not on the built-in list.
+
+- The sandboxed opencode backend records billing and cost the way the connection and the CLI report them
+  (issue #289, still open for cost): billing is derived from the connection — the opencode Go endpoint
+  (`/inference/go`, matched on path segments) or a declared opencode account subscription
+  (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) → `subscription`, a secret → `api`, else `unknown`; a step's
+  `billing:` still wins. Token usage (input, output, cache read/write) is recorded for every run regardless of
+  billing. `cost_usd` is recorded only when the CLI reports a real cost; opencode reports `cost: 0` for a model
+  it has no price for (every custom-configured model) and when the endpoint charged nothing (Go usage within the
+  plan limits), so such runs store `cost_usd` as unknown (NULL), never as a fake `0`.
+- `llm` steps on an OpenAI-compatible endpoint now record cache writes when the provider reports them
+  (`usage.prompt_tokens_details.cache_write_tokens`, e.g. OpenRouter); before, only cache reads were kept.
+- `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
+  common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
+  from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —
+  `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails the step.
+  The posted review, the run record and the fix prompt never carry an empty `- [severity]` line again.
+- Settings → connections no longer blows up the layout when a test result is long: the result text
+  wraps on its own line under the buttons (the action cell no longer stretches the table out of the
+  panel). The connection form also stops showing two conflicting free-text fields for LLM
+  connections: the model list is edited as rows (`+`/`−`, one id per row) and a row's radio picks
+  the default model, which is what the server stores as `model` (the wire field stays `model` — a
+  rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
+  saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
 - Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
-  image: with `FABRIKANT_SANDBOX` on the CLI is provided inside the agent container (ADR 0054), so the server-side
-  `which` can never see it; the test now passes unverified ("runs in the sandbox image") instead of claiming the
-  connection is broken. Without the sandbox runtime a missing CLI still fails (host misconfiguration).
+  image. It now asks the runtime that will start the CLI (`has_program`, ADR 0075), like a real LLM CLI call: with
+  `FABRIKANT_SANDBOX` on, the CLI comes from the agent image (ADR 0054), so the test passes unverified ("runs in
+  the sandbox image"), even when the server's own PATH has the CLI. Without the sandbox a missing CLI still fails,
+  and a runtime that cannot be loaded (unknown `FABRIKANT_SANDBOX_RUNTIME`, missing `fabrikant[k8s]` extra, or a
+  non-default runtime with the sandbox off) fails the test with that error.
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
@@ -414,6 +490,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
   compatibility wrapper that logs a warning, and will be rejected by a later release.
+
+### Removed
+
+- **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
+  `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
+  migration hint, instead of a deprecation warning (`fabrikant migrate-runs` itself still starts). The local
+  `sessionlog.db` fallback and the command `fabrikant import-runs` were removed; run history from before arrives
+  via `fabrikant migrate-runs` (still reads the legacy `runs/*.json` and `sessionlog.db` read-only, and archives
+  imported JSON to `state/runs-archive/`; new `--sessionlog PATH` for a session log file that lived outside
+  `$FABRIKANT_HOME`; its report follows `FABRIKANT_LANG`). Run logs stay files. Memory and decision requests no
+  longer answer "unsupported" — they always live in the SQL store.
 
 ### Security
 

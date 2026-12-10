@@ -155,7 +155,6 @@ def test_on_pr_new_pr_fires(monkeypatch):
     assert fired[0][1]["initial_vars"]["pr_head_ref"] == "feature/x"
 
 
-@pytest.mark.run_stores
 def test_on_pr_vars_include_title_and_body(monkeypatch):
     """Payload → Variablen: pr_number, pr_title, pr_url, pr_head_ref, pr_head_sha, pr_body im ctx."""
     pr = {
@@ -183,7 +182,6 @@ def test_on_pr_vars_include_title_and_body(monkeypatch):
     }
 
 
-@pytest.mark.run_stores
 def test_on_pr_body_defaults_to_empty(monkeypatch):
     """PR ohne Body → pr_body = leerer String (kein None im ctx)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
@@ -389,7 +387,6 @@ def test_on_pr_states_unchanged_no_fire(monkeypatch):
 
 
 # ---------------------------------------------------------------- on_pr reconcile (ADR 0011)
-@pytest.mark.run_stores
 def test_on_pr_reconcile_first_poll_fires_on_existing(monkeypatch):
     """reconcile: true → Erst-Poll feuert auf bestehende PRs (kein Swallow)."""
     sched, fired, trig = _mk_pr_test(monkeypatch, [_pr(1, "t1")])
@@ -523,7 +520,6 @@ def test_on_pr_labels_filter_in_url(monkeypatch):
     assert any("labels=needs%20approval" in u for u in urls)
 
 
-@pytest.mark.run_stores
 def test_on_pr_labels_and_semantics(monkeypatch):
     """labels: [a, b] → AND-Semantik: PR braucht ALLE Labels (GitHub-API ist nur OR)."""
     prs = [
