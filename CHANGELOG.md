@@ -333,6 +333,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
+  common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
+  from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —
+  `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails the step.
+  The posted review, the run record and the fix prompt never carry an empty `- [severity]` line again.
 - Settings → connections no longer blows up the layout when a test result is long: the result text
   wraps on its own line under the buttons (the action cell no longer stretches the table out of the
   panel). The connection form also stops showing two conflicting free-text fields for LLM
