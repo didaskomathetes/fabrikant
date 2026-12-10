@@ -562,6 +562,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_<NAME>_CLI", _L, "Command-line provider instead of a URL"),
     EnvVar("FABRIKANT_LLM_<NAME>_MODEL", _L, "Model of the provider"),
     EnvVar("FABRIKANT_LLM_<NAME>_KEY", _L, "API key of an HTTP provider", secret=True),
+    EnvVar(
+        "FABRIKANT_LLM_<NAME>_SUBSCRIPTION",
+        _L,
+        "Any value declares the connection's opencode account a subscription (Go) login — the "
+        "sandboxed opencode backend records runs on a built-in `opencode` connection as "
+        "`subscription` billing (the sandbox has no opencode login of its own)",
+    ),
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),

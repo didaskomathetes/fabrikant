@@ -76,12 +76,16 @@ def _named_providers() -> list[str]:
     return [n.strip() for n in raw.split(",") if n.strip()]
 
 
-def _provider_cfg(name: str) -> dict | None:
-    """Config of a named provider from FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}.
+def env_prefix(name: str) -> str:
+    """Env variable prefix of a named provider (``llama-cpp`` → ``FABRIKANT_LLM_LLAMA_CPP_``).
 
-    The name is normalized for the env prefix (``llama-cpp`` → ``LLAMA_CPP``),
-    since env variables cannot carry hyphens as shell names."""
-    prefix = "FABRIKANT_LLM_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_"
+    The name is normalized for the prefix, since env variables cannot carry hyphens as shell names."""
+    return "FABRIKANT_LLM_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_"
+
+
+def _provider_cfg(name: str) -> dict | None:
+    """Config of a named provider from FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}."""
+    prefix = env_prefix(name)
     url = _env(prefix + "URL")
     cli = _env(prefix + "CLI")
     model = _env(prefix + "MODEL")
@@ -416,18 +420,21 @@ def _usage(u: object) -> dict[str, int]:
     """OpenAI usage block → step usage token fields; malformed → zeros (third-party APIs
     must not turn a successful call into a failure).
 
-    Cached prompt tokens are in ``prompt_tokens_details.cached_tokens`` (included in
-    ``prompt_tokens``); the Chat Completions API does not report cache writes."""
+    Cache reads are in ``prompt_tokens_details.cached_tokens``, cache writes — where the provider
+    reports them (e.g. OpenRouter) — in ``prompt_tokens_details.cache_write_tokens``; both are
+    included in ``prompt_tokens``."""
 
     if not isinstance(u, Mapping):
         return TokenCounts().usage_fields()
-    details = u.get("prompt_tokens_details")
-    cached = _token_count(details.get("cached_tokens")) if isinstance(details, Mapping) else 0
+    raw_details = u.get("prompt_tokens_details")
+    details: Mapping = raw_details if isinstance(raw_details, Mapping) else {}
     fields = TokenCounts(
-        _token_count(u.get("prompt_tokens")), _token_count(u.get("completion_tokens")), cached
+        _token_count(u.get("prompt_tokens")),
+        _token_count(u.get("completion_tokens")),
+        _token_count(details.get("cached_tokens")),
+        _token_count(details.get("cache_write_tokens")),
     ).usage_fields()
     # A reported total_tokens takes precedence (some providers count e.g. reasoning separately).
-
     fields["total_tokens"] = _token_count(u.get("total_tokens"))
     return fields
 

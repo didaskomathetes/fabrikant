@@ -304,7 +304,9 @@ def _agent_usage(
     """Usage dict (tokens, costs) from the last poll result.
 
     ``carry`` = consumption of earlier, restarted attempts — failed
-    and aborted sessions also cost tokens and belong in the sums."""
+    and aborted sessions also cost tokens and belong in the sums. Tokens are always recorded;
+    ``cost_usd`` only when the backend reports a real cost — a reported ``0`` means "no cost
+    known" (e.g. opencode for a model it has no price for) and stays unknown, never a fake ``0``."""
     carry = carry or {}
     tokens = TokenCounts.from_poll(last.get("tokens")) + TokenCounts.from_usage(carry)
     usage: dict = {
