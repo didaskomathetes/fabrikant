@@ -75,7 +75,7 @@ from .runmodel import (
     Usage,
     VerifyCheck,
 )
-from .runquery import RunQuery, sort_key
+from .runquery import RunQuery
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -383,7 +383,7 @@ class BaseRunStore(ABC):
     unchanged. Read operations return raw records (``dict``, for engine/API) or the
     typed model (:class:`~fabrikant.runmodel.Run`)."""
 
-    # ------------------------------------------------------------ Backend-Primitive
+    # ------------------------------------------------------------ Backend primitives
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
@@ -403,7 +403,7 @@ class BaseRunStore(ABC):
     def load_report(self, project: str | None = None) -> tuple[list[Run], LoadReport]:
         """Load all runs typed; those that cannot be mapped land in the report with reason."""
 
-    # ------------------------------------------------------------ Lesen
+    # ------------------------------------------------------------ Reading
     def load_all(self, project: str | None = None) -> list[Run]:
         """All loadable runs (unsorted); unloadable records are skipped (see :meth:`load_report`)."""
         return self.load_report(project)[0]
@@ -416,22 +416,18 @@ class BaseRunStore(ABC):
         except (RecordError, RunStoreError):
             return None
 
+    @abstractmethod
     def loop_triggers(self, project: str, loop: str, statuses: tuple[str, ...] | None = None) -> set[str]:
         """Trigger strings of all runs of ``project``/``loop`` (optionally only with one of the ``statuses``)."""
-        return {
-            str(r.get("trigger", ""))
-            for r in self.load_records(project)
-            if r.get("loop") == loop and (statuses is None or r.get("status") in statuses)
-        }
 
+    @abstractmethod
     def search(self, query: RunQuery) -> list[Run]:
-        """Hits of ``query``, newest first (:func:`~fabrikant.runquery.sort_key`), at most
-        ``query.limit + 1`` (the surplus one indicates a next page).
+        """Hits of ``query`` (same semantics as :meth:`RunQuery.matches`), newest first
+        (:func:`~fabrikant.runquery.sort_key`), at most ``query.limit + 1`` (the surplus one indicates a
+        next page).
 
         Records with an unknown status cannot be represented in the model and are therefore not
         in the hits (visible only via :meth:`load_report`, ADR 0034)."""
-        hits = sorted(filter(query.matches, self.load_all(query.project)), key=sort_key, reverse=True)
-        return hits[: query.limit + 1]
 
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
