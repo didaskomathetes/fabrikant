@@ -2,16 +2,16 @@
 
 No model is called. An HTTP LLM connection is asked for its model list (``GET <base>/models``, the
 OpenAI-compatible route that needs the key), falling back to one ping of the endpoint itself; the status
-code is judged (401/403 permission, 404 wrong URL, 5xx server error). A CLI LLM connection must be
-installed, or live in the sandbox image (then the pass stays unverified); an agent connection asks its backend whether it is available (server reachable and
-authenticated, or CLI installed). A failure is a *result* (``ok: False`` and a reason), not an exception,
-so the UI can show it next to the connection. ``verified: False`` marks an ``ok`` that could not check
-everything (the key, or a CLI inside the sandbox image).
+code is judged (401/403 permission, 404 wrong URL, 5xx server error). A CLI LLM connection asks the
+runtime that will start the CLI whether it has it (an isolated runtime cannot tell: the CLI comes from the
+sandbox image, so the pass stays unverified); an agent connection asks its backend whether it is available
+(server reachable and authenticated, or CLI installed). A failure is a *result* (``ok: False`` and a
+reason), not an exception, so the UI can show it next to the connection. ``verified: False`` marks an
+``ok`` that could not check everything (the key, or a CLI inside the sandbox image).
 """
 
 from __future__ import annotations
 
-import shutil
 import time
 import urllib.error
 import urllib.request
@@ -22,6 +22,7 @@ from . import httpsafe, llm, sandbox, secrets
 from .backends.opencode_cli import CHAT_COMPLETIONS_SUFFIX, provider_base_url
 from .backends.registry import create_backend
 from .connections import DRIVER_HTTP, Connection, ConnectionKind
+from .execution.registry import runtime_for
 from .i18n import t
 
 PING_TIMEOUT_S = 10
@@ -112,13 +113,15 @@ def _check_http(conn: Connection) -> _Outcome:
 
 
 def _check_llm(conn: Connection) -> _Outcome:
-    """No model call: an HTTP driver is probed, a CLI driver must be installed — unless the sandbox
-    runtime provides it inside the agent image (ADR 0054), in which case the pass stays unverified.
-    Raises on a problem."""
+    """No model call: an HTTP driver is probed; a CLI driver is looked up by the runtime that will start
+    it (ADR 0075), the same question ``OneShotCliBackend`` asks. An isolated runtime cannot tell (the
+    CLI comes from the sandbox image, ADR 0054), so that pass stays unverified. Raises on a problem,
+    including a ``SandboxError`` from a runtime that cannot be loaded."""
     if conn.driver != DRIVER_HTTP:
-        if shutil.which(conn.driver) is None:
-            if sandbox.sandbox_enabled():
-                return _Outcome(t("connection_check.cli_in_sandbox", cli=conn.driver), verified=False)
+        found = runtime_for(sandbox.sandbox_enabled()).has_program(conn.driver)
+        if found is None:  # only an execution can tell: the CLI comes from the sandbox image
+            return _Outcome(t("connection_check.cli_in_sandbox", cli=conn.driver), verified=False)
+        if not found:
             raise RuntimeError(t("connection_check.cli_missing", cli=conn.driver))
         return _Outcome(t("connection_check.cli_found", cli=conn.driver))
     return _check_http(conn)
