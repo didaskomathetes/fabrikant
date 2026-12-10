@@ -858,17 +858,6 @@ def cmd_fetch(args):
     sys.exit(0 if res.status == "clean" else 1)
 
 
-def cmd_import_runs(_args):
-    from .sessionlog import import_runs
-
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        print(t("cli.import_runs_sql"))
-        sys.exit(1)
-
-    n = import_runs(config.RUNS_DIR)
-    print(t("cli.import_runs_done", n=n))
-
-
 def cmd_migrate_runs(args):
     from .runmigrate import migrate_runs
     from .sessionlog import db_path
@@ -1029,7 +1018,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))
     p.add_argument("--db-url", help=t("cli.help.migrate_db_url"))
     p.set_defaults(func=cmd_migrate_runs)
-    sub.add_parser("import-runs", help=t("cli.help.import_runs")).set_defaults(func=cmd_import_runs)
 
     sub.add_parser(
         "retry-backfill",
@@ -1102,7 +1090,10 @@ def main(argv=None):
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
-    config.warn_deprecated_run_store()
+    try:
+        config.reject_run_store_env()
+    except ValueError as e:
+        sys.exit(t("cli.error", error=e))
     set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 

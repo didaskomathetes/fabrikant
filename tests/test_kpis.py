@@ -1,15 +1,12 @@
 """Tests: Factory-KPIs (`kpis`, Issue #127) — Cycle Time, Judge-Veto, Defect Escape, Prometheus, Store-Backends."""
 
-import json
-
 import pytest
 from helpers import put_run
 
-from fabrikant import config, kpis, metrics
+from fabrikant import kpis, metrics
 from fabrikant.runmodel import FailureKind, ReviewResult, Run, RunStatus, Step, StepStatus, VerifyCheck
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _step(review=None, verify=()):
@@ -112,12 +109,7 @@ def _write(runs_dir, rid, project, started, finished, status="pass", failure_kin
     rec = {"id": rid, "project": project, "loop": "l", "status": status, "started": started, "finished": finished}
     if failure_kind:
         rec["failure_kind"] = failure_kind
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        put_run(project, rec)
-        return
-    d = runs_dir / project
-    d.mkdir(exist_ok=True)
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
 
 
 @pytest.fixture

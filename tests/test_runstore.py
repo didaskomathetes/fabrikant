@@ -1,12 +1,8 @@
-"""runstore: Record → Modell (Defaults, Fehlergründe), RunStore-Lesepfad, Ladereport,
-typisierte Funktionen in runs, Write-Operationen mit Vorbedingung (ADR 0034, Schritt 2)."""
+"""runstore: Record → Modell (Defaults, Fehlergründe), typisierte Funktionen in runs,
+Write-Operationen mit Vorbedingung über den SQL-Store (ADR 0034; das JSON-Backend ist weg, #62)."""
 
 import json
-import os
-import subprocess
-import sys
 import threading
-from pathlib import Path
 from typing import cast
 
 import pytest
@@ -17,7 +13,6 @@ from fabrikant.runmodel import ApprovalReason, ApprovalStatus, RunStatus, StepSt
 from fabrikant.runstore import (
     PreconditionError,
     RecordError,
-    RunStore,
     RunStoreError,
     attempt_of,
     parse_run,
@@ -25,18 +20,9 @@ from fabrikant.runstore import (
     valid_run_id,
 )
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
-
 
 def _rec(**kw):
     return {"id": "r1", "project": "p", "loop": "l", "status": "pass", **kw}
-
-
-def _save(runs_dir, rec, project="p"):
-    d = runs_dir / project
-    d.mkdir(exist_ok=True)
-    (d / f"{rec['id']}.json").write_text(json.dumps(rec))
 
 
 def test_minimal_record_gets_documented_defaults():
@@ -157,84 +143,6 @@ def test_approval_fields_and_reason_fallback():
     assert step.approval.condition == "c"
     assert parse_run(_rec(approval={"reason": "gate"})).approval.reason is ApprovalReason.GATE  # type: ignore[union-attr]
     assert parse_run(_rec(approval="x")).approval is None
-
-
-def test_store_load_all_report_and_get(runs_dir):
-    _save(runs_dir, _rec(id="a"))
-    _save(runs_dir, _rec(id="b", status="queued"), "q")
-    (runs_dir / "p" / "broken.json").write_text("{")
-    (runs_dir / "p" / "list.json").write_text("[]")
-    (runs_dir / "p" / "bad.json").write_text(json.dumps({"id": "bad", "status": "x"}))
-    (runs_dir / "stray.txt").write_text("not a dir")
-    store = RunStore()
-    loaded, report = store.load_report()
-    assert sorted(r.id for r in loaded) == ["a", "b"] and report.loaded == 2 and report.total == 5
-    reasons = {f.path.name: f.reason for f in report.failures}
-    assert "kein gültiges JSON" in reasons["broken.json"]
-    assert "erwartet Object, ist list" in reasons["list.json"]
-    assert "unknown status" in reasons["bad.json"]
-    assert [r.id for r in store.load_all("q")] == ["b"] and store.load_all("../x") == []
-    assert store.get("a").status is RunStatus.PASS  # type: ignore[union-attr]
-    assert store.get("a", "q") is None and store.get("b").project == "q"  # type: ignore[union-attr]
-    assert store.get("../a") is None and store.get("bad", "p") is None and store.get("zzz") is None
-    assert store.get("a", "../p") is None
-
-
-def test_store_missing_root_and_explicit_dir(tmp_path, runs_dir):
-    assert RunStore(tmp_path / "nope").load_all() == []
-    _save(tmp_path, _rec(id="x"))
-    assert [r.id for r in RunStore(tmp_path).load_all()] == ["x"]
-    assert RunStore(tmp_path).root == tmp_path
-
-
-def test_store_race_with_delete(runs_dir, monkeypatch):
-    _save(runs_dir, _rec(id="a"))
-    store = RunStore()
-    monkeypatch.setattr(type(runs_dir), "read_text", lambda self, *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
-    loaded, report = store.load_report()
-    assert loaded == [] and report.failures[0].reason == "file vanished"
-
-
-def test_store_reuses_parsed_run_until_file_changes(runs_dir):
-    """Parse-Cache: unveränderte Datei → derselbe Run; Write (neue Inode) oder externe Änderung → neu geparst."""
-    _save(runs_dir, _rec(id="a"))
-    store = RunStore()
-    first = store.load_all()[0]
-    assert store.load_all()[0] is first
-    store.update_fields("p", "a", {"note": "per Store"})
-    assert store.load_all()[0].note == "per Store"
-    f = runs_dir / "p" / "a.json"
-    f.write_text(json.dumps(_rec(id="a", note="extern, längerer Inhalt")))  # in-place, gleiche Inode
-    assert store.load_all()[0].note == "extern, längerer Inhalt"
-
-
-def test_store_forgets_deleted_records(runs_dir):
-    _save(runs_dir, _rec(id="a"))
-    _save(runs_dir, _rec(id="b"))
-    _save(runs_dir, _rec(id="c"), "q")
-    store = RunStore()
-    store.load_all()
-    (runs_dir / "p" / "a.json").unlink()
-    (runs_dir / "q" / "c.json").unlink()
-    assert [r.id for r in store.load_all("p")] == ["b"]
-    assert {f.name for f in store._parsed} == {"b.json", "c.json"}  # nur gescannte Projekte bereinigt
-    assert [r.id for r in store.load_all()] == ["b"]
-    assert {f.name for f in store._parsed} == {"b.json"}
-
-
-def test_store_stat_race_with_delete(runs_dir, monkeypatch):
-    _save(runs_dir, _rec(id="a"))
-    f = runs_dir / "p" / "a.json"
-    real_stat = Path.stat
-
-    def flaky_stat(self, *a, **k):
-        if self == f:  # nur die Record-Datei verschwindet, das Projekt-Verzeichnis nicht
-            raise FileNotFoundError()
-        return real_stat(self, *a, **k)
-
-    monkeypatch.setattr(Path, "stat", flaky_stat)
-    loaded, report = RunStore().load_report("p")
-    assert loaded == [] and report.failures[0].reason == "file vanished"
 
 
 def test_runs_typed_readers():
@@ -638,57 +546,6 @@ def test_full_record_round_trip(store):
 
 
 # ---------------------------------------------------------------- nur JSON-Backend (Dateien)
-def test_writes_use_one_lock_file_per_project(runs_dir):
-    """Kein Lock-File (und kein Thread-Lock) je Run-Id — nur eins je Projekt, nie als Record geladen."""
-    store = RunStore()
-    for i in range(3):
-        store.create("p", f"r{i}", _rec(id=f"r{i}", status="running"))
-        store.reap("p", f"r{i}", error="x")
-    assert sorted(f.name for f in (runs_dir / "p").iterdir() if f.name.endswith(".lock")) == [".runs.lock"]
-    assert store.load_report("p")[1].total == 3
-
-
-def test_read_raw_is_utf8_independent_of_locale(runs_dir, tmp_path):
-    """Records werden als UTF-8 geschrieben und gelesen — auch unter LANG=C (Container, systemd)."""
-    _save(runs_dir, _rec(id="r1", status="running", note="Dead-Man’s-Switch — ü"))
-    script = (
-        "import sys; from pathlib import Path; from fabrikant.runstore import RunStore; "
-        "s = RunStore(Path(sys.argv[1])); s.reap('p', 'r1', error='x'); print(s.get('r1', 'p').note)"
-    )
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONIOENCODING": "utf-8"}
-    out = subprocess.run(
-        [sys.executable, "-c", script, str(runs_dir)], env=env, capture_output=True, text=True, encoding="utf-8"
-    )
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "Dead-Man’s-Switch — ü"
-
-
-@pytest.mark.parametrize("content", ["{", "[]"])
-def test_write_fails_on_corrupt_on_disk_record(runs_dir, content):
-    """Defekter On-Disk-Stand (kein gültiges JSON-Object) → RunStoreError, Record unverändert."""
-    d = runs_dir / "p"
-    d.mkdir(exist_ok=True)
-    (d / "r1.json").write_text(content)
-    # `{` → broken JSON (f-string), `[]` → i18n message (de catalog)
-    with pytest.raises(RunStoreError, match="corrupt run record|defekter Run-Record"):
-        RunStore().write("p", "r1", _rec(id="r1", status="running"))
-    assert (d / "r1.json").read_text() == content
-
-
-def test_atomic_write_keeps_old_record_on_crash(runs_dir, monkeypatch):
-    """Crash zwischen Temp-Write und Rename: alter Record bleibt intakt (kein 0-Byte-File)."""
-    from pathlib import Path
-
-    _save(runs_dir, _rec(id="r1", status="running"))
-
-    def _boom(self, target):
-        raise OSError("simulated crash")
-
-    monkeypatch.setattr(Path, "replace", _boom)
-    with pytest.raises(OSError):
-        RunStore().write("p", "r1", _rec(id="r1", status="pass"))
-    # Alter Record unverändert — der defekte Zustand landet nur in der (ignorierten) .tmp.
-    assert json.loads((runs_dir / "p" / "r1.json").read_text())["status"] == "running"
 
 
 def test_parse_run_golden_round_trip():

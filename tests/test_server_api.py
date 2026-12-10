@@ -16,7 +16,6 @@ from fabrikant import auth, config, connections, engine, secrets
 from fabrikant.server import FabrikantHandler
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 RUN_ID = "20260101T000000Z-t"
 APPROVAL_RUN_ID = "20260102T000000Z-t-appr"

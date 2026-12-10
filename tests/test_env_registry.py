@@ -44,6 +44,10 @@ def python_references(source: str) -> tuple[set[str], set[str]]:
 #: Heading in config.py where the registry starts.
 REGISTRY_MARKER = "# --- Registry of environment variables"
 
+#: Removed variables the code still reads on purpose (never accepted, only rejected with a hint):
+#: ``FABRIKANT_RUN_STORE`` is read by ``config.reject_run_store_env`` (#62).
+REMOVED_READ_ON_PURPOSE = {"FABRIKANT_RUN_STORE"}
+
 
 def code_references() -> tuple[set[str], set[str]]:
     names: set[str] = set()
@@ -68,6 +72,7 @@ def code_references() -> tuple[set[str], set[str]]:
 
 def unregistered(names: set[str], prefixes: set[str]) -> list[str]:
     """Names without a registry entry, and name prefixes no entry starts with."""
+    names = names - REMOVED_READ_ON_PURPOSE
     missing = [name for name in names if config.find_env_var(name) is None]
     missing += [p for p in prefixes if p != "FABRIKANT_" and not any(v.name.startswith(p) for v in config.ENV_VARS)]
     return sorted(missing)
@@ -129,7 +134,6 @@ def test_credentials_are_marked_secret():
         ("FABRIKANT_HOST", config.DEFAULT_HOST),
         ("FABRIKANT_WORKERS", config.DEFAULT_WORKERS),
         ("FABRIKANT_LAUNCHER", config.DEFAULT_LAUNCHER),
-        ("FABRIKANT_RUN_STORE", config.RUN_STORE_SQL),
         ("FABRIKANT_EGRESS_PORT", egress.DEFAULT_PORT),
         ("FABRIKANT_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE),
         ("FABRIKANT_SANDBOX_MEMORY", sandbox.DEFAULT_MEMORY),

@@ -14,7 +14,6 @@ import fabrikant
 from fabrikant import config, gitops
 from fabrikant.approval import ApprovalRequest
 from fabrikant.decisions.model import DecisionRequest
-from fabrikant.engine import run_loop
 from fabrikant.failures import ConfigError
 from fabrikant.hosting import Issue, get_provider
 from fabrikant.specs import _validate_trigger
@@ -84,33 +83,6 @@ def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
 # ── Step ──
 
 
-@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
-def test_step_pauses_with_escalation_request(monkeypatch):
-    item = {"labels": [LABEL], "html_url": PR_URL, "title": "Fix X", "pull_request": {}}
-    _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
-    ctx = _ctx()
-    res = escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
-    assert res["needs_approval"] and ctx[escalation.RESUME_FLAG] == "true"
-    approval = ApprovalRequest.from_dict(res["approval"])
-    assert (approval.reason, approval.kind, approval.why) == ("escalation", "stalled", "Stillstand.")
-    assert (approval.pr, approval.pr_title, approval.issue) == (PR_URL, "Fix X", "")
-
-
-@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
-def test_step_on_issue_links_issue(monkeypatch):
-    item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9"}
-    _fake_github(monkeypatch, item, [])
-    res = escalation._step_escalation({"issue_number": "9"}, {"repo": "o/r"}, lambda _: None)
-    assert res["approval"]["issue"].endswith("/issues/9") and "pr" not in res["approval"]
-
-
-@pytest.mark.run_stores(config.RUN_STORE_JSON)  # the run approval without decision requests
-def test_step_without_label_is_done(monkeypatch):
-    calls = _fake_github(monkeypatch, {"labels": []}, [])
-    res = escalation._step_escalation(_ctx(), {"repo": "o/r"}, lambda _: None)
-    assert res["done"] and not res.get("needs_approval") and len(calls) == 1
-
-
 @pytest.mark.parametrize(("status", "word"), [(None, "removed"), (404, "was already removed")])
 def test_step_resume_removes_label(monkeypatch, status, word):
     calls = _fake_github(monkeypatch, {}, [], delete_status=status)
@@ -160,27 +132,6 @@ def test_comments_are_paginated(monkeypatch):
         gitops, "_gh_api", lambda m, url, t, payload=None, accept=None: pages[int(url.rsplit("=", 1)[1])]
     )
     assert [c["id"] for c in escalation._comments(get_provider("o/r"), "o/r", 7)] == [1, 2, 3]
-
-
-@pytest.mark.run_stores(config.RUN_STORE_JSON)  # with the SQL store: test_escalation_human_input_integration
-def test_engine_pauses_and_resume_continues(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Durch die Engine: Pause mit kind im Record, Resume entfernt das Label."""
-    from fabrikant import engine
-
-    item = {"labels": [LABEL], "html_url": PR_URL, "pull_request": {}}
-    calls = _fake_github(monkeypatch, item, [_comment("x <!-- fabrikant-escalate kind=exhausted -->")])
-    monkeypatch.setattr(engine, "_step_escalation", escalation._step_escalation)
-    root = tmp_path / "root"
-    root.mkdir()
-    (projects_dir / "esc.fabrikant.yaml").write_text(
-        f"name: esc\nroot: {root}\nloops:\n  e:\n    worktree: false\n    steps:\n"
-        "      - name: gate\n        type: escalation\n        repo: o/r\n        item: '7'\n"
-    )
-    rec = run_loop("esc", "e")
-    assert rec["status"] == "needs_approval" and rec["approval"]["kind"] == "exhausted"
-    assert rec["approval"]["reason"] == "escalation"
-    rec = run_loop("esc", "e", resume_id=rec["id"])
-    assert rec["status"] == "pass" and calls[-1][0] == "DELETE"
 
 
 # ── ApprovalRequest.kind ──

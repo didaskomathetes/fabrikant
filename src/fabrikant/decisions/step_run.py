@@ -371,8 +371,6 @@ def migrate_waiting_runs() -> list[str]:
     from . import service
     from .model import DecisionError, DecisionsUnsupported
 
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        return []
     projects = load_projects()
     migrated: list[str] = []
     for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):

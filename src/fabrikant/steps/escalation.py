@@ -554,8 +554,6 @@ def migrate_waiting_runs() -> list[str]:
     from ..runstore import STORE, PreconditionError, RunStoreError
     from ..specs import load_projects
 
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        return []
     projects = load_projects()
     migrated: list[str] = []
     for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):

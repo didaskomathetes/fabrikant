@@ -26,7 +26,7 @@ change).
 Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
 open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
 `#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`, `step_run`, `spec_change`, `memory_change`) and runs waiting at a
-run gate without a request of their own (JSON run store, `run:<id>`). A run that
+run gate without a request of their own (`run:<id>`). A run that
 waits on a decision request is listed as that request. The badges on a project row open the inbox filtered by that
 project; the run modal and the history row of a waiting run link its entry — they have no approve or reject of
 their own.
@@ -42,8 +42,7 @@ A decision request is the one record of something a human decides: kind, subject
 status (`pending` → `approved` → `applied` | `failed` for an external effect such as `git_push`, `pending` →
 `applied` | `failed` in one transaction for an internal one such as `human_input`, `pending` → `rejected`, plus `stale`
 and `withdrawn`; a kind may name a status for people, e.g. `human_input` shows "answered" and "given up"), who asked and who
-decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
-them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)), `human_input`
+decided, when, the response and a note. Requests live in the run-store database. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)), `human_input`
 ([escalations](#escalations-human_input-requests)), `step_run` ([run gates](#run-gates-step_run-requests)) and
 `spec_change` ([spec changes](#spec-changes-spec_change-requests)) and `memory_change` ([project memory](memory.md)).
 
@@ -174,8 +173,7 @@ the state; the `needs human` label and a comment on the item are its notificatio
   request `stale`, which ends the waiting run.
 - **Migration:** at server start, an escalation run paused on a run approval from before (`reason: escalation`, no
   request) gets a request built from its approval and waits on it; a run already approved resumes as before.
-  Labelled items without a waiting run get their request from the next escalation run. With the JSON run store the
-  escalation step keeps the run approval of ADR 0059.
+  Labelled items without a waiting run get their request from the next escalation run.
 
 ### Run gates: `step_run` requests
 
@@ -215,9 +213,7 @@ API and MCP cannot create one.
   A run without a trigger key (a manual start) gets none.
 - **Migration:** at server start, a run paused at a run gate from before (`reason` `step`, `gate`, `tier` or
   `criticality`, no request) gets a `step_run` request built from its approval and loop, and its approval record is
-  replaced by the reference; a run already approved resumes as before. With the JSON run store run gates keep the run
-  approval, with the same rules (note required to reject, stored as `decision_note`; only human principals) — but a
-  rejection's note does not reach the next attempt (there are no requests to look it up in).
+  replaced by the reference; a run already approved resumes as before.
 
 ## Failure classes (ADR 0035)
 
@@ -311,17 +307,17 @@ untouched.
 
 ## Run store (ADR 0034)
 
-Runs are read and written only via the run store (`fabrikant.runstore.STORE`); the backend is selected by
-`FABRIKANT_RUN_STORE`:
+Runs are read and written only via the run store (`fabrikant.runstore.STORE`). The only backend is the
+relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/issues/62)):
 
-- `sql` (default): relational schema (SQLAlchemy Core + Alembic) under `FABRIKANT_DB_URL`, default
+- relational schema (SQLAlchemy Core + Alembic) under `FABRIKANT_DB_URL`, default
   `sqlite:///$FABRIKANT_HOME/state/fabrikant.db` (WAL, `busy_timeout`, foreign keys). Tables for runs, steps,
   usage, review results (with findings and acceptance criteria), verify checks, approvals, run variables and the session log (`run_events`,
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
-- `json`: the former storage `runs/<project>/<id>.json`. **Deprecated** since 0.2.0 and removed in 0.3.0
-  ([#62](https://github.com/didaskomathetes/fabrikant/issues/62)); the CLI warns while it is selected. Switch with
+- `json`: the former storage `runs/<project>/<id>.json`. **Deprecated** since 0.2.0 and removed in 0.3.0;
+  a leftover `FABRIKANT_RUN_STORE` is rejected at startup with a migration hint. Switch with
   `fabrikant migrate-runs` (below).
 
 Existing run JSON and `sessionlog.db` are taken over by `fabrikant migrate-runs` (first `--dry-run`: writes
@@ -333,23 +329,17 @@ imported.
 In the SQL store, runs are no longer readable via `cat`/`jq`: `fabrikant runs show <run_id>` shows a single run
 (fields, steps, session log counts), `fabrikant runs export <run_id>` prints record + session log as JSON.
 
-## Session log (SQLite, ADR 0002)
+## Session log (SQL, ADR 0002)
 
-In the SQL store (default) the session log lives in the run store (see above); what follows describes the JSON
-operation.
+The session log is an append-only event store inside the run store (see above): the session is the run, with
+`run_events`, `run_artifacts` and `run_checkpoints` tables. Event kinds:
+`run_start`/`step_start`/`step_done`/`tool_call`/`step_finish`/`message`/`cost`/`approval`/`run_end`.
 
-Next to the run JSONs there is an append-only event store: `$FABRIKANT_HOME/sessionlog.db` (override:
-`FABRIKANT_SESSIONLOG`), WAL mode. Tables: `sessions` (one row per run), `events`
-(`run_start`/`step_start`/`step_done`/`tool_call`/`step_finish`/`message`/`cost`/`approval`/`run_end`), `artifacts`,
-`checkpoints` (only `pass` steps).
-
-The run JSON stays the single source of truth for the engine — the log is a durable, queryable projection (raw
+The run record stays the single source of truth for the engine — the log is a durable, queryable projection (raw
 data: tokens + cost from the agent, no price table). Agent steps additionally land tool-call events per newly
 seen tool — with the call's arguments (capped), result size and start time — and one `step_finish` event per
 model call with its context tokens (the summed prompt tokens double-count the cache; the step summary shows the
-number of model calls next to the tokens). Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
-sessions win). Log errors never fail a run (best effort). A record the SQL session log rejects is kept in the local
-SQLite log (`FABRIKANT_SESSIONLOG`); the first failure of a run is logged as a warning naming the error (without its
-text, which quotes event content). Transcript, session log export and the run's usage totals include those records;
-the transcript lists them after the stored ones. They exist only on the machine that wrote them and are not copied
-into the store later.
+number of model calls next to the tokens). Log errors never fail a run (best effort): the first failure of a run
+is logged as a warning naming the error kind (without its text, which quotes event content) and the entry is
+dropped. The former local fallback file `sessionlog.db` and `FABRIKANT_SESSIONLOG` were removed in 0.3.0 (#62);
+history from before arrives via `fabrikant migrate-runs`. Transcript and session log export read the store.

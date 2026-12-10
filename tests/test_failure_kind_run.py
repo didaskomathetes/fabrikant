@@ -16,7 +16,6 @@ from fabrikant.steps import notify
 from fabrikant.steps.shell import _step_shell
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _spec(projects_dir, name: str, steps: str) -> str:

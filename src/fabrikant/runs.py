@@ -766,7 +766,6 @@ def reap_orphaned_runs() -> list[str]:
             r = STORE.reap(project, run_id, error=t("runs.restart_error"))
         except (RunStoreError, OSError):
             continue
-        sessionlog.finish_orphaned_run(run_id, r["finished"])
         if projects is None:
             projects = load_projects()
         retry_chains.record_run_end(project, r, projects)

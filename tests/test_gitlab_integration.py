@@ -257,9 +257,6 @@ def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider,
     assert any("fine" in note for note in notes), notes
 
 
-@pytest.mark.run_stores(
-    config.RUN_STORE_JSON
-)  # the run approval; human_input requests: test_escalation_human_input_integration
 def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo, monkeypatch):
     from fabrikant.steps import escalation
 
@@ -491,8 +488,6 @@ def _pr_status(instance: Instance, *args: str) -> dict:
     """Run the packaged pr-status.py as the `review-pr` template does, with the env a shell step of a GitLab run gets."""
     import sys
 
-    from fabrikant import config
-
     env = {
         **os.environ,
         "FABRIKANT_HOSTING": "gitlab",
@@ -511,9 +506,6 @@ def _pr_status(instance: Instance, *args: str) -> dict:
     return json.loads(done.stdout)
 
 
-@pytest.mark.run_stores(
-    config.RUN_STORE_JSON
-)  # the run approval; human_input requests: test_escalation_human_input_integration
 def test_review_pr_escalation_check_then_escalation_step(instance, provider, project, repo, monkeypatch):
     """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop pauses and resumes."""
     from fabrikant.steps import escalation
@@ -607,7 +599,7 @@ def _clone(instance: Instance, remote: str, root: Path) -> None:
 def test_develop_loop_runs_end_to_end_on_gitlab(instance, projects_dir, runs_dir, tmp_path, monkeypatch):
     """Real engine, template, git remote, merge request, review and merge on GitLab. Stand-ins: the agent CLI and
     the human gate's LLM opinion. Provider and git authentication come from the spec, nothing is patched in."""
-    from fabrikant import config, engine, specs
+    from fabrikant import engine, specs
 
     project = _develop_project(instance)
     repo = project["path_with_namespace"]

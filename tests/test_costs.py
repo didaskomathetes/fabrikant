@@ -1,15 +1,12 @@
 """Tests: Kosten-Rollup (`costs`, Issue #126) — Aggregation, leere Runs, fehlende Usage, Zeitraum, Store-Backends."""
 
-import json
-
 import pytest
 from helpers import put_run
 
-from fabrikant import config, costs, runsearch
+from fabrikant import costs, runsearch
 from fabrikant.runmodel import Run, RunStatus, Step, StepStatus, Usage
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _step(name, usage=None):
@@ -78,12 +75,7 @@ def _write(runs_dir, rid, project, started, cost):
         "started": started,
         "steps": [{"name": "a", "type": "agent", "status": "pass", "usage": usage}],
     }
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        put_run(project, rec)
-        return
-    d = runs_dir / project
-    d.mkdir(exist_ok=True)
-    (d / f"{rid}.json").write_text(json.dumps(rec))
+    put_run(project, rec)
 
 
 @pytest.fixture

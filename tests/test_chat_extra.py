@@ -14,7 +14,6 @@ from fabrikant.i18n import t
 from fabrikant.steps.notify import ChannelResult, alert_summary
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture

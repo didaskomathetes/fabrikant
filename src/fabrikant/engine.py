@@ -69,7 +69,7 @@ from .runs import (
 )
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
-from .sessionlog import SessionLog, session_totals
+from .sessionlog import SessionLog
 from .specs import load_projects, with_default_repo
 from .steps import (
     _notify,
@@ -1279,14 +1279,14 @@ def _run_loop(
         # booked the retry chain and alerts: its record applies, the engine books nothing.
         emit(_t("engine.run_record_not_written_run", e=e))
         current = get_run(run_id, project_name) or record
-        log.finish(current["status"], **session_totals(run_id))
+        log.finish(current["status"])
         emit(f"■ {str(current['status']).upper()} — {loop_name}")
         return current
     except RunStoreError as e:
         # Unwritable record / corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
         emit(_t("engine.run_record_not_written", e=e))
         _abort_unwritten(rn, e)
-    log.finish(record["status"], **session_totals(run_id))
+    log.finish(record["status"])
     # Update the retry chain (ADR 0036): the state controls alert damping
     # (run_failed is suppressed while the chain is pending; run_exhausted
     # fires exactly once when the budget is used up). Best effort: a

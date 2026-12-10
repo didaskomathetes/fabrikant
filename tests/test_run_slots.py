@@ -11,7 +11,6 @@ from helpers import not_none, put_run, stored_run
 from fabrikant import config, engine, runs
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 @pytest.fixture

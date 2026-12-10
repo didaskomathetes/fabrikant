@@ -13,7 +13,6 @@ from fabrikant.messages import de as messages_de
 from fabrikant.messages import en as messages_en
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -340,23 +339,6 @@ def test_cmd_agent_env_scrubs_secrets(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "PATH=/usr/bin" in out
     assert "GITHUB_TOKEN" not in out
-
-
-@pytest.mark.run_stores("sql")
-def test_cmd_import_runs_refuses_sql_store(monkeypatch, capsys):
-    """The legacy sessionlog importer does not apply to the SQL store (migrate-runs does)."""
-    monkeypatch.setattr("fabrikant.sessionlog.import_runs", lambda d: pytest.fail("must not import"))
-    with pytest.raises(SystemExit) as e:
-        cli.cmd_import_runs(None)
-    assert e.value.code == 1
-    assert "migrate-runs" in capsys.readouterr().out
-
-
-@pytest.mark.run_stores("json")
-def test_cmd_import_runs(runs_dir, monkeypatch, capsys):
-    monkeypatch.setattr("fabrikant.sessionlog.import_runs", lambda d: 3)
-    cli.cmd_import_runs(None)
-    assert "3 Runs importiert" in capsys.readouterr().out
 
 
 def test_cmd_retry_backfill(monkeypatch, capsys):

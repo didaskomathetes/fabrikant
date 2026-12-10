@@ -15,7 +15,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sandbox, schedule, sessionlog
+from fabrikant import agentenv, config, connections, procs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -109,26 +109,7 @@ def use_kubernetes_runtime(monkeypatch) -> None:
     monkeypatch.setenv("FABRIKANT_K8S_GATE_IMAGE", gate_image if isolated else "")
 
 
-# Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
-# without arguments the test runs once per backend; ``run_stores("json")`` pins it to one (the marker
-# closest to the test wins over a module-level one). The fixture ``store_backend`` implies "all backends".
-RUN_STORES_MARKER = "run_stores"
-RUN_STORE_FIXTURE = "run_store_name"
-
-
-def pytest_generate_tests(metafunc):
-    """Parametrize the active run store backend (see ``RUN_STORES_MARKER``)."""
-    marker = metafunc.definition.get_closest_marker(RUN_STORES_MARKER)
-    if marker is None and "store_backend" not in metafunc.fixturenames:
-        return
-    backends = (marker.args if marker else ()) or config.RUN_STORE_BACKENDS
-    metafunc.parametrize(RUN_STORE_FIXTURE, backends, indirect=True)
-
-
-@pytest.fixture
-def run_store_name(request):
-    """Backend the current test runs on (see ``pytest_generate_tests``)."""
-    return getattr(request, "param", config.RUN_STORE_SQL)
+# Run store backend: the SQL store is the only backend (the JSON backend was removed, #62).
 
 
 @pytest.fixture(scope="session")
@@ -137,8 +118,8 @@ def _sqlite_template(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_template):
-    """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/, sessionlog.db)
+def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
+    """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/)
     für jeden Test in ein tmp-Verzeichnis um. Ohne das schreiben Engine-Tests,
     die nur PROJECTS_DIR isolieren, Run-Records ins echte fabrikant/runs/ (sichtbar
     in `fabrikant runs` / UI). Tests, die eigene Pfade brauchen, überschreiben sie
@@ -150,14 +131,11 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_templ
     # Worktrees nie in die echten Wurzeln (XDG-State bzw. Legacy im Repo) schreiben/aufräumen.
     monkeypatch.setattr(config, "WORKTREES_DIR", home / "worktrees")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", home / "legacy-worktrees")
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(home / "sessionlog.db"))
-    # The default DB (SQLite) lives in the isolated state dir; backend choice: see `run_store_name`.
-    monkeypatch.setenv(config.RUN_STORE_ENV, run_store_name)
+    monkeypatch.delenv("FABRIKANT_RUN_STORE", raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
-    monkeypatch.setattr(sessionlog, "_conn", None)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
 
 
@@ -208,9 +186,9 @@ def _dispose_sql_stores():
 
 
 @pytest.fixture
-def store_backend(run_store_name, runs_dir):
-    """Active run store backend (``json`` | ``sql``) of a test that runs on every backend (ADR 0034)."""
-    return run_store_name
+def store_backend(runs_dir):
+    """The run store backend under test — SQL is the only backend (#62)."""
+    return "sql"
 
 
 @pytest.fixture

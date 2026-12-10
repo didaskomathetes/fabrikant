@@ -410,6 +410,16 @@ All notable changes to fabrikant are documented here. The format follows
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
   compatibility wrapper that logs a warning, and will be rejected by a later release.
 
+### Removed
+
+- **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
+  `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
+  migration hint, instead of a deprecation warning. The local `sessionlog.db` fallback and the commands
+  `fabrikant import-runs` were removed; run history from before arrives via `fabrikant migrate-runs` (unchanged,
+  still reads the legacy `runs/*.json` and `sessionlog.db` read-only, and archives imported JSON to
+  `state/runs-archive/`). Run logs stay files. Memory and decision requests no longer answer "unsupported" —
+  they always live in the SQL store.
+
 ### Security
 
 - `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are

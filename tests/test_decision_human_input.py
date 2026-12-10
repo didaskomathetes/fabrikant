@@ -375,13 +375,6 @@ def test_the_item_of_a_run_is_in_its_triggers_repository(runs_dir):
     assert runlink.HUMAN_ANSWER_CTX not in nowhere.ctx
 
 
-@pytest.mark.run_stores(config.RUN_STORE_JSON)
-def test_without_the_sql_store_a_run_goes_on_without_an_answer(runs_dir):
-    rn = _Rn({"pr_number": "7"})
-    engine._grant_human_answer(rn)  # type: ignore[arg-type]
-    assert runlink.HUMAN_ANSWER_CTX not in rn.ctx and rn.lines == []
-
-
 # ── notifications ────────────────────────────────────────────────────────────
 
 

@@ -6,14 +6,12 @@ import json
 import subprocess
 import threading
 
-import pytest
 from helpers import approve_gate, stored_run
 
 from fabrikant import agent_state, config
 from fabrikant.engine import run_loop
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _git(cwd, *a):

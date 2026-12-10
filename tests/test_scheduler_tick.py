@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from helpers import put_run, stored_run
@@ -19,7 +17,6 @@ from fabrikant.scheduler import Scheduler
 from fabrikant.steps.notify import ChannelResult, alert_summary
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 class _FakeSched(Scheduler):
@@ -718,73 +715,6 @@ def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, capsys):
     assert "#9, #10" in capsys.readouterr().out
 
 
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="running")
-    _write_run(2, status="pass")
-    (tmp_path / "p" / "broken.json").write_text("{nicht json")
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1", "on_issue:#2"}
-    assert scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES) == {"on_issue:#1"}
-    assert scheduler.loop_run_triggers("missing", "l") == set()
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_unexpected_read_error_propagates(tmp_path, monkeypatch):
-    """Unerwartete Read-Fehler (z. B. PermissionError) propagieren — ein
-    unvollständiges Set würde die Reconcile-Idempotenz brechen (Doppel-Run)."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "boom.json").write_text("{}")
-
-    real_read_text = Path.read_text
-
-    def _boom(self, *args, **kwargs):
-        if self.name == "boom.json":
-            raise PermissionError("simulated")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", _boom)
-    with pytest.raises(PermissionError):
-        scheduler.loop_run_triggers("p", "l")
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_io_error_skipped(tmp_path, monkeypatch, capsys):
-    """I/O-Fehler (Datei zwischen glob und read gelöscht) werden übersprungen."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "gone.json").write_text("{}")
-
-    real_read_text = Path.read_text
-
-    def _gone(self, *args, **kwargs):
-        if self.name == "gone.json":
-            raise FileNotFoundError("simulated")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", _gone)
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1"}
-    out = capsys.readouterr().out
-    assert "gone.json" in out
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_wrong_toplevel_structure_skipped(tmp_path, monkeypatch, capsys):
-    """Syntaktisch gültiges JSON mit falscher Top-Level-Struktur (z. B. [],
-    null, String) wird übersprungen, statt mit AttributeError abzubrechen."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "list.json").write_text("[]")
-    (tmp_path / "p" / "null.json").write_text("null")
-    (tmp_path / "p" / "string.json").write_text('"boom"')
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1"}
-    out = capsys.readouterr().out
-    assert "list.json" in out
-    assert "null.json" in out
-    assert "string.json" in out
-
-
 def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, capsys):
     """Unerwarteter Fehler beim Lesen der Run-Records bricht den Reconcile-Poll
     ab (kein Feuer) — kein Doppel-Run, wenn ein Run-Record existiert."""
@@ -821,27 +751,6 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     assert rec["status"] == "error"
     assert "stale" in rec["error"]
     assert rec["failure_kind"] == "interrupted"  # ADR 0035: Dead-Man's-Switch → interrupted
-
-
-@pytest.mark.run_stores("json")
-def test_stale_runs_write_is_atomic(runs_dir, projects_dir, monkeypatch):
-    """Crash beim Rename: alter Record bleibt intakt (kein 0-Byte-/Halb-Record)."""
-    from datetime import datetime
-
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
-    rec = {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started}
-    (d / "r1.json").write_text(json.dumps(rec))
-
-    def _boom(self, target):
-        raise OSError("simulated crash")
-
-    monkeypatch.setattr(Path, "replace", _boom)
-    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
-    # I/O-Fehler beim Reap werden geschluckt (Run wird übersprungen), der alte Record bleibt intakt.
-    _FakeSched()._check_stale_runs()
-    assert json.loads((d / "r1.json").read_text()) == rec
 
 
 def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -898,21 +807,11 @@ def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):
     assert rec["status"] == "pass"
 
 
-@pytest.mark.run_stores("json")
-def test_stale_runs_skips_corrupt(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "bad.json").write_text("{not json")
-    s = _FakeSched()
-    s._check_stale_runs()  # darf nicht crashen
-
-
 def _reap_stale() -> list:
     _FakeSched()._check_stale_runs()
     return []
 
 
-@pytest.mark.run_stores("sql")
 @pytest.mark.parametrize("reap", [_reap_stale, runs.reap_orphaned_runs], ids=["stale", "orphaned"])
 def test_reaping_rolls_back_when_the_db_write_fails(projects_dir, monkeypatch, reap):
     """A failing transaction leaves run and child rows untouched (SQL counterpart of the atomic rename)."""
@@ -1009,8 +908,6 @@ def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     put_run("p", rec)
     put_run("p", appr)
     appr = stored_run("r2", "p")
-    if config.run_store_backend() == config.RUN_STORE_JSON:
-        (runs_dir / "p" / "broken.json").write_text("{nicht json")  # a broken record must not stop the reaper
     sent = []
     monkeypatch.setattr(scheduler, "_notify", lambda spec, r, **kw: sent.append(1) or [])
     assert runs.reap_orphaned_runs() == ["r1"]
@@ -1025,24 +922,8 @@ def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     assert active == {"on_pr:#2"}
 
 
-@pytest.mark.run_stores("json")
-def test_reap_orphaned_runs_write_failure_keeps_record(runs_dir, monkeypatch):
-    """Schlägt das atomare Schreiben fehl, bleibt der alte Record intakt und wird übersprungen."""
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    rec = {"id": "r1", "project": "p", "loop": "l", "status": "running"}
-    (d / "r1.json").write_text(json.dumps(rec))
-
-    def boom(self, target):
-        raise OSError("rename failed")
-
-    monkeypatch.setattr(Path, "replace", boom)
-    assert runs.reap_orphaned_runs() == []
-    assert json.loads((d / "r1.json").read_text()) == rec
-
-
 def test_reap_orphaned_runs_no_runs_dir(tmp_path, monkeypatch):
-    from fabrikant import config, runs
+    from fabrikant import runs
 
     monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "missing")
     assert runs.reap_orphaned_runs() == []

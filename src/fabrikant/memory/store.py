@@ -24,7 +24,7 @@ from .. import config
 from ..i18n import t
 from ..runmodel import MemoryStatus
 from ..runschema import memories, memory_scopes, memory_tags
-from .model import MemoryContent, MemoryNotFound, MemoryUnsupported, MemoryVersion, ScopeBinding, valid_memory_id
+from .model import MemoryContent, MemoryNotFound, MemoryVersion, ScopeBinding, valid_memory_id
 
 DEFAULT_PAGE = 50
 MAX_PAGE = 200
@@ -234,9 +234,7 @@ class MemoryStore:
 
 
 def memory_store() -> MemoryStore:
-    """The store of the active run-store backend; the JSON store refuses with a clear error."""
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        raise MemoryUnsupported(t("memory.json_store", env=config.RUN_STORE_ENV))
+    """The memory store on the SQL run store."""
     from ..runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 
     return MemoryStore(store_for_url(config.db_url()))

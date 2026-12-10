@@ -139,11 +139,6 @@ def test_decision_requests_are_filtered_by_the_period():
     assert len(dashboard.decision_requests("p", "", "") or []) == 3
 
 
-@pytest.mark.run_stores("json")
-def test_json_store_has_no_decision_requests():
-    assert dashboard.decision_requests(None, "", "") is None
-
-
 def test_api_serves_the_filtered_report_and_rejects_a_bad_date(live_server):
     put_run("p", {"id": "a", "project": "p", "loop": "l", "status": "pass", "started": "2026-01-02T10:00:00Z"})
     url = live_server()

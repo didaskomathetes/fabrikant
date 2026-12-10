@@ -5,13 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import pytest
 from helpers import put_run
 
 from fabrikant import runs
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _write(runs_dir, project, rid, status="pass", loop="l", log=None):
@@ -97,24 +95,6 @@ def test_list_runs_limit(runs_dir):
     assert len(out) == 3
 
 
-@pytest.mark.run_stores("json")
-def test_list_runs_skips_corrupt(runs_dir):
-    _write(runs_dir, "p", "r1")
-    d = runs_dir / "p"
-    (d / "bad.json").write_text("{not json")
-    out = runs.list_runs("p")
-    assert [r["id"] for r in out] == ["r1"]
-
-
-@pytest.mark.run_stores("json")
-@pytest.mark.parametrize("payload", ["[]", "null", '"str"', "42"])
-def test_list_runs_skips_non_object_json(runs_dir, payload):
-    _write(runs_dir, "p", "r1")
-    (runs_dir / "p" / "bad.json").write_text(payload)
-    assert [r["id"] for r in runs.list_runs("p")] == ["r1"]
-    assert runs.pending_approvals("p") == []
-
-
 def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
     """Ein seltener Loop bleibt sichtbar, auch wenn viele neuere Runs anderer
     Loops folgen (früher: nur die 20 neuesten → "nie gelaufen")."""
@@ -141,19 +121,6 @@ def test_last_run_per_loop_skips_records_without_loop(runs_dir):
     del rec["loop"]
     put_run("p", rec)
     assert runs.last_run_per_loop(runs.load_runs("p")) == {}
-
-
-@pytest.mark.run_stores("json")
-def test_last_run_per_loop_ignores_records_without_valid_id(runs_dir):
-    """Ein neueres, aber id-loses Record verdrängt den letzten gültigen Run nicht."""
-    _write(runs_dir, "p", "r-ok", loop="lint")
-    (runs_dir / "p" / "broken.json").write_text(
-        json.dumps({"loop": "lint", "status": "pass", "started": "2099-01-01T00:00:00Z"})
-    )
-    (runs_dir / "p" / "badid.json").write_text(
-        json.dumps({"id": 7, "loop": "lint", "status": "pass", "started": "2099-01-01T00:00:00Z"})
-    )
-    assert runs.last_run_per_loop(runs.load_runs("p"))["lint"]["id"] == "r-ok"
 
 
 def test_last_run_per_loop_picks_newest_regardless_of_order():
@@ -212,37 +179,6 @@ def test_pending_approvals_sorted_newest_first(runs_dir):
     assert [r["id"] for r in out] == ["new", "old"]
 
 
-@pytest.mark.run_stores("json")
-def test_pending_approvals_skips_corrupt_and_strips_steps_output(runs_dir):
-    _write(runs_dir, "p", "r1", status="needs_approval")
-    d = runs_dir / "p"
-    (d / "bad.json").write_text("{not json")
-    (d / "r2.json").write_text(json.dumps({"id": "r2", "status": "needs_approval", "steps_output": "x" * 100}))
-    out = runs.pending_approvals("p")
-    assert {r["id"] for r in out} == {"r1", "r2"}
-    assert all("steps_output" not in r for r in out)
-
-
-@pytest.mark.run_stores("json")
-def test_pending_approvals_tolerates_non_string_started(runs_dir):
-    _write(runs_dir, "p", "r1", status="needs_approval")
-    (runs_dir / "p" / "r2.json").write_text(json.dumps({"id": "r2", "status": "needs_approval", "started": 42}))
-    assert {r["id"] for r in runs.pending_approvals("p")} == {"r1", "r2"}
-    assert {r["id"] for r in runs.list_runs("p")} == {"r1", "r2"}
-
-
-@pytest.mark.run_stores("json")
-def test_load_records_propagates_unexpected_io_errors(runs_dir, monkeypatch):
-    _write(runs_dir, "p", "r1", status="needs_approval")
-
-    def boom(self, *a, **k):
-        raise PermissionError("denied")
-
-    monkeypatch.setattr(runs.Path, "read_text", boom)
-    with pytest.raises(PermissionError):
-        runs.pending_approvals("p")
-
-
 def test_pending_approvals_empty(runs_dir):
     _write(runs_dir, "p", "r1", status="pass")
     assert runs.pending_approvals("p") == []
@@ -282,13 +218,6 @@ def test_get_run_log_invalid_id(runs_dir):
 
 
 # ---------------------------------------------------------------- List/Get ignorieren .tmp-Rückstände
-@pytest.mark.run_stores("json")
-def test_list_get_ignore_stray_tmp(runs_dir):
-    """Eine verwaiste .tmp (Crash-Rückstand) stört List/Get nicht."""
-    _write(runs_dir, "p", "r1")
-    (runs_dir / "p" / "r1.json.tmp").write_text("{partial")
-    assert [r["id"] for r in runs.list_runs("p")] == ["r1"]
-    assert runs.get_run("r1", "p")["status"] == "pass"
 
 
 def test_claim_run_registered_waiter_is_consumed(runs_dir):
@@ -298,16 +227,6 @@ def test_claim_run_registered_waiter_is_consumed(runs_dir):
     assert claim is not None
     assert not runs.has_priority_waiter("reg")
     claim.release()
-
-
-@pytest.mark.run_stores("json")
-def test_pending_approvals_skips_records_without_valid_id(runs_dir):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "noid.json").write_text(json.dumps({"status": "needs_approval", "started": "2024-01-01"}))
-    (d / "badid.json").write_text(json.dumps({"id": 5, "status": "needs_approval"}))
-    (d / "ok.json").write_text(json.dumps({"id": "ok", "status": "needs_approval"}))
-    assert [r["id"] for r in runs.pending_approvals("p")] == ["ok"]
 
 
 # ---------------------------------------------------------------- Projekt-Traversal
@@ -327,35 +246,6 @@ def test_project_traversal_rejected(runs_dir):
         assert runs.get_run("r1", bad) is None
         assert runs.get_run_log("r1", bad) is None
         assert runs.list_runs(bad) == []
-
-
-@pytest.mark.run_stores("json")
-@pytest.mark.parametrize("bad_loop", [["a"], {"a": 1}, 7, "", None])
-def test_last_run_per_loop_skips_non_string_loop(runs_dir, bad_loop):
-    """Beschädigte `loop`-Werte (unhashbar/numerisch/leer) kippen die Projektion nicht."""
-    rec = _write(runs_dir, "p", "r-bad")
-    rec["loop"] = bad_loop
-    (runs_dir / "p" / "r-bad.json").write_text(json.dumps(rec))
-    _write(runs_dir, "p", "r-ok", loop="ok")
-    assert list(runs.last_run_per_loop(runs.load_runs("p"))) == ["ok"]
-
-
-@pytest.mark.run_stores("json")
-def test_last_run_per_loop_skips_unloadable_and_normalizes_fields(runs_dir):
-    """Unbekannter Status → Record nicht ladbar (kein "null"-Badge); beschädigtes `finished` → ""."""
-    bad = _write(runs_dir, "p", "r-bad", loop="l")
-    bad.update(status=5, started="2099-01-01T00:00:00Z")
-    (runs_dir / "p" / "r-bad.json").write_text(json.dumps(bad))
-    ok = _write(runs_dir, "p", "r-ok", loop="l")
-    ok["finished"] = ["x"]
-    (runs_dir / "p" / "r-ok.json").write_text(json.dumps(ok))
-    assert runs.last_run_per_loop(runs.load_runs("p"))["l"] == {
-        "status": "pass",
-        "finished": "",
-        "id": "r-ok",
-        "failure_kind": "",
-        "approval_queued": "",
-    }
 
 
 # ---------------------------------------------------------------- exclusive_group

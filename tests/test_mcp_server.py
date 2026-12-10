@@ -21,7 +21,6 @@ from fabrikant import mcp_server as mcp
 from fabrikant.secrets import MASKED_VALUE, redact_secret_keys
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -344,26 +343,8 @@ def test_queue_status(monkeypatch, projects_dir, runs_dir):
 
 
 # -------------------------------------------------------- tool handlers: approvals
-@pytest.mark.run_stores("json")
-def test_list_approvals_redacts_note_and_approval(projects_dir, runs_dir):
-    _write_spec(projects_dir, "p")
-    _write_run(
-        runs_dir,
-        "p",
-        "r1",
-        status="needs_approval",
-        note="token=abc123secret",
-        approval={"cmd": "curl -H 'Bearer abcdefgh12345678'", "auth": "x"},
-    )
-    res = mcp.list_approvals("p")
-    dumped = json.dumps(res.model_dump())
-    assert "abc123secret" not in dumped and "abcdefgh12345678" not in dumped
-    assert res.approvals[0].approval["auth"] == MASKED_VALUE
-
-
-@pytest.mark.run_stores("sql")
 def test_list_approvals_redacts_typed_approval_fields(projects_dir, runs_dir):
-    """SQL counterpart of the free-form test above: only the typed approval fields exist there."""
+    """Note and approval fields are redacted; only the typed approval fields exist in the store."""
     _write_spec(projects_dir, "p")
     approval = {"what": "curl -H 'Bearer abcdefgh12345678'", "why": "token=abc123secret"}
     _write_run(runs_dir, "p", "r1", status="needs_approval", note="token=abc123secret", approval=approval)

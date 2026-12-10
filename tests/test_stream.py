@@ -11,7 +11,6 @@ from helpers import put_run
 from fabrikant import secrets, sessionlog, stream
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 RID = "20260101T000000Z-s"
 SECRET = "s3cr3t-value-123456"
@@ -34,14 +33,6 @@ def _parse(events):
         f = dict(line.split(": ", 1) for line in e.strip().splitlines())
         out.append((f["event"], f.get("id"), json.loads(f["data"])))
     return out
-
-
-@pytest.fixture
-def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(tmp_path / "sl" / "t.db"))
-    monkeypatch.setattr(sessionlog, "_conn", None)
-    yield
-    monkeypatch.setattr(sessionlog, "_conn", None)
 
 
 @pytest.mark.parametrize("raw,exp", [(None, 0), ("", 0), ("12", 12), (" 7 ", 7), ("-3", 0), ("x", 0)])
@@ -180,7 +171,7 @@ def test_read_chunk_missing_file(tmp_path):
 
 
 # ---------------------------------------------------------------- Transkript
-def test_transcript_roles_and_pagination(fresh_db):
+def test_transcript_roles_and_pagination():
     put_run("p", {"id": RID, "status": "running"})  # the SQL session log hangs off the run
     lg = sessionlog.SessionLog(RID, "p", "l")
     lg.start()
@@ -195,12 +186,12 @@ def test_transcript_roles_and_pagination(fresh_db):
     assert sessionlog.transcript("other") == []
 
 
-@pytest.mark.run_stores("json")
-def test_transcript_db_error_returns_empty(fresh_db, monkeypatch):
-    def boom(*a, **k):
-        raise sessionlog.sqlite3.Error("x")
+def test_transcript_db_error_returns_empty(monkeypatch):
+    class _Broken:
+        def events(self, *a, **k):
+            raise RuntimeError("x")
 
-    monkeypatch.setattr(sessionlog, "connect", boom)
+    monkeypatch.setattr(sessionlog, "_sql_log", lambda: _Broken())
     assert sessionlog.transcript(RID) == []
 
 
@@ -234,7 +225,7 @@ def test_stream_endpoint_unknown_run_404(base):
     assert _get(base, "/api/run/nope/stream")[0] == 404
 
 
-def test_transcript_endpoint(base, runs_dir, fresh_db):
+def test_transcript_endpoint(base, runs_dir):
     _write(runs_dir, "pass", "x\n")
     lg = sessionlog.SessionLog(RID, "p", "l")
     lg.start()

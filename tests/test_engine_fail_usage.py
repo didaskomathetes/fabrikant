@@ -10,13 +10,10 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from fabrikant import engine, sessionlog
 from fabrikant.engine import run_loop
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 USAGE = {"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5}
 

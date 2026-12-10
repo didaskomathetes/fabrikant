@@ -32,7 +32,6 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
-| `import-runs` | Import run JSON files into the session log of the JSON run store (ADR 0002) |
 | `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
 | `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
 | `resume <project> [<loop>]` | Resume project/loop |
@@ -110,6 +109,6 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
   ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers
-  (ADR 0051). `migrate-runs`, `import-runs` and `retry-backfill` are one-off data migrations ([runs](runs.md)).
+  (ADR 0051). `migrate-runs` and `retry-backfill` are one-off data migrations ([runs](runs.md)).
 
 Exit codes of `golden`/`eval`: 0 ok / no regression, 1 regression, 2 error or inconclusive.

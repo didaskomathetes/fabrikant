@@ -11,7 +11,6 @@ import json
 import os
 import urllib.request
 
-import pytest
 from helpers import approve_gate, gate_context, stored_run
 
 from fabrikant import llm
@@ -26,7 +25,6 @@ from fabrikant.engine import (
 )
 
 # The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
 
 
 def _write_spec(projects_dir, tmp_path, name, *, tier=None, github=None, steps_yaml):

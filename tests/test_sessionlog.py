@@ -1,30 +1,16 @@
-"""Tests: SQLite Session-Log (ADR 0002) — Schema, Lifecycle, Redaction,
-Importer, Engine-Wiring, Agent-Events."""
+"""Tests: SQL session log (ADR 0002) — Lifecycle, Redaction, Engine-Wiring, Agent-Events.
+
+The session log lives in the SQL run store (#62): the session is the run, there is no
+local ``sessionlog.db`` projection to check."""
 
 import json
-import sqlite3
 
-import pytest
 from helpers import put_run, stored_run
 
-from fabrikant import config, secrets, sessionlog
+from fabrikant import secrets, sessionlog
 from fabrikant.engine import run_loop
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
-
-
-@pytest.fixture
-def fresh_db(tmp_path, monkeypatch):
-    """Frisches Session-Log-File pro Test (Global-Connection reset)."""
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(tmp_path / "sl" / "test.db"))
-    monkeypatch.setattr(sessionlog, "_conn", None)
-    yield sessionlog.connect()
-    monkeypatch.setattr(sessionlog, "_conn", None)
-
-
-# Events, checkpoints and artifacts are read through ``session_log_dump`` (both backends). The ``sessions``
-# table is the JSON backend's projection of the run; with the SQL store the session is the run itself.
+# Events, checkpoints and artifacts are read through ``session_log_dump``.
 
 
 def _events(sid):
@@ -39,56 +25,37 @@ def _checkpoints(sid):
     return sessionlog.session_log_dump(sid)["checkpoints"]
 
 
-def _has_session_table():
-    return config.run_store_backend() == config.RUN_STORE_JSON
-
-
 def _session_log(sid, project="proj", loop="loop", **kwargs):
     """Session log of a stored run (the SQL store hangs the log off the run)."""
     put_run(project, {"id": sid, "loop": loop, "status": "running"})
     return sessionlog.SessionLog(sid, project, loop, **kwargs)
 
 
-# ---------------------------------------------------------------- Schema
-@pytest.mark.run_stores("json")
-def test_schema_created(fresh_db):
-    tables = {r[0] for r in fresh_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"sessions", "events", "artifacts", "checkpoints"} <= tables
-
-
 # ---------------------------------------------------------------- Lifecycle
-def test_lifecycle(fresh_db):
+def test_lifecycle():
     lg = _session_log("s1", trigger="cron", spec_hash="abc")
     lg.start()
     lg.event("step_start", step_name="a", step_type="shell")
     lg.event("step_done", step_name="a", step_type="shell", status="pass", duration_s=1.0)
     lg.checkpoint(0, "a", "pass", duration_s=1.0)
     lg.artifact("a", "report", "/tmp/x.md")
-    lg.finish("pass", tokens_in=10, tokens_out=5, cost_usd=0.001)
+    lg.finish("pass")
 
-    if _has_session_table():
-        row = fresh_db.execute(
-            "SELECT status, tokens_in, tokens_out, cost_usd, source FROM sessions WHERE session_id='s1'"
-        ).fetchone()
-        assert row == ("pass", 10, 5, 0.001, "native")
     assert _events("s1") == ["run_start", "step_start", "step_done", "run_end"]
     assert [(c["step_idx"], c["step_name"], c["status"]) for c in _checkpoints("s1")] == [(0, "a", "pass")]
     artifacts = sessionlog.session_log_dump("s1")["artifacts"]
     assert [(a["kind"], a["path"]) for a in artifacts] == [("report", "/tmp/x.md")]
 
 
-def test_set_status_without_run_end(fresh_db):
+def test_set_status_without_run_end():
     lg = _session_log("s2")
     lg.start()
     lg.set_status("needs_approval")
     lg.event("approval", step_name="a")
-    if _has_session_table():
-        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='s2'").fetchone()[0]
-        assert status == "needs_approval"
     assert _events("s2") == ["run_start", "approval"]
 
 
-def test_reap_orphaned_run_finishes_sessionlog(fresh_db):
+def test_reap_orphaned_run_finishes_sessionlog():
     from fabrikant import runs
 
     lg = _session_log("orphan-1")
@@ -98,22 +65,8 @@ def test_reap_orphaned_run_finishes_sessionlog(fresh_db):
     record = stored_run("orphan-1", "proj")
     assert record["status"] == "error"
     assert _events("orphan-1") == ["run_start"]
-    if _has_session_table():
-        row = fresh_db.execute("SELECT status, finished_at FROM sessions WHERE session_id='orphan-1'").fetchone()
-        assert row == ("error", record["finished"])
 
 
-@pytest.mark.run_stores("json")
-def test_finish_orphaned_run_sqlite_error_warns(monkeypatch, capsys):
-    def boom():
-        raise sqlite3.OperationalError("disk I/O error")
-
-    monkeypatch.setattr(sessionlog, "connect", boom)
-    sessionlog.finish_orphaned_run("x", "2026-01-01T00:00:00")  # darf nicht werfen
-    assert "disk I/O error" in capsys.readouterr().out
-
-
-@pytest.mark.run_stores("json")
 def test_serve_reaps_before_scheduler(monkeypatch):
     from fabrikant import server
 
@@ -140,7 +93,7 @@ def test_serve_reaps_before_scheduler(monkeypatch):
     assert order.index("scheduler") > order.index("queued")
 
 
-def test_resume_no_seq_collision(fresh_db):
+def test_resume_no_seq_collision():
     # Review M1/L3: Resume setzt den seq-Counter an, Status zurück auf running,
     # keine doppelte sessions-Zeile.
     lg = _session_log("r1")
@@ -154,14 +107,9 @@ def test_resume_no_seq_collision(fresh_db):
     seqs = [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]]
     assert len(seqs) == len(set(seqs)) and seqs == sorted(seqs)  # eindeutig + monoton
     assert len(seqs) == 5
-    if _has_session_table():
-        n = fresh_db.execute("SELECT COUNT(*) FROM sessions WHERE session_id='r1'").fetchone()[0]
-        assert n == 1
-        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id='r1'").fetchone()[0]
-        assert status == "pass"
 
 
-def test_checkpoint_duplicate_kept(fresh_db):
+def test_checkpoint_duplicate_kept():
     # Review M3: append-only — Dup-Checkpoint (Step-Rerun) bleibt das alte.
     lg = _session_log("s9")
     lg.start()
@@ -172,96 +120,13 @@ def test_checkpoint_duplicate_kept(fresh_db):
 
 
 # ---------------------------------------------------------------- Redaction
-def test_event_data_redacted(fresh_db, monkeypatch):
+def test_event_data_redacted(monkeypatch):
     monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
     lg = _session_log("s3")
     lg.start()
     lg.event("step_done", step_name="a", status="pass", output="PASS=geheim-wert-123 ok")
     blobs = [e["data"] for e in sessionlog.session_log_dump("s3")["events"]]
     assert blobs and all("geheim-wert-123" not in b for b in blobs)
-
-
-# ---------------------------------------------------------------- Importer
-def _fake_run(sid="old-1", status="pass"):
-    return {
-        "id": sid,
-        "project": "oldproj",
-        "loop": "l",
-        "trigger": "cron",
-        "status": status,
-        "spec_hash": "abc",
-        "started": "2026-01-01T00:00:00+00:00",
-        "finished": "2026-01-01T00:00:10+00:00",
-        "steps": [
-            {"name": "a", "type": "shell", "status": "pass", "duration_s": 1.0, "summary": "ok"},
-            {"name": "b", "type": "shell", "status": "fail", "duration_s": 2.0, "summary": "nope"},
-        ],
-    }
-
-
-@pytest.mark.run_stores("json")
-def test_import_runs(fresh_db, runs_dir):
-    d = runs_dir / "oldproj"
-    d.mkdir()
-    (d / "old-1.json").write_text(json.dumps(_fake_run()))
-    assert sessionlog.import_runs(runs_dir) == 1
-    row = fresh_db.execute("SELECT source, status FROM sessions WHERE session_id='old-1'").fetchone()
-    assert row == ("import", "pass")
-    assert _events("old-1") == ["step_done", "step_done"]
-    cps = fresh_db.execute(
-        "SELECT step_idx, status FROM checkpoints WHERE session_id='old-1' ORDER BY step_idx"
-    ).fetchall()
-    assert cps == [(0, "pass")]  # nur der pass-Step wird gecheckpointet
-    # Idempotenz
-    assert sessionlog.import_runs(runs_dir) == 0
-
-
-@pytest.mark.run_stores("json")
-def test_import_skips_native_sessions(fresh_db, runs_dir):
-    lg = sessionlog.SessionLog("native-1", "p", "l")
-    lg.start()
-    d = runs_dir / "p"
-    d.mkdir()
-    (d / "native-1.json").write_text(json.dumps(_fake_run(sid="native-1")))
-    assert sessionlog.import_runs(runs_dir) == 0
-    status = fresh_db.execute("SELECT source, status FROM sessions WHERE session_id='native-1'").fetchone()
-    assert status == ("native", "running")
-
-
-@pytest.mark.run_stores("json")
-def test_import_best_effort_connect(fresh_db, runs_dir, monkeypatch):
-    # Review M2: Connect-Fehler → 0, keine Exception.
-    def _boom(*a, **k):
-        raise sqlite3.OperationalError("defekt")
-
-    monkeypatch.setattr(sessionlog, "connect", _boom)
-    assert sessionlog.import_runs(runs_dir) == 0
-
-
-@pytest.mark.run_stores("json")
-def test_import_skips_broken_files(fresh_db, runs_dir):
-    # Review M2: defekte Dateien werden übersprungen, gute landen.
-    d = runs_dir / "oldproj"
-    d.mkdir()
-    (d / "ok-1.json").write_text(json.dumps(_fake_run(sid="ok-1")))
-    (d / "bad-1.json").write_text("{defekt")
-    (d / "no-id.json").write_text(json.dumps({"steps": []}))
-    assert sessionlog.import_runs(runs_dir) == 1
-    row = fresh_db.execute("SELECT source FROM sessions WHERE session_id='ok-1'").fetchone()
-    assert row == ("import",)
-
-
-@pytest.mark.run_stores("json")
-def test_import_backfills_usage(fresh_db, runs_dir):
-    # Review L6: importierte Sessions tragen die Step-Usage-Summen.
-    rec = _fake_run(sid="u-1")
-    rec["steps"][0]["usage"] = {"prompt_tokens": 7, "completion_tokens": 3, "cost_usd": 0.002}
-    d = runs_dir / "oldproj"
-    d.mkdir()
-    (d / "u-1.json").write_text(json.dumps(rec))
-    assert sessionlog.import_runs(runs_dir) == 1
-    row = fresh_db.execute("SELECT tokens_in, tokens_out, cost_usd FROM sessions WHERE session_id='u-1'").fetchone()
-    assert row == (7, 3, 0.002)
 
 
 # ---------------------------------------------------------------- Engine
@@ -275,19 +140,16 @@ def _write_spec(projects_dir, tmp_path, name, steps_yaml):
     return root
 
 
-def test_engine_writes_sessionlog(fresh_db, projects_dir, tmp_path):
+def test_engine_writes_sessionlog(projects_dir, tmp_path):
     _write_spec(projects_dir, tmp_path, "slproj", "- name: ok\n  type: shell\n  cmd: echo hi\n")
     rec = run_loop("slproj", "s", trigger="test")
     assert rec["status"] == "pass"
     assert stored_run(rec["id"])["status"] == "pass"
-    if _has_session_table():
-        query = "SELECT status, tokens_in, source FROM sessions WHERE session_id=?"
-        assert fresh_db.execute(query, (rec["id"],)).fetchone() == ("pass", 0, "native")
     assert _events(rec["id"]) == ["run_start", "step_start", "step_done", "run_end"]
     assert [(c["step_name"], c["status"]) for c in _checkpoints(rec["id"])] == [("ok", "pass")]
 
 
-def test_engine_approval_event(fresh_db, projects_dir, tmp_path):
+def test_engine_approval_event(projects_dir, tmp_path):
     _write_spec(
         projects_dir,
         tmp_path,
@@ -297,9 +159,6 @@ def test_engine_approval_event(fresh_db, projects_dir, tmp_path):
     rec = run_loop("gateproj", "s", trigger="test")
     assert rec["status"] == "needs_approval"
     assert stored_run(rec["id"])["status"] == "needs_approval"
-    if _has_session_table():
-        status = fresh_db.execute("SELECT status FROM sessions WHERE session_id=?", (rec["id"],)).fetchone()[0]
-        assert status == "needs_approval"
     assert "approval" in _events(rec["id"])
 
 
@@ -350,7 +209,7 @@ class _FakeOpenCode:
         pass
 
 
-def test_agent_events_landed(fresh_db, projects_dir, tmp_path, monkeypatch):
+def test_agent_events_landed(projects_dir, tmp_path, monkeypatch):
     import fabrikant.steps.agent as agent_mod
     from fabrikant.backends import registry
 
@@ -371,9 +230,6 @@ def test_agent_events_landed(fresh_db, projects_dir, tmp_path, monkeypatch):
     assert tools == ["read", "bash"]  # Dedupe: read nur einmal
     # keine Doppelzählung
     assert sessionlog.session_totals(rec["id"]) == {"tokens_in": 10, "tokens_out": 5, "cost_usd": 0.001}
-    if _has_session_table():
-        query = "SELECT tokens_in, tokens_out, cost_usd FROM sessions WHERE session_id=?"
-        assert fresh_db.execute(query, (rec["id"],)).fetchone() == (10, 5, 0.001)
 
 
 class _FlakyTranscriptOpenCode(_FakeOpenCode):
@@ -392,7 +248,7 @@ class _FlakyTranscriptOpenCode(_FakeOpenCode):
         return next(self._transcripts, [])
 
 
-def test_agent_empty_transcript_poll_does_not_duplicate_tools(fresh_db, projects_dir, tmp_path, monkeypatch):
+def test_agent_empty_transcript_poll_does_not_duplicate_tools(projects_dir, tmp_path, monkeypatch):
     import fabrikant.steps.agent as agent_mod
     from fabrikant.backends import registry
 
@@ -412,7 +268,7 @@ def test_agent_empty_transcript_poll_does_not_duplicate_tools(fresh_db, projects
     assert [t["tool"] if isinstance(t, dict) else t for t in tools] == ["read", "bash"]
 
 
-def test_agent_usage_in_run_record(fresh_db, projects_dir, tmp_path, monkeypatch):
+def test_agent_usage_in_run_record(projects_dir, tmp_path, monkeypatch):
     import fabrikant.steps.agent as agent_mod
     from fabrikant.backends import registry
 
@@ -444,7 +300,7 @@ class _ToolCallsOpenCode(_FakeOpenCode):
         )
 
 
-def test_agent_trace_records_tool_arguments(fresh_db, projects_dir, tmp_path, monkeypatch):
+def test_agent_trace_records_tool_arguments(projects_dir, tmp_path, monkeypatch):
     """A backend's `tool_calls` (name + arguments) reach the trace instead of the bare tool names."""
     import fabrikant.steps.agent as agent_mod
     from fabrikant.backends import registry
@@ -476,7 +332,7 @@ class _FlakyDetailedOpenCode(_FakeOpenCode):
         self._seq = iter([running, {**done, "tokens": {}, "cost": 0.0}])
 
 
-def test_agent_trace_tool_calls_not_duplicated_across_polls(fresh_db, projects_dir, tmp_path, monkeypatch):
+def test_agent_trace_tool_calls_not_duplicated_across_polls(projects_dir, tmp_path, monkeypatch):
     import fabrikant.steps.agent as agent_mod
     from fabrikant.backends import registry
 
