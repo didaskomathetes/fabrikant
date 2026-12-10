@@ -1,0 +1,14 @@
+{{- /* The one source of truth for the egress allowlist (issue: several places that can disagree):
+       `egressProxy.allowlist` is rendered into this ConfigMap once. The proxy's init container (its filter)
+       and the execution pods (the worker's env, fabrikant.k8s.manifests) read the same key, so adding a host
+       here is the only change. The value is the comma-separated list fabrikant.egress.load_allowlist reads
+       (`FABRIKANT_EGRESS_ALLOWLIST`); an empty list means the built-in domains only. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "steps.allowlistConfigMap" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+data:
+  # The key is the variable fabrikant.egress reads (fabrikant.egress.ALLOWLIST_VAR); the tests check they match.
+  FABRIKANT_EGRESS_ALLOWLIST: {{ join "," .Values.egressProxy.allowlist | quote }}

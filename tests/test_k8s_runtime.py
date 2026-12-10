@@ -210,7 +210,7 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert secrets["emptyDir"]["medium"] == "Memory"
     assert container["resources"]["limits"] == {"memory": "4Gi", "cpu": "2"}
     assert {"name": "helper-0", "mountPath": str(tmp_path)} in container["volumeMounts"]
-    env = {e["name"]: e["value"] for e in container["env"]}
+    env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
     assert env["HTTPS_PROXY"] == env["https_proxy"] == SETTINGS.proxy_url and env["HOME"] == "/home/agent"
     assert "TOKEN" not in json.dumps(pod)  # only keys travel in the request, and not even those in the pod
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)

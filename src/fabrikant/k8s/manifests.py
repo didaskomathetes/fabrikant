@@ -23,7 +23,7 @@ import os
 import re
 from typing import Any
 
-from .. import sandbox
+from .. import egress, sandbox
 from . import netcheck
 from .request import PodRequest, pod_name, session_label
 from .settings import PROFILE_CHAT, K8sSettings, proxy_address
@@ -148,6 +148,14 @@ def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
     return env
 
 
+def allowlist_configmap(settings: K8sSettings) -> str:
+    """Name of the ConfigMap that holds the installation's single egress allowlist value
+    (``deploy/helm/fabrikant-steps``, ``steps.allowlistConfigMap``): the chart renders
+    ``egressProxy.allowlist`` into it once, and the proxy's init container and the execution pods read it
+    from there — the worker's check and the proxy filter cannot disagree about the value."""
+    return f"{settings.installation.lower()}-egress-allowlist"
+
+
 def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict[str, Any]:
     """Init container that fails the pod unless network isolation is in force (``settings.isolated``).
 
@@ -199,13 +207,32 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
+    env: list[dict[str, Any]] = [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()]
+    if req.profile != PROFILE_CHAT:
+        # The single egress allowlist value (the steps chart's ConfigMap, allowlist_configmap): the worker's
+        # env, the proxy filter and the proxy init container all read the one value, so a host added there
+        # works in the check and in the proxy. Optional: a steps chart without the ConfigMap leaves it unset
+        # (the built-in allowlist, as that chart's proxy then renders). Chat pods are left out: the chat
+        # proxy has its own list (FABRIKANT_CHAT_EGRESS_ALLOWLIST) and ignores this one.
+        env.append(
+            {
+                "name": egress.ALLOWLIST_VAR,
+                "valueFrom": {
+                    "configMapKeyRef": {
+                        "name": allowlist_configmap(settings),
+                        "key": egress.ALLOWLIST_VAR,
+                        "optional": True,
+                    }
+                },
+            }
+        )
     container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,
         "imagePullPolicy": settings.pull_policy,
         "command": ["sh", "-c", HOLD_SCRIPT],
         "workingDir": sandbox.WORK_DIR,
-        "env": [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()],
+        "env": env,
         "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
         "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],

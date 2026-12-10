@@ -113,6 +113,27 @@ def test_the_proxy_cannot_reach_special_purpose_ranges_by_default(needs_helm):
     assert expected | {"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"} <= excepted
 
 
+# ── the single egress allowlist value (one chart value feeds the worker env, the proxy filter, the init container) ──
+def test_the_allowlist_configmap_carries_the_one_value(needs_helm):
+    """`egressProxy.allowlist` lands in the ConfigMap once; the proxy's init container reads it from there —
+    the chart, the server's pod manifest (fabrikant.k8s.manifests) and fabrikant.egress agree on name and key."""
+    assert egress.ALLOWLIST_VAR == "FABRIKANT_EGRESS_ALLOWLIST"  # the key the code reads (chart literal)
+    objects = _render("--set", "egressProxy.allowlist[0]=llm.example", "--set", "egressProxy.allowlist[1]=hf.co")
+    [cm] = _by_name(objects, "ConfigMap").values()
+    assert cm["metadata"]["name"] == manifests.allowlist_configmap(K8sSettings(namespace="steps", installation="inst"))
+    assert cm["data"] == {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example,hf.co"}
+    init = _by_name(objects, "Deployment")["steps-fabrikant-steps-egress-proxy"]["spec"]["template"]["spec"][
+        "initContainers"
+    ][0]
+    [entry] = [e for e in init["env"] if e["name"] == egress.ALLOWLIST_VAR]
+    assert entry["valueFrom"]["configMapKeyRef"] == {"name": cm["metadata"]["name"], "key": egress.ALLOWLIST_VAR}
+
+
+def test_the_allowlist_configmap_is_empty_by_default(needs_helm):
+    [cm] = _by_name(_render(), "ConfigMap").values()
+    assert cm["data"] == {"FABRIKANT_EGRESS_ALLOWLIST": ""}  # the built-in allowlist only
+
+
 # ── the chat profile (ADR 0078 "Chat copilot") ──
 CHAT = ["--set", "chat.enabled=true", "--set", "chat.mcpUrl=http://fab-chat-mcp.srv.svc:8766"]
 

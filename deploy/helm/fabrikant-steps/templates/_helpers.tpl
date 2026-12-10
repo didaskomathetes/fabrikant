@@ -55,6 +55,15 @@ capabilities:
 {{- printf "%s-chat-egress-proxy" (include "steps.fullname" .) }}
 {{- end }}
 
+{{/* The single egress allowlist value (one chart value, `egressProxy.allowlist`): it lands in this ConfigMap
+   and nowhere else as a list. The proxy's init container and the execution pods (the server's pod manifest,
+   fabrikant.k8s.manifests) read it from here, so worker check and proxy filter cannot disagree. The name is
+   derived from `installation` (the server's FABRIKANT_K8S_INSTALLATION) because the server must compute it
+   without knowing this release's name; lowercase: ConfigMap names are DNS-1123. */}}
+{{- define "steps.allowlistConfigMap" -}}
+{{- printf "%s-egress-allowlist" (.Values.installation | toString | lower) }}
+{{- end }}
+
 {{/* Chat pods (fabrikant.k8s.manifests.CHAT_COMPONENT) and their check pod: only the chat proxy. */}}
 {{- define "steps.chatComponents" -}}
 [chat-sandbox, chat-netcheck]

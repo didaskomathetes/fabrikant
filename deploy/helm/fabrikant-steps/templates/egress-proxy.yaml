@@ -37,8 +37,13 @@ spec:
           env:
             - {name: FABRIKANT_NO_ENV_FILE, value: "1"}
             - {name: FABRIKANT_HOME, value: /tmp}
+            # The single allowlist value (steps.allowlistConfigMap): the chart renders egressProxy.allowlist
+            # into that ConfigMap once; this container and the execution pods read it from there.
             - name: FABRIKANT_EGRESS_ALLOWLIST
-              value: {{ join "," $proxy.allowlist | quote }}
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "steps.allowlistConfigMap" . }}
+                  key: FABRIKANT_EGRESS_ALLOWLIST
           securityContext:
             {{- include "steps.containerSecurity" . | nindent 12 }}
           resources:

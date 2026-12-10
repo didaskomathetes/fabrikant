@@ -26,13 +26,17 @@ The execution pods themselves start with an **isolation gate** (an init containe
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and
 DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
 
-**Allowlist changes.** `egressProxy.allowlist` (and `chat.allowlist`) feed the proxy's filter only — rendered once
-at start by the init container, so a `helm upgrade` restarts the proxy pod (the values are hashed into a pod
-annotation). The worker's pre-flight check of an LLM connection's endpoint host reads its own
-`FABRIKANT_EGRESS_ALLOWLIST` (same loader, `fabrikant.egress`): add a new host to the chart value *and* to the
-worker's environment, then restart the worker. A host missing in the environment fails the connection before any
-request; a host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered` — fabrikant
-appends the host and the setting that controls it to that error. See [operations](../../../docs/operations.md).
+**Allowlist changes — one place, one restart.** `egressProxy.allowlist` (and `chat.allowlist`) is the only list
+to change: the chart renders `egressProxy.allowlist` once into the ConfigMap `<installation>-egress-allowlist`
+(the name `fabrikant.k8s.manifests.allowlist_configmap` computes from `FABRIKANT_K8S_INSTALLATION`), and the
+proxy's init container — which renders the filter at start — and every execution pod read that one key. The
+worker's env, the proxy filter and the init container therefore carry the same value and cannot disagree; a
+host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and fabrikant appends
+the refused host and the setting that controls it to that error. Add a host to the chart value and run
+`helm upgrade`: the values are hashed into a pod annotation, so the proxy pod restarts by itself (its filter is
+rendered once at start) — that is the only restart; the next execution pods pick the value up at creation. A
+host missing in the list fails the LLM connection's endpoint check before any request
+(`… is not on the egress allowlist`). See [operations](../../../docs/operations.md).
 
 ## Requirements
 

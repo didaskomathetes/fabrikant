@@ -82,7 +82,7 @@ def test_isolated_pod_starts_with_the_gate():
     assert gate["command"][:3] == ["python3", "-I", "-c"] and gate["command"][-1] == netcheck.GATE_FLAG
     assert gate["env"] == [{"name": netcheck.PROXY_ENV, "value": "10.0.0.5:8888"}]
     assert gate["securityContext"] == manifests.CONTAINER_SECURITY
-    env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+    env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"] if "value" in e}
     assert env["HTTPS_PROXY"] == "http://10.0.0.5:8888" and env["NO_PROXY"].startswith("localhost")
 
 
@@ -193,6 +193,27 @@ def test_the_execution_env_cannot_turn_isolation_off(monkeypatch):
     environ = KubernetesRuntime().process_env(step_env)
     settings = K8sSettings.from_env(ClientProcessEnv.from_environ(environ).client)
     assert settings.isolated and settings.proxy_url == ISOLATED[PROXY_URL_VAR] and settings.installation == "inst"
+
+
+# ── the single egress allowlist value: the execution pod reads the steps chart's ConfigMap ──
+def test_execution_pods_get_the_allowlist_from_the_steps_configmap():
+    settings = K8sSettings.from_env(ISOLATED)
+    pod = manifests.execution_pod(settings, REQ)
+    [entry] = [e for e in pod["spec"]["containers"][0]["env"] if e["name"] == "FABRIKANT_EGRESS_ALLOWLIST"]
+    assert entry["valueFrom"]["configMapKeyRef"] == {
+        "name": "inst-egress-allowlist",  # manifests.allowlist_configmap == the chart's steps.allowlistConfigMap
+        "key": "FABRIKANT_EGRESS_ALLOWLIST",
+        "optional": True,  # an older steps chart without the ConfigMap: unset, the built-in allowlist only
+    }
+    assert manifests.allowlist_configmap(settings) == "inst-egress-allowlist"
+
+
+def test_chat_pods_do_not_get_the_steps_allowlist():
+    """The chat proxy has its own list (FABRIKANT_CHAT_EGRESS_ALLOWLIST) and ignores the steps' one."""
+    settings = K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_CHAT_PROXY_URL": "http://10.0.0.9:8888"})
+    pod = manifests.execution_pod(settings, _chat_request())
+    names = {e["name"] for e in pod["spec"]["containers"][0]["env"]}
+    assert "FABRIKANT_EGRESS_ALLOWLIST" not in names
 
 
 # ── the chat profile (ADR 0078 "Chat copilot") ──
