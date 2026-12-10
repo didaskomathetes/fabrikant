@@ -306,7 +306,8 @@ def reject_run_store_env() -> None:
     """Fail when the removed ``FABRIKANT_RUN_STORE`` is still set (backend switch retired, #62).
 
     Any value fails — including ``sql`` (the default, so setting it is redundant) — with a pointer
-    to ``fabrikant migrate-runs`` for JSON history that was never imported."""
+    to ``fabrikant migrate-runs`` for JSON history that was never imported. The CLI exempts that
+    command: the escape hatch the hint points at must not be blocked by the guard."""
     value = os.environ.get(RUN_STORE_ENV, "").strip()
     if value:
         raise ValueError(t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value))

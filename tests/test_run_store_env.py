@@ -40,3 +40,21 @@ def test_mcp_entry_point_refuses_to_serve(monkeypatch):
 
     with pytest.raises(SystemExit):
         mcp_server.main()
+
+
+def test_migrate_runs_is_exempt_from_the_guard(monkeypatch):
+    """The rejection hint points at ``migrate-runs``, so the escape hatch itself must not be blocked (#62)."""
+    monkeypatch.setenv(config.RUN_STORE_ENV, "json")
+
+    class _Report:
+        ok = True
+
+        def lines(self):
+            return ["dry run: nothing to import"]
+
+    monkeypatch.setattr("fabrikant.runmigrate.migrate_runs", lambda *args, **kwargs: _Report())
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["migrate-runs", "--dry-run"])
+
+    assert exit_info.value.code == 0  # the migration ran and exited 0 — not the guard's exit

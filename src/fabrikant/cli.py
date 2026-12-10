@@ -1091,7 +1091,8 @@ def main(argv=None):
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
     try:
-        config.reject_run_store_env()
+        if args.cmd != "migrate-runs":  # the rejection hint points at migrate-runs: the escape hatch is not blocked
+            config.reject_run_store_env()
     except ValueError as e:
         sys.exit(t("cli.error", error=e))
     set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
