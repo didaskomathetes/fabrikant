@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
+  execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
+  payload, the container-side clone, (with `--docker IMAGE`) the whole `docker run`, and (with `--k8s` and a
+  reachable cluster) the Kubernetes pod phases — pod create, pod start and the transfer upload — on a built or an
+  existing repository, so the cost of an execution can be attributed (bundle, transfer, pod start, clone) instead
+  of guessed.
+
 - `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
   the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read, which must be the
   trigger's `pr_head_sha` when the step merges the trigger's PR, or a head the run pushed and checked itself: an
@@ -282,6 +289,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
+  full repository history. A step without a diff base gets the state as one parentless commit; a step whose
+  scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
+  rebuilt (tree, message, author kept) above one parentless boundary commit carrying the merge-base tree, so
+  `git merge-base` and three-dot diffs keep working in the container while the history below the boundary
+  stays on the host. Large repositories transfer their current state instead of their whole history (the
+  ~134 MB full-history bundle of a deep repository shrinks to the size of its state), deleted files and old
+  secrets stay on the host (ADR 0054 residual risk), and the transfer no longer blocks cancel and timeouts.
+  The exchange checks are unchanged: fsck'd fetch, descent from the base commit, path/mode rules, size caps.
 - **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
   commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
   GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
