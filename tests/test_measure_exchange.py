@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from fabrikant import sandbox
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "measure-sandbox-exchange.py"
 _spec = importlib.util.spec_from_file_location("measure_sandbox_exchange", SCRIPT)
 assert _spec and _spec.loader
@@ -57,3 +59,45 @@ def test_main_refuses_a_missing_repository(tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         measure.main(["--repo", str(tmp_path / "nope")])
     assert excinfo.value.code == 2
+
+
+def test_measure_docker_uses_the_given_image_and_reports_failures(tmp_path, capsys, monkeypatch):
+    """`--docker IMAGE` runs the image named on the command line (not the default), and a failing
+    `docker run` is reported with its exit code and stderr — not swallowed."""
+    repo = measure.build_deep_repo(tmp_path / "repo", commits=1, size_kb=1)
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == "docker":  # the run itself fails; everything else (git) is real
+            return subprocess.CompletedProcess(argv, 3, b"", b"Error: image not found")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(measure.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(measure.subprocess, "run", fake_run)
+    measure.measure_docker(repo, "my-image:1")
+    out = capsys.readouterr().out
+    docker_calls = [argv for argv in calls if argv[0] == "docker"]
+    assert len(docker_calls) == 1
+    assert "my-image:1" in docker_calls[0]
+    assert sandbox.DEFAULT_IMAGE not in docker_calls[0]  # the image from the command line, not the default
+    assert "exited 3" in out
+    assert "image not found" in out
+
+
+def test_measure_k8s_skips_without_a_cluster(capsys, monkeypatch):
+    """No `FABRIKANT_K8S_*` configuration: the pod phases are skipped with a message, not an error."""
+    monkeypatch.delenv("FABRIKANT_K8S_NAMESPACE", raising=False)
+    monkeypatch.delenv("FABRIKANT_K8S_INSTALLATION", raising=False)
+    measure.measure_k8s(sandbox.Exchange(tmpdir=Path("/nonexistent"), base="b", ref="r"))
+    assert "k8s pod phases skipped" in capsys.readouterr().out
+
+
+def test_main_k8s_flag_reports_a_skipped_cluster(tmp_path, capsys, monkeypatch):
+    """`--k8s` without a reachable cluster: the phase is skipped and the run still exits 0."""
+    monkeypatch.setattr(measure.shutil, "which", lambda _: None)  # no Docker here
+    monkeypatch.delenv("FABRIKANT_K8S_NAMESPACE", raising=False)
+    monkeypatch.delenv("FABRIKANT_K8S_INSTALLATION", raising=False)
+    assert measure.main(["--commits", "2", "--size", "8", "--k8s"]) == 0
+    assert "k8s pod phases skipped" in capsys.readouterr().out

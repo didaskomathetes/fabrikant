@@ -4,14 +4,16 @@
 Times the phases of one isolated execution's exchange, on a repository built here (or an existing
 one): the full-history bundle the old way shipped, the shallow bundle the exchange ships now, the
 Kubernetes transfer payload, the container-side clone the entrypoint performs, and — with Docker
-available — the whole `docker run` (client start, mount, clone). Kubernetes pod start and upload
-need a real cluster: run one execution against a `k3d`/`kind` cluster (scripts/kind-cluster.sh)
-and read those timings from the client; everything up to the transfer is measured here.
+available — the whole `docker run` (client start, mount, clone). With `--k8s` and a reachable
+cluster (kubeconfig + `FABRIKANT_K8S_*`, e.g. a kind/k3d cluster from scripts/kind-cluster.sh) it
+also times the Kubernetes pod phases — pod create, pod start (schedule + image + container) and
+the transfer upload — through the same client functions the runtime uses.
 
     uv run python scripts/measure-sandbox-exchange.py                    # build a deep repo, measure
     uv run python scripts/measure-sandbox-exchange.py --commits 200 --size 512
     uv run python scripts/measure-sandbox-exchange.py --repo ~/work/myrepo
     uv run python scripts/measure-sandbox-exchange.py --docker fabrikant-sandbox:latest
+    uv run python scripts/measure-sandbox-exchange.py --k8s
 
 The repository is built in a temporary directory unless `--repo` names one (then it is only read).
 """
@@ -26,12 +28,14 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from fabrikant import sandbox
-from fabrikant.k8s import client
-from fabrikant.k8s.request import PodRequest
+from fabrikant.k8s import client, cluster, manifests
+from fabrikant.k8s.request import PodRequest, pod_name
+from fabrikant.k8s.settings import K8sSettings, SettingsError
 
 MB = 1024 * 1024
 IDENTITY = {
@@ -88,15 +92,70 @@ def measure_docker(repo: Path, image: str) -> None:
         return
     ex = sandbox.prepare_exchange("measure-docker", str(repo))
     try:
-        argv = sandbox.render_docker_cmd(sandbox.SandboxConfig.for_run(), "measure-docker", ["true"], ex, {}, None)
-        _, _ = timed(
+        cfg = replace(sandbox.SandboxConfig.for_run(), image=image)  # the image named on the command line
+        argv = sandbox.render_docker_cmd(cfg, "measure-docker", ["true"], ex, {}, None)
+        _, p = timed(
             f"docker run ({image}, end to end)",
             lambda: subprocess.run(argv, capture_output=True, check=False, timeout=600),
         )
+        if p.returncode != 0:
+            print(f"  docker run exited {p.returncode}: {p.stderr.decode(errors='replace').strip()}")
     except Exception as e:  # noqa: BLE001 - a measurement tool reports, it does not crash
         print(f"  docker run failed: {e}")
     finally:
         sandbox.discard_exchange(ex, str(repo))
+
+
+def measure_k8s(ex: sandbox.Exchange) -> None:
+    """The Kubernetes phases of the exchange: pod create, pod start (schedule + image + container)
+    and the transfer upload — timed through the same client functions the runtime uses. Needs the
+    configured cluster (kubeconfig + `FABRIKANT_K8S_*`, e.g. a kind/k3d cluster); without one the
+    phase is skipped."""
+    try:
+        settings = K8sSettings.from_env().with_proxy_ip()
+        image = sandbox.SandboxConfig.for_run().image
+    except (SettingsError, ValueError, OSError) as e:
+        print(f"  k8s pod phases skipped: no usable cluster configuration ({e})")
+        return
+    req = PodRequest(
+        session_id="measure-k8s",
+        image=image,
+        ref=ex.ref,
+        cmd=(),
+        env_keys=(),
+        in_bundle=str(ex.in_bundle),
+        out_dir=str(ex.out_dir),
+    )
+    name = pod_name(req.session_id)
+    with tempfile.TemporaryDirectory(prefix="fabrikant-measure-k8s-") as tmp:
+        try:
+            api = cluster.core_api(settings, tmp)
+        except Exception as e:  # noqa: BLE001 - a measurement tool reports, it does not crash
+            print(f"  k8s pod phases skipped: cluster not reachable ({e})")
+            return
+        archive = Path(tmp) / "input.tar"
+        timed("k8s input archive (transfer payload)", lambda: client.build_input(req, b"", archive))
+        try:
+            # the client's own predicate and extract command: the pod behaves as in a real execution
+            timed(
+                "k8s create_pod",
+                lambda: cluster.create_pod(api, settings.namespace, manifests.execution_pod(settings, req)),
+            )
+            timed(
+                "k8s wait_pod (pod start)",
+                lambda: cluster.wait_pod(api, settings.namespace, name, client._started, settings.startup_timeout),
+            )
+            with archive.open("rb") as f:
+                timed(
+                    "k8s upload (transfer)",
+                    lambda: cluster.upload(
+                        api, settings.namespace, name, manifests.CONTAINER, f, archive.stat().st_size, client._EXTRACT
+                    ),
+                )
+        except cluster.ClusterError as e:
+            print(f"  k8s pod phases failed: {e}")
+        finally:
+            cluster.delete_pod(api, settings.namespace, name)
 
 
 def _dir_mb(path: Path) -> float:
@@ -104,7 +163,7 @@ def _dir_mb(path: Path) -> float:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / MB
 
 
-def measure_repo(repo: Path, docker_image: str | None) -> None:
+def measure_repo(repo: Path, docker_image: str | None, k8s: bool = False) -> None:
     """Measure every phase of the exchange for `repo` and print the results."""
     print(f"Repository: {repo}  (.git: {_dir_mb(repo / '.git'):.1f} MiB)")
 
@@ -144,10 +203,14 @@ def measure_repo(repo: Path, docker_image: str | None) -> None:
 
             _, commits = timed("container clone + fetch (host)", fetch)
             print(f"  {'commits in the clone':<40} {commits:>9}")
+
+            # 5. With Kubernetes: the pod phases of one execution (create, start, transfer upload).
+            if k8s:
+                measure_k8s(ex)
         finally:
             sandbox.discard_exchange(ex, str(repo))
 
-    # 5. With Docker: the whole `docker run` (client start, mount, clone inside the container).
+    # 6. With Docker: the whole `docker run` (client start, mount, clone inside the container).
     if docker_image:
         measure_docker(repo, docker_image)
 
@@ -158,6 +221,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commits", type=int, default=40, help="commits of the built repository (default 40)")
     parser.add_argument("--size", type=int, default=128, help="KiB of random data per commit (default 128)")
     parser.add_argument("--docker", metavar="IMAGE", help="also measure a `docker run` with this sandbox image")
+    parser.add_argument(
+        "--k8s",
+        action="store_true",
+        help="also measure the Kubernetes pod phases (needs a reachable cluster: kubeconfig + `FABRIKANT_K8S_*`)",
+    )
     args = parser.parse_args(argv)
 
     if args.repo:
@@ -165,13 +233,13 @@ def main(argv: list[str] | None = None) -> int:
         if not repo.is_dir():
             parser.error(f"not a directory: {repo}")
         try:
-            measure_repo(repo, args.docker)
+            measure_repo(repo, args.docker, args.k8s)
         except (sandbox.SandboxError, RuntimeError) as e:
             print(f"exchange failed for {repo}: {e}", file=sys.stderr)
             return 1
         return 0
     with tempfile.TemporaryDirectory(prefix="fabrikant-measure-") as tmp:
-        measure_repo(build_deep_repo(Path(tmp) / "repo", args.commits, args.size), args.docker)
+        measure_repo(build_deep_repo(Path(tmp) / "repo", args.commits, args.size), args.docker, args.k8s)
     return 0
 
 
