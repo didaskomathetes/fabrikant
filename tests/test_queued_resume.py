@@ -17,8 +17,6 @@ from helpers import put_run
 from fabrikant import config, engine, inbox, runs, runsearch
 from fabrikant import mcp_server as mcp
 
-pytestmark = pytest.mark.run_stores()
-
 PROJECT = "qr"
 PAUSED_ID = "20260108T090000Z-qr-paused"
 FIRST_ID = "20260108T100000Z-qr-trace-1"

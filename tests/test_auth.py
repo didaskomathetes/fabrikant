@@ -227,7 +227,6 @@ def test_cli_serve_reports_bind_refusal(monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------- Modus none: rückwärtskompatibel
-@pytest.mark.run_stores
 def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
     monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
@@ -237,7 +236,6 @@ def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
     assert _req(f"{fabrikant_url}/api/login", "POST", {"user": "x", "password": "y"})[0] == 400
 
 
-@pytest.mark.run_stores
 def test_none_mode_token_still_gates_posts_only(fabrikant_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
@@ -268,7 +266,6 @@ ROUTES = [  # (Methode, Pfad, Body, Mindestrolle)
 ]
 
 
-@pytest.mark.run_stores
 @pytest.mark.parametrize("role", auth.ROLES)
 @pytest.mark.parametrize(("method", "path", "body", "needed"), ROUTES)
 def test_role_matrix(local_url, role, method, path, body, needed):
@@ -325,7 +322,6 @@ def test_csrf_required_for_session_posts(local_url):
     assert _req(url, "POST", body, headers)[0] == 200
 
 
-@pytest.mark.run_stores
 def test_csrf_not_needed_for_get(local_url):
     headers = _login(local_url, "viewer")
     assert _req(local_url + "/api/runs", headers={"Cookie": headers["Cookie"]})[0] == 200
@@ -337,7 +333,6 @@ def test_cross_origin_post_rejected_even_with_session(local_url):
     assert _req(local_url + "/api/login", "POST", {"user": "admin", "password": PASSWORD}, headers)[0] == 403
 
 
-@pytest.mark.run_stores
 def test_api_token_is_admin_without_csrf(local_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
     bearer = {"Authorization": "Bearer sekret"}
@@ -367,7 +362,6 @@ def test_api_run_start_records_user(local_url, monkeypatch):
     assert calls[0]["actor"] == "operator"
 
 
-@pytest.mark.run_stores
 def test_init_record_stores_started_by(runs_dir, projects_dir):
     spec = {"_path": str(projects_dir / "none.yaml")}
     rec, _, _ = engine._init_record(spec, "p", {}, "l", "manual", "", None, "r1", runs_dir, "anna")
@@ -378,7 +372,6 @@ def test_init_record_stores_started_by(runs_dir, projects_dir):
     assert rec["approved_by"] is None and rec["rejected_by"] is None
 
 
-@pytest.mark.run_stores
 def test_queued_record_keeps_started_by(runs_dir):
     engine._write_queued_record("p", "l", "r1", "manual", "", None, "anna")
     rec = runs.get_run("r1", "p")
@@ -390,7 +383,6 @@ def _approval_run(runs_dir):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval", "steps": []})
 
 
-@pytest.mark.run_stores
 def test_approve_records_approved_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: True)
@@ -398,7 +390,6 @@ def test_approve_records_approved_by(runs_dir, monkeypatch):
     assert runs.get_run("r1", "p")["approved_by"] == "anna"
 
 
-@pytest.mark.run_stores
 def test_reject_records_rejected_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(engine, "cleanup_rejected_run", lambda *a, **k: {})

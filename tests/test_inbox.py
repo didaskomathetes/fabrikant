@@ -161,9 +161,3 @@ def test_get_approvals_needs_a_session(local_url):
     viewer = _login(local_url, auth.VIEWER)
     status, body, _ = _req(local_url + APPROVALS, headers=viewer)
     assert status == 200 and json.loads(body)["count"] == 1
-
-
-@pytest.mark.run_stores("json")
-def test_json_store_still_lists_run_gates(fabrikant_url):
-    data = json.loads(_req(fabrikant_url + APPROVALS)[1])
-    assert [i["id"] for i in data["items"]] == [f"run:{APPROVAL_RUN_ID}"]

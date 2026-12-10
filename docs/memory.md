@@ -29,8 +29,7 @@ Scope types are validated against the defaults: `project` (no value), `loop`, `p
 e.g. `#123`), `milestone` and `sprint`. In stage 1 a binding is stored as data only; matching it against a run, the
 expiry rules and scope types from the configuration or a spec come with stage 2.
 
-Memories need the SQL run store (SQLite or PostgreSQL). With `FABRIKANT_RUN_STORE=json` every memory call answers
-"unsupported" (HTTP `501`).
+Memories live in the SQL run store (SQLite or PostgreSQL).
 
 ## Changing memory: `memory_change` requests
 

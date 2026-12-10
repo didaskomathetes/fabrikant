@@ -79,7 +79,6 @@ def _req(url, method="GET", body=None):
         return e.code, json.loads(e.read().decode() or "{}")
 
 
-@pytest.mark.run_stores
 def test_get_schedule_shape(sched_url):
     status, body = _req(f"{sched_url}/api/schedule")
     assert status == 200
@@ -119,7 +118,6 @@ def test_get_schedule_shape(sched_url):
     assert loop["next"] == sorted(loop["next"])
 
 
-@pytest.mark.run_stores
 def test_onetime_post_and_delete_roundtrip(sched_url):
     # Ansetzen (Uhrzeit heute — parse_when rollt zurück, falls schon vorbei)
     at = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=37)
@@ -180,7 +178,6 @@ def test_onetime_post_validation(sched_url):
         assert "error" in body
 
 
-@pytest.mark.run_stores
 def test_queue_shows_running_and_waiting(sched_url):
     """Queue-Sektion: laufender Run (Elapsed) + zweiter Run wartet (slot/Scope).
 
@@ -220,7 +217,6 @@ def test_queue_shows_running_and_waiting(sched_url):
     assert proj["slots_used"] == 0 and proj["slots_limit"] == 1
 
 
-@pytest.mark.run_stores
 def test_queue_shows_loop_limit(sched_url):
     """Issue #387: a loop with its own `max_parallel` is listed with limit, running and waiting runs."""
 
@@ -240,7 +236,6 @@ def test_queue_shows_loop_limit(sched_url):
     assert entry == {"project": "sched", "loop": "slowloop", "limit": 1, "running": 1, "waiting": 1}
 
 
-@pytest.mark.run_stores
 def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     """Pool-Queue: `now` nur, solange belegte Worker + FIFO-Position < Pool-Größe."""
     from fabrikant import server

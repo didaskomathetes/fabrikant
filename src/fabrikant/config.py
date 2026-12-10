@@ -11,10 +11,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import sys
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -294,43 +293,32 @@ WORKTREE_STEP_TYPES = ("git", "pr", "agent", "review", "pr_review")
 # Workdir for loops without worktree: empty directory per run (ADR 0020).
 SCRATCH_DIR = STATE_DIR / "scratch"
 
-# Run store (ADR 0034): backend and DB URL, read at call time (tests set the env).
-# Default `sql` (switch #278, existing data via `fabrikant migrate-runs`); `json` = old run-JSON storage.
+# Run store (ADR 0034): the SQL store is the only backend (the JSON backend was removed, #62).
+# A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` fails at startup instead of pretending
+# an empty history.
 RUN_STORE_ENV = "FABRIKANT_RUN_STORE"
-RUN_STORE_JSON = "json"
-RUN_STORE_SQL = "sql"
-RUN_STORE_BACKENDS = (RUN_STORE_JSON, RUN_STORE_SQL)
+SESSIONLOG_ENV = "FABRIKANT_SESSIONLOG"
+# Removed variable → its rejection text for a leftover value (each points at `fabrikant migrate-runs`).
+REMOVED_RUN_STORE_ENVS: dict[str, Callable[[str], str]] = {
+    RUN_STORE_ENV: lambda value: t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value),
+    SESSIONLOG_ENV: lambda value: t("config.sessionlog_env_removed", env=SESSIONLOG_ENV, value=value),
+}
 DB_URL_ENV = "FABRIKANT_DB_URL"
 DB_FILENAME = "fabrikant.db"
 # SQLite: wait this long (ms) for a write lock of another process instead of failing immediately.
 SQLITE_BUSY_TIMEOUT_MS = 10_000
 
 
-def run_store_backend() -> str:
-    """Active run store backend from ``FABRIKANT_RUN_STORE`` (default ``sql``); unknown → ValueError."""
-    backend = os.environ.get(RUN_STORE_ENV, RUN_STORE_SQL).strip().lower() or RUN_STORE_SQL
-    if backend not in RUN_STORE_BACKENDS:
-        raise ValueError(
-            t("config.expected_one_of", v1=RUN_STORE_ENV, backend=backend, v3=", ".join(RUN_STORE_BACKENDS))
-        )
-    return backend
+def reject_run_store_env() -> None:
+    """Fail when a removed run-store variable (``REMOVED_RUN_STORE_ENVS``) is still set (#62).
 
-
-def run_store_deprecation() -> str | None:
-    """Warning for the deprecated JSON backend (removal: #62), or None if it isn't selected.
-
-    Reads the raw value, so that an unknown value is still only reported when the store is used.
-    """
-    if os.environ.get(RUN_STORE_ENV, "").strip().lower() != RUN_STORE_JSON:
-        return None
-    return t("config.run_store_json_deprecated", env=RUN_STORE_ENV, value=RUN_STORE_JSON)
-
-
-def warn_deprecated_run_store() -> None:
-    """Print :func:`run_store_deprecation` to stderr (stdout carries command output and MCP messages)."""
-    warning = run_store_deprecation()
-    if warning:
-        print(f"⚠ {warning}", file=sys.stderr)
+    Any non-blank value fails — including ``FABRIKANT_RUN_STORE=sql`` (the default, so setting it is
+    redundant) — with a pointer to ``fabrikant migrate-runs`` for history that was never imported.
+    The CLI exempts that command: the escape hatch the hint points at must not be blocked by the guard."""
+    for env, rejection in REMOVED_RUN_STORE_ENVS.items():
+        value = os.environ.get(env, "").strip()
+        if value:
+            raise ValueError(rejection(value))
 
 
 def db_url() -> str:
@@ -513,15 +501,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _S,
         "Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off",
     ),
-    EnvVar("FABRIKANT_RUN_STORE", _R, "`sql`, or the deprecated `json`", "`sql`"),
     EnvVar(
         "FABRIKANT_DB_URL",
         _R,
-        "SQLAlchemy URL of the SQL run store; may contain a password",
+        "SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password",
         "SQLite under the state directory",
         secret=True,
     ),
-    EnvVar("FABRIKANT_SESSIONLOG", _R, "Session log file of the JSON run store", "`$FABRIKANT_HOME/sessionlog.db`"),
     EnvVar(
         "FABRIKANT_SECRET_KEY",
         _R,

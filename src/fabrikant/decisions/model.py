@@ -92,12 +92,6 @@ class DecisionError(Exception):
     status = 400
 
 
-class DecisionsUnsupported(DecisionError):
-    """The active run store cannot hold decision requests (the JSON store)."""
-
-    status = 501
-
-
 class RequestNotFound(DecisionError):
     status = 404
 

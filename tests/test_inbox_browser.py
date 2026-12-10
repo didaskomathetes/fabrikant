@@ -280,7 +280,7 @@ def test_past_decisions_filter_and_load_more(page, fabrikant_url, two_projects):
 
 
 def test_reject_a_run_gate_from_its_page(page, fabrikant_url, two_projects):
-    """A run gate without a request (JSON store, before the migration): a rejection needs a note too (ADR 0078)."""
+    """A run gate without a request (before the stage-2 migration): a rejection needs a note too (ADR 0078)."""
     _goto(page, fabrikant_url, f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest")
     page.wait_for_selector("#inbox [data-act=inbox-reject]")
     page.click("#inbox [data-act=inbox-reject]")  # without a note: refused before any confirmation or request

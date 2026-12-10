@@ -73,8 +73,8 @@ def http_error(
 
 
 def gate_context(record: dict | None) -> dict:
-    """What a paused run's gate shows: its approval record (JSON run store), or — when the run waits on a ``step_run``
-    request (SQL run store, ADR 0078 "Stage 2: ``step_run``") — the request's subject with the record's reference."""
+    """What a paused run's gate shows: the request's subject with the record's reference when the run waits on a
+    ``step_run`` request (ADR 0078 "Stage 2: ``step_run``"), else its approval record (a pre-stage-2 run)."""
     approval = dict((record or {}).get("approval") or {})
     request_id = approval.get("decision_request")
     if not request_id:
@@ -86,7 +86,7 @@ def gate_context(record: dict | None) -> dict:
 
 def approve_gate(project: str, run_id: str, actor: str = "ann") -> None:
     """Approve a paused run's gate without waking it (the test resumes it with ``run_loop(resume_id=…)``): its
-    ``step_run`` request (SQL run store), else the run approval (JSON run store)."""
+    ``step_run`` request, else the run approval (a pre-stage-2 run)."""
     from fabrikant.decisions import service
     from fabrikant.decisions.model import Actor
     from fabrikant.decisions.runlink import waiting_on

@@ -4,7 +4,6 @@ Gegen echte Git-Repos (tmp); systemctl/uv gemockt."""
 
 from __future__ import annotations
 
-import json
 import subprocess
 from pathlib import Path
 
@@ -75,13 +74,8 @@ def _set_serve_commit(home: Path, sha: str) -> None:
 
 
 def _write_run(home: Path, run_id: str, status: str) -> None:
-    """A run as the service stores it: JSON file in the checkout, or the SQL store of the installation."""
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        put_run("p", {"id": run_id, "status": status})
-        return
-    d = home / "runs" / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{run_id}.json").write_text(json.dumps({"status": status}))
+    """A run in the SQL store of the installation."""
+    put_run("p", {"id": run_id, "status": status})
 
 
 def test_up_to_date_no_restart(mod, repos, calls):
@@ -116,7 +110,6 @@ def test_missing_serve_commit_restarts(mod, repos, calls):
     assert calls == [("systemctl", "--user", "restart", mod.SERVICE)]
 
 
-@pytest.mark.run_stores
 def test_busy_run_defers_restart_then_restarts(mod, repos, calls):
     _, _, home = repos
     _write_run(home, "r1", "running")
@@ -128,7 +121,6 @@ def test_busy_run_defers_restart_then_restarts(mod, repos, calls):
     assert calls == [("systemctl", "--user", "restart", mod.SERVICE)]
 
 
-@pytest.mark.run_stores("sql")
 def test_unreadable_run_store_fails_without_restart(mod, repos, calls, monkeypatch, tmp_path, capsys):
     """Unknown busy state → no restart (it could orphan a run)."""
     (tmp_path / "broken.db").write_text("this is no database")
@@ -138,7 +130,6 @@ def test_unreadable_run_store_fails_without_restart(mod, repos, calls, monkeypat
     assert "cannot read the run store" in capsys.readouterr().err
 
 
-@pytest.mark.run_stores("sql")
 def test_busy_check_does_not_create_or_migrate_the_database(mod, tmp_path, monkeypatch):
     """The check runs on freshly pulled code while the old service is still up: read only."""
     db = tmp_path / "state" / "fabrikant.db"
@@ -173,10 +164,8 @@ def test_diverged_main_fails_without_touching_checkout(mod, repos, calls):
     assert calls == []
 
 
-def test_busy_runs_ignores_broken_records(mod, tmp_path):
-    d = tmp_path / "p"
-    d.mkdir()
-    (d / "bad.json").write_text("{")
-    (d / "list.json").write_text("[]")
-    (d / "q.json").write_text(json.dumps({"status": "queued"}))
-    assert mod.busy_runs(tmp_path) == ["q"]
+def test_busy_runs_lists_running_and_queued_only(mod, repos):
+    """Only `running`/`queued` block a restart; a paused or finished run does not (#62: read from the SQL store)."""
+    for run_id, status in (("r1", "running"), ("r2", "queued"), ("r3", "needs_approval"), ("r4", "pass")):
+        _write_run(repos[2], run_id, status)
+    assert sorted(mod.busy_runs()) == ["r1", "r2"]

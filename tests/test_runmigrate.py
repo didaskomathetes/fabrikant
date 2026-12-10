@@ -12,7 +12,6 @@ from fabrikant.runmigrate import migrate_runs
 from fabrikant.runstore_sql import store_for_url
 
 # Migration source: the legacy JSON store and sessionlog.db; tests switch to SQL explicitly.
-pytestmark = pytest.mark.run_stores("json")
 
 FINDING = {"severity": "high", "text": "t", "suggestion": "fix it", "file": "x.py"}
 
@@ -27,9 +26,68 @@ def _save(runs_dir, project, rec):
     (d / f"{rec['id']}.json").write_text(json.dumps(rec))
 
 
+# The legacy sessionlog.db schema (the code that wrote it is gone, #62): the migration reads it raw.
+LEGACY_SESSIONLOG_SCHEMA = """
+CREATE TABLE sessions (
+    session_id   TEXT PRIMARY KEY,
+    project      TEXT NOT NULL,
+    loop         TEXT NOT NULL,
+    trigger      TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL,
+    spec_hash    TEXT NOT NULL DEFAULT '',
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    tokens_in    INTEGER NOT NULL DEFAULT 0,
+    tokens_out   INTEGER NOT NULL DEFAULT 0,
+    cost_usd     REAL NOT NULL DEFAULT 0,
+    source       TEXT NOT NULL DEFAULT 'native'
+);
+CREATE TABLE events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(session_id),
+    seq         INTEGER NOT NULL,
+    ts          TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    step_name   TEXT NOT NULL DEFAULT '',
+    step_type   TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT '',
+    data        TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE artifacts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(session_id),
+    step_name   TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE checkpoints (
+    session_id  TEXT NOT NULL REFERENCES sessions(session_id),
+    step_idx    INTEGER NOT NULL,
+    step_name   TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    data        TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+
+def _legacy_sessionlog(db, session_id, project):
+    """One session row + its run_start/run_end events; caller adds the rest."""
+    conn = sqlite3.connect(db)
+    conn.executescript(LEGACY_SESSIONLOG_SCHEMA)
+    conn.execute(
+        "INSERT INTO sessions(session_id, project, loop, status, started_at) VALUES (?, ?, 'l', 'pass', '2026-01-01T00:00:00+00:00')",
+        (session_id, project),
+    )
+    return conn
+
+
 @pytest.fixture
-def history(runs_dir, tmp_path, monkeypatch):
-    """Zwei gültige Runs (einer mit Review + Session-Log), ein defekter, ein nicht abbildbarer, eine Dublette."""
+def history(runs_dir, tmp_path):
+    """Zwei gültige Runs (einer mit Review + Session-Log), ein defekter, ein nicht abbildbarer, eine Dublette.
+
+    Der Session-Log ist eine legacy sessionlog.db (Migrationsquelle, #62): Session ``a`` mit
+    3 Events, 1 Checkpoint, 1 Artifact; Session ``ghost`` ohne Run-Record (Waisen)."""
     review = {"verdict": "changes_requested", "pr": 3, "round": 1, "findings": [FINDING]}
     _save(runs_dir, "p", _rec("a", steps=[{"name": "r", "type": "pr_review", "status": "pass", "review": review}]))
     _save(runs_dir, "p", _rec("b", status="needs_approval", approval={"reason": "step"}, vars={"n": 1}))
@@ -37,16 +95,25 @@ def history(runs_dir, tmp_path, monkeypatch):
     _save(runs_dir, "p", _rec("weird", surprise=True))
     _save(runs_dir, "q", _rec("a"))  # gleiche Id in anderem Projekt
     db = tmp_path / "sessionlog.db"
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(db))
-    log = sessionlog.SessionLog("a", "p", "l")
-    log.start()
-    log.event("step_done", step_name="r", usage={"prompt_tokens": 2, "completion_tokens": 1})
-    log.checkpoint(0, "r", "pass")
-    log.artifact("r", "report", "/tmp/r.md")
-    log.finish("pass")
-    sessionlog.SessionLog("ghost", "testproj", "l").start()  # Session ohne Run-Record
-    sessionlog._conn.close()
-    monkeypatch.setattr(sessionlog, "_conn", None)
+    conn = _legacy_sessionlog(db, "a", "p")
+    for seq, kind, data in (
+        (1, "run_start", "{}"),
+        (2, "step_done", '{"usage": {"prompt_tokens": 2, "completion_tokens": 1}}'),
+        (3, "run_end", "{}"),
+    ):
+        conn.execute(
+            "INSERT INTO events(session_id, seq, ts, kind, step_name, data) VALUES (?, ?, '2026-01-01T00:00:00+00:00', ?, 'r', ?)",
+            ("a", seq, kind, data),
+        )
+    conn.execute("INSERT INTO checkpoints(session_id, step_idx, step_name, status) VALUES ('a', 0, 'r', 'pass')")
+    conn.execute(
+        "INSERT INTO artifacts(session_id, step_name, kind, path, created_at) VALUES ('a', 'r', 'report', '/tmp/r.md', '2026-01-01T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO sessions(session_id, project, loop, status, started_at) VALUES ('ghost', 'testproj', 'l', 'pass', '2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
     return db
 
 
@@ -65,7 +132,7 @@ def test_dry_run_reports_without_writing(history, runs_dir, tmp_path):
     assert not (tmp_path / "target.db").exists() and history.read_bytes() == before
     assert (report.runs_found, report.runs_imported) == (5, 2)
     reasons = {(i.run_id, i.reason.split(":")[0]) for i in report.issues}
-    assert ("broken", "corrupt run record broken.json") in reasons
+    assert ("broken", "defekter Run-Record broken.json") in reasons  # translated (messages/de.py)
     assert ("weird", "run") in reasons  # unknown fields
     assert ("a", "Id schon in Projekt 'p'") in reasons
     assert report.sessions_imported == 1 and report.events_imported == 3 and report.checkpoints_imported == 1
@@ -112,11 +179,51 @@ def test_clean_history_is_ok_and_typed_identical(runs_dir, tmp_path):
 
 def test_cli_migrate_runs(history, runs_dir, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)  # CLI liest die Legacy-DB aus FABRIKANT_HOME
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["migrate-runs", "--dry-run"])
     out = capsys.readouterr().out
     assert exit_info.value.code == 1  # Probleme gefunden
-    assert "Runs: 5 gefunden, 2 importiert" in out and "✖ broken" in out and "testproj (1)" in out
+    assert "Runs: 5 gefunden, 2 importiert" in out
+    assert "✖ broken" in out
+    assert "testproj (1)" in out
+
+
+@pytest.mark.parametrize(("content", "kind"), [("[]", "list"), ('"text"', "str"), ("3", "int"), ("null", "NoneType")])
+def test_record_that_is_not_a_json_object_is_reported(runs_dir, tmp_path, content, kind):
+    """Valid JSON that is not an object is listed with its type and stays in runs/ (not archived)."""
+    (runs_dir / "p").mkdir(parents=True)
+    (runs_dir / "p" / "odd.json").write_text(content)
+    _save(runs_dir, "p", _rec("ok"))
+    archive = tmp_path / "archive"
+    report = migrate_runs(runs_dir, tmp_path / "none.db", _url(tmp_path), archive_dir=archive)
+    assert (report.runs_found, report.runs_imported, report.runs_archived) == (2, 1, 1)
+    [issue] = report.issues
+    assert (issue.run_id, issue.source) == ("odd", "p/odd.json")
+    assert issue.reason == f"defekter Run-Record odd.json: erwartet Object, ist {kind}"
+    assert (runs_dir / "p" / "odd.json").is_file()
+
+
+def test_corrupt_record_message_is_translated(runs_dir, tmp_path, monkeypatch):
+    (runs_dir / "p").mkdir(parents=True)
+    (runs_dir / "p" / "broken.json").write_text("{")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    report = migrate_runs(runs_dir, tmp_path / "none.db", _url(tmp_path), dry_run=True)
+    assert report.issues[0].reason.startswith("corrupt run record broken.json: ")
+
+
+def test_cli_migrate_runs_reads_the_given_sessionlog(history, runs_dir, tmp_path, monkeypatch, capsys):
+    """``--sessionlog`` takes a legacy file that lived outside FABRIKANT_HOME (the removed FABRIKANT_SESSIONLOG)."""
+    elsewhere = tmp_path / "elsewhere" / "custom.db"
+    elsewhere.parent.mkdir()
+    history.rename(elsewhere)
+    monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)  # holds no sessionlog.db now
+    with pytest.raises(SystemExit):
+        cli.main(["migrate-runs", "--dry-run", "--sessionlog", str(elsewhere)])
+    out = capsys.readouterr().out
+    assert "Session-Log: 1 Sessions (3 Events" in out
+    assert "testproj (1)" in out
 
 
 def test_existing_target_is_read_in_dry_run(runs_dir, tmp_path):
@@ -128,11 +235,12 @@ def test_existing_target_is_read_in_dry_run(runs_dir, tmp_path):
     assert sqlite3.connect(tmp_path / "target.db").execute("SELECT count(*) FROM runs").fetchone() == (1,)
 
 
-def test_legacy_import_runs_refuses_on_sql_backend(monkeypatch, capsys):
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
-    with pytest.raises(SystemExit):
+def test_import_runs_command_is_gone(capsys):
+    """Das JSON-Backend ist weg (#62): import-runs existiert nicht mehr (nur migrate-runs)."""
+    with pytest.raises(SystemExit) as exit_info:
         cli.main(["import-runs"])
-    assert "migrate-runs" in capsys.readouterr().out
+    assert exit_info.value.code == 2  # argparse: invalid choice
+    assert "invalid choice" in capsys.readouterr().err
 
 
 def test_archive_moves_only_imported_files(history, runs_dir, tmp_path):
@@ -214,25 +322,8 @@ def test_archive_collision_keeps_source(history, runs_dir, tmp_path):
     assert not report.ok
 
 
-def test_session_log_dump_file_backend(history):
-    dump = sessionlog.session_log_dump("a")
-    assert len(dump["events"]) == 3 and len(dump["checkpoints"]) == 1 and len(dump["artifacts"]) == 1
-    assert dump["events"][0]["kind"] == "run_start"
-    assert dump["checkpoints"][0]["step_name"] == "r"
-    assert dump["artifacts"][0]["path"] == "/tmp/r.md"
-
-
-def test_session_log_dump_missing_file_creates_nothing(monkeypatch, tmp_path):
-    p = tmp_path / "nope" / "sessionlog.db"
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(p))
-    monkeypatch.setattr(sessionlog, "_conn", None)
-    assert sessionlog.session_log_dump("a") == {"events": [], "checkpoints": [], "artifacts": []}
-    assert not p.exists()
-
-
 def test_session_log_dump_sql_backend(history, runs_dir, tmp_path, monkeypatch):
     migrate_runs(runs_dir, history, _url(tmp_path))
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
     dump = sessionlog.session_log_dump("a")
     assert len(dump["events"]) == 3 and len(dump["checkpoints"]) == 1 and len(dump["artifacts"]) == 1
@@ -241,7 +332,6 @@ def test_session_log_dump_sql_backend(history, runs_dir, tmp_path, monkeypatch):
 
 def test_cli_runs_show_and_export(history, runs_dir, tmp_path, monkeypatch, capsys):
     migrate_runs(runs_dir, history, _url(tmp_path))
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
     cli.main(["runs", "show", "a", "--project", "p"])
     out = capsys.readouterr().out
@@ -257,7 +347,6 @@ def test_cli_runs_show_and_export(history, runs_dir, tmp_path, monkeypatch, caps
 
 
 def test_cli_runs_show_not_found(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["runs", "show", "missing"])
@@ -268,7 +357,6 @@ def test_cli_runs_show_not_found(tmp_path, monkeypatch, capsys):
 def test_read_paths_after_switch_match_source(history, runs_dir, tmp_path, monkeypatch):
     """Spot-Check: nach Import + Umschaltung auf SQL liefern die Lesepfade (CLI/UI/API) dieselben Runs."""
     migrate_runs(runs_dir, history, _url(tmp_path))
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
     listed = {r["id"]: r for r in runs.list_runs()}
     assert set(listed) == {"a", "b"}

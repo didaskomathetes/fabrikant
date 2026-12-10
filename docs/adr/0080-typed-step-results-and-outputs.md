@@ -1,6 +1,6 @@
 # ADR 0080: Typed step results with declared outputs
 
-**Status:** Accepted (2026-12-06; proposed 2026-12-04)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04; amended 2026-12-10: SQL-only run store (#420))
 **Relates to:** ADR 0034 (typed run model), ADR 0017 (`approval_when`), ADR 0078 (decision requests), ADR 0035 (failure classes), ADR 0061/0065
 (replay, golden runs), ADR 0054 (sandbox). Issue #92 (typed poll result and run record in the engine).
 
@@ -92,7 +92,7 @@ flowchart LR
      remove one that another source requires.
 
 6. **Persisted and visible.** Outputs are stored with the step in the run record (a column or child table in the
-   SQL store, ADR 0034; the JSON store as is) and shown in the run view and trace. Replay (ADR 0061) compares
+   SQL store, ADR 0034) and shown in the run view and trace. Replay (ADR 0061) compares
    them; a golden baseline (ADR 0065) may pin selected outputs as expectations.
 
 7. **Static checks.** `fabrikant validate` reports references to undeclared outputs, references to a step that runs

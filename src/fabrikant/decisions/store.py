@@ -1,8 +1,7 @@
 """Decision requests in the run-store database (ADR proposal 0078, decision 1: database only).
 
-Requests need the SQL run store (SQLite locally, PostgreSQL on Kubernetes); with the JSON store every operation
-raises :class:`~fabrikant.decisions.model.DecisionsUnsupported`. A status change is a compare-and-set in one write
-transaction (:meth:`DecisionStore.transition`): of two concurrent responses exactly one wins, and an effect runs at
+Requests live in the run-store database (SQLite locally, PostgreSQL on Kubernetes). A status change is a
+compare-and-set in one write transaction (:meth:`DecisionStore.transition`): of two concurrent responses exactly one wins, and an effect runs at
 most once.
 
 Lists are ordered by ``requested_at`` (then ``id``) and paged by keyset: the cursor is the opaque position of the
@@ -24,7 +23,7 @@ from .. import config
 from ..i18n import t
 from ..runmodel import DECISION_TRANSITIONS, DecisionStatus, InvalidTransition, check_transition
 from ..runschema import decision_requests as table
-from .model import DecisionRequest, DecisionsUnsupported, RequestConflict, RequestNotFound, valid_request_id
+from .model import DecisionRequest, RequestConflict, RequestNotFound, valid_request_id
 
 DEFAULT_PAGE = 50
 MAX_PAGE = 200
@@ -271,9 +270,7 @@ class DecisionStore:
 
 
 def decision_store() -> DecisionStore:
-    """The store of the active run-store backend; the JSON store refuses with a clear error."""
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        raise DecisionsUnsupported(t("decisions.json_store", env=config.RUN_STORE_ENV))
+    """The decision store on the SQL run store."""
     from ..runstore_sql import store_for_url  # local: load SQLAlchemy only when used
 
     return DecisionStore(store_for_url(config.db_url()))

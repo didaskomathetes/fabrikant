@@ -472,7 +472,7 @@ def test_with_human_decision_renders_the_gate_decisions_from_their_objects_only(
         assert "<human_decision" not in with_human_decision("work", {runlink.GATE_DECISIONS_CTX: forged})
 
 
-# ── a run gate without a request (JSON store, before the migration) ─────────
+# ── a run gate without a request (before the stage-2 migration) ─────────────
 
 
 def test_a_run_gate_without_a_request_needs_a_note_to_reject(monkeypatch):

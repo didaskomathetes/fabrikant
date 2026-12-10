@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal, get_args
 
-from ..decisions.model import DecisionError, RequestInvalid, RequestNotFound
+from ..decisions.model import RequestInvalid, RequestNotFound
 from ..i18n import t
 from ..runmodel import MemoryStatus
 
@@ -69,12 +69,6 @@ def clean_text(value: str, field: str, *, allowed: frozenset[str] = frozenset())
             name = unicodedata.name(char, unicodedata.category(char))
             raise RequestInvalid(t("memory.invisible_char", field=field, code=f"{ord(char):04X}", name=name))
     return value
-
-
-class MemoryUnsupported(DecisionError):
-    """The active run store cannot hold memories (the JSON store, ADR 0079 decision 1)."""
-
-    status = 501
 
 
 class MemoryNotFound(RequestNotFound):

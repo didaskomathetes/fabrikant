@@ -92,7 +92,6 @@ def test_not_held_elsewhere_without_lease():
 
 
 # ---------------------------------------------------------------- reaper
-@pytest.mark.run_stores
 def test_reaper_spares_run_alive_in_another_process(runs_dir, monkeypatch):
     """A CLI run started before `fabrikant serve` keeps running; only the dead one is reaped."""
     put_run(PROJECT, {"id": "alive", "project": PROJECT, "loop": "l", "status": "running"})
@@ -106,7 +105,6 @@ def test_reaper_spares_run_alive_in_another_process(runs_dir, monkeypatch):
 
 
 # ---------------------------------------------------------------- engine
-@pytest.mark.run_stores
 def test_run_loop_holds_the_lease_while_running(runs_dir, projects_dir, tmp_path):
     run_id = "20260101T000000Z-lease-s"
     root = tmp_path / "root"
@@ -123,7 +121,6 @@ def test_run_loop_holds_the_lease_while_running(runs_dir, projects_dir, tmp_path
     assert not lease.exists()
 
 
-@pytest.mark.run_stores
 def test_resume_of_a_run_another_process_runs_fails_and_keeps_its_lease(runs_dir, projects_dir, tmp_path):
     """Concurrent resume of the same approved run (e.g. CLI approve + server start): the loser
     fails before touching the record, the owner's lease stays."""
