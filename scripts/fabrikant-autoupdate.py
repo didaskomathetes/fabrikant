@@ -26,7 +26,6 @@ import sys
 from pathlib import Path
 
 FABRIKANT_HOME = Path(__file__).resolve().parent.parent
-RUNS_DIR = FABRIKANT_HOME / "runs"
 SERVE_COMMIT_FILE = FABRIKANT_HOME / "state" / "serve-commit"
 REMOTE = "origin"
 BRANCH = "main"

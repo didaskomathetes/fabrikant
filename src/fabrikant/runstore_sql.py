@@ -3,7 +3,8 @@
 Same operations and preconditions as :class:`~fabrikant.runstore.BaseRunStore` defines;
 every write operation is a DB transaction: read run row exclusively (SQLite: ``BEGIN IMMEDIATE``,
 otherwise ``SELECT … FOR UPDATE``) → check precondition → update run row and replace its child
-rows. The session log (ADR 0002) lives in the same table space (:class:`SqlSessionLog`).
+rows. The session log (``run_events``, ``run_checkpoints``, ``run_artifacts``) lives in the same table
+space (:class:`SqlSessionLog`).
 
 Record ↔ rows (:func:`encode_record`, :func:`decode_record`): the store accepts the engine's run records
 (``dict``) strictly — an unknown field or a wrong type raises

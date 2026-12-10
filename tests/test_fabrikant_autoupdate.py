@@ -47,7 +47,6 @@ def repos(tmp_path, mod, monkeypatch):
     _git(tmp_path, "clone", "-q", str(upstream), str(work))
     home = work / "fabrikant"
     monkeypatch.setattr(mod, "FABRIKANT_HOME", home)
-    monkeypatch.setattr(mod, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(mod, "SERVE_COMMIT_FILE", home / "state" / "serve-commit")
     return dev, work, home
 

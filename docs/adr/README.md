@@ -5,7 +5,7 @@ Architecture Decision Records for fabrikant.
 **Convention:** the next free number across `main` **and all open PRs**
 (`python scripts/check-adr-numbers.py next`; to repair a collision: `… fix`), file name
 `NNNN-short-title.md`, status header (`Proposed` / `Accepted` / `Under revision` / `Draft` /
-`Rejected`).
+`Rejected` / `Retired` — decision no longer applies; kept for the archive).
 ADRs are changed only with explicit approval (AGENTS.md) — drafts run as a
 stacked ADR PR (ADR 0011). Unique numbers and a complete index are checked in CI
 (`tests/test_adr_index.py`), collisions block the merge (ADR 0032). Gaps are never
