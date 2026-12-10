@@ -80,12 +80,16 @@ def _normalize_finding(f: object) -> dict | None:
     """One finding as ``{severity, text}``; ``None`` = unusable (no text under any key).
 
     Non-dict entries become ``{severity: "medium", text: str(f)}`` (the model returned
-    prose instead of an object). Dict entries: the first non-empty value of
-    :data:`FINDING_TEXT_KEYS` wins — a model that writes ``description`` instead of
-    ``text`` still lands a readable finding; a dict with no text anywhere is unusable
-    (``None``), because an empty ``[severity]`` line helps nobody."""
+    prose instead of an object) — unless they carry no text at all (empty, whitespace-only
+    or ``null``), which is unusable like a text-less dict. Dict entries: the first
+    non-empty value of :data:`FINDING_TEXT_KEYS` wins — a model that writes ``description``
+    instead of ``text`` still lands a readable finding; a dict with no text anywhere is
+    unusable (``None``), because an empty ``[severity]`` line helps nobody."""
     if not isinstance(f, dict):
-        return {"severity": "medium", "text": str(f)}
+        text = "" if f is None else str(f).strip()
+        if not text:
+            return None
+        return {"severity": "medium", "text": text}
     text = ""
     for key in FINDING_TEXT_KEYS:
         value = str(f.get(key) or "").strip()

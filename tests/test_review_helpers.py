@@ -177,6 +177,14 @@ def test_parse_verdict_rejects_finding_without_text():
     assert _parse_verdict(text) is None
 
 
+@pytest.mark.parametrize("entry", ["", "   ", None])
+def test_parse_verdict_rejects_textless_non_dict_finding(entry):
+    """A prose entry (non-dict) with no usable text — empty, whitespace-only or ``null`` —
+    invalidates the verdict too: it must never surface as an empty ``- [medium]`` line."""
+    text = json.dumps({"verdict": "changes_requested", "findings": [entry], "summary": "ok"})
+    assert _parse_verdict(text) is None
+
+
 def test_parse_verdict_keeps_non_dict_findings():
     """Prose instead of an object becomes a medium finding with its text."""
     d = _parse_verdict('{"verdict": "changes_requested", "findings": ["plain prose"], "summary": "ok"}')

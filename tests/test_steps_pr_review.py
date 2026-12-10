@@ -278,6 +278,9 @@ ALT_KEY_CHANGES = json.dumps(
     }
 )
 NO_TEXT_CHANGES = json.dumps({"verdict": "changes_requested", "findings": [{"severity": "high"}], "summary": "fix it"})
+EMPTY_PROSE_CHANGES = json.dumps(
+    {"verdict": "changes_requested", "findings": [""], "summary": "fix it"}
+)  # a prose entry with no text at all (#297)
 
 
 def test_finding_alt_key_posted_with_text(monkeypatch, tmp_path):
@@ -318,6 +321,21 @@ def test_finding_without_text_exhausts_retries_fails(monkeypatch, tmp_path):
     assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
     assert calls["reviews"] == []
     assert calls["fixes"] == 0
+
+
+def test_textless_prose_finding_retried_no_empty_line(monkeypatch, tmp_path):
+    """A prose finding with no text (empty string) invalidates the verdict like a
+    text-less dict finding: bounded retry, and neither the posted review body nor the
+    fix prompt carries an empty ``- [medium]`` line."""
+    calls = _patch(monkeypatch, [EMPTY_PROSE_CHANGES, CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["llm_reviews"] == 3  # attempt 1 rejected (no text) + retry; round 2 approves
+    for _, payload in calls["reviews"]:
+        assert "- [medium]" not in payload.get("body", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt  # the retry's real finding, not an empty line
+    assert "- [medium]" not in fix_prompt
 
 
 def test_backend_error_fails(monkeypatch, tmp_path):

@@ -32,7 +32,11 @@ JSON verdict contract (safeguard for local models, cf. #80): local
 reviewer models (e.g. Qwen via opencode/llama.cpp) occasionally deliver no
 valid JSON verdict (unescaped characters in the JSON). `_parse_verdict` is tolerant
 (first `{` to last `}`); additionally an unparseable verdict is retried a bounded
-number of times (`VERDICT_RETRIES`) before the round counts as failed. The same
+number of times (`VERDICT_RETRIES`) before the round counts as failed. A finding
+without usable text — no `text` under any of the common keys (`description`,
+`title`, …) or an empty prose entry — invalidates the verdict the same way: it is
+retried, so the posted review and the fix round never carry an empty `- [severity]`
+line. The same
 applies to a session that exited non-zero but delivered prose without an error event
 (`prose_failure` — a local model that ends with review text); its failure class is
 `outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).

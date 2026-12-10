@@ -178,7 +178,8 @@ in the run record.
 **Findings without text never surface.** A finding dict may carry its text under a common alternative key
 (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate from the JSON contract);
 the first non-empty value is mapped to `text`. A finding with no text under any of the keys makes the verdict
-invalid: `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails
+invalid — the same holds for a prose entry (a finding that is not a dict) that is empty, whitespace-only or
+`null`: `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails
 the step — so neither the posted review nor a fix round ever receives an empty `- [severity]` line.
 
 **Review sessions don't change the run.** The reviewer of a `review` or `pr_review` step only answers with a
