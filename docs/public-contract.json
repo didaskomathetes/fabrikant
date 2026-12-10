@@ -243,6 +243,7 @@
   "helm/fabrikant-steps/egressProxy/allowlist": {},
   "helm/fabrikant-steps/egressProxy/image": {},
   "helm/fabrikant-steps/egressProxy/port": {},
+  "helm/fabrikant-steps/egressProxy/privateHosts": {"types": ["array"]},
   "helm/fabrikant-steps/egressProxy/resources": {},
   "helm/fabrikant-steps/egressProxy/resources/limits": {},
   "helm/fabrikant-steps/egressProxy/resources/limits/memory": {},

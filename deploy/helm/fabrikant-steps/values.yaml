@@ -29,6 +29,13 @@ egressProxy:
   # Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist
   # value: add a host here and run `helm upgrade`, which restarts the proxy (its filter is rendered at start).
   allowlist: []
+  # Private-network hosts the proxy may reach on exactly the listed ports (additive NetworkPolicy for the proxy
+  # pods only, never for execution or sandbox pods), e.g. an LLM server in your LAN whose DNS name is public:
+  #   - {cidr: 192.168.0.10/32, ports: [443]}
+  # Only a single host (/32) or a small prefix (/24 or narrower) and explicit ports; 0.0.0.0/0 is rejected
+  # (values.schema.json). The name must also be in the allowlist above: each entry makes that host reachable
+  # for every agent whose allowlist includes it (docs/security.md).
+  privateHosts: []
   # Requests and limits of the proxy pod.
   resources:
     requests: {cpu: 10m, memory: 32Mi}
