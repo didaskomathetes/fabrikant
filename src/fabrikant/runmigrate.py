@@ -78,26 +78,31 @@ class MigrationReport:
 
     def lines(self) -> list[str]:
         """Human-readable report (CLI)."""
-        mode = "Dry run (nothing written)" if self.dry_run else "Import"
+        mode = t("runmigrate.mode_dry_run") if self.dry_run else t("runmigrate.mode_import")
         out = [
-            f"{mode} → {self.target}",
+            t("runmigrate.header", mode=mode, target=self.target),
             t(
                 "runmigrate.runs_found_imported_already_present",
                 v1=self.runs_found,
                 v2=self.runs_imported,
                 v3=self.runs_existing,
             ),
-            f"Session-Log: {self.sessions_imported} Sessions ({self.events_imported} Events, "
-            f"{self.checkpoints_imported} checkpoints, {self.artifacts_imported} artifacts) imported, "
-            f"{self.sessions_existing} already present",
+            t(
+                "runmigrate.session_log_summary",
+                sessions=self.sessions_imported,
+                events=self.events_imported,
+                checkpoints=self.checkpoints_imported,
+                artifacts=self.artifacts_imported,
+                existing=self.sessions_existing,
+            ),
         ]
         if self.archive_dir:
-            out.append(f"Archive: {self.runs_archived} run JSON moved to {self.archive_dir}")
+            out.append(t("runmigrate.archive_summary", moved=self.runs_archived, archive_dir=self.archive_dir))
         if self.orphan_sessions:
             total = sum(self.orphan_sessions.values())
             top = ", ".join(f"{p} ({n})" for p, n in self.orphan_sessions.most_common(SAMPLE_LIMIT))
             out.append(t("runmigrate.sessions_without_run_record_not", total=total, top=top))
-        out.append(f"Problems: {len(self.issues)}")
+        out.append(t("runmigrate.problems", count=len(self.issues)))
         out += [f"  ✖ {i.run_id} [{i.source}]: {i.reason}" for i in self.issues]
         return out
 
@@ -189,7 +194,9 @@ def _import_runs(
         stored = store.get(run_id, project)
         diff = _run_diff(expected, stored) if stored is not None else [t("runmigrate.unreadable")]
         if diff:
-            report.issues.append(MigrationIssue(run_id, where, f"Mismatch after import: {', '.join(diff)}"))
+            report.issues.append(
+                MigrationIssue(run_id, where, t("runmigrate.mismatch_after_import", fields=", ".join(diff)))
+            )
         else:
             archivable.add(path)
     return present, archivable
@@ -204,19 +211,16 @@ def archive_runs(runs_dir: Path, archive_dir: Path, archivable: set[Path]) -> tu
     issues: list[MigrationIssue] = []
     for path in sorted(archivable):
         dest = archive_dir / path.parent.name / path.name
+        where = f"{path.parent.name}/{path.name}"
         try:
             if dest.exists():
-                issues.append(
-                    MigrationIssue(
-                        path.stem, f"{path.parent.name}/{path.name}", "Archive collision: target already exists"
-                    )
-                )
+                issues.append(MigrationIssue(path.stem, where, t("runmigrate.archive_collision")))
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(dest))
             moved += 1
         except OSError as e:
-            issues.append(MigrationIssue(path.stem, f"{path.parent.name}/{path.name}", f"Archiving failed: {e}"))
+            issues.append(MigrationIssue(path.stem, where, t("runmigrate.archiving_failed", error=e)))
     return moved, issues
 
 

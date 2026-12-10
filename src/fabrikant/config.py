@@ -58,7 +58,7 @@ def is_source_checkout(root: Path) -> bool:
 
 
 def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, cwd: Path | None = None) -> Path:
-    """Writable installation home (runs, state, sessionlog, `fabrikant.env`), ADR 0069.
+    """Writable installation home (run logs, state incl. the default SQLite run store, `fabrikant.env`), ADR 0069.
 
     `FABRIKANT_HOME` wins; then a directory scaffolded by `fabrikant init` (the cwd holds a `fabrikant.env`);
     a source checkout uses its own root (legacy/dev mode); an installed wheel falls back to

@@ -29,7 +29,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `service` | object |  | — | — |
 | `ingress` | object |  | — | — |
 | `ingress.tls` | object |  | — | — |
-| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run store (SQLite), session log, keys, specs, registered repositories and their worktrees. |
+| `persistence` | object |  | — | FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs, registered repositories and their worktrees. |
 | `tmp` | object |  | — | Writable /tmp; the root filesystem is read-only. |
 | `resources` | object |  | — | Runs execute inside the server pod (with the Kubernetes sandbox runtime: all but agents and sandboxed steps): size the limits for your loops, not just for the server. |
 | `resources.requests` | object |  | — | — |

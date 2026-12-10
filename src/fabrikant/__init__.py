@@ -11,7 +11,7 @@ Module layout:
   specs     spec loading & validation
   branches  branch overrides (state/branch-overrides.json, ADR 0004)
   gitops    git worktrees, GitHub API, HTTP POST
-  runs      run records (runs/<project>/<id>.json)
+  runs      run records (via the run store) and run logs (runs/<project>/<id>.log)
   runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)
   backends/ agent backends (opencode)
   sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering

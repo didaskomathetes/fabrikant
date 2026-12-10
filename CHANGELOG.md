@@ -469,11 +469,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 - **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
   `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
-  migration hint, instead of a deprecation warning. The local `sessionlog.db` fallback and the command
-  `fabrikant import-runs` were removed; run history from before arrives via `fabrikant migrate-runs` (still reads
-  the legacy `runs/*.json` and `sessionlog.db` read-only, and archives imported JSON to `state/runs-archive/`; new
-  `--sessionlog PATH` for a session log file that lived outside `$FABRIKANT_HOME`). Run logs stay files. Memory and decision requests no longer answer "unsupported" —
-  they always live in the SQL store.
+  migration hint, instead of a deprecation warning (`fabrikant migrate-runs` itself still starts). The local
+  `sessionlog.db` fallback and the command `fabrikant import-runs` were removed; run history from before arrives
+  via `fabrikant migrate-runs` (still reads the legacy `runs/*.json` and `sessionlog.db` read-only, and archives
+  imported JSON to `state/runs-archive/`; new `--sessionlog PATH` for a session log file that lived outside
+  `$FABRIKANT_HOME`; its report follows `FABRIKANT_LANG`). Run logs stay files. Memory and decision requests no
+  longer answer "unsupported" — they always live in the SQL store.
 
 ### Security
 
