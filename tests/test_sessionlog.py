@@ -47,10 +47,10 @@ def test_lifecycle():
     assert [(a["kind"], a["path"]) for a in artifacts] == [("report", "/tmp/x.md")]
 
 
-def test_set_status_without_run_end():
+def test_approval_without_run_end():
+    """A paused run logs its approval; the session status is the run status (no own write)."""
     lg = _session_log("s2")
     lg.start()
-    lg.set_status("needs_approval")
     lg.event("approval", step_name="a")
     assert _events("s2") == ["run_start", "approval"]
 
@@ -99,7 +99,6 @@ def test_resume_no_seq_collision():
     lg = _session_log("r1")
     lg.start()
     lg.event("step_start", step_name="a", step_type="shell")
-    lg.set_status("needs_approval")
     lg2 = sessionlog.SessionLog("r1", "proj", "loop")
     lg2.start()
     lg2.event("step_done", step_name="a", step_type="shell", status="pass")

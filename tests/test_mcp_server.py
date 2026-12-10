@@ -20,7 +20,7 @@ from fabrikant import engine
 from fabrikant import mcp_server as mcp
 from fabrikant.secrets import MASKED_VALUE, redact_secret_keys
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):

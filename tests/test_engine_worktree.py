@@ -11,7 +11,7 @@ from helpers import approve_gate, stored_run
 from fabrikant import agent_state, config
 from fabrikant.engine import run_loop
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _git(cwd, *a):

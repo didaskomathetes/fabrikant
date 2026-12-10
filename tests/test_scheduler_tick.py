@@ -16,7 +16,7 @@ from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
 from fabrikant.steps.notify import ChannelResult, alert_summary
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 class _FakeSched(Scheduler):
@@ -525,6 +525,32 @@ def test_check_issue_api_error(monkeypatch):
 def _write_run(num, status="pass", loop="l", project="p"):
     rec = {"id": f"{loop}-{num}-{status}", "loop": loop, "trigger": f"on_issue:#{num}", "status": status}
     put_run(project, rec)
+
+
+def test_loop_run_triggers_reads_the_store():
+    """Trigger strings of one project/loop from the SQL store, optionally filtered by status (#62)."""
+    _write_run(1, status="running")
+    _write_run(2, status="pass")
+    _write_run(3, status="running", loop="other")
+    _write_run(4, status="running", project="q")
+    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1", "on_issue:#2"}
+    assert scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES) == {"on_issue:#1"}
+    assert scheduler.loop_run_triggers("missing", "l") == set()
+    assert scheduler.loop_run_triggers("../p", "l") == set()  # invalid project name: no query
+
+
+def test_loop_run_triggers_propagates_store_errors(monkeypatch):
+    """A DB error is not swallowed: an incomplete set would break the reconcile idempotence (double run)."""
+    from fabrikant.runstore import RunStoreError
+
+    _write_run(1)
+
+    def _down(*_args, **_kwargs):
+        raise SQLAlchemyError("db down")
+
+    monkeypatch.setattr(SqlRunStore, "_filter", _down)
+    with pytest.raises((RunStoreError, SQLAlchemyError)):
+        scheduler.loop_run_triggers("p", "l")
 
 
 def _mk_reconcile_test(monkeypatch, issues, **trig_extra):

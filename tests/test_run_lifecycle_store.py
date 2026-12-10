@@ -1,8 +1,7 @@
-"""Run lifecycle through the real engine on every run store backend (ADR 0034).
+"""Run lifecycle through the real engine on the SQL run store (ADR 0034).
 
 Nothing between engine, store and the read paths is stubbed: success → golden/eval/replay, failure →
-retry chain → attempt, approval pause → approve/reject, and the upgrade path of a run that is paused
-while the installation switches from the JSON to the SQL store.
+retry chain → attempt, approval pause → approve/reject.
 """
 
 from __future__ import annotations

@@ -178,8 +178,7 @@ def test_attempt_of_missing_record_is_zero():
 
 
 # ---------------------------------------------------------------- Write-Operationen (ADR 0034, Schritt 2)
-# Gemeinsame Suite: läuft gegen das JSON- und das SQL-Backend (Fixture `store`); geprüft wird über
-# die Store-API (`get_record`), nicht über Dateien.
+# Läuft gegen den SQL-Store (Fixture `store`); geprüft wird über die Store-API (`get_record`).
 def _needs_approval(**kw):
     return {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval", **kw}
 
@@ -452,7 +451,7 @@ def test_write_ops_reject_invalid_ids(store):
 
 
 def test_store_readers(store):
-    """get/get_record/load_records/load_all/loop_triggers über beide Backends."""
+    """get/get_record/load_records/load_all/loop_triggers/load_report des SQL-Stores."""
     store.create("p", "a", _rec(id="a", status="running", trigger="on_issue:#1", started="2026-01-01T00:00:00"))
     store.create("p", "b", _rec(id="b", status="pass", trigger="on_issue:#2"))
     store.create("q", "c", _rec(id="c", status="running", loop="other"))
@@ -545,7 +544,7 @@ def test_full_record_round_trip(store):
     assert run.steps[3].status is StepStatus.SKIPPED and run.approval.reason is ApprovalReason.CRITICALITY  # type: ignore[union-attr]
 
 
-# ---------------------------------------------------------------- nur JSON-Backend (Dateien)
+# ---------------------------------------------------------------- parse_run
 
 
 def test_parse_run_golden_round_trip():

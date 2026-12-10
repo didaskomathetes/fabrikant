@@ -316,11 +316,11 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
-- `json`: the former storage `runs/<project>/<id>.json`. **Deprecated** since 0.2.0 and removed in 0.3.0;
-  a leftover `FABRIKANT_RUN_STORE` is rejected at startup with a migration hint. Switch with
-  `fabrikant migrate-runs` (below).
 
-Existing run JSON and `sessionlog.db` are taken over by `fabrikant migrate-runs` (first `--dry-run`: writes
+The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
+0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup
+with a migration hint. Existing run JSON and `sessionlog.db` are taken over by `fabrikant migrate-runs`
+(`--sessionlog PATH` for a session log file outside `$FABRIKANT_HOME`; first `--dry-run`: writes
 nothing and lists every record that can't be mapped or that differs, with run ID and reason; idempotent). After a
 real import, the imported run JSON is moved to `state/runs-archive/` (never deleted; layout like `runs/`) —
 broken or differing records stay in `runs/`. Sessions without a run record (e.g. test leftovers) are counted, not

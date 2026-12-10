@@ -9,7 +9,7 @@ from helpers import put_run
 
 from fabrikant import runs
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _write(runs_dir, project, rid, status="pass", loop="l", log=None):

@@ -113,9 +113,6 @@ class SessionLog:
         name, payload = _redact(step_name), _redact(blob)
         self._exec(lambda log: log.checkpoint(self.session_id, step_idx, name, status, payload))
 
-    def set_status(self, status: str) -> None:
-        """No-op: in the SQL store the session status is the run status."""
-
     def finish(self, status: str) -> None:
         """The ``run_end`` event; the usage totals live in the ``step_done`` events (costs.py sums them)."""
         self.event("run_end", status=status)

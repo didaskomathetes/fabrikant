@@ -5,7 +5,7 @@ from helpers import stored_run
 
 from fabrikant import engine
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def test_persist_redacts(runs_dir, monkeypatch):

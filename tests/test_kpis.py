@@ -6,7 +6,7 @@ from helpers import put_run
 from fabrikant import kpis, metrics
 from fabrikant.runmodel import FailureKind, ReviewResult, Run, RunStatus, Step, StepStatus, VerifyCheck
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _step(review=None, verify=()):

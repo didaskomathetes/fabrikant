@@ -13,7 +13,7 @@ from fabrikant import chat, config, engine, llm, runs
 from fabrikant.i18n import t
 from fabrikant.steps.notify import ChannelResult, alert_summary
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 @pytest.fixture

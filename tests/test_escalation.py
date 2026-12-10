@@ -115,6 +115,38 @@ def test_step_resume_grant_rounds_overridable(monkeypatch):
     assert ctx[escalation.GRANT_ROUNDS_CTX] == 5
 
 
+def test_step_on_issue_asks_a_request_about_the_issue(monkeypatch, projects_dir, tmp_path):
+    """An escalated issue (not a PR): the request's item is the issue, the run approval links it (#62)."""
+    from fabrikant.decisions import service
+
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {tmp_path}\ngithub: o/r\nloops:\n  escalation:\n    worktree: false\n    steps:\n"
+        "      - {name: wait, type: escalation, repo: o/r}\n"
+    )
+    item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9", "title": "Bug Y"}
+    _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
+    monkeypatch.setattr(escalation, "_post", lambda *args, **kwargs: None)
+    ctx = {"project": "p", "loop": "escalation", "run_id": "r1", "issue_number": "9"}
+    res = escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
+    assert res["needs_approval"] and escalation.RESUME_FLAG not in ctx
+    approval = ApprovalRequest.from_dict(res["approval"])
+    assert approval.issue.endswith("/issues/9") and not approval.pr
+    req = service.get(res["approval"]["decision_request"])
+    assert req.subject["item"]["type"] == "issue" and req.subject["item"]["number"] == 9
+    assert (req.subject["kind"], req.subject["why"]) == ("stalled", "Stillstand.")
+
+
+def test_step_without_label_is_done(monkeypatch):
+    """No label on the item: nothing to ask, no request is made (#62)."""
+    from fabrikant.decisions import store
+
+    calls = _fake_github(monkeypatch, {"labels": []}, [])
+    res = escalation._step_escalation(_ctx(), {"repo": "o/r"}, lambda _: None)
+    assert res["done"] and not res.get("needs_approval")
+    assert [method for method, _url in calls] == ["GET"]  # the item only: no comments, no label change
+    assert store.decision_store().list(store.Query(limit=5)).items == []
+
+
 @pytest.mark.parametrize(("ctx", "step"), [({}, {"repo": "o/r"}), (_ctx(), {})])
 def test_step_config_errors(monkeypatch, ctx, step):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")

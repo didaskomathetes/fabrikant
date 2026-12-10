@@ -15,7 +15,7 @@ from helpers import put_run
 from fabrikant import auth, config, connections, engine, secrets
 from fabrikant.server import FabrikantHandler
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 RUN_ID = "20260101T000000Z-t"
 APPROVAL_RUN_ID = "20260102T000000Z-t-appr"

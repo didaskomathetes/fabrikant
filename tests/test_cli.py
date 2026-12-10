@@ -1,4 +1,4 @@
-"""CLI: list, validate, run, runs, approve, reject, agent-env, chat, alert, import-runs, main()."""
+"""CLI: list, validate, run, runs, approve, reject, agent-env, chat, alert, main()."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from fabrikant import cli, retry_chains
 from fabrikant.messages import de as messages_de
 from fabrikant.messages import en as messages_en
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):

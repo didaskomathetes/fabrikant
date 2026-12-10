@@ -15,7 +15,7 @@ from helpers import not_none, put_run
 from fabrikant import runsearch
 from fabrikant.runstore import STORE
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 @pytest.fixture

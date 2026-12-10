@@ -10,7 +10,7 @@ import json
 from fabrikant import engine, sessionlog
 from fabrikant.engine import run_loop
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 USAGE = {"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5}
 

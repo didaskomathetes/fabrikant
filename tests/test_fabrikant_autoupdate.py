@@ -162,3 +162,10 @@ def test_diverged_main_fails_without_touching_checkout(mod, repos, calls):
     assert mod.main() == 1
     assert _git(work, "rev-parse", "HEAD") == local
     assert calls == []
+
+
+def test_busy_runs_lists_running_and_queued_only(mod, repos):
+    """Only `running`/`queued` block a restart; a paused or finished run does not (#62: read from the SQL store)."""
+    for run_id, status in (("r1", "running"), ("r2", "queued"), ("r3", "needs_approval"), ("r4", "pass")):
+        _write_run(repos[2], run_id, status)
+    assert sorted(mod.busy_runs()) == ["r1", "r2"]

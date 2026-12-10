@@ -45,7 +45,7 @@ from fabrikant.retry_chains import (
 )
 from fabrikant.runmodel import FailureKind, InvalidTransition, check_transition
 
-# The run store matters here: every test runs on each backend (see conftest).
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 FINISHED = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)

@@ -375,7 +375,6 @@ def _pause_for_approval(
             _withdraw_orphan(rn, approval.decision_request)
         raise
     rn.log.event("approval", step_name=waiting_step)
-    rn.log.set_status("needs_approval")
     rn.emit(message)
     _emit_approval(rn.emit, shown)
     if approval.decision_request and not shown.decision_request:
