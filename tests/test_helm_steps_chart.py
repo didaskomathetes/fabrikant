@@ -251,6 +251,7 @@ PRIVATE_HOSTS = {
         "privateHosts": [
             {"cidr": "192.168.0.10/32", "ports": [443]},
             {"cidr": "10.20.0.0/24", "ports": [80, 8443]},
+            {"cidr": "172.20.0.0/24", "ports": [443]},
         ]
     }
 }
@@ -302,7 +303,14 @@ def test_private_hosts_add_only_the_listed_cidrs_and_ports_to_the_proxy(needs_he
             "to": [{"ipBlock": {"cidr": "10.20.0.0/24"}}],
             "ports": [{"protocol": "TCP", "port": 80}, {"protocol": "TCP", "port": 8443}],
         },
+        {"to": [{"ipBlock": {"cidr": "172.20.0.0/24"}}], "ports": [{"protocol": "TCP", "port": 443}]},
     ]
+    # The additive policy renders with the root context (the `with` block must not hide it): same labels as the
+    # default-deny policy.
+    assert (
+        policies["steps-fabrikant-steps-proxy-private-hosts"]["metadata"]["labels"]
+        == (policies["steps-fabrikant-steps-default-deny"]["metadata"]["labels"])
+    )
     # Additive: the default-deny and the other policies stay as they are, execution pods reach only the proxy.
     assert "steps-fabrikant-steps-default-deny" in policies
     assert (
@@ -325,8 +333,10 @@ def test_private_hosts_add_only_the_listed_cidrs_and_ports_to_the_proxy(needs_he
     ]
 
 
-def test_private_hosts_reject_wide_ranges_and_missing_ports(needs_helm, tmp_path):
-    """The schema (values.schema.json) keeps the value narrow: a /32 or a small prefix, explicit ports."""
+def test_private_hosts_reject_invalid_entries(needs_helm, tmp_path):
+    """The schema (values.schema.json) keeps the value narrow: a /32 or a small prefix within the private ranges
+    (10/8, 172.16/12, 192.168/16), explicit ports. Loopback, link-local (cloud metadata) and other
+    special-purpose ranges are rejected, so the opt-in cannot pierce what the default policy excepts."""
     bad = {
         "whole internet": {"cidr": "0.0.0.0/0", "ports": [443]},
         "wider than /24": {"cidr": "10.0.0.0/8", "ports": [443]},
@@ -336,6 +346,10 @@ def test_private_hosts_reject_wide_ranges_and_missing_ports(needs_helm, tmp_path
         "empty ports": {"cidr": "192.168.0.10/32", "ports": []},
         "port out of range": {"cidr": "192.168.0.10/32", "ports": [0]},
         "unknown key": {"cidr": "192.168.0.10/32", "ports": [443], "host": "llm.example"},
+        "link-local (cloud metadata)": {"cidr": "169.254.169.254/32", "ports": [443]},
+        "loopback": {"cidr": "127.0.0.1/32", "ports": [443]},
+        "carrier-grade NAT": {"cidr": "100.64.0.0/24", "ports": [443]},
+        "public range (needs no opt-in)": {"cidr": "8.8.8.8/32", "ports": [443]},
     }
     for name, entry in bad.items():
         result = _render_raw({"egressProxy": {"privateHosts": [entry]}}, tmp_path)

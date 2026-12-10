@@ -11,9 +11,11 @@ All notable changes to fabrikant are documented here. The format follows
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
   listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small
-  prefix (never wider than `/24`, never `0.0.0.0/0`) with explicit ports, and the default-deny behaviour is
-  unchanged without the value. Each entry makes that host reachable for every agent whose name allowlist
-  (`egressProxy.allowlist`) includes it; a private-network host must be in both lists (docs/security.md).
+  prefix (never wider than `/24`) within the private ranges only (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`; loopback, link-local and other special-purpose ranges are rejected), with explicit ports, and
+  the default-deny behaviour is unchanged without the value. Each entry makes that host reachable for every agent
+  whose name allowlist (`egressProxy.allowlist`) includes it; a private-network host must be in both lists
+  (docs/security.md).
 
 - Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
   execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
