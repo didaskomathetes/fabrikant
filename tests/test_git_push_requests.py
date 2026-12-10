@@ -650,19 +650,6 @@ def test_malformed_subjects_are_refused(project, override, match):
         _create({**_subject(project, _patch(project, "app.py", "a\n")), **override})
 
 
-@pytest.mark.run_stores("json")
-def test_git_step_fails_clearly_without_the_sql_store(host, monkeypatch, tmp_path):
-    repo = host[0]
-    policy = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": [".github/"], "action": "decide"}]})
-    monkeypatch.setattr(pushpolicy, "current_policy", lambda: policy)
-    _write(repo, WORKFLOW, "on: push\n")
-    res = git_step._step_git(
-        {"project": "dp", "run_id": "r1", "workdir": str(repo)},
-        {"branch": "feat", "commit": {"message": "c"}, "push": True},
-    )
-    assert res["ok"] is False and "SQL run store" in res["summary"]
-
-
 def test_withdraw_by_source_or_operator_only(project):
     req = _create(_subject(project, _patch(project, WORKFLOW, "w\n")))
     with pytest.raises(RequestForbidden):

@@ -9,8 +9,7 @@ b. the decision rules come from the framework: a rejection needs a note, only a 
 c. security: a secret is refused, a stale update is refused at creation and becomes stale at the response, a viewer
    cannot propose through the chat, a request about a memory must name its project;
 d. nothing deletes a memory: ``expire`` is the only way out of use, and no API, UI or CLI path removes a version;
-e. reading: list (project, status, kind) and detail with history, for every signed-in user; the JSON store reports
-   memory as unsupported.
+e. reading: list (project, status, kind) and detail with history, for every signed-in user.
 """
 
 from __future__ import annotations
@@ -31,14 +30,12 @@ from fabrikant.decisions import memory_change, service, staleness
 from fabrikant.decisions import store as decision_store
 from fabrikant.decisions.model import (
     Actor,
-    DecisionsUnsupported,
     NoteRequired,
     RequestConflict,
     RequestForbidden,
     RequestInvalid,
 )
 from fabrikant.memory import api as memory_api
-from fabrikant.memory.model import MemoryUnsupported
 from fabrikant.memory.store import memory_store
 from fabrikant.runmodel import DecisionStatus, MemoryStatus
 from fabrikant.runschema import memories
@@ -489,19 +486,7 @@ def test_cli_lists_and_shows_and_has_no_delete(project, capsys):
         parser.parse_args(["memory", "delete", mid])
 
 
-# ---------------------------------------------------------------- e. the JSON store
-
-
-@pytest.mark.run_stores("json")
-def test_the_json_store_reports_memory_as_unsupported(fabrikant_url, project):
-    with pytest.raises(MemoryUnsupported, match="SQL run store"):
-        memory_api.list_payload({})
-    with pytest.raises(DecisionsUnsupported):
-        memory_change.propose(AGENT, op="create", project=project, memory=CONTENT)
-    status, body, _ = _req(fabrikant_url + PATH)
-    assert status == 501 and "SQL run store" in json.loads(body)["error"]
-    with pytest.raises(ToolError, match="SQL run store"):
-        mcp_server.list_memories()
+# ---------------------------------------------------------------- e. reading
 
 
 def test_memory_statuses_match_the_schema():

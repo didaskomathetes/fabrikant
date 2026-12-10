@@ -133,7 +133,6 @@ def test_usage_with_pinned_provider(clean_llm, monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------- Engine-Level
-@pytest.mark.run_stores
 def test_usage_lands_in_run_record(clean_llm, monkeypatch, runs_dir, projects_dir, tmp_path):
     """Der Run-Record (nicht nur das Step-Result) trägt die Usage-Daten."""
     monkeypatch.setattr(
@@ -160,7 +159,6 @@ def test_usage_lands_in_run_record(clean_llm, monkeypatch, runs_dir, projects_di
     assert llm_rec["usage"]["model"] == "test-model"
 
 
-@pytest.mark.run_stores
 def test_verify_lands_in_run_record(runs_dir, projects_dir, tmp_path):
     """Pro-Check-Output landet im Run-Record (Key 'verify'), nicht nur im Result."""
     root = tmp_path / "proj"

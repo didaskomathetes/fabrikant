@@ -1,6 +1,6 @@
 """One-off import of the run JSON and the session log into the SQL run store (ADR 0034 no. 8, #278).
 
-Source: the JSON records under ``runs/`` (:meth:`fabrikant.runstore.RunStore.raw_records`) and the
+Source: the JSON records under ``runs/`` (read only; the JSON backend was removed, #62) and the
 file ``sessionlog.db`` (read only). Target: the SQL store under the DB URL.
 
 - Idempotent: runs that already exist in the target are skipped; session-log entries are only
@@ -19,9 +19,11 @@ Run logs remain files.
 from __future__ import annotations
 
 import copy
+import json
 import shutil
 import sqlite3
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from sqlalchemy.engine import make_url
 
 from .i18n import t
 from .runschema import run_artifacts, run_checkpoints, run_events, runs
-from .runstore import RecordError, RunStore, RunStoreError, parse_run
+from .runstore import RecordError, RunStoreError, parse_run
 from .runstore_sql import SqlRunStore, make_engine, migrate, store_for_url
 
 IN_MEMORY_URL = "sqlite://"
@@ -121,8 +123,33 @@ def _target_state(url: str) -> tuple[set[str], set[str]]:
         engine.dispose()
 
 
+def _json_raw_records(runs_dir: Path) -> Iterator[tuple[Path, dict | RunStoreError]]:
+    """Legacy JSON record files under ``runs/`` (read only — the JSON backend is gone, #62).
+
+    Sorted, like the old store scan: (path, record) or (path, error with reason) for broken files;
+    ones deleted meanwhile drop out."""
+    for d in sorted(runs_dir.iterdir()) if runs_dir.is_dir() else []:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+                yield f, RunStoreError(t("runmigrate.corrupt_run_record", name=f.name, error=e))
+                continue
+            if not isinstance(data, dict):
+                yield (
+                    f,
+                    RunStoreError(t("runmigrate.run_record_not_an_object", v1=f.name, v2=type(data).__name__)),
+                )
+                continue
+            yield f, data
+
+
 def _import_runs(
-    source: RunStore, store: SqlRunStore, existing: set[str], report: MigrationReport
+    runs_dir: Path, store: SqlRunStore, existing: set[str], report: MigrationReport
 ) -> tuple[set[str], set[Path]]:
     """JSON records → store; returns (ids of all runs in the target, paths of the archivable JSON files).
 
@@ -132,7 +159,7 @@ def _import_runs(
     present = set(existing)
     archivable: set[Path] = set()
     seen: dict[str, str] = {}
-    for path, raw in source.raw_records():
+    for path, raw in _json_raw_records(runs_dir):
         report.runs_found += 1
         run_id, project = path.stem, path.parent.name
         where = f"{project}/{path.name}"
@@ -271,7 +298,7 @@ def migrate_runs(
     else:
         store = store_for_url(db_url)
     try:
-        present, archivable = _import_runs(RunStore(runs_dir), store, existing, report)
+        present, archivable = _import_runs(runs_dir, store, existing, report)
         _import_session_log(sessionlog_path, store, present, with_events, report)
     finally:
         if dry_run:

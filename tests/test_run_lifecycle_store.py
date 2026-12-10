@@ -1,8 +1,7 @@
-"""Run lifecycle through the real engine on every run store backend (ADR 0034).
+"""Run lifecycle through the real engine on the SQL run store (ADR 0034).
 
 Nothing between engine, store and the read paths is stubbed: success → golden/eval/replay, failure →
-retry chain → attempt, approval pause → approve/reject, and the upgrade path of a run that is paused
-while the installation switches from the JSON to the SQL store.
+retry chain → attempt, approval pause → approve/reject.
 """
 
 from __future__ import annotations
@@ -13,14 +12,11 @@ import time
 from collections.abc import Callable
 from datetime import timedelta
 
-import pytest
 from helpers import not_none, stored_run
 
-from fabrikant import chat, cli, config, engine, golden, mcp_server, replay, retry_chains, runmigrate, runs
+from fabrikant import chat, cli, config, engine, golden, mcp_server, replay, retry_chains, runs
 from fabrikant.decisions.model import Actor
 from fabrikant.retry_chains import ChainState, ChainStore
-
-pytestmark = pytest.mark.run_stores
 
 PROJECT = "life"
 CRON = "*/10 * * * *"
@@ -197,24 +193,3 @@ def test_concurrent_decisions_on_a_paused_run_have_one_winner(projects_dir, tmp_
 
     assert len(winners) == 1
     assert stored_run(paused["id"], PROJECT)["rejected_by"] == winners[0]
-
-
-@pytest.mark.run_stores("json")
-def test_paused_run_survives_the_switch_to_the_sql_store(projects_dir, tmp_path, monkeypatch):
-    """Upgrade path: pause on the JSON store, ``migrate-runs``, approve on the SQL store."""
-    marker = tmp_path / "deployed"
-    _spec(projects_dir, tmp_path, _shell("prepare", "echo ok"), _shell("deploy", f"touch {marker}", approval=True))
-    paused = engine.run_loop(PROJECT, "t", initial_vars={"issue_number": 7})
-    assert paused["status"] == "needs_approval"
-    before = stored_run(paused["id"], PROJECT)
-
-    report = runmigrate.migrate_runs(config.RUNS_DIR, tmp_path / "no-sessionlog.db", config.db_url())
-    assert report.ok, report.lines()
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
-
-    migrated = stored_run(paused["id"], PROJECT)
-    assert migrated["vars"] == before["vars"] and _step_states(migrated) == _step_states(before)
-    assert chat._chat_resume(PROJECT, paused["id"], True)[1] is True
-    _wait_for(lambda: stored_run(paused["id"])["status"] == "pass", "the migrated run to pass")
-    _wait_for(lambda: paused["id"] not in chat._resume_workers, "the resume worker to end")
-    assert marker.exists()

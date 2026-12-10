@@ -1,6 +1,6 @@
 # ADR 0069: Distribution and Plugin Contract — `pip install fabrikant`, Docker, Step Plugins
 
-**Status:** Accepted (2026-11-24, merged to main)
+**Status:** Accepted (2026-11-24, merged to main); amended 2026-12-10: SQL-only run store (#420)
 **Affects:** ADR 0047 (spec sources, templates), ADR 0056 (adapter registry), ADR 0063 (provider
 registry, entry-point pattern), ADR 0034 (storage).
 
@@ -35,7 +35,7 @@ flowchart TD
 
     subgraph data["package vs. home"]
         P["package: web, templates, prompts, examples (read-only, in the wheel)"]
-        H["FABRIKANT_HOME: runs, state, sessionlog, fabrikant.env (mutable)"]
+        H["FABRIKANT_HOME: runs, state, fabrikant.env (mutable)"]
     end
 ```
 
@@ -44,7 +44,7 @@ flowchart TD
 1. **Code vs. data.** Everything read-only that the program needs ships *inside* the package:
    `fabrikant/web`, `fabrikant/templates`, `fabrikant/prompts/relay`, `fabrikant/examples` (bundled example specs),
    resolved via `importlib.resources`-style package paths (`config.PACKAGE_DIR`).
-2. **Home and data directory.** Mutable data (runs, state, sessionlog, `fabrikant.env`) lives in
+2. **Home and data directory.** Mutable data (runs, state, `fabrikant.env`) lives in
    `config.FABRIKANT_HOME`, resolved as `FABRIKANT_HOME` env > the checkout root (if the code runs from a
    source checkout: `pyproject.toml` + `src/fabrikant`) > `$XDG_DATA_HOME/fabrikant` (default
    `~/.local/share/fabrikant`). `FABRIKANT_DATA` keeps its ADR 0047 meaning (user specs/templates,

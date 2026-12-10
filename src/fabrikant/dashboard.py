@@ -7,7 +7,7 @@ Read-only. Builds on :mod:`fabrikant.kpis` (per loop figures) and adds what only
 * **Shipped commits**: successful ``git`` steps that committed *and* pushed, plus applied ``git_push``
   decision requests (a gated push is reported by its request, not by a ``commit`` step).
 * **Approval rate**: approved / (approved + rejected) over decision requests (without ``human_input``,
-  which are questions) and over run gates that have no decision request (older records, JSON store).
+  which are questions) and over run gates that have no decision request (older records).
 
 All figures are filtered by the time a run started / a decision was requested.
 """
@@ -20,7 +20,7 @@ from datetime import date, timedelta
 
 from . import kpis
 from .costs import CostTotals, run_cost, runs_in_range
-from .decisions.model import DecisionRequest, DecisionsUnsupported
+from .decisions.model import DecisionRequest
 from .decisions.store import MAX_PAGE, Query, decision_store
 from .runmodel import ApprovalStatus, DecisionStatus, Run, RunStatus, Step, StepStatus
 from .runquery import date_bounds, to_utc, utc_sort_text
@@ -139,12 +139,9 @@ def time_series(runs: Iterable[Run], date_from: str = "", date_to: str = "") -> 
     return granularity, list(buckets.values())
 
 
-def decision_requests(project: str | None, date_from: str, date_to: str) -> list[DecisionRequest] | None:
-    """Decision requests of the period; None if the run store cannot hold any (JSON store)."""
-    try:
-        store = decision_store()
-    except DecisionsUnsupported:
-        return None
+def decision_requests(project: str | None, date_from: str, date_to: str) -> list[DecisionRequest]:
+    """Decision requests of the period."""
+    store = decision_store()
     lower, upper, upper_exclusive = date_bounds(date_from, date_to)
     found: list[DecisionRequest] = []
     cursor = None
@@ -185,9 +182,7 @@ def approvals(runs: Iterable[Run], requests: list[DecisionRequest] | None) -> Ap
     return out
 
 
-def dashboard_data(
-    runs: list[Run], requests: list[DecisionRequest] | None, date_from: str = "", date_to: str = ""
-) -> dict:
+def dashboard_data(runs: list[Run], requests: list[DecisionRequest], date_from: str = "", date_to: str = "") -> dict:
     """Everything the dashboard draws, from already filtered runs and requests."""
     granularity, buckets = time_series(runs, date_from, date_to)
     report = kpis.kpi_report(runs)
@@ -197,7 +192,7 @@ def dashboard_data(
             kind = str(run.failure_kind or "unknown")
             failure_kinds[kind] = failure_kinds.get(kind, 0) + 1
     statuses = {group: sum(getattr(b, group) for b in buckets) for group in (PASSED, FAILED, ERRORED, REJECTED, OPEN)}
-    pushed_requests = sum(r.kind == GIT_PUSH_KIND and r.status is DecisionStatus.APPLIED for r in requests or ())
+    pushed_requests = sum(r.kind == GIT_PUSH_KIND and r.status is DecisionStatus.APPLIED for r in requests)
     loop_commits: dict[tuple[str, str], int] = {}
     for run in runs:
         key = (run.project, run.loop)

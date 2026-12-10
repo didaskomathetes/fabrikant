@@ -505,7 +505,7 @@ def cmd_mcp(args):
 
 
 def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> str:
-    """Synchronous decision of a run gate without a request of its own (JSON store) for the CLI (daemon threads
+    """Synchronous decision of a run gate without a request of its own (a pre-stage-2 run) for the CLI (daemon threads
     would die with the process). A run that waits on a request is decided there (:func:`_decide_gate`)."""
     run = get_run(run_id, project)
     if not run:
@@ -858,24 +858,13 @@ def cmd_fetch(args):
     sys.exit(0 if res.status == "clean" else 1)
 
 
-def cmd_import_runs(_args):
-    from .sessionlog import import_runs
-
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        print(t("cli.import_runs_sql"))
-        sys.exit(1)
-
-    n = import_runs(config.RUNS_DIR)
-    print(t("cli.import_runs_done", n=n))
-
-
 def cmd_migrate_runs(args):
     from .runmigrate import migrate_runs
     from .sessionlog import db_path
 
     report = migrate_runs(
         config.RUNS_DIR,
-        db_path(),
+        args.sessionlog or db_path(),
         args.db_url or config.db_url(),
         dry_run=args.dry_run,
         archive_dir=config.runs_archive_dir(),
@@ -1028,8 +1017,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))
     p.add_argument("--db-url", help=t("cli.help.migrate_db_url"))
+    p.add_argument("--sessionlog", type=Path, metavar="PATH", help=t("cli.help.migrate_sessionlog"))
     p.set_defaults(func=cmd_migrate_runs)
-    sub.add_parser("import-runs", help=t("cli.help.import_runs")).set_defaults(func=cmd_import_runs)
 
     sub.add_parser(
         "retry-backfill",
@@ -1102,7 +1091,11 @@ def main(argv=None):
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
-    config.warn_deprecated_run_store()
+    try:
+        if args.cmd != "migrate-runs":  # the rejection hint points at migrate-runs: the escape hatch is not blocked
+            config.reject_run_store_env()
+    except ValueError as e:
+        sys.exit(t("cli.error", error=e))
     set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 

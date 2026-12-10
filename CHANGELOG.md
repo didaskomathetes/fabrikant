@@ -41,8 +41,7 @@ All notable changes to fabrikant are documented here. The format follows
   software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
 
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
-  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
-  "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
+  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
   `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
   scope bindings and tags are data, validated against the default scope types (a project memory without bindings is
   bound to `{type: project}`, a global one has none); tags are stored sorted, text is NFC-normalised, and one active
@@ -180,7 +179,7 @@ All notable changes to fabrikant are documented here. The format follows
     escalation run notice it, re-read the request first and never set the label again. A closed item makes its
     request `stale`. A label set again by hand after the latest marker was decided asks a fresh manual question
     instead of the old builder question; the earlier answer stays. Escalation runs paused on a run approval before this release
-    are migrated to a request at server start. With the JSON run store the step keeps the run approval.
+    are migrated to a request at server start.
   - The kind's effect is internal. An internal-effect kind now goes from `pending` straight to `applied` in the
     transaction that records the response (ADR 0078's status machine amended; before, `approved` and `applied` were
     two transactions), so recovery has nothing to recover; a row left `approved` by an earlier version is completed
@@ -188,7 +187,7 @@ All notable changes to fabrikant are documented here. The format follows
 - git step `detach: true`: checks out the commit of a branch on origin as a detached HEAD, for read-only loops (review, scan, probe). A branch can be checked out in one worktree only, so a run paused at an approval gate made every other loop's checkout of that PR branch fail with "already used by worktree". Not with `commit`, `push` or `track: false` (detach reads origin only): the spec fails to load.
 - `lane: system` for light, worktree-less loops: their trigger runs use the system lane, a separate bounded pool (`FABRIKANT_SYSTEM_WORKERS`, default 2, with its own queue), so housekeeping such as a token refresh no longer queues behind long agent runs (with `FABRIKANT_WORKERS=1` a queued refresh let tokens expire and later runs fail with 401). The lane's cap is the enforcement; the spec's step allowlist only describes which loops belong there. Shell steps in a system-lane loop default to a 120 s timeout. The launcher status (schedule view, MCP `queue_status`) reports `system_workers`, `system_busy` and `system_queue`; `beside` counts manual/resume runs. At server end the launcher refuses new system-lane work, drops queued (not yet started) system-lane runs, whose triggers fire again after the restart, waits up to 20 s for the running ones, and then terminates every step process group.
 - Decision requests (ADR proposal 0078, stage 1): one record for what a human decides, in the run-store database
-  (table `decision_requests`, run store migration `0009`; the SQL run store is required, the JSON store refuses).
+  (table `decision_requests`, run store migration `0009`).
   The first kind is `git_push`:
   - Projects declare `protected_paths: [{paths: [<globs>], action: block|decide}]` and `push_identity`. Pushes
     fabrikant makes (`git` step, `pr_review` fixes, relay, `python -m fabrikant.push`) are checked: `block` refuses,
@@ -465,6 +464,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
   compatibility wrapper that logs a warning, and will be rejected by a later release.
+
+### Removed
+
+- **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
+  `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
+  migration hint, instead of a deprecation warning. The local `sessionlog.db` fallback and the command
+  `fabrikant import-runs` were removed; run history from before arrives via `fabrikant migrate-runs` (still reads
+  the legacy `runs/*.json` and `sessionlog.db` read-only, and archives imported JSON to `state/runs-archive/`; new
+  `--sessionlog PATH` for a session log file that lived outside `$FABRIKANT_HOME`). Run logs stay files. Memory and decision requests no longer answer "unsupported" —
+  they always live in the SQL store.
 
 ### Security
 

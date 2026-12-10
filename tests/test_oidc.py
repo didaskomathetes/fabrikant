@@ -412,7 +412,6 @@ def _session_cookie(headers) -> str:
     return next(c for c in cookies if c.startswith(auth.COOKIE_NAME + "="))
 
 
-@pytest.mark.run_stores
 def test_http_flow_creates_session_with_role(oidc_url, idp):
     status, _, headers = _callback(oidc_url, idp, groups=["fab-admins"])
     assert status == 302 and headers["Location"] == "/"

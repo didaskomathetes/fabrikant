@@ -1,7 +1,7 @@
 """Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
-Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034) — JSON or
-SQL backend. Run logs (``runs/<project>/<id>.log``) remain files."""
+Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
+only). Run logs (``runs/<project>/<id>.log``) remain files."""
 
 from __future__ import annotations
 
@@ -480,7 +480,8 @@ def runs_dir_for(project: str) -> Path:
 def load_runs(project: str | None = None) -> list[Run]:
     """Typed runs of all or one project (unsorted); unloadable records are skipped.
 
-    Read path of the :class:`~fabrikant.runstore.RunStore`; ``project`` is the directory name. Unloadable
+    Read path of the run store (:class:`~fabrikant.runstore.BaseRunStore`); ``project`` is the directory name.
+    Unloadable
     records (with reason) are provided by ``STORE.load_report()``."""
     return STORE.load_all(project)
 
@@ -766,7 +767,6 @@ def reap_orphaned_runs() -> list[str]:
             r = STORE.reap(project, run_id, error=t("runs.restart_error"))
         except (RunStoreError, OSError):
             continue
-        sessionlog.finish_orphaned_run(run_id, r["finished"])
         if projects is None:
             projects = load_projects()
         retry_chains.record_run_end(project, r, projects)
@@ -800,7 +800,7 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
 def export_run(run_id: str, project: str | None = None) -> dict | None:
     """Run record + session log as a JSON-capable dict (``fabrikant runs export``).
 
-    ``session_log`` contains ``events``/``checkpoints``/``artifacts`` (both backends).
+    ``session_log`` contains ``events``/``checkpoints``/``artifacts`` (from the SQL store).
     None if the run is unknown (like :func:`get_run`)."""
     rec = get_run(run_id, project)
     if rec is None:
