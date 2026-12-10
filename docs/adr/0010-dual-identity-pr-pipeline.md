@@ -89,10 +89,13 @@ config:
   pushes, re-review; default `max_rounds: 2`). If it is still
   `changes_requested` afterwards → step fails.
 - `pr_merge`: squash merge via the developer token after approval.
-  *(Amended 2026-12-08, #399: when the base branch requires a merge queue, the developer token adds the PR to the
+  *(Amended 2026-12-08, #399: when the base branch requires a merge queue, the builder identity (`GITHUB_TOKEN`, the
+  `fabrikant-builder` app's installation token by default) adds the PR to the
   queue, bound to the approved head (`expectedHeadOid`), and GitHub creates the merge with the queue's method once
   the queue's checks pass. Branch protection stays the merge gate; GitHub enforces it when the PR enters the queue.
-  The step passes with the verdict `queued` and does not wait; see [steps](../steps.md#pr_merge-and-merge-queues).)*
+  The step passes with the verdict `queued` and does not wait; see [steps](../steps.md#pr_merge-and-merge-queues).
+  Under evaluation: merging and enqueueing through the push identity instead of the builder, ADR 0078 amendment
+  2026-12-10, #421.)*
 - `human_gate`: criticality check on the PR diff. Heuristics (ADR paths,
   diff size, keywords) **and** LLM opinion. Critical → run pauses
   (`needs_approval`), a human approves via `fabrikant approve`. Not critical →
