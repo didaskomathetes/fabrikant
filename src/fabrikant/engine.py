@@ -1,6 +1,6 @@
 """Run engine: run_loop (gate/approval/resume), step dispatch, worker pool.
 
-Stateless per run: all runtime data in the record (runs/<project>/<id>.json),
+Stateless per run: all runtime data in the run record (run store, ADR 0034),
 no in-memory session state. This is the P2 prerequisite (stateless workers).
 """
 

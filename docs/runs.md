@@ -329,7 +329,7 @@ imported.
 In the SQL store, runs are no longer readable via `cat`/`jq`: `fabrikant runs show <run_id>` shows a single run
 (fields, steps, session log counts), `fabrikant runs export <run_id>` prints record + session log as JSON.
 
-## Session log (SQL, ADR 0002)
+## Session log (SQL, ADR 0034)
 
 The session log is an append-only event store inside the run store (see above): the session is the run, with
 `run_events`, `run_artifacts` and `run_checkpoints` tables. Event kinds:
