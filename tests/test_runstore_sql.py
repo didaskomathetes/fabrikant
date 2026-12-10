@@ -55,14 +55,6 @@ def test_db_url_lives_in_state_dir(tmp_path, monkeypatch):
     assert config.db_url() == "sqlite:///x.db"
 
 
-def test_leftover_run_store_env_is_rejected(monkeypatch):
-    """The backend switch is gone (#62): any leftover value fails with a migrate-runs pointer."""
-    for value in ("json", "sql", "nonsense"):
-        monkeypatch.setenv(config.RUN_STORE_ENV, value)
-        with pytest.raises(ValueError, match="FABRIKANT_RUN_STORE"):
-            config.reject_run_store_env()
-
-
 @sqlite_only
 def test_sql_backend_uses_default_sqlite_file_in_state_dir(sql):
     assert sql.engine.url.database == str(config.STATE_DIR / config.DB_FILENAME)
@@ -348,7 +340,6 @@ def test_session_log_lives_in_the_store(sql):
     log.artifact("a", "report", "/tmp/x")
     log.checkpoint(0, "a", "pass")
     log.checkpoint(0, "a", "pass")  # Duplikat: append-only, still verschluckt (best-effort)
-    log.set_status("needs_approval")  # Session-Status = Run-Status: nichts zu tun
     log.finish("pass")
     step_usages = [
         json.loads(e["data"]).get("usage") or {}

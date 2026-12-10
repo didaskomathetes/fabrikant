@@ -864,7 +864,7 @@ def cmd_migrate_runs(args):
 
     report = migrate_runs(
         config.RUNS_DIR,
-        db_path(),
+        args.sessionlog or db_path(),
         args.db_url or config.db_url(),
         dry_run=args.dry_run,
         archive_dir=config.runs_archive_dir(),
@@ -1017,6 +1017,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))
     p.add_argument("--db-url", help=t("cli.help.migrate_db_url"))
+    p.add_argument("--sessionlog", type=Path, metavar="PATH", help=t("cli.help.migrate_sessionlog"))
     p.set_defaults(func=cmd_migrate_runs)
 
     sub.add_parser(

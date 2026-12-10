@@ -131,7 +131,8 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     # Worktrees nie in die echten Wurzeln (XDG-State bzw. Legacy im Repo) schreiben/aufräumen.
     monkeypatch.setattr(config, "WORKTREES_DIR", home / "worktrees")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", home / "legacy-worktrees")
-    monkeypatch.delenv("FABRIKANT_RUN_STORE", raising=False)
+    for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
+        monkeypatch.delenv(removed, raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)

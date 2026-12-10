@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -294,8 +294,15 @@ WORKTREE_STEP_TYPES = ("git", "pr", "agent", "review", "pr_review")
 SCRATCH_DIR = STATE_DIR / "scratch"
 
 # Run store (ADR 0034): the SQL store is the only backend (the JSON backend was removed, #62).
-# A leftover `FABRIKANT_RUN_STORE` fails at startup instead of pretending an empty history.
+# A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` fails at startup instead of pretending
+# an empty history.
 RUN_STORE_ENV = "FABRIKANT_RUN_STORE"
+SESSIONLOG_ENV = "FABRIKANT_SESSIONLOG"
+# Removed variable → its rejection text for a leftover value (each points at `fabrikant migrate-runs`).
+REMOVED_RUN_STORE_ENVS: dict[str, Callable[[str], str]] = {
+    RUN_STORE_ENV: lambda value: t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value),
+    SESSIONLOG_ENV: lambda value: t("config.sessionlog_env_removed", env=SESSIONLOG_ENV, value=value),
+}
 DB_URL_ENV = "FABRIKANT_DB_URL"
 DB_FILENAME = "fabrikant.db"
 # SQLite: wait this long (ms) for a write lock of another process instead of failing immediately.
@@ -303,14 +310,15 @@ SQLITE_BUSY_TIMEOUT_MS = 10_000
 
 
 def reject_run_store_env() -> None:
-    """Fail when the removed ``FABRIKANT_RUN_STORE`` is still set (backend switch retired, #62).
+    """Fail when a removed run-store variable (``REMOVED_RUN_STORE_ENVS``) is still set (#62).
 
-    Any value fails — including ``sql`` (the default, so setting it is redundant) — with a pointer
-    to ``fabrikant migrate-runs`` for JSON history that was never imported. The CLI exempts that
-    command: the escape hatch the hint points at must not be blocked by the guard."""
-    value = os.environ.get(RUN_STORE_ENV, "").strip()
-    if value:
-        raise ValueError(t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value))
+    Any non-blank value fails — including ``FABRIKANT_RUN_STORE=sql`` (the default, so setting it is
+    redundant) — with a pointer to ``fabrikant migrate-runs`` for history that was never imported.
+    The CLI exempts that command: the escape hatch the hint points at must not be blocked by the guard."""
+    for env, rejection in REMOVED_RUN_STORE_ENVS.items():
+        value = os.environ.get(env, "").strip()
+        if value:
+            raise ValueError(rejection(value))
 
 
 def db_url() -> str:

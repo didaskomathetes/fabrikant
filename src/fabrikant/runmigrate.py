@@ -137,12 +137,12 @@ def _json_raw_records(runs_dir: Path) -> Iterator[tuple[Path, dict | RunStoreErr
             except FileNotFoundError:
                 continue
             except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
-                yield f, RunStoreError(f"corrupt run record {f.name}: {e}")
+                yield f, RunStoreError(t("runmigrate.corrupt_run_record", name=f.name, error=e))
                 continue
             if not isinstance(data, dict):
                 yield (
                     f,
-                    RunStoreError(t("runstore.broken_run_record_expected_object", v1=f.name, v2=type(data).__name__)),
+                    RunStoreError(t("runmigrate.run_record_not_an_object", v1=f.name, v2=type(data).__name__)),
                 )
                 continue
             yield f, data

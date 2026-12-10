@@ -132,7 +132,7 @@ def test_dry_run_reports_without_writing(history, runs_dir, tmp_path):
     assert not (tmp_path / "target.db").exists() and history.read_bytes() == before
     assert (report.runs_found, report.runs_imported) == (5, 2)
     reasons = {(i.run_id, i.reason.split(":")[0]) for i in report.issues}
-    assert ("broken", "corrupt run record broken.json") in reasons
+    assert ("broken", "defekter Run-Record broken.json") in reasons  # translated (messages/de.py)
     assert ("weird", "run") in reasons  # unknown fields
     assert ("a", "Id schon in Projekt 'p'") in reasons
     assert report.sessions_imported == 1 and report.events_imported == 3 and report.checkpoints_imported == 1
@@ -186,6 +186,43 @@ def test_cli_migrate_runs(history, runs_dir, tmp_path, monkeypatch, capsys):
     assert exit_info.value.code == 1  # Probleme gefunden
     assert "Runs: 5 gefunden, 2 importiert" in out
     assert "✖ broken" in out
+    assert "testproj (1)" in out
+
+
+@pytest.mark.parametrize(("content", "kind"), [("[]", "list"), ('"text"', "str"), ("3", "int"), ("null", "NoneType")])
+def test_record_that_is_not_a_json_object_is_reported(runs_dir, tmp_path, content, kind):
+    """Valid JSON that is not an object is listed with its type and stays in runs/ (not archived)."""
+    (runs_dir / "p").mkdir(parents=True)
+    (runs_dir / "p" / "odd.json").write_text(content)
+    _save(runs_dir, "p", _rec("ok"))
+    archive = tmp_path / "archive"
+    report = migrate_runs(runs_dir, tmp_path / "none.db", _url(tmp_path), archive_dir=archive)
+    assert (report.runs_found, report.runs_imported, report.runs_archived) == (2, 1, 1)
+    [issue] = report.issues
+    assert (issue.run_id, issue.source) == ("odd", "p/odd.json")
+    assert issue.reason == f"defekter Run-Record odd.json: erwartet Object, ist {kind}"
+    assert (runs_dir / "p" / "odd.json").is_file()
+
+
+def test_corrupt_record_message_is_translated(runs_dir, tmp_path, monkeypatch):
+    (runs_dir / "p").mkdir(parents=True)
+    (runs_dir / "p" / "broken.json").write_text("{")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    report = migrate_runs(runs_dir, tmp_path / "none.db", _url(tmp_path), dry_run=True)
+    assert report.issues[0].reason.startswith("corrupt run record broken.json: ")
+
+
+def test_cli_migrate_runs_reads_the_given_sessionlog(history, runs_dir, tmp_path, monkeypatch, capsys):
+    """``--sessionlog`` takes a legacy file that lived outside FABRIKANT_HOME (the removed FABRIKANT_SESSIONLOG)."""
+    elsewhere = tmp_path / "elsewhere" / "custom.db"
+    elsewhere.parent.mkdir()
+    history.rename(elsewhere)
+    monkeypatch.setenv(config.DB_URL_ENV, _url(tmp_path))
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)  # holds no sessionlog.db now
+    with pytest.raises(SystemExit):
+        cli.main(["migrate-runs", "--dry-run", "--sessionlog", str(elsewhere)])
+    out = capsys.readouterr().out
+    assert "Session-Log: 1 Sessions (3 Events" in out
     assert "testproj (1)" in out
 
 

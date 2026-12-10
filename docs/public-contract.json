@@ -60,6 +60,7 @@
   "cli/migrate-runs": {},
   "cli/migrate-runs/--db-url": {"types": ["value"]},
   "cli/migrate-runs/--dry-run": {"types": ["switch"]},
+  "cli/migrate-runs/--sessionlog": {"types": ["value"]},
   "cli/pause": {},
   "cli/pause/--until": {"types": ["value"]},
   "cli/pause/<loop>": {},

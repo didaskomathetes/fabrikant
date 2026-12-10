@@ -45,8 +45,8 @@ def python_references(source: str) -> tuple[set[str], set[str]]:
 REGISTRY_MARKER = "# --- Registry of environment variables"
 
 #: Removed variables the code still reads on purpose (never accepted, only rejected with a hint):
-#: ``FABRIKANT_RUN_STORE`` is read by ``config.reject_run_store_env`` (#62).
-REMOVED_READ_ON_PURPOSE = {"FABRIKANT_RUN_STORE"}
+#: ``FABRIKANT_RUN_STORE`` and ``FABRIKANT_SESSIONLOG`` are read by ``config.reject_run_store_env`` (#62).
+REMOVED_READ_ON_PURPOSE = set(config.REMOVED_RUN_STORE_ENVS)
 
 
 def code_references() -> tuple[set[str], set[str]]:
