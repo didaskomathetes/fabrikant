@@ -698,6 +698,11 @@ button[aria-busy="true"]::before {
 .membody { white-space: pre-wrap; word-break: break-word; background: var(--panel2); border: 1px solid var(--line); padding: 6px; margin: 4px 0; }
 .memversion { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
 .memversion summary { cursor: pointer; }
+/* Label/value rows on the memory page and in memory_change reviews (outside .runapproval). */
+.memversion .appr-row, .memcontent .appr-row { display: flex; gap: 12px; align-items: baseline; margin: 4px 0; }
+.memversion .appr-k, .memcontent .appr-k { color: var(--dim); min-width: 96px; flex-shrink: 0; }
+.memversion .appr-v, .memcontent .appr-v { color: var(--text); word-break: break-word; }
+.memversion .appr-v a, .memcontent .appr-v a { color: var(--acc); }
 .memhisthead { font-family: var(--mono); font-size: 13px; margin: 14px 0 4px; }
 .badge.memactive { color: var(--ok); border-color: var(--ok); }
 .badge.memexpired, .badge.memsuperseded { color: var(--dim); border-color: var(--line); }
