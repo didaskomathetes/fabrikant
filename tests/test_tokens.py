@@ -3,6 +3,7 @@
 import pytest
 
 from fabrikant.backends.opencode import opencode_tokens
+from fabrikant.billing import Billing
 from fabrikant.steps.agent import _agent_usage
 from fabrikant.tokens import TokenCounts, as_count, compact
 
@@ -78,3 +79,14 @@ def test_agent_usage_carries_cache_split_of_earlier_attempts():
         "billing": "unknown",
         "cost_usd": 0.75,
     }
+
+
+def test_agent_usage_reported_zero_cost_is_unknown_but_tokens_are_kept():
+    """Issue #289: opencode reports `cost: 0` for a model it has no price for — the usage records the
+    tokens (cache split included) whatever the billing, and `cost_usd` stays unknown, never a fake 0."""
+    last = {"tokens": TokenCounts(900, 40, 700, 50).as_poll(), "cost": 0.0}
+    usage = _agent_usage(last, "opencode", "lan/qwen", billing=Billing.SUBSCRIPTION)
+    assert "cost_usd" not in usage
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (900, 40)
+    assert (usage["cache_read_tokens"], usage["cache_write_tokens"]) == (700, 50)
+    assert usage["billing"] == "subscription"
