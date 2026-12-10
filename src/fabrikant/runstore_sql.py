@@ -1,6 +1,6 @@
 """SQL run store (ADR 0034, step 3): SQLAlchemy Core on the schema from :mod:`fabrikant.runschema`.
 
-Same operations and preconditions as the JSON backend (:class:`~fabrikant.runstore.BaseRunStore`);
+Same operations and preconditions as :class:`~fabrikant.runstore.BaseRunStore` defines;
 every write operation is a DB transaction: read run row exclusively (SQLite: ``BEGIN IMMEDIATE``,
 otherwise ``SELECT … FOR UPDATE``) → check precondition → update run row and replace its child
 rows. The session log (ADR 0002) lives in the same table space (:class:`SqlSessionLog`).

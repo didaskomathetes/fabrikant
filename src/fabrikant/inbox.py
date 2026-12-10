@@ -21,7 +21,7 @@ from enum import StrEnum
 
 from .decisions import api as decision_api
 from .decisions import service as decisions
-from .decisions.model import DecisionRequest, DecisionsUnsupported
+from .decisions.model import DecisionRequest
 from .decisions.runlink import REQUEST_ROUTE, waiting_on
 from .decisions.store import MAX_PAGE, Query
 from .runmodel import DecisionStatus, RunStatus
@@ -150,18 +150,15 @@ def _run_items(project: str | None) -> Iterable[InboxItem]:
 
 
 def _open_requests(project: str | None, kind: str | None) -> list[InboxItem]:
-    """All open decision requests (paged through the store); none with the JSON store."""
+    """All open decision requests (paged through the store)."""
     out: list[InboxItem] = []
     cursor: str | None = None
-    try:
-        while True:
-            q = Query(statuses=[DecisionStatus.PENDING], project=project, kind=kind, limit=MAX_PAGE, cursor=cursor)
-            page = decisions.list_requests(q)
-            out += [request_item(r) for r in page.items]
-            if not (cursor := page.next_cursor):
-                return out
-    except DecisionsUnsupported:
-        return out
+    while True:
+        q = Query(statuses=[DecisionStatus.PENDING], project=project, kind=kind, limit=MAX_PAGE, cursor=cursor)
+        page = decisions.list_requests(q)
+        out += [request_item(r) for r in page.items]
+        if not (cursor := page.next_cursor):
+            return out
 
 
 def _time_key(iso: str) -> float:

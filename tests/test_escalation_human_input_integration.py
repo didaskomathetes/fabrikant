@@ -202,6 +202,23 @@ def _escalation_run(number: int = 7) -> dict:
     return run_loop(PROJECT, "escalation", trigger=f"on_pr:#{number}", initial_vars={"pr_number": str(number)})
 
 
+def _pre_stage2_pause(ctx, step, emit, *, provider, repo, number, label, pull_request):
+    """The escalation step before stage 2 (the JSON run store had no decision requests): it paused on a run
+    approval and set the resume flag in the run's vars. This is the record shape ``migrate_waiting_runs``
+    migrates — the patch reproduces what the old code left in the store."""
+    from fabrikant.steps import escalation as esc_mod
+
+    item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
+    esc = esc_mod.Escalation.from_comments(esc_mod._comments(provider, repo, number, pull_request=pull_request))
+    ctx[esc_mod.RESUME_FLAG] = "true"  # set before the pause: persisted with record["vars"]
+    return {
+        "ok": True,
+        "needs_approval": True,
+        "approval": esc_mod._approval_record(esc, item, pull_request),
+        "summary": f"escalation: #{number} ({esc.kind}) is waiting for a human",
+    }
+
+
 def _builder_run(number: int = 7, pr_body: str = "", loop: str = "builder", **extra: str) -> dict:
     return run_loop(PROJECT, loop, initial_vars={"pr_number": str(number), "pr_body": pr_body, **extra})
 
@@ -360,7 +377,7 @@ def test_d_a_pr_comment_is_not_an_answer_and_a_second_run_does_not_ask_again(hos
 def test_e_an_escalation_run_paused_on_a_run_approval_is_migrated_once_and_woken_by_the_answer(host, monkeypatch):
     _builder_escalates(host, kind="stalled")
     with monkeypatch.context() as m:  # the escalation step before stage 2: a run approval, no request
-        m.setattr(escalation, "_ask", lambda *a, **kw: None)
+        m.setattr(escalation, "_ask", _pre_stage2_pause)
         old = _escalation_run()
     assert old["status"] == "needs_approval" and old["approval"].get("decision_request") is None
     assert old["approval"]["reason"] == "escalation" and _requests() == []
@@ -385,8 +402,8 @@ def test_e_an_escalation_run_paused_on_a_run_approval_is_migrated_once_and_woken
 
 def test_e_an_approved_old_run_is_not_migrated(host, monkeypatch):
     _builder_escalates(host)
-    with monkeypatch.context() as m:
-        m.setattr(escalation, "_ask", lambda *a, **kw: None)
+    with monkeypatch.context() as m:  # the escalation step before stage 2: a run approval, no request
+        m.setattr(escalation, "_ask", _pre_stage2_pause)
         old = _escalation_run()
     from fabrikant.runstore import STORE
 

@@ -416,7 +416,6 @@ def test_error_paths_are_json_pointer_like():
 
 
 # ------------------------------------------------------------------ end-to-end
-@pytest.mark.run_stores
 def test_e2e_valid_spec_runs_through_engine(projects_dir, tmp_path):
     """A valid spec passes the schema and the engine executes it (no mocks)."""
     from fabrikant.engine import run_loop

@@ -10,8 +10,7 @@ from helpers import not_none, put_run
 
 from fabrikant import chat, engine, runs
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 class _FailingThread:

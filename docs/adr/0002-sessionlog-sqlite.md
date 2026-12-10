@@ -1,8 +1,10 @@
 # ADR 0002: Durable session log in SQLite (end schema)
 
+> **Retired, kept for the archive.** The session log file and the JSON run store it projected were removed in #420. The session log now lives in the SQL run store (`run_events`, `run_artifacts`, `run_checkpoints`); [ADR 0034](0034-run-domain-model-relational-store.md) governs.
+
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-17); references fixed 2026-12-02
+**Status:** Retired (2026-12-10): the JSON run store was removed in #420; SQL is the only backend
 **Partially superseded by:** ADR 0034 (2026-10-21) — run JSON is no longer the source of truth and the session log no longer a projection; both are absorbed into the relational run store. The event schema remains the foundation.
 
 ## Context

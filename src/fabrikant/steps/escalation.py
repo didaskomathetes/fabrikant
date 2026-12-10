@@ -20,9 +20,9 @@ state, the label and the comment are its notification:
    - **given up** (``rejected``): the label stays, no loop picks the item up; a notification. Closing the PR is
      left to the human.
    - ``stale``/``withdrawn``/``failed``: the label is removed unless another request about the item is open.
-3. Compatibility: with the JSON run store (no decision requests) the step pauses on a run approval as before
-   (``reason: escalation``; approve = resume, reject = give up), and a run approved that way still resumes.
-   Open runs from before stage 2 are migrated at server start (:func:`migrate_waiting_runs`). The server's reconcile
+3. Compatibility: a run approved before stage 2 (no decision request, ``escalation_acknowledged`` in its vars)
+   still resumes through its run approval as before (approve = resume, reject = give up). Open runs from before
+   stage 2 are migrated at server start (:func:`migrate_waiting_runs`). The server's reconcile
    (:func:`reconcile_open_requests`) ends an open escalation whose item was closed (``stale``) or whose label a human
    removed (``withdrawn``); it never sets the label again.
 
@@ -328,17 +328,12 @@ def _wake(req) -> None:
 
 
 def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: int, label: str, pull_request: bool):
-    """First run with decision requests: make the item's `human_input` request (or find it) and wait on it.
-
-    Returns the step result, or ``None`` when the run store has no decision requests (legacy run approval)."""
+    """First run with decision requests: make the item's `human_input` request (or find it) and wait on it."""
     from ..decisions import human_input, service
-    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+    from ..decisions.model import Actor, DecisionError
 
     project = str(ctx.get("project") or "")
-    try:
-        open_reqs = _open_escalations(project, repo, pull_request, number)
-    except DecisionsUnsupported:
-        return None
+    open_reqs = _open_escalations(project, repo, pull_request, number)
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
     if label not in item.labels:  # removed by hand while a question was open: resolved outside fabrikant
         for req in open_reqs:
@@ -351,7 +346,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
         esc = Escalation(MANUAL_KIND, t("escalation.relabeled", id=decided.id))
     run_id = str(ctx.get("run_id") or "")
     actor = Actor.agent(f"run:{run_id}")
-    approval = _legacy_approval(esc, item, pull_request)
+    approval = _approval_record(esc, item, pull_request)
     for req in open_reqs:
         if req.run_id == run_id:  # this run's own request (a re-executed step): keep waiting on it
             return _wait_on(req, approval, emit)
@@ -383,7 +378,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
     return _wait_on(req, approval, emit)
 
 
-def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
+def _approval_record(esc: Escalation, item, pull_request: bool) -> dict:
     approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
     approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = item.url
     if pull_request or getattr(item, "is_pr", False):
@@ -465,7 +460,8 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
         return _after_decision(ctx, step, decided, **where)
 
     if str(ctx.get(RESUME_FLAG, "")) == "true":
-        # A run approval (JSON run store, or a run approved before the stage-2 migration): resume as before.
+        # Migration-only branch: nothing sets this flag any more; it serves pre-stage-2 runs whose vars
+        # carry it (resume as before).
         # ADR 0059: approval = fresh round budget (hook for pr_review and the lapsed
         # `exhausted` path), not just a resume with the old budget.
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
@@ -477,28 +473,7 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
             "summary": f"escalation: #{number} resumed — label '{label}' {state}, +{granted} rounds",
         }
 
-    asked = _ask(ctx, step, emit, **where)
-    if asked is not None:
-        return asked
-
-    # No decision requests (JSON run store): the run approval of ADR 0059.
-    item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-    if label not in item.labels:
-        return {
-            "ok": True,
-            "done": True,
-            "summary": f"escalation: #{number} does not (or no longer) carry '{label}' — nothing to do",
-        }
-
-    esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
-    ctx[RESUME_FLAG] = "true"  # set before the pause: persisted with record["vars"]
-    emit(f"  ⚠ eskaliert ({esc.kind}): {esc.url or item.url}")
-    return {
-        "ok": True,
-        "needs_approval": True,
-        "approval": _legacy_approval(esc, item, pull_request),
-        "summary": f"escalation: #{number} ({esc.kind}) is waiting for a human",
-    }
+    return _ask(ctx, step, emit, **where)
 
 
 # ── server: migration of open escalation runs, reconcile of open requests ────
@@ -544,18 +519,16 @@ def migrate_waiting_runs() -> list[str]:
     """Server start (ADR 0078, "Stage 2: ``human_input``", 6): an escalation run paused on a run approval — made
     before stage 2, no decision request — gets a `human_input` request built from its approval, and waits on it from
     now on (nothing is resumed). Idempotent: a run that already waits on a request, or whose approval was already
-    given (its resume is pending), is left alone. Returns the migrated run ids; without the SQL store, none."""
+    given (its resume is pending), is left alone. Returns the migrated run ids."""
     from ..approval import ApprovalRequest
     from ..decisions import human_input, service
-    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+    from ..decisions.model import Actor, DecisionError
     from ..gitops import project_github
     from ..hosting import spec_context
     from ..runmodel import RunStatus
     from ..runstore import STORE, PreconditionError, RunStoreError
     from ..specs import load_projects
 
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        return []
     projects = load_projects()
     migrated: list[str] = []
     for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):
@@ -584,8 +557,6 @@ def migrate_waiting_runs() -> list[str]:
                 blocks=True,
                 server_context={human_input.ESCALATION_CONTEXT: {"marker": "", "migrated": True}},
             )
-        except DecisionsUnsupported:
-            return migrated
         except DecisionError as e:
             print(t("escalation.migrate_failed", run_id=run_id, error=e))
             continue
@@ -675,12 +646,8 @@ def reconcile_open_requests(projects: dict) -> list[str]:
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
     from ..decisions import human_input, staleness
-    from ..decisions.model import DecisionsUnsupported
 
-    try:
-        pending = _pending_human_input()
-    except DecisionsUnsupported:
-        return []
+    pending = _pending_human_input()
     acted: list[str] = []
     with staleness.host_lookups():
         for req in pending:

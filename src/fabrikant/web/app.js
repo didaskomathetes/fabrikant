@@ -783,7 +783,7 @@ function runDecisionHtml(rec) {
   const pending = awaitsHuman(rec);
   const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
   const waitsOn = rec.approval?.decision_request;
-  // A run gate without a request (JSON run store): the same note box as a request — a rejection needs it.
+  // A run gate without a request (a pre-stage-2 run): the same note box as a request — a rejection needs it.
   const decide = pending && !waitsOn && canDecideApprovals();
   const noteBox = decide ? `<div class="drrespond">
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
@@ -1698,8 +1698,8 @@ function onHistoryClick(e) {
   // "decide" is a plain link into the inbox: the browser follows it.
 }
 
-// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else (JSON run store)
-// its run gate in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
+// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else the run gate
+// of a pre-stage-2 run in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
 // happen on that page.
 function decideHash(rec) {
   const request = rec.approval?.decision_request || rec.decision_request; // run record or run list row
@@ -3559,7 +3559,7 @@ function transcriptEntry(e) {
 // Chronological step trace from the full session log (GET /api/run/<id>/events):
 // each step shows status, duration, verdict and usage (tokens/cost); agent events
 // (prompt / tool_call / message) are drill-down items; artifacts are listed at the end.
-// Works for legacy JSON runs and SQL runs — the endpoint abstracts the backend.
+// Read from the run-store database.
 
 // Parse an event's `data` field (a redacted JSON string) into an object; bad JSON → {}.
 function parseEventData(data) {

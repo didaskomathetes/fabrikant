@@ -153,12 +153,6 @@ def test_withdraw_and_file_view_over_http(fabrikant_url):
     assert status == 200 and json.loads(body)["request"]["status"] == "withdrawn"
 
 
-@pytest.mark.run_stores("json")
-def test_json_store_answers_not_implemented(fabrikant_url):
-    status, body, _ = _req(fabrikant_url + PATH)
-    assert status == 501 and "SQL run store" in json.loads(body)["error"]
-
-
 # ------------------------------------------------------------------ MCP
 def test_mcp_lists_reads_creates_withdraws_but_never_responds():
     names = {tool.name for tool in mcp_server.TOOLS}

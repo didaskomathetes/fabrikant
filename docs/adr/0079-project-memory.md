@@ -1,6 +1,6 @@
 # ADR 0079: Project memory — approved facts and decisions that runs recall
 
-**Status:** Accepted (2026-12-06; proposed 2026-12-04; amended 2026-12-08: the identifiers of decision 1, stage 1)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04; amended 2026-12-08: the identifiers of decision 1, stage 1; amended 2026-12-10: SQL-only run store (#420))
 **Relates to:** ADR 0078 (decision requests), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
 ADR 0064 (MCP server), ADR 0028 (agent state)
 
@@ -36,8 +36,7 @@ flowchart LR
 
 ## Decision
 
-1. **Memories live in the run-store database** (SQLite and PostgreSQL, ADR 0034; the JSON store does not
-   support memory), table `memories`: `id`,
+1. **Memories live in the run-store database** (SQLite and PostgreSQL, ADR 0034), table `memories`: `id`,
    `project` (or global), `kind` (`decision`, `goal`, `convention`, `fact`, `gotcha`, extensible), `title`,
    `body` (text), `scopes` (see 2), `tags`, `status` (`active | superseded | expired`), `valid_until`,
    `supersedes_id`, `version`, `content_hash`, `created_by`, `approved_by`, `request_id`, `source_run_id`,
