@@ -290,7 +290,8 @@ def test_follows_connection_changes(open_page, monkeypatch):
         pg.select_option("#cf-kind", "llm")
         pg.select_option("#cf-driver", "http")
         pg.fill("#cf-endpoint", "http://127.0.0.1:9/v1/chat/completions")
-        pg.fill("#cf-model", "qwen")
+        pg.click("#cf-modeladd")  # LLM connections set the model via the list editor
+        pg.fill("#cf-modelslist .connmodelrow:nth-child(1) .cm-id", "qwen")
         pg.click("#connform button[type=submit]")
         _wait_options(pg, ["local-llm"])
         assert pg.is_enabled("#llmselect") and pg.is_hidden("#llmhint")

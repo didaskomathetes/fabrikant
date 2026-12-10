@@ -590,7 +590,8 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .conntable { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
 .conntable th { text-align: left; color: var(--dim); font-weight: normal; padding: 4px 8px; border-bottom: 1px solid var(--line); }
 .conntable td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.conntable .connactions { text-align: right; white-space: nowrap; }
+.conntable .connactions { text-align: right; }
+.conntable .connactions button { white-space: nowrap; }
 .connform { display: grid; grid-template-columns: 130px 1fr; gap: 8px 10px; align-items: center;
   border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; background: var(--panel); }
 .connform h3 { grid-column: 1 / -1; margin: 0; font-size: 13px; }
@@ -602,6 +603,12 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .connform .connnote { color: var(--dim); font-size: 0.85em; margin-top: -4px; }
 .connform .connhint { color: var(--warn); font-size: 0.85em; }
 .connform label.inline { display: flex; gap: 6px; align-items: center; }
+/* LLM model-list editor (ADR 0052 amendment): one row per model (id, default radio, remove). */
+.connform .connmodels-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.connform #cf-modelslist { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.connform .connmodelrow { display: flex; gap: 6px; align-items: center; width: 100%; }
+.connform .connmodelrow .cm-id { flex: 1; min-width: 0; }
+.connform .connmodelrow .cm-default { white-space: nowrap; flex: none; }
 
 /* Spec changes (ADR 0078 stage 3): badge, diff beside the complete new spec */
 .propbadge { margin-left: 4px; }
@@ -732,7 +739,10 @@ button[aria-busy="true"]::before {
   .dashpanel.wide { grid-column: auto; }
 }
 
-.conntestresult { margin-left: 6px; font-size: 12px; color: var(--dim); }
+/* The test result is a long free-form message: keep it off the button line (a long error must not
+   stretch the nowrap cell and push the table out of the panel) — it wraps on its own line below. */
+.conntestresult { display: block; margin: 2px 0 0 auto; max-width: 42ch; font-size: 12px; color: var(--dim);
+  white-space: normal; overflow-wrap: anywhere; text-align: right; }
 .conntestresult.ok { color: var(--ok); }
 .conntestresult.fail { color: var(--err); }
 .conntestresult.unverified { color: var(--warn); }

@@ -317,6 +317,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Settings → connections no longer blows up the layout when a test result is long: the result text
+  wraps on its own line under the buttons (the action cell no longer stretches the table out of the
+  panel). The connection form also stops showing two conflicting free-text fields for LLM
+  connections: the model list is edited as rows (`+`/`−`, one id per row) and a row's radio picks
+  the default model, which is what the server stores as `model` (the wire field stays `model` — a
+  rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
+  saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
   (`runs.awaits_human`, mirrored as `awaitsHuman` in the web UI): the project card counts only runs awaiting a human
