@@ -30,13 +30,14 @@ DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
 to change: the chart renders `egressProxy.allowlist` once into the ConfigMap `<installation>-egress-allowlist`
 (the name `fabrikant.k8s.manifests.allowlist_configmap` computes from `FABRIKANT_K8S_INSTALLATION`), and the
 proxy's init container — which renders the filter at start — and every execution pod read that one key. The
-worker's env, the proxy filter and the init container therefore carry the same value and cannot disagree; a
-host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and fabrikant appends
-the refused host and the setting that controls it to that error. Add a host to the chart value and run
-`helm upgrade`: the values are hashed into a pod annotation, so the proxy pod restarts by itself (its filter is
-rendered once at start) — that is the only restart; the next execution pods pick the value up at creation. A
-host missing in the list fails the LLM connection's endpoint check before any request
-(`… is not on the egress allowlist`). See [operations](../../../docs/operations.md).
+execution pods' env, the proxy filter and the init container therefore carry the same value and cannot
+disagree; a host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and
+fabrikant appends the refused host (where it knows one) and the setting that controls it to that error. Add a
+host to the chart value and run `helm upgrade`: the values are hashed into a pod annotation, so the proxy pod
+restarts by itself (its filter is rendered once at start) — that is the only restart; the next execution pods
+pick the value up at creation. The server does not carry the ConfigMap value, so its endpoint-host check is
+skipped on Kubernetes (ADR 0081) — the refusal inside the session is where a missing host shows up. See
+[operations](../../../docs/operations.md).
 
 ## Requirements
 

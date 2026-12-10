@@ -71,20 +71,22 @@ the check of an LLM connection's endpoint host. On Kubernetes the *value* lives 
 chart renders once into the ConfigMap `<installation>-egress-allowlist`
 (`fabrikant.k8s.manifests.allowlist_configmap` computes the same name from `FABRIKANT_K8S_INSTALLATION`). The
 proxy's init container — which renders the filter at start — and the execution pods (the worker's env) read
-that one key, so the worker check, the proxy filter and the init container carry the same value and cannot
+that one key, so the worker's env, the proxy filter and the init container carry the same value and cannot
 disagree; there is no second list to keep in sync.
 
 Add a host to `egressProxy.allowlist` and run `helm upgrade` — the one restart that applies: the chart hashes
 the values into a pod annotation, so the proxy pod restarts by itself (the filter is rendered once at start);
-execution pods are created per run and pick the value up at creation, nothing else to restart. A host missing
-in the list fails the connection before any request (`… is not on the egress allowlist`); a host the proxy
-refuses fails inside the agent session with `ERR_PROXY_TUNNEL: 403 Filtered` — fabrikant appends the refused
-host and the setting that controls it (`FABRIKANT_EGRESS_ALLOWLIST`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST` for the
-chat proxy, whose list is the chart's `chat.allowlist`) to that error.
+execution pods are created per run and pick the value up at creation, nothing else to restart. On Kubernetes
+the server does not carry the ConfigMap value, so the server-side endpoint-host check is skipped there
+(ADR 0081): a host missing in the list fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered` —
+fabrikant appends the refused host (where it knows one) and the setting that controls it
+(`FABRIKANT_EGRESS_ALLOWLIST`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST` for the chat proxy, whose list is the chart's
+`chat.allowlist`) to that error.
 
 Without the Kubernetes runtime (Docker sandbox) the same loader reads the process's own
 `FABRIKANT_EGRESS_ALLOWLIST`: `fabrikant egress start` renders the proxy's filter from it and the worker's
-check reads the same variable — also one place.
+check reads the same variable — also one place; there a host missing in the list fails the connection
+before any request (`… is not on the egress allowlist`).
 
 ## Worker pool
 

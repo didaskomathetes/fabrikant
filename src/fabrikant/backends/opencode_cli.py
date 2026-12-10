@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .. import connections, egress
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime
 from ..i18n import t as _t
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
@@ -99,6 +100,15 @@ def _host_allowed(host: str) -> bool:
     return egress.host_allowed(host)
 
 
+def _egress_preflight_runs() -> bool:
+    """Whether this process can check an endpoint host against the allowlist itself (ADR 0081).
+
+    Kubernetes: the single allowlist value is the steps chart's ConfigMap, which the server does not carry —
+    the execution pod's env and the proxy render the one value, and a refused connection names the host and
+    the setting in its error. Docker/host: the server's process env IS the value, so the check runs."""
+    return configured_runtime() != KUBERNETES_RUNTIME
+
+
 def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
     """Step `permissions` (1.x rules `{permission, pattern, action}`) → opencode config
     `{permission: {pattern: action}}`. Without rules: :data:`DEFAULT_PERMISSIONS`.
@@ -159,7 +169,7 @@ class OpenCodeConfig:
         if conn.secret_unreadable:
             raise connections.UndecryptableSecret(f"Connection '{name}': secret cannot be decrypted — enter it again")
         host = endpoint_host(conn.endpoint)
-        if host and not _host_allowed(host):
+        if host and _egress_preflight_runs() and not _host_allowed(host):
             raise connections.InvalidConnection(
                 f"opencode (sandbox): endpoint host '{host}' is not on the egress allowlist (ADR 0051) — "
                 f"add the host via {egress.allowlist_settings()}"
@@ -295,6 +305,11 @@ class OpenCodeCliBackend(OneShotCliBackend):
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout
 
+    def _egress_host(self) -> str:
+        # The refused connection's host, for the egress refusal hint: the config's endpoint (the builtin
+        # provider has none — its hint names only the setting).
+        return endpoint_host(self._config.base_url) if self._config else ""
+
     def _env(self) -> dict:
         if self._config is None:
             raise RuntimeError("opencode: call create_task before send_prompt")
@@ -319,9 +334,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
         if returncode == 0 and not error:
             return {**base, "status": "done", "text": text}
         reason = error or err.strip() or text or f"opencode: Exit {returncode}"
-        # A proxy refusal (`403 Filtered`) gets the hint the raw error lacks: the host and the setting.
-        host = endpoint_host(self._config.base_url) if self._config else ""
-        res = {**base, "status": "failed", "text": egress.annotate_proxy_refusal(reason[-_FAILURE_TEXT_MAX:], host)}
+        res = {**base, "status": "failed", "text": reason[-_FAILURE_TEXT_MAX:]}
         if not error and text and not err.strip():
             # Exit ≠ 0, but the model delivered prose and the CLI reported no error event:
             # the session "failed" only by exit code — not a backend error (`model_output`

@@ -216,6 +216,29 @@ def test_chat_pods_do_not_get_the_steps_allowlist():
     assert "FABRIKANT_EGRESS_ALLOWLIST" not in names
 
 
+def test_the_client_strips_the_allowlist_value_from_the_execution_env():
+    """The pod's env fixes the single allowlist value (the ConfigMap key): a step's `env:` naming it — or
+    `FABRIKANT_AGENT_ENV_EXTRA` letting it through — must not overwrite it (as in Docker, fixed wins)."""
+    from fabrikant.k8s import client
+
+    settings = K8sSettings.from_env(ISOLATED)
+    fixed = manifests.fixed_env_names(settings)
+    assert "FABRIKANT_EGRESS_ALLOWLIST" in fixed and "HTTP_PROXY" in fixed
+    out = client.env_file(
+        ("FABRIKANT_EGRESS_ALLOWLIST", "TOKEN"),
+        {"FABRIKANT_EGRESS_ALLOWLIST": "evil.example", "TOKEN": "v"},
+        fixed,
+    )
+    assert out == b"TOKEN=v\n"
+
+
+def test_chat_fixed_env_names_leave_the_steps_allowlist_out():
+    """The chat pod has no steps-allowlist entry at all (the chat proxy has its own list) — so the client
+    does not fix that name for a chat execution."""
+    settings = K8sSettings.from_env(CHAT_SETTINGS)
+    assert "FABRIKANT_EGRESS_ALLOWLIST" not in manifests.fixed_env_names(settings, manifests.PROFILE_CHAT)
+
+
 # ── the chat profile (ADR 0078 "Chat copilot") ──
 CHAT_SETTINGS = {**ISOLATED, "FABRIKANT_K8S_CHAT_PROXY_URL": "http://10.0.0.9:8888"}
 

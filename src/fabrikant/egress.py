@@ -161,6 +161,13 @@ CHAT_PROFILE = ProxyProfile(
     host_gateway=True,
 )
 
+
+def profile_for(name: str) -> ProxyProfile:
+    """The profile of a session's egress value (:data:`sandbox.EGRESS_AGENT` / :data:`sandbox.EGRESS_CHAT`,
+    the strings the runtimes read): an unknown or empty name falls back to the agent profile."""
+    return CHAT_PROFILE if name == CHAT_PROFILE.name else AGENT_PROFILE
+
+
 # Hostname: at least two LDH labels, TLD starts with a letter (excludes IP literals and
 # TLD-only entries like `com` — those would allow entire TLDs).
 _HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")

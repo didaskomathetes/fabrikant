@@ -13,6 +13,7 @@ from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
+from fabrikant.execution import registry as runtime_registry
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -261,6 +262,16 @@ def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://api.github.com/v1"
 
 
+def test_config_skips_the_endpoint_host_check_on_kubernetes(conn, monkeypatch):
+    """ADR 0081: on Kubernetes the server does not carry the ConfigMap value — a server-side check would
+    read the wrong list, so it is skipped there. The execution pod's env and the proxy enforce the one
+    value, and a refused connection names the host and the setting in its error."""
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # only the built-in allowlist (github.com, …)
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
+    cfg = OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the built-in allowlist
+    assert cfg.base_url == "https://llm.example/v1"
+
+
 def _event(type_: str, **part) -> str:
     return json.dumps({"type": type_, "part": part})
 
@@ -424,14 +435,18 @@ def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
     assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected
 
 
-def test_parse_failure_names_host_and_setting_on_proxy_refusal(conn):
-    """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it."""
+def test_failure_names_host_and_setting_on_proxy_refusal(conn):
+    """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it.
+    Appended once in `poll` (`_annotate_refusal`, ADR 0081) — the adapters' `_parse` stays plain."""
     be = OpenCodeCliBackend(model="lan/qwen")
     be._config = OpenCodeConfig.from_connection("lan/qwen")  # the conn fixture: endpoint host llm.example
-    res = be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)
-    assert res["status"] == "failed"
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
     assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
     assert "llm.example" in res["text"]
     assert egress.ALLOWLIST_VAR in res["text"]
-    # A failure without a proxy refusal passes through unchanged.
-    assert be._parse("", "boom\n", 1)["text"] == "boom"
+    # A failure without a proxy refusal passes through unchanged; a done result is never annotated.
+    plain = {"status": "failed", "text": "boom"}
+    assert be._annotate_refusal(plain) == plain
+    assert be._annotate_refusal({"status": "done", "text": "boom"}) == {"status": "done", "text": "boom"}
+    # The adapter's own parse stays plain: poll is the one annotation point (no double hint).
+    assert egress.ALLOWLIST_VAR not in be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)["text"]

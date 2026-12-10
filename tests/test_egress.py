@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from fabrikant import egress
+from fabrikant import egress, sandbox
 
 
 def test_parse_allowlist_strips_comments_and_dedupes():
@@ -496,6 +496,14 @@ def test_host_allowed_chat_profile_uses_the_chat_list():
 def test_allowlist_settings_names_the_controlling_variables():
     assert egress.allowlist_settings() == f"{egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
     assert egress.allowlist_settings(egress.CHAT_PROFILE) == egress.CHAT_ALLOWLIST_VAR
+
+
+def test_profile_for_maps_the_session_egress_values():
+    """The session's egress value (`sandbox.EGRESS_AGENT`/`EGRESS_CHAT`) → the profile of its allowlist;
+    an unknown or empty name falls back to the agent profile."""
+    assert egress.profile_for(sandbox.EGRESS_AGENT) is egress.AGENT_PROFILE
+    assert egress.profile_for(sandbox.EGRESS_CHAT) is egress.CHAT_PROFILE
+    assert egress.profile_for("") is egress.AGENT_PROFILE
 
 
 def test_mentions_proxy_refusal():

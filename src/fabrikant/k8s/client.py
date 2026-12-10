@@ -24,7 +24,7 @@ import shlex
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -56,7 +56,7 @@ _UNAVAILABLE_ERRORS = (
 _STORE_ENV = f"(umask 077 && cat > {manifests.ENV_FILE})"
 
 
-def env_file(keys: tuple[str, ...], source: Mapping[str, str], fixed: Mapping[str, str]) -> bytes:
+def env_file(keys: tuple[str, ...], source: Mapping[str, str], fixed: Collection[str]) -> bytes:
     """Shell assignments for the execution env: only ``keys`` present in ``source``, never a host path
     variable (``SANDBOX_ENV_STRIP``) and never a name the container fixes (``fixed`` wins, as in Docker)."""
     lines = []
@@ -119,7 +119,7 @@ def execute(
     The result bundle lands in ``req.out_dir``. The pod is deleted whatever happens."""
     settings = settings.with_proxy_ip()  # the pod has no DNS
     name, ns = pod_name(req.session_id), settings.namespace
-    env = env_file(req.env_keys, environ, manifests.container_env(settings, req.profile))
+    env = env_file(req.env_keys, environ, manifests.fixed_env_names(settings, req.profile))
     if len(env) > manifests.SECRETS_VOLUME_BYTES:
         raise cluster.ClusterError(t("k8s.client.env_too_large", size=len(env), limit=manifests.SECRETS_VOLUME_BYTES))
     # Inside the exchange's private directory: removed with the exchange even when this process is killed.

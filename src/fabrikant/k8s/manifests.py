@@ -156,6 +156,36 @@ def allowlist_configmap(settings: K8sSettings) -> str:
     return f"{settings.installation.lower()}-egress-allowlist"
 
 
+def allowlist_env(settings: K8sSettings, profile: str = "") -> dict[str, Any] | None:
+    """The container env entry that reads the single egress allowlist value from the steps chart's ConfigMap
+    (:func:`allowlist_configmap`), or ``None`` for the chat profile: the chat proxy has its own list
+    (``FABRIKANT_CHAT_EGRESS_ALLOWLIST``) and ignores this one (ADR 0078). Optional: a steps chart without
+    the ConfigMap leaves the variable unset — the built-in allowlist, as that chart's proxy then renders."""
+    if profile == PROFILE_CHAT:
+        return None
+    return {
+        "name": egress.ALLOWLIST_VAR,
+        "valueFrom": {
+            "configMapKeyRef": {
+                "name": allowlist_configmap(settings),
+                "key": egress.ALLOWLIST_VAR,
+                "optional": True,
+            }
+        },
+    }
+
+
+def fixed_env_names(settings: K8sSettings, profile: str = "") -> frozenset[str]:
+    """Names the container env fixes for ``profile``: the fixed variables (:func:`container_env`) plus the
+    single egress allowlist value when the profile's pod reads it from the ConfigMap (:func:`allowlist_env`).
+    The client strips the execution env of these names, so neither a step's ``env:`` nor
+    ``FABRIKANT_AGENT_ENV_EXTRA`` can overwrite the values the pod runs with (as in Docker)."""
+    names = set(container_env(settings, profile))
+    if entry := allowlist_env(settings, profile):
+        names.add(entry["name"])
+    return frozenset(names)
+
+
 def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict[str, Any]:
     """Init container that fails the pod unless network isolation is in force (``settings.isolated``).
 
@@ -208,24 +238,11 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
     env: list[dict[str, Any]] = [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()]
-    if req.profile != PROFILE_CHAT:
-        # The single egress allowlist value (the steps chart's ConfigMap, allowlist_configmap): the worker's
-        # env, the proxy filter and the proxy init container all read the one value, so a host added there
-        # works in the check and in the proxy. Optional: a steps chart without the ConfigMap leaves it unset
-        # (the built-in allowlist, as that chart's proxy then renders). Chat pods are left out: the chat
-        # proxy has its own list (FABRIKANT_CHAT_EGRESS_ALLOWLIST) and ignores this one.
-        env.append(
-            {
-                "name": egress.ALLOWLIST_VAR,
-                "valueFrom": {
-                    "configMapKeyRef": {
-                        "name": allowlist_configmap(settings),
-                        "key": egress.ALLOWLIST_VAR,
-                        "optional": True,
-                    }
-                },
-            }
-        )
+    if entry := allowlist_env(settings, req.profile):
+        # The single egress allowlist value (allowlist_env): the worker's env, the proxy filter and the
+        # proxy init container all read the one value, so a host added there works in the check and in
+        # the proxy.
+        env.append(entry)
     container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,

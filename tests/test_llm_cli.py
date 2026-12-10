@@ -531,13 +531,25 @@ def test_opencode_in_the_sandbox_uses_the_throwaway_repository(clean_llm_env, mo
     assert not Path(seen["workdir"]).exists()
 
 
-def test_complete_names_the_setting_on_a_proxy_refusal(clean_llm_env, monkeypatch):
-    """Issue: a `403 Filtered` of a sandboxed chat session names the setting that controls the allowlist."""
+def test_chat_calls_run_behind_the_chat_egress_profile():
+    """ADR 0078 + ADR 0081: a chat call (tools or `chat=True`) runs with the chat egress profile — the
+    refusal hint the session's poll appends then names the chat allowlist setting, not the agent's."""
+    assert llm_cli._with_mcp(OneShotCliBackend(), None, chat=False).egress == sandbox.EGRESS_AGENT
+    assert llm_cli._with_mcp(OneShotCliBackend(), None, chat=True).egress == sandbox.EGRESS_CHAT
+    assert llm_cli._with_mcp(OneShotCliBackend(), _ACCESS, chat=False).egress == sandbox.EGRESS_CHAT
+
+
+def test_complete_passes_the_annotated_refusal_through(clean_llm_env, monkeypatch):
+    """Issue: a `403 Filtered` of a sandboxed chat session names the setting that controls the allowlist —
+    appended once, in the session's poll (`_oneshot._annotate_refusal`), never again in `complete`."""
     from fabrikant import egress
 
+    hint = egress.proxy_refusal_hint(profile=egress.CHAT_PROFILE)
     monkeypatch.setattr(
-        llm_cli, "_run", lambda *a: {"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"}
+        llm_cli,
+        "_run",
+        lambda *a: {"status": "failed", "text": f"TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n{hint}"},
     )
     with pytest.raises(llm_cli.LlmCliError) as exc:
         llm_cli.complete("copilot", "m", "s", "u", 10)
-    assert egress.CHAT_ALLOWLIST_VAR in str(exc.value)
+    assert str(exc.value).count(egress.CHAT_ALLOWLIST_VAR) == 1  # the hint, exactly once

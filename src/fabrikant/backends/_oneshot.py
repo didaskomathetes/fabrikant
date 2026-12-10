@@ -36,7 +36,7 @@ import threading
 import time
 import uuid
 
-from .. import procs, sandbox
+from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
 from ..execution.port import Execution, ExecutionRequest
@@ -141,6 +141,12 @@ class OneShotCliBackend:
 
     def _stale_after(self) -> int | None:
         return self.stale_after
+
+    def _egress_host(self) -> str:
+        """The host the session's connections go to, for the egress refusal hint (``403 Filtered``): "" when
+        the backend does not know one (a CLI's API endpoint is not ours to know — the hint then names only
+        the setting that controls the allowlist)."""
+        return ""
 
     # ------------------------------------------------------------- Mechanik
     def health(self) -> bool:
@@ -271,7 +277,7 @@ class OneShotCliBackend:
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
             failure = {**base, "status": "failed", "text": text, "failure_kind": FailureKind.ENVIRONMENT.value}
             return self._with_exit(failure, rc, err)
-        return self._with_exit(self._parse(out, err, rc), rc, err)
+        return self._with_exit(self._annotate_refusal(self._parse(out, err, rc)), rc, err)
 
     @staticmethod
     def _with_exit(res: dict, returncode: int, err: str) -> dict:
@@ -279,6 +285,17 @@ class OneShotCliBackend:
         if res.get("status") != "failed":
             return res
         return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+
+    def _annotate_refusal(self, res: dict) -> dict:
+        """A failed result whose text shows a proxy refusal gets the hint it needs: the refused host (when
+        the backend knows one, :meth:`_egress_host`) and the setting that controls the allowlist of the
+        session's egress profile (:attr:`egress`). The one annotation point of every one-shot CLI — the
+        adapters keep their `_parse` plain (ADR 0081)."""
+        if res.get("status") != "failed":
+            return res
+        text = str(res.get("text") or "")
+        annotated = egress.annotate_proxy_refusal(text, self._egress_host(), egress.profile_for(self.egress))
+        return {**res, "text": annotated} if annotated != text else res
 
     def transcript(self, session_id: str, directory: str) -> list[dict]:
         """One-shot CLIs have no retrievable dialog → empty.
