@@ -4,6 +4,14 @@ Idempotent (duplicate protection): if an open PR already exists for the head
 branch, it is reused — GitHub allows only one open PR per head branch
 anyway, so the create call would fail. Important for re-runs/resumes of the same issue.
 
+Conflict recovery (cheap path): while a run waits (review, human gate) the base can move
+and the reused PR becomes not mergeable. The step then calls `update-branch` (with
+`expected_head_sha`) so the host brings the branch up to the base — the run continues
+with the updated head (CI reruns on the new commit). A real conflict (HTTP 422) cannot
+be resolved this way: the step notes it and continues; the merge step (`pr_merge` with
+`update_branch`) reports the conflict. A host without update-branch (GitLab, ADR 0062)
+skips it — the host merges the base in itself at merge time.
+
 Empty head: if `head` has no commits ahead of `base` (e.g. the agent found nothing to
 do, `ship` was a no-op), the host rejects the create with 422. The step checks
 this beforehand via the compare API and then ends the run successfully (`done`)
@@ -28,16 +36,22 @@ Step def:
 
 from __future__ import annotations
 
+import urllib.error
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from ..context import _substitute
 from ..failures import ConfigError
-from ..hosting import Provider, PullRequest, get_provider
+from ..hosting import HostingNotSupported, Provider, PullRequest, get_provider
 from ..i18n import t
 from ..validation import validate_branch_name
 from .git import _git
+
+# update-branch answers 422 for a real merge conflict (and a stale expected_head_sha);
+# GitHub's `mergeable_state` for a branch that conflicts with the base.
+_UPDATE_CONFLICT_STATUS = 422
+_MERGEABLE_STATE_DIRTY = "dirty"
 
 
 def _step_pr(ctx: dict, step: dict) -> dict:
@@ -60,10 +74,10 @@ def _step_pr(ctx: dict, step: dict) -> dict:
     if existing is not None:
         _export_pr(ctx, existing)
         _label(provider, repo_cfg, existing.number, labels)
-        return {
-            "ok": True,
-            "summary": t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch),
-        }
+        summary = t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch)
+        if note := _resolve_reuse_conflict(provider, repo_cfg, existing):
+            summary = f"{summary}; {note}"
+        return {"ok": True, "summary": summary}
     if _commits_ahead(provider, repo_cfg, base_branch, head_branch) == 0:
         return {
             "ok": True,
@@ -86,6 +100,28 @@ def _export_pr(ctx: dict, pr: PullRequest) -> None:
         ctx["pr_url"] = pr.url
     if pr.title:
         ctx["pr_title"] = pr.title
+
+
+def _resolve_reuse_conflict(provider: Provider, repo: str, pr: PullRequest) -> str:
+    """Cheap conflict recovery for a reused PR: the base moved while the run waited, so the host reports the PR
+    not mergeable. Trigger ``update-branch`` (bound to the head we read) so the host brings the branch up to the
+    base; the run continues with the updated head (CI reruns on the new commit).
+
+    Returns a summary note (``""`` = nothing to do / done). A real conflict (HTTP 422) cannot be resolved this way
+    — the note says so and the merge step (``pr_merge`` with ``update_branch``) reports the conflict. A host without
+    update-branch (GitLab) skips it: the host merges the base in itself at merge time. Other host errors propagate
+    (the engine classifies them); this path stays best-effort only for the conflict case."""
+    if pr.mergeable is not False and pr.raw.get("mergeable_state") != _MERGEABLE_STATE_DIRTY:
+        return ""
+    try:
+        provider.update_branch(repo, pr.number, expected_head_sha=pr.head_sha or None)
+    except HostingNotSupported:
+        return ""  # no update-branch on this host: nothing to bring the branch up to date here
+    except urllib.error.HTTPError as e:
+        if e.code != _UPDATE_CONFLICT_STATUS:
+            raise
+        return t("steps.pr.pr_reused_pr_conflicts_with_base", number=pr.number)
+    return t("steps.pr.pr_reused_pr_update_branch", number=pr.number)
 
 
 def _find_open_pr(provider: Provider, repo_cfg: str, head_branch: str) -> PullRequest | None:

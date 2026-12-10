@@ -716,6 +716,8 @@ MESSAGES: dict[str, str] = {
     "steps.notify.further_runs_with_the_same": "{run_info}\n\nFurther runs with the same failure pattern are commented here.\nRun: `fabrikant runs --project {v2}`\n\n{marker}",
     "steps.pr.pr_step_repo_owner_name": "pr step: 'repo: owner/name' missing",
     "steps.pr.pr_already_exists_head_reused": "PR #{v1} already exists (head {head_branch}) — reused",
+    "steps.pr.pr_reused_pr_update_branch": "not mergeable against the base — update-branch triggered (the host updates the branch; CI reruns on the new head)",
+    "steps.pr.pr_reused_pr_conflicts_with_base": "conflicts with the base — update-branch rejected it (real conflict); the merge step reports it",
     "steps.pr.no_commits_on_compared_to": "no commits on {head_branch} compared to {base_branch} — no PR",
     "steps.pr.created_by_fabrikant_loop_trigger": "Created by **fabrikant** (loop `{loop}`, trigger `{trigger}`).",
     "steps.pr_merge.pr_merge_pr_has_a": "pr_merge: PR #{pr_number} ({repo}) has a merge conflict with the base — {why}; resolve manually (update/rebase the branch)",

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import subprocess
+import urllib.error
 
 import pytest
 from helpers import http_error, not_none
 
 from fabrikant import gitops, validation
 from fabrikant.engine import run_loop
+from fabrikant.hosting import HostingNotSupported, PullRequest
 from fabrikant.steps import git, pr
 
 
@@ -366,6 +368,122 @@ def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
     assert ctx["pr_number"] == "42"
     assert ctx["pr_url"] == "https://gh/pr/42"
     assert "pr_title" not in ctx  # API-Antwort ohne Titel → kein leerer Wert
+
+
+def _reused_pr_api(monkeypatch, *, mergeable, state="clean", put_error=None):
+    """Fake-GitHub: ein offener PR #42 (Reuse-Lookup) mit ``mergeable``/``mergeable_state``;
+    ein PUT (update-branch) wirft ``put_error`` oder antwortet leer. Liefert die aufgerufenen Calls."""
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake(method, url, token, payload=None):
+        calls.append((method, url, payload))
+        if method == "GET":
+            return [
+                {
+                    "number": 42,
+                    "html_url": "https://gh/pr/42",
+                    "mergeable": mergeable,
+                    "mergeable_state": state,
+                    "head": {"sha": "abc123def"},
+                }
+            ]
+        if put_error is not None:
+            raise put_error
+        return {}
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+    monkeypatch.setattr(gitops, "_gh_api", _fake)
+    return calls
+
+
+def test_pr_reused_pr_not_mergeable_triggers_update_branch(monkeypatch, tmp_path):
+    """Cheap path (issue): reuse-PR ist nicht mergebar (Base bewegt) → update-branch, Run läuft weiter."""
+    repo = _make_repo(tmp_path)
+    calls = _reused_pr_api(monkeypatch, mergeable=False, state="dirty")
+    ctx = _ctx(repo)
+    res = pr._step_pr(ctx, {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert "PR #42" in res["summary"] and "wiederverwendet" in res["summary"]
+    puts = [(m, u, p) for m, u, p in calls if m == "PUT"]
+    assert len(puts) == 1
+    assert puts[0][1].endswith("/pulls/42/update-branch")
+    assert puts[0][2] == {"expected_head_sha": "abc123def"}  # an den gelesenen Head gebunden
+    assert "update-branch" in res["summary"]
+    assert ctx["pr_number"] == "42"  # Folge-Steps bekommen weiterhin die bestehende PR
+
+
+def test_pr_reused_pr_dirty_state_triggers_update_branch(monkeypatch, tmp_path):
+    """mergeable=null (noch nicht berechnet) aber mergeable_state=dirty → trotzdem update-branch."""
+    repo = _make_repo(tmp_path)
+    calls = _reused_pr_api(monkeypatch, mergeable=None, state="dirty")
+    res = pr._step_pr(_ctx(repo), {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert any(m == "PUT" for m, _, _ in calls)
+
+
+def test_pr_reused_pr_mergeable_skips_update_branch(monkeypatch, tmp_path):
+    """Mergeable PR → kein update-branch (nur der Lookup-Call)."""
+    repo = _make_repo(tmp_path)
+    calls = _reused_pr_api(monkeypatch, mergeable=True, state="clean")
+    res = pr._step_pr(_ctx(repo), {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert [m for m, _, _ in calls] == ["GET"]
+    assert "update-branch" not in res["summary"]
+
+
+def test_pr_reused_pr_real_conflict_continues_with_note(monkeypatch, tmp_path):
+    """update-branch lehnt mit 422 (echter Konflikt) ab → Step bleibt ok, notiert den Konflikt;
+    der Merge-Step meldet ihn später."""
+    repo = _make_repo(tmp_path)
+    err = http_error(422, "u", "Merge conflict", body=b"{}")
+    _reused_pr_api(monkeypatch, mergeable=False, state="dirty", put_error=err)
+    res = pr._step_pr(_ctx(repo), {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert "Konflikt" in res["summary"]  # deutscher Katalog (conftest: FABRIKANT_LANG=de)
+
+
+def test_pr_reused_pr_update_branch_transient_error_propagates(monkeypatch, tmp_path):
+    """Ein 5xx bei update-branch ist kein Konflikt → wird weitergereicht (Engine klassifiziert transient)."""
+    repo = _make_repo(tmp_path)
+    err = http_error(500, "u", "Server error", body=b"{}")
+    _reused_pr_api(monkeypatch, mergeable=False, state="dirty", put_error=err)
+    with pytest.raises(urllib.error.HTTPError):
+        pr._step_pr(_ctx(repo), {"repo": "o/r", "head": "dev"})
+
+
+def test_pr_reused_pr_host_without_update_branch(monkeypatch, tmp_path):
+    """GitLab (kein update-branch): der cheap path überspringt ihn, die PR wird reused."""
+    repo = _make_repo(tmp_path)
+
+    class _Host:
+        def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
+            return [
+                PullRequest(
+                    number=42,
+                    title="",
+                    body="",
+                    state="open",
+                    labels=[],
+                    url="u",
+                    head_ref="dev",
+                    head_sha="abc",
+                    base_ref="main",
+                    mergeable=False,
+                    raw={},
+                )
+            ]
+
+        def add_pr_labels(self, ref, number, labels):
+            pass
+
+        def update_branch(self, ref, number, *, expected_head_sha=None):
+            raise HostingNotSupported("gitlab: update_branch")
+
+    monkeypatch.setattr(pr, "get_provider", lambda repo: _Host())
+    res = pr._step_pr(_ctx(repo), {"repo": "o/r", "head": "dev"})
+    assert res["ok"] is True
+    assert "PR #42" in res["summary"]
+    assert "update-branch" not in res["summary"]  # nichts getan, kein Hinweis
 
 
 @pytest.mark.parametrize("existing", [True, False])
