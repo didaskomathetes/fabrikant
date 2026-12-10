@@ -342,6 +342,16 @@ All notable changes to fabrikant are documented here. The format follows
   Kubernetes, `FABRIKANT_EGRESS_ALLOWLIST`/`FABRIKANT_CHAT_EGRESS_ALLOWLIST` and `fabrikant egress start` on
   Docker). It also names the host when the backend knows it and the host is not on the built-in list.
 
+- The sandboxed opencode backend records billing and cost the way the connection and the CLI report them
+  (issue #289, still open for cost): billing is derived from the connection — the opencode Go endpoint
+  (`/inference/go`, matched on path segments) or a declared opencode account subscription
+  (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) → `subscription`, a secret → `api`, else `unknown`; a step's
+  `billing:` still wins. Token usage (input, output, cache read/write) is recorded for every run regardless of
+  billing. `cost_usd` is recorded only when the CLI reports a real cost; opencode reports `cost: 0` for a model
+  it has no price for (every custom-configured model) and when the endpoint charged nothing (Go usage within the
+  plan limits), so such runs store `cost_usd` as unknown (NULL), never as a fake `0`.
+- `llm` steps on an OpenAI-compatible endpoint now record cache writes when the provider reports them
+  (`usage.prompt_tokens_details.cache_write_tokens`, e.g. OpenRouter); before, only cache reads were kept.
 - `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
   common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
   from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —

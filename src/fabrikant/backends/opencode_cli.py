@@ -12,6 +12,16 @@ as `baseURL`, `apiKey` only if the connection has a secret) plus the step's perm
 It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without a value in argv.
 The endpoint host must be on the egress allowlist.
 
+Usage, cost and billing: token counts (input, output, cache read/write) are recorded for every
+run, whatever the billing. A `cost` is taken over only as far as the CLI reports one: opencode
+prefers the cost the endpoint reports and otherwise prices from its model catalog; for a model it
+has no price for (every custom-configured model) or a request the endpoint charged nothing for (Go
+within the plan limits) it reports `cost: 0`, which the agent step records as unknown (`cost_usd`
+NULL), never as a fake `0`. fabrikant injects no prices into the config. The billing kind
+(:func:`connection_billing`) follows the connection: opencode Go endpoint (`/inference/go`) →
+`subscription`, a secret → `api`; a built-in `opencode` connection whose env declares the opencode
+account subscription → `subscription`, else `unknown`.
+
 Isolation on top of the sandbox: no project config from the (untrusted) repo, no
 Claude Code import, no model-catalog download, no auto-update, no sharing.
 """
@@ -20,10 +30,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .. import connections, egress
+from .. import connections, egress, llm
+from ..billing import Billing
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime
 from ..i18n import t as _t
 from ..tokens import TokenCounts
@@ -42,6 +54,13 @@ ISOLATION_ENV = {
 }
 OPENAI_COMPATIBLE_PACKAGE = "@ai-sdk/openai-compatible"
 CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
+# Suffix of the env variable declaring the connection's opencode account subscription (Go):
+# FABRIKANT_LLM_<NAME>_SUBSCRIPTION (prefix from `llm.env_prefix`). The sandbox container has
+# no opencode login of its own, so the operator declares the account here.
+SUBSCRIPTION_SUFFIX = "SUBSCRIPTION"
+# opencode Go provider endpoint (https://opencode.ai/inference/go/...): the run consumes
+# the Go subscription instead of an API key's pay-as-you-go balance.
+OPENCODE_GO_PATH = "/inference/go"
 # Without step rules: the container is the boundary — the agent may edit and use the shell.
 DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {"edit": {"*": "allow"}, "bash": {"*": "allow"}}
 # opencode 2.x: the base policy allows EVERYTHING (`*`/`*` allow) and config rules are appended
@@ -128,6 +147,64 @@ def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
     return out
 
 
+def opencode_account_subscription(connection_name: str) -> bool:
+    """Does the connection's env declare an opencode account subscription (Go)?
+
+    `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` (any non-empty value) marks the built-in `opencode`
+    provider connection's account: the sandbox container has no opencode login of its own, so
+    the operator declares the account here — runs on the connection consume the subscription."""
+    var = llm.env_prefix(connection_name) + SUBSCRIPTION_SUFFIX
+    return bool(os.environ.get(var, "").strip())
+
+
+def _is_opencode_go_endpoint(endpoint: str) -> bool:
+    """Is the endpoint the opencode Go provider (:data:`OPENCODE_GO_PATH`, with or without a
+    trailing slash, or below it)? Matched on the URL path segments — not a substring of the
+    whole URL — so a query naming the path or a look-alike path does not count."""
+    path = urlsplit(endpoint).path.rstrip("/")
+    return path == OPENCODE_GO_PATH or path.startswith(OPENCODE_GO_PATH + "/")
+
+
+def connection_billing(conn: connections.Connection) -> Billing:
+    """Billing kind of an LLM connection for the opencode sandbox backend.
+
+    Built-in `opencode` provider connection: ``subscription`` when the env declares the
+    opencode account subscription (:func:`opencode_account_subscription`), else ``unknown`` —
+    the sandbox has no opencode login of its own. http connection: opencode Go endpoint
+    (:func:`_is_opencode_go_endpoint`) → ``subscription`` (the run consumes the Go plan);
+    otherwise a connection secret → ``api`` (pay-as-you-go key); else ``unknown`` (local
+    model). A Go key on a pay-as-you-go URL is still API billing — the endpoint decides."""
+    if conn.driver == connections.DRIVER_OPENCODE:
+        return Billing.SUBSCRIPTION if opencode_account_subscription(conn.name) else Billing.UNKNOWN
+    if conn.driver != connections.DRIVER_HTTP or not conn.endpoint:
+        return Billing.UNKNOWN
+    if _is_opencode_go_endpoint(conn.endpoint):
+        return Billing.SUBSCRIPTION
+    return Billing.API if conn.secret else Billing.UNKNOWN
+
+
+@dataclass(frozen=True)
+class ModelTarget:
+    """A step's `<connection>/<model>` reference, resolved once (ADR 0052).
+
+    ``model`` may be empty (the connection's model applies); ``connection`` is None when no LLM
+    connection of that name is visible. Shared by the config (:meth:`OpenCodeConfig.for_target`)
+    and the billing kind (:meth:`billing`), so both read the same connection."""
+
+    name: str
+    model: str
+    connection: connections.Connection | None
+
+    @classmethod
+    def resolve(cls, model_ref: str) -> ModelTarget:
+        name, _, model = model_ref.strip().partition("/")
+        return cls(name, model, connections.resolve_connection(name, connections.ConnectionKind.LLM))
+
+    def billing(self) -> Billing:
+        """Billing kind of the connection (:func:`connection_billing`); unknown connection → ``unknown``."""
+        return connection_billing(self.connection) if self.connection is not None else Billing.UNKNOWN
+
+
 @dataclass(frozen=True)
 class OpenCodeConfig:
     """Minimal opencode config for a run: one provider from an LLM connection + permissions."""
@@ -141,10 +218,14 @@ class OpenCodeConfig:
 
     @classmethod
     def from_connection(cls, model_ref: str, permissions: list | None = None) -> OpenCodeConfig:
-        """`<connection>/<model>` → config. If the model is missing, the connection's model applies.
+        """`<connection>/<model>` → config (:meth:`for_target`)."""
+        return cls.for_target(ModelTarget.resolve(model_ref), permissions)
+
+    @classmethod
+    def for_target(cls, target: ModelTarget, permissions: list | None = None) -> OpenCodeConfig:
+        """Resolved `<connection>/<model>` → config. If the model is missing, the connection's model applies.
         Raises :class:`connections.InvalidConnection` for an unknown/unsuitable connection."""
-        name, _, model = model_ref.strip().partition("/")
-        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
+        name, model, conn = target.name, target.model, target.connection
         if conn is None:
             raise connections.InvalidConnection(
                 f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>. "
@@ -153,8 +234,8 @@ class OpenCodeConfig:
         if conn.driver == connections.DRIVER_OPENCODE:
             # Built-in opencode provider (free models): opencode routes internally with
             # `apiKey: "public"` — no custom provider block, no endpoint, no egress host check.
-            # The model reads as in the chat (`opencode_model_ref`): bare → `opencode/<model>`, never
-            # `opencode/<provider>/<model>`.
+            # The model reads as in the chat (`opencode_model_ref`): bare → `opencode/<model>`,
+            # never `opencode/<provider>/<model>`.
             provider, _, builtin_model = opencode_model_ref(model or conn.model).partition("/")
             return cls(
                 provider=provider,
@@ -288,6 +369,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
         super().__init__(endpoint, model.strip(), stale_after)
         self.variant = (variant or "").strip()
         self._config: OpenCodeConfig | None = None
+        self._target: ModelTarget | None = None
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> OpenCodeCliBackend:
@@ -295,12 +377,24 @@ class OpenCodeCliBackend(OneShotCliBackend):
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         # Config per task: connection + the step's permission rules (fail early, before the container).
-        self._config = OpenCodeConfig.from_connection(self.model, permissions)
+        self._config = OpenCodeConfig.for_target(self._resolved_target(), permissions)
         return super().create_task(workdir, title, permissions)
+
+    def _resolved_target(self) -> ModelTarget:
+        """The step's `<connection>/<model>`, resolved once per backend (one step) — the billing kind and
+        the config read the same connection."""
+        if self._target is None:
+            self._target = ModelTarget.resolve(self.model)
+        return self._target
 
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
         return "opencode"
+
+    def billing(self) -> Billing:
+        """Billing kind from the LLM connection (:func:`connection_billing`); a step's
+        ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
+        return self._resolved_target().billing()
 
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout

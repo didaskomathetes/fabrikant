@@ -452,6 +452,14 @@ def test_usage_reports_cached_prompt_tokens():
     assert llm._usage({**raw, "prompt_tokens_details": "kaputt"})["cache_read_tokens"] == 0
 
 
+def test_usage_reports_cache_writes_where_the_provider_does():
+    """OpenRouter-style `cache_write_tokens` in prompt_tokens_details is kept; absent or malformed → 0."""
+    raw = {"prompt_tokens": 194, "completion_tokens": 2, "prompt_tokens_details": {"cache_write_tokens": 100}}
+    assert llm._usage(raw)["cache_write_tokens"] == 100
+    assert llm._usage({**raw, "prompt_tokens_details": {"cache_write_tokens": "n/a"}})["cache_write_tokens"] == 0
+    assert llm._usage({"prompt_tokens": 5})["cache_write_tokens"] == 0
+
+
 @pytest.mark.parametrize(
     ("content", "reasoning", "answer", "expected_reasoning"),
     [

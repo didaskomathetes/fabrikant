@@ -175,6 +175,7 @@
   "env/FABRIKANT_LLM_<NAME>_CLI": {},
   "env/FABRIKANT_LLM_<NAME>_KEY": {},
   "env/FABRIKANT_LLM_<NAME>_MODEL": {},
+  "env/FABRIKANT_LLM_<NAME>_SUBSCRIPTION": {},
   "env/FABRIKANT_LLM_<NAME>_URL": {},
   "env/FABRIKANT_LLM_KEY": {},
   "env/FABRIKANT_LLM_MODEL": {},
