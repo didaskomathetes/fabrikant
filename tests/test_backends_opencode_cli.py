@@ -11,9 +11,16 @@ from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
 from fabrikant.backends._oneshot import TOOL_ARG_MAX, OneShotCliBackend
 from fabrikant.backends.opencode import OpenCodeBackend
-from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
+from fabrikant.backends.opencode_cli import (
+    OPENCODE_BUILTIN_HOST,
+    OpenCodeCliBackend,
+    OpenCodeConfig,
+    parse_events,
+    permission_rules,
+)
 from fabrikant.backends.registry import create_backend
 from fabrikant.billing import Billing
+from fabrikant.execution import registry as runtime_registry
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -339,6 +346,52 @@ def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://api.github.com/v1"
 
 
+class _K8sRuntime:
+    """Stands in for the Kubernetes runtime: the steps chart's ConfigMap value, or an unreadable one."""
+
+    def __init__(self, value: str | None) -> None:
+        self.value = value
+
+    def egress_allowlist_env(self) -> dict[str, str]:
+        if self.value is None:
+            raise sandbox.SandboxError("cannot read the egress allowlist from ConfigMap inst-x-egress-allowlist")
+        return {egress.ALLOWLIST_VAR: self.value}
+
+
+def _on_kubernetes(monkeypatch, value: str | None) -> None:
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
+    monkeypatch.setattr(opencode_cli, "create_runtime", lambda: _K8sRuntime(value))
+
+
+def test_config_checks_the_endpoint_host_against_the_chart_value_on_kubernetes(conn, monkeypatch):
+    """Issue #239 AC1 (ADR 0051 amendment 2026-12-10): on Kubernetes the pre-flight reads the steps chart's one
+    value (the ConfigMap the proxy renders its filter from), never the server's own env."""
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "llm.example")  # a second list on the server: ignored
+    _on_kubernetes(monkeypatch, "")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the chart value
+    assert "egressProxy.allowlist" in str(exc.value) and "helm upgrade" in str(exc.value)
+    assert egress.ALLOWLIST_VAR not in str(exc.value)
+    monkeypatch.delenv(egress.ALLOWLIST_VAR)
+    _on_kubernetes(monkeypatch, "other.example,llm.example")  # the host added in the one place
+    assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://llm.example/v1"
+
+
+def test_config_fails_closed_when_the_chart_value_cannot_be_read(conn, monkeypatch):
+    """A missing or unreadable ConfigMap keeps the proxy from starting; the pre-flight refuses as well."""
+    _on_kubernetes(monkeypatch, None)
+    with pytest.raises(connections.InvalidConnection, match="cannot check endpoint host 'llm.example'.*ConfigMap"):
+        OpenCodeConfig.from_connection("lan/qwen")
+
+
+def test_config_off_allowlist_message_on_docker_names_the_env_settings(conn, monkeypatch):
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")
+    assert egress.ALLOWLIST_VAR in str(exc.value) and egress.ALLOWLIST_FILE_VAR in str(exc.value)
+    assert "fabrikant egress start" in str(exc.value)
+
+
 def _event(type_: str, **part) -> str:
     return json.dumps({"type": type_, "part": part})
 
@@ -500,3 +553,30 @@ def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
     err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
     errored = be._parse(err, "", 0)
     assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected
+
+
+def test_failure_names_host_and_setting_on_proxy_refusal(conn):
+    """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it.
+    Appended once in `poll` (`_annotate_refusal`) — the adapters' `_parse` stays plain."""
+    be = OpenCodeCliBackend(model="lan/qwen")
+    be._config = OpenCodeConfig.from_connection("lan/qwen")  # the conn fixture: endpoint host llm.example
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
+    assert "llm.example" in res["text"]
+    assert egress.ALLOWLIST_VAR in res["text"]
+    # A failure without a proxy refusal passes through unchanged; a done result is never annotated.
+    plain = {"status": "failed", "text": "boom"}
+    assert be._annotate_refusal(plain) == plain
+    assert be._annotate_refusal({"status": "done", "text": "boom"}) == {"status": "done", "text": "boom"}
+    # The adapter's own parse stays plain: poll is the one annotation point (no double hint).
+    assert egress.ALLOWLIST_VAR not in be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)["text"]
+
+
+def test_builtin_provider_refusal_names_opencode_ai():
+    """Issue (AC2): the built-in provider has no endpoint of its own — its refusal hint names the host it
+    connects to (opencode.ai), not only the setting. Without a resolved connection no host is known."""
+    be = OpenCodeCliBackend(model="opencode/deepseek-v4.1-flash-free")
+    be._config = OpenCodeConfig(provider="opencode", model="deepseek-v4.1-flash-free", builtin=True)
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert OPENCODE_BUILTIN_HOST in res["text"] and egress.ALLOWLIST_VAR in res["text"]
+    assert OpenCodeCliBackend()._egress_host() == ""  # no config yet: the hint names only the setting

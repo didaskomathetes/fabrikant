@@ -21,11 +21,12 @@ if TYPE_CHECKING:  # pragma: no cover
 RUNTIME_VAR = "FABRIKANT_SANDBOX_RUNTIME"
 DEFAULT_RUNTIME = "docker"
 HOST_RUNTIME = "host"
+KUBERNETES_RUNTIME = "kubernetes"
 
 # name → "module:class" of the isolated runtimes; order = order in error messages.
 ADAPTERS: dict[str, str] = {
-    "docker": "fabrikant.execution.docker:DockerRuntime",
-    "kubernetes": "fabrikant.k8s.runtime:KubernetesRuntime",  # extra fabrikant[k8s]
+    DEFAULT_RUNTIME: "fabrikant.execution.docker:DockerRuntime",
+    KUBERNETES_RUNTIME: "fabrikant.k8s.runtime:KubernetesRuntime",  # extra fabrikant[k8s]
 }
 _HOST_ADAPTER = "fabrikant.execution.host:HostRuntime"
 

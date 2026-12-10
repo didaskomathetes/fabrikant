@@ -36,7 +36,9 @@ from urllib.parse import urlsplit
 
 from .. import connections, egress, llm
 from ..billing import Billing
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime
 from ..i18n import t as _t
+from ..sandbox import SandboxError
 from ..tokens import TokenCounts
 from ._oneshot import OneShotCliBackend
 from .opencode import opencode_tokens, tool_calls_from_parts
@@ -73,6 +75,9 @@ WILDCARD, DENY = "*", "deny"
 
 # opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
 OPENCODE_BUILTIN_PROVIDER = "opencode"
+#: The built-in provider's API host (free models route through opencode.ai): it has no endpoint of its own, so
+#: this is the host the egress refusal hint (``403 Filtered``) names for it.
+OPENCODE_BUILTIN_HOST = egress.OPENCODE_API_HOST
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -112,13 +117,34 @@ def endpoint_host(endpoint: str) -> str:
 
 
 def _host_allowed(host: str) -> bool:
-    """Is the endpoint host on the egress allowlist (ADR 0051)? Subdomains count.
-    Broken allowlist → False (fail-closed; the egress start reports the cause)."""
+    """Is the endpoint host on the egress allowlist (ADR 0051, :func:`fabrikant.egress.host_allowed`)? Reads the
+    one value the configured runtime's proxy renders its filter from (amendment 2026-12-10): on Kubernetes the
+    steps chart's ConfigMap, elsewhere this process's env.
+
+    Raises:
+        SandboxError: the runtime's value cannot be read (the caller fails closed, like the proxy)."""
+    return egress.host_allowed(host, create_runtime().egress_allowlist_env())
+
+
+def _check_endpoint_host(host: str) -> None:
+    """Pre-flight of an http connection's endpoint host against the installation's one allowlist value
+    (:func:`_host_allowed`), so an off-list host fails when the connection is resolved, not in the session.
+
+    Raises:
+        connections.InvalidConnection: the host is not on the list, or the list cannot be read (fail-closed);
+            the message names the setting that controls the list in the configured runtime."""
+    setting, apply = egress.allowlist_setting(kubernetes=configured_runtime() == KUBERNETES_RUNTIME)
     try:
-        allowed = egress.load_allowlist()
-    except RuntimeError:
-        return False
-    return any(host == h or host.endswith("." + h) for h in allowed)
+        allowed = _host_allowed(host)
+    except SandboxError as e:
+        raise connections.InvalidConnection(
+            f"opencode (sandbox): cannot check endpoint host '{host}' against the egress allowlist (ADR 0051): {e}"
+        ) from e
+    if not allowed:
+        raise connections.InvalidConnection(
+            f"opencode (sandbox): endpoint host '{host}' is not on the egress allowlist (ADR 0051) — "
+            f"add the host to {setting}, then {apply}"
+        )
 
 
 def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
@@ -243,11 +269,8 @@ class OpenCodeConfig:
         if conn.secret_unreadable:
             raise connections.UndecryptableSecret(f"Connection '{name}': secret cannot be decrypted — enter it again")
         host = endpoint_host(conn.endpoint)
-        if host and not _host_allowed(host):
-            raise connections.InvalidConnection(
-                f"opencode (sandbox): endpoint host '{host}' is not on the egress allowlist (ADR 0051) — "
-                f"add the host via {egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
-            )
+        if host:
+            _check_endpoint_host(host)
         # Collision-safe provider id (ADR 0052 amendment): a connection named like an opencode
         # built-in provider would shadow it; register under a safe internal name and log the mapping.
         provider = safe_provider_name(name)
@@ -391,6 +414,15 @@ class OpenCodeCliBackend(OneShotCliBackend):
 
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout
+
+    def _egress_host(self) -> str:
+        # The refused connection's host, for the egress refusal hint: the http connection's endpoint host, or
+        # opencode.ai for the built-in provider (which has no endpoint of its own).
+        if self._config is None:
+            return ""
+        if self._config.builtin:
+            return OPENCODE_BUILTIN_HOST
+        return endpoint_host(self._config.base_url)
 
     def _env(self) -> dict:
         if self._config is None:

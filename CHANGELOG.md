@@ -332,6 +332,17 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
+  `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
+  the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run
+  `helm upgrade`, which restarts the proxy. On Kubernetes the server checks an LLM connection's endpoint host
+  against that ConfigMap (read through the API) instead of its own `FABRIKANT_EGRESS_ALLOWLIST`; the steps chart's
+  executor Role now grants `get` on it, so upgrade the steps chart with the server. A missing or unreadable
+  ConfigMap fails the check closed. A `403 Filtered` failure of a sandboxed session gets a hint
+  naming the setting for the current runtime (`egressProxy.allowlist`/`chat.allowlist` and `helm upgrade` on
+  Kubernetes, `FABRIKANT_EGRESS_ALLOWLIST`/`FABRIKANT_CHAT_EGRESS_ALLOWLIST` and `fabrikant egress start` on
+  Docker). It also names the host when the backend knows it and the host is not on the built-in list.
+
 - The sandboxed opencode backend records billing and cost the way the connection and the CLI report them
   (issue #289, still open for cost): billing is derived from the connection — the opencode Go endpoint
   (`/inference/go`, matched on path segments) or a declared opencode account subscription

@@ -26,7 +26,8 @@ egressProxy:
   image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
   # Port the proxy listens on.
   port: 8888
-  # Domains in addition to the built-in allowlist (subdomains included).
+  # Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist
+  # value: add a host here and run `helm upgrade`, which restarts the proxy (its filter is rendered at start).
   allowlist: []
   # Requests and limits of the proxy pod.
   resources:
@@ -78,6 +79,6 @@ chat:
 
 # The accounts that create execution pods here (the server's ServiceAccount), e.g.
 #   - {name: fabrikant, namespace: fabrikant}
-# They get a Role limited to pods and pods/exec in this namespace.
+# They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace.
 executor:
   serviceAccounts: []

@@ -131,7 +131,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chat.resources` | object |  | — | Requests and limits of the chat proxy pod. |
 | `chat.resources.requests` | object |  | — | — |
 | `chat.resources.limits` | object |  | — | — |
-| `executor` | object |  | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods and pods/exec in this namespace. |
+| `executor` | object |  | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
 | `installation` | string | `"default"` | — | FABRIKANT_K8S_INSTALLATION of the server: the label that tells its pods apart. |
 | `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | — | The fabrikant image: renders the proxy's filter rules (fabrikant.egress) and runs `helm test`. Pin it by digest. |
 | `image.tag` | string | `""` | — | default: the chart's appVersion |
@@ -142,7 +142,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `runAsGroup` | integer | `10001` | — | Group of the proxy and check pods. |
 | `egressProxy.image` | string | `"vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c"` | — | tinyproxy, the same pinned image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE). |
 | `egressProxy.port` | integer | `8888` | — | Port the proxy listens on. |
-| `egressProxy.allowlist` | list | `[]` | — | Domains in addition to the built-in allowlist (subdomains included). |
+| `egressProxy.allowlist` | list | `[]` | — | Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist value: add a host here and run `helm upgrade`, which restarts the proxy (its filter is rendered at start). |
 | `egressProxy.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the proxy pod. |
 | `egressProxy.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the proxy pod. |
 | `egressProxy.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the proxy pod. |
@@ -159,6 +159,6 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chat.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the chat proxy pod. |
 | `chat.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the chat proxy pod. |
 | `chat.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the chat proxy pod. |
-| `executor.serviceAccounts` | list | `[]` | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods and pods/exec in this namespace. |
+| `executor.serviceAccounts` | list | `[]` | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
 
 <!-- [[[end]]] -->

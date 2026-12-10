@@ -268,7 +268,8 @@ Can be enabled individually; see the ADRs.
   namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
-  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods` and `create` on `pods/exec` there.
+  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and
+  `get` on the steps chart's egress allowlist ConfigMap there.
   Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
   64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
   step namespace chart [`deploy/helm/fabrikant-steps`](../deploy/helm/fabrikant-steps/README.md) (egress proxy,
