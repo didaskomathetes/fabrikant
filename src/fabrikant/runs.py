@@ -480,7 +480,8 @@ def runs_dir_for(project: str) -> Path:
 def load_runs(project: str | None = None) -> list[Run]:
     """Typed runs of all or one project (unsorted); unloadable records are skipped.
 
-    Read path of the :class:`~fabrikant.runstore.RunStore`; ``project`` is the directory name. Unloadable
+    Read path of the run store (:class:`~fabrikant.runstore.BaseRunStore`); ``project`` is the directory name.
+    Unloadable
     records (with reason) are provided by ``STORE.load_report()``."""
     return STORE.load_all(project)
 

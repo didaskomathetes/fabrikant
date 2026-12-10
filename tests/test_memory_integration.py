@@ -9,8 +9,7 @@ b. the decision rules come from the framework: a rejection needs a note, only a 
 c. security: a secret is refused, a stale update is refused at creation and becomes stale at the response, a viewer
    cannot propose through the chat, a request about a memory must name its project;
 d. nothing deletes a memory: ``expire`` is the only way out of use, and no API, UI or CLI path removes a version;
-e. reading: list (project, status, kind) and detail with history, for every signed-in user; the JSON store reports
-   memory as unsupported.
+e. reading: list (project, status, kind) and detail with history, for every signed-in user.
 """
 
 from __future__ import annotations
@@ -487,7 +486,7 @@ def test_cli_lists_and_shows_and_has_no_delete(project, capsys):
         parser.parse_args(["memory", "delete", mid])
 
 
-# ---------------------------------------------------------------- e. the JSON store
+# ---------------------------------------------------------------- e. reading
 
 
 def test_memory_statuses_match_the_schema():

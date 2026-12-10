@@ -214,7 +214,7 @@ def _pre_stage2_pause(ctx, step, emit, *, provider, repo, number, label, pull_re
     return {
         "ok": True,
         "needs_approval": True,
-        "approval": esc_mod._legacy_approval(esc, item, pull_request),
+        "approval": esc_mod._approval_record(esc, item, pull_request),
         "summary": f"escalation: #{number} ({esc.kind}) is waiting for a human",
     }
 

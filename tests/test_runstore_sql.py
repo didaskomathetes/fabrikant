@@ -350,7 +350,14 @@ def test_session_log_lives_in_the_store(sql):
     log.checkpoint(0, "a", "pass")  # Duplikat: append-only, still verschluckt (best-effort)
     log.set_status("needs_approval")  # Session-Status = Run-Status: nichts zu tun
     log.finish("pass")
-    assert sessionlog.session_totals("r1") == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}
+    step_usages = [
+        json.loads(e["data"]).get("usage") or {}
+        for e in sessionlog.session_log_dump("r1")["events"]
+        if e["kind"] == "step_done"
+    ]
+    assert sum(u.get("prompt_tokens", 0) for u in step_usages) == 3
+    assert sum(u.get("completion_tokens", 0) for u in step_usages) == 4
+    assert sum(u.get("cost_usd", 0.0) for u in step_usages) == 0.5
     entries = sessionlog.transcript("r1")
     assert [(e.role, e.text or e.tool) for e in entries] == [("tool", {"name": "bash"}), ("assistant", "hallo")]
     assert sessionlog.transcript("r1", after=entries[0].id)[0].text == "hallo"
@@ -429,9 +436,8 @@ def test_session_log_failed_writes_are_dropped_not_partly_stored(sql, monkeypatc
         log.artifact("build", "log", "out.txt")
 
     dump = sessionlog.session_log_dump("r1")
-    assert [e["seq"] for e in dump["events"]] == [1]
+    assert [e["seq"] for e in dump["events"]] == [1]  # no step_done event: nothing to aggregate
     assert dump["checkpoints"] == [] and dump["artifacts"] == []
-    assert sessionlog.session_totals("r1") == {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
 
 
 def test_session_log_store_lookup_failure_warns_and_drops(monkeypatch, caplog):

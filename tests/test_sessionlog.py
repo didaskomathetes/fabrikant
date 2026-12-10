@@ -228,8 +228,11 @@ def test_agent_events_landed(projects_dir, tmp_path, monkeypatch):
     assert "tool_call" in kinds and "message" in kinds and "cost" in kinds
     tools = [data.get("tool") for data in _event_data(rec["id"], "tool_call")]
     assert tools == ["read", "bash"]  # Dedupe: read nur einmal
-    # keine Doppelzählung
-    assert sessionlog.session_totals(rec["id"]) == {"tokens_in": 10, "tokens_out": 5, "cost_usd": 0.001}
+    # keine Doppelzählung: das Usage steht nur in den step_done-Events (cost-Events sind Telemetrie)
+    usages = [d.get("usage") or {} for d in _event_data(rec["id"], "step_done")]
+    assert sum(u.get("prompt_tokens", 0) for u in usages) == 10
+    assert sum(u.get("completion_tokens", 0) for u in usages) == 5
+    assert sum(u.get("cost_usd", 0.0) for u in usages) == 0.001
 
 
 class _FlakyTranscriptOpenCode(_FakeOpenCode):

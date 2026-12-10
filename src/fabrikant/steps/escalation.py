@@ -346,7 +346,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
         esc = Escalation(MANUAL_KIND, t("escalation.relabeled", id=decided.id))
     run_id = str(ctx.get("run_id") or "")
     actor = Actor.agent(f"run:{run_id}")
-    approval = _legacy_approval(esc, item, pull_request)
+    approval = _approval_record(esc, item, pull_request)
     for req in open_reqs:
         if req.run_id == run_id:  # this run's own request (a re-executed step): keep waiting on it
             return _wait_on(req, approval, emit)
@@ -378,7 +378,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
     return _wait_on(req, approval, emit)
 
 
-def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
+def _approval_record(esc: Escalation, item, pull_request: bool) -> dict:
     approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
     approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = item.url
     if pull_request or getattr(item, "is_pr", False):
@@ -460,7 +460,8 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
         return _after_decision(ctx, step, decided, **where)
 
     if str(ctx.get(RESUME_FLAG, "")) == "true":
-        # A run approved before the stage-2 migration (its vars carry the flag): resume as before.
+        # Migration-only branch: nothing sets this flag any more; it serves pre-stage-2 runs whose vars
+        # carry it (resume as before).
         # ADR 0059: approval = fresh round budget (hook for pr_review and the lapsed
         # `exhausted` path), not just a resume with the old budget.
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))

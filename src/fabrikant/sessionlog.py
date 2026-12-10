@@ -117,26 +117,8 @@ class SessionLog:
         """No-op: in the SQL store the session status is the run status."""
 
     def finish(self, status: str) -> None:
-        """The ``run_end`` event; the totals come from the step_done events (:func:`session_totals`)."""
+        """The ``run_end`` event; the usage totals live in the ``step_done`` events (costs.py sums them)."""
         self.event("run_end", status=status)
-
-
-def session_totals(session_id: str) -> dict:
-    """Aggregates from step_done events (usage per step) — the only
-    total source, so agent runs are not counted twice
-    (cost events are telemetry, not a summand). Read errors → zeros."""
-    try:
-        tin = tout = 0
-        cost = 0.0
-        for blob in _sql_log().event_data(session_id, "step_done"):
-            d = json.loads(blob)
-            u = d.get("usage") or {}
-            tin += int(u.get("prompt_tokens", 0))
-            tout += int(u.get("completion_tokens", 0))
-            cost += float(u.get("cost_usd", 0.0))
-        return {"tokens_in": tin, "tokens_out": tout, "cost_usd": cost}
-    except Exception:
-        return {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
 
 
 # Agent-turn events of the transcript → role (user = prompt, tool = tool call).

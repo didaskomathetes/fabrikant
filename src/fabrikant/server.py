@@ -1615,7 +1615,7 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>/events",
         _H._run_events,
         "Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON "
-        "string); works for legacy JSON and SQL runs. Backs the web UI trace view",
+        "string) from the run-store database. Backs the web UI trace view",
         query="project=",
     ),
     # Schedule, approvals, retry chains

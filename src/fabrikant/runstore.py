@@ -375,7 +375,7 @@ Mutation = Callable[[dict | None], dict]
 
 
 class BaseRunStore(ABC):
-    """Backend-neutral run-store operations (ADR 0034 no. 3).
+    """The run-store contract (ADR 0034 no. 3), implemented by the SQL store.
 
     Every write operation is a :data:`Mutation` that the backend executes atomically in :meth:`_modify`:
     read stored state exclusively → check precondition → write redacted. An
