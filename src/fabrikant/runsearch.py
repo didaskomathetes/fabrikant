@@ -1,8 +1,8 @@
 """Run history: filtered, cursor-paginated search over the runs (issue #163, ADR 0034).
 
 No separate search index: the search runs directly on the run store
-(:meth:`~fabrikant.runstore.RunStore.search`) — in the SQL store an indexed ``SELECT`` over the
-run tables, in the JSON store a filter over the records. Signature and semantics
+(:meth:`~fabrikant.runstore.RunStore.search`) — an indexed ``SELECT`` over the
+run tables. Signature and semantics
 (`search_runs` → `RunPage`, cursor, date bounds) are the contract for the UI/API. The
 log text is not searchable.
 """

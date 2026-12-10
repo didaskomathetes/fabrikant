@@ -1,4 +1,4 @@
-"""Project memories in the run-store database (ADR 0079, decision 1: SQLite and PostgreSQL, not the JSON store).
+"""Project memories in the run-store database (ADR 0079, decision 1: the run-store database).
 
 Every version is its own row and never changes its content. Writes happen in the transaction of the ``memory_change``
 decision request that is applied (:meth:`MemoryStore.insert`, :meth:`MemoryStore.supersede`,

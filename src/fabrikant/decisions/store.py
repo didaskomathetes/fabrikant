@@ -1,8 +1,7 @@
 """Decision requests in the run-store database (ADR proposal 0078, decision 1: database only).
 
-Requests need the SQL run store (SQLite locally, PostgreSQL on Kubernetes); with the JSON store every operation
-raises :class:`~fabrikant.decisions.model.DecisionsUnsupported`. A status change is a compare-and-set in one write
-transaction (:meth:`DecisionStore.transition`): of two concurrent responses exactly one wins, and an effect runs at
+Requests live in the run-store database (SQLite locally, PostgreSQL on Kubernetes). A status change is a
+compare-and-set in one write transaction (:meth:`DecisionStore.transition`): of two concurrent responses exactly one wins, and an effect runs at
 most once.
 
 Lists are ordered by ``requested_at`` (then ``id``) and paged by keyset: the cursor is the opaque position of the

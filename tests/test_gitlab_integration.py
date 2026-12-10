@@ -257,23 +257,54 @@ def test_pr_review_step_posts_the_verdict_on_a_merge_request(instance, provider,
     assert any("fine" in note for note in notes), notes
 
 
-def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo, monkeypatch):
+def _escalation_project(projects_dir, tmp_path, repo: str) -> str:
+    """A fabrikant project whose escalation step covers ``repo``: the `human_input` request validates its repo
+    against the project's specs, so the escalation step needs a project that lists the repository."""
+    root = tmp_path / "root"
+    root.mkdir(exist_ok=True)
+    (projects_dir / "esc-it.fabrikant.yaml").write_text(
+        json.dumps(
+            {
+                "name": "esc-it",
+                "root": str(root),
+                "hosting": "gitlab",
+                "github": repo,
+                "loops": {
+                    "l": {"steps": [{"name": "esc", "type": "escalation", "repo": repo, "label": "needs human"}]}
+                },
+            }
+        )
+    )
+    return "esc-it"
+
+
+def test_escalation_resumes_on_a_merge_request(instance, provider, project, repo, projects_dir, tmp_path, monkeypatch):
+    """A stalled MR becomes a `human_input` request on GitLab; the operator's answer resumes the step and removes
+    the label — an issue with the same number must stay out of it."""
+    from fabrikant.decisions import service
+    from fabrikant.decisions.model import Actor
+    from fabrikant.runmodel import DecisionStatus
     from fabrikant.steps import escalation
 
+    project_name = _escalation_project(projects_dir, tmp_path, repo)
     monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
     created = _new_merge_request(instance, provider, project, repo, "escalated")
-    # An issue with the same number must stay out of it.
     bystander = provider.create_issue(repo, "Bystander", labels=["needs human"])
     provider.add_pr_labels(repo, created.number, ["needs human"])
     provider.create_pr_comment(repo, created.number, "<!-- fabrikant-escalate kind=stalled -->\nstuck on a test")
 
-    waiting = escalation._step_escalation({"pr_number": str(created.number)}, {"repo": repo}, lambda msg: None)
-    resumed = escalation._step_escalation(
-        {"pr_number": str(created.number), escalation.RESUME_FLAG: "true"}, {"repo": repo}, lambda msg: None
-    )
-
+    ctx = {"project": project_name, "pr_number": str(created.number)}
+    waiting = escalation._step_escalation(ctx, {"repo": repo}, lambda msg: None)
     assert waiting["needs_approval"] and waiting["approval"]["kind"] == "stalled"
     assert "stuck on a test" in waiting["approval"]["why"]
+
+    request_id = waiting["approval"]["decision_request"]
+    answered = service.respond(request_id, "the rebase is done, try again", actor=Actor.human("ann", "operator"))
+    assert answered.status is DecisionStatus.APPLIED
+
+    resumed = escalation._step_escalation(
+        ctx | {escalation.DECISION_CTX: service.get(request_id)}, {"repo": repo}, lambda msg: None
+    )
     assert resumed["ok"]
     assert "needs human" not in provider.get_pr(repo, created.number).labels
     assert "needs human" in provider.get_issue(repo, bystander.number).labels
@@ -506,10 +537,17 @@ def _pr_status(instance: Instance, *args: str) -> dict:
     return json.loads(done.stdout)
 
 
-def test_review_pr_escalation_check_then_escalation_step(instance, provider, project, repo, monkeypatch):
-    """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop pauses and resumes."""
+def test_review_pr_escalation_check_then_escalation_step(
+    instance, provider, project, repo, projects_dir, tmp_path, monkeypatch
+):
+    """`review-pr`'s escalation-check finds a stall in the reviewer's notes; the `escalation` loop asks a
+    `human_input` request on GitLab and the answer resumes it."""
+    from fabrikant.decisions import service
+    from fabrikant.decisions.model import Actor
+    from fabrikant.runmodel import DecisionStatus
     from fabrikant.steps import escalation
 
+    project_name = _escalation_project(projects_dir, tmp_path, repo)
     monkeypatch.setattr(escalation, "get_provider", lambda repo, spec=None, role="dev": provider)
     created = _new_merge_request(instance, provider, project, repo, "stalled")
     head = provider.get_pr(repo, created.number).head_sha
@@ -527,10 +565,15 @@ def test_review_pr_escalation_check_then_escalation_step(instance, provider, pro
     assert first["action"] == "escalate" and first["kind"] == "stalled" and first["escalated"] is True, first
     assert again["action"] == "continue"
     assert "needs human" in provider.get_pr(repo, created.number).labels
-    ctx = {"pr_number": str(created.number)}
+    ctx = {"project": project_name, "pr_number": str(created.number)}
     waiting = escalation._step_escalation(ctx, {"repo": repo}, lambda msg: None)
     assert waiting["needs_approval"] and waiting["approval"]["kind"] == "stalled"
-    resumed = escalation._step_escalation(ctx | {escalation.RESUME_FLAG: "true"}, {"repo": repo}, lambda msg: None)
+    request_id = waiting["approval"]["decision_request"]
+    answered = service.respond(request_id, "wait for the next release", actor=Actor.human("ann", "operator"))
+    assert answered.status is DecisionStatus.APPLIED
+    resumed = escalation._step_escalation(
+        ctx | {escalation.DECISION_CTX: service.get(request_id)}, {"repo": repo}, lambda msg: None
+    )
     assert resumed["ok"] and "needs human" not in provider.get_pr(repo, created.number).labels
 
 

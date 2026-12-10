@@ -29,7 +29,7 @@ from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
-from .decisions.model import Actor, DecisionError, DecisionRequest, DecisionsUnsupported
+from .decisions.model import Actor, DecisionError, DecisionRequest
 from .decisions.runlink import (
     DECISION_CTX,
     DECISION_VAR_PREFIX,
@@ -432,8 +432,7 @@ def _gate_request(
 ) -> ApprovalRequest:
     """A run gate as a ``step_run`` decision request (ADR 0078, "Stage 2: ``step_run``"): the request holds what is
     decided, the run's approval record only the reference. Not for a run that already waits on a request (a step's
-    own ``git_push``/``human_input``, a re-pause) or an escalation; with the JSON run store the approval stays as it
-    is. A request that cannot be made fails the run (raises): a gate never opens because its request failed."""
+    own ``git_push``/``human_input``, a re-pause) or an escalation. A request that cannot be made fails the run (raises): a gate never opens because its request failed."""
     if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
     subject = step_run.subject_for(
@@ -446,10 +445,7 @@ def _gate_request(
         when=when,
         values={var: rn.ctx.get(var, "") for var in when} if when else None,
     )
-    try:
-        req = step_run.create_for_gate(rn.project, subject)
-    except DecisionsUnsupported:
-        return approval
+    req = step_run.create_for_gate(rn.project, subject)
     return step_run.reference(req)
 
 
@@ -669,7 +665,7 @@ def reject_run(
     book the retry chain (rejected attempt → dismissed, ADR 0036).
 
     ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
-    run gate that has no request (JSON run store). Either is stored with the run as the ``decision_*`` variables, so
+    run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
     ``decision_note`` says why. :class:`PreconditionError` if the run is no longer ``needs_approval`` (e.g. already
     resumed or ended by a concurrent wake). Returns the rejected record."""
     run_id = run["id"]
@@ -977,7 +973,7 @@ def _grant_human_answer(rn: _Run) -> None:
     ``human_input`` request was answered, the run gets it as a trusted value: the request object under
     ``HUMAN_ANSWER_CTX`` with a fresh nonce (agent and LLM prompts render it as a ``<human_decision>`` block) and the ``decision_*`` run
     variables (stage-1 aliases; a decision the run waits on later replaces them). Read from the store on every start
-    and resume; best effort — without the SQL store, or if the lookup fails, the run goes on without it. Every
+    and resume; best effort — if the lookup fails, the run goes on without it. Every
     ``decision_*`` variable is cleared first: on a resume the record's values may be stale (the answer was replaced
     meanwhile), and the step a run waited at gets its own decision again from ``_grant_decision``."""
     from .decisions import human_input
@@ -992,8 +988,6 @@ def _grant_human_answer(rn: _Run) -> None:
             continue
         try:
             req = human_input.latest_answer(rn.project, repo, item_type, int(number))
-        except DecisionsUnsupported:
-            return
         except Exception as e:  # noqa: BLE001 — the answer is context: a failed lookup does not fail the run
             rn.emit(_t("engine.human_answer_unreadable", error=e))
             return
@@ -1018,8 +1012,6 @@ def _grant_earlier_rejection(rn: _Run) -> None:
         req = step_run.earlier_rejection(
             rn.project, str(rn.record.get("loop") or ""), key, started=started, run_id=rn.run_id
         )
-    except DecisionsUnsupported:
-        return
     except Exception as e:  # noqa: BLE001 — the decision is context: a failed lookup does not fail the run
         rn.emit(_t("engine.gate_decision_unreadable", error=e))
         return

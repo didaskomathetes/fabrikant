@@ -1,9 +1,9 @@
-"""Filter of a run search (issue #163, ADR 0034) — shared for JSON and SQL store.
+"""Filter of a run search (issue #163, ADR 0034).
 
-:class:`RunQuery` is the validated, backend-neutral form of the search parameters from
-:func:`fabrikant.runsearch.search_runs`. The JSON store filters in memory with it
-(:meth:`RunQuery.matches`), the SQL store translates it into an indexed ``SELECT``.
-Both sort by :func:`sort_key` descending (newest first).
+:class:`RunQuery` is the validated form of the search parameters from
+:func:`fabrikant.runsearch.search_runs`. The SQL store translates it into an indexed ``SELECT``;
+callers that filter records in memory use :meth:`RunQuery.matches`.
+Results sort by :func:`sort_key` descending (newest first).
 """
 
 from __future__ import annotations

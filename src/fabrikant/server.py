@@ -1149,8 +1149,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     def _run_events(self, rid: str):
         """GET /api/run/<id>/events: full session log (events, checkpoints, artifacts).
 
-        Backs the web UI trace view (#128). Works for both the legacy JSON store
-        and the SQL run store — ``session_log_dump`` abstracts the backend. The
+        Backs the web UI trace view (#128), read from the run-store database
+        (``session_log_dump``). The
         ``data`` field of each event is the redacted JSON string as stored."""
         if get_run(rid, self._query_param("project")) is None:
             self._json({"error": "Run not found"}, 404)
@@ -1913,7 +1913,7 @@ def _migrate_spec_proposals() -> None:
                 print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
             else:
                 print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
-    except DecisionError as e:  # the JSON run store: the proposals wait for the SQL store
+    except DecisionError as e:  # a store failure: the proposals wait for the next start
         print(t("server.proposals_not_migrated", error=e))
 
 
