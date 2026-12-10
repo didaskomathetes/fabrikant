@@ -19,6 +19,7 @@ Current documentation for the fabrikant framework. Architecture decisions are in
 | [steps.md](steps.md) | All step types, `issue`/`review` details, `extra_context`, gates, approval, tiers, substitution. |
 | [triggers.md](triggers.md) | Triggers, pause/disable, incident round trip, alerts (`notify`). |
 | [runs.md](runs.md) | Run lifecycle, failure classes, verdict, retry, run store, session log. |
+| [golden-evals.md](golden-evals.md) | Golden runs — pinned baseline + eval harness (`fabrikant golden` / `fabrikant eval`, ADR 0065/0068). |
 | [chat.md](chat.md) | Chat commands, LLM providers, named connections. |
 | [api.md](api.md) | HTTP API routes. |
 | [memory.md](memory.md) | Project memory (ADR 0079): approved facts and decisions, `memory_change` requests, the memory view. |
