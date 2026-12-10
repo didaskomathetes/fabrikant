@@ -350,7 +350,12 @@ def _state(wt: Path) -> tuple[str, str, str]:
 def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     head, staged, refs = _state(repo)
     ex = sandbox.prepare_exchange("sid-1", str(repo))
-    assert ex.base == head.strip()  # sauberer Worktree → HEAD ist die Basis
+    # Sauberer Worktree → Basis ist der HEAD-Baum, aber flach (#148): ein Commit ohne Eltern, keine Geschichte.
+    assert ex.base != head.strip()
+    assert _sh(repo, "git", "rev-list", "--count", ex.base.strip()) == "1\n"
+    assert _sh(repo, "git", "rev-parse", f"{ex.base.strip()}^{{tree}}") == _sh(
+        repo, "git", "rev-parse", f"{head.strip()}^{{tree}}"
+    )
     agent = (
         "printf 'zwei\\n' >> a.txt && rm gone.txt && echo neu > new.txt && echo x > ignored.log && printf 'agent-out'"
     )
@@ -363,6 +368,64 @@ def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     assert (repo / "bin.dat").read_bytes() == bytes(range(256))
     # HEAD, Index und Refs unverändert; Austauschverzeichnis weg.
     assert _state(repo) == (head, staged, refs)
+    assert not ex.tmpdir.exists()
+
+
+def _deep_repo(tmp_path: Path) -> Path:
+    """Ein Repo mit langer Geschichte und gelöschten Dateien (#148): unkomprimierbarer Inhalt pro Commit,
+    alte Dateien (die "alten Geheimnisse") stehen nur in der Geschichte, nicht im Stand."""
+    wt = tmp_path / "deep"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    for i in range(20):
+        (wt / "current.dat").write_bytes(os.urandom(131072))  # unkomprimierbar: Delta-Packung hilft nichts
+        (wt / f"secret-{i}.dat").write_bytes(f"secret {i}\n".encode())
+        _sh(wt, "git", "add", "-A")
+        _sh(wt, "git", "commit", "-q", "-m", f"c{i}")
+        if i:
+            (wt / f"secret-{i - 1}.dat").unlink()  # alt wird gelöscht, bleibt in der Geschichte
+            _sh(wt, "git", "add", "-A")
+            _sh(wt, "git", "commit", "-q", "-m", f"rm{i}")
+    return wt
+
+
+def test_shallow_bundle_of_a_large_repository_ships_no_history(tmp_path):
+    """#148: Große Repos reisen flach — der Stand als ein Commit, die Geschichte (gelöschte Dateien,
+    alte Geheimnisse) bleibt auf dem Host. Verglichen mit dem Full-History-Bundle der alten Weise."""
+    repo = _deep_repo(tmp_path)
+    head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    full = tmp_path / "full.bundle"
+    _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
+    ex = sandbox.prepare_exchange("shallow-big", str(repo))
+    try:
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # Stand allein << ganze Geschichte
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")  # der Bundle-Inhalt, wie im Container: init + Fetch der Base-Ref
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        assert _sh(clone, "git", "rev-list", "--count", "refs/heads/base").strip() == "1"  # genau ein Commit
+        assert (
+            _sh(clone, "git", "rev-parse", "refs/heads/base^{tree}").strip()
+            == _sh(repo, "git", "rev-parse", f"{head}^{{tree}}").strip()
+        )  # der Stand selbst ist vollständig
+        listing = _sh(clone, "git", "ls-tree", "-r", "--name-only", "refs/heads/base")
+        assert "current.dat" in listing
+        assert "secret-0.dat" not in listing  # gelöschte Geheimnisse reisen nicht mit
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_roundtrip_on_a_large_repository_still_exchanges(tmp_path):
+    """Die flache Weise lässt den Austausch unverändert: Agentenänderung kommt zurück, Refs bleiben sauber."""
+    deep = _deep_repo(tmp_path)
+    ex = sandbox.prepare_exchange("shallow-rt", str(deep))
+    assert _run_container(ex, tmp_path, "echo mehr >> current.dat && echo neu > neu.txt").returncode == 0
+    assert sandbox.finish_exchange(ex, str(deep)) is None
+    assert (deep / "current.dat").read_bytes().endswith(b"mehr\n")
+    assert (deep / "neu.txt").read_text() == "neu\n"
+    assert "refs/fabrikant/sandbox" not in _sh(deep, "git", "for-each-ref")  # aufgeräumt
     assert not ex.tmpdir.exists()
 
 

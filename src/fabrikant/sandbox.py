@@ -24,7 +24,10 @@ steps the spec helpers named in their command):
 
   1. Host (`prepare_exchange`): state of the worktree (HEAD + uncommitted changes,
      via a temporary index — index and HEAD of the worktree stay untouched)
-     as `git bundle` → read-only mount `/in/base.bundle`.
+     as `git bundle` → read-only mount `/in/base.bundle`. The bundle is *shallow*
+     (#148): the state travels as one parentless commit plus the refs the step
+     needs — not the repository history, so deleted files and old secrets stay
+     on the host.
   2. Container (`entrypoint_script`): own clone in `/work/repo`, the agent works there;
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
@@ -133,7 +136,8 @@ EX_EXCHANGE = 70
 
 _REF_PREFIX = "refs/fabrikant/sandbox/"
 # Remote-tracking refs that `prepare_exchange(extra_refs=…)` adds to the bundle (e.g. `origin/main` as
-# the diff base of test steps); the entrypoint fetches them into the clone when present.
+# the diff base of test steps); the entrypoint fetches them into the clone when present. They travel as
+# themselves (real history for merge-based diffs); only the base commit is shallow (#148).
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _GIT_IDENTITY = {
@@ -419,7 +423,7 @@ class Exchange:
     """Exchange of an agent run: temporary directory (bundles), base commit, host refs."""
 
     tmpdir: Path
-    base: str  # Commit of the worktree state before the agent step
+    base: str  # Commit the container gets as its base — the worktree state as one parentless commit (#148)
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
     session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
 
@@ -564,8 +568,21 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
     return _git(workdir, "commit-tree", tree, "-p", head, "-m", msg, env=index_env).stdout.decode().strip()
 
 
+def _shallow_base(workdir: str, state: str) -> str:
+    """The worktree state as one parentless commit (#148): the bundle carries the state's tree —
+    not the repository history behind it, so deleted files and old secrets stay on the host. The
+    exchange checks still hold: the container's result descends from this commit, and the host
+    has the commit (its tree equals the state's, so the applied diff is the step's change)."""
+    tree = _git(workdir, "rev-parse", "-q", "--verify", f"{state}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: worktree state before the agent step (shallow base)"
+    return _git(workdir, "commit-tree", tree, "-m", msg, env=_GIT_IDENTITY).stdout.decode().strip()
+
+
 def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
     """Provide the worktree state as a bundle for the container (before `docker run`).
+
+    Shallow (#148): the state goes in as one parentless commit instead of the full repository
+    history — every file of the state travels, every older revision stays on the host.
 
     `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name)."""
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
@@ -573,7 +590,7 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     try:
         reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
-        base = _worktree_commit(workdir, tmpdir)
+        base = _shallow_base(workdir, _worktree_commit(workdir, tmpdir))
         _git(workdir, "update-ref", ref, base)
         _git(workdir, "bundle", "create", "-q", str(tmpdir / "base.bundle"), ref, *extra_refs)
         out = tmpdir / "out"
