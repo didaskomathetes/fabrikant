@@ -48,6 +48,9 @@ DEFAULT_REVIEW_BACKEND = "opencode"
 SUMMARY_FINDINGS = 5
 # Status vocabulary of the AC verification (ADR 0013 stage 2).
 ACCEPTANCE_STATUSES = tuple(s.value for s in AcceptanceStatus)
+# Keys a finding dict may carry the text under (local models deviate from the JSON
+# contract and use e.g. "description"; the first non-empty value wins).
+FINDING_TEXT_KEYS = ("text", "description", "title", "finding", "message", "body", "detail")
 
 
 def _validate_acceptance(raw: object) -> list[dict] | None:
@@ -73,6 +76,29 @@ def _validate_acceptance(raw: object) -> list[dict] | None:
     return out
 
 
+def _normalize_finding(f: object) -> dict | None:
+    """One finding as ``{severity, text}``; ``None`` = unusable (no text under any key).
+
+    Non-dict entries become ``{severity: "medium", text: str(f)}`` (the model returned
+    prose instead of an object). Dict entries: the first non-empty value of
+    :data:`FINDING_TEXT_KEYS` wins — a model that writes ``description`` instead of
+    ``text`` still lands a readable finding; a dict with no text anywhere is unusable
+    (``None``), because an empty ``[severity]`` line helps nobody."""
+    if not isinstance(f, dict):
+        return {"severity": "medium", "text": str(f)}
+    text = ""
+    for key in FINDING_TEXT_KEYS:
+        value = str(f.get(key) or "").strip()
+        if value:
+            text = value
+            break
+    if not text:
+        return None
+    out = {k: v for k, v in f.items() if k not in FINDING_TEXT_KEYS}  # keep path/line/suggestion etc.
+    out["text"] = text  # canonical key; the alternative keys are dropped (``text`` is the contract)
+    return out
+
+
 def _parse_verdict(text: str) -> dict | None:
     """Extract the JSON verdict from the agent final text (tolerant:
     first '{' to last '}'). None = no valid verdict."""
@@ -88,8 +114,14 @@ def _parse_verdict(text: str) -> dict | None:
         return None
     findings = d.get("findings") or []
     if not isinstance(findings, list):
-        findings = [{"severity": "medium", "text": str(findings)}]
-    d["findings"] = [f if isinstance(f, dict) else {"severity": "medium", "text": str(f)} for f in findings]
+        findings = [str(findings)]
+    normalized: list[dict] = []
+    for f in findings:
+        nf = _normalize_finding(f)
+        if nf is None:
+            return None  # a finding without usable text: reject the verdict, never post an empty line
+        normalized.append(nf)
+    d["findings"] = normalized
     acceptance = _validate_acceptance(d.get("acceptance"))
     if acceptance is None:
         return None  # invalid acceptance JSON is rejected, not silently ignored (ADR 0013)

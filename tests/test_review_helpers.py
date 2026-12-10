@@ -150,3 +150,34 @@ def test_parse_verdict_rejects_invalid_acceptance(acceptance):
     """Ungültiges acceptance-JSON → kein Verdict (Step failt, kein Silent-Pass)."""
     text = json.dumps({"verdict": "approved", "findings": [], "summary": "ok", "acceptance": acceptance})
     assert _parse_verdict(text) is None
+
+
+def test_parse_verdict_maps_alternative_finding_keys():
+    """A finding under a key other than ``text`` (local-model deviation, #297) keeps its
+    text — the first non-empty value of FINDING_TEXT_KEYS wins, extra keys survive."""
+    d = _parse_verdict(
+        json.dumps(
+            {
+                "verdict": "changes_requested",
+                "findings": [
+                    {"severity": "high", "description": "desc text"},
+                    {"severity": "low", "message": "msg text", "path": "a.py", "line": 3},
+                ],
+                "summary": "ok",
+            }
+        )
+    )
+    assert d["findings"][0] == {"severity": "high", "text": "desc text"}
+    assert d["findings"][1] == {"severity": "low", "text": "msg text", "path": "a.py", "line": 3}
+
+
+def test_parse_verdict_rejects_finding_without_text():
+    """A dict finding with no usable text anywhere → invalid verdict (never an empty line)."""
+    text = json.dumps({"verdict": "changes_requested", "findings": [{"severity": "high"}], "summary": "ok"})
+    assert _parse_verdict(text) is None
+
+
+def test_parse_verdict_keeps_non_dict_findings():
+    """Prose instead of an object becomes a medium finding with its text."""
+    d = _parse_verdict('{"verdict": "changes_requested", "findings": ["plain prose"], "summary": "ok"}')
+    assert d["findings"] == [{"severity": "medium", "text": "plain prose"}]

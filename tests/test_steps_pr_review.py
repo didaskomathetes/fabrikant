@@ -30,7 +30,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     ``heads``: Sequenz der PR-Head-SHAs, die GitHub nacheinander meldet
     (letzter Wert bleibt stehen); Default: sofort der gepushte Commit."""
-    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0}
+    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0, "prompts": []}
     heads = list(heads or [PUSHED_SHA])
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
     monkeypatch.setattr(pr_review, "_HEAD_SYNC_INTERVAL_S", 0)
@@ -55,6 +55,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
     monkeypatch.setattr(gitops, "_gh_api", _api)
 
     def _agent(ctx, step, emit, backend, prompt):
+        calls["prompts"].append(prompt)
         if "You are the developer" in prompt:  # Fix-Runde
             calls["fixes"] += 1
             return {"ok": True, "output": "fixed", "usage": {"total_tokens": 1}}
@@ -266,6 +267,57 @@ def test_unparseable_verdict_exhausts_retries(monkeypatch, tmp_path):
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
     assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
+
+
+# ---------------------------------------------------------------- Findings ohne Text (Issue #297)
+ALT_KEY_CHANGES = json.dumps(
+    {
+        "verdict": "changes_requested",
+        "findings": [{"severity": "high", "description": "bug in a.py"}],
+        "summary": "fix it",
+    }
+)
+NO_TEXT_CHANGES = json.dumps({"verdict": "changes_requested", "findings": [{"severity": "high"}], "summary": "fix it"})
+
+
+def test_finding_alt_key_posted_with_text(monkeypatch, tmp_path):
+    """A finding under ``description`` instead of ``text`` keeps its text — the review
+    body and the fix prompt never carry an empty ``- [high]`` line."""
+    calls = _patch(monkeypatch, [ALT_KEY_CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    body = calls["reviews"][0][1]["body"]
+    assert "bug in a.py" in body
+    assert "- [high] \n" not in body and "- [high]" not in body.replace("- [high] bug in a.py", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt
+    assert "- [high] \n" not in fix_prompt
+
+
+def test_finding_without_text_retried_then_verdict_used(monkeypatch, tmp_path):
+    """A finding with no text at all invalidates the verdict → bounded retry; the
+    retry's verdict is used, no empty finding reaches the review or the fix round."""
+    calls = _patch(monkeypatch, [NO_TEXT_CHANGES, CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["llm_reviews"] == 3  # round 1: attempt 1 rejected (no text) + retry; round 2 approves
+    assert calls["fixes"] == 1
+    for _, payload in calls["reviews"]:
+        assert "- [high] \n" not in payload.get("body", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt  # the retry's real finding, not an empty line
+
+
+def test_finding_without_text_exhausts_retries_fails(monkeypatch, tmp_path):
+    """Every attempt carries a text-less finding → the round fails and nothing is
+    posted; an empty finding line never reaches a reviewer or a fix agent."""
+    calls = _patch(monkeypatch, [NO_TEXT_CHANGES])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert "kein Verdict" in res["summary"]
+    assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
+    assert calls["reviews"] == []
+    assert calls["fixes"] == 0
 
 
 def test_backend_error_fails(monkeypatch, tmp_path):
