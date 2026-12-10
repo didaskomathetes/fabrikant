@@ -1,0 +1,411 @@
+name: fabrikant-k8s
+github: didaskomathetes/fabrikant
+description: "Issue (label k8s-dev) \u2192 agent \u2192 lint/test \u2192 pull request\
+  \ \u2192 review \u2192 gate (ADRs) \u2192 green CI \u2192 squash merge"
+repo:
+  branch: main
+vars:
+  repo: didaskomathetes/fabrikant
+  base: main
+  model: sonnet
+  review_model: opencodego/deepseek-v4.1-flash
+  pr_review_model: opencodego/deepseek-v4.1-flash
+  pr_label: k8s-dev-pr
+  review_label: k8s-review
+env:
+  build_budget_min: '15'
+  review_budget_min: '15'
+notify:
+  github_issue: false
+loops:
+  develop:
+    description: Fix one labelled issue and open a pull request (no merge)
+    tier: 1
+    triggers:
+    - type: on_issue
+      repo: '{repo}'
+      labels:
+      - k8s-dev
+      exclude_labels:
+      - needs human
+      poll: 120
+      reconcile: true
+      max_per_poll: 1
+    steps:
+    - type: git
+      name: prepare
+      branch: fabrikant/k8s/{issue_number}
+    - name: changes
+      type: agent
+      backend: opencode
+      model: qwen4
+      prompt_file: prompts/fabrikant-k8s-develop.prompt.md
+      extra_context:
+      - name: agents_md
+        file: AGENTS.md
+        trusted: true
+      timeout: 2400
+    - name: check-adr
+      type: shell
+      sandboxed: true
+      cmd: uv run python scripts/check-adr-numbers.py fix && uv run python scripts/check-adr-numbers.py
+        check
+      timeout: 300
+    - name: generate
+      type: shell
+      sandboxed: true
+      cmd: uv run ruff check --fix src tests scripts && uv run ruff format src tests
+        scripts && uv run python scripts/docgen.py && uv run python scripts/generate-spec-reference.py
+        && uv run python scripts/contract.py
+      timeout: 300
+      failure_kind: outcome
+    - type: shell
+      name: lint
+      sandboxed: true
+      cmd: bash scripts/lint.sh
+      timeout: 300
+      failure_kind: outcome
+    - name: test
+      type: shell
+      sandboxed: true
+      cmd: USER=fabrikant uv run pytest -q -n 4 -m "not browser and not perf and not
+        docker" --cov=fabrikant --cov-report=xml:coverage.xml --cov-report=term:skip-covered
+        && uv run diff-cover coverage.xml --compare-branch=origin/main --fail-under=90
+      timeout: 900
+      failure_kind: outcome
+    - name: ship
+      type: git
+      commit:
+        add:
+        - :/
+        message: 'fix: {issue_title} (Issue #{issue_number}, auto)'
+      push: true
+    - name: pr
+      type: pr
+      repo: '{repo}'
+      base: '{base}'
+      head: fabrikant/k8s/{issue_number}
+      labels:
+      - '{pr_label}'
+      title: 'fix: {issue_title} (auto)'
+      body: 'Fixes #{issue_number}
+
+
+        Created by the fabrikant loop `fabrikant-k8s/develop` on the local Kubernetes
+        runner.
+
+        Lint and tests (without browser, perf and docker markers) passed. Not reviewed
+        by a person yet.
+
+        '
+    - name: review
+      type: pr_review
+      repo: '{repo}'
+      backend: opencode
+      model: '{review_model}'
+      max_rounds: 2
+      timeout: 1800
+      comment_only: true
+      fix_commit: 'fix: address review findings of issue #{issue_number} (auto)'
+      extra_context:
+      - name: agents_md
+        file: AGENTS.md
+        trusted: true
+      - name: adr_index
+        file: docs/adr/README.md
+        trusted: true
+      - name: adr_rule
+        trusted: true
+        value: 'ADR check: the index above lists the architecture decisions (docs/adr/).
+          If this change contradicts an accepted ADR or makes one obsolete, report
+          it as a HIGH finding that starts with ''ADR conflict:'' and names the ADR
+          number (open the ADR file and read it if the title is not enough). A person
+          decides on such a change. Do not report ADRs that are merely related.'
+      - name: time_budget
+        trusted: true
+        cmd: 'echo ''Time budget: this session is killed after 30 minutes of review
+          or 60 minutes of fixing. Note the start with `date +%s` and check it. Finish
+          well before: report the most important findings first. If you could not
+          look at everything, say what is left and do not approve.'''
+      fix_timeout: 3600
+      fix_checks:
+      - uv run ruff check --fix src tests scripts && uv run ruff format src tests
+        scripts && uv run python scripts/docgen.py && uv run python scripts/generate-spec-reference.py
+        && uv run python scripts/contract.py
+      - bash scripts/lint.sh
+      - USER=fabrikant uv run pytest -q -n 4 -m "not browser and not perf and not
+        docker"
+      fix_checks_sandboxed: true
+    - name: gate
+      type: human_gate
+      repo: '{repo}'
+      llm: false
+      max_files: 200
+      max_lines: 10000
+      keywords:
+      - ___no-keyword-gate___
+      timeout: 300
+    - name: wait-ci
+      type: shell
+      timeout: 2700
+      failure_kind: outcome
+      cmd: "export GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing\
+        \ in the run environment}\"\nreq=$(gh api \"repos/{repo}/branches/{base}/protection/required_status_checks\"\
+        \ -q '.contexts[]') \\\n  || { echo \"cannot read the required checks of {base}\"\
+        ; exit 1; }\n[ -n \"$req\" ] || { echo \"no required checks configured on\
+        \ {base}\"; exit 1; }\nfor i in $(seq 1 85); do\n  sha=$(gh api \"repos/{repo}/pulls/{pr_number}\"\
+        \ -q .head.sha)\n  runs=$(gh api \"repos/{repo}/commits/$sha/check-runs?per_page=100\"\
+        \ --paginate -q '.check_runs[] | \"\\(.name)\\t\\(.status)\\t\\(.conclusion\
+        \ // \"-\")\"')\n  bad=\"\"; wait=\"\"\n  for name in $req; do\n    rows=$(printf\
+        \ '%s\\n' \"$runs\" | awk -F'\\t' -v n=\"$name\" '$1==n')\n    if [ -z \"\
+        $rows\" ]; then wait=\"$wait $name(missing)\"; continue; fi\n    printf '%s\\\
+        n' \"$rows\" | awk -F'\\t' '$2!=\"completed\"{f=1} END{exit !f}' && { wait=\"\
+        $wait $name\"; continue; }\n    printf '%s\\n' \"$rows\" | awk -F'\\t' '$3!=\"\
+        success\" && $3!=\"skipped\" && $3!=\"neutral\"{f=1} END{exit !f}' && bad=\"\
+        $bad $name\"\n  done\n  [ -n \"$bad\" ] && { echo \"required checks failed\
+        \ on $sha:$bad\"; exit 1; }\n  [ -z \"$wait\" ] && { echo \"all required checks\
+        \ green on $sha\"; exit 0; }\n  echo \"waiting ($i): $wait\"\n  sleep 30\n\
+        done\necho \"required checks not green after 42 minutes:$wait\"; exit 1\n"
+    - name: quality-gate
+      type: shell
+      timeout: 300
+      failure_kind: outcome
+      cmd: "set -e\nexport GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN\
+        \ missing in the run environment}\"\nbase=$(mktemp); pr=$(mktemp)\necho 0\
+        \ > \"$base\"\ngh api \"repos/{repo}/code-scanning/alerts?state=open&per_page=100&ref=refs/heads/{base}\"\
+        \ --paginate -q '.[].number' >> \"$base\" \\\n  || { echo \"cannot read code-scanning\
+        \ alerts (the PAT needs code scanning read access)\"; exit 1; }\ngh api \"\
+        repos/{repo}/code-scanning/alerts?state=open&per_page=100&ref=refs/pull/{pr_number}/merge\"\
+        \ --paginate \\\n  -q '.[] | \"\\(.number)\\t\\(.rule.security_severity_level\
+        \ // .rule.severity // \"unknown\")\\t\\(.rule.id)\\t\\(.most_recent_instance.location.path)\"\
+        ' > \"$pr\" \\\n  || { echo \"cannot read the code-scanning alerts of the\
+        \ pull request\"; exit 1; }\nnew=$(awk -F'\\t' 'NR==FNR{b[$1]=1;next} !($1\
+        \ in b) && $2 ~ /^(critical|high|medium|error)$/' \"$base\" \"$pr\")\nif [\
+        \ -n \"$new\" ]; then echo \"new alerts of medium or higher severity:\"; echo\
+        \ \"$new\"; exit 1; fi\necho \"no new code-scanning alerts of medium or higher\
+        \ severity\"\n"
+    - name: merge
+      type: pr_merge
+      repo: '{repo}'
+      method: squash
+      update_branch: true
+  develop-sonnet:
+    description: Like develop, but the builder is Claude Code (sonnet); started by
+      hand (manual)
+    tier: 1
+    triggers:
+    - type: manual
+    steps:
+    - type: git
+      name: prepare
+      branch: fabrikant/k8s/{issue_number}
+    - name: changes
+      type: agent
+      backend: claude_code
+      model: sonnet
+      prompt_file: prompts/fabrikant-k8s-develop.prompt.md
+      extra_context:
+      - name: agents_md
+        file: AGENTS.md
+        trusted: true
+      timeout: 2400
+    - name: check-adr
+      type: shell
+      sandboxed: true
+      cmd: uv run python scripts/check-adr-numbers.py fix && uv run python scripts/check-adr-numbers.py
+        check
+      timeout: 300
+    - name: generate
+      type: shell
+      sandboxed: true
+      cmd: uv run ruff check --fix src tests scripts && uv run ruff format src tests
+        scripts && uv run python scripts/docgen.py && uv run python scripts/generate-spec-reference.py
+        && uv run python scripts/contract.py
+      timeout: 300
+      failure_kind: outcome
+    - type: shell
+      name: lint
+      sandboxed: true
+      cmd: bash scripts/lint.sh
+      timeout: 300
+      failure_kind: outcome
+    - name: test
+      type: shell
+      sandboxed: true
+      cmd: USER=fabrikant uv run pytest -q -n 4 -m "not browser and not perf and not
+        docker" --cov=fabrikant --cov-report=xml:coverage.xml --cov-report=term:skip-covered
+        && uv run diff-cover coverage.xml --compare-branch=origin/main --fail-under=90
+      timeout: 900
+      failure_kind: outcome
+    - name: ship
+      type: git
+      commit:
+        add:
+        - :/
+        message: 'fix: {issue_title} (Issue #{issue_number}, auto)'
+      push: true
+    - name: pr
+      type: pr
+      repo: '{repo}'
+      base: '{base}'
+      head: fabrikant/k8s/{issue_number}
+      labels:
+      - '{pr_label}'
+      title: 'fix: {issue_title} (auto)'
+      body: 'Fixes #{issue_number}
+
+
+        Created by the fabrikant loop `fabrikant-k8s/develop` on the local Kubernetes
+        runner.
+
+        Lint and tests (without browser, perf and docker markers) passed. Not reviewed
+        by a person yet.
+
+        '
+    - name: review
+      type: pr_review
+      repo: '{repo}'
+      backend: opencode
+      model: '{review_model}'
+      max_rounds: 2
+      timeout: 900
+      comment_only: true
+      fix_commit: 'fix: address review findings of issue #{issue_number} (auto)'
+      extra_context:
+      - name: agents_md
+        file: AGENTS.md
+        trusted: true
+      - name: adr_index
+        file: docs/adr/README.md
+        trusted: true
+      - name: adr_rule
+        trusted: true
+        value: 'ADR check: the index above lists the architecture decisions (docs/adr/).
+          If this change contradicts an accepted ADR or makes one obsolete, report
+          it as a HIGH finding that starts with ''ADR conflict:'' and names the ADR
+          number (open the ADR file and read it if the title is not enough). A person
+          decides on such a change. Do not report ADRs that are merely related.'
+      - name: time_budget
+        trusted: true
+        cmd: 'echo ''Time budget: this session is killed after 15 minutes of review
+          or 25 minutes of fixing. Note the start with `date +%s` and check it. Finish
+          well before: report the most important findings first. If you could not
+          look at everything, say what is left and do not approve.'''
+      fix_timeout: 1500
+      fix_checks:
+      - uv run ruff check --fix src tests scripts && uv run ruff format src tests
+        scripts && uv run python scripts/docgen.py && uv run python scripts/generate-spec-reference.py
+        && uv run python scripts/contract.py
+      - bash scripts/lint.sh
+      - USER=fabrikant uv run pytest -q -n 4 -m "not browser and not perf and not
+        docker"
+      fix_checks_sandboxed: true
+    - name: gate
+      type: human_gate
+      repo: '{repo}'
+      llm: false
+      max_files: 200
+      max_lines: 10000
+      keywords:
+      - ___no-keyword-gate___
+      timeout: 300
+    - name: wait-ci
+      type: shell
+      timeout: 2700
+      failure_kind: outcome
+      cmd: "export GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing\
+        \ in the run environment}\"\nreq=$(gh api \"repos/{repo}/branches/{base}/protection/required_status_checks\"\
+        \ -q '.contexts[]') \\\n  || { echo \"cannot read the required checks of {base}\"\
+        ; exit 1; }\n[ -n \"$req\" ] || { echo \"no required checks configured on\
+        \ {base}\"; exit 1; }\nfor i in $(seq 1 85); do\n  sha=$(gh api \"repos/{repo}/pulls/{pr_number}\"\
+        \ -q .head.sha)\n  runs=$(gh api \"repos/{repo}/commits/$sha/check-runs?per_page=100\"\
+        \ --paginate -q '.check_runs[] | \"\\(.name)\\t\\(.status)\\t\\(.conclusion\
+        \ // \"-\")\"')\n  bad=\"\"; wait=\"\"\n  for name in $req; do\n    rows=$(printf\
+        \ '%s\\n' \"$runs\" | awk -F'\\t' -v n=\"$name\" '$1==n')\n    if [ -z \"\
+        $rows\" ]; then wait=\"$wait $name(missing)\"; continue; fi\n    printf '%s\\\
+        n' \"$rows\" | awk -F'\\t' '$2!=\"completed\"{f=1} END{exit !f}' && { wait=\"\
+        $wait $name\"; continue; }\n    printf '%s\\n' \"$rows\" | awk -F'\\t' '$3!=\"\
+        success\" && $3!=\"skipped\" && $3!=\"neutral\"{f=1} END{exit !f}' && bad=\"\
+        $bad $name\"\n  done\n  [ -n \"$bad\" ] && { echo \"required checks failed\
+        \ on $sha:$bad\"; exit 1; }\n  [ -z \"$wait\" ] && { echo \"all required checks\
+        \ green on $sha\"; exit 0; }\n  echo \"waiting ($i): $wait\"\n  sleep 30\n\
+        done\necho \"required checks not green after 42 minutes:$wait\"; exit 1\n"
+    - name: quality-gate
+      type: shell
+      timeout: 300
+      failure_kind: outcome
+      cmd: "set -e\nexport GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN\
+        \ missing in the run environment}\"\nbase=$(mktemp); pr=$(mktemp)\necho 0\
+        \ > \"$base\"\ngh api \"repos/{repo}/code-scanning/alerts?state=open&per_page=100&ref=refs/heads/{base}\"\
+        \ --paginate -q '.[].number' >> \"$base\" \\\n  || { echo \"cannot read code-scanning\
+        \ alerts (the PAT needs code scanning read access)\"; exit 1; }\ngh api \"\
+        repos/{repo}/code-scanning/alerts?state=open&per_page=100&ref=refs/pull/{pr_number}/merge\"\
+        \ --paginate \\\n  -q '.[] | \"\\(.number)\\t\\(.rule.security_severity_level\
+        \ // .rule.severity // \"unknown\")\\t\\(.rule.id)\\t\\(.most_recent_instance.location.path)\"\
+        ' > \"$pr\" \\\n  || { echo \"cannot read the code-scanning alerts of the\
+        \ pull request\"; exit 1; }\nnew=$(awk -F'\\t' 'NR==FNR{b[$1]=1;next} !($1\
+        \ in b) && $2 ~ /^(critical|high|medium|error)$/' \"$base\" \"$pr\")\nif [\
+        \ -n \"$new\" ]; then echo \"new alerts of medium or higher severity:\"; echo\
+        \ \"$new\"; exit 1; fi\necho \"no new code-scanning alerts of medium or higher\
+        \ severity\"\n"
+    - name: merge
+      type: pr_merge
+      repo: '{repo}'
+      method: squash
+      update_branch: true
+  review-pr:
+    description: Review pull requests labelled k8s-review again when their head changes
+      (no merge)
+    tier: 1
+    triggers:
+    - type: on_pr
+      repo: '{repo}'
+      labels:
+      - '{review_label}'
+      exclude_labels:
+      - needs human
+      poll: 300
+      reconcile: head
+    steps:
+    - name: review
+      type: agent
+      backend: opencode
+      model: '{pr_review_model}'
+      github_identity: reviewer
+      # Required since the #49/#402 check (fabrikant >= the 0.3.0 stack rebuild): an agent step
+      # with github_identity reads the token — opt in explicitly (pre-#402 servers ignore the key).
+      allow_agent_token: true
+      prompt_file: prompts/fabrikant-k8s-review.prompt.md
+      timeout: 900
+    - name: posted
+      type: shell
+      github_identity: reviewer
+      cmd: python3 "{fabrikant_scripts}/pr-status.py" review-check {pr_number} --repo
+        {repo}
+      timeout: 120
+  lint-main:
+    description: Lint gate on the current main (manual)
+    tier: 1
+    triggers:
+    - type: manual
+    steps:
+    - type: shell
+      name: lint
+      sandboxed: true
+      cmd: bash scripts/lint.sh
+      timeout: 900
+      failure_kind: outcome
+  test-main:
+    description: Tests on the current main, without browser, perf and docker markers
+      (manual)
+    tier: 1
+    triggers:
+    - type: manual
+    steps:
+    - name: test
+      type: shell
+      sandboxed: true
+      cmd: USER=fabrikant uv run pytest -q -n 4 -m "not browser and not perf and not
+        docker"
+      timeout: 1800
+      failure_kind: outcome

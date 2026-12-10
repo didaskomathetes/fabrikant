@@ -18,7 +18,11 @@ selftest/reports/
 # local agent/IDE state and personal notes
 .claude/
 .idea/
-.fabrikant/
+.fabrikant/*
+# The dogfooding project's repo-managed spec and its prompts are tracked (target-repo
+# specs, ADR 0078); everything else under .fabrikant/ stays local instance state.
+!.fabrikant/fabrikant.yaml
+!.fabrikant/prompts/
 .coverage
 features.md
 # old local env file name; may still contain secrets on a developer machine
