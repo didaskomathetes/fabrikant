@@ -11,7 +11,7 @@ from fabrikant import cli, config, runs, sessionlog
 from fabrikant.runmigrate import migrate_runs
 from fabrikant.runstore_sql import store_for_url
 
-# Migration source: the legacy JSON store and sessionlog.db; tests switch to SQL explicitly.
+# Migration source: the legacy run JSON and sessionlog.db (read raw); the target is a SQL store per test.
 
 FINDING = {"severity": "high", "text": "t", "suggestion": "fix it", "file": "x.py"}
 
@@ -137,7 +137,21 @@ def test_dry_run_reports_without_writing(history, runs_dir, tmp_path):
     assert ("a", "Id schon in Projekt 'p'") in reasons
     assert report.sessions_imported == 1 and report.events_imported == 3 and report.checkpoints_imported == 1
     assert report.orphan_sessions == {"testproj": 1}
-    assert not report.ok and "Dry run" in report.lines()[0]
+    assert not report.ok and report.lines()[0].startswith("Probelauf (nichts geschrieben) → ")  # translated
+
+
+def test_report_lines_follow_the_message_language(history, runs_dir, tmp_path, monkeypatch):
+    """The CLI report comes from the message catalogs (messages/{de,en}.py), not hard-coded text."""
+    archive = tmp_path / "archive"
+    (archive / "p").mkdir(parents=True)
+    (archive / "p" / "a.json").write_text("exists")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    lines = migrate_runs(runs_dir, history, _url(tmp_path), archive_dir=archive).lines()
+    assert lines[0].startswith("Import → ")
+    assert lines[2] == "Session log: 1 sessions (3 events, 1 checkpoints, 1 artifacts) imported, 0 already present"
+    assert f"Archive: 1 run JSON moved to {archive}" in lines
+    assert any(line.startswith("Problems: ") for line in lines)
+    assert any("[p/a.json]: Archive collision: target already exists" in line for line in lines)
 
 
 def test_import_writes_runs_and_session_log_and_is_idempotent(history, runs_dir, tmp_path):
@@ -281,7 +295,7 @@ def test_deviating_record_stays_in_runs_not_archived(runs_dir, tmp_path):
     assert report.runs_archived == 0
     assert (runs_dir / "p" / "dev.json").is_file()  # bleibt in runs/ liegen
     assert not (archive / "p" / "dev.json").exists()
-    assert any(i.run_id == "dev" and "Mismatch after import" in i.reason for i in report.issues)
+    assert any(i.run_id == "dev" and i.reason.startswith("Abweichung nach dem Import: ") for i in report.issues)
     assert not report.ok
 
 
@@ -318,7 +332,7 @@ def test_archive_collision_keeps_source(history, runs_dir, tmp_path):
     assert report.runs_archived == 1  # nur b
     assert (runs_dir / "p" / "a.json").is_file()  # Kollision → Quelle bleibt liegen
     assert (archive / "p" / "a.json").read_text() == "besteht schon"
-    assert any(i.run_id == "a" and "Archive collision" in i.reason for i in report.issues)
+    assert any(i.run_id == "a" and i.reason == "Archiv-Kollision: Ziel existiert schon" for i in report.issues)
     assert not report.ok
 
 
