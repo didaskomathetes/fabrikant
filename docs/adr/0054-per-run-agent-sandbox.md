@@ -14,6 +14,8 @@ Amendment 2026-11-28: the packaged helper scripts are mounted read-only into the
 Amendment 2026-11-28: repo-code checks of the bundled templates and of `pr_review` run sandboxed; references fixed 2026-12-02.
 Amendment 2026-12-02: `github_identity` on an agent or sandboxed step needs the opt-in `allow_agent_token: true`
 (breaking from 0.3.0); the 2026-11-28 warning becomes a validation error.
+Amendment 2026-12-09: per-project `sandbox:` overrides — the image is chosen by operator-configured name (#163),
+resource caps per project within deployment bounds.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -236,3 +238,28 @@ genuinely need the token in the sandbox set the opt-in; the rest move their GitH
 
 **Consequences:** breaking for specs that set `github_identity` on an agent or sandboxed step without the opt-in.
 The token exposure stated in the 2026-11-25 amendment becomes a hard gate instead of a warning.
+
+## Amendment 2026-12-09: Per-project sandbox overrides — image names and resource caps
+
+**Decision:** a project spec may override the sandbox execution settings for its sandboxed steps
+through a `sandbox:` block: `image` — the **name** of an operator-configured image, never an image
+reference — and the resource caps `memory` and `cpus`. The deployment maps names to references
+(ideally pinned by digest) with one environment variable per name
+(`FABRIKANT_SANDBOX_IMAGE_<NAME>`); an unknown name is a spec validation error where the sandbox is
+enabled (a warning elsewhere, since the image is never used there); a run fails closed either way, and
+nothing from the spec reaches the Docker or Kubernetes runtime unresolved. The deployment keeps the defaults
+(`FABRIKANT_SANDBOX_IMAGE`, `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS`) for every project
+and step without overrides, and may bound the overrides (ceiling, follow-up #414).
+
+**Why names, not references:** a spec can live in a target repository (ADR 0047); a raw reference
+from there would let that repository choose the code that runs with the installation's pull
+credentials. This is the image design decided in #163 (2026-11-30): the choice of image stays with
+the operator. Resource caps are limits, not code selection — a project may raise them within the
+deployment's bounds; everything else stays as the deployment configured it.
+
+**Consequences:** per-project images are an operator concern: the image must be built and its
+reference configured in the deployment (`FABRIKANT_SANDBOX_IMAGE_<NAME>`). The Docker runtime starts
+containers with `--pull never`, so a configured reference must already be present on the host — an
+operator pull step is open (#163). Caps without a deployment-set ceiling can exceed machine
+capacity; the sanity check and optional LimitRange are follow-ups (#414). For measurements,
+history and golden-run evaluation the resolved image must be recorded per run — follow-up issue.

@@ -39,6 +39,7 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `retry` | → `retry` | optional | Retry policy for failed runs (ADR 0036). max: 0 disables retry. Loop-level retry overrides the project-level block. |
 | `vars` | object | optional | Spec-level variables substituted as {name} in all strings (ADR 0047). Keys must be identifiers and must not shadow reserved runtime variables (project, root, issue_number, ...). |
 | `relay` | → `relay` | optional | Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. Generates the loops relay-dispatch, relay-session and relay-audit. |
+| `sandbox` | → `sandbox` | optional | Per-project execution overrides for this project's sandboxed steps; empty fields fall back to the deployment defaults (FABRIKANT_SANDBOX_*). |
 | `loops` | object | required | Loop name -> loop definition. At least one loop is required. |
 
 ## Loop
