@@ -144,8 +144,8 @@ class OneShotCliBackend:
 
     def _egress_host(self) -> str:
         """The host the session's connections go to, for the egress refusal hint (``403 Filtered``): "" when
-        the backend does not know one (a CLI's API endpoint is not ours to know — the hint then names only
-        the setting that controls the allowlist)."""
+        the backend does not know one — the hint then names only the setting that controls the allowlist.
+        Adapters whose CLI has a known API host override it (ADR 0081)."""
         return ""
 
     # ------------------------------------------------------------- Mechanik

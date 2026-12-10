@@ -7,6 +7,7 @@ lets pods run only where the step namespace's NetworkPolicies are in force.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 
@@ -206,6 +207,25 @@ def test_execution_pods_get_the_allowlist_from_the_steps_configmap():
         "optional": True,  # an older steps chart without the ConfigMap: unset, the built-in allowlist only
     }
     assert manifests.allowlist_configmap(settings) == "inst-egress-allowlist"
+
+
+def test_the_configmap_name_is_dns1123_for_any_valid_installation():
+    """Issue: an installation is a label value (K8sSettings._LABEL_VALUE_RE) and may carry '_' and
+    uppercase — the raw value is NOT a valid ConfigMap name (DNS-1123: lowercase alphanumerics and '-').
+    The server normalizes it exactly like the chart helper: lowercase, every run outside [a-z0-9] → '-'."""
+    for installation in ("inst", "my_inst", "My.Inst-2", "a_b__C"):
+        name = manifests.allowlist_configmap(
+            K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_INSTALLATION": installation})
+        )
+        assert name.endswith("-egress-allowlist")
+        assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name), name  # DNS-1123 subdomain
+    settings = K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_INSTALLATION": "my_inst"})
+    assert manifests.allowlist_configmap(settings) == "my-inst-egress-allowlist"
+    # Case- and punctuation-insensitive: two installations differing only in those resolve to one name
+    # (they share their allowlist value — the documented collision caveat of _configmap_slug).
+    assert manifests.allowlist_configmap(
+        K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_INSTALLATION": "Prod"})
+    ) == manifests.allowlist_configmap(K8sSettings.from_env({**ISOLATED, "FABRIKANT_K8S_INSTALLATION": "prod"}))
 
 
 def test_chat_pods_do_not_get_the_steps_allowlist():

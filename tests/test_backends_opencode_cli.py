@@ -11,7 +11,13 @@ from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
 from fabrikant.backends._oneshot import TOOL_ARG_MAX
 from fabrikant.backends.opencode import OpenCodeBackend
-from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
+from fabrikant.backends.opencode_cli import (
+    OPENCODE_BUILTIN_HOST,
+    OpenCodeCliBackend,
+    OpenCodeConfig,
+    parse_events,
+    permission_rules,
+)
 from fabrikant.backends.registry import create_backend
 from fabrikant.execution import registry as runtime_registry
 
@@ -450,3 +456,13 @@ def test_failure_names_host_and_setting_on_proxy_refusal(conn):
     assert be._annotate_refusal({"status": "done", "text": "boom"}) == {"status": "done", "text": "boom"}
     # The adapter's own parse stays plain: poll is the one annotation point (no double hint).
     assert egress.ALLOWLIST_VAR not in be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)["text"]
+
+
+def test_builtin_provider_refusal_names_opencode_ai():
+    """Issue (AC2): the built-in provider has no endpoint of its own — its refusal hint names the host it
+    connects to (opencode.ai), not only the setting. Without a resolved connection no host is known."""
+    be = OpenCodeCliBackend(model="opencode/deepseek-v4.1-flash-free")
+    be._config = OpenCodeConfig(provider="opencode", model="deepseek-v4.1-flash-free", builtin=True)
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert OPENCODE_BUILTIN_HOST in res["text"] and egress.ALLOWLIST_VAR in res["text"]
+    assert OpenCodeCliBackend()._egress_host() == ""  # no config yet: the hint names only the setting

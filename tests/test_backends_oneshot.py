@@ -10,6 +10,9 @@ import pytest
 
 from fabrikant import egress, sandbox
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
+from fabrikant.backends.claude_code import CLAUDE_API_HOST
+from fabrikant.backends.codex import CODEX_API_HOST
+from fabrikant.backends.copilot import COPILOT_API_HOST
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.runmodel import FailureKind
 
@@ -439,6 +442,22 @@ def test_poll_chat_refusal_names_the_chat_setting(tmp_path):
     assert r["status"] == "failed"
     assert egress.CHAT_ALLOWLIST_VAR in r["text"]
     assert egress.ALLOWLIST_VAR not in r["text"]
+
+
+@pytest.mark.parametrize(
+    ("backend_cls", "host"),
+    [
+        (ClaudeCodeBackend, CLAUDE_API_HOST),
+        (CodexBackend, CODEX_API_HOST),
+        (CopilotBackend, COPILOT_API_HOST),
+    ],
+)
+def test_agent_cli_backends_name_their_api_host(backend_cls, host):
+    """Issue (AC2): the agent CLI backends each know where their CLI's model calls go — a `403 Filtered`
+    names that host AND the setting that controls the allowlist, not only the setting."""
+    res = backend_cls()._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
+    assert host in res["text"] and egress.ALLOWLIST_VAR in res["text"]
 
 
 # ---------------------------------------------------------------- cap_tool_arg

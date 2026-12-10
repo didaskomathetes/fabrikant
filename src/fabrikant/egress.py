@@ -362,7 +362,7 @@ def mentions_proxy_refusal(text: str) -> bool:
 
 def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE) -> str:
     """The hint a ``403 Filtered`` refusal needs: the host and the setting that controls it (issue: one
-    place to change). ``host`` empty (chat sessions: the CLI's endpoint is not ours to know): generic text."""
+    place to change). ``host`` empty (the backend does not know where the session connects): generic text."""
     if host.strip():
         return t("egress.proxy_filtered_host", host=host.strip().lower(), settings=allowlist_settings(profile))
     return t("egress.proxy_filtered", settings=allowlist_settings(profile))

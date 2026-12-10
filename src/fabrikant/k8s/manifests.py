@@ -148,12 +148,31 @@ def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
     return env
 
 
+# ConfigMap names are DNS-1123 subdomains (lowercase alphanumerics, '-', '.'), but an installation is a label
+# value and may carry '_' and uppercase (K8sSettings._LABEL_VALUE_RE, the server chart's schema) — so the raw
+# installation is not a valid ConfigMap name. The chart helper `steps.allowlistConfigMap` applies the SAME
+# normalization (lowercase, every run outside [a-z0-9] → '-'), so chart and server compute one name.
+_CONFIGMAP_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _configmap_slug(installation: str) -> str:
+    """installation → the DNS-1123-safe component of the allowlist ConfigMap name: lowercase, every run of
+    characters outside ``[a-z0-9]`` becomes a single ``-``. An installation is validated to start and end with
+    an alphanumeric (:data:`settings._LABEL_VALUE_RE`), so the result never starts or ends with a dash and is
+    never empty. Mirrored by the chart's ``steps.allowlistConfigMap``.
+
+    The normalization is case- and punctuation-insensitive: two installations differing only in case or in
+    ``_``/``.`` resolve to the same ConfigMap (and thus share their allowlist value)."""
+    return _CONFIGMAP_SLUG_RE.sub("-", installation.lower())
+
+
 def allowlist_configmap(settings: K8sSettings) -> str:
     """Name of the ConfigMap that holds the installation's single egress allowlist value
     (``deploy/helm/fabrikant-steps``, ``steps.allowlistConfigMap``): the chart renders
     ``egressProxy.allowlist`` into it once, and the proxy's init container and the execution pods read it
-    from there — the worker's check and the proxy filter cannot disagree about the value."""
-    return f"{settings.installation.lower()}-egress-allowlist"
+    from there — the worker's check and the proxy filter cannot disagree about the value. The installation is
+    normalized to a valid DNS-1123 name (:func:`_configmap_slug`); see there for the collision caveat."""
+    return f"{_configmap_slug(settings.installation)}-egress-allowlist"
 
 
 def allowlist_env(settings: K8sSettings, profile: str = "") -> dict[str, Any] | None:

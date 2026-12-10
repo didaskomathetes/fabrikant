@@ -57,6 +57,8 @@ from .backends.copilot import COPILOT_NO_TOOLS, CopilotBackend
 from .backends.opencode_cli import (
     CONFIG_CONTENT_VAR,
     ISOLATION_ENV,
+    OPENCODE_BUILTIN_HOST,
+    OPENCODE_BUILTIN_PROVIDER_IDS,
     OpenCodeCliBackend,
     opencode_model_ref,
 )
@@ -239,6 +241,13 @@ class _OpenCodeChat(OpenCodeCliBackend):
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         # No connection lookup (the agent backend's `<connection>/<model>`): the provider is already resolved.
         return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+    def _egress_host(self) -> str:
+        # The refused connection's host, for the egress refusal hint: the chat model's provider — the built-in
+        # provider routes via opencode.ai; any other provider (an opencode login's) has no host we know, so the
+        # hint then names only the setting.
+        provider = self.model.partition("/")[0]
+        return OPENCODE_BUILTIN_HOST if provider in OPENCODE_BUILTIN_PROVIDER_IDS else ""
 
     def _env(self) -> dict:
         env = {CONFIG_CONTENT_VAR: opencode_chat_config(self.model, self.system_ref), **ISOLATION_ENV}

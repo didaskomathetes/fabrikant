@@ -55,6 +55,10 @@ WILDCARD, DENY = "*", "deny"
 
 # opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
 OPENCODE_BUILTIN_PROVIDER = "opencode"
+#: The built-in provider's API host (free models route through opencode.ai). Named in the egress refusal hint
+#: (``403 Filtered``, ADR 0081): the built-in provider has no endpoint of its own, so this is the host it
+#: connects to — the hint then names the host, not only the setting.
+OPENCODE_BUILTIN_HOST = "opencode.ai"
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -306,9 +310,13 @@ class OpenCodeCliBackend(OneShotCliBackend):
         return None  # local models are slow; the limit is the step timeout
 
     def _egress_host(self) -> str:
-        # The refused connection's host, for the egress refusal hint: the config's endpoint (the builtin
-        # provider has none — its hint names only the setting).
-        return endpoint_host(self._config.base_url) if self._config else ""
+        # The refused connection's host, for the egress refusal hint: the http connection's endpoint host, or
+        # opencode.ai for the built-in provider (which has no endpoint of its own).
+        if self._config is None:
+            return ""
+        if self._config.builtin:
+            return OPENCODE_BUILTIN_HOST
+        return endpoint_host(self._config.base_url)
 
     def _env(self) -> dict:
         if self._config is None:

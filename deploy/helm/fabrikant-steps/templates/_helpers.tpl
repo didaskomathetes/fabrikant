@@ -59,9 +59,13 @@ capabilities:
    and nowhere else as a list. The proxy's init container and the execution pods (the server's pod manifest,
    fabrikant.k8s.manifests) read it from here, so worker check and proxy filter cannot disagree. The name is
    derived from `installation` (the server's FABRIKANT_K8S_INSTALLATION) because the server must compute it
-   without knowing this release's name; lowercase: ConfigMap names are DNS-1123. */}}
+   without knowing this release's name. ConfigMap names are DNS-1123 (lowercase alphanumerics and '-'), but
+   `installation` is a label value that may carry '_' and uppercase — so it is normalized exactly like
+   fabrikant.k8s.manifests._configmap_slug (lowercase, every run outside [a-z0-9] → '-'), and chart and server
+   compute one valid name. */}}
 {{- define "steps.allowlistConfigMap" -}}
-{{- printf "%s-egress-allowlist" (.Values.installation | toString | lower) }}
+{{- $inst := .Values.installation | toString | lower -}}
+{{- printf "%s-egress-allowlist" (regexReplaceAll "[^a-z0-9]+" $inst "-") -}}
 {{- end }}
 
 {{/* Chat pods (fabrikant.k8s.manifests.CHAT_COMPONENT) and their check pod: only the chat proxy. */}}

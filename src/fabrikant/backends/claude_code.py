@@ -43,6 +43,11 @@ def _opt_csv(value: object) -> str | None:
     return None if value is None else csv_arg(value)
 
 
+#: The Claude Code CLI's API host — where a session's model calls go. Named in the egress refusal hint
+#: (``403 Filtered``, ADR 0081) so the error says which host the proxy refused, not only the setting.
+CLAUDE_API_HOST = "api.anthropic.com"
+
+
 # Restricted steps (`tools`/`allowed_tools`) often run on repo content someone else wrote (a PR head).
 # Headless `claude -p` ignores project `permissions.allow` rules, but still applies the project's hooks,
 # `env` block and `.mcp.json` servers — a PR adding `.claude/settings.json` could run commands despite
@@ -150,6 +155,9 @@ class ClaudeCodeBackend(OneShotCliBackend):
 
     def _stale_after(self) -> int | None:
         return None  # no staleness check — the step timeout is the backstop
+
+    def _egress_host(self) -> str:
+        return CLAUDE_API_HOST  # the CLI's API host, for the egress refusal hint (ADR 0081)
 
     def _restricted(self) -> bool:
         return self.tools is not None or self.allowed_tools is not None

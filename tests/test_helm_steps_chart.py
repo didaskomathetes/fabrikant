@@ -134,6 +134,18 @@ def test_the_allowlist_configmap_is_empty_by_default(needs_helm):
     assert cm["data"] == {"FABRIKANT_EGRESS_ALLOWLIST": ""}  # the built-in allowlist only
 
 
+def test_the_configmap_name_is_dns1123_for_an_underscored_installation(needs_helm):
+    """Issue: `installation` is a label value and may carry '_' and uppercase — the raw value is not a
+    valid ConfigMap name (DNS-1123). The chart normalizes it exactly like the server
+    (fabrikant.k8s.manifests._configmap_slug): lowercase, every run outside [a-z0-9] → '-' — so chart
+    and server compute one valid name."""
+    [cm] = _by_name(_render("--set", "installation=my_inst"), "ConfigMap").values()
+    assert cm["metadata"]["name"] == "my-inst-egress-allowlist"
+    assert cm["metadata"]["name"] == manifests.allowlist_configmap(
+        K8sSettings(namespace="steps", installation="my_inst")
+    )
+
+
 # ── the chat profile (ADR 0078 "Chat copilot") ──
 CHAT = ["--set", "chat.enabled=true", "--set", "chat.mcpUrl=http://fab-chat-mcp.srv.svc:8766"]
 
