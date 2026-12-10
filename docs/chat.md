@@ -42,7 +42,8 @@ plus LLM connections from Settings, not agent connections (the chat cannot call 
 to Settings. The built-in `opencode` connection is listed but never active by fallback: while no provider is active,
 the dropdown starts with "choose a model". A provider whose connection carries a `models` list (ADR 0052
 amendment) gets a second picker next to it: picking a provider and model sets both as the one persisted active
-choice (`POST /api/llm` with `provider` and `model`).
+choice (`POST /api/llm` with `provider` and `model`). The picked model applies to the chat only: an `llm` step
+without `provider:` follows the active provider but runs its default model (or the step's `model:`).
 
 ### Tools
 

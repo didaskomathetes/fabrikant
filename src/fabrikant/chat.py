@@ -660,7 +660,7 @@ def _llm_chat(
     from .copilot import scope as copilot_scope
     from .copilot import tools as copilot_tools
 
-    prov = llm_registry.active_provider()
+    prov = llm_registry.active_chat_provider()
     if not prov:
         return None
     sys_prompt = f"{t('chat.sys_prompt')}\n\n{t('chat.sys_summary_header')}\n{_context_summary(load_projects())}"

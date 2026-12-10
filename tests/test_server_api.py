@@ -369,7 +369,7 @@ def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp
         assert status == 200, body
         data = json.loads(body)
         assert data["active"] == "local" and data["active_model"] == "picked"
-        assert llm.active_provider()["model"] == "picked"  # the override flows into completions
+        assert llm.active_chat_provider()["model"] == "picked"  # the override flows into completions
         # A restart reads the persisted choice back (one provider, one model).
         llm.reset_cache()
         assert llm.active_name() == "local" and llm.active_model() == "picked"
@@ -379,7 +379,15 @@ def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp
         )
         assert status == 200, body
         assert json.loads(body)["active_model"] == ""
-        assert llm.active_provider()["model"] == "default-model"
+        assert llm.active_chat_provider()["model"] == "default-model"
+        # A model id with a control character is rejected (it would corrupt state/active_llm).
+        status, _, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "a\nb"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 400
     finally:
         llm.reset_cache()
 
@@ -1006,6 +1014,28 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 200
     status, _, _ = _req(f"{fabrikant_url}/api/connections/oc", "DELETE")
     assert status == 404
+
+
+def test_connection_test_endpoint(fabrikant_url, monkeypatch):
+    from fabrikant import connection_check
+
+    _put_conn(fabrikant_url, "oc", CONN_BODY)
+    seen = []
+    monkeypatch.setattr(
+        connection_check,
+        "create_backend",
+        lambda *a: seen.append(a) or type("B", (), {"health": lambda self: True, "diagnose": lambda self: None})(),
+    )
+    status, body, _ = _req(f"{fabrikant_url}/api/connections/oc/test", "POST")
+    data = json.loads(body)
+    assert status == 200 and data["ok"] is True and isinstance(data["elapsed_ms"], int)
+    assert "pw-secret-123" not in body and seen  # the stored secret reaches the backend, never the answer
+    status, _, _ = _req(f"{fabrikant_url}/api/connections/nope/test", "POST")
+    assert status == 404
+    # ``kind`` picks between connections of the same name: `oc` is an agent connection only.
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=agent", "POST")[0] == 200
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=llm", "POST")[0] == 404
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=bogus", "POST")[0] == 404
 
 
 def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):

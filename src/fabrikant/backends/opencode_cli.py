@@ -12,14 +12,15 @@ as `baseURL`, `apiKey` only if the connection has a secret) plus the step's perm
 It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without a value in argv.
 The endpoint host must be on the egress allowlist.
 
-Cost and billing (ADR 0002): fabrikant never injects prices — the backend reports
-raw data and an external exporter prices it. A `cost` is taken over only when the CLI reports
-one itself (a provider it supports); a custom-configured model has no catalog entry, so
-opencode reports `cost: 0` and `cost_usd` stays unpriced by design. Token counts (input,
-output, cache read/write) are always recorded — the efficiency metric of every run.
-The billing kind (:func:`connection_billing`) follows the connection: opencode Go endpoint
-(`/inference/go`) → `subscription`, a secret → `api`; a built-in `opencode` connection whose
-env declares the opencode account subscription → `subscription`, else `unknown`.
+Usage, cost and billing: token counts (input, output, cache read/write) are recorded for every
+run, whatever the billing. A `cost` is taken over only as far as the CLI reports one: opencode
+prefers the cost the endpoint reports and otherwise prices from its model catalog; for a model it
+has no price for (every custom-configured model) or a request the endpoint charged nothing for (Go
+within the plan limits) it reports `cost: 0`, which the agent step records as unknown (`cost_usd`
+NULL), never as a fake `0`. fabrikant injects no prices into the config. The billing kind
+(:func:`connection_billing`) follows the connection: opencode Go endpoint (`/inference/go`) →
+`subscription`, a secret → `api`; a built-in `opencode` connection whose env declares the opencode
+account subscription → `subscription`, else `unknown`.
 
 Isolation on top of the sandbox: no project config from the (untrusted) repo, no
 Claude Code import, no model-catalog download, no auto-update, no sharing.
@@ -176,6 +177,28 @@ def connection_billing(conn: connections.Connection) -> Billing:
 
 
 @dataclass(frozen=True)
+class ModelTarget:
+    """A step's `<connection>/<model>` reference, resolved once (ADR 0052).
+
+    ``model`` may be empty (the connection's model applies); ``connection`` is None when no LLM
+    connection of that name is visible. Shared by the config (:meth:`OpenCodeConfig.for_target`)
+    and the billing kind (:meth:`billing`), so both read the same connection."""
+
+    name: str
+    model: str
+    connection: connections.Connection | None
+
+    @classmethod
+    def resolve(cls, model_ref: str) -> ModelTarget:
+        name, _, model = model_ref.strip().partition("/")
+        return cls(name, model, connections.resolve_connection(name, connections.ConnectionKind.LLM))
+
+    def billing(self) -> Billing:
+        """Billing kind of the connection (:func:`connection_billing`); unknown connection → ``unknown``."""
+        return connection_billing(self.connection) if self.connection is not None else Billing.UNKNOWN
+
+
+@dataclass(frozen=True)
 class OpenCodeConfig:
     """Minimal opencode config for a run: one provider from an LLM connection + permissions."""
 
@@ -188,10 +211,14 @@ class OpenCodeConfig:
 
     @classmethod
     def from_connection(cls, model_ref: str, permissions: list | None = None) -> OpenCodeConfig:
-        """`<connection>/<model>` → config. If the model is missing, the connection's model applies.
+        """`<connection>/<model>` → config (:meth:`for_target`)."""
+        return cls.for_target(ModelTarget.resolve(model_ref), permissions)
+
+    @classmethod
+    def for_target(cls, target: ModelTarget, permissions: list | None = None) -> OpenCodeConfig:
+        """Resolved `<connection>/<model>` → config. If the model is missing, the connection's model applies.
         Raises :class:`connections.InvalidConnection` for an unknown/unsuitable connection."""
-        name, _, model = model_ref.strip().partition("/")
-        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
+        name, model, conn = target.name, target.model, target.connection
         if conn is None:
             raise connections.InvalidConnection(
                 f"opencode (Sandbox): LLM connection '{name}' unknown — specify the model as <connection>/<model>. "
@@ -243,20 +270,20 @@ class OpenCodeConfig:
         if self.builtin:
             # Built-in opencode provider: no custom provider block — opencode routes the
             # `opencode/<model>` reference internally (free models use `apiKey: "public"`).
-            builtin: dict = {
-                "model": self.model_ref,
-                "permission": self.permissions,
-                "autoupdate": False,
-                "share": "disabled",
-            }
-            return json.dumps(builtin)
+            return json.dumps(
+                {
+                    "model": self.model_ref,
+                    "permission": self.permissions,
+                    "autoupdate": False,
+                    "share": "disabled",
+                }
+            )
         options = {"baseURL": self.base_url} | ({"apiKey": self.api_key} if self.api_key else {})
-        model_config: dict = {"name": self.model, "tool_call": True}
         provider = {
             "npm": OPENAI_COMPATIBLE_PACKAGE,
             "name": self.provider,
             "options": options,
-            "models": {self.model: model_config},
+            "models": {self.model: {"name": self.model, "tool_call": True}},
         }
         return json.dumps(
             {
@@ -335,6 +362,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
         super().__init__(endpoint, model.strip(), stale_after)
         self.variant = (variant or "").strip()
         self._config: OpenCodeConfig | None = None
+        self._target: ModelTarget | None = None
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> OpenCodeCliBackend:
@@ -342,8 +370,15 @@ class OpenCodeCliBackend(OneShotCliBackend):
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         # Config per task: connection + the step's permission rules (fail early, before the container).
-        self._config = OpenCodeConfig.from_connection(self.model, permissions)
+        self._config = OpenCodeConfig.for_target(self._resolved_target(), permissions)
         return super().create_task(workdir, title, permissions)
+
+    def _resolved_target(self) -> ModelTarget:
+        """The step's `<connection>/<model>`, resolved once per backend (one step) — the billing kind and
+        the config read the same connection."""
+        if self._target is None:
+            self._target = ModelTarget.resolve(self.model)
+        return self._target
 
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
@@ -352,9 +387,7 @@ class OpenCodeCliBackend(OneShotCliBackend):
     def billing(self) -> Billing:
         """Billing kind from the LLM connection (:func:`connection_billing`); a step's
         ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
-        name = self.model.strip().partition("/")[0]
-        conn = connections.resolve_connection(name, connections.ConnectionKind.LLM)
-        return connection_billing(conn) if conn is not None else Billing.UNKNOWN
+        return self._resolved_target().billing()
 
     def _stale_after(self) -> int | None:
         return None  # local models are slow; the limit is the step timeout

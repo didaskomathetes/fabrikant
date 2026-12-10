@@ -9,7 +9,7 @@ import pytest
 
 from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
-from fabrikant.backends._oneshot import TOOL_ARG_MAX
+from fabrikant.backends._oneshot import TOOL_ARG_MAX, OneShotCliBackend
 from fabrikant.backends.opencode import OpenCodeBackend
 from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
 from fabrikant.backends.registry import create_backend
@@ -109,88 +109,6 @@ def test_config_carries_secret_only_in_content(conn):
     assert "sk-123" not in repr(cfg)
 
 
-def test_config_never_injects_prices(conn, monkeypatch):
-    """ADR 0002: fabrikant injects no prices — `cost` is taken over only when the CLI
-    reports one itself. The config carries no `cost` key, even if a price env is set (ignored)."""
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
-    cfg = OpenCodeConfig.from_connection("lan/qwen")
-    model = json.loads(cfg.content())["provider"]["lan"]["models"]["qwen"]
-    assert "cost" not in model
-    assert "cost" not in json.dumps(cfg.content())
-
-
-def test_config_without_cost_env_has_no_cost(conn):
-    cfg = OpenCodeConfig.from_connection("lan/qwen")
-    model = json.loads(cfg.content())["provider"]["lan"]["models"]["qwen"]
-    assert "cost" not in model
-
-
-def test_builtin_config_has_no_provider_override(conn, monkeypatch):
-    """Built-in opencode connection: no custom provider block and no price override — a bare
-    model config; a CLI-reported `cost` (if any) is taken over from the events, not injected."""
-    conn["conn"] = _conn(driver="opencode", endpoint="", model="glm-5.3-flash")
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_COST_JSON", '{"input": 0.15, "output": 0.6}')
-    cfg = OpenCodeConfig.from_connection("lan/glm-5.3-flash")
-    assert cfg.builtin
-    data = json.loads(cfg.content())
-    assert "provider" not in data
-    assert "cost" not in json.dumps(data)
-
-
-@pytest.mark.parametrize(
-    ("conn_value", "expected"),
-    [
-        (_conn(), Billing.UNKNOWN),  # local/unknown endpoint, no key
-        (_conn(secret="sk-1"), Billing.API),  # pay-as-you-go key
-        (_conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions"), Billing.SUBSCRIPTION),
-        (_conn(endpoint="https://opencode.ai/inference/go"), Billing.SUBSCRIPTION),  # no trailing slash
-        # a Go key on a pay-as-you-go URL is still API billing — the endpoint decides
-        (
-            _conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions", secret="go-key"),
-            Billing.SUBSCRIPTION,
-        ),
-        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider, no account declared
-        (_conn(endpoint="https://proxy.example/inference/other"), Billing.UNKNOWN),
-        # path-segment match: a query or a look-alike path is not the Go provider
-        (_conn(endpoint="https://proxy.example/redirect?next=/inference/go/"), Billing.UNKNOWN),
-        (_conn(endpoint="https://proxy.example/inference/goals"), Billing.UNKNOWN),
-    ],
-)
-def test_connection_billing(conn_value, expected):
-    assert opencode_cli.connection_billing(conn_value) == expected
-
-
-def test_connection_billing_builtin_subscription_when_declared(monkeypatch):
-    """Built-in opencode connection: the sandbox has no opencode login of its own — the operator
-    declares the account subscription in the env (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`)."""
-    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.UNKNOWN
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
-    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.SUBSCRIPTION
-
-
-def test_backend_billing_derives_from_the_connection(conn):
-    """`billing()` runs before `create_task`: it resolves the connection itself."""
-    be = OpenCodeCliBackend(endpoint="", model="lan/qwen")
-    assert be.billing() == Billing.UNKNOWN
-    conn["conn"] = _conn(secret="sk-1")
-    assert be.billing() == Billing.API
-    conn["conn"] = _conn(endpoint="https://opencode.ai/inference/go/v1")
-    assert be.billing() == Billing.SUBSCRIPTION
-
-
-def test_backend_billing_builtin_subscription_when_declared(conn, monkeypatch):
-    conn["conn"] = _conn(driver="opencode", endpoint="")
-    be = OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash")
-    assert be.billing() == Billing.UNKNOWN
-    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
-    assert be.billing() == Billing.SUBSCRIPTION
-
-
-def test_backend_billing_unknown_connection(conn, monkeypatch):
-    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
-    assert OpenCodeCliBackend(endpoint="", model="nope/qwen").billing() == Billing.UNKNOWN
-
-
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -231,6 +149,83 @@ def test_builtin_driver_connection_keeps_the_builtin_provider(conn, monkeypatch)
     cfg = OpenCodeConfig.from_connection("opencode")
     assert cfg.builtin and cfg.provider == "opencode"
     assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
+
+
+def test_config_injects_no_prices(conn):
+    """fabrikant injects no prices: the generated model config has no `cost` key — a cost is taken
+    over only as far as the CLI reports one."""
+    model = json.loads(OpenCodeConfig.from_connection("lan/qwen").content())["provider"]["lan"]["models"]["qwen"]
+    assert "cost" not in model
+
+
+@pytest.mark.parametrize(
+    ("conn_value", "expected"),
+    [
+        (_conn(), Billing.UNKNOWN),  # local/unknown endpoint, no key
+        (_conn(secret="sk-1"), Billing.API),  # pay-as-you-go key
+        (_conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions"), Billing.SUBSCRIPTION),
+        (_conn(endpoint="https://opencode.ai/inference/go"), Billing.SUBSCRIPTION),  # no trailing slash
+        # the endpoint decides: a key on the Go endpoint is still the Go plan
+        (
+            _conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions", secret="go-key"),
+            Billing.SUBSCRIPTION,
+        ),
+        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider, no account declared
+        (_conn(endpoint="https://proxy.example/inference/other"), Billing.UNKNOWN),
+        # path-segment match: a query or a look-alike path is not the Go provider
+        (_conn(endpoint="https://proxy.example/redirect?next=/inference/go/"), Billing.UNKNOWN),
+        (_conn(endpoint="https://proxy.example/inference/goals"), Billing.UNKNOWN),
+    ],
+)
+def test_connection_billing(conn_value, expected):
+    assert opencode_cli.connection_billing(conn_value) == expected
+
+
+def test_connection_billing_builtin_subscription_when_declared(monkeypatch):
+    """Built-in opencode connection: the sandbox has no opencode login of its own — the operator
+    declares the account subscription in the env (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`)."""
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.SUBSCRIPTION
+
+
+@pytest.mark.parametrize(
+    ("conn_value", "expected"),
+    [
+        (_conn(), Billing.UNKNOWN),
+        (_conn(secret="sk-1"), Billing.API),
+        (_conn(endpoint="https://opencode.ai/inference/go/v1"), Billing.SUBSCRIPTION),
+    ],
+)
+def test_backend_billing_derives_from_the_connection(conn, conn_value, expected):
+    """`billing()` runs before `create_task`: it resolves the connection itself."""
+    conn["conn"] = conn_value
+    assert OpenCodeCliBackend(endpoint="", model="lan/qwen").billing() == expected
+
+
+def test_backend_resolves_the_connection_once(conn, monkeypatch):
+    """`billing()` and `create_task` read the same connection — one lookup per backend (step)."""
+    calls: list[str] = []
+    real = connections.resolve_connection
+    monkeypatch.setattr(connections, "resolve_connection", lambda name, kind: calls.append(name) or real(name, kind))
+    monkeypatch.setattr(OneShotCliBackend, "create_task", lambda self, *a, **k: "sid")
+    conn["conn"] = _conn(secret="sk-1")
+    be = OpenCodeCliBackend(endpoint="", model="lan/qwen")
+    assert be.billing() == Billing.API
+    be.create_task("/w", "t")
+    assert calls == ["lan"]
+
+
+def test_backend_billing_builtin_subscription_when_declared(conn, monkeypatch):
+    conn["conn"] = _conn(driver="opencode", endpoint="")
+    assert OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash").billing() == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
+    assert OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash").billing() == Billing.SUBSCRIPTION
+
+
+def test_backend_billing_unknown_connection(conn, monkeypatch):
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
+    assert OpenCodeCliBackend(endpoint="", model="nope/qwen").billing() == Billing.UNKNOWN
 
 
 def test_config_from_builtin_opencode_connection(conn):

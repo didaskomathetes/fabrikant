@@ -90,6 +90,12 @@ def open_page(fabrikant_url):
     return _open
 
 
+def _is_llm_post(response) -> bool:
+    """The answer to the dropdowns' ``POST /api/llm``. Wait on it instead of polling ``fetch`` inside
+    ``page.wait_for_function``: that predicate does not await a returned Promise (truthy at once)."""
+    return response.request.method == "POST" and response.url.endswith("/api/llm")
+
+
 def _wait_options(pg, values):
     pg.wait_for_function(
         "want => JSON.stringify([...document.querySelectorAll('#llmselect option')].map(o => o.value)) === want",
@@ -221,13 +227,11 @@ def test_model_picker_sets_the_persisted_provider_and_model(open_page, monkeypat
         pg.wait_for_selector("#llmmodelselect:not(.hidden)")
         assert pg.eval_on_selector_all("#llmmodelselect option", "os => os.map(o => o.value)") == ["small", "big"]
         assert pg.eval_on_selector("#llmmodelselect", "s => s.value") == "small"  # the provider default model
-        pg.select_option("#llmmodelselect", "big")
+        with pg.expect_response(_is_llm_post):
+            pg.select_option("#llmmodelselect", "big")
         # One persisted active choice: provider AND model (same process, so the module state shows it).
-        pg.wait_for_function(
-            "fetch('/api/llm').then((r) => r.json()).then((d) => d.active === 'multi' && d.active_model === 'big')"
-        )
         assert llm.active_name() == "multi" and llm.active_model() == "big"
-        assert llm.active_provider()["model"] == "big"  # the chat/completions use the picked model
+        assert llm.active_chat_provider()["model"] == "big"  # the chat/completions use the picked model
         pg.reload()
         pg.wait_for_selector("#projects .project")
         pg.click("#chattoggle")
@@ -238,11 +242,11 @@ def test_model_picker_sets_the_persisted_provider_and_model(open_page, monkeypat
     _env_provider(monkeypatch, name="solo")
     with open_page() as pg:
         _wait_options(pg, ["solo", "multi"])
-        pg.select_option("#llmselect", "solo")
-        pg.wait_for_function(
-            "fetch('/api/llm').then((r) => r.json()).then((d) => d.active === 'solo')"
-            " && document.querySelector('#llmmodelselect').classList.contains('hidden')"
-        )
+        pg.wait_for_selector("#llmmodelselect:not(.hidden)")  # `multi` (with a list) is still active
+        with pg.expect_response(_is_llm_post):
+            pg.select_option("#llmselect", "solo")
+        assert llm.active_name() == "solo"
+        pg.wait_for_selector("#llmmodelselect.hidden", state="attached")  # the refresh after the switch hides it
         assert pg.is_hidden("#llmmodelselect")
 
 
@@ -286,7 +290,8 @@ def test_follows_connection_changes(open_page, monkeypatch):
         pg.select_option("#cf-kind", "llm")
         pg.select_option("#cf-driver", "http")
         pg.fill("#cf-endpoint", "http://127.0.0.1:9/v1/chat/completions")
-        pg.fill("#cf-model", "qwen")
+        pg.click("#cf-modeladd")  # LLM connections set the model via the list editor
+        pg.fill("#cf-modelslist .connmodelrow:nth-child(1) .cm-id", "qwen")
         pg.click("#connform button[type=submit]")
         _wait_options(pg, ["local-llm"])
         assert pg.is_enabled("#llmselect") and pg.is_hidden("#llmhint")

@@ -231,12 +231,25 @@ def test_from_payload_parses_models_and_rejects_bad_ones():
         Connection.from_payload("c", "llm", {"models": ["not-an-object"]})
 
 
+def test_from_payload_rejects_model_ids_with_control_characters():
+    """A model id is sent to the provider and persisted line-based: no newline/control characters."""
+    with pytest.raises(InvalidConnection, match=r"a\\nb"):
+        Connection.from_payload("c", "llm", {"models": [{"id": "a\nb"}]})
+
+
+def test_model_spec_is_hashable_despite_its_pricing_dict():
+    spec = ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})
+    assert hash(spec) == hash(ModelSpec(id="a", pricing={"input_usd_per_mtok": 1}))
+    assert len({spec, ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})}) == 1
+
+
 def test_load_models_is_lenient_on_broken_rows():
     """A stored ``models`` value that cannot be read must not break the listing (empty result)."""
     assert connections._load_models("") == ()
     assert connections._load_models("not json") == ()
     assert connections._load_models('{"id": "a"}') == ()  # a JSON object, not a list
     assert connections._load_models('[{"id": "a"}, {"no_id": 1}, "junk"]') == (ModelSpec(id="a"),)  # skips bad entries
+    assert connections._load_models('[{"id": "a\\nb"}, {"id": "ok"}]') == (ModelSpec(id="ok"),)  # control chars
 
 
 def test_save_without_models_keeps_the_stored_list():

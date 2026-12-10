@@ -1,0 +1,111 @@
+#!/bin/sh
+# godot-mcp-stack — start the in-sandbox Godot+MCP stack for the agent.
+#
+# Starts, in the background: Xvfb (virtual display) + the godot-ai HTTP MCP server + the
+# Godot editor (with the godot_ai addon) for the project. Generates fresh per-run
+# capability tokens, waits until the MCP endpoint is up, and writes the HTTP token for the
+# agent to read. The agent then drives the editor over HTTP (loopback only) and renders
+# with software Vulkan (lavapipe) — no GPU needed.
+#
+#   godot-mcp-stack [PROJECT_DIR]        # default: /work (the worktree root)
+#
+# Endpoint : http://127.0.0.1:8000/mcp   (streamable HTTP; Bearer = the token file)
+# Token    : /tmp/godot-mcp/token        (mode 600; value = GODOT_AI_HTTP_CAPABILITY)
+# Logs     : /tmp/godot-mcp/{server,editor,xvfb}.log
+# Tunables : GODOT_MCP_PORT (8000), GODOT_MCP_WS_PORT (9500), GODOT_DISPLAY_NUM (99),
+#            GODOT_MCP_SERVER_WAIT (30s), GODOT_MCP_EDITOR_LIVENESS (10s)
+#
+# fabrikant's sandbox entrypoint is fixed, so nothing here runs automatically: the agent
+# calls this once before the first playtest. Every sandbox run is fresh, so the tokens are
+# generated per run (no rotation or token-sync problems). The script returns as soon as the
+# stack is up; the FIRST editor launch imports the project (cold, can take minutes) — the
+# agent should verify readiness with a real tool call and retry while the editor imports.
+set -eu
+
+PROJECT="${1:-/work}"
+RUN_DIR=/tmp/godot-mcp
+HTTP_PORT="${GODOT_MCP_PORT:-8000}"
+WS_PORT="${GODOT_MCP_WS_PORT:-9500}"
+DISPLAY_NUM="${GODOT_DISPLAY_NUM:-99}"
+SERVER_WAIT="${GODOT_MCP_SERVER_WAIT:-30}"
+EDITOR_LIVENESS="${GODOT_MCP_EDITOR_LIVENESS:-10}"
+GODOT_PY=/opt/godot-ai/bin/python
+
+log() { printf 'godot-mcp-stack: %s\n' "$*"; }
+fail() { printf 'godot-mcp-stack: ERROR: %s\n' "$*" >&2; exit 1; }
+
+port_open() { "$GODOT_PY" -c "import socket,sys; socket.create_connection(('127.0.0.1',$1),1)" >/dev/null 2>&1; }
+
+[ -d "$PROJECT" ] || fail "project directory not found: $PROJECT"
+[ -f "$PROJECT/project.godot" ] || fail "no project.godot in $PROJECT (not a Godot project)"
+
+mkdir -p "$RUN_DIR/cap"
+chmod 700 "$RUN_DIR" "$RUN_DIR/cap"
+
+# Reuse a healthy stack if one is already up (idempotent re-runs).
+if [ -f "$RUN_DIR/token" ] && port_open "$HTTP_PORT"; then
+    log "already running: http://127.0.0.1:$HTTP_PORT/mcp (token: $RUN_DIR/token)"
+    exit 0
+fi
+
+# Fresh per-run capability tokens (formats per godot_ai.transport.capability):
+# HTTP = token_urlsafe(32) -> 43 chars; WS = token_hex(32) -> 64 lowercase hex.
+HTTP_CAP="$(head -c 32 /dev/urandom | base64 | tr -d '=' | tr '+/' '-_')"
+WS_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[ "${#HTTP_CAP}" -ge 32 ] && [ "${#HTTP_CAP}" -le 128 ] || fail "generated HTTP capability has a bad length"
+[ "${#WS_TOKEN}" -eq 64 ] || fail "generated WS token is not 64 hex chars"
+
+export GODOT_AI_HTTP_CAPABILITY="$HTTP_CAP"
+export GODOT_AI_WS_TOKEN="$WS_TOKEN"
+export GODOT_AI_CAPABILITY_DIR="$RUN_DIR/cap"
+# Telemetry off via env (the `--disable-telemetry` flag exists only on the attach CLI).
+export GODOT_AI_DISABLE_TELEMETRY=1
+
+# 1) Xvfb — the editor and the game render into this virtual display.
+Xvfb ":$DISPLAY_NUM" -screen 0 1280x720x24 -nolisten tcp >"$RUN_DIR/xvfb.log" 2>&1 &
+export DISPLAY=":$DISPLAY_NUM"
+i=0
+while [ ! -e "/tmp/.X11-unix/X$DISPLAY_NUM" ] && [ "$i" -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+[ -e "/tmp/.X11-unix/X$DISPLAY_NUM" ] || fail "Xvfb did not create its display socket (see $RUN_DIR/xvfb.log)"
+
+# 2) godot-ai HTTP MCP server — binds :HTTP_PORT (streamable HTTP) + :WS_PORT (editor WS).
+"$GODOT_PY" -m godot_ai --transport streamable-http --port "$HTTP_PORT" --ws-port "$WS_PORT" \
+    >"$RUN_DIR/server.log" 2>&1 &
+SERVER_PID=$!
+i=0
+while ! port_open "$HTTP_PORT"; do
+    i=$((i + 1))
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        tail -20 "$RUN_DIR/server.log" >&2 || true
+        fail "godot-ai server exited early (see $RUN_DIR/server.log)"
+    fi
+    [ "$i" -lt $((SERVER_WAIT * 5)) ] || { tail -20 "$RUN_DIR/server.log" >&2 || true; fail "godot-ai server did not bind :$HTTP_PORT in ${SERVER_WAIT}s (see $RUN_DIR/server.log)"; }
+    sleep 0.2
+done
+log "MCP server up: http://127.0.0.1:$HTTP_PORT/mcp (editor WS :$WS_PORT)"
+
+# Publish the token as soon as the server is up (the editor may still be importing).
+umask 077
+printf '%s' "$HTTP_CAP" >"$RUN_DIR/token"
+chmod 600 "$RUN_DIR/token"
+
+# 3) Godot editor with the godot_ai addon — dials the server's WS port and proves the token.
+#    Software rendering (no GPU in the sandbox). The first launch imports the project
+#    (cold); we only check the editor did not die immediately, the agent verifies readiness.
+LIBGL_ALWAYS_SOFTWARE=1 godot --editor --path "$PROJECT" >"$RUN_DIR/editor.log" 2>&1 &
+EDITOR_PID=$!
+i=0
+while [ "$i" -lt $((EDITOR_LIVENESS * 2)) ]; do
+    if ! kill -0 "$EDITOR_PID" 2>/dev/null; then
+        tail -20 "$RUN_DIR/editor.log" >&2 || true
+        fail "Godot editor exited early (see $RUN_DIR/editor.log)"
+    fi
+    grep -q "MCP" "$RUN_DIR/editor.log" 2>/dev/null && break
+    i=$((i + 1))
+    sleep 0.5
+done
+
+log "editor starting (pid $EDITOR_PID); the first run imports the project and can take minutes"
+log "endpoint: http://127.0.0.1:$HTTP_PORT/mcp   token file: $RUN_DIR/token (mode 600)"
+log "logs: $RUN_DIR/{server,editor,xvfb}.log"
+exit 0

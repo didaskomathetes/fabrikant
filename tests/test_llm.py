@@ -128,18 +128,32 @@ def test_set_active_persists(clean_llm_env, monkeypatch):
 
 def test_set_active_persists_provider_and_model(clean_llm_env, monkeypatch):
     """ADR 0052 amendment: one persisted active choice carries provider AND model; the model
-    overrides the provider default in active_provider()."""
+    overrides the provider default for the chat only (active_chat_provider); llm steps keep the default."""
     monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
     monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
     monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
     llm.set_active("a", "big")
     assert llm.active_model() == "big"
-    assert llm.active_provider()["model"] == "big"  # the override flows into completions
+    assert llm.active_chat_provider()["model"] == "big"  # the chat uses the picked model
+    assert llm.active_provider()["model"] == "m"  # llm steps keep the provider default
     llm.reset_cache()  # simulated restart
     assert llm.active_name() == "a" and llm.active_model() == "big"
     # Without a model the provider default applies again.
     llm.set_active("a")
-    assert llm.active_model() == "" and llm.active_provider()["model"] == "m"
+    assert llm.active_model() == "" and llm.active_chat_provider()["model"] == "m"
+
+
+def test_set_active_normalises_and_rejects_bad_models(clean_llm_env, monkeypatch):
+    """The model is stripped once (file and cache agree); a newline would corrupt the two-line file."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_URL", "http://a")
+    monkeypatch.setenv("FABRIKANT_LLM_A_MODEL", "m")
+    llm.set_active("a", "  big  ")
+    assert llm._ACTIVE_FILE.read_text() == "a\nbig\n"
+    assert llm.active_model() == "big"
+    with pytest.raises(ValueError, match=r"x\\ny"):
+        llm.set_active("a", "x\ny")
+    assert llm.active_model() == "big"  # unchanged after the rejected call
 
 
 def test_legacy_active_file_without_model_falls_back_to_provider_default(clean_llm_env, monkeypatch):
@@ -436,6 +450,14 @@ def test_usage_reports_cached_prompt_tokens():
     }
     assert llm._usage(raw)["cache_read_tokens"] == 100
     assert llm._usage({**raw, "prompt_tokens_details": "kaputt"})["cache_read_tokens"] == 0
+
+
+def test_usage_reports_cache_writes_where_the_provider_does():
+    """OpenRouter-style `cache_write_tokens` in prompt_tokens_details is kept; absent or malformed → 0."""
+    raw = {"prompt_tokens": 194, "completion_tokens": 2, "prompt_tokens_details": {"cache_write_tokens": 100}}
+    assert llm._usage(raw)["cache_write_tokens"] == 100
+    assert llm._usage({**raw, "prompt_tokens_details": {"cache_write_tokens": "n/a"}})["cache_write_tokens"] == 0
+    assert llm._usage({"prompt_tokens": 5})["cache_write_tokens"] == 0
 
 
 @pytest.mark.parametrize(
