@@ -10,7 +10,8 @@ It installs:
   `fabrikant.egress`, as for the Docker sandbox),
 - **NetworkPolicies**: default deny for every pod of the namespace; execution pods may only reach the proxy (no
   DNS, no Kubernetes API, no cloud metadata, no LAN); the proxy reaches DNS and the internet on 80/443 except
-  private and link-local ranges,
+  private and link-local ranges (`egressProxy.privateHosts` is the one opt-in: listed private CIDRs — RFC1918
+  ranges only — on listed ports, for the proxy pods only; see [security](../../../docs/security.md)),
 - a **Role** for the accounts that create execution pods (`executor.serviceAccounts`): pods and `pods/exec` in
   this namespace, and `get` on the egress allowlist ConfigMap (the server's endpoint-host check reads it), nothing
   else,
