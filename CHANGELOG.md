@@ -8,6 +8,60 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
+  execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
+  payload, the container-side clone, (with `--docker IMAGE`) the whole `docker run`, and (with `--k8s` and a
+  reachable cluster) the Kubernetes pod phases — pod create, pod start and the transfer upload — on a built or an
+  existing repository, so the cost of an execution can be attributed (bundle, transfer, pod start, clone) instead
+  of guessed.
+
+- `pr_merge` supports GitHub merge queues (#399; ADR 0010 amended). When the base branch requires a merge queue,
+  the step adds the PR to the queue (GraphQL `enqueuePullRequest`, bound to the head it read, which must be the
+  trigger's `pr_head_sha` when the step merges the trigger's PR, or a head the run pushed and checked itself: an
+  approved `pr_review` fix round, the step's own update-branch) instead of merging, and
+  passes with the verdict `queued`; GitHub creates the signed merge after the queue's checks. A later run on the PR
+  reports `merged`, leaves a queued PR alone, or fails (`outcome`, verdict `removed`) with GitHub's reason when the
+  queue removed the PR; the same head is not queued again. Nothing reports a removal without such a run yet (the
+  issue-triggered templates never run again on their PR); a `dequeued` watcher is planned (#417). The queue is
+  detected with GraphQL `Repository.mergeQueue`, so a queue required by classic branch protection counts too. New step option `queue: auto | always | never` (default
+  `auto`: read the PR once — an already merged PR is confirmed as `merged` — then merge directly as before, enqueue
+  after GitHub's merge-queue refusal and remember the queue per repo and
+  branch for 10 minutes; `always`: detect first, fail without a queue; `never`: a clear error instead of HTTP 405).
+  With a queue a different `method` is a warning and `update_branch` is skipped. The hosting port gains
+  `merge_queue`, `merge_queue_status` and `enqueue_pr` (GitLab: not supported, merge trains are a documented gap).
+  `pr-status.py sync-base --merge-queue keep|skip` stops update-branch loops from pushing queued PRs out of the queue
+  (`keep`) or from updating behind PRs the queue tests anyway (`skip`). Without a queue nothing changes.
+
+- Per-project sandbox overrides: an optional top-level `sandbox:` block (`image`, `memory`, `cpus`) in a project spec
+  overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
+  operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
+  digest-pinned), never the other way round — a spec can come from a target repository (ADR 0047), so the image choice
+  stays with the operator. E.g. pinning a heavier Godot+MCP execution image (engine, MCP server, software rendering)
+  for a game project while every other project stays on the lightweight sandbox image, with the extra cores and memory
+  software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
+
+- Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
+  decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL; the JSON store answers
+  "unsupported"). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
+  `content_hash`, status `active | superseded | expired`, who asked and who approved, the request, the source run);
+  scope bindings and tags are data, validated against the default scope types (a project memory without bindings is
+  bound to `{type: project}`, a global one has none); tags are stored sorted, text is NFC-normalised, and one active
+  version per memory is enforced by a partial unique index. `run_memory_refs` exists for the injection of stage 3.
+  Runs are not given memories yet.
+  - A memory is written only through a `memory_change` decision request: `create`, `update` (a new version; made on
+    the `base_version`/`base_hash` the creator read, refused when stale, `stale` when the memory moved before the
+    response) and `expire`. Validated (kind, title ≤ 200, body ≤ 4 000 characters, scopes, tags, `valid_until`; a
+    global memory cannot bind `project`), secret-shaped values and invisible or control characters (bidi overrides,
+    zero-width and tag characters, `\r`) refused; an internal effect written in the response's transaction. The
+    inbox review shows the entry, the diff against the current version and similar active memories of the project (a
+    word match; full-text ranking follows in stage 2). Only a human operator decides; a rejection needs a note.
+  - Agents propose with the MCP tool `propose_memory` and read with `list_memories`/`get_memory`; the chat copilot has
+    the same tools (`propose_memory` for a logged-in `operator` and up, as `chat:<user>`).
+  - The **Memory** view in the web UI (list by project, status and kind; a memory's page with every version), `GET
+    /api/memories[/<id>]` for every signed-in user, and `fabrikant memory list|show`.
+  - Nothing deletes a memory yet: `expire` is the only way out of use, so the history stays complete. Deletion
+    follows separately.
+
 - Loop-level `max_parallel` (issue #387, ADR 0028 amendment 2026-12-08): at most n runs of a loop at once across all
   issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide docker compose stack. The project limit still
   applies. Trigger runs over the limit are dropped and fire again on the next poll; manual, chat and API runs and
@@ -235,6 +289,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
+  full repository history. A step without a diff base gets the state as one parentless commit; a step whose
+  scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
+  rebuilt (tree, message, author kept) above one parentless boundary commit carrying the merge-base tree, so
+  `git merge-base` and three-dot diffs keep working in the container while the history below the boundary
+  stays on the host. Large repositories transfer their current state instead of their whole history (the
+  ~134 MB full-history bundle of a deep repository shrinks to the size of its state), deleted files and old
+  secrets stay on the host (ADR 0054 residual risk), and the transfer no longer blocks cancel and timeouts.
+  The exchange checks are unchanged: fsck'd fetch, descent from the base commit, path/mode rules, size caps.
 - **Breaking (hosting adapters, ADR 0063):** `Provider.commit_files` takes `start_sha` (base a new branch on that
   commit), and the port has `delete_branch`; an adapter that overrides `commit_files` must accept the new keyword.
   GitHub's `commit_files` now creates a new branch based on another one (it used to try to move a branch that did not
@@ -263,9 +326,51 @@ All notable changes to fabrikant are documented here. The format follows
   like a request's subject: notes reach the waiting run and, for a rejected run gate, the next attempt's agent.
 - Only an agent or the API token withdraws a request as its source by name; a human user whose name equals a source
   (e.g. `run:<id>`) is not that source.
+- **Breaking (0.3.0, ADR 0054 amendment, #49):** a step with `github_identity` on an agent or `sandboxed: true`
+  shell step is now a validation error unless it opts in with `allow_agent_token: true`. The old warning
+  (`specs.github_identity_token_readable`) is gone. Relay-generated agent steps carry the opt-in automatically;
+  bundled templates are unaffected (they do not use `github_identity`).
 
 ### Fixed
 
+- `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
+  common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
+  from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —
+  `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails the step.
+  The posted review, the run record and the fix prompt never carry an empty `- [severity]` line again.
+- Settings → connections no longer blows up the layout when a test result is long: the result text
+  wraps on its own line under the buttons (the action cell no longer stretches the table out of the
+  panel). The connection form also stops showing two conflicting free-text fields for LLM
+  connections: the model list is edited as rows (`+`/`−`, one id per row) and a row's radio picks
+  the default model, which is what the server stores as `model` (the wire field stays `model` — a
+  rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
+  saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+
+- Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
+  `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
+  (`runs.awaits_human`, mirrored as `awaitsHuman` in the web UI): the project card counts only runs awaiting a human
+  and shows the queued ones in their own ⏳ badge; the approvals inbox no longer lists them (the inbox item's `queued`
+  field is gone); `/api/schedule` moves them from `queue.approval` to `queue.queued_resumes` with `waits_for`,
+  `limit`, `running`, `position`, `waiting`, `approved_by` and `approved_at`; `/api/projects` has `queued_resumes`
+  and `/api/run/<id>` a `queued_resume`; the run list labels them "approved, waiting for a slot" with a new status
+  filter `approval_queued` (`needs_approval` now finds only runs awaiting a human); the run view and the modal show
+  who approved and when plus the place in line; MCP `queue_status` has `queued_resumes`; `fabrikant runs` and `runs
+  show` print `approval_queued`.
+- The approvals inbox's kind filter no longer lists "run gate" twice (#395): the legacy `run_gate` pseudo-kind (a run
+  paused before gates became decision requests) is labelled "run gate (legacy)" / "Run-Gate (alt)" with a tooltip,
+  and is offered only while such a run is in the current list or it is the selected filter. No two kind options share
+  a label; a test keeps the `inbox.kind.*` labels unique per language.
+- Text quoted or posted on a code host is inert in forms that still got through: GitHub linked URLs despite the
+  defusing, and mentioned people after a non-ASCII letter, `_` or `.` and through `&commat;`-style entities (escalation
+  notices, PR reviews, issue titles in comments); escalation notices also no longer cross-reference GitLab merge
+  requests (`!12`) or epics (`&5`).
+- A failed write to the SQL session log is no longer silent (#348): the record is kept in the local SQLite log,
+  transcript, export and usage totals include it, and the run's first failure is logged as a warning without the
+  error text (it would quote prompts and replies).
+- Web UI: Chrome's password manager now offers to save and fill the local login. The username and password inputs
+  carry `name` and `type` attributes, and the password is cleared only after the form is hidden, so a successful
+  fetch-based login looks submitted rather than abandoned. A trusted certificate is still needed: Chrome does not save
+  passwords on a page with a certificate error.
 - Cron triggers no longer miss their minute when a scheduler tick is slow (#389): a due minute a tick jumped over
   fires in the next tick, once and logged as `cron <project>/<loop> fired late by N s` (look-back bounded to twice
   the cron's shortest interval; nothing is caught up from before the server start or from a pause). Each tick

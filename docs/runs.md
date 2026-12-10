@@ -25,7 +25,7 @@ change).
 
 Every decision of the instance is listed on one page of the web UI, **Approvals** in the header (with the count of
 open items over all projects; `#/requests`, filterable by project, kind and status; each item has its own page,
-`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`, `step_run`, `spec_change`) and runs waiting at a
+`#/requests/<id>`): decision requests (ADR proposal 0078, ids `dr_…`, e.g. `git_push`, `step_run`, `spec_change`, `memory_change`) and runs waiting at a
 run gate without a request of their own (JSON run store, `run:<id>`). A run that
 waits on a decision request is listed as that request. The badges on a project row open the inbox filtered by that
 project; the run modal and the history row of a waiting run link its entry — they have no approve or reject of
@@ -45,7 +45,7 @@ and `withdrawn`; a kind may name a status for people, e.g. `human_input` shows "
 decided, when, the response and a note. Requests live in the run-store database; the JSON store does not support
 them. The kinds are `git_push` ([protected paths](steps.md#protected-paths-and-git_push-requests)), `human_input`
 ([escalations](#escalations-human_input-requests)), `step_run` ([run gates](#run-gates-step_run-requests)) and
-`spec_change` ([spec changes](#spec-changes-spec_change-requests)).
+`spec_change` ([spec changes](#spec-changes-spec_change-requests)) and `memory_change` ([project memory](memory.md)).
 
 - **Who responds:** only a human with the `operator` role — a logged-in user on the request's page (CSRF-protected)
   or the local operator with `fabrikant requests approve|reject <id> [--note …]` (the CLI calls the store directly,
@@ -348,4 +348,8 @@ data: tokens + cost from the agent, no price table). Agent steps additionally la
 seen tool — with the call's arguments (capped), result size and start time — and one `step_finish` event per
 model call with its context tokens (the summed prompt tokens double-count the cache; the step summary shows the
 number of model calls next to the tokens). Existing P0 runs are imported via `fabrikant import-runs` (idempotent, `source='import'` — native
-sessions win). Log errors never fail a run (best effort).
+sessions win). Log errors never fail a run (best effort). A record the SQL session log rejects is kept in the local
+SQLite log (`FABRIKANT_SESSIONLOG`); the first failure of a run is logged as a warning naming the error (without its
+text, which quotes event content). Transcript, session log export and the run's usage totals include those records;
+the transcript lists them after the stored ones. They exist only on the machine that wrote them and are not copied
+into the store later.

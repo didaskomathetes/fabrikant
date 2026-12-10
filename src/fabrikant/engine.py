@@ -1311,7 +1311,7 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
         "agent": _step_agent,
         "review": _step_review,
         "pr_review": _step_pr_review,
-        "pr_merge": lambda ctx, step, _emit: _step_pr_merge(ctx, step),
+        "pr_merge": _step_pr_merge,
         "issue": lambda ctx, step, _emit: _step_issue(ctx, step),
         "human_gate": _step_human_gate,
         "escalation": _step_escalation,

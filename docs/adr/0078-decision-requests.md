@@ -4,12 +4,14 @@
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
-and ends the waiting run)
+and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421;
+amendment **proposed** in ADR 0079 (2026-12-08, revised 2026-12-10, not accepted): an applied `memory_delete` may
+seal the text fields of `memory_change` requests, the one exception to the immutable subject of decision 1)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
 (project memory), ADR 0080 (typed step results)
-**Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments")
+**Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments"); under evaluation: ADR 0010's merge identity (amendment 2026-12-10)
 
 ## Context
 
@@ -69,6 +71,9 @@ flowchart LR
      `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
+     *(Exception proposed, not accepted: ADR 0079's amendment "deleting memories" lets an applied
+     `memory_delete` replace the text fields that a kind declares `sealable_fields` (only `memory_change`) with
+     sealed references; every other field and every other kind stays immutable.)*
    - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
      (SQLite locally, PostgreSQL on Kubernetes); the JSON store does not support them.
 
@@ -748,6 +753,35 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
    merged).
 8. **Not part of this stage:** the server policy of decision 7 (limits per source, `self_approval`, #343) — the
    chat's requests are bounded by its token's call budget only; specs managed in the database (decision 11).
+
+## Merging through the push identity (amendment 2026-12-10, under evaluation)
+
+**Status: under evaluation** (#421). Nothing here is implemented or binding yet; until this amendment is accepted,
+`pr_merge` merges with the builder identity (ADR 0010).
+
+**Context.** `pr_merge` merges with the builder identity. GitHub has no separate merge permission: the merge APIs
+(`PUT …/pulls/{n}/merge`, `PUT …/pulls/{n}/merge-async`) need `contents: write`, which the builder needs anyway to
+push its branches. So the builder's token can merge whatever it can push, and that token can reach agent code
+(`allow_agent_token`, ADR 0054) and push around the push policy (#338).
+
+**Proposed decision.**
+1. Merging a pull request, and adding it to a merge queue, is a **server-side effect of the push identity**
+   (decision 9): the token is minted per merge, narrowed to the repository and `contents: write` +
+   `metadata: read` (no `workflows`), and never leaves the server process.
+2. `pr_merge` **requests** the merge instead of holding a credential, on the path of the `git_push` effect; under
+   ADR 0075 stage 3 the run job asks the server for it. This is a second step towards #338.
+3. The base branch can then be locked to the push identity: a ruleset with "Restrict updates" and the push app
+   as the bypass actor. The builder can only push pull-request branches.
+4. Without a configured push identity, `pr_merge` merges as the builder identity, as today (not breaking).
+
+**To evaluate before acceptance** (on a test repository):
+- whether "Restrict updates" with a bypass actor works together with a merge queue, where GitHub performs the
+  final merge;
+- which permissions enqueueing needs: GraphQL `enqueuePullRequest` documents none; `PUT …/merge-async`
+  (`merge_action: default`: merge queue if the branch has one, direct merge otherwise) documents
+  `contents: write` and works with installation tokens;
+- whether the merge is a decision-request kind or an effect without a human decision. It follows an approved
+  review, so no new human step is intended.
 
 ## Amendments
 

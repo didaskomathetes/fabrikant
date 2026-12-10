@@ -131,6 +131,7 @@ def test_last_run_per_loop_sees_runs_beyond_recent_window(runs_dir):
         "finished": "2024-01-01T00:01:00Z",
         "id": "r-old",
         "failure_kind": "unknown",  # Altbestand ohne Feld (ADR 0035)
+        "approval_queued": "",
     }
     assert last["busy"]["id"] == "r-29"
 
@@ -353,6 +354,7 @@ def test_last_run_per_loop_skips_unloadable_and_normalizes_fields(runs_dir):
         "finished": "",
         "id": "r-ok",
         "failure_kind": "",
+        "approval_queued": "",
     }
 
 

@@ -1,9 +1,10 @@
 # ADR 0079: Project memory — approved facts and decisions that runs recall
 
-**Status:** Accepted (2026-12-06; proposed 2026-12-04); amendment proposed 2026-12-08, not accepted: deleting
-memories — seal now, erase later (see the end of "Decision")
-**Relates to:** ADR 0078 (decision requests), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
-ADR 0064 (MCP server), ADR 0028 (agent state)
+**Status:** Accepted (2026-12-06; proposed 2026-12-04; amended 2026-12-08: the identifiers of decision 1, stage 1);
+amendment proposed 2026-12-08, revised 2026-12-10, **not accepted**: deleting memories — mode 1 `seal`
+(pseudonymisation) first, mode 2 complete erasure later and opt-in (#428) (see the end of "Decision")
+**Relates to:** ADR 0078 (decision requests; the proposed amendment makes one exception to its immutable subject),
+ADR 0034 (run store), ADR 0061/0065 (replay, golden evals), ADR 0064 (MCP server), ADR 0028 (agent state)
 
 ## Context
 
@@ -47,6 +48,13 @@ flowchart LR
    system never deletes entries, it only expires or supersedes them, so audit and replay keep working. An admin
    can **hard-delete** an entry (e.g. it holds personal data that must go): all its versions go, and
    `run_memory_refs` keep id, version and content hash, so a replay reports the entry as deleted.
+
+   *Amended 2026-12-08 (stage 1, #380): the identifiers.* Each version row has its own `id` (`mv_…`), which
+   `supersedes_id` names; the memory across its versions is `memory_id` (`mem_…`), and that is the "id" a run
+   reference, the API and the UI use. An expiry also records `expired_at`, `expired_by` and the request
+   (`expire_request_id`); scopes and tags are child rows of a version. Nothing of the decision changes.
+   *Stage 1 builds no hard delete:* `expire` is the only way out of use; deleting is designed again in an amendment
+   of its own.
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),
@@ -123,15 +131,17 @@ flowchart LR
    has stayed stable can be promoted: fabrikant proposes a PR that moves it into AGENTS.md or an ADR, and the
    memory is superseded once that PR is merged.
 
-## Amendment (proposed) 2026-12-08: deleting memories — seal and erase
+## Amendment (proposed 2026-12-08, revised 2026-12-10): deleting memories — seal first, erasure later
 
-*Proposed, not accepted. Decisions 1 to 8 above stay in force until a maintainer accepts this section. If it is
-accepted, it replaces the hard delete of decision 1 ("all its versions go"); nothing else above changes. Part of
-#380.*
+*Proposed, not accepted. Decisions 1 to 8 above, with the stage-1 amendment of decision 1, stay in force until a
+maintainer accepts this section. If it is accepted, it replaces the hard delete of decision 1 ("all its versions
+go"); nothing else above changes. Part of #380.*
 
 ### Context
 
-Decision 1 lets an admin hard-delete a memory that holds personal data. Hard delete has two problems:
+Decision 1 lets an admin hard-delete a memory that holds personal data. That hard delete was **never built**:
+stage 1 (#382) ships `expire` as the only way out of use and leaves deleting to this amendment, so the amendment
+replaces a design, not code. The design had two problems:
 
 - **The audit goes with it.** Once the rows are gone nobody can check later what was deleted, why, and whether
   the deletion was right. A memory is an approved decision that steered runs, so a wrongful deletion is a loss
@@ -142,19 +152,24 @@ Decision 1 lets an admin hard-delete a memory that holds personal data. Hard del
   `content_hash` (sha256 over project and content) lets anyone who holds a hash confirm a guess of the text,
   e.g. "the memory said that X's address is Y".
 
-This amendment keeps the audit skeleton and makes only the text unreadable, in one of two ways:
+This amendment keeps the audit skeleton and makes only the text unreadable. Deletion has **two modes**:
 
-- **`seal`** (built next, the default): the text is encrypted to a key pair of the deployment. Only holders of
-  the private key (admins) can read it again, as an audited action.
-- **`erase`** (planned, **later, not part of the first implementation**): the text is encrypted with a key that
-  is destroyed at once, so nobody can read it again.
+- **Mode 1, `seal`** (built first, the default): the text is encrypted under a per-memory key that is wrapped to
+  a key pair of the deployment. Holders of the private key (admins) can reveal it again, as an audited action.
+- **Mode 2, `erase`** (**later and opt-in**, #428): complete erasure. The keys are thrown away (the wrapped DEK is
+  deleted, see C) and the remaining copies in fabrikant's database are removed, so nobody can read the text
+  again.
 
-**Why `erase` waits.** Memory text reaches external LLM providers inside prompts (decision 5), and fabrikant
-cannot erase it there. That part is covered by the provider's data processing agreement and retention (e.g.
-Amazon Bedrock does not store prompts; the Anthropic API offers zero-data-retention agreements), not by
-fabrikant. Erasure obligations still cover fabrikant's own stores (database, logs, backups), so `erase` stays a
-planned option, at low priority. `seal` must respect the requirements listed under "Erase (later)" so that
-`erase` can be added without migrating sealed data.
+**`seal` is pseudonymisation, not erasure.** The operator (the controller) can decrypt a sealed text by design,
+so under the GDPR it is still personal data: sealing restricts its processing (Art. 18) and pseudonymises it
+(Art. 4(5)), but it does **not by itself satisfy an erasure request (Art. 17)**. Until mode 2 ships, an operator
+who must erase does it by hand in the database (M). Copies at LLM providers are outside fabrikant in either mode
+(J); they do not lower the obligation for fabrikant's own stores.
+
+**Why mode 2 comes later.** Seal answers the more common need (a memory must stop being shown, reversibly, with
+an audit trail) and builds everything erase needs: the envelope, the keyed hashes, the "no text" read paths. Erase
+then adds the irreversible part and the cleanup of the remaining copies (I). `seal` must respect the requirements
+listed under I so that erase can be added without migrating sealed data.
 
 ### Decision
 
@@ -165,12 +180,21 @@ version: every version is deleted together.
 |---|---|
 | `id`, `memory_id`, `version`, `supersedes_id`, `project`, `kind`, `status`, timestamps | `title`, `body` |
 | `created_by`, `approved_by`, `request_id`, `source_run_id`, `expired_*` | scope **values** (the scope names stay) |
-| the deletion record: mode, who, when, the mandatory reason, the `memory_delete` request | `tags`, `valid_until` |
-| every `memory_change` request: id, op, status, requester, decider, times, `base_version`, the structure of the subject | the same fields inside those subjects (`base`, `new`, `memory`), the request's `reason` and the human decision notes on those requests |
+| the deletion record: mode, who, when, the mandatory reason, the `memory_delete` request | the tags (`memory_tags` rows, see below), `valid_until` |
+| every `memory_change` request: id, op, status, requester, decider, times, `base_version`, the structure of the subject, `response` | the same fields inside those subjects (`base`, `new`, `memory`), the subject's `reason`, and the request's `context`, `note` and `result` columns |
 | `content_hash` values (keyed, see D) | — (`run_memory_refs` keep id, version and hash unchanged) |
 
-The full-text index rows and the embedding rows of the memory are **deleted**, not sealed: they are derived data
-and can be rebuilt from an unsealed text. The memory gets `deletion` (`sealed`, later also `erased`),
+The `decision_requests` columns of a `memory_change` request, one by one (`runschema.py`): `subject` holds the
+text (sealed field by field, E); `context` is the creator's free-form display context (ADR 0078 decision 1) and
+can repeat it, so it is sealed whole; `note` is the human's decision note, sealed; `result` is fabrikant's own
+message (it names ids only, but a failure stores an exception's text), sealed; `response` is `approve` or
+`reject` for this kind and stays.
+
+The tags cannot be emptied in place: `memory_tags` has the primary key `(memory_version_id, tag)`, so two tags of
+one version emptied to `""` would collide. Their rows are **deleted** and the tags are sealed with the version's
+other fields. Scope values are emptied in place (primary key `(memory_version_id, position)`); the scope names
+stay. The full-text index rows and the embedding rows of the memory are **deleted**, not sealed: they are derived
+data and can be rebuilt from an unsealed text. The memory gets `deletion` (`sealed`, later also `erased`),
 `deleted_at`, `deleted_by` and `delete_request_id`; its `status` stays as it was, and every read path (recall,
 injection, the API's text fields, MCP, chat) treats a memory with `deletion` set as having no text. The list and
 the memory page show the skeleton with "sealed on … by …, reason: …". The text columns hold the empty string
@@ -180,7 +204,7 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
 **B. Who deletes: a `memory_delete` decision request, applied directly by a human admin.**
 - Deleting is a new ADR 0078 kind, `memory_delete`, internal effect (decision 13: the effect commits with the
   status change, in one transaction). Subject: `{memory_id, mode: seal, reason}`; later also `mode: erase` (I).
-  The target may also be a `request_id` (E).
+  The `memory_id` may also name a memory that was never created (a rejected, withdrawn or stale `create`, E).
 - Only a **human principal with the `admin` role** creates one (UI, CLI). Agents, MCP sessions, the chat copilot
   and `FABRIKANT_TOKEN` (a machine principal, ADR 0078 decision 5) can neither propose nor decide a deletion. With
   auth `none` the CLI acts as the local admin (the convention of #341).
@@ -194,8 +218,13 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
   decides (ADR 0078 decision 1), and the second-admin option comes for free.
 
 **C. Crypto: HPKE to the deployment key, around a per-memory data key.**
-- **Two layers (envelope).** Every memory gets a random 256-bit **data key** (DEK) when its first version is
-  written. Sealing encrypts every text field set of the memory with AES-256-GCM under the DEK (a fresh 96-bit
+- **Two layers (envelope).** Every memory gets a random 256-bit **data key** (DEK) when its `memory_id` is
+  assigned, i.e. when its `create` request is created, not when its first version is written:
+  `memory_change.build_subject` (`src/fabrikant/decisions/memory_change.py`) assigns the `memory_id` and computes
+  `new.content_hash` at request creation, and the keyed hash (D) needs the DEK then. The key row is inserted in the
+  request's transaction. A `create` that never becomes a memory (rejected, withdrawn, stale) keeps its key row
+  without a `memories` row; that is intended, because its subject holds text that a deletion must still be able
+  to seal (E). Sealing encrypts every text field set of the memory with AES-256-GCM under the DEK (a fresh 96-bit
   nonce per field set; the associated data binds `"fabrikant/memory-seal/v1"`, the `memory_id` and the location,
   e.g. `version:mv_…` or `request:dr_…:new`, so a ciphertext cannot be moved to another row). The DEK is then
   **wrapped** with HPKE (RFC 9180) to the deployment public key: suite `DHKEM(X25519, HKDF-SHA256)`,
@@ -218,11 +247,17 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
   columns and the subject fields are replaced in place (A, E). The DEK of a live memory sits in plaintext next to
   plaintext text, which adds nothing an attacker would not already have; sealing replaces `dek` with
   `wrapped_dek` in the same transaction.
-- **Database remnants.** SQLite keeps deleted content in free pages; the run store opens its connections with
-  `PRAGMA secure_delete = ON` (or at least the deletion transaction's connection), and the WAL is checkpointed
-  after a deletion. PostgreSQL keeps old row versions until `VACUUM` and in WAL archives and replicas; the
-  deletion runs `VACUUM` on the touched tables, which releases the dead rows (their bytes may stay on disk until
-  overwritten), and the operator documentation treats WAL archives and replicas as backups (J).
+- **Database remnants.** SQLite keeps deleted content in free pages. `secure_delete` is a per-connection pragma,
+  and the plaintext pages of a memory are freed earlier by other connections too (a superseding version, from
+  stage 2 the FTS updates), so the run store sets `PRAGMA secure_delete = ON` on **every** connection (in its
+  `connect` hook next to `journal_mode=WAL`, `runstore_sql.py`). After a deletion it runs `PRAGMA
+  wal_checkpoint(TRUNCATE)`, not a passive checkpoint, so older WAL frames with the plaintext pages do not stay in
+  the `-wal` file; truncating does not zero the disk blocks (K). PostgreSQL keeps old row versions until `VACUUM`
+  and in WAL archives and replicas. `VACUUM` cannot run inside a transaction, so it is a **separate step after the
+  deletion's commit** on the touched tables; it releases the dead rows (their bytes may stay on disk until
+  overwritten). If it fails, the deletion stays committed, the failure is logged and shown on the deletion's
+  result, and the next deletion or an operator's `VACUUM` catches up. The operator documentation treats WAL
+  archives and replicas as backups (J).
 
 **D. Hashes: keyed per memory, unconfirmable once sealed.**
 - `content_hash` becomes `h1:` + HMAC-SHA256 with a **hash key derived from the DEK** (`HKDF-SHA256(DEK, info =
@@ -232,6 +267,9 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
 - While a memory is live the server can compute and check the hash as before. Once it is **sealed**, the hash
   key is reachable only through the private key: a stored hash no longer confirms a guess. Once it is
   **erased** (later), the hash key is gone for good and the hash is meaningless; nothing has to be rewritten.
+  This also covers the hashes agents already hold: `get_memory` (MCP, chat) hands out `content_hash` as the
+  `base_hash` of an update, so a run's transcript keeps it; keyed, it no longer confirms a guess once the memory
+  is sealed.
 - **Migration from stage 1.** Stage 1 (#382) stores plain sha256 hashes; stage 3 has not written any
   `run_memory_refs` yet. The seal implementation adds the DEKs and recomputes every stored version hash in one
   migration, before stage 3 ships. A pending `memory_change` request created before the migration carries a
@@ -249,44 +287,67 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
 **E. The exception to ADR 0078's immutable subject, and pending requests.**
 - **The one exception:** an applied `memory_delete` may replace, in the subjects of `memory_change` requests of
   that memory, exactly the text fields listed in A (and a legacy unkeyed hash, D) with a reference
-  `{"sealed": "<location>"}` into `memory_sealed_texts`. Keys, structure, op, ids, versions, keyed hashes, status
-  and every other field stay byte for byte. The request records `redacted_at`, `redacted_by` and
-  `redaction_request_id`. A kind declares the fields it allows to be sealed (`sealable_fields`); only
-  `memory_change` declares any. Every other subject of every kind stays immutable without exception.
+  `{"sealed": "<location>"}` into `memory_sealed_texts`, and replace the request's `context`, `note` and
+  `result` the same way (A). Keys, structure, op, ids, versions, keyed hashes, status, `response` and every other
+  field stay byte for byte. The request records `redacted_at`, `redacted_by` and `redaction_request_id`. A kind
+  declares the fields it allows to be sealed (`sealable_fields`); only `memory_change` declares any. Every other
+  subject of every kind stays immutable without exception. This changes ADR 0078 decision 1 ("a request never
+  changes after creation"), so ADR 0078 points to it from there, in its status line and in its index entry.
 - **Pending requests become `stale` first.** In the deletion's transaction, every `pending` `memory_change`
   request of the memory is set `stale` with the reason "memory deleted" (the compare-and-set of the ADR 0078
   amendment of 2026-12-08, so an approval racing the deletion either wins before the lock or is refused), and is
   then sealed like the decided ones. `memory_change` is non-blocking, so no run waits on them. Stage 1 already
   makes pending requests of a vanished memory stale (#382); the reason changes, the rule does not.
-- **A request that never became a memory** (a rejected or pending `create`) has no `memory_id`. An admin seals
-  it with a `memory_delete` whose target is the request (`request_id`): a pending one is rejected with the
-  deletion's reason first.
+- **A request that never became a memory** (a pending, rejected, withdrawn or stale `create`) still has a
+  `memory_id`: `build_subject` assigns it when the request is created and stores it in the subject, and the DEK
+  exists from then on (C). An admin seals it with an ordinary `memory_delete` on that `memory_id`; no separate
+  `request_id` target is needed. A pending one becomes `stale` first, as above. (A proposal that fails
+  validation is refused before anything is stored, so it leaves no request to seal.)
 
 **F. Unseal: a `memory_unseal` request with four eyes.**
-- An admin asks to read a sealed memory with a `memory_unseal` request (subject `{memory_id | request_id,
-  reason}`); **a second human admin approves** (self-approval refused for this kind regardless of the server's
+- An admin asks to read a sealed memory with a `memory_unseal` request (subject `{memory_id, reason}`);
+  **a second human admin approves** (self-approval refused for this kind regardless of the server's
   `self_approval`). A deployment with a single admin may allow `memory_unseal: {four_eyes: false}`; the server
   warns about it at start, like `self_approval: false` with one operator.
-- **The effect reveals, it does not restore.** The plaintext is shown once to the requesting admin (UI or CLI),
-  is not stored again, cached, logged, or handed to any agent, MCP session or the chat. The approval is valid for
-  24 hours and one reveal; each reveal is recorded on the request (who, when, which locations). Bringing the
-  content back means a new `memory_change` `create`, reviewed like any other.
+- **The effect reveals, it does not restore.** The plaintext is shown once to the requesting admin (UI or CLI)
+  and never handed to any agent, MCP session or the chat. The approval is valid for 24 hours and one reveal; each
+  reveal is recorded on the request (who, when). Bringing the content back means a new `memory_change` `create`,
+  reviewed like any other.
+- **Scope of a reveal: the whole memory.** One DEK covers every location of a memory (every version and every
+  request subject, C), so an unseal reveals all of them and lets the holder derive the hash key (D); a request
+  cannot be narrowed to single locations. The approver approves exactly that, and the UI says so.
+- **What "not stored, cached or logged" means.** On the server path fabrikant enforces it: the reveal endpoint
+  answers with `Cache-Control: no-store`, request and response bodies of that endpoint are never logged, and the
+  plaintext is not written to the database, a file or a run. On the CLI path the requester receives the wrapped
+  DEK and decrypts locally; what happens on that machine (terminal scrollback, a copy) is outside the product's
+  control, which the CLI states when it prints.
 - **Where the private key is.** With the key **offline** (recommended), the server cannot decrypt: after
-  approval the requester's CLI fetches the wrapped DEK and the sealed field sets of that request
-  (`GET /api/decision-requests/<id>/sealed`, only for the approved requester, within the validity) and decrypts
-  locally (`fabrikant memory unseal <request id> --key <file>`). With the key **on the server**
+  approval the requester's CLI fetches the wrapped DEK and the sealed field sets of the memory
+  (`GET /api/decision-requests/<id>/sealed`, `Cache-Control: no-store`, only for the approved requester, within
+  the validity) and decrypts locally (`fabrikant memory unseal <request id> --key <file>`). With the key **on the
+  server**
   (`FABRIKANT_MEMORY_SEAL_PRIVATE_KEY_FILE` set), the server decrypts after approval and shows the result.
 - **Limit, stated plainly:** anyone who holds both a copy of the database and the private key can decrypt without
   any request. The audit covers the product's path; key custody (G) covers the rest.
 
 **G. Key lifecycle.**
-- **Generation.** `fabrikant init` generates the X25519 key pair; a server that starts with a SQL run store and
-  no registered seal key does the same on first start. The key id is registered in the database (table
-  `memory_seal_keys`: `key_id`, `public_key`, `created_at`, `retired_at`). A server that has registered keys but
-  finds no public key file does **not** generate a new one silently: deletions fail with an error that names the
-  missing file, and the start logs a warning.
-- **Storage.** Public key: `state/memory-seal.pub` (or the configured path; on Kubernetes a mounted Secret or
-  ConfigMap). The server encrypts only to a public key whose id matches a registered, non-retired key, so a
+- **Generation, local.** `fabrikant init` generates the X25519 key pair. A local server (SQLite run store in
+  its persistent `state/` directory) with no registered seal key does the same on first start.
+- **Generation, Kubernetes: never in the cluster.** The private key should never be in the cluster, `state/`
+  may be ephemeral there (a generated private key would be lost silently and turn every later seal into an
+  erase), and several server replicas would race to generate two keys. So a server whose run store is not a
+  local SQLite file (PostgreSQL, and every Kubernetes deployment) **never generates** a key. The operator runs
+  `fabrikant memory-key init` offline, keeps the private key (G, "Backups"), and provisions only the public key
+  (a Secret or ConfigMap mounted at `FABRIKANT_MEMORY_SEAL_PUBLIC_KEY_FILE`). Without it the server starts, and
+  deletions fail with an error that names the missing key.
+- **Registration.** The key id is registered in the database (table `memory_seal_keys`: `key_id` primary key,
+  `public_key`, `created_at`, `retired_at`), with a partial unique index that admits **one active key**
+  (`retired_at` null). Replicas that start with the same provisioned key insert the same `key_id` and the
+  duplicates are ignored; a different key while one is active is refused, and only `memory-key rotate` retires
+  the old one. A server that has registered keys but finds no public key file does **not** generate a new one
+  silently: deletions fail with an error that names the missing file, and the start logs a warning.
+- **Storage.** Public key: `state/memory-seal.pub` locally, or the configured path (on Kubernetes the mounted
+  Secret or ConfigMap). The server encrypts only to a public key whose id matches a registered, non-retired key, so a
   swapped file is refused rather than used. Private key: written once to `state/memory-seal.key`, mode 0600,
   outside the database. **Recommended: export it to the admins and remove it from the server**
   (`fabrikant memory-key export --out <file>` writes it passphrase-encrypted and offers to delete the server
@@ -312,7 +373,7 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `FABRIKANT_MEMORY_DELETION` | `seal` | The default mode of a `memory_delete`. Only `seal` in the first implementation; `erase` is reserved and fails the start with "not implemented" until the follow-up |
+| `FABRIKANT_MEMORY_DELETION` | `seal` | The default mode of a `memory_delete`. Only `seal` in the first implementation; `erase` is reserved and fails the start with "not implemented" until mode 2 (#428) |
 | `FABRIKANT_MEMORY_SEAL_PUBLIC_KEY_FILE` | `state/memory-seal.pub` | The deployment public key (PEM) |
 | `FABRIKANT_MEMORY_SEAL_PRIVATE_KEY_FILE` | unset | Set only to let the server unseal itself; unset = offline key, unseal by CLI with `--key` |
 | server policy `memory_delete: {direct: true}` | `true` | `false`: a second admin approves a deletion |
@@ -320,13 +381,18 @@ padded to a multiple of 256 bytes before encryption, so the ciphertext does not 
 
 The policy keys live in the server configuration with the other ADR 0078 decision 7 limits, never in a spec.
 
-**I. Erase (later, not part of the first implementation).**
-- **Concept.** At deletion a fresh DEK is generated, the text is sealed with it as in C, and the DEK is never
-  wrapped or stored: the text is irreversibly unreadable. An explicit erase is available **in `seal` mode too**
-  (a GDPR request can arrive anyway: `memory_delete` with `mode: erase`), and erase turns a **sealed** memory
-  into an erased one by deleting its `wrapped_dek` (no private key needed). With
-  `FABRIKANT_MEMORY_DELETION=erase` it is the default mode. Erase is irreversible, so its default is a second
-  admin (`memory_delete: {direct: false}` for `mode: erase`), configurable.
+**I. Mode 2: complete erasure (later, opt-in, #428; not part of the first implementation).**
+- **Concept: throw away the keys, then the copies.** Erase deletes the memory's key: the `wrapped_dek` of a
+  sealed memory (erase after seal, no private key needed) or the `dek` of a live one (which is sealed under it in
+  the same transaction first). Without the DEK the sealed texts and the keyed hashes are meaningless. It then
+  removes the remaining copies in the run-store database: the `memory_sealed_texts` rows, the `memory_tags` rows
+  and scope values of every version, the `context`, `note`, `result` and `response` columns of the memory's
+  `decision_requests`, and, as far as the operator confirms, the copies in the proposing run and the request's run
+  (J). On SQLite it runs `PRAGMA wal_checkpoint(TRUNCATE)` (with `secure_delete` on, C); on PostgreSQL `VACUUM`
+  of the touched tables as a separate step after the commit (C).
+- **Opt-in.** A deployment enables erase explicitly; `FABRIKANT_MEMORY_DELETION=erase` makes it the default
+  mode. Erase is irreversible, so it needs a second admin by default (`memory_delete: {direct: false}` for
+  `mode: erase`), configurable. The exact configuration keys are settled in #428.
 - **What `seal` must already respect, so erase needs no migration:**
   1. The envelope of C: the text is never encrypted directly to the deployment key, only under a per-memory DEK,
      and the wrapped DEK lives only in `memory_keys` (never copied into another table, a log or an export).
@@ -334,20 +400,29 @@ The policy keys live in the server configuration with the other ADR 0078 decisio
   3. The sealed formats are versioned and identical for both modes; `deletion` admits `erased`; the
      `memory_delete` subject has `mode` from the start (`seal` the only accepted value in v1).
   4. Every read path already handles "no text" (A); an erased memory differs from a sealed one only by the
-     missing wrap.
+     missing key and copies.
   5. Unseal checks for a wrap and reports "erased, cannot be unsealed" when there is none.
 - Erase does not reach copies outside the live database (G, J): a backup taken while the memory was sealed still
   holds the wrapped DEK, and one taken before still holds the plaintext. Backup retention bounds that.
+- **Provider-side copies** stay outside fabrikant (J); the operator documentation names examples to check, not
+  guarantees.
 
 **J. Out of scope, and what operators must do.** Deletion acts on the run-store database only. It does not reach:
-- **Run logs and agent transcripts.** From stage 3 on they contain the injected memory block. The deletion's
-  result lists the runs that received the memory (from `run_memory_refs`), so the operator can delete or prune
-  those runs' logs; run-log retention should be set accordingly.
-- **MCP session logs and chat transcripts**, where a memory was read through `get_memory`, `list_memories` or
-  `recall`: retention and manual deletion by the operator.
+- **Run logs and agent transcripts.** Already in stage 1 the **proposing** run holds the text: memories are
+  proposed through the MCP tool `propose_memory` and the chat copilot, so the transcript, the events
+  (`run_events.data`, or the local `sessionlog.db` fallback) and the artifacts of the `source_run_id` run and of
+  the request's `run_id` can contain it. From stage 3 on, every run that received the memory has the injected
+  block too. The deletion's result lists all of them: the source run, the request's run, and the runs in
+  `run_memory_refs`, so the operator can delete or prune those runs' logs; run-log retention should be set
+  accordingly.
+- **MCP session logs and chat transcripts**, where a memory was proposed or read through `propose_memory`,
+  `get_memory`, `list_memories` or `recall`: retention and manual deletion by the operator.
 - **External backups** of the database, WAL archives and replicas (PostgreSQL), and file-system snapshots: the
   operator sets a retention period that fits the erasure obligations and documents it.
 - **LLM providers**, who received the text in prompts: their data processing agreement and retention settings.
+  What a provider keeps depends on the provider, the product and the contract, and changes over time; options
+  such as a provider's zero-data-retention agreement or a cloud service's statement that it does not store
+  prompts are examples the operator must check against their own agreement, not something fabrikant can assume.
 
 **K. Threat model (summary for `docs/threat-model.md`, updated with the implementation).**
 - New assets: sealed memory texts and the seal private key.
@@ -355,10 +430,12 @@ The policy keys live in the server configuration with the other ADR 0078 decisio
   deployment key whose private half is recommended offline; unseal only through a four-eyes request, revealed
   once, never to agents; keyed per-memory hashes close the confirmation attack on stored hashes, references and
   subjects; derived index and embedding rows are deleted.
-- Residual risks: a holder of the database and the private key decrypts without audit; text in run logs,
-  transcripts, backups, WAL archives and at LLM providers stays until their own retention; ciphertext length is
-  padded but not hidden; a compromised server key reveals every text sealed to it, including in older backups;
-  with auth `none` the local admin is a convention (#341).
+- Residual risks: `seal` is pseudonymisation, not erasure (until mode 2, erasure is the manual procedure of M);
+  a holder of the database and the private key decrypts without audit; text in run logs, transcripts, backups,
+  WAL archives and at LLM providers stays until their own retention; `wal_checkpoint(TRUNCATE)` and `VACUUM` free
+  the space but do not zero the disk blocks; ciphertext length is padded but not hidden; a compromised server key
+  reveals every text sealed to it, including in older backups; with auth `none` the local admin is a convention
+  (#341).
 
 **L. Prevention before deletion (proposed).** The cheapest deletion is the one never needed. Beside the secret
 check, `memory_change` proposals are checked for obvious personal data (e-mail addresses, phone numbers, IBANs,
@@ -367,11 +444,30 @@ decides. The server policy can switch to `refuse` (the request is refused like a
 (`memory: {personal_data: warn | refuse | off}`). The same check warns on a `memory_delete` reason (B). Pattern
 checks miss names and free-text details, so this lowers the rate of deletions; it does not replace them.
 
+**M. Complete erasure until mode 2 ships: by hand in the database.** An operator who must erase a memory
+before #428 ships does it directly in the run-store database, for its `memory_id` (stop the server or hold the
+write lock; take no backup in between):
+1. Delete every `memories` row with that `memory_id` (the `memory_scopes` and `memory_tags` rows go with them,
+   `ON DELETE CASCADE`; in a plain `sqlite3` shell only after `PRAGMA foreign_keys = ON`, so delete them
+   explicitly there), and, once they exist, its `memory_keys`, `memory_sealed_texts`, full-text and embedding
+   rows.
+2. For every `decision_requests` row whose `subject` names the `memory_id` (kinds `memory_change`, and once they
+   exist `memory_delete` and `memory_unseal`): delete the row, or overwrite `subject`, `context`, `note` and
+   `result` with values that hold no text. `run_memory_refs` hold only id, version and hash; with keyed hashes
+   (D) they may stay, with stage 1's plain sha256 hashes they are deleted too.
+3. Prune the copies of J: the source run's and the request's run's transcript, `run_events`, `run_artifacts`,
+   and chat transcripts.
+4. SQLite: `PRAGMA secure_delete = ON` before the deletes, `PRAGMA wal_checkpoint(TRUNCATE)` after (or
+   `VACUUM`). PostgreSQL: `VACUUM` the touched tables after the commit.
+The step-by-step procedure goes into the operator documentation (`docs/memory.md`) with the seal implementation.
+This is the manual form of what #428 automates.
+
 ### Consequences (of this amendment)
 
 - A deleted memory keeps its audit trail; only its text goes, and in `seal` mode a wrongful deletion can still
   be reviewed by two admins.
-- One narrow, declared exception to ADR 0078's immutable subjects.
+- `seal` alone does not meet an erasure request; until mode 2 (#428) an operator erases by hand (M).
+- One narrow, declared exception to ADR 0078's immutable subjects (decision 1 there points to it).
 - Every memory carries a DEK and a keyed hash from now on; stage 1's plain hashes are migrated once, before
   stage 3 pins any.
 - Operators get a key to look after; losing it turns every sealed text into an erased one.
@@ -382,8 +478,8 @@ checks miss names and free-text details, so this lowers the rate of deletions; i
 - **Hard delete (decision 1 as written):** loses the audit, misses the copies in request subjects, and leaves
   confirmable hashes.
 - **Plain tombstone redaction** (overwrite the text with nothing): simple and irreversible, i.e. what `erase`
-  does without the crypto; but no review of a wrongful deletion is possible; the reversible `seal` is
-  the chosen default.
+  does without the crypto; but no review of a wrongful deletion is possible, and it leaves confirmable hashes;
+  the reversible `seal` is the chosen default, erase follows as opt-in mode 2.
 - **A symmetric deployment key** (Fernet, like the connection secrets of ADR 0052): the server can always
   decrypt, so any server compromise reveals every deleted text, and the key cannot leave the server without
   breaking sealing.

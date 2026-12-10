@@ -21,6 +21,9 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
 - ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
   yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
+- merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
+  :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
+  directly as before.
 """
 
 from __future__ import annotations
@@ -546,6 +549,19 @@ class GitLabProvider(Provider):
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         raise HostingNotSupported("gitlab: update_branch (no equivalent API; merge the target into the source via git)")
+
+    # Merge trains are GitLab's merge queue; the adapter does not drive them yet (documented gap): a spec that needs
+    # a queue (`pr_merge` with `queue: always`) fails with this message instead of merging directly.
+    _NO_MERGE_QUEUE = "gitlab: merge queue (merge trains are not supported by the GitLab adapter)"
+
+    def merge_queue(self, ref, branch):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
+
+    def merge_queue_status(self, ref, number):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
+
+    def enqueue_pr(self, ref, number, *, expected_head_sha):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
 
     def _mr_changes(self, ref: str, number: int) -> list[dict]:
         """Per-file changes for an MR (newest diff).

@@ -88,10 +88,20 @@ def test_get_schedule_shape(sched_url):
     assert len(body["loops"]) == 1  # nur der cron-Loop
     # Queue: leer (keine Runs); Pool-Größe ist Modul-Global (Suite-Zustand erlaubt)
     queue = body["queue"]
-    assert set(queue) == {"pool", "projects", "loops", "running", "queued", "approval", "priority_waiters"}
+    assert set(queue) == {
+        "pool",
+        "projects",
+        "loops",
+        "running",
+        "queued",
+        "approval",
+        "queued_resumes",
+        "priority_waiters",
+    }
     assert set(queue["pool"]) == {"workers", "busy", "queue", "beside", "system_workers", "system_busy", "system_queue"}
     assert queue["projects"] == []
     assert queue["running"] == [] and queue["queued"] == [] and queue["approval"] == []
+    assert queue["queued_resumes"] == []
     assert isinstance(queue["priority_waiters"], dict)
     loop = body["loops"][0]
     assert (loop["project"], loop["loop"], loop["cron"]) == ("sched", "cronloop", "*/10 * * * *")

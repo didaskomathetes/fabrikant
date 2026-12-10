@@ -66,9 +66,12 @@ READ_TOOLS = {
     "list_approvals",
     "list_decision_requests",
     "get_decision_request",
+    "list_memories",
+    "get_memory",
 }
-# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078).
-DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request"}
+# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078); propose_memory is
+# such a request (ADR 0079).
+DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request", "propose_memory"}
 #: Removed with ADR 0078 "Stage 2: step_run": an agent never decides a run gate, not even when opted in.
 DECIDING_TOOLS = {"approve_run", "reject_run"}
 
@@ -256,13 +259,23 @@ def test_list_runs_filters(projects_dir, runs_dir):
     _write_spec(projects_dir, "p")
     for i in range(5):
         _write_run(runs_dir, "p", f"r{i}", status="pass")
-    _write_run(runs_dir, "p", "ra", status="needs_approval")
-    _write_run(runs_dir, "p", "rb", status="needs_approval")
+    _write_run(runs_dir, "p", "ra", status="needs_approval", started="2024-01-01T00:00:00Z")
+    _write_run(runs_dir, "p", "rb", status="needs_approval", started="2024-01-01T00:00:01Z")
     assert mcp.list_runs_tool("p", limit=2).count == 2
-    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["ra", "rb"]
+    # Newest first; the distinct start times make the order deterministic.
+    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["rb", "ra"]
     # status is filtered before the limit: up to `limit` runs *of that status*
     assert mcp.list_runs_tool("p", status="needs_approval", limit=1).count == 1
     assert mcp.list_runs_tool("p", limit=10).count == 7
+
+
+def test_list_runs_equal_start_times_resolve_by_id(projects_dir, runs_dir):
+    _write_spec(projects_dir, "p")
+    _write_run(runs_dir, "p", "ra", status="needs_approval")
+    _write_run(runs_dir, "p", "rb", status="needs_approval")
+    # Same start time (the _write_run default): the tie-break is id descending — never the
+    # storage scan order, which differs between filesystems (CI flake, pinned here).
+    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["rb", "ra"]
 
 
 def test_get_run(projects_dir, runs_dir):

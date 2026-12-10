@@ -350,7 +350,12 @@ def _state(wt: Path) -> tuple[str, str, str]:
 def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     head, staged, refs = _state(repo)
     ex = sandbox.prepare_exchange("sid-1", str(repo))
-    assert ex.base == head.strip()  # sauberer Worktree → HEAD ist die Basis
+    # Sauberer Worktree → Basis ist der HEAD-Baum, aber flach (#148): ein Commit ohne Eltern, keine Geschichte.
+    assert ex.base != head.strip()
+    assert _sh(repo, "git", "rev-list", "--count", ex.base.strip()) == "1\n"
+    assert _sh(repo, "git", "rev-parse", f"{ex.base.strip()}^{{tree}}") == _sh(
+        repo, "git", "rev-parse", f"{head.strip()}^{{tree}}"
+    )
     agent = (
         "printf 'zwei\\n' >> a.txt && rm gone.txt && echo neu > new.txt && echo x > ignored.log && printf 'agent-out'"
     )
@@ -364,6 +369,141 @@ def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     # HEAD, Index und Refs unverändert; Austauschverzeichnis weg.
     assert _state(repo) == (head, staged, refs)
     assert not ex.tmpdir.exists()
+
+
+def _deep_repo(tmp_path: Path) -> Path:
+    """Ein Repo mit langer Geschichte und gelöschten Dateien (#148): unkomprimierbarer Inhalt pro Commit,
+    alte Dateien (die "alten Geheimnisse") stehen nur in der Geschichte, nicht im Stand."""
+    wt = tmp_path / "deep"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    for i in range(20):
+        (wt / "current.dat").write_bytes(os.urandom(131072))  # unkomprimierbar: Delta-Packung hilft nichts
+        (wt / f"secret-{i}.dat").write_bytes(f"secret {i}\n".encode())
+        _sh(wt, "git", "add", "-A")
+        _sh(wt, "git", "commit", "-q", "-m", f"c{i}")
+        if i:
+            (wt / f"secret-{i - 1}.dat").unlink()  # alt wird gelöscht, bleibt in der Geschichte
+            _sh(wt, "git", "add", "-A")
+            _sh(wt, "git", "commit", "-q", "-m", f"rm{i}")
+    return wt
+
+
+def test_shallow_bundle_of_a_large_repository_ships_no_history(tmp_path):
+    """#148: Große Repos reisen flach — der Stand als ein Commit, die Geschichte (gelöschte Dateien,
+    alte Geheimnisse) bleibt auf dem Host. Verglichen mit dem Full-History-Bundle der alten Weise."""
+    repo = _deep_repo(tmp_path)
+    head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    full = tmp_path / "full.bundle"
+    _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
+    ex = sandbox.prepare_exchange("shallow-big", str(repo))
+    try:
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # Stand allein << ganze Geschichte
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")  # der Bundle-Inhalt, wie im Container: init + Fetch der Base-Ref
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        assert _sh(clone, "git", "rev-list", "--count", "refs/heads/base").strip() == "1"  # genau ein Commit
+        assert (
+            _sh(clone, "git", "rev-parse", "refs/heads/base^{tree}").strip()
+            == _sh(repo, "git", "rev-parse", f"{head}^{{tree}}").strip()
+        )  # der Stand selbst ist vollständig
+        listing = _sh(clone, "git", "ls-tree", "-r", "--name-only", "refs/heads/base")
+        assert "current.dat" in listing
+        assert "secret-0.dat" not in listing  # gelöschte Geheimnisse reisen nicht mit
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_roundtrip_on_a_large_repository_still_exchanges(tmp_path):
+    """Die flache Weise lässt den Austausch unverändert: Agentenänderung kommt zurück, Refs bleiben sauber."""
+    deep = _deep_repo(tmp_path)
+    ex = sandbox.prepare_exchange("shallow-rt", str(deep))
+    assert _run_container(ex, tmp_path, "echo mehr >> current.dat && echo neu > neu.txt").returncode == 0
+    assert sandbox.finish_exchange(ex, str(deep)) is None
+    assert (deep / "current.dat").read_bytes().endswith(b"mehr\n")
+    assert (deep / "neu.txt").read_text() == "neu\n"
+    assert "refs/fabrikant/sandbox" not in _sh(deep, "git", "for-each-ref")  # aufgeräumt
+    assert not ex.tmpdir.exists()
+
+
+def test_grafted_exchange_keeps_only_the_history_above_the_merge_base(tmp_path):
+    """#148: with origin/main the bundle carries the state plus the history above its merge-base
+    with origin/main — the history below (the "old secrets") stays on the host, and
+    `git merge-base` / `git diff origin/main...HEAD` work in the clone."""
+    repo = _deep_repo(tmp_path)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~2")
+    full = tmp_path / "full.bundle"
+    _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
+    ex = sandbox.prepare_exchange("graft-deep", str(repo), ("refs/remotes/origin/main",))
+    try:
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # state + branch << whole history
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")  # the bundle content, as in the container: init + fetch
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        _sh(clone, "git", "checkout", "-q", "-b", "work", "refs/heads/base")
+        assert _sh(clone, "git", "merge-base", "origin/main", "HEAD").strip()  # not "no merge base"
+        assert "current.dat" in _sh(clone, "git", "diff", "--name-only", "origin/main...HEAD")
+        # below the merge-base stays out: the clone carries less history than the host
+        assert int(_sh(clone, "git", "rev-list", "--count", "HEAD")) < int(
+            _sh(repo, "git", "rev-list", "--count", "HEAD")
+        )
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
+    """A ref with no shared history with the state cannot be grafted: it travels as it is (with
+    its whole history), the state stays shallow."""
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    (repo / "a.txt").write_text("a\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "c0")
+    other = tmp_path / "other"
+    other.mkdir()
+    _sh(other, "git", "init", "-q")
+    _sh(other, "git", "config", "user.name", "t")
+    _sh(other, "git", "config", "user.email", "t@t")
+    (other / "o.txt").write_text("o\n")
+    _sh(other, "git", "add", "-A")
+    _sh(other, "git", "commit", "-q", "-m", "o")
+    _sh(repo, "git", "fetch", "-q", str(other), "HEAD:refs/remotes/other/main")
+    ex = sandbox.prepare_exchange("unrelated", str(repo), ("refs/remotes/other/main",))
+    try:
+        assert _sh(repo, "git", "rev-list", "--count", ex.base).strip() == "1"  # shallow: no merge-base exists
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/*:refs/remotes/*",
+        )
+        assert (
+            _sh(clone, "git", "rev-parse", "refs/remotes/other/main").strip()
+            == _sh(other, "git", "rev-parse", "HEAD").strip()
+        )  # the ref travels unchanged
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
 
 
 def test_roundtrip_carries_uncommitted_host_state_without_touching_index(repo, tmp_path):
@@ -678,6 +818,22 @@ def test_run_shell_runs_in_subdir_with_origin_main_and_returns_changes(repo, tmp
     assert p.returncode == 0, p.stderr
     assert p.stdout.splitlines() == ["base ok", "pkg"]  # origin/main in the clone, cwd = subdirectory
     assert (repo / "pkg" / "fixed.txt").read_text() == "fmt\n"  # the change came back
+    assert "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")  # cleaned up
+
+
+def test_run_shell_diffs_against_origin_main_in_the_clone(repo, tmp_path, monkeypatch):
+    """#148: the shallow base stays connected to the real history down to the merge-base with
+    origin/main — a diff-based script's `git merge-base` and `git diff origin/main...HEAD` work in
+    the clone (a parentless base failed both with "no merge base")."""
+    (repo / "feature.txt").write_text("x\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "feature")
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~1")
+    _local_container(monkeypatch, tmp_path)
+    cmd = "git merge-base origin/main HEAD > /dev/null && git diff --name-only origin/main...HEAD"
+    p = sandbox.run_shell("shell-diff", cmd, str(repo), {}, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == ["feature.txt"]
     assert "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")  # cleaned up
 
 

@@ -4,6 +4,8 @@ strikte Record-Abbildung, Session-Log im Store, Backend-Auswahl.
 Die backend-neutrale Store-Suite (Operationen, Vorbedingungen, Round-Trip) liegt in test_runstore.py."""
 
 import json
+import logging
+import re
 
 import pytest
 from alembic import command
@@ -92,7 +94,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0011"
+    assert version == "0013"
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -377,10 +379,109 @@ def test_session_log_redacts_and_never_raises(sql, monkeypatch):
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
-    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → verschluckt
+    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → lokaler Fallback
     sessionlog.finish_orphaned_run("r1", "2026-01-01")  # entfällt im SQL-Store
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
+
+
+def test_session_log_sql_write_failure_warns_and_falls_back(sql, monkeypatch, caplog):
+    """A failed SQL write is diagnosable and the event lands in the local SQLite log instead of vanishing."""
+    sql.create("p", "r1", _rec())
+
+    def boom(*args, **kwargs):
+        raise RunStoreError("run_events insert failed")
+
+    monkeypatch.setattr(sql.session_log, "event", boom)
+    log = sessionlog.SessionLog("r1", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        log.event("message", text="kept")
+
+    assert "RunStoreError" in caplog.text
+    with sql.engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM run_events")).scalar() == 0
+    assert _fallback_kinds("r1") == [("message",)]
+
+
+def _fallback_kinds(run_id):
+    key = sessionlog.fallback_key(run_id)
+    return sessionlog.connect().execute("SELECT kind FROM events WHERE session_id=?", (key,)).fetchall()
+
+
+def test_session_log_warns_once_per_run_and_never_logs_event_content(sql, caplog):
+    """A real constraint violation: SQLAlchemy's message quotes the parameters, i.e. the event text."""
+    log = sessionlog.SessionLog("unknown-run", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        for _ in range(3):
+            log.event("message", text="private reply")
+
+    assert len(caplog.records) == 1
+    # The driver's class differs per database: sqlite3.IntegrityError, psycopg.errors.ForeignKeyViolation.
+    assert re.search(r"InvalidRecordError, (IntegrityError|ForeignKeyViolation)", caplog.text)
+    assert "private reply" not in caplog.text
+    assert caplog.records[0].exc_info is None
+
+
+def test_session_log_readers_include_the_fallback(sql, monkeypatch):
+    sql.create("p", "r1", _rec())
+    log = sessionlog.SessionLog("r1", "p", "l")
+    log.event("message", text="stored")
+
+    def boom(*args, **kwargs):
+        raise RunStoreError("insert failed")
+
+    with monkeypatch.context() as broken:
+        for method in ("event", "checkpoint", "artifact"):
+            broken.setattr(sql.session_log, method, boom)
+        log.event("message", text="rejected")
+        log.event("step_done", usage={"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5})
+        log.checkpoint(0, "build", "pass")
+        log.artifact("build", "log", "out.txt")
+
+    first = sessionlog.transcript("r1", limit=1)
+    rest = sessionlog.transcript("r1", after=first[0].id)
+    assert [e.text for e in first + rest] == ["stored", "rejected"]
+    assert sessionlog.transcript("r1", after=rest[-1].id) == []
+    assert sessionlog.session_totals("r1") == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}
+    dump = sessionlog.session_log_dump("r1")
+    assert [e["seq"] for e in dump["events"]] == [1, 2, 3]
+    assert [c["step_name"] for c in dump["checkpoints"]] == ["build"]
+    assert [a["path"] for a in dump["artifacts"]] == ["out.txt"]
+
+    resumed = sessionlog.SessionLog("r1", "p", "l")
+    resumed.start()  # the counter continues after the fallback's events, not only the store's
+    assert [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]] == [1, 4, 2, 3]
+
+
+def test_session_log_does_not_repeat_an_event_the_store_did_commit(sql, monkeypatch):
+    """A commit whose acknowledgement got lost is both stored and in the fallback."""
+    sql.create("p", "r1", _rec())
+    store_event = sql.session_log.event
+
+    def lost_ack(*args):
+        store_event(*args)
+        raise RunStoreError("connection lost")
+
+    monkeypatch.setattr(sql.session_log, "event", lost_ack)
+    sessionlog.SessionLog("r1", "p", "l").event("step_done", usage={"prompt_tokens": 3})
+
+    assert len(sessionlog.session_log_dump("r1")["events"]) == 1
+    assert sessionlog.session_totals("r1")["tokens_in"] == 3
+
+
+def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, caplog):
+    """Even resolving the SQL log fails best-effort: warn and use SQLite instead of dropping the event."""
+
+    def boom():
+        raise RunStoreError("store unavailable")
+
+    monkeypatch.setattr(sessionlog, "_sql_log", boom)
+    log = sessionlog.SessionLog("offline", "p", "l")
+    with caplog.at_level(logging.WARNING, logger="fabrikant.sessionlog"):
+        log.event("message", text="kept")
+
+    assert "RunStoreError" in caplog.text
+    assert _fallback_kinds("offline") == [("message",)]
 
 
 # ---------------------------------------------------------------- Engine Ende-zu-Ende auf dem SQL-Store
@@ -609,4 +710,25 @@ def test_migration_0011_binds_runs_waiting_on_a_git_push_request(tmp_path):
         "other_kind": None,
         "none": None,
     }
+    engine.dispose()
+
+
+def test_migration_0012_adds_the_memory_tables_and_downgrades(tmp_path):
+    """ADR 0079 stage 1: 0011 → 0012 adds the memory tables (runs untouched); the downgrade removes them again."""
+    memory_tables = {"memories", "memory_scopes", "memory_tags", "run_memory_refs"}
+    engine = make_engine(f"sqlite:///{tmp_path / 'mem.db'}")
+    migrate(engine, "0011")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="pass")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert memory_tables <= set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0011")
+    with engine.connect() as conn:
+        assert not memory_tables & set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
     engine.dispose()

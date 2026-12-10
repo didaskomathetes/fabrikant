@@ -24,7 +24,11 @@ steps the spec helpers named in their command):
 
   1. Host (`prepare_exchange`): state of the worktree (HEAD + uncommitted changes,
      via a temporary index — index and HEAD of the worktree stay untouched)
-     as `git bundle` → read-only mount `/in/base.bundle`.
+     as `git bundle` → read-only mount `/in/base.bundle`. The bundle is *shallow*
+     (#148): the state travels above a parentless boundary commit — the merge-base
+     with the refs the step needs — not the repository history, so deleted files
+     and old secrets stay on the host; without such refs the state is one
+     parentless commit.
   2. Container (`entrypoint_script`): own clone in `/work/repo`, the agent works there;
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
@@ -80,6 +84,10 @@ PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
 TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
+# Name-to-reference mapping for the per-spec `sandbox.image` (#163, ADR 0054 amendment 2026-12-09):
+# the spec names an operator-configured image; the deployment maps each name to its reference
+# (ideally digest-pinned) with one env var per name — `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`.
+IMAGE_NAME_ENV_PREFIX = "FABRIKANT_SANDBOX_IMAGE_"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
 CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
 CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
@@ -129,7 +137,9 @@ EX_EXCHANGE = 70
 
 _REF_PREFIX = "refs/fabrikant/sandbox/"
 # Remote-tracking refs that `prepare_exchange(extra_refs=…)` adds to the bundle (e.g. `origin/main` as
-# the diff base of test steps); the entrypoint fetches them into the clone when present.
+# the diff base of test steps); the entrypoint fetches them into the clone when present. They travel
+# shallow like the base (#148): rebuilt above the boundary at their merge-base with the state, so
+# merge-based diffs work in the container without the history below that point.
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _GIT_IDENTITY = {
@@ -315,6 +325,17 @@ class SandboxConfig:
             proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
         )
 
+    @classmethod
+    def for_run(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """The env configuration plus the active run spec's `sandbox:` overrides (image and resources).
+
+        The engine binds the run spec for the whole run (``hosting.spec_context``); outside a run there is no
+        spec, so this equals :meth:`from_env`. The hosting import is local: hosting does not import sandbox,
+        so there is no import cycle."""
+        from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
+
+        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env), env)
+
     @property
     def effective_user(self) -> str:
         """Execution user in the container: explicitly set, otherwise host uid:gid — unless fabrikant
@@ -323,6 +344,73 @@ class SandboxConfig:
             return self.user
         uid = os.getuid()
         return UNPRIVILEGED_USER if uid == 0 else f"{uid}:{os.getgid()}"
+
+
+# Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
+# run spec and `SandboxConfig.for_run` reads it. Empty fields keep the deployment defaults (`FABRIKANT_SANDBOX_*`).
+SANDBOX_SPEC_KEY = "sandbox"
+
+
+def image_name_env_var(name: str) -> str:
+    """The deployment env var that configures the reference for sandbox image ``name``.
+
+    Names are operator configuration (#163, ADR 0054 amendment 2026-12-09): specs name images, never
+    references — a spec can come from a target repository (ADR 0047), and a reference from there would
+    let that repository choose the code running with the installation's pull credentials. Mapping:
+    uppercased, ``-``/``.`` → ``_`` (`godot` → ``FABRIKANT_SANDBOX_IMAGE_GODOT``); spec names cannot
+    contain ``_``, so the mapping is injective."""
+    return IMAGE_NAME_ENV_PREFIX + name.strip().upper().replace("-", "_").replace(".", "_")
+
+
+def image_reference_for(name: str, env: Mapping[str, str] | None = None) -> str:
+    """The deployment reference configured for sandbox image ``name``; "" when the name is unconfigured."""
+    env = os.environ if env is None else env
+    return (env.get(image_name_env_var(name)) or "").strip()
+
+
+@dataclass(frozen=True)
+class SandboxOverrides:
+    """The active run spec's `sandbox:` block, typed; empty fields mean "keep the deployment default".
+
+    ``image`` is an operator-configured image NAME, never a reference (#163, ADR 0047); :meth:`apply`
+    resolves it against the deployment configuration."""
+
+    image: str = ""
+    memory: str = ""
+    cpus: str = ""
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, object] | None) -> SandboxOverrides:
+        """Parse ``spec[SANDBOX_SPEC_KEY]``; a missing or non-mapping block yields all-empty defaults."""
+        raw = (spec or {}).get(SANDBOX_SPEC_KEY)
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls(
+            image=str(raw.get("image") or "").strip(),
+            memory=str(raw.get("memory") or "").strip(),
+            cpus=str(raw.get("cpus") or "").strip(),
+        )
+
+    def apply(self, cfg: SandboxConfig, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """``cfg`` with the non-empty override fields; the rest stays as configured.
+
+        The image name is resolved here — nothing from the spec reaches a runtime unresolved. A name
+        the deployment does not configure is an error: spec validation rejects unknown names earlier,
+        this catches an env change between validation and run (fail-closed, never a silent fallback
+        to the default image)."""
+        image = self.image
+        if image:
+            image = image_reference_for(image, env)
+            if not image:
+                raise ValueError(
+                    t("sandbox.image_name_not_configured", name=self.image, env_var=image_name_env_var(self.image))
+                )
+        return replace(
+            cfg,
+            image=image or cfg.image,
+            memory=self.memory or cfg.memory,
+            cpus=self.cpus or cfg.cpus,
+        )
 
 
 @dataclass(frozen=True)
@@ -337,7 +425,7 @@ class Exchange:
     """Exchange of an agent run: temporary directory (bundles), base commit, host refs."""
 
     tmpdir: Path
-    base: str  # Commit of the worktree state before the agent step
+    base: str  # Commit the container gets as its base — the worktree state above the shallow boundary (#148)
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
     session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
 
@@ -482,8 +570,130 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
     return _git(workdir, "commit-tree", tree, "-p", head, "-m", msg, env=index_env).stdout.decode().strip()
 
 
+def _shallow_base(workdir: str, state: str) -> str:
+    """The worktree state as one parentless commit (#148): the bundle carries the state's tree —
+    not the repository history behind it, so deleted files and old secrets stay on the host. The
+    exchange checks still hold: the container's result descends from this commit, and the host
+    has the commit (its tree equals the state's, so the applied diff is the step's change)."""
+    tree = _git(workdir, "rev-parse", "-q", "--verify", f"{state}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: worktree state before the agent step (shallow base)"
+    return _git(workdir, "commit-tree", tree, "-m", msg, env=_GIT_IDENTITY).stdout.decode().strip()
+
+
+def _boundary_commit(workdir: str, merge_base: str) -> str:
+    """The graft boundary of a shallow exchange (#148): the merge-base tree as one parentless
+    commit. The history below it stays on the host; the grafted history above meets it in the
+    container, so merge-base and three-dot diffs against the extra refs keep working there."""
+    tree = _git(workdir, "rev-parse", "-q", "--verify", f"{merge_base}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: shallow exchange boundary (merge-base tree)"
+    return _git(workdir, "commit-tree", tree, "-m", msg, env=_GIT_IDENTITY).stdout.decode().strip()
+
+
+def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
+    """Rebuild `commits` (a `git rev-list --reverse --topo-order` list) onto `boundary` (#148).
+
+    Every commit keeps its tree, message and author/committer; a parent inside the rebuilt set
+    becomes its rebuilt commit, a parent below the cut becomes `boundary`. Returns the rebuilt tip
+    (the last listed commit) — or `boundary` itself when the list is empty."""
+    rebuilt: dict[str, str] = {}
+    tip = boundary
+    for commit in commits.split():
+        raw = _git(workdir, "cat-file", "commit", commit).stdout.decode(errors="surrogateescape")
+        headers, _, message = raw.partition("\n\n")
+        tree, parents = "", []
+        identities: dict[str, str] = {}
+        for line in headers.split("\n"):
+            key, _, value = line.partition(" ")
+            if key == "tree":
+                tree = value
+            elif key == "parent":
+                parents.append(value)
+            elif key in ("author", "committer"):
+                identities[key] = value
+            # gpgsig lines and their indented continuations are dropped: a rebuilt commit cannot
+            # keep a valid signature.
+        env = dict(_GIT_IDENTITY)
+        for prefix, value in identities.items():
+            try:  # "Name <email> <epoch> <tz>" — kept so `git log`/`git blame` stay meaningful
+                who, date, tz = value.rsplit(" ", 2)
+                name, sep, email = who.rpartition(" <")
+                if sep:
+                    env[f"{prefix}_NAME"], env[f"{prefix}_EMAIL"] = name, email.removesuffix(">")
+                env[f"{prefix}_DATE"] = f"{date} {tz}"
+            except ValueError:
+                pass  # unparseable identity: the sandbox identity stays
+        args = ["commit-tree", tree]
+        for parent in parents:
+            args += ["-p", rebuilt.get(parent, boundary)]
+        rebuilt[commit] = tip = (
+            _git(workdir, *args, env=env, stdin=message.encode(errors="surrogateescape")).stdout.decode().strip()
+        )
+    return tip
+
+
+def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, list[tuple[str, str]]]:
+    """The base commit and the rebuilt extra refs of a shallow exchange (#148).
+
+    With extra refs (the diff base of the step's scripts) the state stays connected to the real
+    history down to its merge-base with them: base and refs are rebuilt (tree, message, author
+    kept) above one parentless boundary commit — the merge-base tree — so `git merge-base <ref>
+    HEAD` and `git diff <ref>...HEAD` work in the container while the history below the boundary
+    stays on the host. A ref that shares no history with the state cannot be grafted; it is not
+    rebuilt (it travels as it is).
+
+    Returns: (base commit, [(ref name, rebuilt tip), ...] for the rebuilt refs)."""
+    if not extra_refs:
+        return _shallow_base(workdir, state), []
+    merge_bases: dict[str, str] = {}
+    for ref in extra_refs:
+        p = _run_git(workdir, "merge-base", ref, state)
+        if p.returncode == 0 and (sha := p.stdout.decode().split()):
+            merge_bases[ref] = sha[0]
+    if not merge_bases:
+        return _shallow_base(workdir, state), []
+    boundary_mb = next(iter(merge_bases.values()))
+    boundary = _boundary_commit(workdir, boundary_mb)
+
+    def chain(exclude: str, tip: str) -> str:
+        return _git(workdir, "rev-list", "--reverse", "--topo-order", f"{exclude}..{tip}").stdout.decode()
+
+    base = _rebuild_chain(workdir, chain(boundary_mb, state), boundary)
+    grafted = [(ref, _rebuild_chain(workdir, chain(mb, ref), boundary)) for ref, mb in merge_bases.items()]
+    return base, grafted
+
+
+def _bundle_exchange(
+    workdir: str, tmpdir: Path, ref: str, extra_refs: tuple[str, ...], grafted: list[tuple[str, str]]
+) -> None:
+    """The exchange's input bundle: the base ref plus the extra refs under their own names.
+
+    The rebuilt refs cannot take their name in the worktree (its real refs stay untouched), so a
+    temporary repo assembles the bundle: it fetches the rebuilt tips — reachable from them is only
+    the grafted history — and bundles them under the names the entrypoint fetches. Refs that were
+    not rebuilt travel from the worktree as they are."""
+    path = str(tmpdir / "base.bundle")
+    if not grafted:
+        _git(workdir, "bundle", "create", "-q", path, ref, *extra_refs)
+        return
+    grafted_refs = dict(grafted)
+    as_is = [name for name in extra_refs if name not in grafted_refs]
+    stage = tmpdir / "stage"
+    stage.mkdir()
+    _git(str(stage), "init", "-q")
+    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip in grafted), *(f"+{name}:{name}" for name in as_is)]
+    _git(str(stage), "fetch", "-q", workdir, *specs)
+    _git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
+
+
 def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
     """Provide the worktree state as a bundle for the container (before `docker run`).
+
+    Shallow (#148): the state goes in above a parentless boundary instead of the full repository
+    history — every file of the state travels, the history below the boundary (deleted files, old
+    secrets) stays on the host. With `extra_refs` (the diff base of the step's scripts) the state
+    stays connected to the real history down to its merge-base with them, so merge-base and
+    three-dot diffs against those refs work in the container; without them the state is one
+    parentless commit.
 
     `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name)."""
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
@@ -491,9 +701,10 @@ def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] 
     try:
         reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
-        base = _worktree_commit(workdir, tmpdir)
+        state = _worktree_commit(workdir, tmpdir)
+        base, grafted = _graft(workdir, state, extra_refs)
         _git(workdir, "update-ref", ref, base)
-        _git(workdir, "bundle", "create", "-q", str(tmpdir / "base.bundle"), ref, *extra_refs)
+        _bundle_exchange(workdir, tmpdir, ref, extra_refs, grafted)
         out = tmpdir / "out"
         out.mkdir()
         out.chmod(0o777)  # FABRIKANT_SANDBOX_USER may be ≠ host user; parent directory is 0700

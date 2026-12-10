@@ -32,13 +32,15 @@ header {
 .chatbar-right { display: flex; align-items: center; gap: 8px; }
 .llm-sel { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; }
 .llm-label { color: var(--dim); font-size: 11px; letter-spacing: 1px; }
-#llmselect {
+#llmselect, #llmmodelselect {
   background: var(--panel2); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 8px; font-family: var(--mono); font-size: 12px;
   cursor: pointer; max-width: 260px;
 }
-#llmselect:focus { outline: none; border-color: var(--acc); }
-#llmselect:disabled { opacity: .5; cursor: not-allowed; }
+#llmselect:focus, #llmmodelselect:focus { outline: none; border-color: var(--acc); }
+#llmselect:disabled, #llmmodelselect:disabled { opacity: .5; cursor: not-allowed; }
+/* Model picker (ADR 0052 amendment): only for providers that carry a model list. */
+#llmmodelselect.hidden { display: none; }
 main { flex: 1; display: flex; overflow: hidden; }
 .col {
   overflow-y: auto; padding: 14px;
@@ -515,6 +517,10 @@ a { color: var(--run); }
   border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 13px; }
 #chatinput:focus { outline: none; border-color: var(--accent, #7ee787); }
 .badge.needs_approval { background: #57606a; color: #e3b341; }
+/* Approved, waiting for a project or loop slot (issue #397): decided, so not the approval colours */
+.badge.approval_queued { color: var(--dim); border-color: var(--run); border-style: dashed; }
+.ploopstatus.approval_queued { color: var(--dim); }
+.apprbadge.queuedbadge { background: var(--panel2); color: var(--dim); border: 1px dashed var(--run); cursor: default; }
 
 .statebadge { font-size: 10px; font-family: var(--mono); padding: 1px 6px; border-radius: 8px; border: 1px solid var(--dim); color: var(--dim); }
 .statebadge.paused { color: var(--run); border-color: var(--run); }
@@ -584,11 +590,12 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .conntable { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
 .conntable th { text-align: left; color: var(--dim); font-weight: normal; padding: 4px 8px; border-bottom: 1px solid var(--line); }
 .conntable td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.conntable .connactions { text-align: right; white-space: nowrap; }
+.conntable .connactions { text-align: right; }
+.conntable .connactions button { white-space: nowrap; }
 .connform { display: grid; grid-template-columns: 130px 1fr; gap: 8px 10px; align-items: center;
   border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; background: var(--panel); }
 .connform h3 { grid-column: 1 / -1; margin: 0; font-size: 13px; }
-.connform input[type=text], .connform input[type=password], .connform select {
+.connform input[type=text], .connform input[type=password], .connform select, .connform textarea {
   width: 100%; box-sizing: border-box; background: #0a0c0e; color: var(--text);
   border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-family: var(--mono); }
 .connform .connbuttons { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
@@ -596,6 +603,12 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .connform .connnote { color: var(--dim); font-size: 0.85em; margin-top: -4px; }
 .connform .connhint { color: var(--warn); font-size: 0.85em; }
 .connform label.inline { display: flex; gap: 6px; align-items: center; }
+/* LLM model-list editor (ADR 0052 amendment): one row per model (id, default radio, remove). */
+.connform .connmodels-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.connform #cf-modelslist { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.connform .connmodelrow { display: flex; gap: 6px; align-items: center; width: 100%; }
+.connform .connmodelrow .cm-id { flex: 1; min-width: 0; }
+.connform .connmodelrow .cm-default { white-space: nowrap; flex: none; }
 
 /* Spec changes (ADR 0078 stage 3): badge, diff beside the complete new spec */
 .propbadge { margin-left: 4px; }
@@ -678,6 +691,19 @@ button[aria-busy="true"]::before {
 }
 @keyframes fabrikant-spin { to { transform: rotate(360deg); } }
 
+/* Project memory (ADR 0079): the list and a memory's page reuse the inbox layout; content and versions. */
+.memcontent { margin: 6px 0; }
+.memcontent .memhead { margin-bottom: 4px; }
+.memcontent .memtitle { font-weight: 700; color: var(--text); }
+.membody { white-space: pre-wrap; word-break: break-word; background: var(--panel2); border: 1px solid var(--line); padding: 6px; margin: 4px 0; }
+.memversion { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+.memversion summary { cursor: pointer; }
+.memhisthead { font-family: var(--mono); font-size: 13px; margin: 14px 0 4px; }
+.badge.memactive { color: var(--ok); border-color: var(--ok); }
+.badge.memexpired, .badge.memsuperseded { color: var(--dim); border-color: var(--line); }
+.mcgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin: 8px 0; }
+.mcreason { white-space: pre-wrap; }
+.mcsimilar { margin: 4px 0; padding-left: 18px; }
 /* Dashboard view (dashboard.js): stat tiles, chart panels, per-loop table */
 .dashview { flex: 1; }
 .dashhead, .dashtablehead { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
@@ -712,3 +738,11 @@ button[aria-busy="true"]::before {
   .dashgrid { grid-template-columns: minmax(0, 1fr); }
   .dashpanel.wide { grid-column: auto; }
 }
+
+/* The test result is a long free-form message: keep it off the button line (a long error must not
+   stretch the nowrap cell and push the table out of the panel) — it wraps on its own line below. */
+.conntestresult { display: block; margin: 2px 0 0 auto; max-width: 42ch; font-size: 12px; color: var(--dim);
+  white-space: normal; overflow-wrap: anywhere; text-align: right; }
+.conntestresult.ok { color: var(--ok); }
+.conntestresult.fail { color: var(--err); }
+.conntestresult.unverified { color: var(--warn); }

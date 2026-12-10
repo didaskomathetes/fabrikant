@@ -31,6 +31,12 @@ class RunStatus(StrEnum):
     REJECTED = "rejected"
 
 
+#: Display state (not a stored status) of an approved run that waits for a free slot: status ``needs_approval`` with
+#: ``approval_queued`` set (ADR 0015). Run lists show it and the run search filters on it, apart from the runs that
+#: await a human (issue #397).
+APPROVAL_QUEUED_VIEW = "approval_queued"
+
+
 class StepStatus(StrEnum):
     """Status of a step."""
 
@@ -76,6 +82,15 @@ class DecisionStatus(StrEnum):
     FAILED = "failed"
     STALE = "stale"
     WITHDRAWN = "withdrawn"
+
+
+class MemoryStatus(StrEnum):
+    """State of one version of a project memory (ADR 0079, decision 1): the newest version of a memory is ``active``
+    or ``expired``; every older one is ``superseded``. Content never changes in place, only this status."""
+
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    EXPIRED = "expired"
 
 
 class FailureKind(StrEnum):

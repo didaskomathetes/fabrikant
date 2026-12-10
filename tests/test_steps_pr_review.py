@@ -30,7 +30,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
 
     ``heads``: Sequenz der PR-Head-SHAs, die GitHub nacheinander meldet
     (letzter Wert bleibt stehen); Default: sofort der gepushte Commit."""
-    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0}
+    calls = {"reviews": [], "llm_reviews": 0, "fixes": 0, "git": [], "get_pr_calls": 0, "diffs": 0, "prompts": []}
     heads = list(heads or [PUSHED_SHA])
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
     monkeypatch.setattr(pr_review, "_HEAD_SYNC_INTERVAL_S", 0)
@@ -55,6 +55,7 @@ def _patch(monkeypatch, verdicts, git_status="M f.txt", heads=None):
     monkeypatch.setattr(gitops, "_gh_api", _api)
 
     def _agent(ctx, step, emit, backend, prompt):
+        calls["prompts"].append(prompt)
         if "You are the developer" in prompt:  # Fix-Runde
             calls["fixes"] += 1
             return {"ok": True, "output": "fixed", "usage": {"total_tokens": 1}}
@@ -114,8 +115,10 @@ def test_head_sync_timeout_fails_without_stale_review(monkeypatch, tmp_path):
 # ---------------------------------------------------------------- Verdict-Pfade
 def test_approves_first_round(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [APPROVED])
-    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
+    assert pr_review.VERIFIED_HEAD_CTX not in ctx  # nothing pushed: the trigger's head stays the bound one
     assert "approved" in res["summary"]
     assert len(calls["reviews"]) == 1
     token, payload = calls["reviews"][0]
@@ -126,8 +129,11 @@ def test_approves_first_round(monkeypatch, tmp_path):
 
 def test_fix_round_then_approve(monkeypatch, tmp_path):
     calls = _patch(monkeypatch, [CHANGES, APPROVED])
-    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    ctx = _ctx(tmp_path)
+    res = pr_review._step_pr_review(ctx, {"repo": "o/r", "model": "m2"}, lambda m: None)
     assert res["ok"] is True
+    # the approved head is the run's own fix push: a later pr_merge may queue it (merge queue head binding)
+    assert ctx[pr_review.VERIFIED_HEAD_CTX] == PUSHED_SHA
     assert calls["fixes"] == 1
     assert len(calls["reviews"]) == 2
     assert calls["reviews"][0][1]["event"] == "REQUEST_CHANGES"
@@ -135,6 +141,27 @@ def test_fix_round_then_approve(monkeypatch, tmp_path):
     # Fix-Runde hat commited + gepusht
     assert ("add", ":/") in calls["git"]  # repo-weit, nicht nur der Subpfad
     assert ("push", "origin", "dev") in calls["git"]
+
+
+@pytest.mark.parametrize(
+    ("pr_number", "head", "pushed", "recorded"),
+    [
+        (7, PUSHED_SHA, PUSHED_SHA, True),  # own fix push, approved
+        (7, "other", PUSHED_SHA, False),  # someone else's head was approved: never recorded
+        (7, PUSHED_SHA, "", False),  # nothing pushed (round 1)
+        (8, PUSHED_SHA, PUSHED_SHA, False),  # not the trigger's PR: the merge binding does not apply
+    ],
+)
+def test_record_own_head(tmp_path, pr_number, head, pushed, recorded):
+    ctx = _ctx(tmp_path)
+    pr_review._record_own_head(ctx, pr_number, head, pushed)
+    assert (pr_review.VERIFIED_HEAD_CTX in ctx) is recorded
+
+
+def test_verified_head_var_is_reserved():
+    from fabrikant.spec_expand import RESERVED_VARS
+
+    assert pr_review.VERIFIED_HEAD_CTX in RESERVED_VARS
 
 
 def test_review_prompt_includes_issue_requirements(monkeypatch, tmp_path):
@@ -240,6 +267,75 @@ def test_unparseable_verdict_exhausts_retries(monkeypatch, tmp_path):
     assert res["ok"] is False
     assert "kein Verdict" in res["summary"]
     assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
+
+
+# ---------------------------------------------------------------- Findings ohne Text (Issue #297)
+ALT_KEY_CHANGES = json.dumps(
+    {
+        "verdict": "changes_requested",
+        "findings": [{"severity": "high", "description": "bug in a.py"}],
+        "summary": "fix it",
+    }
+)
+NO_TEXT_CHANGES = json.dumps({"verdict": "changes_requested", "findings": [{"severity": "high"}], "summary": "fix it"})
+EMPTY_PROSE_CHANGES = json.dumps(
+    {"verdict": "changes_requested", "findings": [""], "summary": "fix it"}
+)  # a prose entry with no text at all (#297)
+
+
+def test_finding_alt_key_posted_with_text(monkeypatch, tmp_path):
+    """A finding under ``description`` instead of ``text`` keeps its text — the review
+    body and the fix prompt never carry an empty ``- [high]`` line."""
+    calls = _patch(monkeypatch, [ALT_KEY_CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    body = calls["reviews"][0][1]["body"]
+    assert "bug in a.py" in body
+    assert "- [high] \n" not in body and "- [high]" not in body.replace("- [high] bug in a.py", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt
+    assert "- [high] \n" not in fix_prompt
+
+
+def test_finding_without_text_retried_then_verdict_used(monkeypatch, tmp_path):
+    """A finding with no text at all invalidates the verdict → bounded retry; the
+    retry's verdict is used, no empty finding reaches the review or the fix round."""
+    calls = _patch(monkeypatch, [NO_TEXT_CHANGES, CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["llm_reviews"] == 3  # round 1: attempt 1 rejected (no text) + retry; round 2 approves
+    assert calls["fixes"] == 1
+    for _, payload in calls["reviews"]:
+        assert "- [high] \n" not in payload.get("body", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt  # the retry's real finding, not an empty line
+
+
+def test_finding_without_text_exhausts_retries_fails(monkeypatch, tmp_path):
+    """Every attempt carries a text-less finding → the round fails and nothing is
+    posted; an empty finding line never reaches a reviewer or a fix agent."""
+    calls = _patch(monkeypatch, [NO_TEXT_CHANGES])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is False
+    assert "kein Verdict" in res["summary"]
+    assert calls["llm_reviews"] == 1 + pr_review.VERDICT_RETRIES
+    assert calls["reviews"] == []
+    assert calls["fixes"] == 0
+
+
+def test_textless_prose_finding_retried_no_empty_line(monkeypatch, tmp_path):
+    """A prose finding with no text (empty string) invalidates the verdict like a
+    text-less dict finding: bounded retry, and neither the posted review body nor the
+    fix prompt carries an empty ``- [medium]`` line."""
+    calls = _patch(monkeypatch, [EMPTY_PROSE_CHANGES, CHANGES, APPROVED])
+    res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2"}, lambda m: None)
+    assert res["ok"] is True
+    assert calls["llm_reviews"] == 3  # attempt 1 rejected (no text) + retry; round 2 approves
+    for _, payload in calls["reviews"]:
+        assert "- [medium]" not in payload.get("body", "")
+    fix_prompt = next(p for p in calls["prompts"] if "You are the developer" in p)
+    assert "bug in a.py" in fix_prompt  # the retry's real finding, not an empty line
+    assert "- [medium]" not in fix_prompt
 
 
 def test_backend_error_fails(monkeypatch, tmp_path):
@@ -1175,8 +1271,75 @@ def test_reviewer_step_defaults_and_opt_in():
     assert s["permissions"] == [dict(r) for r in pr_review.REVIEWER_PERMISSIONS]
     assert "tools" not in s and base == {}
     assert pr_review._reviewer_step({"tools": "Read"}, "claude_code")["tools"] == "Read"
-    assert "tools" not in pr_review._reviewer_step({}, "copilot")  # no read-only default (docs/backends.md)
+    copilot = pr_review._reviewer_step({}, "copilot")
+    assert "tools" not in copilot and copilot["available_tools"] == pr_review.REVIEWER_TOOLS_COPILOT
+    assert pr_review._reviewer_step({}, "codex")["sandbox"] == pr_review.REVIEWER_SANDBOX_CODEX
     assert pr_review._reviewer_step({"permissions": []}, "opencode")["permissions"] == []
+
+
+def _reviewer_cmd(monkeypatch, backend: str, step: dict | None = None) -> list[str]:
+    """The CLI command line the review round's step def produces on a one-shot backend."""
+    from fabrikant.backends._oneshot import OneShotCliBackend
+    from fabrikant.backends.registry import create_backend
+
+    monkeypatch.setenv("FABRIKANT_COPILOT_TOOLS", "shell,write")  # builder env defaults must not leak in
+    monkeypatch.setenv("FABRIKANT_CODEX_SANDBOX", "danger-full-access")
+    review_step = pr_review._reviewer_step(step or {"model": "m2"}, backend)
+    be = create_backend(backend, review_step, "", "m2", 900)
+    assert isinstance(be, OneShotCliBackend)
+    return be._build_cmd()
+
+
+def test_reviewer_cmd_claude_code_is_read_only(monkeypatch):
+    """claude_code: only Read/Grep/Glob exist, and the workdir's settings, hooks and MCP servers stay off."""
+    from fabrikant.backends.claude_code import RESTRICTED_FLAGS
+
+    cmd = _reviewer_cmd(monkeypatch, "claude_code")
+    assert cmd[cmd.index("--tools") + 1] == pr_review.REVIEWER_TOOLS_CLAUDE_CODE
+    joined = " ".join(cmd)
+    assert " ".join(RESTRICTED_FLAGS) in joined
+    assert "bypassPermissions" not in joined
+
+
+def test_reviewer_cmd_copilot_is_read_only(monkeypatch):
+    """copilot: a hard limit on read-only tools instead of the backend default `--allow-all-tools`."""
+    cmd = _reviewer_cmd(monkeypatch, "copilot")
+    assert f"--available-tools={pr_review.REVIEWER_TOOLS_COPILOT}" in cmd
+    assert "--allow-all-tools" not in cmd
+    assert "--allow-tool=shell,write" not in cmd
+    assert "--disable-builtin-mcps" in cmd
+
+
+def test_reviewer_cmd_codex_is_read_only(monkeypatch):
+    """codex: the read-only sandbox, whatever the installation's builder sandbox is."""
+    cmd = _reviewer_cmd(monkeypatch, "codex")
+    assert cmd[cmd.index("--sandbox") + 1] == pr_review.REVIEWER_SANDBOX_CODEX
+
+
+def test_reviewer_cmd_explicit_opt_in_wins(monkeypatch):
+    """A spec that restricts (or widens) the reviewer itself keeps its choice."""
+    cmd = _reviewer_cmd(monkeypatch, "codex", {"model": "m2", "sandbox": "workspace-write"})
+    assert cmd[cmd.index("--sandbox") + 1] == "workspace-write"
+    cmd = _reviewer_cmd(monkeypatch, "copilot", {"model": "m2", "tools": "shell(git:*)"})
+    assert "--allow-tool=shell(git:*)" in cmd and "--allow-all-tools" not in cmd
+
+
+def test_every_registered_backend_has_a_read_only_reviewer():
+    """A new adapter must declare its read-only review mode (or pr_review refuses it)."""
+    from fabrikant.backends.registry import ADAPTERS
+
+    assert set(ADAPTERS) <= set(pr_review.READ_ONLY_REVIEWER)
+
+
+def test_backend_without_read_only_mode_refuses(monkeypatch, tmp_path):
+    """Fail closed: no read-only default → pr_review refuses before any host call, unless the step restricts."""
+    monkeypatch.delitem(pr_review.READ_ONLY_REVIEWER, "copilot")
+    monkeypatch.setattr(pr_review, "get_provider", lambda *a, **k: pytest.fail("host contacted"))
+    with pytest.raises(ConfigError) as exc:
+        pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "backend": "copilot"}, lambda m: None)
+    assert str(exc.value) == t("steps.pr_review.reviewer_not_read_only", backend="copilot")
+    assert pr_review._reviewer_step({"tools": "view"}, "copilot")["tools"] == "view"
+    assert pr_review._reviewer_step({"permissions": []}, "copilot")["permissions"] == []
 
 
 def test_reviewer_permissions_map_to_opencode_rules():
@@ -1189,7 +1352,7 @@ def test_reviewer_permissions_map_to_opencode_rules():
         assert rules[tool] == {"*": "deny"}
 
 
-@pytest.mark.parametrize("backend", ["claude_code", "copilot", "opencode"])
+@pytest.mark.parametrize("backend", ["claude_code", "copilot", "opencode", "codex"])
 def test_fix_round_is_not_read_only(monkeypatch, tmp_path, backend):
     """The builder keeps its defaults on every backend: no reviewer rules, no read-only tools."""
     _patch(monkeypatch, [CHANGES, APPROVED])
@@ -1198,7 +1361,7 @@ def test_fix_round_is_not_read_only(monkeypatch, tmp_path, backend):
     pr_review._step_pr_review(_ctx(tmp_path), step, lambda m: None)
     fixes = [s for s, p in seen if "You are the developer" in p]
     assert len(fixes) == 1
-    assert "permissions" not in fixes[0] and "tools" not in fixes[0]
+    assert not {"permissions", "tools", "available_tools", "sandbox"} & set(fixes[0])
 
 
 @pytest.mark.parametrize("backend", ["opencode", "claude_code", "copilot"])
@@ -1254,7 +1417,7 @@ def test_neutralise_mentions_breaks_mentions_keeps_allowed():
     (case-insensitive); `#123` references and bare links are left as they are."""
     text = "cc @someone and @org/team, see #123 and https://x.test/a (mail: a@b.test)"
     out = pr_review._neutralise_mentions(text, frozenset({"pr-author"}))
-    zwsp = pr_review._ZWSP
+    zwsp = pr_review.ZWSP
     assert f"@{zwsp}someone" in out
     assert f"@{zwsp}org" in out and f"/{zwsp}team" not in out  # only the `@` is broken
     assert "#123" in out and "https://x.test/a" in out and "a@b.test" in out
@@ -1301,7 +1464,7 @@ def test_mentions_and_images_are_sanitised_in_posted_review(monkeypatch, tmp_pat
         }
     )
     payload = _run_with_verdict(monkeypatch, tmp_path, verdict)
-    zwsp = pr_review._ZWSP
+    zwsp = pr_review.ZWSP
     assert f"@{zwsp}someone" in payload["body"] and f"@{zwsp}team" in payload["body"]
     assert f"@{zwsp}org" in payload["body"]
     assert "![img]" not in payload["body"] and "[img](https://x.test/i.png)" in payload["body"]
@@ -1339,7 +1502,7 @@ def test_allowed_mentions_and_pr_author_keep_their_mention(monkeypatch, tmp_path
         lambda m: None,
     )
     body = calls["reviews"][0][1]["body"]
-    assert "@pr-author" in body and "@Operator" in body and pr_review._ZWSP not in body
+    assert "@pr-author" in body and "@Operator" in body and pr_review.ZWSP not in body
 
 
 def test_spec_rejects_non_list_allowed_mentions():

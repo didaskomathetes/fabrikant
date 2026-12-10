@@ -349,6 +349,49 @@ def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_pat
     assert data["active"] == "hz"
 
 
+def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp_path):
+    """ADR 0052 amendment: POST /api/llm accepts ``model`` next to ``provider`` and the choice is
+    persisted; GET reflects both. The model drives the chat/llm completions (active_provider)."""
+    from fabrikant import llm
+
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "local")
+    monkeypatch.setenv("FABRIKANT_LLM_LOCAL_URL", "http://l/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_LOCAL_MODEL", "default-model")
+    try:
+        status, body, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "picked"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 200, body
+        data = json.loads(body)
+        assert data["active"] == "local" and data["active_model"] == "picked"
+        assert llm.active_chat_provider()["model"] == "picked"  # the override flows into completions
+        # A restart reads the persisted choice back (one provider, one model).
+        llm.reset_cache()
+        assert llm.active_name() == "local" and llm.active_model() == "picked"
+        # Without a model the provider default applies again.
+        status, body, _ = _req(
+            f"{fabrikant_url}/api/llm", "POST", {"provider": "local"}, {"Content-Type": "application/json"}
+        )
+        assert status == 200, body
+        assert json.loads(body)["active_model"] == ""
+        assert llm.active_chat_provider()["model"] == "default-model"
+        # A model id with a control character is rejected (it would corrupt state/active_llm).
+        status, _, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "a\nb"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 400
+    finally:
+        llm.reset_cache()
+
+
 def test_get_spec_yaml(fabrikant_url):
     status, body, headers = _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")
     assert status == 200
@@ -973,6 +1016,28 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 404
 
 
+def test_connection_test_endpoint(fabrikant_url, monkeypatch):
+    from fabrikant import connection_check
+
+    _put_conn(fabrikant_url, "oc", CONN_BODY)
+    seen = []
+    monkeypatch.setattr(
+        connection_check,
+        "create_backend",
+        lambda *a: seen.append(a) or type("B", (), {"health": lambda self: True, "diagnose": lambda self: None})(),
+    )
+    status, body, _ = _req(f"{fabrikant_url}/api/connections/oc/test", "POST")
+    data = json.loads(body)
+    assert status == 200 and data["ok"] is True and isinstance(data["elapsed_ms"], int)
+    assert "pw-secret-123" not in body and seen  # the stored secret reaches the backend, never the answer
+    status, _, _ = _req(f"{fabrikant_url}/api/connections/nope/test", "POST")
+    assert status == 404
+    # ``kind`` picks between connections of the same name: `oc` is an agent connection only.
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=agent", "POST")[0] == 200
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=llm", "POST")[0] == 404
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=bogus", "POST")[0] == 404
+
+
 def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
     """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
     (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""
@@ -984,7 +1049,14 @@ def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
     status, resp, _ = _get(f"{fabrikant_url}/api/llm")
     assert status == 200
     free = next(p for p in json.loads(resp)["providers"] if p["name"] == "free")
-    assert free == {"name": "free", "url": "", "cli": "opencode", "model": "deepseek-v4.1-flash-free", "has_key": False}
+    assert free == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "models": [],
+        "has_key": False,
+    }
     status, _, _ = _req(f"{fabrikant_url}/api/llm", "POST", {"provider": "free"}, {"Content-Type": "application/json"})
     assert status == 200
 
@@ -1000,6 +1072,61 @@ def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_
 def test_connections_put_invalid_is_400(fabrikant_url):
     status, body, _ = _put_conn(fabrikant_url, "oc", {**CONN_BODY, "driver": "nope"})
     assert status == 400 and "unbekannt" in json.loads(body)["error"]
+
+
+def test_connections_put_roundtrips_the_models_list(fabrikant_url):
+    """ADR 0052 amendment: PUT carries ``models`` (id + optional pricing), GET shows them back;
+    an update without ``models`` keeps the stored list, an explicit empty list clears it."""
+    body = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1",
+        "model": "qwen-big",
+        "models": [{"id": "qwen-big"}, {"id": "qwen-small", "input_usd_per_mtok": 0.5}],
+    }
+    status, resp, _ = _put_conn(fabrikant_url, "multi", body)
+    assert status == 200, resp
+    assert json.loads(resp)["connection"]["models"] == body["models"]
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == body["models"]  # the pricing fields survive the round trip
+    # An update without ``models`` (e.g. only the endpoint changes) keeps the stored list.
+    status, _, _ = _put_conn(
+        fabrikant_url, "multi", {k: v for k, v in body.items() if k != "models"} | {"endpoint": "http://o/v1"}
+    )
+    assert status == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == body["models"] and got["endpoint"] == "http://o/v1"
+    # An explicit empty list clears it.
+    status, _, _ = _put_conn(fabrikant_url, "multi", {**body, "models": []})
+    assert status == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == []
+
+
+def test_connections_put_models_listed_for_the_chat_picker(fabrikant_url):
+    """The chat model picker reads GET /api/llm: each provider carries its ``models`` list."""
+    body = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1",
+        "model": "a",
+        "models": [{"id": "a"}, {"id": "b"}],
+    }
+    assert _put_conn(fabrikant_url, "multi", body)[0] == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    prov = next(p for p in json.loads(resp)["providers"] if p["name"] == "multi")
+    assert prov["models"] == [{"id": "a"}, {"id": "b"}]
+    assert prov["model"] == "a"  # the default model stays independent of the list
+
+
+def test_connections_put_bad_models_is_400(fabrikant_url):
+    status, body, _ = _put_conn(fabrikant_url, "multi", {**CONN_BODY, "models": [{"no_id": 1}]})
+    assert status == 400 and "id" in json.loads(body)["error"]
+    status, body, _ = _put_conn(fabrikant_url, "multi", {**CONN_BODY, "models": "not-a-list"})
+    assert status == 400
 
 
 def test_connections_writes_need_admin_reads_need_viewer():
