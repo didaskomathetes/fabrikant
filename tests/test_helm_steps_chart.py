@@ -137,12 +137,24 @@ def test_the_allowlist_configmap_is_empty_by_default(needs_helm):
 def test_the_configmap_name_is_dns1123_for_an_underscored_installation(needs_helm):
     """Issue: `installation` is a label value and may carry '_' and uppercase — the raw value is not a
     valid ConfigMap name (DNS-1123). The chart normalizes it exactly like the server
-    (fabrikant.k8s.manifests._configmap_slug): lowercase, every run outside [a-z0-9] → '-' — so chart
-    and server compute one valid name."""
+    (fabrikant.k8s.manifests._configmap_slug): lowercase, every run outside [a-z0-9] → '-', plus the first
+    8 hex digits of the SHA-256 of the raw installation — so chart and server compute one valid name."""
     [cm] = _by_name(_render("--set", "installation=my_inst"), "ConfigMap").values()
-    assert cm["metadata"]["name"] == "my-inst-egress-allowlist"
+    assert cm["metadata"]["name"] == "my-inst-0fc3b70f-egress-allowlist"
     assert cm["metadata"]["name"] == manifests.allowlist_configmap(
         K8sSettings(namespace="steps", installation="my_inst")
+    )
+
+
+def test_the_configmap_name_separates_installations_that_normalize_alike(needs_helm):
+    """Issue review round 3: `Prod`/`prod` and `a_b`/`a.b` are accepted installation values (label-value
+    regex, chart schema) and must not share one ConfigMap — the hash of the raw installation keeps them
+    apart, chart and server alike."""
+    [cm_prod] = _by_name(_render("--set", "installation=Prod"), "ConfigMap").values()
+    [cm_lower] = _by_name(_render("--set", "installation=prod"), "ConfigMap").values()
+    assert cm_prod["metadata"]["name"] != cm_lower["metadata"]["name"]
+    assert cm_prod["metadata"]["name"] == manifests.allowlist_configmap(
+        K8sSettings(namespace="steps", installation="Prod")
     )
 
 

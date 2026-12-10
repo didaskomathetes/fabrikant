@@ -61,11 +61,15 @@ capabilities:
    derived from `installation` (the server's FABRIKANT_K8S_INSTALLATION) because the server must compute it
    without knowing this release's name. ConfigMap names are DNS-1123 (lowercase alphanumerics and '-'), but
    `installation` is a label value that may carry '_' and uppercase — so it is normalized exactly like
-   fabrikant.k8s.manifests._configmap_slug (lowercase, every run outside [a-z0-9] → '-'), and chart and server
-   compute one valid name. */}}
+   fabrikant.k8s.manifests._configmap_slug (lowercase, every run outside [a-z0-9] → '-', then '-' + the first
+   8 hex digits of the SHA-256 of the raw installation, so installations differing only in case or
+   punctuation — Prod/prod, a_b/a.b — cannot share one ConfigMap), and chart and server compute one valid,
+   collision-free name. */}}
 {{- define "steps.allowlistConfigMap" -}}
-{{- $inst := .Values.installation | toString | lower -}}
-{{- printf "%s-egress-allowlist" (regexReplaceAll "[^a-z0-9]+" $inst "-") -}}
+{{- $inst := .Values.installation | toString -}}
+{{- $slug := regexReplaceAll "[^a-z0-9]+" (lower $inst) "-" -}}
+{{- $hash := $inst | sha256sum | trunc 8 -}}
+{{- printf "%s-%s-egress-allowlist" $slug $hash -}}
 {{- end }}
 
 {{/* Chat pods (fabrikant.k8s.manifests.CHAT_COMPONENT) and their check pod: only the chat proxy. */}}

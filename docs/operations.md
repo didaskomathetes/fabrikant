@@ -68,8 +68,10 @@ The egress allowlist is read by one loader (`fabrikant.egress.load_allowlist`, A
 `FABRIKANT_EGRESS_ALLOWLIST` (plus the optional `FABRIKANT_EGRESS_ALLOWLIST_FILE`): the proxy's filter file and
 the check of an LLM connection's endpoint host. On Kubernetes the *value* lives in one place: the Helm value
 `egressProxy.allowlist` of [deploy/helm/fabrikant-steps](../deploy/helm/fabrikant-steps/README.md), which the
-chart renders once into the ConfigMap `<installation>-egress-allowlist`
-(`fabrikant.k8s.manifests.allowlist_configmap` computes the same name from `FABRIKANT_K8S_INSTALLATION`). The
+chart renders once into the ConfigMap `<installation-slug>-<hash>-egress-allowlist`
+(`fabrikant.k8s.manifests.allowlist_configmap` computes the same name from `FABRIKANT_K8S_INSTALLATION`:
+slug of the installation plus a short hash of its raw value, so installations differing only in case or
+punctuation — `Prod`/`prod`, `a_b`/`a.b` — cannot share one allowlist; ADR 0082). The
 proxy's init container — which renders the filter at start — and the execution pods (the worker's env) read
 that one key, so the worker's env, the proxy filter and the init container carry the same value and cannot
 disagree; there is no second list to keep in sync.

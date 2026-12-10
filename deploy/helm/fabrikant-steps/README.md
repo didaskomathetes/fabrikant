@@ -27,9 +27,11 @@ it waits until the Kubernetes API is unreachable and the proxy reachable, checks
 DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
 
 **Allowlist changes — one place, one restart.** `egressProxy.allowlist` (and `chat.allowlist`) is the only list
-to change: the chart renders `egressProxy.allowlist` once into the ConfigMap `<installation>-egress-allowlist`
+to change: the chart renders `egressProxy.allowlist` once into the ConfigMap `<installation-slug>-<hash>-egress-allowlist`
 (the name `fabrikant.k8s.manifests.allowlist_configmap` computes from `FABRIKANT_K8S_INSTALLATION`; both sides
-normalize it — lowercase, `_` and other punctuation become `-` — so it is always a valid DNS-1123 name), and the
+normalize it — lowercase, `_` and other punctuation become `-` — and append a short hash of the raw
+installation, so it is always a valid DNS-1123 name and installations differing only in case or punctuation
+cannot share one — ADR 0082), and the
 proxy's init container — which renders the filter at start — and every execution pod read that one key. The
 execution pods' env, the proxy filter and the init container therefore carry the same value and cannot
 disagree; a host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and
