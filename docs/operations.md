@@ -69,8 +69,10 @@ Each installation has one egress allowlist value (ADR 0051, amendment 2026-12-10
 - **Kubernetes:** the Helm value `egressProxy.allowlist` of
   [deploy/helm/fabrikant-steps](../deploy/helm/fabrikant-steps/README.md) (`chat.allowlist` for the chat proxy).
   Add a host and run `helm upgrade`; it restarts the proxy, which renders its filter at start. Execution pods need
-  no restart. The server does not carry this value, so it skips its check of an LLM connection's endpoint host:
-  a missing host fails only inside the session, after the pod has started, with `ERR_PROXY_TUNNEL: 403 Filtered`.
+  no restart. The server checks an LLM connection's endpoint host against the same value: it reads the chart's
+  ConfigMap through the Kubernetes API (the chart's Role grants `get` on it; the value is reused for 30 s), so a
+  missing host fails when the connection is resolved. A missing or unreadable ConfigMap fails that check closed,
+  as the proxy does not start without it either.
 - **Docker:** `FABRIKANT_EGRESS_ALLOWLIST` (or `FABRIKANT_EGRESS_ALLOWLIST_FILE`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST`
   for the chat proxy) in the server's env. Run `fabrikant egress start` to replace the proxy with the new filter.
   The same variable feeds the endpoint-host check, so a missing host fails when the connection is resolved

@@ -418,6 +418,18 @@ def delete_pods(api: Any, namespace: str, label_selector: str) -> int:
     return len(names)
 
 
+def read_configmap(api: Any, namespace: str, name: str) -> dict[str, str]:
+    """The data of ConfigMap ``name`` (empty when it has none).
+
+    Raises:
+        ClusterError: the API refused or failed the request (also: the ConfigMap does not exist)."""
+    try:
+        cm = api.read_namespaced_config_map(name, namespace, _request_timeout=API_TIMEOUT_S)
+    except ApiException as e:
+        raise _api_error("read configmap", e) from e
+    return dict(cm.data or {})
+
+
 def can_list_pods(api: Any, namespace: str) -> None:
     """Cheap reachability and permission check for ``diagnose()``.
 

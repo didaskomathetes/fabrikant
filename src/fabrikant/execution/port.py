@@ -23,6 +23,8 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
   :meth:`SandboxRuntime.diagnose` says why the runtime cannot work, or ``None``.
+- :meth:`SandboxRuntime.egress_allowlist_env` says where the agent egress proxy of the runtime gets its
+  allowlist from, so the server's pre-flight checks read the same one value (ADR 0051, amendment 2026-12-10).
 - :meth:`SandboxRuntime.has_program` answers whether a program can be started *where the command runs*,
   never on the server when the command runs elsewhere. An isolated runtime cannot look into its image
   before an execution: there a missing program ends the command with exit 127 (126: not executable), the
@@ -120,4 +122,12 @@ class SandboxRuntime(Protocol):
 
         ``None``: only an execution can tell (the program is in the execution image); a missing one then
         ends the command with exit 127."""
+        ...
+
+    def egress_allowlist_env(self) -> Mapping[str, str] | None:
+        """The variables the agent egress proxy of this runtime renders its allowlist from
+        (:func:`fabrikant.egress.load_allowlist` reads them), or ``None`` when that is this process's own env.
+
+        Raises:
+            SandboxError: the runtime's allowlist value cannot be read (callers fail closed, like the proxy)."""
         ...

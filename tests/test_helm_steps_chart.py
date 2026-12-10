@@ -9,7 +9,6 @@ binary (the ``needs_helm`` fixture in ``conftest.py``: skipped without it, or fa
 
 from __future__ import annotations
 
-import hashlib
 import re
 import subprocess
 import tomllib
@@ -85,11 +84,15 @@ def test_proxy_and_check_pods_meet_the_restricted_standard(needs_helm):
     assert pods[1]["containers"][0]["command"] == ["python", "-I", "-m", "fabrikant.k8s.netcheck"]
 
 
-def test_executor_role_is_limited_to_pods_and_exec(needs_helm):
+def test_executor_role_is_limited_to_pods_exec_and_the_allowlist(needs_helm):
     assert not _by_name(_render(), "Role")  # no account named: no Role
     objects = _render(*EXECUTOR)
     [role] = _by_name(objects, "Role").values()
-    assert {tuple(r["resources"]) for r in role["rules"]} == {("pods",), ("pods/exec",)}
+    assert {tuple(r["resources"]) for r in role["rules"]} == {("pods",), ("pods/exec",), ("configmaps",)}
+    # The server's pre-flight reads the one allowlist value (ADR 0051 amendment 2026-12-10): `get` on that
+    # ConfigMap only, never other ConfigMaps or `list`.
+    [cm_rule] = [r for r in role["rules"] if r["resources"] == ["configmaps"]]
+    assert cm_rule["verbs"] == ["get"] and cm_rule["resourceNames"] == [_allowlist_configmap_name("inst")]
     assert all("*" not in r["verbs"] for r in role["rules"])
     [binding] = _by_name(objects, "RoleBinding").values()
     assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "fabrikant", "namespace": "srv"}]
@@ -117,10 +120,9 @@ def test_the_proxy_cannot_reach_special_purpose_ranges_by_default(needs_helm):
 
 # ── the installation's one egress allowlist value (ADR 0051 amendment 2026-12-10) ──
 def _allowlist_configmap_name(installation: str) -> str:
-    """What `steps.allowlistConfigMap` must render: DNS-1123 slug of the installation plus the first 8 hex digits of
-    the SHA-256 of the raw installation."""
-    slug = re.sub("[^a-z0-9]+", "-", installation.lower())
-    return f"{slug}-{hashlib.sha256(installation.encode()).hexdigest()[:8]}-egress-allowlist"
+    """The server's name of the ConfigMap (fabrikant.k8s.manifests.allowlist_configmap): the chart's
+    `steps.allowlistConfigMap` must render the same, or the server's pre-flight reads another (or no) value."""
+    return manifests.allowlist_configmap(K8sSettings(namespace="steps", installation=installation))
 
 
 def test_the_allowlist_configmap_carries_the_one_value(needs_helm):
@@ -156,6 +158,7 @@ def test_the_configmap_name_separates_installations_that_slug_alike(needs_helm):
         [cm_a] = _by_name(_render("--set", f"installation={a}"), "ConfigMap").values()
         [cm_b] = _by_name(_render("--set", f"installation={b}"), "ConfigMap").values()
         assert cm_a["metadata"]["name"] != cm_b["metadata"]["name"]
+        assert cm_a["metadata"]["name"] == _allowlist_configmap_name(a)
 
 
 # ── the chat profile (ADR 0078 "Chat copilot") ──

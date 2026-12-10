@@ -826,6 +826,8 @@ MESSAGES: dict[str, str] = {
     "k8s.settings.installation_missing": "Kubernetes-Sandbox-Runtime: {var} ist nicht gesetzt (ein Name, der unter den Servern im selben Namespace eindeutig ist)",
     "sandbox.runtime_unavailable": "die Sandbox-Runtime war nicht erreichbar (Exit {code}): kein Ergebnis zurückgekommen",
     "k8s.runtime.cleanup_failed": "Kubernetes-Sandbox-Runtime: Entfernen der Pods ({selector}) fehlgeschlagen: {error}",
+    "k8s.runtime.allowlist_unreadable": "Egress-Allowlist aus ConfigMap {name} im Namespace {namespace} nicht lesbar ({error}); ohne sie startet auch der Egress-Proxy nicht. Steps-Chart (deploy/helm/fabrikant-steps) für diese Installation installieren oder aktualisieren und das Konto dieses Servers in `executor.serviceAccounts` eintragen",
+    "k8s.runtime.allowlist_key_missing": "Schlüssel {key} fehlt",
     "k8s.runtime.unreachable": "Pods im Namespace {namespace} können nicht gelistet werden: {error}",
     "k8s.settings.isolation_needs": "Kubernetes-Sandbox-Runtime: {var} ist bei Netzwerk-Isolation Pflicht ({isolation_var}=off schaltet sie ab)",
     "k8s.settings.proxy_unresolved": "Kubernetes-Sandbox-Runtime: der Host {host} des Egress-Proxys löst hier nicht auf: {error}",

@@ -346,13 +346,50 @@ def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://api.github.com/v1"
 
 
-def test_config_skips_the_endpoint_host_check_on_kubernetes(conn, monkeypatch):
-    """ADR 0051 amendment 2026-12-10: on Kubernetes the server does not carry the chart value, so the check is
-    skipped; the proxy alone enforces the allowlist and a refusal names the host and the setting."""
-    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # only the built-in allowlist (github.com, …)
+class _K8sRuntime:
+    """Stands in for the Kubernetes runtime: the steps chart's ConfigMap value, or an unreadable one."""
+
+    def __init__(self, value: str | None) -> None:
+        self.value = value
+
+    def egress_allowlist_env(self) -> dict[str, str]:
+        if self.value is None:
+            raise sandbox.SandboxError("cannot read the egress allowlist from ConfigMap inst-x-egress-allowlist")
+        return {egress.ALLOWLIST_VAR: self.value}
+
+
+def _on_kubernetes(monkeypatch, value: str | None) -> None:
     monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
-    cfg = OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the built-in allowlist
-    assert cfg.base_url == "https://llm.example/v1"
+    monkeypatch.setattr(opencode_cli, "create_runtime", lambda: _K8sRuntime(value))
+
+
+def test_config_checks_the_endpoint_host_against_the_chart_value_on_kubernetes(conn, monkeypatch):
+    """Issue #239 AC1 (ADR 0051 amendment 2026-12-10): on Kubernetes the pre-flight reads the steps chart's one
+    value (the ConfigMap the proxy renders its filter from), never the server's own env."""
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "llm.example")  # a second list on the server: ignored
+    _on_kubernetes(monkeypatch, "")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the chart value
+    assert "egressProxy.allowlist" in str(exc.value) and "helm upgrade" in str(exc.value)
+    assert egress.ALLOWLIST_VAR not in str(exc.value)
+    monkeypatch.delenv(egress.ALLOWLIST_VAR)
+    _on_kubernetes(monkeypatch, "other.example,llm.example")  # the host added in the one place
+    assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://llm.example/v1"
+
+
+def test_config_fails_closed_when_the_chart_value_cannot_be_read(conn, monkeypatch):
+    """A missing or unreadable ConfigMap keeps the proxy from starting; the pre-flight refuses as well."""
+    _on_kubernetes(monkeypatch, None)
+    with pytest.raises(connections.InvalidConnection, match="cannot check endpoint host 'llm.example'.*ConfigMap"):
+        OpenCodeConfig.from_connection("lan/qwen")
+
+
+def test_config_off_allowlist_message_on_docker_names_the_env_settings(conn, monkeypatch):
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")
+    assert egress.ALLOWLIST_VAR in str(exc.value) and egress.ALLOWLIST_FILE_VAR in str(exc.value)
+    assert "fabrikant egress start" in str(exc.value)
 
 
 def _event(type_: str, **part) -> str:

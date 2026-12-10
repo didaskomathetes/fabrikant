@@ -826,6 +826,8 @@ MESSAGES: dict[str, str] = {
     "k8s.settings.installation_missing": "Kubernetes sandbox runtime: {var} is not set (a name unique among the servers that share the namespace)",
     "sandbox.runtime_unavailable": "the sandbox runtime could not be reached (exit {code}): no result came back",
     "k8s.runtime.cleanup_failed": "Kubernetes sandbox runtime: removing pods ({selector}) failed: {error}",
+    "k8s.runtime.allowlist_unreadable": "cannot read the egress allowlist from ConfigMap {name} in namespace {namespace} ({error}); the egress proxy does not start without it either. Install or upgrade the steps chart (deploy/helm/fabrikant-steps) for this installation and list this server's account in its `executor.serviceAccounts`",
+    "k8s.runtime.allowlist_key_missing": "key {key} missing",
     "k8s.runtime.unreachable": "cannot list pods in namespace {namespace}: {error}",
     "k8s.settings.isolation_needs": "Kubernetes sandbox runtime: {var} is required while network isolation is on ({isolation_var}=off turns it off)",
     "k8s.settings.proxy_unresolved": "Kubernetes sandbox runtime: the egress proxy host {host} does not resolve here: {error}",

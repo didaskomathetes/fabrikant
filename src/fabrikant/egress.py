@@ -354,13 +354,15 @@ def host_allowed(host: str, env: Mapping[str, str] | None = None, profile: Proxy
     return _covered(host.strip().lower(), allowed)
 
 
-def allowlist_settings(profile: ProxyProfile = AGENT_PROFILE) -> str:
-    """The env setting(s) that control ``profile``'s allowlist outside Kubernetes, human-readable for error
-    messages: the env variable, plus the file variable when the profile has one."""
-    names = [profile.allowlist_var]
-    if profile.allowlist_file_var:
-        names.append(profile.allowlist_file_var)
-    return " or ".join(names)
+def allowlist_setting(profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool = False) -> tuple[str, str]:
+    """The one setting that controls ``profile``'s allowlist in the current runtime, and the step that applies
+    it, for messages: on Kubernetes the steps chart value and ``helm upgrade`` (which restarts the proxy),
+    elsewhere the env variable (or its file variable, when the profile has one) and ``fabrikant egress start``
+    (which replaces the proxy)."""
+    if kubernetes:
+        return f"`{profile.chart_allowlist_value}` (Helm chart fabrikant-steps)", t("egress.apply_helm_upgrade")
+    names = [n for n in (profile.allowlist_var, profile.allowlist_file_var) if n]
+    return " or ".join(f"`{n}`" for n in names), t("egress.apply_egress_start")
 
 
 # Error texts of the sandboxed CLIs when the proxy refused a connection (Node/undici reports
@@ -382,12 +384,7 @@ def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE, *,
     ``host`` is named only when it can be the refused one: a host on the profile's built-in allowlist is always
     let through, so then something else was refused and the hint names no host."""
     host = host.strip().lower()
-    if kubernetes:
-        setting = f"`{profile.chart_allowlist_value}` (Helm chart fabrikant-steps)"
-        apply = t("egress.apply_helm_upgrade")
-    else:
-        setting = f"`{profile.allowlist_var}`"
-        apply = t("egress.apply_egress_start")
+    setting, apply = allowlist_setting(profile, kubernetes=kubernetes)
     if host and not _covered(host, profile.builtin_allowlist):
         return t("egress.proxy_filtered_host", host=host, setting=setting, apply=apply)
     return t("egress.proxy_filtered", setting=setting, apply=apply)

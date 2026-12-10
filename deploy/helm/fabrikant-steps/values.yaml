@@ -79,6 +79,6 @@ chat:
 
 # The accounts that create execution pods here (the server's ServiceAccount), e.g.
 #   - {name: fabrikant, namespace: fabrikant}
-# They get a Role limited to pods and pods/exec in this namespace.
+# They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace.
 executor:
   serviceAccounts: []

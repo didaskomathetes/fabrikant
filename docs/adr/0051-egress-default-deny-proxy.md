@@ -113,10 +113,15 @@ chart's proxy values.
    filter. The chat proxy keeps its own list, `chat.allowlist`. On Docker it stays the server's
    `FABRIKANT_EGRESS_ALLOWLIST` (plus `FABRIKANT_EGRESS_ALLOWLIST_FILE`), which the proxy and the pre-flight
    check both read. Execution pods do not get the value: nothing in them reads it.
-2. **On Kubernetes the server skips the endpoint-host pre-flight check.** The server does not carry the chart
-   value, and checking against its own env would bring back a second list. The proxy alone enforces the
-   allowlist there. The trade-off: an endpoint host missing from the list is no longer reported when the
-   connection is resolved. It fails inside the session, after a pod has started, with
-   `ERR_PROXY_TUNNEL: 403 Filtered`. To make that failure actionable, fabrikant appends a hint naming the
-   setting for the current runtime and how to apply it (`helm upgrade` on Kubernetes, `fabrikant egress start`
-   on Docker), plus the host when the backend knows it and it is not on the built-in list.
+2. **The server's pre-flight reads the same value.** The endpoint-host check of an LLM connection runs on the
+   server and asks the sandbox runtime where its proxy's allowlist comes from: on Kubernetes the runtime reads
+   that ConfigMap through the Kubernetes API (the steps chart grants the server's account `get` on it alone; the
+   value is reused for 30 s), on Docker it is the process env. The server's own `FABRIKANT_EGRESS_ALLOWLIST` is
+   not consulted on Kubernetes. A missing or unreadable ConfigMap fails the check closed with a message naming
+   it, as the proxy, whose init container needs it, does not start without it either. Hosts the pre-flight
+   cannot know (a tool's download, an MCP server) still fail in the session with `ERR_PROXY_TUNNEL: 403
+   Filtered`; fabrikant appends a hint naming the setting and how to apply it (`helm upgrade` on Kubernetes,
+   `fabrikant egress start` on Docker), plus the host when known.
+3. **The one value is the installation's baseline.** It does not rule out future scoped, additive grants on top
+   of it (a host allowed for one run, for one spec or loop, or ad hoc through a decision request). They are not
+   implemented; #431 tracks them.

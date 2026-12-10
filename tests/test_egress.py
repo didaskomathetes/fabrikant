@@ -493,9 +493,12 @@ def test_host_allowed_chat_profile_uses_the_chat_list():
     assert not egress.host_allowed("github.com", env, egress.CHAT_PROFILE)
 
 
-def test_allowlist_settings_names_the_controlling_variables():
-    assert egress.allowlist_settings() == f"{egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
-    assert egress.allowlist_settings(egress.CHAT_PROFILE) == egress.CHAT_ALLOWLIST_VAR
+def test_allowlist_setting_names_the_controlling_setting_per_runtime():
+    setting, apply = egress.allowlist_setting()
+    assert setting == f"`{egress.ALLOWLIST_VAR}` or `{egress.ALLOWLIST_FILE_VAR}`" and "fabrikant egress start" in apply
+    assert egress.allowlist_setting(egress.CHAT_PROFILE)[0] == f"`{egress.CHAT_ALLOWLIST_VAR}`"
+    setting, apply = egress.allowlist_setting(kubernetes=True)
+    assert "egressProxy.allowlist" in setting and "helm upgrade" in apply
 
 
 def test_profile_for_maps_the_session_egress_values():
