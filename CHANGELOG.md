@@ -300,6 +300,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
+  image: with `FABRIKANT_SANDBOX` on the CLI is provided inside the agent container (ADR 0054), so the server-side
+  `which` can never see it; the test now passes unverified ("runs in the sandbox image") instead of claiming the
+  connection is broken. Without the sandbox runtime a missing CLI still fails (host misconfiguration).
+
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
   (`runs.awaits_human`, mirrored as `awaitsHuman` in the web UI): the project card counts only runs awaiting a human

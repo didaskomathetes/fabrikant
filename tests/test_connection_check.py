@@ -118,10 +118,30 @@ def test_no_key_sends_no_authorization(monkeypatch):
 def test_cli_driver_must_be_installed(monkeypatch):
     conn = Connection("c", ConnectionKind.LLM, "claude", model="m")
     monkeypatch.setattr(connection_check.shutil, "which", lambda name: None)
+    monkeypatch.setattr(connection_check.sandbox, "sandbox_enabled", lambda: False)
     res = connection_check.check_connection(conn)
     assert res.ok is False and "claude" in res.detail
     monkeypatch.setattr(connection_check.shutil, "which", lambda name: "/usr/bin/claude")
     assert connection_check.check_connection(conn).ok is True
+
+
+def test_cli_driver_missing_under_the_sandbox_runtime_passes_unverified(monkeypatch):
+    """With the sandbox runtime (ADR 0054) the CLI lives in the agent image: the server cannot see it,
+    so the test must pass unverified instead of claiming a broken connection."""
+    conn = Connection("c", ConnectionKind.LLM, "claude", model="m")
+    monkeypatch.setattr(connection_check.shutil, "which", lambda name: None)
+    monkeypatch.setattr(connection_check.sandbox, "sandbox_enabled", lambda: True)
+    res = connection_check.check_connection(conn)
+    assert res.ok is True and res.verified is False and "claude" in res.detail
+
+
+def test_cli_driver_missing_without_the_sandbox_runtime_fails(monkeypatch):
+    """Without the sandbox runtime a missing CLI is a real misconfiguration and still fails."""
+    conn = Connection("c", ConnectionKind.LLM, "claude", model="m")
+    monkeypatch.setattr(connection_check.shutil, "which", lambda name: None)
+    monkeypatch.setattr(connection_check.sandbox, "sandbox_enabled", lambda: False)
+    res = connection_check.check_connection(conn)
+    assert res.ok is False and "claude" in res.detail
 
 
 class _Backend:
