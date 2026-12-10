@@ -140,7 +140,10 @@ loop:
         fails_for_right_reason: {type: string, enum: ["yes", "no", "unclear"]}
     - name: pin-intent
       type: git
-      approval: true  # gate 1 — the engineer agrees the test captures the right behaviour
+      # gate 1 — the engineer agrees the test captures the right behaviour. An approval note reaches the
+      # root-cause stage (until gate 2, ADR 0078 stage 2); a test that needs changing means reject with a note
+      # and a new run (#210).
+      approval: true
       approval_reason: "Read the test in the output of step show-test (run view). Fails for the right reason: {fails_for_right_reason}. {intent_summary}"
       commit:
         add: ["{test_pathspec}"]
@@ -208,8 +211,9 @@ loop:
     # --- Build: the fix, with the agreed test pinned -----------------------------------------------------
     - name: fix
       type: agent
-      # gate 2 — the engineer approves the root cause. Reject stops the run; its note reaches a new run
-      # started on the same issue (ADR 0078).
+      # gate 2 — the engineer approves the root cause. Approving with a note steers the fix: the note reaches
+      # this agent's prompt as a <human_decision> block (ADR 0078 stage 2). Reject stops the run; its note
+      # reaches a new run started on the same issue. Re-running the root-cause stage in place is #210.
       approval: true
       approval_reason: "Root cause: {root_cause} Proposed fix: {fix_plan}"
       backend: "{builder_backend}"
