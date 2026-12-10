@@ -10,9 +10,6 @@ import pytest
 
 from fabrikant import egress, sandbox
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
-from fabrikant.backends.claude_code import CLAUDE_API_HOST
-from fabrikant.backends.codex import CODEX_API_HOST
-from fabrikant.backends.copilot import COPILOT_API_HOST
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.runmodel import FailureKind
 
@@ -403,7 +400,7 @@ def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
     assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r
 
 
-# ── the egress refusal hint: appended once in poll (ADR 0081) ──
+# ── the egress refusal hint: appended once in poll (ADR 0051 amendment 2026-12-10) ──
 
 
 class _RefusedBackend(_EchoBackend):
@@ -444,20 +441,20 @@ def test_poll_chat_refusal_names_the_chat_setting(tmp_path):
     assert egress.ALLOWLIST_VAR not in r["text"]
 
 
-@pytest.mark.parametrize(
-    ("backend_cls", "host"),
-    [
-        (ClaudeCodeBackend, CLAUDE_API_HOST),
-        (CodexBackend, CODEX_API_HOST),
-        (CopilotBackend, COPILOT_API_HOST),
-    ],
-)
-def test_agent_cli_backends_name_their_api_host(backend_cls, host):
-    """Issue (AC2): the agent CLI backends each know where their CLI's model calls go — a `403 Filtered`
-    names that host AND the setting that controls the allowlist, not only the setting."""
+def test_refusal_on_kubernetes_names_the_chart_value(monkeypatch):
+    """Issue #239 AC2: on Kubernetes the hint names the steps chart value and `helm upgrade`, not the env var."""
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
+    r = OneShotCliBackend()._annotate_refusal({"status": "failed", "text": "ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert "egressProxy.allowlist" in r["text"] and "helm upgrade" in r["text"]
+    assert egress.ALLOWLIST_VAR not in r["text"]
+
+
+@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, CopilotBackend])
+def test_agent_cli_backends_name_no_guessed_host(backend_cls):
+    """claude/codex call hosts on the built-in allowlist (never refused); copilot's host depends on the plan. So
+    a `403 Filtered` hint of these CLIs names the setting and points at the proxy log, not a guessed host."""
     res = backend_cls()._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
-    assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
-    assert host in res["text"] and egress.ALLOWLIST_VAR in res["text"]
+    assert res["text"] == "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n" + egress.proxy_refusal_hint()
 
 
 # ---------------------------------------------------------------- cap_tool_arg

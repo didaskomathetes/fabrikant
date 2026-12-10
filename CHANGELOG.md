@@ -333,6 +333,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
+  `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
+  the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run
+  `helm upgrade`, which restarts the proxy. The server no longer checks an LLM connection's endpoint host against
+  its own `FABRIKANT_EGRESS_ALLOWLIST` on Kubernetes, because that was a second list. A missing host now fails
+  inside the session instead of at connection setup. A `403 Filtered` failure of a sandboxed session gets a hint
+  naming the setting for the current runtime (`egressProxy.allowlist`/`chat.allowlist` and `helm upgrade` on
+  Kubernetes, `FABRIKANT_EGRESS_ALLOWLIST`/`FABRIKANT_CHAT_EGRESS_ALLOWLIST` and `fabrikant egress start` on
+  Docker). It also names the host when the backend knows it and the host is not on the built-in list.
+
 - `pr_review` and `review` never post or hand over a finding without text (#297): a finding's text is mapped from
   common alternative keys (`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate
   from the JSON contract) to `text`, and a finding with no text under any of them invalidates the verdict —

@@ -269,9 +269,8 @@ def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
 
 
 def test_config_skips_the_endpoint_host_check_on_kubernetes(conn, monkeypatch):
-    """ADR 0081: on Kubernetes the server does not carry the ConfigMap value — a server-side check would
-    read the wrong list, so it is skipped there. The execution pod's env and the proxy enforce the one
-    value, and a refused connection names the host and the setting in its error."""
+    """ADR 0051 amendment 2026-12-10: on Kubernetes the server does not carry the chart value, so the check is
+    skipped; the proxy alone enforces the allowlist and a refusal names the host and the setting."""
     monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)  # only the built-in allowlist (github.com, …)
     monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
     cfg = OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the built-in allowlist
@@ -443,7 +442,7 @@ def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
 
 def test_failure_names_host_and_setting_on_proxy_refusal(conn):
     """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it.
-    Appended once in `poll` (`_annotate_refusal`, ADR 0081) — the adapters' `_parse` stays plain."""
+    Appended once in `poll` (`_annotate_refusal`) — the adapters' `_parse` stays plain."""
     be = OpenCodeCliBackend(model="lan/qwen")
     be._config = OpenCodeConfig.from_connection("lan/qwen")  # the conn fixture: endpoint host llm.example
     res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})

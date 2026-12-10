@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation
 **Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
 
 ## Context
@@ -101,3 +101,22 @@ flowchart LR
   proxy). One network per run is a possible follow-up.
 - **The proxy** is a single point of failure and security-critical: image updates only by
   digest and with a test against the real proxy.
+
+## Amendment 2026-12-10: one allowlist value per installation (#426)
+
+On Kubernetes the allowlist was set in several places that could disagree (issue #239): the server's
+`FABRIKANT_EGRESS_ALLOWLIST`, used for the pre-flight check of an LLM connection's endpoint host, and the steps
+chart's proxy values.
+
+1. **One value per installation feeds every consumer.** On Kubernetes that is the steps chart value
+   `egressProxy.allowlist`, rendered once into a ConfigMap that the proxy's init container reads to render the
+   filter. The chat proxy keeps its own list, `chat.allowlist`. On Docker it stays the server's
+   `FABRIKANT_EGRESS_ALLOWLIST` (plus `FABRIKANT_EGRESS_ALLOWLIST_FILE`), which the proxy and the pre-flight
+   check both read. Execution pods do not get the value: nothing in them reads it.
+2. **On Kubernetes the server skips the endpoint-host pre-flight check.** The server does not carry the chart
+   value, and checking against its own env would bring back a second list. The proxy alone enforces the
+   allowlist there. The trade-off: an endpoint host missing from the list is no longer reported when the
+   connection is resolved. It fails inside the session, after a pod has started, with
+   `ERR_PROXY_TUNNEL: 403 Filtered`. To make that failure actionable, fabrikant appends a hint naming the
+   setting for the current runtime and how to apply it (`helm upgrade` on Kubernetes, `fabrikant egress start`
+   on Docker), plus the host when the backend knows it and it is not on the built-in list.

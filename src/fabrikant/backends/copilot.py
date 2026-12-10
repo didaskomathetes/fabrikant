@@ -68,10 +68,6 @@ COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 RESTRICTED_DEFAULT_APPROVALS = "read"
 # Restricted run: no built-in MCP servers (e.g. the GitHub one) next to the hard tool limit.
 RESTRICTED_FLAGS = ("--disable-builtin-mcps",)
-#: The Copilot CLI's API host — where a session's model calls go (the business/enterprise host; an individual
-#: plan's host is added via the allowlist). Named in the egress refusal hint (``403 Filtered``, ADR 0081) so
-#: the error says which host the proxy refused, not only the setting.
-COPILOT_API_HOST = "api.githubcopilot.com"
 
 
 def _jsonl_events(out: str):
@@ -170,9 +166,6 @@ class CopilotBackend(OneShotCliBackend):
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
         return "copilot"
-
-    def _egress_host(self) -> str:
-        return COPILOT_API_HOST  # the CLI's API host, for the egress refusal hint (ADR 0081)
 
     def _build_cmd(self) -> list[str]:
         cmd = ["copilot", "--output-format", "json", "--no-ask-user"]

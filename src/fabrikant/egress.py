@@ -23,7 +23,7 @@ import re
 import socket
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -51,23 +51,30 @@ FILTER_PATH = "/etc/tinyproxy/filter.txt"
 LOG_PATH = "/log/tinyproxy.log"
 LOG_NAME = "tinyproxy.log"
 
+# API hosts of the agent CLIs, named once: the built-in allowlists below and the backends' refusal hints use them.
+ANTHROPIC_API_HOST = "api.anthropic.com"  # claude-code / claude
+OPENAI_API_HOST = "api.openai.com"  # codex
+COPILOT_API_HOST = "api.githubcopilot.com"  # copilot (business/enterprise plans: add their host via the env list)
+COPILOT_INDIVIDUAL_API_HOST = "api.individual.githubcopilot.com"
+OPENCODE_API_HOST = "opencode.ai"  # opencode's built-in provider (free models)
+
 # Base allowlist (safe minimal default; deployments may extend it).
 BUILTIN_ALLOWLIST: tuple[str, ...] = (
     "github.com",  # API, clone, releases (incl. api.github.com as subdomain)
     "models.dev",  # opencode: Model-Metadaten
-    "api.anthropic.com",  # claude-code (subdomains included)
-    "api.openai.com",  # codex
+    ANTHROPIC_API_HOST,  # claude-code (subdomains included)
+    OPENAI_API_HOST,  # codex
 )
 
 # Chat containers (ADR 0078, "Chat copilot"): their CLIs' API hosts and nothing of the agents' list. The MCP
 # endpoint's host is added from `FABRIKANT_CHAT_MCP_URL`.
 CHAT_BUILTIN_ALLOWLIST: tuple[str, ...] = (
-    "api.anthropic.com",  # claude
-    "api.githubcopilot.com",  # copilot (business/enterprise plans: add their host via the env list)
-    "api.individual.githubcopilot.com",
+    ANTHROPIC_API_HOST,  # claude
+    COPILOT_API_HOST,
+    COPILOT_INDIVIDUAL_API_HOST,
     # opencode's built-in provider (free models): chosen explicitly in the model dropdown, never the default
     # provider; its model sees only what the copilot's tools return, masked like everything handed to an agent.
-    "opencode.ai",
+    OPENCODE_API_HOST,
 )
 CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
 
@@ -126,6 +133,8 @@ class ProxyProfile:
     egress_subnet: str = EGRESS_SUBNET
     egress_subnet_var: str = EGRESS_SUBNET_VAR
     allowlist_file_var: str = ""
+    #: The value of the steps chart (``deploy/helm/fabrikant-steps``) that holds this allowlist on Kubernetes.
+    chart_allowlist_value: str = ""
     #: The proxy resolves `host.docker.internal` to the host side of its own bridge (the gateway of
     #: ``egress_subnet``): the chat MCP listener binds there, not on `docker0`, so no other container reaches it.
     host_gateway: bool = False
@@ -143,6 +152,7 @@ AGENT_PROFILE = ProxyProfile(
     builtin_allowlist=BUILTIN_ALLOWLIST,
     allowlist_var=ALLOWLIST_VAR,
     allowlist_file_var=ALLOWLIST_FILE_VAR,
+    chart_allowlist_value="egressProxy.allowlist",
 )
 CHAT_PROFILE = ProxyProfile(
     name="chat",
@@ -155,6 +165,7 @@ CHAT_PROFILE = ProxyProfile(
     conf_subdir="egress-chat",
     builtin_allowlist=CHAT_BUILTIN_ALLOWLIST,
     allowlist_var=CHAT_ALLOWLIST_VAR,
+    chart_allowlist_value="chat.allowlist",
     egress_net=CHAT_EGRESS_NET,
     egress_subnet=CHAT_EGRESS_SUBNET,
     egress_subnet_var=CHAT_EGRESS_SUBNET_VAR,
@@ -326,24 +337,26 @@ def load_allowlist(env: Mapping[str, str] | None = None, profile: ProxyProfile =
     return hosts
 
 
+def _covered(host: str, allowed: Iterable[str]) -> bool:
+    """Is ``host`` one of ``allowed`` or a subdomain of one?"""
+    return any(host == h or host.endswith("." + h) for h in allowed)
+
+
 def host_allowed(host: str, env: Mapping[str, str] | None = None, profile: ProxyProfile = AGENT_PROFILE) -> bool:
     """The canonical egress check (ADR 0051): is ``host`` on ``profile``'s allowlist? Subdomains count.
 
-    The one reading of the allowlist for pre-flight checks (worker pods, connection setup) and for
-    explaining a ``403 Filtered`` proxy refusal — the same value the proxy filter is rendered from
-    (:func:`load_allowlist`), so a check and the filter cannot disagree about the rules.
+    Reads the same value the proxy filter is rendered from (:func:`load_allowlist`).
     Broken allowlist → False (fail-closed; the proxy start reports the cause)."""
-    host = host.strip().lower()
     try:
         allowed = load_allowlist(env, profile)
     except RuntimeError:
         return False
-    return any(host == h or host.endswith("." + h) for h in allowed)
+    return _covered(host.strip().lower(), allowed)
 
 
 def allowlist_settings(profile: ProxyProfile = AGENT_PROFILE) -> str:
-    """The setting(s) that control ``profile``'s allowlist, human-readable for error messages:
-    the env variable, plus the file variable when the profile has one."""
+    """The env setting(s) that control ``profile``'s allowlist outside Kubernetes, human-readable for error
+    messages: the env variable, plus the file variable when the profile has one."""
     names = [profile.allowlist_var]
     if profile.allowlist_file_var:
         names.append(profile.allowlist_file_var)
@@ -360,20 +373,34 @@ def mentions_proxy_refusal(text: str) -> bool:
     return bool(text) and _PROXY_REFUSAL_RE.search(text) is not None
 
 
-def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE) -> str:
-    """The hint a ``403 Filtered`` refusal needs: the host and the setting that controls it (issue: one
-    place to change). ``host`` empty (the backend does not know where the session connects): generic text."""
-    if host.strip():
-        return t("egress.proxy_filtered_host", host=host.strip().lower(), settings=allowlist_settings(profile))
-    return t("egress.proxy_filtered", settings=allowlist_settings(profile))
+def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool = False) -> str:
+    """The hint a ``403 Filtered`` refusal needs (ADR 0051, amendment 2026-12-10): the host, and the one setting
+    that controls the allowlist in the current runtime with the step that applies it — on Kubernetes the steps
+    chart value and ``helm upgrade`` (which restarts the proxy), elsewhere the env variable and
+    ``fabrikant egress start`` (which replaces the proxy). Both proxies render their filter at start.
+
+    ``host`` is named only when it can be the refused one: a host on the profile's built-in allowlist is always
+    let through, so then something else was refused and the hint names no host."""
+    host = host.strip().lower()
+    if kubernetes:
+        setting = f"`{profile.chart_allowlist_value}` (Helm chart fabrikant-steps)"
+        apply = t("egress.apply_helm_upgrade")
+    else:
+        setting = f"`{profile.allowlist_var}`"
+        apply = t("egress.apply_egress_start")
+    if host and not _covered(host, profile.builtin_allowlist):
+        return t("egress.proxy_filtered_host", host=host, setting=setting, apply=apply)
+    return t("egress.proxy_filtered", setting=setting, apply=apply)
 
 
-def annotate_proxy_refusal(text: str, host: str = "", profile: ProxyProfile = AGENT_PROFILE) -> str:
+def annotate_proxy_refusal(
+    text: str, host: str = "", profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool = False
+) -> str:
     """Error text that shows a proxy-refused connection → the text plus :func:`proxy_refusal_hint`.
     Other texts pass through unchanged."""
     if not mentions_proxy_refusal(text):
         return text
-    return f"{text}\n{proxy_refusal_hint(host, profile)}"
+    return f"{text}\n{proxy_refusal_hint(host, profile, kubernetes=kubernetes)}"
 
 
 # ------------------------------------------------------------- proxy config

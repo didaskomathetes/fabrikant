@@ -55,16 +55,12 @@ capabilities:
 {{- printf "%s-chat-egress-proxy" (include "steps.fullname" .) }}
 {{- end }}
 
-{{/* The single egress allowlist value (one chart value, `egressProxy.allowlist`): it lands in this ConfigMap
-   and nowhere else as a list. The proxy's init container and the execution pods (the server's pod manifest,
-   fabrikant.k8s.manifests) read it from here, so worker check and proxy filter cannot disagree. The name is
-   derived from `installation` (the server's FABRIKANT_K8S_INSTALLATION) because the server must compute it
-   without knowing this release's name. ConfigMap names are DNS-1123 (lowercase alphanumerics and '-'), but
-   `installation` is a label value that may carry '_' and uppercase — so it is normalized exactly like
-   fabrikant.k8s.manifests._configmap_slug (lowercase, every run outside [a-z0-9] → '-', then '-' + the first
-   8 hex digits of the SHA-256 of the raw installation, so installations differing only in case or
-   punctuation — Prod/prod, a_b/a.b — cannot share one ConfigMap), and chart and server compute one valid,
-   collision-free name. */}}
+{{/* ConfigMap holding the installation's one egress allowlist value (`egressProxy.allowlist`, ADR 0051
+   amendment 2026-12-10). Named after `installation`, so there is one per installation. An installation is a
+   label value (may carry uppercase and '_'), so it is slugged to DNS-1123 (lowercase, every run outside
+   [a-z0-9] -> '-'); the slug alone would map `Prod`/`prod` or `a_b`/`a.b` onto one ConfigMap (AlreadyExists
+   on the second release, or a shared allowlist), so the first 8 hex digits of the SHA-256 of the raw
+   installation are appended. */}}
 {{- define "steps.allowlistConfigMap" -}}
 {{- $inst := .Values.installation | toString -}}
 {{- $slug := regexReplaceAll "[^a-z0-9]+" (lower $inst) "-" -}}

@@ -3,8 +3,7 @@
 Runs as the init container of the proxy pod of the step namespace chart (``deploy/helm/fabrikant-steps``), so
 the filter rules come from the same rendering as the Docker sandbox (:mod:`fabrikant.egress`, ADR 0051) and are
 not repeated in templates. The allowlist is read from ``FABRIKANT_EGRESS_ALLOWLIST`` (built-in domains
-included); the chart renders its single value (``egressProxy.allowlist``) into a ConfigMap that this container
-and the execution pods read, so worker check and proxy filter carry one value. An invalid entry fails the pod.
+included), which the chart fills from its one value ``egressProxy.allowlist``. An invalid entry fails the pod.
 Needs no Kubernetes library.
 
 ``--profile chat`` renders the chat egress proxy (ADR 0078 "Chat copilot"): the chat CLIs' API hosts, the host of

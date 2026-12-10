@@ -36,9 +36,6 @@ from ._oneshot import OneShotCliBackend, cap_tool_arg
 # ChatGPT login as env (base64 of auth.json); without it the CLI reads ~/.codex/auth.json — billing mode unknown.
 _CHATGPT_LOGIN_VAR = "CODEX_AUTH_JSON_B64"
 _FAILURE_TEXT_MAX = 300
-#: The Codex CLI's API host — where a session's model calls go. Named in the egress refusal hint
-#: (``403 Filtered``, ADR 0081) so the error says which host the proxy refused, not only the setting.
-CODEX_API_HOST = "api.openai.com"
 # `codex exec` writes banners, warnings and the prompt to stderr before the actual error;
 # the cause is in `ERROR: …` lines (e.g. spend cap, auth) — only those count.
 _ERROR_LINE = re.compile(r"^ERROR:\s*(.+)$", re.MULTILINE)
@@ -141,9 +138,6 @@ class CodexBackend(OneShotCliBackend):
 
     def _cli(self) -> str:
         return "codex"
-
-    def _egress_host(self) -> str:
-        return CODEX_API_HOST  # the CLI's API host, for the egress refusal hint (ADR 0081)
 
     def billing(self) -> Billing:
         """ChatGPT-Login (``CODEX_AUTH_JSON_B64``) → ``subscription``, ``OPENAI_API_KEY`` → ``api``."""

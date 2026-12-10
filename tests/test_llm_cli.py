@@ -532,7 +532,7 @@ def test_opencode_in_the_sandbox_uses_the_throwaway_repository(clean_llm_env, mo
 
 
 def test_chat_calls_run_behind_the_chat_egress_profile():
-    """ADR 0078 + ADR 0081: a chat call (tools or `chat=True`) runs with the chat egress profile — the
+    """ADR 0078 + ADR 0051 amendment 2026-12-10: a chat call (tools or `chat=True`) runs with the chat egress profile — the
     refusal hint the session's poll appends then names the chat allowlist setting, not the agent's."""
     assert llm_cli._with_mcp(OneShotCliBackend(), None, chat=False).egress == sandbox.EGRESS_AGENT
     assert llm_cli._with_mcp(OneShotCliBackend(), None, chat=True).egress == sandbox.EGRESS_CHAT
@@ -555,17 +555,20 @@ def test_complete_passes_the_annotated_refusal_through(clean_llm_env, monkeypatc
     assert str(exc.value).count(egress.CHAT_ALLOWLIST_VAR) == 1  # the hint, exactly once
 
 
-def test_opencode_chat_refusal_names_the_builtin_host():
-    """Issue (AC2): the chat backend's refusal hint names the provider's host — the built-in provider
-    routes via opencode.ai. With the chat profile (set by `_with_mcp`) it names the chat allowlist setting."""
+def test_opencode_chat_refusal_names_the_builtin_host_only_where_it_can_be_refused():
+    """The chat backend knows the built-in provider's host (opencode.ai). It is on the chat profile's built-in
+    allowlist, so a chat refusal never names it; in the agent profile it is not, so the hint names it."""
     from fabrikant import egress
 
+    refused = {"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"}
     be = _oc()  # a bare model: the built-in provider (`opencode/<model>`)
     be.egress = sandbox.EGRESS_CHAT
-    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
-    assert "opencode.ai" in res["text"] and egress.CHAT_ALLOWLIST_VAR in res["text"]
+    res = be._annotate_refusal(refused)
+    assert "opencode.ai" not in res["text"] and egress.CHAT_ALLOWLIST_VAR in res["text"]
+    be.egress = sandbox.EGRESS_AGENT
+    assert "opencode.ai" in be._annotate_refusal(refused)["text"]
     # Another provider of the opencode login has no host we know: the hint then names only the setting.
     other = _oc("anthropic/claude-sonnet-5-5")
-    other.egress = sandbox.EGRESS_CHAT
-    res = other._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
-    assert "opencode.ai" not in res["text"] and egress.CHAT_ALLOWLIST_VAR in res["text"]
+    other.egress = sandbox.EGRESS_AGENT
+    res = other._annotate_refusal(refused)
+    assert "opencode.ai" not in res["text"] and egress.ALLOWLIST_VAR in res["text"]

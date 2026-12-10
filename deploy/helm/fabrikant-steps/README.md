@@ -26,21 +26,12 @@ The execution pods themselves start with an **isolation gate** (an init containe
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and
 DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
 
-**Allowlist changes — one place, one restart.** `egressProxy.allowlist` (and `chat.allowlist`) is the only list
-to change: the chart renders `egressProxy.allowlist` once into the ConfigMap `<installation-slug>-<hash>-egress-allowlist`
-(the name `fabrikant.k8s.manifests.allowlist_configmap` computes from `FABRIKANT_K8S_INSTALLATION`; both sides
-normalize it — lowercase, `_` and other punctuation become `-` — and append a short hash of the raw
-installation, so it is always a valid DNS-1123 name and installations differing only in case or punctuation
-cannot share one — ADR 0082), and the
-proxy's init container — which renders the filter at start — and every execution pod read that one key. The
-execution pods' env, the proxy filter and the init container therefore carry the same value and cannot
-disagree; a host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and
-fabrikant appends the refused host (where it knows one) and the setting that controls it to that error. Add a
-host to the chart value and run `helm upgrade`: the values are hashed into a pod annotation, so the proxy pod
-restarts by itself (its filter is rendered once at start) — that is the only restart; the next execution pods
-pick the value up at creation. The server does not carry the ConfigMap value, so its endpoint-host check is
-skipped on Kubernetes (ADR 0081) — the refusal inside the session is where a missing host shows up. See
-[operations](../../../docs/operations.md).
+**Allowlist changes — one place, one restart.** `egressProxy.allowlist` is the installation's one egress
+allowlist (`chat.allowlist` for the chat proxy). Add a host there and run `helm upgrade`: the values are hashed
+into a pod annotation, so the proxy restarts by itself and renders its filter from the new list. Execution pods
+need no restart. The server does not check an LLM connection's endpoint host on Kubernetes, so a missing host
+fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and fabrikant appends a hint naming this value
+(ADR 0051, amendment 2026-12-10). See [operations](../../../docs/operations.md).
 
 ## Requirements
 

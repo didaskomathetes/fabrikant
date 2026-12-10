@@ -55,10 +55,9 @@ WILDCARD, DENY = "*", "deny"
 
 # opencode's built-in provider (the `opencode` connection driver): a bare model name means `opencode/<model>`.
 OPENCODE_BUILTIN_PROVIDER = "opencode"
-#: The built-in provider's API host (free models route through opencode.ai). Named in the egress refusal hint
-#: (``403 Filtered``, ADR 0081): the built-in provider has no endpoint of its own, so this is the host it
-#: connects to — the hint then names the host, not only the setting.
-OPENCODE_BUILTIN_HOST = "opencode.ai"
+#: The built-in provider's API host (free models route through opencode.ai): it has no endpoint of its own, so
+#: this is the host the egress refusal hint (``403 Filtered``) names for it.
+OPENCODE_BUILTIN_HOST = egress.OPENCODE_API_HOST
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -98,18 +97,15 @@ def endpoint_host(endpoint: str) -> str:
 
 
 def _host_allowed(host: str) -> bool:
-    """Is the endpoint host on the egress allowlist (ADR 0051)? Subdomains count.
-    The canonical core check (:func:`fabrikant.egress.host_allowed`) — the same value the egress proxy's
-    filter is rendered from, so this pre-flight and the filter cannot disagree about the rules."""
+    """Is the endpoint host on the egress allowlist (ADR 0051, :func:`fabrikant.egress.host_allowed`)?"""
     return egress.host_allowed(host)
 
 
 def _egress_preflight_runs() -> bool:
-    """Whether this process can check an endpoint host against the allowlist itself (ADR 0081).
-
-    Kubernetes: the single allowlist value is the steps chart's ConfigMap, which the server does not carry —
-    the execution pod's env and the proxy render the one value, and a refused connection names the host and
-    the setting in its error. Docker/host: the server's process env IS the value, so the check runs."""
+    """Whether this process can check an endpoint host against the allowlist itself (ADR 0051 amendment
+    2026-12-10). Kubernetes: no — the allowlist is the steps chart value, which the server does not carry, so
+    only the proxy enforces it and an off-list host fails inside the session (with the refusal hint).
+    Docker/host: the server's env is the value the proxy is rendered from, so the check runs."""
     return configured_runtime() != KUBERNETES_RUNTIME
 
 

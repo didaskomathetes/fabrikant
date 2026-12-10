@@ -427,6 +427,6 @@ def complete(
         if failure.kind is FailureKind.UNKNOWN:
             failure = classify_agent_output(text)
         # The egress refusal hint (if any) is already in the text: the session's poll appends it once
-        # (`_oneshot._annotate_refusal`, the setting of the session's egress profile — ADR 0081).
+        # (`_oneshot._annotate_refusal`, the setting of the session's egress profile).
         raise LlmCliError(f"{cli}: {text or 'fehlgeschlagen'}", failure.kind, failure.retry_after)
     return res.get("text") or "", res.get("tokens") or {}

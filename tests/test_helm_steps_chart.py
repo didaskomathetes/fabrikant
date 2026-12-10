@@ -9,6 +9,8 @@ binary (the ``needs_helm`` fixture in ``conftest.py``: skipped without it, or fa
 
 from __future__ import annotations
 
+import hashlib
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -113,14 +115,21 @@ def test_the_proxy_cannot_reach_special_purpose_ranges_by_default(needs_helm):
     assert expected | {"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"} <= excepted
 
 
-# ── the single egress allowlist value (one chart value feeds the worker env, the proxy filter, the init container) ──
+# ── the installation's one egress allowlist value (ADR 0051 amendment 2026-12-10) ──
+def _allowlist_configmap_name(installation: str) -> str:
+    """What `steps.allowlistConfigMap` must render: DNS-1123 slug of the installation plus the first 8 hex digits of
+    the SHA-256 of the raw installation."""
+    slug = re.sub("[^a-z0-9]+", "-", installation.lower())
+    return f"{slug}-{hashlib.sha256(installation.encode()).hexdigest()[:8]}-egress-allowlist"
+
+
 def test_the_allowlist_configmap_carries_the_one_value(needs_helm):
-    """`egressProxy.allowlist` lands in the ConfigMap once; the proxy's init container reads it from there —
-    the chart, the server's pod manifest (fabrikant.k8s.manifests) and fabrikant.egress agree on name and key."""
+    """`egressProxy.allowlist` lands in the ConfigMap once; the proxy's init container reads it from there, under
+    the key fabrikant.egress reads, and not optionally (a missing ConfigMap keeps the proxy down: fail-closed)."""
     assert egress.ALLOWLIST_VAR == "FABRIKANT_EGRESS_ALLOWLIST"  # the key the code reads (chart literal)
     objects = _render("--set", "egressProxy.allowlist[0]=llm.example", "--set", "egressProxy.allowlist[1]=hf.co")
     [cm] = _by_name(objects, "ConfigMap").values()
-    assert cm["metadata"]["name"] == manifests.allowlist_configmap(K8sSettings(namespace="steps", installation="inst"))
+    assert cm["metadata"]["name"] == _allowlist_configmap_name("inst")
     assert cm["data"] == {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example,hf.co"}
     init = _by_name(objects, "Deployment")["steps-fabrikant-steps-egress-proxy"]["spec"]["template"]["spec"][
         "initContainers"
@@ -135,27 +144,18 @@ def test_the_allowlist_configmap_is_empty_by_default(needs_helm):
 
 
 def test_the_configmap_name_is_dns1123_for_an_underscored_installation(needs_helm):
-    """Issue: `installation` is a label value and may carry '_' and uppercase — the raw value is not a
-    valid ConfigMap name (DNS-1123). The chart normalizes it exactly like the server
-    (fabrikant.k8s.manifests._configmap_slug): lowercase, every run outside [a-z0-9] → '-', plus the first
-    8 hex digits of the SHA-256 of the raw installation — so chart and server compute one valid name."""
-    [cm] = _by_name(_render("--set", "installation=my_inst"), "ConfigMap").values()
-    assert cm["metadata"]["name"] == "my-inst-0fc3b70f-egress-allowlist"
-    assert cm["metadata"]["name"] == manifests.allowlist_configmap(
-        K8sSettings(namespace="steps", installation="my_inst")
-    )
+    """`installation` is a label value and may carry '_' and uppercase; the ConfigMap name must be DNS-1123."""
+    [cm] = _by_name(_render("--set", "installation=My_Inst"), "ConfigMap").values()
+    assert cm["metadata"]["name"] == _allowlist_configmap_name("My_Inst")
+    assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", cm["metadata"]["name"])
 
 
-def test_the_configmap_name_separates_installations_that_normalize_alike(needs_helm):
-    """Issue review round 3: `Prod`/`prod` and `a_b`/`a.b` are accepted installation values (label-value
-    regex, chart schema) and must not share one ConfigMap — the hash of the raw installation keeps them
-    apart, chart and server alike."""
-    [cm_prod] = _by_name(_render("--set", "installation=Prod"), "ConfigMap").values()
-    [cm_lower] = _by_name(_render("--set", "installation=prod"), "ConfigMap").values()
-    assert cm_prod["metadata"]["name"] != cm_lower["metadata"]["name"]
-    assert cm_prod["metadata"]["name"] == manifests.allowlist_configmap(
-        K8sSettings(namespace="steps", installation="Prod")
-    )
+def test_the_configmap_name_separates_installations_that_slug_alike(needs_helm):
+    """`Prod`/`prod` and `a_b`/`a.b` are distinct accepted installations: the hash keeps their ConfigMaps apart."""
+    for a, b in (("Prod", "prod"), ("a_b", "a.b")):
+        [cm_a] = _by_name(_render("--set", f"installation={a}"), "ConfigMap").values()
+        [cm_b] = _by_name(_render("--set", f"installation={b}"), "ConfigMap").values()
+        assert cm_a["metadata"]["name"] != cm_b["metadata"]["name"]
 
 
 # ── the chat profile (ADR 0078 "Chat copilot") ──
