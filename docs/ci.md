@@ -17,7 +17,7 @@ Jobs run in the repository root (no `working-directory`).
   `fail_under = 90` in `pyproject.toml`). Finally `pytest -m perf` runs serially, because wall-clock budgets don't
   tolerate CPU contention from parallel workers.
 - `postgres`: `pytest -m "not browser and not perf" -n auto` against a PostgreSQL service container
-  (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-backends-in-tests)).
+  (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
 - `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
