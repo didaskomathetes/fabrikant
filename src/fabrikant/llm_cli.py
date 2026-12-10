@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from . import config, sandbox
+from . import config, egress, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import COPILOT_NO_TOOLS, CopilotBackend
@@ -417,5 +417,8 @@ def complete(
         failure = from_result(res)
         if failure.kind is FailureKind.UNKNOWN:
             failure = classify_agent_output(text)
+        # A proxy refusal inside the sandboxed session gets the hint the raw error lacks: the setting that
+        # controls the chat egress allowlist (the CLI's endpoint host is not ours to know).
+        text = egress.annotate_proxy_refusal(text, profile=egress.CHAT_PROFILE)
         raise LlmCliError(f"{cli}: {text or 'fehlgeschlagen'}", failure.kind, failure.retry_after)
     return res.get("text") or "", res.get("tokens") or {}

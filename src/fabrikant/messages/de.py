@@ -283,6 +283,8 @@ MESSAGES: dict[str, str] = {
     "egress.is_not_a_file": "{v1}={file!r} ist keine Datei",
     "egress.docker_not_found_the_egress": "docker nicht gefunden (Egress-Proxy braucht Docker)",
     "egress.must_be_a_number_currently": "{v1} muss eine Zahl sein (aktuell: {raw_port!r})",
+    "egress.proxy_filtered_host": "Der Egress-Proxy hat Host '{host}' abgelehnt (403 Filtered) — Host über {settings} eintragen und die Sandbox-Pods neu starten: Der Proxy rendert seinen Filter beim Start.",
+    "egress.proxy_filtered": "Der Egress-Proxy hat die Verbindung abgelehnt (403 Filtered) — Egress-Allowlist ({settings}) prüfen und die Sandbox-Pods neu starten: Der Proxy rendert seinen Filter beim Start.",
     "engine.waiting_for_approval_fabrikant_approve": "⏸ {sname} wartet auf Approval in der Freigabe-Inbox, oder `fabrikant approve {v3} --project {v2}` (ablehnen: `fabrikant reject {v3} --project {v2} --note …`)",
     "engine.tier_pause_approval_required_fabrikant": "⏸ Tier {v1}: PAUSE — Freigabe erforderlich in der Freigabe-Inbox, oder `fabrikant approve {v2} --project {v3}`",
     "engine.worktree_cleanup_incomplete_still_exists": "⚠ Worktree-Cleanup unvollständig: {v1} besteht noch",

@@ -319,6 +319,56 @@ def load_allowlist(env: Mapping[str, str] | None = None, profile: ProxyProfile =
     return hosts
 
 
+def host_allowed(host: str, env: Mapping[str, str] | None = None, profile: ProxyProfile = AGENT_PROFILE) -> bool:
+    """The canonical egress check (ADR 0051): is ``host`` on ``profile``'s allowlist? Subdomains count.
+
+    The one reading of the allowlist for pre-flight checks (worker pods, connection setup) and for
+    explaining a ``403 Filtered`` proxy refusal — the same value the proxy filter is rendered from
+    (:func:`load_allowlist`), so a check and the filter cannot disagree about the rules.
+    Broken allowlist → False (fail-closed; the proxy start reports the cause)."""
+    host = host.strip().lower()
+    try:
+        allowed = load_allowlist(env, profile)
+    except RuntimeError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in allowed)
+
+
+def allowlist_settings(profile: ProxyProfile = AGENT_PROFILE) -> str:
+    """The setting(s) that control ``profile``'s allowlist, human-readable for error messages:
+    the env variable, plus the file variable when the profile has one."""
+    names = [profile.allowlist_var]
+    if profile.allowlist_file_var:
+        names.append(profile.allowlist_file_var)
+    return " or ".join(names)
+
+
+# Error texts of the sandboxed CLIs when the proxy refused a connection (Node/undici reports
+# ``ERR_PROXY_TUNNEL: 403 Filtered``; Tinyproxy itself logs "Proxying refused").
+_PROXY_REFUSAL_RE = re.compile(r"ERR_PROXY_TUNNEL|403\s+Filtered|Proxying refused", re.IGNORECASE)
+
+
+def mentions_proxy_refusal(text: str) -> bool:
+    """Whether an error text shows a connection the egress proxy refused by its filter."""
+    return bool(text) and _PROXY_REFUSAL_RE.search(text) is not None
+
+
+def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE) -> str:
+    """The hint a ``403 Filtered`` refusal needs: the host and the setting that controls it (issue: one
+    place to change). ``host`` empty (chat sessions: the CLI's endpoint is not ours to know): generic text."""
+    if host.strip():
+        return t("egress.proxy_filtered_host", host=host.strip().lower(), settings=allowlist_settings(profile))
+    return t("egress.proxy_filtered", settings=allowlist_settings(profile))
+
+
+def annotate_proxy_refusal(text: str, host: str = "", profile: ProxyProfile = AGENT_PROFILE) -> str:
+    """Error text that shows a proxy-refused connection → the text plus :func:`proxy_refusal_hint`.
+    Other texts pass through unchanged."""
+    if not mentions_proxy_refusal(text):
+        return text
+    return f"{text}\n{proxy_refusal_hint(host, profile)}"
+
+
 # ------------------------------------------------------------- proxy config
 # Filter patterns are POSIX ERE. Tinyproxy 1.11.0 knows `FilterExtended Yes` for this
 # (`FilterType ere` was added later and fails there with "Syntax error").

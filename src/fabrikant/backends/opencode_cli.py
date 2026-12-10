@@ -94,12 +94,9 @@ def endpoint_host(endpoint: str) -> str:
 
 def _host_allowed(host: str) -> bool:
     """Is the endpoint host on the egress allowlist (ADR 0051)? Subdomains count.
-    Broken allowlist → False (fail-closed; the egress start reports the cause)."""
-    try:
-        allowed = egress.load_allowlist()
-    except RuntimeError:
-        return False
-    return any(host == h or host.endswith("." + h) for h in allowed)
+    The canonical core check (:func:`fabrikant.egress.host_allowed`) — the same value the egress proxy's
+    filter is rendered from, so this pre-flight and the filter cannot disagree about the rules."""
+    return egress.host_allowed(host)
 
 
 def permission_rules(rules: list | None) -> dict[str, dict[str, str]]:
@@ -165,7 +162,7 @@ class OpenCodeConfig:
         if host and not _host_allowed(host):
             raise connections.InvalidConnection(
                 f"opencode (sandbox): endpoint host '{host}' is not on the egress allowlist (ADR 0051) — "
-                f"add the host via {egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
+                f"add the host via {egress.allowlist_settings()}"
             )
         # Collision-safe provider id (ADR 0052 amendment): a connection named like an opencode
         # built-in provider would shadow it; register under a safe internal name and log the mapping.
@@ -322,7 +319,9 @@ class OpenCodeCliBackend(OneShotCliBackend):
         if returncode == 0 and not error:
             return {**base, "status": "done", "text": text}
         reason = error or err.strip() or text or f"opencode: Exit {returncode}"
-        res = {**base, "status": "failed", "text": reason[-_FAILURE_TEXT_MAX:]}
+        # A proxy refusal (`403 Filtered`) gets the hint the raw error lacks: the host and the setting.
+        host = endpoint_host(self._config.base_url) if self._config else ""
+        res = {**base, "status": "failed", "text": egress.annotate_proxy_refusal(reason[-_FAILURE_TEXT_MAX:], host)}
         if not error and text and not err.strip():
             # Exit ≠ 0, but the model delivered prose and the CLI reported no error event:
             # the session "failed" only by exit code — not a backend error (`model_output`

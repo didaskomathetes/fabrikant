@@ -469,3 +469,53 @@ def test_start_chat_proxy_on_its_own_network(tmp_path, monkeypatch):
     assert f"127.0.0.1:{egress.CHAT_DEFAULT_PORT}:{egress.PROXY_PORT_IN_CONTAINER}" in run
     assert calls[4] == ["network", "connect", egress.CHAT_SANDBOX_NET, egress.CHAT_PROXY_CONTAINER]
     assert (tmp_path / "filter.txt").read_text().count("\n") == 2
+
+
+# ------------------------------------------------------- shared allowlist check (single source of truth)
+def test_host_allowed_matches_the_proxy_filter():
+    """The worker pre-flight and the proxy filter read the same list: exact host, subdomains, case."""
+    env = {egress.ALLOWLIST_VAR: "GitHub.com, example.org"}
+    assert egress.host_allowed("github.com", env)
+    assert egress.host_allowed("api.github.com", env)  # subdomain of a listed host
+    assert egress.host_allowed("EXAMPLE.ORG", env)
+    assert not egress.host_allowed("evil.example.org.attacker.net", env)  # no suffix overlap
+    assert not egress.host_allowed("attacker.net", env)
+
+
+def test_host_allowed_fails_closed_on_a_broken_allowlist(monkeypatch):
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "not a host!")
+    assert not egress.host_allowed("github.com")
+
+
+def test_host_allowed_chat_profile_uses_the_chat_list():
+    env = {egress.CHAT_ALLOWLIST_VAR: "api.business.githubcopilot.com"}
+    assert egress.host_allowed("api.business.githubcopilot.com", env, egress.CHAT_PROFILE)
+    assert not egress.host_allowed("github.com", env, egress.CHAT_PROFILE)
+
+
+def test_allowlist_settings_names_the_controlling_variables():
+    assert egress.allowlist_settings() == f"{egress.ALLOWLIST_VAR} or {egress.ALLOWLIST_FILE_VAR}"
+    assert egress.allowlist_settings(egress.CHAT_PROFILE) == egress.CHAT_ALLOWLIST_VAR
+
+
+def test_mentions_proxy_refusal():
+    assert egress.mentions_proxy_refusal("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
+    assert egress.mentions_proxy_refusal("status 403 Filtered")
+    assert egress.mentions_proxy_refusal('NOTICE: Proxying refused on filtered domain "x"')
+    assert not egress.mentions_proxy_refusal("API Error: 401 unauthorized")
+    assert not egress.mentions_proxy_refusal("")
+
+
+def test_proxy_refusal_hint_names_host_and_setting():
+    hint = egress.proxy_refusal_hint("llm.example")
+    assert "llm.example" in hint
+    assert egress.ALLOWLIST_VAR in hint
+    assert egress.proxy_refusal_hint() != hint  # without a host: generic text
+
+
+def test_annotate_proxy_refusal_appends_the_hint_only_on_a_refusal():
+    plain = "API Error: 500"
+    assert egress.annotate_proxy_refusal(plain, "llm.example") == plain
+    annotated = egress.annotate_proxy_refusal("ERR_PROXY_TUNNEL: 403 Filtered", "llm.example")
+    assert annotated.startswith("ERR_PROXY_TUNNEL: 403 Filtered\n")
+    assert "llm.example" in annotated and egress.ALLOWLIST_VAR in annotated

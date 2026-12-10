@@ -26,6 +26,14 @@ The execution pods themselves start with an **isolation gate** (an init containe
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and
 DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
 
+**Allowlist changes.** `egressProxy.allowlist` (and `chat.allowlist`) feed the proxy's filter only — rendered once
+at start by the init container, so a `helm upgrade` restarts the proxy pod (the values are hashed into a pod
+annotation). The worker's pre-flight check of an LLM connection's endpoint host reads its own
+`FABRIKANT_EGRESS_ALLOWLIST` (same loader, `fabrikant.egress`): add a new host to the chart value *and* to the
+worker's environment, then restart the worker. A host missing in the environment fails the connection before any
+request; a host missing in the filter fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered` — fabrikant
+appends the host and the setting that controls it to that error. See [operations](../../../docs/operations.md).
+
 ## Requirements
 
 - Kubernetes 1.30 or later.

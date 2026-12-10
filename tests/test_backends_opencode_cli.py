@@ -422,3 +422,16 @@ def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
     err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
     errored = be._parse(err, "", 0)
     assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected
+
+
+def test_parse_failure_names_host_and_setting_on_proxy_refusal(conn):
+    """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it."""
+    be = OpenCodeCliBackend(model="lan/qwen")
+    be._config = OpenCodeConfig.from_connection("lan/qwen")  # the conn fixture: endpoint host llm.example
+    res = be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)
+    assert res["status"] == "failed"
+    assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
+    assert "llm.example" in res["text"]
+    assert egress.ALLOWLIST_VAR in res["text"]
+    # A failure without a proxy refusal passes through unchanged.
+    assert be._parse("", "boom\n", 1)["text"] == "boom"

@@ -529,3 +529,15 @@ def test_opencode_in_the_sandbox_uses_the_throwaway_repository(clean_llm_env, mo
     assert seen["system"] == "SYSTEM"
     assert os.path.realpath(seen["toplevel"]) == os.path.realpath(seen["workdir"])
     assert not Path(seen["workdir"]).exists()
+
+
+def test_complete_names_the_setting_on_a_proxy_refusal(clean_llm_env, monkeypatch):
+    """Issue: a `403 Filtered` of a sandboxed chat session names the setting that controls the allowlist."""
+    from fabrikant import egress
+
+    monkeypatch.setattr(
+        llm_cli, "_run", lambda *a: {"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"}
+    )
+    with pytest.raises(llm_cli.LlmCliError) as exc:
+        llm_cli.complete("copilot", "m", "s", "u", 10)
+    assert egress.CHAT_ALLOWLIST_VAR in str(exc.value)

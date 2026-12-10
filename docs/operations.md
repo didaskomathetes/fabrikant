@@ -62,6 +62,25 @@ a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other age
 (`connection: env`). Stage 3 will resolve connections in the run orchestrator, which has the database, and hand only
 the values a step needs to the execution explicitly; execution pods still get no database access (ADR 0075).
 
+### Egress allowlist: one value, two places, one restart
+
+The egress allowlist is read by one loader (`fabrikant.egress.load_allowlist`, ADR 0051) from
+`FABRIKANT_EGRESS_ALLOWLIST` (plus the optional `FABRIKANT_EGRESS_ALLOWLIST_FILE`): the proxy's filter file
+(rendered by the chart's init container from the Helm value `egressProxy.allowlist` of
+[deploy/helm/fabrikant-steps](../deploy/helm/fabrikant-steps/README.md)) and the worker's pre-flight check of an
+LLM connection's endpoint host (the server/worker's own `FABRIKANT_EGRESS_ALLOWLIST`). The rules cannot disagree —
+the same loader renders both — but the *value* lives in two places on Kubernetes: the chart value (proxy) and the
+worker's environment (pre-flight). Keep both in sync when you add a host:
+
+1. Add the host to `egressProxy.allowlist` (chart upgrade) — the proxy pod restarts by itself (the chart hashes the
+   values into a pod annotation), because the filter is rendered once at start.
+2. Set the same host in the worker's `FABRIKANT_EGRESS_ALLOWLIST` and restart the worker — it reads the variable at
+   process start; a host missing there fails the connection before any request (`… is not on the egress allowlist`).
+
+A host that passes the pre-flight but is missing in the proxy filter fails inside the agent session with
+`ERR_PROXY_TUNNEL: 403 Filtered`; fabrikant appends the refused host and the setting that controls it
+(`FABRIKANT_EGRESS_ALLOWLIST` / `FABRIKANT_CHAT_EGRESS_ALLOWLIST` for the chat proxy) to that error.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
