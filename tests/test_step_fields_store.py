@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from fabrikant import config, engine, llm, runmigrate, runs
+from fabrikant import engine, llm, runmigrate, runs
 from fabrikant.billing import Billing
 from fabrikant.runstore import STORE
 from fabrikant.runstore_sql import SqlRunStore
@@ -33,7 +33,6 @@ VERDICT = {"verdict": "approved", "findings": FINDINGS, "summary": "ok", "accept
 
 @pytest.fixture
 def sql(monkeypatch, runs_dir) -> SqlRunStore:
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     store = STORE.backend()
     assert isinstance(store, SqlRunStore)
     return store

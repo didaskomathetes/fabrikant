@@ -32,7 +32,11 @@ JSON verdict contract (safeguard for local models, cf. #80): local
 reviewer models (e.g. Qwen via opencode/llama.cpp) occasionally deliver no
 valid JSON verdict (unescaped characters in the JSON). `_parse_verdict` is tolerant
 (first `{` to last `}`); additionally an unparseable verdict is retried a bounded
-number of times (`VERDICT_RETRIES`) before the round counts as failed. The same
+number of times (`VERDICT_RETRIES`) before the round counts as failed. A finding
+without usable text — no `text` under any of the common keys (`description`,
+`title`, …) or an empty prose entry — invalidates the verdict the same way: it is
+retried, so the posted review and the fix round never carry an empty `- [severity]`
+line. The same
 applies to a session that exited non-zero but delivered prose without an error event
 (`prose_failure` — a local model that ends with review text); its failure class is
 `outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
@@ -91,6 +95,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from dataclasses import dataclass
 
 from .. import pushtarget
 from ..apicommit import push_branch
@@ -98,6 +103,7 @@ from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..pushpolicy import PushNeedsDecision, PushRefused
 from ..review_worktree import discarding_changes
 from ..runmodel import FailureKind
@@ -106,6 +112,7 @@ from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
+from .pr_merge import VERIFIED_HEAD_CTX
 from .review import (
     _REVIEW_TEMPLATE,
     DEFAULT_REVIEW_BACKEND,
@@ -153,17 +160,65 @@ _CHECK_TAIL_LINES = 15  # Output tail of a failed check in the error message
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 # The review round reads untrusted PR text: shell/web/edit tools are a data path out (an
 # injected instruction can make the model fetch an attacker URL with repo content in it).
-# Review rounds are read-only by default — these rules are what the step passes when the spec
-# sets no `permissions`. opencode/opencode_cli: deny rules (with step rules present, the
-# backend denies every built-in permission first, so unnamed tools are closed too).
-# claude_code: hard limit on the built-ins that exist (`--tools`). copilot has no read-only
-# default (no documented read-only tool list) — `docs/backends.md`.
-REVIEWER_DENIED_TOOLS = ("bash", "edit", "webfetch", "websearch")
+# Review rounds are read-only by default, on every backend (:data:`READ_ONLY_REVIEWER`); a backend
+# without a read-only default refuses to review unless the spec restricts it itself (fail closed).
+# opencode/opencode_cli: deny rules (with step rules present, the opencode_cli backend denies every
+# built-in permission first, so unnamed built-ins are closed too); the list names the 1.x and 2.x
+# action names of shell, subagents (a subagent runs with its own, wider permissions), skills,
+# code mode and outside-workdir access, plus the web tools.
+REVIEWER_DENIED_TOOLS = (
+    "bash",
+    "shell",
+    "edit",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "task",
+    "subagent",
+    "skill",
+    "execute",
+    "external_directory",
+)
 REVIEWER_PERMISSIONS: tuple[dict[str, str], ...] = (
     {"permission": "read", "pattern": "*", "action": "allow"},  # read-only, not "no tools"
     *({"permission": tool, "pattern": "*", "action": "deny"} for tool in REVIEWER_DENIED_TOOLS),
 )
 REVIEWER_TOOLS_CLAUDE_CODE = "Read,Grep,Glob"  # read-only built-ins (claude_code `--tools`)
+REVIEWER_TOOLS_COPILOT = "view,glob,grep"  # read-only tools (copilot `--available-tools`)
+REVIEWER_SANDBOX_CODEX = "read-only"  # codex `--sandbox`: commands cannot write, no network
+
+
+@dataclass(frozen=True)
+class ReadOnlyDefault:
+    """How a backend's review round is made read-only.
+
+    ``key``/``value``: the step option that restricts the backend's tools and its read-only value.
+    ``opt_in``: step options with which the spec restricts (or widens) the tools itself — any of
+    them set means the spec decided, and the default stays out."""
+
+    key: str
+    value: object
+    opt_in: tuple[str, ...]
+
+    def applies(self, step: dict) -> bool:
+        """True if the spec names none of the options, i.e. the read-only default is needed."""
+        return not any(k in step for k in self.opt_in)
+
+    def step_value(self) -> object:
+        """The value for the step def — a fresh copy of rule lists, so a caller can't change the default."""
+        return [dict(r) for r in self.value] if isinstance(self.value, tuple) else self.value
+
+
+# Backend → read-only default of the review round. A backend missing here has none: `pr_review`
+# refuses to run on it unless the step sets `tools` or `permissions` (:func:`_reviewer_step`).
+READ_ONLY_REVIEWER: dict[str, ReadOnlyDefault] = {
+    "opencode": ReadOnlyDefault("permissions", REVIEWER_PERMISSIONS, ("permissions",)),
+    "claude_code": ReadOnlyDefault("tools", REVIEWER_TOOLS_CLAUDE_CODE, ("tools",)),
+    "copilot": ReadOnlyDefault("available_tools", REVIEWER_TOOLS_COPILOT, ("available_tools", "tools")),
+    "codex": ReadOnlyDefault("sandbox", REVIEWER_SANDBOX_CODEX, ("sandbox",)),
+}
+# Step options that count as an explicit restriction on a backend without a read-only default.
+_EXPLICIT_TOOL_KEYS = ("tools", "permissions")
 
 # ADR 0071 s.2: the engine posts the review (the agent holds no token). The review carries the
 # reviewed commit (head binding) and a verdict marker (ADR 0024); at most one review per SHA.
@@ -281,9 +336,8 @@ def _strip_markers(text: str) -> str:
 # Untrusted agent text (the review text comes from an agent that read the PR — issue pr_review):
 # `@login`/`@org/team` would notify users or teams under the reviewer identity, `![alt](url)` would
 # render an image (tracking pixels). Logins are case-insensitive; the lookbehind keeps mail
-# addresses (`name@host`) intact.
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
-_ZWSP = "\u200b"  # zero-width space: breaks the mention, the text stays readable
+# addresses (`name@host`) intact (see :mod:`fabrikant.inert`).
+_MENTION_RE = re.compile(MENTION_AT + r"(?P<name>[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9-]*)?)")
 _HTML_IMAGE_RE = re.compile(r"<\s*img\b[^>]*>", re.IGNORECASE)  # raw HTML renders like `![…](…)`
 
 
@@ -296,7 +350,7 @@ def _neutralise_mentions(text: str, allowed: frozenset[str]) -> str:
     def neutralise(m: re.Match) -> str:
         if m["name"].casefold() in allowed:
             return m[0]
-        return f"@{_ZWSP}{m['name']}"
+        return f"@{ZWSP}{m['name']}"
 
     return _MENTION_RE.sub(neutralise, text)
 
@@ -313,7 +367,7 @@ def _sanitize_agent_text(text: str, allowed_mentions: frozenset[str]) -> str:
     """One rule for all agent-controlled review text (summary, findings, inline comments): no
     fabrikant markers (marker forgery), no notifications (`@mention` neutralised except
     ``allowed_mentions``), no rendered images. ``#123`` references and bare links are untouched."""
-    return _defuse_images(_neutralise_mentions(_strip_markers(text), allowed_mentions))
+    return _defuse_images(_neutralise_mentions(defuse_at_entities(_strip_markers(text)), allowed_mentions))
 
 
 def _code_fence(text: str) -> str:
@@ -592,16 +646,23 @@ def _review_base_template(step: dict, ctx: dict, emit) -> str:
 
 
 def _reviewer_step(step: dict, backend: str) -> dict:
-    """Step def of the review round: read-only by default (see :data:`REVIEWER_PERMISSIONS`).
+    """Step def of the review round: read-only by default (see :data:`READ_ONLY_REVIEWER`).
 
-    An explicit `permissions` (opencode) or `tools` (claude_code, copilot) in the spec wins —
-    a reviewer that has to look at files or run commands opts in, paying for it (docs/steps.md).
-    Fix rounds keep the builder defaults — they build, test and push."""
+    An explicit restriction in the spec wins — `permissions` (opencode), `tools` (claude_code,
+    copilot), `available_tools` (copilot), `sandbox` (codex): a reviewer that has to run commands
+    opts in, paying for it (docs/steps.md). Fails closed: a backend without a read-only default
+    raises :class:`ConfigError` unless the step sets `tools` or `permissions` itself.
+    Fix rounds keep the builder defaults — they build, test and push (:func:`_fix_step`)."""
     s = dict(step)
-    if "permissions" not in s:
+    if "permissions" not in s:  # opencode rules; other backends ignore the key
         s["permissions"] = [dict(r) for r in REVIEWER_PERMISSIONS]
-    if "tools" not in s and backend == "claude_code":
-        s["tools"] = REVIEWER_TOOLS_CLAUDE_CODE
+    default = READ_ONLY_REVIEWER.get(backend)
+    if default is None:
+        if not any(k in step for k in _EXPLICIT_TOOL_KEYS):
+            raise ConfigError(t("steps.pr_review.reviewer_not_read_only", backend=backend))
+        return s
+    if default.applies(step):
+        s[default.key] = default.step_value()
     return s
 
 
@@ -703,10 +764,19 @@ def _fix_round(findings: list[dict], diff: str, ctx: dict, step: dict, emit) -> 
     return {"ok": True, "sha": sha, "summary": f"Fix round: commit + {pushed}"}
 
 
+def _record_own_head(ctx: dict, pr_number: int, head_sha: str, pushed_sha: str) -> None:
+    """After an approval: if the approved head is this run's own fix push on the trigger's PR, record it as checked
+    (:data:`~fabrikant.steps.pr_merge.VERIFIED_HEAD_CTX`), so a later ``pr_merge`` may queue it instead of failing
+    with "head moved". A head someone else pushed is never recorded."""
+    if pushed_sha and head_sha == pushed_sha and str(ctx.get("pr_number") or "").strip() == str(pr_number):
+        ctx[VERIFIED_HEAD_CTX] = head_sha
+
+
 def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
     repo = str(step.get("repo") or "").strip()
     if not repo:
         raise ConfigError(t("steps.pr_review.pr_review_repo_owner_name"))
+    _reviewer_step(step, _resolve_backend(step))  # fail closed before any host call: no read-only reviewer
     # Dual identity (ADR 0010): dev provider for diff/head polling, reviewer provider
     # for posting the review (self-approval is forbidden). GitLab: both use the same token.
     dev_provider = get_provider(repo, role="dev")
@@ -793,6 +863,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
             review_field["findings"] = []
             review_field["summary"] = ""
         if effective_verdict == "approved":
+            _record_own_head(ctx, pr_number, head_sha, pushed_sha)
             return {
                 "ok": True,
                 "summary": f"approved (round {round_i + 1}) · {review_field['summary']}".strip(" ·"),

@@ -21,7 +21,7 @@ from enum import StrEnum
 
 from .decisions import api as decision_api
 from .decisions import service as decisions
-from .decisions.model import DecisionRequest, DecisionsUnsupported
+from .decisions.model import DecisionRequest
 from .decisions.runlink import REQUEST_ROUTE, waiting_on
 from .decisions.store import MAX_PAGE, Query
 from .runmodel import DecisionStatus, RunStatus
@@ -58,7 +58,6 @@ class InboxItem:
     requested_by: who asked (run, agent, trigger).
     stale:        cannot be applied as shown any more; ``None`` = not known.
     stale_reason: why a ``stale`` request no longer applies (stored when it went stale); ``None`` otherwise.
-    queued:       a run gate was approved but the run waits for a free slot.
     decided_by, decided_at, note, result:
                   the decision of a past request (who, when, the human's note, what the effect did or why not).
     """
@@ -78,7 +77,6 @@ class InboxItem:
     requested_by: str = ""
     stale: bool | None = None
     stale_reason: str | None = None
-    queued: bool = False
     decided_by: str | None = None
     decided_at: str | None = None
     note: str | None = None
@@ -141,29 +139,26 @@ def run_item(record: Mapping) -> InboxItem:
         reason=_str(approval, "reason"),
         summary=SUMMARY_SEP.join(parts),
         requested_by=_str(record, "trigger"),
-        queued=bool(record.get("approval_queued")),
     )
 
 
 def _run_items(project: str | None) -> Iterable[InboxItem]:
-    """Run gates; a run that waits on a decision request is listed as that request."""
+    """Run gates that await a human (:func:`runs.awaits_human`); a run that waits on a decision request is listed as
+    that request. An approved run waiting for a slot is decided: it is not listed (issue #397)."""
     records = select_pending_approvals(STORE.load_records(project, RunStatus.NEEDS_APPROVAL))
     return [run_item(r) for r in records if not waiting_on(r)]
 
 
 def _open_requests(project: str | None, kind: str | None) -> list[InboxItem]:
-    """All open decision requests (paged through the store); none with the JSON store."""
+    """All open decision requests (paged through the store)."""
     out: list[InboxItem] = []
     cursor: str | None = None
-    try:
-        while True:
-            q = Query(statuses=[DecisionStatus.PENDING], project=project, kind=kind, limit=MAX_PAGE, cursor=cursor)
-            page = decisions.list_requests(q)
-            out += [request_item(r) for r in page.items]
-            if not (cursor := page.next_cursor):
-                return out
-    except DecisionsUnsupported:
-        return out
+    while True:
+        q = Query(statuses=[DecisionStatus.PENDING], project=project, kind=kind, limit=MAX_PAGE, cursor=cursor)
+        page = decisions.list_requests(q)
+        out += [request_item(r) for r in page.items]
+        if not (cursor := page.next_cursor):
+            return out
 
 
 def _time_key(iso: str) -> float:

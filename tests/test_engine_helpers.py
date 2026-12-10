@@ -1,37 +1,22 @@
 """Engine-Helfer: Record-Persist (Store-Write: Indentation + Redaction) und Abbruch-Status-Mapping."""
 
-import json
-
 import pytest
 from helpers import stored_run
 
 from fabrikant import engine
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
-
-
-@pytest.mark.run_stores("json")
-def test_persist_writes_indented_json(runs_dir):
-    # `_persist` schreibt über den Store (Vorbedingung: On-Disk-Status running/needs_approval) —
-    # der Record muss daher bereits existieren.
-    engine.STORE.create("p", "r1", {"id": "r1", "loop": "l", "status": "running", "note": "alt"})
-    engine._persist("p", "r1", {"id": "r1", "loop": "l", "status": "running", "note": "ü"})
-    text = (runs_dir / "p" / "r1.json").read_text()
-    assert json.loads(text) == {"id": "r1", "loop": "l", "status": "running", "note": "ü"}
-    assert "ü" in text and "\n " in text  # ensure_ascii=False, indent=1
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def test_persist_redacts(runs_dir, monkeypatch):
     engine.STORE.create("p", "r2", {"id": "r2", "loop": "l", "status": "running", "note": "secret"})
 
-    # Redaction passiert im Store (runstore._redact_record) — dort patchen, nicht in engine.
+    # Redaction passiert im Store (runstore_sql._redact_record) — dort patchen, nicht in engine.
     # In-place, wie der echte `_redact_record` (der Return-Wert wird ignoriert).
     def _fake_redact(r):
         r["note"] = "***"
 
-    for backend in ("runstore", "runstore_sql"):
-        monkeypatch.setattr(f"fabrikant.{backend}._redact_record", _fake_redact)
+    monkeypatch.setattr("fabrikant.runstore_sql._redact_record", _fake_redact)
     engine._persist("p", "r2", {"id": "r2", "loop": "l", "status": "running", "note": "secret"})
     assert stored_run("r2", "p")["note"] == "***"
 

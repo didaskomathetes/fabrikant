@@ -364,15 +364,13 @@ def migrate_waiting_runs() -> list[str]:
     approval with reason ``step``, ``gate``, ``tier`` or ``criticality`` and no request — gets a ``step_run`` request
     built from its approval record and its loop, and its approval record is replaced by the reference to it. Nothing
     is resumed. Idempotent: a run that already waits on a request, or whose approval was already given (its resume is
-    pending), is left alone. Returns the migrated run ids; without the SQL store, none."""
+    pending), is left alone. Returns the migrated run ids."""
     from ..runmodel import RunStatus
     from ..runstore import STORE, PreconditionError, RunStoreError
     from ..specs import load_projects
     from . import service
-    from .model import DecisionError, DecisionsUnsupported
+    from .model import DecisionError
 
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        return []
     projects = load_projects()
     migrated: list[str] = []
     for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):
@@ -385,8 +383,6 @@ def migrate_waiting_runs() -> list[str]:
         subject = _migrated_subject(record, approval, projects.get(project) or {})
         try:
             req = create_for_gate(project, subject)
-        except DecisionsUnsupported:
-            return migrated
         except DecisionError as e:
             print(t("step_run.migrate_failed", run_id=run_id, error=e))
             continue

@@ -1,0 +1,12 @@
+{{- /* The installation's one egress allowlist value (ADR 0051 amendment 2026-12-10): `egressProxy.allowlist`,
+       rendered once. The proxy's init container renders its filter from it (fabrikant.k8s.proxyconfig). The value
+       is the comma-separated list fabrikant.egress.load_allowlist reads; empty means the built-in domains only. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "steps.allowlistConfigMap" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+data:
+  # The key is the variable fabrikant.egress reads (fabrikant.egress.ALLOWLIST_VAR); a test checks they match.
+  FABRIKANT_EGRESS_ALLOWLIST: {{ join "," .Values.egressProxy.allowlist | quote }}

@@ -9,10 +9,18 @@ import pytest
 
 from fabrikant import connections, egress, sandbox
 from fabrikant.backends import opencode_cli
-from fabrikant.backends._oneshot import TOOL_ARG_MAX
+from fabrikant.backends._oneshot import TOOL_ARG_MAX, OneShotCliBackend
 from fabrikant.backends.opencode import OpenCodeBackend
-from fabrikant.backends.opencode_cli import OpenCodeCliBackend, OpenCodeConfig, parse_events, permission_rules
+from fabrikant.backends.opencode_cli import (
+    OPENCODE_BUILTIN_HOST,
+    OpenCodeCliBackend,
+    OpenCodeConfig,
+    parse_events,
+    permission_rules,
+)
 from fabrikant.backends.registry import create_backend
+from fabrikant.billing import Billing
+from fabrikant.execution import registry as runtime_registry
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -106,6 +114,125 @@ def test_config_carries_secret_only_in_content(conn):
     cfg = OpenCodeConfig.from_connection("lan/qwen")
     assert json.loads(cfg.content())["provider"]["lan"]["options"]["apiKey"] == "sk-123"
     assert "sk-123" not in repr(cfg)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("opencode", "opencode-fabrikant"),
+        ("opencode-go", "opencode-go-fabrikant"),
+        ("lan", "lan"),  # a normal name is unchanged
+        ("my-llm", "my-llm"),
+    ],
+)
+def test_safe_provider_name(name, expected):
+    """A connection name colliding with an opencode built-in provider id gets a deterministic suffix;
+    any other name is used as the provider id verbatim."""
+    assert opencode_cli.safe_provider_name(name) == expected
+
+
+def test_connection_named_like_builtin_provider_is_not_shadowed(conn, monkeypatch):
+    """Regression #405 / ADR 0052 amendment: a connection named `opencode-go` (an opencode built-in
+    provider id) must be registered under a safe internal name, NOT the built-in id — otherwise the
+    gateway routes the request through the built-in provider's wrong route (HTTP 404)."""
+    colliding = _conn(name="opencode-go")
+    monkeypatch.setattr(
+        connections, "get_connection", lambda name, kind, **_: colliding if name == "opencode-go" else None
+    )
+    cfg = OpenCodeConfig.from_connection("opencode-go/qwen")
+    assert cfg.provider == "opencode-go-fabrikant"  # safe internal name, never the built-in id
+    data = json.loads(cfg.content())
+    assert "opencode-go" not in data["provider"]  # the built-in id is not registered
+    assert list(data["provider"]) == ["opencode-go-fabrikant"]
+    assert data["model"] == "opencode-go-fabrikant/qwen"
+    assert cfg.model_ref == "opencode-go-fabrikant/qwen"  # the CLI --model ref matches the config
+
+
+def test_builtin_driver_connection_keeps_the_builtin_provider(conn, monkeypatch):
+    """The built-in opencode driver (free models) is the one intentional `opencode` provider id —
+    collision-safe naming must not touch it."""
+    builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)
+    cfg = OpenCodeConfig.from_connection("opencode")
+    assert cfg.builtin and cfg.provider == "opencode"
+    assert cfg.model_ref == "opencode/deepseek-v4.1-flash-free"
+
+
+def test_config_injects_no_prices(conn):
+    """fabrikant injects no prices: the generated model config has no `cost` key — a cost is taken
+    over only as far as the CLI reports one."""
+    model = json.loads(OpenCodeConfig.from_connection("lan/qwen").content())["provider"]["lan"]["models"]["qwen"]
+    assert "cost" not in model
+
+
+@pytest.mark.parametrize(
+    ("conn_value", "expected"),
+    [
+        (_conn(), Billing.UNKNOWN),  # local/unknown endpoint, no key
+        (_conn(secret="sk-1"), Billing.API),  # pay-as-you-go key
+        (_conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions"), Billing.SUBSCRIPTION),
+        (_conn(endpoint="https://opencode.ai/inference/go"), Billing.SUBSCRIPTION),  # no trailing slash
+        # the endpoint decides: a key on the Go endpoint is still the Go plan
+        (
+            _conn(endpoint="https://opencode.ai/inference/go/v1/chat/completions", secret="go-key"),
+            Billing.SUBSCRIPTION,
+        ),
+        (_conn(driver="opencode", endpoint=""), Billing.UNKNOWN),  # built-in provider, no account declared
+        (_conn(endpoint="https://proxy.example/inference/other"), Billing.UNKNOWN),
+        # path-segment match: a query or a look-alike path is not the Go provider
+        (_conn(endpoint="https://proxy.example/redirect?next=/inference/go/"), Billing.UNKNOWN),
+        (_conn(endpoint="https://proxy.example/inference/goals"), Billing.UNKNOWN),
+    ],
+)
+def test_connection_billing(conn_value, expected):
+    assert opencode_cli.connection_billing(conn_value) == expected
+
+
+def test_connection_billing_builtin_subscription_when_declared(monkeypatch):
+    """Built-in opencode connection: the sandbox has no opencode login of its own — the operator
+    declares the account subscription in the env (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`)."""
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
+    assert opencode_cli.connection_billing(_conn(driver="opencode", endpoint="")) == Billing.SUBSCRIPTION
+
+
+@pytest.mark.parametrize(
+    ("conn_value", "expected"),
+    [
+        (_conn(), Billing.UNKNOWN),
+        (_conn(secret="sk-1"), Billing.API),
+        (_conn(endpoint="https://opencode.ai/inference/go/v1"), Billing.SUBSCRIPTION),
+    ],
+)
+def test_backend_billing_derives_from_the_connection(conn, conn_value, expected):
+    """`billing()` runs before `create_task`: it resolves the connection itself."""
+    conn["conn"] = conn_value
+    assert OpenCodeCliBackend(endpoint="", model="lan/qwen").billing() == expected
+
+
+def test_backend_resolves_the_connection_once(conn, monkeypatch):
+    """`billing()` and `create_task` read the same connection — one lookup per backend (step)."""
+    calls: list[str] = []
+    real = connections.resolve_connection
+    monkeypatch.setattr(connections, "resolve_connection", lambda name, kind: calls.append(name) or real(name, kind))
+    monkeypatch.setattr(OneShotCliBackend, "create_task", lambda self, *a, **k: "sid")
+    conn["conn"] = _conn(secret="sk-1")
+    be = OpenCodeCliBackend(endpoint="", model="lan/qwen")
+    assert be.billing() == Billing.API
+    be.create_task("/w", "t")
+    assert calls == ["lan"]
+
+
+def test_backend_billing_builtin_subscription_when_declared(conn, monkeypatch):
+    conn["conn"] = _conn(driver="opencode", endpoint="")
+    assert OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash").billing() == Billing.UNKNOWN
+    monkeypatch.setenv("FABRIKANT_LLM_LAN_SUBSCRIPTION", "go")
+    assert OpenCodeCliBackend(endpoint="", model="lan/glm-5.3-flash").billing() == Billing.SUBSCRIPTION
+
+
+def test_backend_billing_unknown_connection(conn, monkeypatch):
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
+    assert OpenCodeCliBackend(endpoint="", model="nope/qwen").billing() == Billing.UNKNOWN
 
 
 def test_config_from_builtin_opencode_connection(conn):
@@ -217,6 +344,52 @@ def test_config_rejects_endpoint_host_off_allowlist(conn, monkeypatch):
     # Subdomäne eines erlaubten Hosts zählt mit
     conn["conn"] = _conn(endpoint="https://api.github.com/v1/chat/completions")
     assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://api.github.com/v1"
+
+
+class _K8sRuntime:
+    """Stands in for the Kubernetes runtime: the steps chart's ConfigMap value, or an unreadable one."""
+
+    def __init__(self, value: str | None) -> None:
+        self.value = value
+
+    def egress_allowlist_env(self) -> dict[str, str]:
+        if self.value is None:
+            raise sandbox.SandboxError("cannot read the egress allowlist from ConfigMap inst-x-egress-allowlist")
+        return {egress.ALLOWLIST_VAR: self.value}
+
+
+def _on_kubernetes(monkeypatch, value: str | None) -> None:
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
+    monkeypatch.setattr(opencode_cli, "create_runtime", lambda: _K8sRuntime(value))
+
+
+def test_config_checks_the_endpoint_host_against_the_chart_value_on_kubernetes(conn, monkeypatch):
+    """Issue #239 AC1 (ADR 0051 amendment 2026-12-10): on Kubernetes the pre-flight reads the steps chart's one
+    value (the ConfigMap the proxy renders its filter from), never the server's own env."""
+    monkeypatch.setenv(egress.ALLOWLIST_VAR, "llm.example")  # a second list on the server: ignored
+    _on_kubernetes(monkeypatch, "")
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")  # llm.example is off the chart value
+    assert "egressProxy.allowlist" in str(exc.value) and "helm upgrade" in str(exc.value)
+    assert egress.ALLOWLIST_VAR not in str(exc.value)
+    monkeypatch.delenv(egress.ALLOWLIST_VAR)
+    _on_kubernetes(monkeypatch, "other.example,llm.example")  # the host added in the one place
+    assert OpenCodeConfig.from_connection("lan/qwen").base_url == "https://llm.example/v1"
+
+
+def test_config_fails_closed_when_the_chart_value_cannot_be_read(conn, monkeypatch):
+    """A missing or unreadable ConfigMap keeps the proxy from starting; the pre-flight refuses as well."""
+    _on_kubernetes(monkeypatch, None)
+    with pytest.raises(connections.InvalidConnection, match="cannot check endpoint host 'llm.example'.*ConfigMap"):
+        OpenCodeConfig.from_connection("lan/qwen")
+
+
+def test_config_off_allowlist_message_on_docker_names_the_env_settings(conn, monkeypatch):
+    monkeypatch.delenv(egress.ALLOWLIST_VAR, raising=False)
+    with pytest.raises(connections.InvalidConnection) as exc:
+        OpenCodeConfig.from_connection("lan/qwen")
+    assert egress.ALLOWLIST_VAR in str(exc.value) and egress.ALLOWLIST_FILE_VAR in str(exc.value)
+    assert "fabrikant egress start" in str(exc.value)
 
 
 def _event(type_: str, **part) -> str:
@@ -380,3 +553,30 @@ def test_parse_carries_tool_calls_on_success_and_failure(monkeypatch):
     err = tool + "\n" + json.dumps({"type": "error", "error": "rate limited"})
     errored = be._parse(err, "", 0)
     assert errored["status"] == "failed" and errored["text"] == "rate limited" and errored["tool_calls"] == expected
+
+
+def test_failure_names_host_and_setting_on_proxy_refusal(conn):
+    """Issue: a `403 Filtered` of a sandboxed session names the host and the setting that controls it.
+    Appended once in `poll` (`_annotate_refusal`) — the adapters' `_parse` stays plain."""
+    be = OpenCodeCliBackend(model="lan/qwen")
+    be._config = OpenCodeConfig.from_connection("lan/qwen")  # the conn fixture: endpoint host llm.example
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert res["text"].startswith("TypeError: ERR_PROXY_TUNNEL: 403 Filtered")
+    assert "llm.example" in res["text"]
+    assert egress.ALLOWLIST_VAR in res["text"]
+    # A failure without a proxy refusal passes through unchanged; a done result is never annotated.
+    plain = {"status": "failed", "text": "boom"}
+    assert be._annotate_refusal(plain) == plain
+    assert be._annotate_refusal({"status": "done", "text": "boom"}) == {"status": "done", "text": "boom"}
+    # The adapter's own parse stays plain: poll is the one annotation point (no double hint).
+    assert egress.ALLOWLIST_VAR not in be._parse("", "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n", 1)["text"]
+
+
+def test_builtin_provider_refusal_names_opencode_ai():
+    """Issue (AC2): the built-in provider has no endpoint of its own — its refusal hint names the host it
+    connects to (opencode.ai), not only the setting. Without a resolved connection no host is known."""
+    be = OpenCodeCliBackend(model="opencode/deepseek-v4.1-flash-free")
+    be._config = OpenCodeConfig(provider="opencode", model="deepseek-v4.1-flash-free", builtin=True)
+    res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert OPENCODE_BUILTIN_HOST in res["text"] and egress.ALLOWLIST_VAR in res["text"]
+    assert OpenCodeCliBackend()._egress_host() == ""  # no config yet: the hint names only the setting

@@ -60,6 +60,9 @@ class HostExchangeRuntime:
     def has_program(self, program: str) -> None:
         return None  # like a real isolated runtime: only the execution can tell
 
+    def egress_allowlist_env(self) -> None:
+        return None  # no proxy of its own: the process env, as for Docker
+
 
 def _no_leftovers(session_id: str) -> list[str]:
     return []

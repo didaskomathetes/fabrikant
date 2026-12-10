@@ -56,6 +56,9 @@ class _FakeRuntime:
     def has_program(self, program: str) -> bool | None:  # pragma: no cover - not exercised here
         return None
 
+    def egress_allowlist_env(self) -> None:  # pragma: no cover - not exercised here
+        return None
+
 
 def _completed(returncode: int, stderr: str = "", stdout: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["client"], returncode, stdout, stderr)

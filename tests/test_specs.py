@@ -194,7 +194,7 @@ def test_validate_agent_timeout_non_numeric(tmp_path):
 
 @pytest.mark.parametrize("role", ["dev", "reviewer"])
 def test_validate_agent_github_identity_ok(tmp_path, role):
-    step = {"type": "agent", "prompt": "x", "github_identity": role}
+    step = {"type": "agent", "prompt": "x", "github_identity": role, "allow_agent_token": True}
     specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # kein Raise
 
 

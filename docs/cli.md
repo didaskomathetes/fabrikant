@@ -28,10 +28,10 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
+| `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
 | `approve <run_id> [--project <PROJECT>] [--note <NOTE>]` | Approve the gate of a needs_approval run (its step_run request; resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>]` | Reject the gate of a needs_approval run with --note (ends it) |
-| `migrate-runs [--dry-run] [--db-url <DB_URL>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
-| `import-runs` | Import run JSON files into the session log of the JSON run store (ADR 0002) |
+| `migrate-runs [--dry-run] [--db-url <DB_URL>] [--sessionlog <PATH>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
 | `retry-backfill` | Create retry chains for triggers whose runs all failed (one-off, idempotent, ADR 0036) |
 | `pause <project> [<loop>] [--until <ISO>]` | Pause triggers (manual runs stay allowed) |
 | `resume <project> [<loop>]` | Resume project/loop |
@@ -76,10 +76,12 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
 | `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text); an escalation's answer is quoted as a comment on its PR or issue (public on a public repository), the --note stays internal |
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
+| `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |
 | `migrate-runs` | `--dry-run` | Dry run: write nothing, list discrepancies |
 | `migrate-runs` | `--db-url <DB_URL>` | Target (default: FABRIKANT_DB_URL or state/fabrikant.db) |
+| `migrate-runs` | `--sessionlog <PATH>` | Legacy session log file to import (default: $FABRIKANT_HOME/sessionlog.db) |
 | `pause` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
 | `disable` | `--until <ISO>` | Auto-resume time (ISO 8601, otherwise UTC) |
 | `user` | `viewer\|operator\|admin` | Role of the user (add: default viewer) |
@@ -103,10 +105,11 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 - `pause`, `disable`, `resume`: [pause/disable](triggers.md#pause--disable-adr-0019). `user`: local users ([auth](auth.md)).
 - `golden`/`eval`: golden-run baselines and regression check ([golden evals](golden-evals.md), ADR 0065/0068).
   `golden capture` marks the run in the run store; `--force` re-marks a run that carries another golden.
-- `requests` lists, shows and decides decision requests, `spec_change` included (ADR 0078). `chat`: [chat](chat.md).
+- `requests` lists, shows and decides decision requests, `spec_change` and `memory_change` included (ADR 0078).
+- `memory` lists and shows project memories (ADR 0079, [memory](memory.md)). `chat`: [chat](chat.md).
   `template`: [templates](templates.md). `replay`: deterministic re-execution (ADR 0061).
 - `fetch` is the research fetcher (ADR 0060), `agent-env` prints the scrubbed env for a shared `opencode serve`
   ([backends](backends.md#security-layers-for-agent-processes)), `egress` manages the proxy of the agent containers
-  (ADR 0051). `migrate-runs`, `import-runs` and `retry-backfill` are one-off data migrations ([runs](runs.md)).
+  (ADR 0051). `migrate-runs` and `retry-backfill` are one-off data migrations ([runs](runs.md)).
 
 Exit codes of `golden`/`eval`: 0 ok / no regression, 1 regression, 2 error or inconclusive.

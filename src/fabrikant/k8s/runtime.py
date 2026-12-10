@@ -11,10 +11,11 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from .. import config
+from .. import config, egress
 from ..execution import exchange
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
@@ -42,6 +43,10 @@ CLIENT_MODULE = "fabrikant.k8s.client"
 STOP_RETRY_S = 5.0
 _API_CACHE: dict[K8sSettings, Any] = {}
 _API_LOCK = threading.Lock()
+#: How long a read allowlist value is reused (seconds). It changes only with a `helm upgrade` of the steps chart.
+ALLOWLIST_TTL_S = 30.0
+_ALLOWLIST_CACHE: dict[K8sSettings, tuple[float, dict[str, str]]] = {}
+_ALLOWLIST_LOCK = threading.Lock()
 
 
 def runtime_api(settings: K8sSettings) -> Any:
@@ -129,6 +134,36 @@ class KubernetesRuntime:
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             return t("k8s.runtime.unreachable", namespace=self.settings.namespace, error=e)
         return None
+
+    def egress_allowlist_env(self) -> dict[str, str]:
+        """The installation's one allowlist value: the steps chart's ConfigMap (:func:`manifests.allowlist_configmap`,
+        key :data:`fabrikant.egress.ALLOWLIST_VAR`), the one the proxy's init container renders its filter from.
+        Read through the API, reused for :data:`ALLOWLIST_TTL_S`; a failed read is not cached.
+
+        Raises:
+            SandboxError: the ConfigMap or its key is missing, or the API refused or failed the read. The proxy
+                does not start without it either, so callers fail closed."""
+        now = time.monotonic()
+        with _ALLOWLIST_LOCK:
+            cached = _ALLOWLIST_CACHE.get(self.settings)
+            if cached is not None and now - cached[0] < ALLOWLIST_TTL_S:
+                return dict(cached[1])
+        name = manifests.allowlist_configmap(self.settings)
+        try:
+            data = cluster.read_configmap(runtime_api(self.settings), self.settings.namespace, name)
+        except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
+            raise self._allowlist_error(name, e) from e
+        if egress.ALLOWLIST_VAR not in data:
+            raise self._allowlist_error(name, t("k8s.runtime.allowlist_key_missing", key=egress.ALLOWLIST_VAR))
+        env = {egress.ALLOWLIST_VAR: data[egress.ALLOWLIST_VAR]}
+        with _ALLOWLIST_LOCK:
+            _ALLOWLIST_CACHE[self.settings] = (now, env)
+        return dict(env)
+
+    def _allowlist_error(self, name: str, error: object) -> SandboxError:
+        return SandboxError(
+            t("k8s.runtime.allowlist_unreadable", name=name, namespace=self.settings.namespace, error=error)
+        )
 
     def has_program(self, program: str) -> None:
         """Programs come from the execution image; the server's own ``PATH`` and image say nothing about them."""

@@ -52,9 +52,10 @@ from .golden import (
     save_golden,
 )
 from .i18n import t
+from .memory import api as memory_api
 from .replay import ReplayError, diff_runs, replay_run
 from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus
-from .runs import STEP_MARKS, claim_run, export_run, get_run, list_runs, show_run
+from .runs import STEP_MARKS, claim_run, display_status, export_run, get_run, list_runs, show_run
 from .runstore import STORE, PreconditionError
 from .server import serve
 from .specs import collect_projects, identity_warnings, load_projects
@@ -478,7 +479,7 @@ def cmd_runs(args):
         return
     for r in list_runs(args.project, args.limit):
         kind = f"  [{parse_kind(r.get('failure_kind')).value}]" if r["status"] in FAILED_RUN_STATUSES else ""
-        print(f"{r['id']}  {r['project']}/{r['loop']}  {r['status']:<6} {r.get('trigger', '')}{kind}")
+        print(f"{r['id']}  {r['project']}/{r['loop']}  {display_status(r):<6} {r.get('trigger', '')}{kind}")
 
 
 def cmd_serve(args):
@@ -504,7 +505,7 @@ def cmd_mcp(args):
 
 
 def _resume_sync(project: str, run_id: str, approve: bool, note: str = "") -> str:
-    """Synchronous decision of a run gate without a request of its own (JSON store) for the CLI (daemon threads
+    """Synchronous decision of a run gate without a request of its own (a pre-stage-2 run) for the CLI (daemon threads
     would die with the process). A run that waits on a request is decided there (:func:`_decide_gate`)."""
     run = get_run(run_id, project)
     if not run:
@@ -590,12 +591,58 @@ def _print_request(detail: dict) -> None:
         mark = t("cli.request_protected") if f.get("protected") else ""
         print(f"=== {f['path']} {mark} (+{f['additions']} -{f['deletions']})")
         print(f["patch"])
+    if detail.get("kind") == "memory_change":
+        _print_memory_review(review)
     if review.get("diff") is not None:  # spec_change: the whole diff of the spec file (secret values masked)
         if detail.get("response_refused"):
             print(t("cli.request_decided_elsewhere", reason=detail["response_refused"]))
         spec = review.get("spec") or {}
         print(f"=== {spec.get('path', '')} ({spec.get('source', '')})")
         print("\n".join(review["diff"]))
+
+
+def _print_memory_review(review: dict) -> None:
+    """``requests show`` of a ``memory_change``: the entry old and new, the body diff and similar entries."""
+    shown = review.get("new") or review.get("base") or {}
+    print(f"=== {review.get('op')} {review.get('memory_id')} ({review.get('project') or t('memory.global')})")
+    print(f"{shown.get('kind', '')}: {shown.get('title', '')}")
+    if review.get("changes"):
+        print(t("cli.memory_changes", fields=", ".join(review["changes"])))
+    if review.get("body_diff"):
+        print("\n".join(review["body_diff"]))
+    for entry in review.get("similar") or []:
+        print(t("cli.memory_similar", id=entry["memory_id"], title=entry["title"]))
+
+
+def cmd_memory(args):
+    """Project memories (ADR 0079): list | show <id> (every version).
+    Memories are written through ``memory_change`` decision requests only (``fabrikant requests``)."""
+    try:
+        if args.action == "list":
+            params = {"status": args.status or "", "project": args.project or "", "kind": args.kind or ""}
+            for item in memory_api.list_payload(params)["items"]:
+                where = item["project"] or t("memory.global")
+                print(
+                    f"{item['memory_id']}  v{item['version']}  {item['status']}  {item['kind']}  {where}  {item['title']}"
+                )
+            return
+        if not args.id:
+            print(t("cli.memory_id_required"))
+            sys.exit(2)
+        if args.action == "show":  # the only other action
+            detail = memory_api.detail_payload(args.id)
+            for version in detail["history"]:
+                print(
+                    f"--- v{version['version']} {version['status']} {version['created_at']} "
+                    f"({version['created_by']}, {t('cli.memory_approved_by', by=version['approved_by'])})"
+                )
+                print(f"{version['kind']}: {version['title']}\n{version['body']}")
+            for req in detail["open_requests"]:
+                print(t("cli.memory_open_request", id=req["id"], summary=req["summary"]))
+            return
+    except (DecisionError, ValueError) as e:
+        print(t("cli.error", error=e))
+        sys.exit(1)
 
 
 def cmd_requests(args):
@@ -811,24 +858,13 @@ def cmd_fetch(args):
     sys.exit(0 if res.status == "clean" else 1)
 
 
-def cmd_import_runs(_args):
-    from .sessionlog import import_runs
-
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        print(t("cli.import_runs_sql"))
-        sys.exit(1)
-
-    n = import_runs(config.RUNS_DIR)
-    print(t("cli.import_runs_done", n=n))
-
-
 def cmd_migrate_runs(args):
     from .runmigrate import migrate_runs
     from .sessionlog import db_path
 
     report = migrate_runs(
         config.RUNS_DIR,
-        db_path(),
+        args.sessionlog or db_path(),
         args.db_url or config.db_url(),
         dry_run=args.dry_run,
         archive_dir=config.runs_archive_dir(),
@@ -958,6 +994,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kind", default=None)
     p.set_defaults(func=cmd_requests)
 
+    p = sub.add_parser("memory", help=t("cli.help.memory"))
+    p.add_argument("action", choices=["list", "show"])
+    p.add_argument("id", nargs="?", default="")
+    p.add_argument("--status", default=None, help=t("cli.help.memory_status"))
+    p.add_argument("--project", default=None)
+    p.add_argument("--kind", default=None)
+    p.set_defaults(func=cmd_memory)
+
     p = sub.add_parser("approve", help=t("cli.help.approve"))
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
@@ -973,8 +1017,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate-runs", help=t("cli.help.migrate_runs"))
     p.add_argument("--dry-run", action="store_true", help=t("cli.help.migrate_dry_run"))
     p.add_argument("--db-url", help=t("cli.help.migrate_db_url"))
+    p.add_argument("--sessionlog", type=Path, metavar="PATH", help=t("cli.help.migrate_sessionlog"))
     p.set_defaults(func=cmd_migrate_runs)
-    sub.add_parser("import-runs", help=t("cli.help.import_runs")).set_defaults(func=cmd_import_runs)
 
     sub.add_parser(
         "retry-backfill",
@@ -1047,7 +1091,11 @@ def main(argv=None):
         args.adapters = profiles.compose(profiles.resolve_profile(args.profile))
     except (profiles.ProfileError, NotImplementedError) as e:
         sys.exit(t("cli.error", error=e))
-    config.warn_deprecated_run_store()
+    try:
+        if args.cmd != "migrate-runs":  # the rejection hint points at migrate-runs: the escape hatch is not blocked
+            config.reject_run_store_env()
+    except ValueError as e:
+        sys.exit(t("cli.error", error=e))
     set_decision_waker(_wake_sync)  # a gate decided while its run was still pausing is woken here
     args.func(args)
 

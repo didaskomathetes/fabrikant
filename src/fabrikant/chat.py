@@ -23,7 +23,6 @@ from .decisions.model import (
     ActorKind,
     DecisionError,
     DecisionRequest,
-    DecisionsUnsupported,
     NoteRequired,
     RequestConflict,
     RequestForbidden,
@@ -226,8 +225,8 @@ def _start_resume_worker(project: str, run: dict) -> bool:
 def _chat_resume(
     project: str, run_id: str, approve: bool, actor: str | None = None, note: str = ""
 ) -> tuple[str, bool]:
-    """Approve/reject a ``needs_approval`` run that has no decision request of its own (a run gate with the JSON run
-    store, or before the migration of ADR 0078 stage 2); a run that waits on a request is decided on the request
+    """Approve/reject a ``needs_approval`` run that has no decision request of its own (a run gate from before the
+    migration of ADR 0078 stage 2); a run that waits on a request is decided on the request
     (:func:`decide_run_gate`) — here it only gets its link, or, when its request is decided but its wake was lost,
     woken again.
 
@@ -309,7 +308,7 @@ def decide_run_gate(
     Only a human operator decides (``RequestForbidden``: the API token and agents never do), a rejection needs a
     ``note`` (``NoteRequired``, ``400``). A run that waits on a pending ``step_run`` request gets ``respond`` for
     ``actor`` — the request's waker resumes or ends the run; a run that waits on a request of another kind is
-    decided on that request's page (``RequestConflict`` with its link). A run without a request (JSON store) keeps
+    decided on that request's page (``RequestConflict`` with its link). A run without a request (pre-stage-2) keeps
     the run approval (:func:`_chat_resume`). ``wake``: the request's waker (default: the server's,
     :func:`wake_waiting_run`). Returns (reply, resumed) like :func:`_chat_resume`."""
     if actor.kind is ActorKind.MACHINE:
@@ -379,7 +378,7 @@ def _arg(parts: list[str]) -> str:
 
 def _gate_link(run_id: str, project_hint: str) -> str:
     """Chat ``approve|reject <run>``: never a decision (ADR 0078 decision 5) — the link to where it is decided: the
-    request the run waits on, else the run gate's inbox page (JSON store)."""
+    request the run waits on, else the run gate's inbox page (a pre-stage-2 run)."""
     run = get_run(run_id, None) or (get_run(run_id, project_hint) if project_hint else None)
     if not run:
         return t("chat.run_not_found", run_id=run_id)
@@ -461,8 +460,6 @@ def recover_decisions() -> list[str]:
 
     try:
         return [req.id for req in decisions.recover(wake=wake_waiting_run, on_settled=settled)]
-    except DecisionsUnsupported:
-        return []
     except Exception as e:  # noqa: BLE001 — a background thread: report, the next start tries again
         print(t("server.decision_recovery_failed", error=e))
         return []
@@ -545,7 +542,7 @@ def _context_summary(specs: dict[str, dict]) -> str:
         open_requests = len(decisions.list_requests(Query(statuses=[DecisionStatus.PENDING], limit=MAX_PAGE)).items)
         lines.append(t("chat.summary_requests", count=open_requests))
     except DecisionError:
-        pass  # the JSON run store holds no requests
+        pass  # a store failure does not stop the summary
     return ("\n".join(lines) or t("chat.no_projects")) + _earlier_decisions(specs)
 
 
@@ -560,7 +557,7 @@ def _earlier_decisions(specs: dict[str, dict]) -> str:
             if not spec.get("_error"):
                 blocks += [get_kind(r.kind).prompt_block(r, nonce) for r in spec_change.recent_decisions(name)]
     except DecisionError:
-        return ""  # the JSON run store holds no requests
+        return ""  # a store failure does not stop the chat summary
     if not blocks:
         return ""
     return "\n\n" + t("chat.decisions_header", nonce=nonce) + "\n" + "\n".join(blocks)
@@ -660,7 +657,7 @@ def _llm_chat(
     from .copilot import scope as copilot_scope
     from .copilot import tools as copilot_tools
 
-    prov = llm_registry.active_provider()
+    prov = llm_registry.active_chat_provider()
     if not prov:
         return None
     sys_prompt = f"{t('chat.sys_prompt')}\n\n{t('chat.sys_summary_header')}\n{_context_summary(load_projects())}"

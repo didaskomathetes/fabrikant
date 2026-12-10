@@ -76,7 +76,10 @@ function i18nApply() {
   document.title = t("app.title");
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
-  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle);
+    if (el.hasAttribute("aria-label")) el.setAttribute("aria-label", el.title); // controls named only by their title
+  });
   $("#langtoggle").textContent = i18n.lang.toUpperCase();
   renderProjects();
   if (state.selected) {
@@ -91,6 +94,7 @@ function i18nApply() {
   renderDashboard();
   if (inbox.route && inbox.route.id) renderInboxDetail();
   else if (inbox.route) renderInbox();
+  if (memoryView.route) renderMemory();
   if (runPanelRec) {
     // Re-label status badge + actions; log/transcript tab (live stream,
     // content) stays untouched — only the overview gets re-rendered.
@@ -183,8 +187,14 @@ async function doLogin(ev) {
   });
   $("#login-error").textContent = r.ok ? "" : t("login.error");
   if (!r.ok) return;
-  $("#login-pass").value = "";
-  await initSession();
+  // Clear the password only once initSession has hidden the form: Chrome treats a login
+  // form that disappears after a successful fetch as a submitted login and offers to save
+  // what was typed; a form whose password is emptied while still visible looks abandoned.
+  try {
+    await initSession();
+  } finally {
+    $("#login-pass").value = "";
+  }
 }
 
 async function doLogout() {
@@ -313,7 +323,7 @@ function kindBadge(rec, failedStatuses = FAILED_RUN_STATUSES) {
 // Verdict badge (business outcome, e.g. relay-audit `fail`) — independent of run status: a
 // green run may have published a negative verdict. Run: verdict of the last step that
 // reported one (mirror of runmodel.Run.verdict); step: its own.
-const VERDICT_TONES = { pass: "good", done: "good", fail: "bad", blocked: "bad" };
+const VERDICT_TONES = { pass: "good", done: "good", merged: "good", fail: "bad", blocked: "bad", removed: "bad" };
 function runVerdict(rec) {
   if (!rec) return "";
   if (rec.verdict) return rec.verdict;
@@ -366,7 +376,7 @@ function renderProjects() {
     }
     return `<div class="project ${p.name === state.selected ? "active" : ""}"
         data-act="select-project" data-name="${esc(p.name)}">
-      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
+      <div class="pname">${esc(p.name)}${stateBadge(p.state)}${degradedBadge(p)}${approvalBadge(p)}${queuedResumeBadge(p)}${specChangeBadge(p)}${shelvedBadge(p)}</div>
       <div class="pdesc">${esc(p.description)}</div>
       ${p.branch && p.branch !== "-" ? `<div class="pbranch">⎇ ${esc(p.branch)}</div>` : ""}
       ${loopSummary(p)}
@@ -383,7 +393,7 @@ function loopSummary(p) {
   const head = `<div class="ploopcount">${esc(t("loops.count", { n: loops.length, s: loops.length === 1 ? "" : "s" }))}</div>`;
   if (p.name !== state.selected || !loops.length) return head;
   return head + `<div class="ploops">` + loops.map((l) => {
-    const st = l.last ? l.last.status : "–";
+    const st = l.last ? runStatusKey(l.last) : "–";
     return `<div class="ploop"><span class="ploopname">${esc(l.name)}${stateBadge({ state: l.effective_state, until: l.effective_until })}</span>
       <span class="ploopstatus ${esc(st)}">${esc(statusLabel(st))}</span></div>`;
   }).join("") + `</div>`;
@@ -398,14 +408,54 @@ function inboxBadge(p, n, cls, title, icon, kind) {
       title="${esc(title)}">${icon} ${n}</a>`;
 }
 
+// Only runs that await a human (the server lists them with runs.awaits_human): approved runs waiting for a slot
+// are not counted here, they get their own badge (issue #397).
 function approvalBadge(p) {
   const n = (p.pending_approvals || []).length;
   return inboxBadge(p, n, "", t("approvals.badgeTitle", { n }), "⏸", "");
 }
 
+// Approved runs waiting for a project or loop slot: nothing to decide, so no link to the inbox; the title says
+// what each one waits for and its place in line.
+function queuedResumeBadge(p) {
+  const qs = p.queued_resumes || [];
+  if (!qs.length) return "";
+  const lines = qs.map((q) => `${q.loop}: ${queuedResumeWaitText(q)}`);
+  const title = [t("approvals.queuedBadgeTitle", { n: qs.length }), ...lines].join("\n");
+  return `<span class="apprbadge queuedbadge" title="${esc(title)}">⏳ ${qs.length}</span>`;
+}
+
+// What an approved, queued run waits for (runs.QueuedResume): "trace-run 1/1, #2 of 2 in line".
+function queuedResumeWaitText(q) {
+  const args = { loop: q.loop, project: q.project, running: q.running, limit: q.limit, pos: q.position, n: q.waiting };
+  if (q.waits_for === "loop") return t("queue.waitsLoop", args);
+  return t(q.waits_for === "project" ? "queue.waitsProject" : "queue.waitsRun", args);
+}
+
+// Who approved it and when ("approved by anna · 08.12. 14:02").
+function queuedResumeApprovedText(q, approver) {
+  const by = q?.approved_by || approver || "";
+  const at = fmtDateTime(q?.approved_at || "");
+  return by ? t("queue.approvedBy", { by, at }) : t("queue.approvedAt", { at });
+}
+
+// Run view / inbox detail: an approved run waiting for a slot (rec.queued_resume from /api/run/<id>).
+function queuedResumeHtml(rec) {
+  const q = rec.queued_resume;
+  const approver = rec.approved_by || rec.decision?.decided_by;
+  return `<div class="runapproval queuedresume"><div class="appr-title">${esc(t("run.approvalQueued"))}</div>
+    ${apprRow(t("queue.approved"), esc(queuedResumeApprovedText(q || { approved_at: rec.approval_queued }, approver)))}
+    ${q ? apprRow(t("queue.waitsFor"), esc(queuedResumeWaitText(q))) : ""}</div>`;
+}
+
 function specChangeBadge(p) {
   const n = (p.pending_spec_changes || []).length;
   return inboxBadge(p, n, "propbadge", t("specChange.badgeTitle", { n }), "✎", SPEC_CHANGE);
+}
+
+// One labelled row of a review or a detail page: the label is text (escaped), the value already-built HTML.
+function apprRow(k, vHtml) {
+  return `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
 }
 
 // Line diff (unified) in red/green; `@@` headers dimmed.
@@ -431,13 +481,21 @@ const INBOX_RUN_GATE = "run_gate";
 const RUN_PREFIX = "run:";
 const HUMAN_INPUT = "human_input";
 const STEP_RUN = "step_run";
-const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, SPEC_CHANGE, INBOX_RUN_GATE];
+const MEMORY_CHANGE = "memory_change";
+const INBOX_KINDS = ["git_push", HUMAN_INPUT, STEP_RUN, SPEC_CHANGE, MEMORY_CHANGE, INBOX_RUN_GATE];
 const INBOX_OPEN = "open";
 const INBOX_STATUSES = [INBOX_OPEN, "approved", "rejected", "applied", "failed", "stale", "withdrawn", "all"];
 const INBOX_COLUMNS = ["kind", "project", "source", "step", "what", "by", "age"];
 const INBOX_PAST_COLUMNS = ["kind", "project", "what", "status", "decidedBy", "decidedAt", "note"];
 const INBOX_PAGE = 50;
 const RUN_PENDING = "needs_approval";
+// Mirror of runs.awaits_human / runs.display_status (issue #397): an approved run whose resume waits for a project or
+// loop slot keeps the status needs_approval with `approval_queued` set. It is decided: never show or count it as
+// awaiting approval.
+const APPROVAL_QUEUED = "approval_queued";
+const awaitsHuman = (r) => !!r && r.status === RUN_PENDING && !r.approval_queued;
+const isQueuedResume = (r) => !!r && r.status === RUN_PENDING && !!r.approval_queued;
+const runStatusKey = (r) => (isQueuedResume(r) ? APPROVAL_QUEUED : r.status);
 const MS_MIN = 60e3;
 const MS_HOUR = 60 * MS_MIN;
 const AGE_HOURS_MAX = 48; // up to 48 h the age reads in hours, then in days
@@ -505,17 +563,22 @@ function fmtAge(iso) {
 
 function applyRoute() {
   const r = parseRoute(location.hash);
+  const mr = parseMemoryRoute(location.hash);
   inbox.route = r;
+  memoryView.route = mr;
   inbox.actionError = "";
   const dashRoute = parseDashRoute(location.hash);
-  const projectView = !r && !dashRoute;
+  const projectView = !r && !mr && !dashRoute;
   $("#inbox").classList.toggle("hidden", !r);
+  $("#memory").classList.toggle("hidden", !mr);
   $("#dashboard").classList.toggle("hidden", !dashRoute);
   $("#projects").classList.toggle("hidden", !projectView);
   $("#detail").classList.toggle("hidden", !projectView);
   $("#navprojects").classList.toggle("active", projectView);
   $("#inboxlink").classList.toggle("active", !!r);
+  $("#navmemory").classList.toggle("active", !!mr);
   $("#navdashboard").classList.toggle("active", !!dashRoute);
+  if (mr) loadMemoryRoute(mr);
   if (dashRoute) openDashboard(dashRoute);
   else closeDashboard();
   if (!r) return;
@@ -540,7 +603,10 @@ async function refreshInbox() {
     inbox.error = e.detail || e.message;
   }
   renderInboxCount();
-  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) renderInboxRows();
+  if (inbox.route && !inbox.route.id && inbox.route.status === INBOX_OPEN) {
+    syncInboxKindSelect();
+    renderInboxRows();
+  }
 }
 
 // Past decisions of the current filter; `reset` starts at the first page, else the next page is appended.
@@ -560,6 +626,7 @@ async function loadPast(reset) {
   } catch (e) {
     inbox.pastError = e.detail || e.message;
   }
+  syncInboxKindSelect();
   renderInboxRows();
 }
 
@@ -573,9 +640,48 @@ function renderInboxCount() {
   $("#inboxlink").title = t("inbox.navTitle", { n });
 }
 
+// options: [value, text, title?]; a title becomes the option's tooltip.
+function inboxSelectOptions(value, options) {
+  return options
+    .map(([v, text, title]) => `<option value="${esc(v)}"${title ? ` title="${esc(title)}"` : ""}${v === value ? " selected" : ""}>${esc(text)}</option>`)
+    .join("");
+}
+
 function inboxSelect(id, label, value, options) {
-  const opts = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
-  return `<label>${esc(label)} <select id="${id}">${opts}</select></label>`;
+  return `<label>${esc(label)} <select id="${id}">${inboxSelectOptions(value, options)}</select></label>`;
+}
+
+// Kind filter options: every request kind, plus the legacy run_gate pseudo-kind (a run paused before gates
+// became decision requests) only while such an item is listed or it is the selected filter (#395). Kinds
+// the server lists that the UI does not know are offered too. No two options share a label: a duplicate
+// label gets its kind appended.
+function inboxKindOptions(r) {
+  const list = r.status === INBOX_OPEN ? visibleInboxItems() : inbox.past || [];
+  const listed = new Set(list.map((i) => i.kind));
+  const kinds = new Set(INBOX_KINDS.filter((k) => k !== INBOX_RUN_GATE || listed.has(k) || r.kind === k));
+  for (const k of listed) kinds.add(k);
+  if (r.kind) kinds.add(r.kind);
+  const seen = new Set();
+  const options = [["", t("inbox.all")]];
+  for (const k of kinds) {
+    let label = inboxKindLabel(k);
+    if (seen.has(label)) label = `${label} (${k})`;
+    seen.add(label);
+    options.push([k, label, tOr(`inbox.kindHint.${k}`, "")]);
+  }
+  return options;
+}
+
+// After a refresh: update the kind filter's options in place, but only when they change (rewriting an
+// open select would close it).
+function syncInboxKindSelect() {
+  const sel = $("#inbox-kind");
+  if (!sel || !inbox.route) return;
+  const html = inboxSelectOptions(inbox.route.kind, inboxKindOptions(inbox.route));
+  if (sel.dataset.opts !== html) {
+    sel.innerHTML = html;
+    sel.dataset.opts = html;
+  }
 }
 
 // List page: the filter bar is rendered per route (an auto-refresh must not close an open
@@ -585,19 +691,17 @@ function renderInbox() {
   const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
   for (const i of inbox.items || []) if (i.project) names.add(i.project);
   if (r.project) names.add(r.project);
-  const kinds = new Set(INBOX_KINDS);
-  for (const i of inbox.items || []) kinds.add(i.kind);
-  if (r.kind) kinds.add(r.kind);
   const all = [["", t("inbox.all")]];
   const open = r.status === INBOX_OPEN;
   $("#inbox").innerHTML = `<div class="inboxhead"><h2>${esc(t(open ? "inbox.title" : "inbox.titlePast"))}</h2></div>
     <div class="histfilters inboxfilters">
       ${inboxSelect("inbox-status", t("inbox.filter.status"), r.status, INBOX_STATUSES.map((s) => [s, t(`inbox.status.${s}`)]))}
       ${inboxSelect("inbox-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
-      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, all.concat([...kinds].map((k) => [k, inboxKindLabel(k)])))}
+      ${inboxSelect("inbox-kind", t("inbox.filter.kind"), r.kind, inboxKindOptions(r))}
       ${open ? inboxSelect("inbox-sort", t("inbox.sort"), inbox.sort, Object.keys(INBOX_SORTS).map((s) => [s, t(`inbox.sortBy.${s}`)])) : ""}
     </div>
     <div id="inbox-rows"></div>`;
+  syncInboxKindSelect();
   renderInboxRows();
 }
 
@@ -621,7 +725,7 @@ function renderInboxRows() {
 
 function inboxRowHtml(i) {
   const source = i.run_id ? `${i.loop ? `${i.loop} · ` : ""}${i.run_id}` : i.id;
-  const flags = (i.stale ? badge(t("inbox.stale"), "stale") : "") + (i.queued ? badge(t("inbox.queued"), "queued") : "");
+  const flags = i.stale ? badge(t("inbox.stale"), "stale") : "";
   const href = inboxHash({ id: i.id, project: i.project || "" });
   return `<tr class="inboxrow" data-act="inbox-open" data-href="${esc(href)}" data-kind="${esc(i.kind)}" data-id="${esc(i.id)}">
     <td><a class="inboxkind ${esc(i.kind)}" href="${esc(href)}">${esc(inboxKindLabel(i.kind))}</a></td>
@@ -676,10 +780,10 @@ async function loadInboxDetail(r) {
 
 // Run gate: the run's approval context, its issue/PR, approve/reject and a way into the full run log.
 function runDecisionHtml(rec) {
-  const pending = rec.status === RUN_PENDING;
+  const pending = awaitsHuman(rec);
   const step = rec.waiting_step ? ` · ${esc(t("inbox.col.step"))}: ${esc(rec.waiting_step)}` : "";
   const waitsOn = rec.approval?.decision_request;
-  // A run gate without a request (JSON run store): the same note box as a request — a rejection needs it.
+  // A run gate without a request (a pre-stage-2 run): the same note box as a request — a rejection needs it.
   const decide = pending && !waitsOn && canDecideApprovals();
   const noteBox = decide ? `<div class="drrespond">
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
@@ -690,9 +794,9 @@ function runDecisionHtml(rec) {
   const waits = pending && waitsOn
     ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
-    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
+    <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(runStatusKey(rec)), runStatusKey(rec))} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
     ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
-    ${pending && rec.approval_queued ? `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>` : ""}
+    ${isQueuedResume(rec) ? queuedResumeHtml(rec) : ""}
     ${formatRunMeta(rec.meta)}${pending ? formatApproval(rec.approval, rec.decision) : ""}${waits}
     <div class="proposal-err">${esc(inbox.actionError)}</div>${noteBox}
     <div class="propactions">${buttons}<button class="ghost" data-act="inbox-run" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}">${esc(t("inbox.openRun"))}</button></div>`;
@@ -701,27 +805,27 @@ function runDecisionHtml(rec) {
 // A decision request: what is decided (rendered by the server from the subject), its decision once taken, and —
 // while pending — approve/reject with a note (required to reject).
 function requestDecisionHtml(d) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const pending = d.status === "pending";
   const meta = [
-    row(t("inbox.col.by"), esc(d.requested_by)),
-    row(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
+    apprRow(t("inbox.col.by"), esc(d.requested_by)),
+    apprRow(t("inbox.requestedAt"), esc(fmtDateTime(d.requested_at))),
   ];
   if (d.run_id) {
-    meta.push(row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
+    meta.push(apprRow(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(d.run_id)}</a>`));
   }
   const decision = pending ? "" : `<div class="runapproval drdecision"><div class="appr-title">${esc(t("inbox.decision"))}</div>
       ${[
-        row(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
-        d.decided_by ? row(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
-        d.decided_at ? row(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
-        d.kind === HUMAN_INPUT && d.status === "applied" ? row(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
-        d.note ? row(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
-        d.result ? row(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
+        apprRow(t("inbox.col.status"), badge(requestStatusLabel(d), d.status)),
+        d.decided_by ? apprRow(t("inbox.col.decidedBy"), esc(d.decided_by)) : "",
+        d.decided_at ? apprRow(t("inbox.col.decidedAt"), esc(fmtDateTime(d.decided_at))) : "",
+        d.kind === HUMAN_INPUT && d.status === "applied" ? apprRow(t("inbox.answer"), `<span class="dranswer">${esc(d.response || "")}</span>`) : "",
+        d.note ? apprRow(t("inbox.col.note"), `<span class="drnote">${esc(d.note)}</span>`) : "",
+        d.result ? apprRow(t("inbox.result"), `<span class="drresult">${esc(d.result)}</span>`) : "",
       ].join("")}</div>`;
   const review = d.kind === "git_push" ? gitPushReviewHtml(d.review || {})
     : d.kind === HUMAN_INPUT ? humanInputReviewHtml(d.review || {})
     : d.kind === SPEC_CHANGE ? specChangeReviewHtml(d.review || {})
+    : d.kind === MEMORY_CHANGE ? memoryChangeReviewHtml(d.review || {})
     : d.kind === STEP_RUN ? stepRunReviewHtml(d.review || {}, d)
     : `<pre class="pdhead">${esc(JSON.stringify(d.review, null, 1))}</pre>`;
   // A spec in a target repository is decided by merging its pull request: the inbox only mirrors it.
@@ -751,26 +855,25 @@ function requestDecisionHtml(d) {
 // tier gate), the step's permissions and the run's issue/PR. `why` and a dynamic gate's `what` can be agent-made:
 // every value is escaped, links only as http(s).
 function stepRunReviewHtml(rv, d) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const when = rv.when ? Object.entries(rv.when).map(([k, v]) => `${k} ∈ ${Array.isArray(v) ? v.join(" | ") : v}`).join(", ") : "";
   const values = rv.values ? Object.entries(rv.values).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
   const step = `${esc(rv.step || "")}${rv.step_index ? ` <span class="inboxdim">(#${esc(rv.step_index)})</span>` : ""}`;
   return `<div class="runapproval srgate">
       <div class="appr-title">${esc(t("inbox.gateTitle", { loop: rv.loop || "", step: rv.step || "" }))}</div>
-      ${row(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
-      ${row(t("inbox.col.step"), step)}
-      ${row(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
-      ${when ? row(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
-      ${values ? row(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
-      ${rv.condition && !values ? row(t("approval.condition"), esc(rv.condition)) : ""}
-      ${rv.why ? row(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
-      ${rv.what ? row(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
-      ${(rv.permissions || []).map((p) => row(t("approval.permissions"), esc(p))).join("")}
-      ${rv.tier != null ? row(t("approval.tier"), esc(rv.tier)) : ""}
-      ${rv.trigger ? row(t("inbox.trigger"), esc(rv.trigger)) : ""}
-      ${rv.issue ? row(t("approval.issue"), link(rv.issue)) : ""}
-      ${rv.pr ? row(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
+      ${apprRow(t("inbox.gate"), badge(rv.gate_label || rv.gate || "", "srgatekind"))}
+      ${apprRow(t("inbox.col.step"), step)}
+      ${apprRow(t("inbox.run"), `<a href="javascript:void 0" data-act="inbox-run" data-run="${esc(rv.run_id || "")}" data-project="${esc(d.project || "")}">${esc(rv.run_id || "")}</a>`)}
+      ${when ? apprRow(t("inbox.gateWhen"), `<code>${esc(when)}</code>`) : ""}
+      ${values ? apprRow(t("inbox.gateValues"), `<code>${esc(values)}</code>`) : ""}
+      ${rv.condition && !values ? apprRow(t("approval.condition"), esc(rv.condition)) : ""}
+      ${rv.why ? apprRow(t("approval.why"), `<span class="srwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? apprRow(t("approval.what"), `<span class="srwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.permissions || []).map((p) => apprRow(t("approval.permissions"), esc(p))).join("")}
+      ${rv.tier != null ? apprRow(t("approval.tier"), esc(rv.tier)) : ""}
+      ${rv.trigger ? apprRow(t("inbox.trigger"), esc(rv.trigger)) : ""}
+      ${rv.issue ? apprRow(t("approval.issue"), link(rv.issue)) : ""}
+      ${rv.pr ? apprRow(t("approval.pr"), link(rv.pr, rv.pr_title || rv.pr)) : ""}
     </div>`;
 }
 
@@ -780,18 +883,17 @@ const requestStatusLabel = (r) => tOr(`inbox.status.${r.kind}.${r.status}`, t(`i
 // human_input review (ADR 0078 stage 2): the question, why it is asked, the options, the item and links. The
 // subject is partly agent-made (the escalation's reason): every value is escaped, links only as http(s).
 function humanInputReviewHtml(rv) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const link = (u, text = u) => (/^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
   const item = rv.item || {};
   const itemText = `${item.type === "pr" ? "PR" : t("inbox.issue")} #${item.number ?? ""}${item.title ? ` — ${item.title}` : ""}`;
   return `<div class="runapproval hiquestion">
       <div class="appr-title hiq">${esc(rv.question || "")}</div>
-      ${row(t("approval.kind"), badge(rv.kind || "", "hikind"))}
-      ${row(t("inbox.item"), link(item.url || "", itemText))}
-      ${rv.repo ? row(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
-      ${rv.why ? row(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
-      ${rv.what ? row(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
-      ${(rv.links || []).length ? row(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
+      ${apprRow(t("approval.kind"), badge(rv.kind || "", "hikind"))}
+      ${apprRow(t("inbox.item"), link(item.url || "", itemText))}
+      ${rv.repo ? apprRow(t("inbox.repo"), `<code>${esc(rv.repo)}</code>`) : ""}
+      ${rv.why ? apprRow(t("approval.why"), `<span class="hiwhy">${esc(rv.why)}</span>`) : ""}
+      ${rv.what ? apprRow(t("approval.what"), `<span class="hiwhat">${esc(rv.what)}</span>`) : ""}
+      ${(rv.links || []).length ? apprRow(t("inbox.links"), (rv.links || []).map((u) => link(u)).join("<br>")) : ""}
     </div>`;
 }
 
@@ -817,23 +919,51 @@ function humanInputActionsHtml(d) {
 // the file and the complete new spec beside it; secret values the change keeps or removes are masked by the server.
 // A target-repository spec links its pull request, where the decision happens.
 function specChangeReviewHtml(rv) {
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${esc(k)}</span><span class="appr-v">${vHtml}</span></div>`;
   const spec = rv.spec || {};
   const pr = rv.pull_request || {};
   const prLink = /^https?:\/\//.test(pr.url || "")
     ? `<a class="scpr" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">#${esc(pr.number ?? "")}</a>` : esc(t("specChange.prPending"));
   return `<div class="runapproval scmeta">
-      ${row(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
-      ${spec.repo ? row(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
-      ${rv.decided_on_host ? row(t("specChange.pullRequest"), prLink) : ""}
-      ${row(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
-      ${rv.reason ? row(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
-      ${row(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
+      ${apprRow(t("specChange.spec"), `<code>${esc(spec.path || "")}</code> · ${esc(t(`specChange.source.${spec.source}`))}`)}
+      ${spec.repo ? apprRow(t("inbox.repo"), `<code>${esc(spec.repo)}</code>`) : ""}
+      ${rv.decided_on_host ? apprRow(t("specChange.pullRequest"), prLink) : ""}
+      ${apprRow(t("specChange.changes"), esc((rv.changes || []).join(", ")))}
+      ${rv.reason ? apprRow(t("specChange.reason"), `<span class="screason">${esc(rv.reason)}</span>`) : ""}
+      ${apprRow(t("specChange.base"), `<code>${esc((rv.base_hash || "").slice(0, 12))}</code>${rv.source_revision ? ` · <code>${esc(rv.source_revision.slice(0, 12))}</code>` : ""}`)}
     </div>
     <div class="scgrid">
       <div class="scdiff"><div class="appr-k">${esc(t("specChange.diff"))}</div>${diffHtml(rv.diff || [])}</div>
       <div class="scfull"><div class="appr-k">${esc(t("specChange.newSpec"))}</div><pre class="propdiff scnew">${esc(rv.content || "")}</pre></div>
     </div>`;
+}
+
+// memory_change review (ADR 0079): the operation, the entry as it would be stored (for an update the current version
+// beside it and the changed fields), the body diff, the requester's reason and similar active entries of the project —
+// a near-duplicate should become an update. Everything is agent-written text: escaped.
+function memoryChangeReviewHtml(rv) {
+  const shown = rv.new || rv.base || {};
+  const link = rv.op === "create" ? `<code>${esc(rv.memory_id || "")}</code>`
+    : `<a class="mcmemory" href="${esc(memoryHash({ id: rv.memory_id }))}">${esc(rv.memory_id || "")}</a>`;
+  const similar = (rv.similar || []).length
+    ? `<ul class="mcsimilar">${rv.similar.map((m) => `<li><a href="${esc(memoryHash({ id: m.memory_id }))}">${esc(m.title)}</a>
+        <span class="inboxdim">(${esc(memoryKindLabel(m.kind))} · v${esc(m.version)} · ${esc((m.shared_words || []).join(", "))})</span></li>`).join("")}</ul>
+       <div class="inboxdim">${esc(t("memoryChange.similarHint"))}</div>`
+    : `<span class="inboxdim">${esc(rv.similar_error || t("memoryChange.noSimilar"))}</span>`;
+  const base = rv.op === "update" && rv.base
+    ? `<div class="mcbase"><div class="appr-k">${esc(t("memoryChange.current", { n: rv.base.version }))}</div>${memoryContentHtml(rv.base)}</div>` : "";
+  return `<div class="runapproval mcmeta">
+      ${apprRow(t("memoryChange.op"), badge(t(`memoryChange.op.${rv.op}`), `mcop ${esc(rv.op)}`))}
+      ${apprRow(t("memoryChange.memory"), link)}
+      ${rv.changes?.length ? apprRow(t("memoryChange.changes"), esc(rv.changes.join(", "))) : ""}
+      ${rv.reason ? apprRow(t("memoryChange.reason"), `<span class="mcreason">${esc(rv.reason)}</span>`) : ""}
+      ${rv.source_run_id ? apprRow(t("memoryChange.sourceRun"), `<code>${esc(rv.source_run_id)}</code>`) : ""}
+    </div>
+    <div class="mcgrid">
+      <div class="mcnew"><div class="appr-k">${esc(t(rv.op === "expire" ? "memoryChange.expiring" : "memoryChange.proposed"))}</div>${memoryContentHtml(shown)}</div>
+      ${base}
+    </div>
+    ${rv.op === "update" && (rv.body_diff || []).length ? `<div class="mcdiff"><div class="appr-k">${esc(t("memoryChange.bodyDiff"))}</div>${diffHtml(rv.body_diff)}</div>` : ""}
+    <div class="runapproval mcsimilarwrap"><div class="appr-title">${esc(t("memoryChange.similar"))}</div>${similar}</div>`;
 }
 
 // git_push review: branch and base, the commit message, a file overview (protected files marked) and one section
@@ -1086,6 +1216,185 @@ function onInboxChange(e) {
   }
 }
 
+// ---- Project memory (ADR 0079): approved facts, decisions, goals, conventions and gotchas that runs recall ----
+// A top-level view beside projects and approvals, readable by every signed-in user. Hash routes:
+// #/memory[?project=&status=&kind=] = the list (the current version of each memory), #/memory/<mem_id> = one memory
+// with its version history and open requests. Memories are written only through memory_change requests (the inbox);
+// expiring one is a memory_change request as well (deleting follows in a step of its own).
+const MEMORY_ROUTE = "#/memory";
+const MEMORY_API = "/api/memories";
+const MEMORY_STATUSES = ["active", "expired", "all"];
+const MEMORY_KINDS = ["decision", "goal", "convention", "fact", "gotcha"];
+const MEMORY_PAGE = 50;
+const memoryView = { route: null, listHash: MEMORY_ROUTE, items: null, cursor: null, key: "", error: "", detail: null, detailError: "", seq: 0 };
+const memoryKindLabel = (kind) => tOr(`memory.kind.${kind}`, kind);
+const isMemoryId = (id) => /^mem_[0-9a-f]+$/.test(id);
+
+function memoryHash({ project = "", status = "", kind = "", id = "" } = {}) {
+  if (id) return `${MEMORY_ROUTE}/${encodeURIComponent(id)}`;
+  const qs = new URLSearchParams();
+  if (project) qs.set("project", project);
+  if (status && status !== "active") qs.set("status", status);
+  if (kind) qs.set("kind", kind);
+  const q = qs.toString();
+  return q ? `${MEMORY_ROUTE}?${q}` : MEMORY_ROUTE;
+}
+
+// Memory route of `hash` ({id, project, status, kind}; id "" = the list) or null.
+function parseMemoryRoute(hash) {
+  const [path, query = ""] = hash.split("?");
+  if (path !== MEMORY_ROUTE && !path.startsWith(`${MEMORY_ROUTE}/`)) return null;
+  const qs = new URLSearchParams(query);
+  let id = "";
+  try {
+    id = decodeURIComponent(path.slice(MEMORY_ROUTE.length + 1));
+  } catch {
+    id = "";
+  }
+  const status = MEMORY_STATUSES.includes(qs.get("status")) ? qs.get("status") : "active";
+  const kind = MEMORY_KINDS.includes(qs.get("kind")) ? qs.get("kind") : "";
+  return { id, project: qs.get("project") || "", status, kind };
+}
+
+function loadMemoryRoute(r) {
+  if (r.id) {
+    loadMemoryDetail(r.id);
+  } else {
+    memoryView.listHash = location.hash;
+    loadMemoryList(true);
+  }
+}
+
+// The list of the current filter; `reset` starts at the first page, else the next page is appended.
+async function loadMemoryList(reset) {
+  const r = memoryView.route;
+  const key = `${r.project}|${r.status}|${r.kind}`;
+  if (reset || memoryView.key !== key) Object.assign(memoryView, { items: null, cursor: null, key, error: "" });
+  renderMemory();
+  const qs = new URLSearchParams({ status: r.status, limit: String(MEMORY_PAGE) });
+  if (r.project) qs.set("project", r.project);
+  if (r.kind) qs.set("kind", r.kind);
+  if (memoryView.cursor) qs.set("cursor", memoryView.cursor);
+  try {
+    const data = await api(`${MEMORY_API}?${qs}`);
+    if (memoryView.key !== key) return; // the filter changed meanwhile
+    memoryView.items = (memoryView.items || []).concat(data.items || []);
+    memoryView.cursor = data.next_cursor || null;
+  } catch (e) {
+    memoryView.error = e.detail || e.message;
+  }
+  renderMemory();
+}
+
+async function loadMemoryDetail(id) {
+  Object.assign(memoryView, { detail: null, detailError: "" });
+  const seq = ++memoryView.seq;
+  renderMemory();
+  try {
+    if (!isMemoryId(id)) throw new Error(t("memory.badId", { id }));
+    const data = await api(`${MEMORY_API}/${encodeURIComponent(id)}`);
+    if (seq === memoryView.seq) memoryView.detail = data;
+  } catch (e) {
+    if (seq === memoryView.seq) memoryView.detailError = e.detail || e.message;
+  }
+  if (seq === memoryView.seq) renderMemory();
+}
+
+function renderMemory() {
+  const r = memoryView.route;
+  if (!r) return;
+  $("#memory").innerHTML = r.id ? memoryDetailPageHtml() : memoryListPageHtml(r);
+}
+
+function memoryListPageHtml(r) {
+  const names = new Set(state.projects.filter((p) => !p.error).map((p) => p.name));
+  if (r.project) names.add(r.project);
+  const all = [["", t("inbox.all")]];
+  const head = `<div class="inboxhead"><h2>${esc(t("memory.title"))}</h2><p class="inboxdim">${esc(t("memory.intro"))}</p></div>
+    <div class="histfilters inboxfilters">
+      ${inboxSelect("memory-status", t("inbox.filter.status"), r.status, MEMORY_STATUSES.map((s) => [s, t(`memory.status.${s}`)]))}
+      ${inboxSelect("memory-project", t("inbox.filter.project"), r.project, all.concat([...names].sort().map((n) => [n, n])))}
+      ${inboxSelect("memory-kind", t("inbox.filter.kind"), r.kind, all.concat(MEMORY_KINDS.map((k) => [k, memoryKindLabel(k)])))}
+    </div>`;
+  let body;
+  if (memoryView.error) body = `<div class="proposal-err">${esc(memoryView.error)}</div>`;
+  else if (memoryView.items === null) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
+  else if (!memoryView.items.length) body = `<div class="histempty">${esc(t("memory.empty"))}</div>`;
+  else {
+    const rows = memoryView.items.map((m) => {
+      const href = memoryHash({ id: m.memory_id });
+      return `<tr class="inboxrow memoryrow" data-act="memory-open" data-href="${esc(href)}">
+        <td><a class="inboxkind memkind ${esc(m.kind)}" href="${esc(href)}">${esc(memoryKindLabel(m.kind))}</a></td>
+        <td>${esc(m.project || t("inbox.global"))}</td>
+        <td class="inboxwhat memtitle">${esc(m.title)}</td>
+        <td>v${esc(m.version)}</td>
+        <td>${badge(t(`memory.status.${m.status}`), `mem${m.status}`)}</td>
+        <td class="inboxby">${esc(m.approved_by)}</td>
+        <td class="inboxage">${esc(fmtDateTime(m.created_at))}</td>
+      </tr>`;
+    }).join("");
+    const cols = ["kind", "project", "title", "version", "status", "approvedBy", "updated"];
+    body = `<table class="inboxtable memorytable"><thead><tr>${cols.map((c) => `<th>${esc(t(`memory.col.${c}`))}</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody></table>${memoryView.cursor ? `<button class="ghost" data-act="memory-more">${esc(t("inbox.more"))}</button>` : ""}`;
+  }
+  return `${head}<div id="memory-rows">${body}</div>`;
+}
+
+// One version's content: kind, title, body, scope bindings, tags and valid_until — all of it data, escaped.
+function memoryContentHtml(v) {
+  const scopes = (v.scopes || []).map((s) => `<code>${esc(s.value ? `${s.type}: ${s.value}` : s.type)}</code>`).join(" ");
+  const tags = (v.tags || []).map((tag) => badge(tag, "memtag")).join(" ");
+  return `<div class="memcontent">
+      <div class="memhead">${badge(memoryKindLabel(v.kind), `memkind ${esc(v.kind)}`)} <span class="memtitle">${esc(v.title)}</span></div>
+      <pre class="membody">${esc(v.body)}</pre>
+      ${apprRow(t("memory.scopes"), scopes || `<span class="inboxdim">${esc(t("memory.wholeProject"))}</span>`)}
+      ${tags ? apprRow(t("memory.tags"), tags) : ""}
+      ${v.valid_until ? apprRow(t("memory.validUntil"), esc(v.valid_until)) : ""}
+    </div>`;
+}
+
+function memoryDetailPageHtml() {
+  const back = `<a class="inboxback" href="${esc(memoryView.listHash)}">← ${esc(t("memory.back"))}</a>`;
+  if (memoryView.detailError) return `<div class="inboxdetail">${back}<div class="proposal-err">${esc(memoryView.detailError)}</div></div>`;
+  const d = memoryView.detail;
+  if (!d) return `<div class="inboxdetail">${back}<div class="histempty">${esc(t("inbox.loading"))}</div></div>`;
+  const m = d.memory;
+  const reqLink = (id) => (id ? `<a href="${esc(inboxHash({ id }))}">${esc(id)}</a>` : "—");
+  const history = d.history.map((v) => `<details class="memversion" data-version="${esc(v.version)}"${v.version === m.version ? " open" : ""}>
+      <summary>v${esc(v.version)} ${badge(t(`memory.status.${v.status}`), `mem${v.status}`)} · ${esc(fmtDateTime(v.created_at))} · ${esc(t("memory.approvedByShort", { by: v.approved_by }))}</summary>
+      ${memoryContentHtml(v)}
+      ${apprRow(t("memory.createdBy"), esc(v.created_by))}
+      ${apprRow(t("memory.request"), reqLink(v.request_id))}
+      ${v.source_run_id ? apprRow(t("memory.sourceRun"), `<code>${esc(v.source_run_id)}</code>`) : ""}
+      ${v.expired_at ? apprRow(t("memory.expiredAt"), `${esc(fmtDateTime(v.expired_at))} · ${esc(v.expired_by || "")} · ${reqLink(v.expire_request_id)}`) : ""}
+      ${apprRow(t("memory.contentHash"), `<code>${esc(v.content_hash.slice(0, 16))}</code>`)}
+    </details>`).join("");
+  const open = d.open_requests.length
+    ? `<div class="runapproval memopen"><div class="appr-title">${esc(t("memory.openRequests"))}</div>
+        ${d.open_requests.map((q) => `<div><a href="${esc(inboxHash({ id: q.id }))}">${esc(q.summary)}</a> <span class="inboxdim">(${esc(q.requested_by)})</span></div>`).join("")}</div>` : "";
+  return `<div class="inboxdetail">${back}
+    <h2>${esc(t("memory.detailTitle"))} · ${esc(m.project || t("inbox.global"))}</h2>
+    <div class="runmeta">${esc(m.memory_id)} · v${esc(m.version)} · ${badge(t(`memory.status.${m.status}`), `mem${m.status}`)}</div>
+    <p class="inboxdim">${esc(t("memory.writeHint"))}</p>
+    ${open}
+    <h3 class="memhisthead">${esc(t("memory.history"))}</h3>${history}</div>`;
+}
+
+function onMemoryClick(e) {
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  switch (el.dataset.act) {
+    case "memory-open": location.hash = el.dataset.href; break;
+    case "memory-more": loadMemoryList(false); break;
+  }
+}
+
+function onMemoryChange(e) {
+  if (["memory-project", "memory-status", "memory-kind"].includes(e.target.id)) {
+    location.hash = memoryHash({ project: $("#memory-project").value, status: $("#memory-status").value, kind: $("#memory-kind").value });
+  }
+}
+
 // Exhausted retry chains ("shelved", ADR 0036, decision 6): like
 // approvals — badge with count, expandable list with class, last error,
 // attempt count and the actions *retry now* (exhausted → immediate run)
@@ -1252,7 +1561,7 @@ function renderDetail(name) {
         <div class="ldesc">${esc(l.description)}</div>
         <div class="row">
           ${l.steps.map((s) => `<span class="stepchip">${esc(s)}</span>`).join("")}
-          ${l.last ? badge(statusLabel(l.last.status) + " · " + fmtDateTime(l.last.finished), l.last.status) + kindBadge(l.last) + verdictBadge(l.last) : badge(t("detail.neverRun"))}
+          ${l.last ? badge(statusLabel(runStatusKey(l.last)) + " · " + fmtDateTime(l.last.finished), runStatusKey(l.last)) + kindBadge(l.last) + verdictBadge(l.last) : badge(t("detail.neverRun"))}
           ${stateButtons(p.name, l.name, l.state)}
           ${l.effective_state === "disabled"
             ? `<span class="runlock" title="${esc(runLockReason(p))}" data-stop><button class="run" disabled>${esc(t("detail.run"))}</button></span>`
@@ -1272,7 +1581,7 @@ function renderDetail(name) {
 }
 
 // ---- History: searchable, paginated run list (issue #163) ----
-const HISTORY_STATUSES = ["running", "queued", "needs_approval", "pass", "fail", "error", "rejected"];
+const HISTORY_STATUSES = ["running", "queued", "needs_approval", "approval_queued", "pass", "fail", "error", "rejected"];
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_PAGE_SIZE = 200; // = runsearch.MAX_PAGE_SIZE (server truncates above this)
 const HISTORY_EMPTY_FILTER = { q: "", from: "", to: "", status: "", failure_kind: "", loop: "" };
@@ -1365,12 +1674,12 @@ function renderHistoryList() {
   const html = histRuns.length ? histRuns.map((r) => `
     <div class="histrow" data-run="${esc(r.id)}" data-project="${esc(r.project)}">
       <span class="histmain" data-act="open">
-        <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(r.status), r.status)}${kindBadge(r)}${verdictBadge(r)}
+        <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(runStatusKey(r)), runStatusKey(r))}${kindBadge(r)}${verdictBadge(r)}
         <span class="histmeta">${esc(r.loop)} · ${esc(r.trigger)} · ${esc(fmtDateTime(r.started))}</span>
         ${fmtCost(r.cost) ? `<span class="histcost">${esc(fmtCost(r.cost))}</span>` : ""}
         ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
       </span>
-      ${r.status === "needs_approval" ? `<span class="histactions">
+      ${awaitsHuman(r) ? `<span class="histactions">
         <a class="histdecide" href="${esc(decideHash(r))}" data-act="decide">${esc(t("run.decideInInbox"))} →</a>
       </span>` : ""}
     </div>`).join("") : `<div class="histempty">${esc(t("history.empty"))}</div>`;
@@ -1389,8 +1698,8 @@ function onHistoryClick(e) {
   // "decide" is a plain link into the inbox: the browser follows it.
 }
 
-// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else (JSON run store)
-// its run gate in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
+// Where a waiting run is decided (ADR 0078 stage 2): the page of the request it waits on, else the run gate
+// of a pre-stage-2 run in the inbox. No list, modal or chat button decides by itself: approve and reject (with a note)
 // happen on that page.
 function decideHash(rec) {
   const request = rec.approval?.decision_request || rec.decision_request; // run record or run list row
@@ -2884,19 +3193,18 @@ function formatSpecVal(v) {
 // Approval context in the run modal — same order as engine.approval_lines.
 function formatApproval(ctx, decision) {
   if (!ctx) return "";
-  const row = (k, vHtml) => `<div class="appr-row"><span class="appr-k">${k}</span><span class="appr-v">${vHtml}</span></div>`;
   const rows = [];
   for (const key of ["kind", "condition", "why", "what"]) {
-    if (ctx[key]) rows.push(row(t(`approval.${key}`), esc(ctx[key])));
+    if (ctx[key]) rows.push(apprRow(t(`approval.${key}`), esc(ctx[key])));
   }
-  for (const p of ctx.permissions || []) rows.push(row(t("approval.permissions"), esc(p)));
+  for (const p of ctx.permissions || []) rows.push(apprRow(t("approval.permissions"), esc(p)));
   const link = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener">${esc(text)}</a>`;
-  if (ctx.issue) rows.push(row(t("approval.issue"), link(ctx.issue, ctx.issue)));
-  if (ctx.pr) rows.push(row(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
-  if (ctx.tier != null) rows.push(row(t("approval.tier"), esc(ctx.tier)));
+  if (ctx.issue) rows.push(apprRow(t("approval.issue"), link(ctx.issue, ctx.issue)));
+  if (ctx.pr) rows.push(apprRow(t("approval.pr"), `${link(ctx.pr, ctx.pr_title || ctx.pr)} · ${link(ctx.pr + "/files", t("approval.prFiles"))}`));
+  if (ctx.tier != null) rows.push(apprRow(t("approval.tier"), esc(ctx.tier)));
   if (ctx.decision_request) {
-    rows.push(row(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
-    if (decision?.summary) rows.push(row(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
+    rows.push(apprRow(t("approval.decisionRequest"), `<a href="${esc(inboxHash({ id: ctx.decision_request }))}" data-act="run-to-inbox">${esc(ctx.decision_request)}</a>`));
+    if (decision?.summary) rows.push(apprRow(t("approval.what"), `${esc(decision.summary)} ${badge(decision.status_label || decision.status, decision.status)}`));
   }
   if (!rows.length) return "";
   return `<div class="runapproval"><div class="appr-title">${esc(t("approval.title"))}</div>${rows.join("")}</div>`;
@@ -2990,8 +3298,8 @@ function formatRun(rec) {
   out += formatRunMeta(rec.meta);
   out += formatRunCost(rec.cost);
   if (rec.status === "queued") out += `<div class="runapproval"><div class="appr-title">${esc(t("run.queued"))}</div></div>`;
-  if (rec.status === "needs_approval") {
-    if (rec.approval_queued) out += `<div class="runapproval"><div class="appr-title">${esc(t("run.approvalQueued"))}</div></div>`;
+  if (isQueuedResume(rec)) out += queuedResumeHtml(rec);
+  else if (rec.status === RUN_PENDING) {
     out += formatApproval(rec.approval, rec.decision);
     // The decision lives in the approvals inbox: link the run's entry there — the decision request it waits on,
     // else its run gate.
@@ -3017,6 +3325,7 @@ function formatRun(rec) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  setRunStatus(rec.status);
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
@@ -3250,7 +3559,7 @@ function transcriptEntry(e) {
 // Chronological step trace from the full session log (GET /api/run/<id>/events):
 // each step shows status, duration, verdict and usage (tokens/cost); agent events
 // (prompt / tool_call / message) are drill-down items; artifacts are listed at the end.
-// Works for legacy JSON runs and SQL runs — the endpoint abstracts the backend.
+// Read from the run-store database.
 
 // Parse an event's `data` field (a redacted JSON string) into an object; bad JSON → {}.
 function parseEventData(data) {
@@ -3403,11 +3712,13 @@ async function loadTrace(box) {
 
 // Status badge in the run panel: raw status in data-status (the polling logic
 // compares against it), display text translated.
+// dataset.status keeps the stored status (log polling); label and colour show an approved run waiting for a slot as such.
 function setRunStatus(status) {
   const el = $("#runstatus");
+  const view = runPanelRec && runPanelRec.status === status ? runStatusKey(runPanelRec) : status;
   el.dataset.status = status || "";
-  el.textContent = statusLabel(status);
-  el.className = "badge " + (status || "");
+  el.textContent = statusLabel(view);
+  el.className = "badge " + (view || "");
 }
 
 function openRunPanel(title, status) {
@@ -3422,7 +3733,7 @@ function openRunPanel(title, status) {
 function renderRunActions(status) {
   const rec = runPanelRec;
   const decided = rec?.decision && rec.decision.status === "applied"; // decided, but the run still waits on it
-  $("#runactions").innerHTML = status !== "needs_approval" || !rec ? ""
+  $("#runactions").innerHTML = status !== RUN_PENDING || !awaitsHuman(rec) ? ""
     : decided && canDecideApprovals()
       ? `<button class="run" data-act="run-resume" data-decision="${esc(rec.id)}" data-run="${esc(rec.id)}" data-project="${esc(rec.project)}" title="${esc(t("run.decidedStillWaiting"))}">${esc(t("run.resume"))}</button>`
       : `<a class="run linkbtn" href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.decideInInbox"))} →</a>`;
@@ -3480,8 +3791,10 @@ function connRow(c) {
     c.secret_set ? `<span title="${esc(t("settings.secretSet"))}">🔑</span>` : "",
   ].join(" ");
   const actions = canEditConnections()
-    ? `<button class="ghost" data-conn-edit="${esc(c.name)}">${esc(t(c.source === "env" ? "settings.override" : "settings.edit"))}</button>` +
-      (c.source === "db" ? ` <button class="ghost" data-conn-del="${esc(c.name)}">${esc(t("settings.delete"))}</button>` : "")
+    ? `<button class="ghost" data-conn-test="${esc(c.name)}" data-conn-kind="${esc(c.kind)}">${esc(t("settings.test"))}</button> ` +
+      `<button class="ghost" data-conn-edit="${esc(c.name)}">${esc(t(c.source === "env" ? "settings.override" : "settings.edit"))}</button>` +
+      (c.source === "db" ? ` <button class="ghost" data-conn-del="${esc(c.name)}">${esc(t("settings.delete"))}</button>` : "") +
+      ` <span class="conntestresult" data-conn-result="${esc(`${c.kind}:${c.name}`)}" role="status"></span>`
     : "";
   return `<tr><td>${esc(c.name)}</td><td>${esc(t(`settings.kind.${c.kind}`))}</td><td>${esc(c.driver)}</td>` +
     `<td>${esc(target)}</td><td>${flags}</td><td class="connactions">${actions}</td></tr>`;
@@ -3509,7 +3822,8 @@ const connNote = (id, key, text) =>
 
 function connForm(c) {
   const isNew = !c || c.source === "env";
-  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", username: "", secret_set: false, is_default: false };
+  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", models: [], username: "", secret_set: false, is_default: false };
+  connFormBase = cur.models || []; // the stored entries: an unchanged id keeps its pricing fields
   const kindOpts = ["agent", "llm"].map((k) =>
     `<option value="${k}"${cur.kind === k ? " selected" : ""}>${esc(t(`settings.kind.${k}`))}</option>`).join("");
   const field = (id, label, val, extra = "") =>
@@ -3522,7 +3836,20 @@ function connForm(c) {
     `<label for="cf-driver">${esc(t("settings.driver"))}</label><select id="cf-driver"></select>` +
     field("endpoint", t("settings.endpoint"), cur.endpoint, 'aria-describedby="cf-endpoint-hint"') +
     connNote("cf-endpoint-hint", "settings.endpointHint", t("settings.endpointHint")) +
+    // Agent connections keep the free-text model field; LLM connections edit the model list below
+    // instead (the checked row is the default model — no second free-text field, ADR 0052 amendment).
+    `<span id="cf-model-row" style="display:contents">` +
     field("model", t("settings.model"), cur.model) +
+    `</span>` +
+    `<span id="cf-models-row" style="display:contents">` +
+    `<label id="cf-models-label">${esc(t("settings.models"))}</label>` +
+    `<span class="connmodels-cell">` +
+    `<span id="cf-modelslist" role="group" aria-labelledby="cf-models-label" aria-describedby="cf-models-hint"></span>` +
+    `<button type="button" class="ghost" id="cf-modeladd" data-i18n-title="settings.addModel" ` +
+    `aria-label="${esc(t("settings.addModel"))}" title="${esc(t("settings.addModel"))}">+</button>` +
+    connNote("cf-models-hint", "settings.modelsHint", t("settings.modelsHint")) +
+    `</span>` +
+    `</span>` +
     `<span id="cf-username-row" style="display:contents">${field("username", t("settings.username"), cur.username)}</span>` +
     `<label for="cf-secret">${esc(t("settings.secret"))}</label><input id="cf-secret" type="password" autocomplete="new-password" ` +
     `placeholder="${esc(cur.secret_set && !isNewOverride(c) ? t("settings.secretKeep") : "")}">` +
@@ -3532,6 +3859,7 @@ function connForm(c) {
     `<div class="connbuttons"><button class="run" type="submit">${esc(t("settings.save"))}</button>` +
     `<button class="ghost" type="button" id="cf-cancel">${esc(t("settings.cancel"))}</button><span class="connerror" id="cf-error"></span></div></form>`;
   syncConnDriver(cur.driver);
+  connInitModelRows(cur);
   $("#cf-secret").addEventListener("input", syncSecretHint);
   $("#cf-driver").addEventListener("change", syncEndpointHint);
 }
@@ -3546,12 +3874,78 @@ function syncSecretHint() {
 // Env connections don't deliver a secret: an override starts without a stored secret.
 const isNewOverride = (c) => !!c && c.source === "env";
 
-// Driver selection and username field depend on the kind (agent/llm).
+// The model entries the open connection form started from (ADR 0052 amendment): an id kept
+// unchanged on save keeps its stored entry (pricing fields and all); a new id becomes {"id": …}.
+let connFormBase = [];
+
+// Id of a stored model entry (older payloads carry plain strings).
+const connModelId = (m) => (typeof m === "string" ? m : m.id);
+
+// Unique per row: the radio and the remove button are named after their row's id field
+// (aria-labelledby reads the field's current value: "default small", "Remove model small").
+let connModelRowSeq = 0;
+
+// One row of the LLM model-list editor: id field, default radio, remove button. A row added while
+// no row is the default becomes the default, so the radio always shows what saving will store.
+function connAddModelRow(id, checked) {
+  const n = ++connModelRowSeq;
+  const row = document.createElement("div");
+  row.className = "connmodelrow";
+  row.innerHTML =
+    `<input type="text" class="cm-id" id="cm-id-${n}" value="${esc(id)}" autocomplete="off" aria-label="${esc(t("settings.model"))}">` +
+    `<label class="inline cm-default"><input type="radio" name="cf-modeldefault" aria-labelledby="cm-def-${n} cm-id-${n}"> ` +
+    `<span id="cm-def-${n}" data-i18n="settings.default">${esc(t("settings.default"))}</span></label>` +
+    `<button type="button" class="ghost cm-del" id="cm-del-${n}" data-i18n-title="settings.removeModel" ` +
+    `aria-label="${esc(t("settings.removeModel"))}" aria-labelledby="cm-del-${n} cm-id-${n}" ` +
+    `title="${esc(t("settings.removeModel"))}">−</button>`;
+  const list = $("#cf-modelslist");
+  const hasDefault = !!list.querySelector("input[type=radio]:checked");
+  list.appendChild(row);
+  if (checked || !hasDefault) row.querySelector("input[type=radio]").checked = true;
+  return row;
+}
+
+// Seed the editor from the stored list; a current default model that is not listed yet is added
+// first so saving keeps it. The radio starts on the stored default, else on the first row.
+function connInitModelRows(cur) {
+  const ids = (cur.models || []).map(connModelId).filter(Boolean);
+  if (cur.model && !ids.includes(cur.model)) ids.unshift(cur.model);
+  for (const id of ids) connAddModelRow(id, id === cur.model);
+}
+
+// The editor rows → the `models` payload and the default `model`. Ids are trimmed and
+// de-duplicated (first row wins); an id kept from the stored list keeps its entry (pricing
+// fields and all), a new id becomes {"id": …}. The default is the checked row, else the first.
+// A single-model connection (empty stored list) whose editor holds only its default model stays
+// a single-model connection: the list goes back as empty (ADR 0052 amendment: existing
+// connections behave as before — no one-entry model picker appears just because the form was saved).
+function connModelsPayload() {
+  const seen = new Set();
+  const rows = [];
+  for (const r of document.querySelectorAll("#cf-modelslist .connmodelrow")) {
+    const id = r.querySelector(".cm-id").value.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, def: r.querySelector("input[type=radio]").checked });
+  }
+  const models = rows.map(({ id }) => {
+    const prev = connFormBase.find((m) => connModelId(m) === id);
+    return prev && typeof prev === "object" ? prev : { id };
+  });
+  const model = (rows.find((r) => r.def) || rows[0])?.id || "";
+  const stillSingle = !connFormBase.length && models.length === 1 && models[0].id === model
+    && Object.keys(models[0]).length === 1;
+  return { model, models: stillSingle ? [] : models };
+}
+
+// Driver selection, username, model field and model-list editor depend on the kind (agent/llm).
 function syncConnDriver(selected) {
   const kind = $("#cf-kind").value;
   $("#cf-driver").innerHTML = (connData.drivers[kind] || []).map((d) =>
     `<option value="${esc(d)}"${d === selected ? " selected" : ""}>${esc(d)}</option>`).join("");
   $("#cf-username-row").style.display = kind === "agent" ? "contents" : "none";
+  $("#cf-model-row").style.display = kind === "agent" ? "contents" : "none";
+  $("#cf-models-row").style.display = kind === "llm" ? "contents" : "none";
   syncEndpointHint();
 }
 
@@ -3568,11 +3962,19 @@ async function saveConnection(e) {
   e.preventDefault();
   const val = (id) => $(`#cf-${id}`).value.trim();
   const body = {
-    kind: val("kind"), driver: val("driver"), endpoint: val("endpoint"), model: val("model"),
+    kind: val("kind"), driver: val("driver"), endpoint: val("endpoint"),
     username: val("username"), is_default: $("#cf-default").checked,
   };
   if (val("secret")) body.secret = $("#cf-secret").value;
   if ($("#cf-clear")?.checked) body.clear_secret = true;
+  if (body.kind === "llm") {
+    // LLM connections always send the full edited list (the form has no free-text model field
+    // for them). Agent connections omit `models`, so a stored list survives (the server keeps it
+    // when the payload has no `models`).
+    Object.assign(body, connModelsPayload());
+  } else {
+    body.model = val("model");
+  }
   try {
     await api(`/api/connections/${encodeURIComponent(val("name"))}`, {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -3583,6 +3985,29 @@ async function saveConnection(e) {
   }
   await loadConnections();
   refreshLlm();
+}
+
+// Settings → Test: one ping (HTTP status / CLI installed / backend health), the outcome shown beside the row.
+async function testConnection(btn) {
+  // Kind + name: an agent and an LLM connection may share a name (env and UI connections).
+  const name = btn.dataset.connTest;
+  const kind = btn.dataset.connKind;
+  const out = [...document.querySelectorAll("[data-conn-result]")].find((el) => el.dataset.connResult === `${kind}:${name}`);
+  btn.disabled = true;
+  out.className = "conntestresult";
+  out.textContent = t("settings.testing");
+  try {
+    const r = await api(`/api/connections/${encodeURIComponent(name)}/test?kind=${encodeURIComponent(kind)}`, { method: "POST" });
+    // ok but not everything checked (the key, or a CLI in the sandbox image): "?" instead of "✓".
+    const state = !r.ok ? "fail" : r.verified === false ? "unverified" : "ok";
+    out.className = `conntestresult ${state}`;
+    out.textContent = `${{ ok: "✓", unverified: "?", fail: "✗" }[state]} ${r.detail} (${r.elapsed_ms} ms)`;
+  } catch (err) {
+    out.className = "conntestresult fail";
+    out.textContent = `✗ ${err.detail || err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function deleteConnection(name) {
@@ -3603,10 +4028,23 @@ $("#settingsbackdrop").addEventListener("click", closeSettings);
 $("#settingsbody").addEventListener("click", (e) => {
   const edit = e.target.closest("[data-conn-edit]");
   const del = e.target.closest("[data-conn-del]");
-  if (edit) connForm(connData.connections.find((c) => c.name === edit.dataset.connEdit));
+  const test = e.target.closest("[data-conn-test]");
+  const addModel = e.target.closest("#cf-modeladd");
+  const delModel = e.target.closest(".cm-del");
+  if (test) testConnection(test);
+  else if (edit) connForm(connData.connections.find((c) => c.name === edit.dataset.connEdit));
   else if (del) deleteConnection(del.dataset.connDel);
   else if (e.target.id === "connadd") connForm(null);
   else if (e.target.id === "cf-cancel") $("#connformbox").innerHTML = "";
+  else if (addModel) connAddModelRow("", false).querySelector(".cm-id").focus();
+  else if (delModel) {
+    const row = delModel.closest(".connmodelrow");
+    const wasDefault = row.querySelector("input[type=radio]").checked;
+    row.remove();
+    // A removed default hands the radio to the first remaining row, so the default stays set.
+    const rest = [...document.querySelectorAll("#cf-modelslist input[type=radio]")];
+    if (wasDefault && rest.length && !rest.some((r) => r.checked)) rest[0].checked = true;
+  }
 });
 $("#settingsbody").addEventListener("submit", saveConnection);
 $("#settingsbody").addEventListener("change", (e) => { if (e.target.id === "cf-kind") syncConnDriver(""); });
@@ -3703,7 +4141,33 @@ function clearLlm() {
   if (!sel) return;
   sel.innerHTML = "";
   sel.disabled = true;
+  const modelSel = $("#llmmodelselect");
+  if (modelSel) {
+    modelSel.innerHTML = "";
+    modelSel.classList.add("hidden");
+  }
   $("#llmhint").hidden = true;
+}
+
+// Model picker for the chosen provider (ADR 0052 amendment): shown only when that provider
+// carries a models list; the selection mirrors the persisted active model ("" = provider default).
+function renderModelPicker(providers, data) {
+  const sel = $("#llmmodelselect");
+  if (!sel) return;
+  const name = $("#llmselect").value || data.active;
+  const prov = providers.find((p) => p.name === name);
+  const models = (prov && prov.models) || [];
+  if (!models.length) {
+    sel.innerHTML = "";
+    sel.classList.add("hidden");
+    return;
+  }
+  const ids = models.map(connModelId).filter(Boolean);
+  const active = data.active === name ? data.active_model || (prov && prov.model) || "" : "";
+  if (active && !ids.includes(active)) ids.unshift(active); // an active model outside the list still shows
+  sel.innerHTML = ids.map((id) => `<option value="${esc(id)}"${id === active ? " selected" : ""}>${esc(id)}</option>`).join("");
+  sel.disabled = !data.active;
+  sel.classList.remove("hidden");
 }
 
 // Lists exactly what the chat can switch between (GET /api/llm: LLM providers, not agent connections).
@@ -3726,22 +4190,29 @@ async function refreshLlm() {
     ).join("") || llmPlaceholder("llm.none", t("llm.none"));
     if (!sel.value && prev && data.active) sel.value = prev;
     sel.disabled = !providers.length;
+    renderModelPicker(providers, data);
     // Nothing selectable: point to Settings — only for whoever can add a connection there.
     hint.hidden = providers.length > 0 || !canEditConnections();
   } catch (e) {
     if (seq !== llmSeq) return;
     sel.innerHTML = llmPlaceholder("llm.offline", t("llm.offline"));
     sel.disabled = true;
+    const modelSel = $("#llmmodelselect");
+    if (modelSel) {
+      modelSel.innerHTML = "";
+      modelSel.classList.add("hidden");
+    }
     hint.hidden = true;
   }
 }
 
-async function setLlm(name) {
+// Switch the active provider (and optionally its model): one persisted active choice (ADR 0052 §5).
+async function setLlm(name, model = "") {
   try {
     await api("/api/llm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: name }),
+      body: JSON.stringify(model ? { provider: name, model } : { provider: name }),
     });
     await refreshLlm();
   } catch (e) {
@@ -3772,6 +4243,7 @@ function renderQueue() {
   const running = q.running || [];
   const queued = q.queued || [];
   const approval = q.approval || [];
+  const resumes = q.queued_resumes || [];
   const chips = (q.projects || []).map((p) =>
     `<span class="sched-chip" title="${esc(t("sched.slotsTitle", { name: p.name, used: p.slots_used, limit: p.slots_limit }))}">${esc(p.name)} ${p.slots_used}/${p.slots_limit}</span>`
   ).concat((q.loops || []).map((l) =>
@@ -3779,7 +4251,7 @@ function renderQueue() {
   )).join(" ");
   const head = `<div class="sched-sec" title="${esc(t("sched.queueTitle"))}">${esc(t("sched.queueSection"))}</div>
     <div class="sched-queue-summary">${esc(t("sched.queueSummary", { workers: pool.workers, q: pool.queue, r: running.length }))} ${chips}</div>`;
-  if (!running.length && !queued.length && !approval.length) {
+  if (!running.length && !queued.length && !approval.length && !resumes.length) {
     return head + `<div class="sched-empty">${esc(t("sched.queueEmpty"))}</div>`;
   }
   const estLabel = (e) => (e === "now" ? t("sched.estNow") : e === "worker" ? t("sched.estWorker") : t("sched.estSlot"));
@@ -3797,13 +4269,19 @@ function renderQueue() {
       <span class="q-wait q-waiting">⏳ ${esc(t("sched.queuedSince", { t: fmtDateTime(e.queued_at) }))} · ${esc(estLabel(e.est))}</span>
     </div>
   </div>`).join("");
+  const resumeRows = resumes.map((e) => `<div class="schedrow q-resume">
+    <div class="schedrow-main">
+      <span class="schedname">${esc(e.project)}/${esc(e.loop)}</span>
+      <span class="q-wait q-waiting" title="${esc(queuedResumeApprovedText(e))}">⏳ ${esc(t("run.status.approval_queued"))} · ${esc(queuedResumeWaitText(e))}</span>
+    </div>
+  </div>`).join("");
   const approvalRows = approval.map((a) => `<div class="schedrow q-approval">
     <div class="schedrow-main">
       <span class="schedname">${esc(a.project)}/${esc(a.loop)}</span>
       <span class="q-wait q-approval-wait">🔒 ${esc(t("sched.approvalWait"))}</span>
     </div>
   </div>`).join("");
-  return head + runningRows + queuedRows + approvalRows;
+  return head + runningRows + queuedRows + resumeRows + approvalRows;
 }
 
 function setSchedule(open) {
@@ -3937,6 +4415,7 @@ $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").c
 $("#schedclose").addEventListener("click", () => setSchedule(false));
 $("#chatform").addEventListener("submit", chatSend);
 $("#llmselect").addEventListener("change", (e) => setLlm(e.target.value));
+$("#llmmodelselect").addEventListener("change", (e) => setLlm($("#llmselect").value, e.target.value));
 $("#langtoggle").addEventListener("click", toggleLang);
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString(i18nLocale()); }, 1000);
@@ -3963,6 +4442,8 @@ $("#runactions").addEventListener("click", (e) => {
   if (el) resumeDecidedRun(el.dataset.project, el.dataset.run);
 });
 $("#inbox").addEventListener("change", onInboxChange);
+$("#memory").addEventListener("click", onMemoryClick);
+$("#memory").addEventListener("change", onMemoryChange);
 $("#dashboard").addEventListener("click", onDashboardClick);
 $("#dashboard").addEventListener("change", onDashboardChange);
 $("#dashboard").addEventListener("input", onDashboardInput);

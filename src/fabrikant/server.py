@@ -58,6 +58,7 @@ from .chat import (
     wake_decided_runs,
     wake_waiting_run,
 )
+from .connection_check import check_connection
 from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
@@ -78,20 +79,24 @@ from .execution.registry import create_runtime
 from .gitops import cleanup_orphaned_worktrees
 from .i18n import t
 from .i18n import t as _t
+from .memory import api as memory_api
 from .routes import Route, find_route
 from .runmeta import run_meta
 from .runmodel import DecisionStatus
 from .runs import (
     LOCK_KEY_SEP,
+    awaits_human,
     get_run,
     get_run_log,
     get_run_log_path,
+    is_queued_resume,
     last_run_per_loop,
     list_runs,
     load_records,
     loop_limits,
     max_parallel_for,
     parse_runs,
+    queued_resumes,
     reap_orphaned_runs,
     select_pending_approvals,
     slot_snapshot,
@@ -117,6 +122,7 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
 
 
 DECISIONS_PATH = "/api/decision-requests"
+MEMORIES_PATH = "/api/memories"
 APPROVALS_PATH = "/api/approvals"
 # Routes with their own HMAC auth that stay reachable via the tunnel host.
 INTAKE_PATH_PREFIXES = (webhook.WEBHOOK_PATH_PREFIX, alerts.ALERT_PATH_PREFIX)
@@ -328,6 +334,15 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if payload is not None:
             actor = self._decision_actor
             self._decision_response(lambda: decision_api.withdraw_payload(request_id, payload, actor, wake_waiting_run))
+
+    # ---- project memory (ADR 0079): read by every signed-in user; written only through memory_change requests ----
+    def _list_memories(self) -> None:
+        """GET /api/memories"""
+        self._decision_response(lambda: memory_api.list_payload(self._query_params()))
+
+    def _get_memory(self, memory_id: str) -> None:
+        """GET /api/memories/<id>: the current version, the version history and open requests."""
+        self._decision_response(lambda: memory_api.detail_payload(memory_id))
 
     def _get_approvals(self) -> None:
         """GET /api/approvals[?project=&kind=&status=&cursor=]: the approvals inbox."""
@@ -619,6 +634,10 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 r = {**r, "cost": costs.run_cost(parsed[0]).as_dict()}
             if decision := _waiting_decision(r):
                 r = {**r, "decision": decision}
+            if is_queued_resume(r):
+                project = str(r.get("project") or "")
+                line = queued_resumes(load_records(project), {project: load_projects().get(project) or {}})
+                r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:
@@ -891,7 +910,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self._decide_approval(False)
 
     def _post_llm(self) -> None:
-        """POST /api/llm"""
+        """POST /api/llm: set the active provider (and optionally its model). One persisted active
+        choice (ADR 0052 §5 + amendment): ``{"provider": name, "model": model}``; ``model`` optional."""
         payload = self._read_json()
         if payload is None:
             return
@@ -899,8 +919,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if not name:
             self._json({"error": t("api.provider_required")}, 400)
             return
+        model = str(payload.get("model", "") or "").strip()
         try:
-            llm_registry.set_active(name)
+            llm_registry.set_active(name, model)
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
@@ -1036,16 +1057,34 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": t("api.unknown_connection")}, 404)
 
+    def _post_connection_test(self, name: str) -> None:
+        """POST /api/connections/<name>/test?kind=: try the stored connection; the outcome (`ok`, `detail`,
+        `elapsed_ms`, `verified`) is the answer, a failing connection is not an HTTP error. ``kind`` picks
+        between an agent and an LLM connection of the same name (env and UI connections may share one)."""
+        kind = self._query_params().get("kind", "")
+        try:
+            wanted = connections.ConnectionKind(kind) if kind else None
+        except ValueError:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        conn = next((c for c in connections.list_connections(wanted) if c.name == name), None)
+        if conn is None:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        self._json(check_connection(conn).as_dict())
+
     def _connection_put(self, name: str) -> None:
         """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
-        ``clear_secret: true`` deletes it."""
+        ``clear_secret: true`` deletes it. A missing ``models`` keeps the stored model list (a
+        client that does not send models must not wipe them)."""
         payload = self._read_json()
         if payload is None:
             return
         keep_secret = payload.get("secret") in (None, "") and not payload.get("clear_secret")
+        keep_models = "models" not in payload
         try:
             conn = connections.Connection.from_payload(name, str(payload.get("kind", "")), payload)
-            saved = connections.save_connection(conn, keep_secret=keep_secret)
+            saved = connections.save_connection(conn, keep_secret=keep_secret, keep_models=keep_models)
         except connections.InvalidConnection as e:
             self._json({"error": str(e)}, 400)
             return
@@ -1110,8 +1149,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
     def _run_events(self, rid: str):
         """GET /api/run/<id>/events: full session log (events, checkpoints, artifacts).
 
-        Backs the web UI trace view (#128). Works for both the legacy JSON store
-        and the SQL run store — ``session_log_dump`` abstracts the backend. The
+        Backs the web UI trace view (#128), read from the run-store database
+        (``session_log_dump``). The
         ``data`` field of each event is the redacted JSON string as stored."""
         if get_run(rid, self._query_param("project")) is None:
             self._json({"error": "Run not found"}, 404)
@@ -1156,7 +1195,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 400)
 
     def _llm_payload(self):
-        """Provider list (never emit keys) + active provider for the UI."""
+        """Provider list (never emit keys) + active provider/model for the UI. Each provider carries
+        its ``models`` list (ADR 0052 amendment; empty for single-model and env providers) so the
+        chat can offer a model picker."""
         active = llm_registry.active_name()
         providers = [
             {
@@ -1164,11 +1205,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 "url": p["url"],
                 "cli": p.get("cli", ""),
                 "model": p["model"],
+                "models": p.get("models", []),
                 "has_key": bool(p.get("key")),
             }
             for p in llm_registry.list_providers()
         ]
-        return {"providers": providers, "active": active}
+        return {"providers": providers, "active": active, "active_model": llm_registry.active_model()}
 
     def _chain_payload(self, chain: retry_chains.RetryChain) -> dict:
         """A retry chain for the UI (ADR 0036, decision 6).
@@ -1229,6 +1271,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 exhausted_by_project.setdefault(c.project, []).append(c)
         pending_spec_changes = _pending_spec_changes()  # one query for every project
         degraded_by_project = trigger_health.entries_by_project()  # one read, not one per project
+        snap = slot_snapshot()  # one snapshot for every project's queued resumes
         for name, spec in load_projects().items():
             if spec.get("_error"):
                 projects.append({"name": name, "error": spec["_error"]})
@@ -1255,16 +1298,16 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 )
             repo = spec.get("repo") or {}
             degraded = degraded_by_project.get(name, [])
-            # Open approval requests (needs_approval) for the project view:
+            # Open approval requests (runs awaiting a human, runs.awaits_human) for the project view:
             # count + expandable list (newest first). Compact projection
-            # — the full record comes via /api/run/<id> when the modal opens.
+            # — the full record comes via /api/run/<id> when the modal opens. Approved runs waiting for a
+            # slot are not among them: they are `queued_resumes` (issue #397).
             approvals = [
                 {
                     "id": r["id"],
                     "loop": r.get("loop", ""),
                     "started": r.get("started", ""),
                     "approval": r.get("approval") or {},
-                    "approval_queued": r.get("approval_queued", ""),
                 }
                 for r in select_pending_approvals(records)
             ]
@@ -1284,6 +1327,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                     "state": pause.get_state(name),
                     "loops": loops,
                     "pending_approvals": approvals,
+                    "queued_resumes": queued_resumes(records, {name: spec}, snap),
                     "shelved": shelved,
                     "pending_spec_changes": pending_spec_changes.get(name, []),
                 }
@@ -1298,7 +1342,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         submission time + rough start estimate: `now` (slot/worker free),
         `worker` (queue in the worker pool), `slot` (claim: max_parallel or
         active run of the same loop/issue). `approval` = paused runs waiting for
-        approval. `pool`/`projects` = worker and slot context. `loops` = every loop with its own
+        a human decision (:func:`runs.awaits_human`). `queued_resumes` = approved runs waiting for a project or loop
+        slot (:func:`runs.queued_resumes`: what they wait for, limit, place in line, who approved and when; issue
+        #397). `pool`/`projects` = worker and slot context. `loops` = every loop with its own
         `max_parallel`: `limit`, `running` (claimed runs) and `waiting` (queued manual/chat/API runs and
         approved resumes) in this process.
         `records`/`specs` are passed through by the caller (one load per poll)."""
@@ -1347,7 +1393,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                         "note": str(rec.get("note") or ""),
                     }
                 )
-            elif status == "needs_approval":
+            elif awaits_human(rec):
                 approval.append(
                     {
                         "id": str(rec.get("id") or ""),
@@ -1386,7 +1432,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             )
         queued.sort(key=lambda e: (e["queued_at"], e["project"], e["loop"]))
 
-        names = {e["project"] for e in running + queued + approval}
+        resumes = queued_resumes(records, specs, snap)
+        names = {e["project"] for e in running + queued + approval + resumes}
         for scope in snap["priority_waiters"]:
             names.add(scope.split(LOCK_KEY_SEP, 1)[0])
         projects = []
@@ -1408,6 +1455,7 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             "running": running,
             "queued": queued,
             "approval": approval,
+            "queued_resumes": resumes,
             "priority_waiters": snap["priority_waiters"],
         }
 
@@ -1470,7 +1518,13 @@ ROUTES: tuple[Route, ...] = (
         query="code=&state=",
     ),
     # Projects, specs, templates
-    Route("GET", "/api/projects", _H._get_projects, "Projects + loops + last run + github/notify"),
+    Route(
+        "GET",
+        "/api/projects",
+        _H._get_projects,
+        "Projects + loops + last run + github/notify; `pending_approvals` = runs awaiting a human decision, "
+        "`queued_resumes` = approved runs waiting for a slot (as in `/api/schedule`)",
+    ),
     Route(
         "GET",
         f"{_PROJECT}/spec",
@@ -1534,7 +1588,8 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>",
         _H._get_run,
         "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
-        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound)",
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run "
+        "waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`)",
         query="project=",
     ),
     Route(
@@ -1560,7 +1615,7 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>/events",
         _H._run_events,
         "Full session log as `{events, checkpoints, artifacts}` (all event kinds, redacted `data` as a JSON "
-        "string); works for legacy JSON and SQL runs. Backs the web UI trace view",
+        "string) from the run-store database. Backs the web UI trace view",
         query="project=",
     ),
     # Schedule, approvals, retry chains
@@ -1581,7 +1636,9 @@ ROUTES: tuple[Route, ...] = (
         "Schedule view: all cron loops with next fire times (`next`, `next_due`), last cron fire of this server process "
         "(`last_fire`: `at`, `due`, `late_s`), last run, state + scheduled one-time overrides; "
         "`queue` = the actual queue (running/waiting/approvals, worker pool, slot context; `queue.loops` = loops "
-        "with their own `max_parallel`: limit, running, waiting)",
+        "with their own `max_parallel`: limit, running, waiting). `queue.approval` = runs awaiting a human decision; "
+        "`queue.queued_resumes` = approved runs waiting for a slot (`waits_for` loop/project/run, `limit`, `running`, "
+        "`position`, `waiting`, `approved_by`, `approved_at`)",
     ),
     Route(
         "POST",
@@ -1641,8 +1698,14 @@ ROUTES: tuple[Route, ...] = (
     Route(
         "POST", "/api/chat/cancel", _H._post_chat_cancel, "Cancel a running chat request (UI button)", body='{"req_id"}'
     ),
-    Route("GET", "/api/llm", _H._get_llm, "LLM providers (never the key) + active provider"),
-    Route("POST", "/api/llm", _H._post_llm, "Set the active LLM provider (persisted)", body='{"provider"}'),
+    Route("GET", "/api/llm", _H._get_llm, "LLM providers (with their models, never the key) + active provider/model"),
+    Route(
+        "POST",
+        "/api/llm",
+        _H._post_llm,
+        "Set the active LLM provider and model (persisted)",
+        body='{"provider", "model"}',
+    ),
     Route(
         "GET",
         auth.CONNECTIONS_PREFIX,
@@ -1653,10 +1716,19 @@ ROUTES: tuple[Route, ...] = (
         "PUT",
         _CONNECTION,
         _H._connection_put,
-        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it",
-        body='{"kind","secret"?,"clear_secret"?,...}',
+        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; "
+        "a missing `models` keeps the stored model list",
+        body='{"kind","secret"?,"clear_secret"?,"models"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    Route(
+        "POST",
+        _CONNECTION + "/test",
+        _H._post_connection_test,
+        "Test a stored connection without a model call (HTTP: model list or one ping; CLI installed; backend health); "
+        "`kind` (`agent`/`llm`) picks between connections of the same name → `{ok, detail, elapsed_ms, verified}`",
+        query="kind=",
+    ),
     # Decision requests (ADR proposal 0078)
     Route(
         "GET",
@@ -1705,6 +1777,22 @@ ROUTES: tuple[Route, ...] = (
         _H._withdraw_decision,
         "Withdraw a pending request (its source or an operator); wakes the waiting run",
         body='{"reason"?}',
+    ),
+    # Project memory (ADR 0079)
+    Route(
+        "GET",
+        MEMORIES_PATH,
+        _H._list_memories,
+        "Project memories: the current version of each, newest first, without the body; `status` `active` (default), "
+        "`expired` or `all`, `project`, `kind`; keyset-paged → `{items, next_cursor}`. Written only through "
+        "`memory_change` decision requests",
+        query="project=&status=&kind=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
+        f"{MEMORIES_PATH}/<id>",
+        _H._get_memory,
+        "One memory: `memory` (the current version), `history` (every version, newest first) and `open_requests`",
     ),
     # KPIs
     Route(
@@ -1825,7 +1913,7 @@ def _migrate_spec_proposals() -> None:
                 print(t("server.proposal_migrated", id=done.proposal_id, request=done.request_id))
             else:
                 print(t("server.proposal_not_migrated", id=done.proposal_id, reason=done.reason))
-    except DecisionError as e:  # the JSON run store: the proposals wait for the SQL store
+    except DecisionError as e:  # a store failure: the proposals wait for the next start
         print(t("server.proposals_not_migrated", error=e))
 
 

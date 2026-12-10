@@ -6,9 +6,8 @@ import threading
 
 import pytest
 
-from fabrikant import config
 from fabrikant.decisions import model, store
-from fabrikant.decisions.model import Actor, DecisionRequest, DecisionsUnsupported, RequestConflict, RequestNotFound
+from fabrikant.decisions.model import Actor, DecisionRequest, RequestConflict, RequestNotFound
 from fabrikant.runmodel import DecisionStatus
 
 S = DecisionStatus
@@ -125,13 +124,6 @@ def test_list_filters_orders_and_pages(ds):
 def test_bad_cursor_is_refused(ds):
     with pytest.raises(ValueError):
         ds.list(store.Query(cursor="nonsense"))
-
-
-@pytest.mark.run_stores("json")
-def test_json_store_refuses_clearly(monkeypatch):
-    with pytest.raises(DecisionsUnsupported, match="SQL run store"):
-        store.decision_store()
-    assert config.run_store_backend() == config.RUN_STORE_JSON
 
 
 @pytest.mark.parametrize(

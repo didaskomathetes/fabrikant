@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from fabrikant import sandbox
+from fabrikant import egress, sandbox
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.runmodel import FailureKind
@@ -398,6 +398,63 @@ def test_exit_127_on_the_host_is_the_clis_own_result(tmp_path):
     """Only an isolated execution reads 127 as "CLI not started": on the host a missing CLI never starts."""
     r = _final(_Exit127Backend(), tmp_path)
     assert r["status"] == "failed" and r["exit_code"] == 127 and "failure_kind" not in r
+
+
+# ── the egress refusal hint: appended once in poll (ADR 0051 amendment 2026-12-10) ──
+
+
+class _RefusedBackend(_EchoBackend):
+    """A child whose CLI reports a proxy refusal (`403 Filtered`) on stderr and fails."""
+
+    def _build_cmd(self) -> list[str]:
+        script = (
+            "import sys; sys.stdin.read();sys.stderr.write('TypeError: ERR_PROXY_TUNNEL: 403 Filtered\\n');sys.exit(1)"
+        )
+        return [sys.executable, "-c", script]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": err.strip()}
+
+
+def test_poll_names_host_and_setting_on_a_proxy_refusal(tmp_path):
+    """Issue: a `403 Filtered` of a sandboxed session names the refused host and the setting that controls
+    the allowlist — appended once in poll, with the session's egress profile (the agent's here)."""
+
+    class _KnownHost(_RefusedBackend):
+        def _egress_host(self) -> str:
+            return "llm.example"
+
+    r = _final(_KnownHost(), tmp_path)
+    assert r["status"] == "failed"
+    assert r["text"] == egress.annotate_proxy_refusal("TypeError: ERR_PROXY_TUNNEL: 403 Filtered", "llm.example")
+    assert "llm.example" in r["text"] and egress.ALLOWLIST_VAR in r["text"]
+
+
+def test_poll_chat_refusal_names_the_chat_setting(tmp_path):
+    """A chat session (`egress = EGRESS_CHAT`, set by `_with_mcp`): the hint names the chat allowlist, not
+    the agent's — the two variable names share no substring, so the assertion proves the profile reached it."""
+    be = _RefusedBackend()
+    be.egress = sandbox.EGRESS_CHAT
+    r = _final(be, tmp_path)
+    assert r["status"] == "failed"
+    assert egress.CHAT_ALLOWLIST_VAR in r["text"]
+    assert egress.ALLOWLIST_VAR not in r["text"]
+
+
+def test_refusal_on_kubernetes_names_the_chart_value(monkeypatch):
+    """Issue #239 AC2: on Kubernetes the hint names the steps chart value and `helm upgrade`, not the env var."""
+    monkeypatch.setenv(runtime_registry.RUNTIME_VAR, runtime_registry.KUBERNETES_RUNTIME)
+    r = OneShotCliBackend()._annotate_refusal({"status": "failed", "text": "ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert "egressProxy.allowlist" in r["text"] and "helm upgrade" in r["text"]
+    assert egress.ALLOWLIST_VAR not in r["text"]
+
+
+@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, CopilotBackend])
+def test_agent_cli_backends_name_no_guessed_host(backend_cls):
+    """claude/codex call hosts on the built-in allowlist (never refused); copilot's host depends on the plan. So
+    a `403 Filtered` hint of these CLIs names the setting and points at the proxy log, not a guessed host."""
+    res = backend_cls()._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
+    assert res["text"] == "TypeError: ERR_PROXY_TUNNEL: 403 Filtered\n" + egress.proxy_refusal_hint()
 
 
 # ---------------------------------------------------------------- cap_tool_arg

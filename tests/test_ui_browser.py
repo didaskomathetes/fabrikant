@@ -947,3 +947,43 @@ def test_dashboard_is_a_top_level_view_with_charts_and_a_searchable_table(page):
     assert page.is_visible("#projects")
     assert page.evaluate("dash.charts.length") == 0
     assert not errors
+
+
+# Issue #397: an approved run that waits for a free slot (status needs_approval + approval_queued) is decided.
+RUN_ID_QUEUED_RESUME = "20260104T000000Z-uitest-queued"
+RUN_RECORD_QUEUED_RESUME = {
+    **RUN_RECORD_APPROVAL,
+    "id": RUN_ID_QUEUED_RESUME,
+    "started": "2026-01-04T00:00:00Z",
+    "approved_by": "anna",
+    "approval_queued": "2026-01-04T00:05:00",
+}
+
+
+def test_card_and_run_list_show_an_approved_queued_run_as_waiting_for_a_slot(page):
+    """Not counted as awaiting approval on the card (still 2), but a separate badge with its place in line; the run
+    list labels it, offers no decision, and the run modal says who approved it and what it waits for."""
+    put_run("uitest", RUN_RECORD_QUEUED_RESUME)
+    page.reload()
+    page.wait_for_selector("#projects .project .queuedbadge")
+    assert page.locator("#projects .project a.apprbadge").inner_text().strip() == "⏸ 2"
+    queued = page.locator("#projects .project .queuedbadge")
+    assert queued.inner_text().strip() == "⏳ 1"
+    title = queued.get_attribute("title")
+    assert "develop: uitest 0/3" in title and "Platz 1 von 1" in title
+    _select_project(page)
+    row = page.locator(f"#h-list .histrow[data-run='{RUN_ID_QUEUED_RESUME}']")
+    row.locator(".badge.approval_queued").wait_for()
+    assert "freigegeben, wartet auf Slot" in row.inner_text()
+    assert row.locator("a[data-act=decide]").count() == 0
+    assert page.locator("#h-list a[data-act=decide]").count() == 2  # the two runs that really await a human
+    page.select_option("#h-status", "needs_approval")
+    page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 2")
+    page.select_option("#h-status", "approval_queued")
+    page.wait_for_function("document.querySelectorAll('#h-list .histrow').length === 1")
+    _open_run(page, RUN_ID_QUEUED_RESUME)
+    page.wait_for_selector("#runpanel:not(.hidden) .queuedresume")
+    box = page.inner_text("#runlog .queuedresume")
+    assert "anna" in box and "Platz 1 von 1" in box
+    assert page.inner_text("#runstatus") == "freigegeben, wartet auf Slot"
+    assert page.locator("#runactions a, #runactions button").count() == 0

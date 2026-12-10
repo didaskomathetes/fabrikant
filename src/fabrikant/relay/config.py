@@ -213,6 +213,7 @@ def _agent(name: str, role: AgentRole, identity: str, prompt: str, timeout: int)
         "type": "agent",
         **role.step_fields(),
         "github_identity": identity,
+        "allow_agent_token": True,  # 0.3.0: the agent step is the GitHub-calling step; cannot be split
         "prompt_file": prompt,
         "timeout": timeout,
         "gate": False,

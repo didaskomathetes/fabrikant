@@ -13,6 +13,7 @@
     <nav class="topnav">
       <a id="navprojects" href="#/" class="active" data-i18n="nav.projects">Projects</a>
       <a id="inboxlink" href="#/requests"><span data-i18n="nav.approvals">Approvals</span> <span id="inboxcount" class="inboxcount hidden">0</span></a>
+      <a id="navmemory" href="#/memory" data-i18n="nav.memory">Memory</a>
       <a id="navdashboard" href="#/dashboard" data-i18n="nav.dashboard">Dashboard</a>
     </nav>
   </div>
@@ -26,10 +27,12 @@
   </div>
 </header>
 <div id="loginview" class="hidden">
-  <form id="loginform">
+  <!-- app.js submits this by fetch. method/action only matter if a native submit ever happens:
+       a GET would put the credentials in the URL. -->
+  <form id="loginform" method="post" action="/api/login">
     <h2 data-i18n="login.title">Sign in</h2>
-    <input id="login-user" autocomplete="username" placeholder="User" data-i18n-ph="login.user" required>
-    <input id="login-pass" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
+    <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" data-i18n-ph="login.user" required>
+    <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
     <button type="submit" data-i18n="login.submit">login</button>
     <div id="login-error" class="error"></div>
   </form>
@@ -44,6 +47,7 @@
     <div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">Select a project</div>
   </section>
   <section id="inbox" class="col inboxview hidden" aria-live="polite"></section>
+  <section id="memory" class="col inboxview memoryview hidden" aria-live="polite"></section>
   <section id="dashboard" class="col dashview hidden"></section>
 </main>
 <div id="runbackdrop" class="runbackdrop hidden"></div>
@@ -80,6 +84,7 @@
       <label class="llm-sel" title="Chat model (active LLM provider)" data-i18n-title="chat.llmTitle">
         <span class="llm-label" data-i18n="chat.llm">LLM</span>
         <select id="llmselect"></select>
+        <select id="llmmodelselect" class="hidden" title="Model within the provider" aria-label="Model within the provider" data-i18n-title="chat.modelTitle"></select>
       </label>
       <button id="llmhint" class="ghost" hidden data-i18n="llm.setup" data-i18n-title="llm.setupTitle">⚙ set up</button>
       <button id="chatclose" class="ghost">✕</button>
