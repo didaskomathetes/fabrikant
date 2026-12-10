@@ -142,7 +142,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `runAsGroup` | integer | `10001` | — | Group of the proxy and check pods. |
 | `egressProxy.image` | string | `"vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c"` | — | tinyproxy, the same pinned image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE). |
 | `egressProxy.port` | integer | `8888` | — | Port the proxy listens on. |
-| `egressProxy.allowlist` | list | `[]` | — | Domains in addition to the built-in allowlist (subdomains included). |
+| `egressProxy.allowlist` | list | `[]` | — | Domains in addition to the built-in allowlist (subdomains included). The one source of truth (ADR 0081): the chart renders this value once into the ConfigMap `<installation>-egress-allowlist`, and the proxy's init container (filter) and the execution pods (worker env) read that key — add a host here and run `helm upgrade`; nothing else to change. |
 | `egressProxy.resources.requests.cpu` | string | `"10m"` | — | Requests and limits of the proxy pod. |
 | `egressProxy.resources.requests.memory` | string | `"32Mi"` | — | Requests and limits of the proxy pod. |
 | `egressProxy.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the proxy pod. |

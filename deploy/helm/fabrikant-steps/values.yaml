@@ -26,7 +26,10 @@ egressProxy:
   image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
   # Port the proxy listens on.
   port: 8888
-  # Domains in addition to the built-in allowlist (subdomains included).
+  # Domains in addition to the built-in allowlist (subdomains included). The one source of truth (ADR 0081):
+  # the chart renders this value once into the ConfigMap `<installation>-egress-allowlist`, and the proxy's
+  # init container (filter) and the execution pods (worker env) read that key — add a host here and run
+  # `helm upgrade`; nothing else to change.
   allowlist: []
   # Requests and limits of the proxy pod.
   resources:
