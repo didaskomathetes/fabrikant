@@ -305,7 +305,8 @@ All notable changes to fabrikant are documented here. The format follows
   panel). The connection form also stops showing two conflicting free-text fields for LLM
   connections: the model list is edited as rows (`+`/`−`, one id per row) and a row's radio picks
   the default model, which is what the server stores as `model` (the wire field stays `model` — a
-  rename would break existing payloads; the UI no longer exposes it for LLM connections).
+  rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
+  saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper

@@ -139,6 +139,9 @@ def test_llm_connection_form_edits_the_model_list(page):
     assert page.is_visible("#cf-models-row")
     page.click("#cf-modeladd")
     page.fill("#cf-modelslist .connmodelrow:nth-child(1) .cm-id", "small")
+    # The first row becomes the default at once (the radio shows what saving stores) and is
+    # named after its id field, so a screen reader can tell the rows apart.
+    assert page.get_by_role("radio", name="default small").is_checked()
     page.click("#cf-modeladd")
     page.fill("#cf-modelslist .connmodelrow:nth-child(2) .cm-id", "big")
     page.check("#cf-modelslist .connmodelrow:nth-child(2) input[type=radio]")
@@ -153,9 +156,69 @@ def test_llm_connection_form_edits_the_model_list(page):
     assert ids == ["small", "big"]
     assert page.is_checked("#cf-modelslist .connmodelrow:nth-child(2) input[type=radio]")
     # Removing the default row hands the radio to the first remaining row.
-    page.click("#cf-modelslist .connmodelrow:nth-child(2) .cm-del")
+    page.get_by_role("button", name="Remove model big").click()
+    assert page.is_checked("#cf-modelslist .connmodelrow:nth-child(1) input[type=radio]")
     page.click("#connform button[type=submit]")
     page.wait_for_selector("#connform", state="detached")
     saved = connections.get_connection("multi", connections.ConnectionKind.LLM)
     assert [m.id for m in saved.models] == ["small"]
     assert saved.model == "small"
+
+
+def _seed_llm(name: str, model: str, models: tuple[connections.ModelSpec, ...] = ()) -> None:
+    connections.save_connection(
+        connections.Connection(
+            name=name,
+            kind=connections.ConnectionKind.LLM,
+            driver="http",
+            endpoint="http://127.0.0.1:9/v1/chat/completions",
+            model=model,
+            models=models,
+        )
+    )
+
+
+def _save(page, name: str) -> connections.Connection:
+    page.click("#connform button[type=submit]")
+    page.wait_for_selector("#connform", state="detached")
+    saved = connections.get_connection(name, connections.ConnectionKind.LLM)
+    assert saved is not None
+    return saved
+
+
+def test_saving_a_single_model_connection_keeps_its_list_empty(page):
+    """ADR 0052 amendment: an existing single-model connection (empty list) behaves as before —
+    the editor shows its model as one row, but saving it unchanged must not store a one-entry
+    list (that would make the chat offer a model picker)."""
+    _seed_llm("single", "m1")
+    page.click("#settingstoggle")
+    page.click("[data-conn-edit=single]")
+    ids = page.eval_on_selector_all("#cf-modelslist .cm-id", "els => els.map(e => e.value)")
+    assert ids == ["m1"]
+    saved = _save(page, "single")
+    assert saved.model == "m1"
+    assert saved.models == ()
+
+    # Adding a second model turns it into a list connection with both ids.
+    page.click("[data-conn-edit=single]")
+    page.click("#cf-modeladd")
+    page.fill("#cf-modelslist .connmodelrow:nth-child(2) .cm-id", "m2")
+    saved = _save(page, "single")
+    assert [m.id for m in saved.models] == ["m1", "m2"]
+    assert saved.model == "m1"
+
+
+def test_model_editor_keeps_pricing_and_drops_duplicate_ids(page):
+    """An id kept from the stored list keeps its pricing entry; a repeated id is saved once."""
+    _seed_llm(
+        "priced",
+        "a",
+        (connections.ModelSpec(id="a", pricing={"input": 1.5}), connections.ModelSpec(id="b")),
+    )
+    page.click("#settingstoggle")
+    page.click("[data-conn-edit=priced]")
+    page.click("#cf-modeladd")
+    page.fill("#cf-modelslist .connmodelrow:nth-child(3) .cm-id", " a ")
+    saved = _save(page, "priced")
+    assert [m.to_payload() for m in saved.models] == [{"id": "a", "input": 1.5}, {"id": "b"}]
+    assert saved.model == "a"
