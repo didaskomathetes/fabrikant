@@ -124,8 +124,9 @@ def test_connection_form_hints(page):
 
 
 def test_llm_connection_form_edits_the_model_list(page):
-    """ADR 0052 amendment: the form edits the models list (one id per line, LLM connections only);
-    reopening shows the stored ids, removing a line removes the model."""
+    """ADR 0052 amendment: LLM connections edit the models list as rows (id + default radio +
+    remove); the checked row (else the first) is the saved default model, and the form has no
+    free-text model field for LLM connections (agent connections keep it)."""
     page.click("#settingstoggle")
     page.wait_for_selector("text=no connections yet")
     page.click("#connadd")
@@ -134,19 +135,27 @@ def test_llm_connection_form_edits_the_model_list(page):
     page.select_option("#cf-kind", "llm")
     page.select_option("#cf-driver", "http")
     page.fill("#cf-endpoint", "http://127.0.0.1:9/v1/chat/completions")
-    page.fill("#cf-model", "small")
+    assert page.is_hidden("#cf-model")  # LLM connection: the list editor replaces the free-text field
     assert page.is_visible("#cf-models-row")
-    page.fill("#cf-models", "small\nbig")
+    page.click("#cf-modeladd")
+    page.fill("#cf-modelslist .connmodelrow:nth-child(1) .cm-id", "small")
+    page.click("#cf-modeladd")
+    page.fill("#cf-modelslist .connmodelrow:nth-child(2) .cm-id", "big")
+    page.check("#cf-modelslist .connmodelrow:nth-child(2) input[type=radio]")
     page.click("#connform button[type=submit]")
     page.wait_for_selector("#connform", state="detached")  # the list reloads and closes the form
     saved = connections.get_connection("multi", connections.ConnectionKind.LLM)
     assert [m.id for m in saved.models] == ["small", "big"]
-    assert saved.model == "small"  # the default model stays independent of the list
+    assert saved.model == "big"  # the checked row is the default model
 
     page.click("[data-conn-edit=multi]")
-    assert page.input_value("#cf-models") == "small\nbig"
-    page.fill("#cf-models", "big")
+    ids = page.eval_on_selector_all("#cf-modelslist .cm-id", "els => els.map(e => e.value)")
+    assert ids == ["small", "big"]
+    assert page.is_checked("#cf-modelslist .connmodelrow:nth-child(2) input[type=radio]")
+    # Removing the default row hands the radio to the first remaining row.
+    page.click("#cf-modelslist .connmodelrow:nth-child(2) .cm-del")
     page.click("#connform button[type=submit]")
     page.wait_for_selector("#connform", state="detached")
     saved = connections.get_connection("multi", connections.ConnectionKind.LLM)
-    assert [m.id for m in saved.models] == ["big"]
+    assert [m.id for m in saved.models] == ["small"]
+    assert saved.model == "small"
