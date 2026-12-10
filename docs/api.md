@@ -43,11 +43,12 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/retry-chains/retry-now` | POST | `{"project","loop","trigger_key"}` | operator | Start an exhausted retry chain again with a full budget |
 | `/api/chat` | POST | `{"message","project"?,"req_id"?}` | operator | Chat (command or LLM); answers with `req_id` |
 | `/api/chat/cancel` | POST | `{"req_id"}` | operator | Cancel a running chat request (UI button) |
-| `/api/llm` | GET | — | viewer | LLM providers (never the key) + active provider |
-| `/api/llm` | POST | `{"provider"}` | admin | Set the active LLM provider (persisted) |
+| `/api/llm` | GET | — | viewer | LLM providers (with their models, never the key) + active provider/model |
+| `/api/llm` | POST | `{"provider", "model"}` | admin | Set the active LLM provider and model (persisted) |
 | `/api/connections` | GET | — | viewer | Named connections without their secrets, plus the selectable drivers (ADR 0052) |
-| `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it |
+| `/api/connections/<name>` | PUT | `{"kind","secret"?,"clear_secret"?,"models"?,...}` | admin | Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; a missing `models` keeps the stored model list |
 | `/api/connections/<name>` | DELETE | — | admin | Delete a connection |
+| `/api/connections/<name>/test?kind=` | POST | — | admin | Test a stored connection without a model call (HTTP: model list or one ping; CLI installed; backend health); `kind` (`agent`/`llm`) picks between connections of the same name → `{ok, detail, elapsed_ms, verified}` |
 | `/api/decision-requests?status=&kind=&project=&run_id=&order=&limit=&cursor=` | GET | — | viewer | Decision requests, without their subject: `status` comma-separated (`open` = `pending`, the default; `all`), `kind`, `project`, `run_id`; pending ones oldest first, decided ones newest first (`order` overrides); keyset-paged → `{items, next_cursor}` |
 | `/api/decision-requests` | POST | `{"kind","subject","project"?,"context"?}` | operator | Create a decision request; the kind validates the subject (complete or refused) → `{id, status}` |
 | `/api/decision-requests/<id>` | GET | — | viewer | One request with its rendered review and `stale_reason`; a pending one found stale is stored `stale` (its run ends) |

@@ -58,6 +58,7 @@ from .chat import (
     wake_decided_runs,
     wake_waiting_run,
 )
+from .connection_check import check_connection
 from .decisions import api as decision_api
 from .decisions import kinds as decision_kinds
 from .decisions import service as decision_service
@@ -909,7 +910,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         self._decide_approval(False)
 
     def _post_llm(self) -> None:
-        """POST /api/llm"""
+        """POST /api/llm: set the active provider (and optionally its model). One persisted active
+        choice (ADR 0052 §5 + amendment): ``{"provider": name, "model": model}``; ``model`` optional."""
         payload = self._read_json()
         if payload is None:
             return
@@ -917,8 +919,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         if not name:
             self._json({"error": t("api.provider_required")}, 400)
             return
+        model = str(payload.get("model", "") or "").strip()
         try:
-            llm_registry.set_active(name)
+            llm_registry.set_active(name, model)
         except ValueError as e:
             self._json({"error": str(e)}, 400)
             return
@@ -1054,16 +1057,34 @@ class FabrikantHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": t("api.unknown_connection")}, 404)
 
+    def _post_connection_test(self, name: str) -> None:
+        """POST /api/connections/<name>/test?kind=: try the stored connection; the outcome (`ok`, `detail`,
+        `elapsed_ms`, `verified`) is the answer, a failing connection is not an HTTP error. ``kind`` picks
+        between an agent and an LLM connection of the same name (env and UI connections may share one)."""
+        kind = self._query_params().get("kind", "")
+        try:
+            wanted = connections.ConnectionKind(kind) if kind else None
+        except ValueError:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        conn = next((c for c in connections.list_connections(wanted) if c.name == name), None)
+        if conn is None:
+            self._json({"error": t("api.connection_not_found")}, 404)
+            return
+        self._json(check_connection(conn).as_dict())
+
     def _connection_put(self, name: str) -> None:
         """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
-        ``clear_secret: true`` deletes it."""
+        ``clear_secret: true`` deletes it. A missing ``models`` keeps the stored model list (a
+        client that does not send models must not wipe them)."""
         payload = self._read_json()
         if payload is None:
             return
         keep_secret = payload.get("secret") in (None, "") and not payload.get("clear_secret")
+        keep_models = "models" not in payload
         try:
             conn = connections.Connection.from_payload(name, str(payload.get("kind", "")), payload)
-            saved = connections.save_connection(conn, keep_secret=keep_secret)
+            saved = connections.save_connection(conn, keep_secret=keep_secret, keep_models=keep_models)
         except connections.InvalidConnection as e:
             self._json({"error": str(e)}, 400)
             return
@@ -1174,7 +1195,9 @@ class FabrikantHandler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 400)
 
     def _llm_payload(self):
-        """Provider list (never emit keys) + active provider for the UI."""
+        """Provider list (never emit keys) + active provider/model for the UI. Each provider carries
+        its ``models`` list (ADR 0052 amendment; empty for single-model and env providers) so the
+        chat can offer a model picker."""
         active = llm_registry.active_name()
         providers = [
             {
@@ -1182,11 +1205,12 @@ class FabrikantHandler(BaseHTTPRequestHandler):
                 "url": p["url"],
                 "cli": p.get("cli", ""),
                 "model": p["model"],
+                "models": p.get("models", []),
                 "has_key": bool(p.get("key")),
             }
             for p in llm_registry.list_providers()
         ]
-        return {"providers": providers, "active": active}
+        return {"providers": providers, "active": active, "active_model": llm_registry.active_model()}
 
     def _chain_payload(self, chain: retry_chains.RetryChain) -> dict:
         """A retry chain for the UI (ADR 0036, decision 6).
@@ -1674,8 +1698,14 @@ ROUTES: tuple[Route, ...] = (
     Route(
         "POST", "/api/chat/cancel", _H._post_chat_cancel, "Cancel a running chat request (UI button)", body='{"req_id"}'
     ),
-    Route("GET", "/api/llm", _H._get_llm, "LLM providers (never the key) + active provider"),
-    Route("POST", "/api/llm", _H._post_llm, "Set the active LLM provider (persisted)", body='{"provider"}'),
+    Route("GET", "/api/llm", _H._get_llm, "LLM providers (with their models, never the key) + active provider/model"),
+    Route(
+        "POST",
+        "/api/llm",
+        _H._post_llm,
+        "Set the active LLM provider and model (persisted)",
+        body='{"provider", "model"}',
+    ),
     Route(
         "GET",
         auth.CONNECTIONS_PREFIX,
@@ -1686,10 +1716,19 @@ ROUTES: tuple[Route, ...] = (
         "PUT",
         _CONNECTION,
         _H._connection_put,
-        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it",
-        body='{"kind","secret"?,"clear_secret"?,...}',
+        "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; "
+        "a missing `models` keeps the stored model list",
+        body='{"kind","secret"?,"clear_secret"?,"models"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
+    Route(
+        "POST",
+        _CONNECTION + "/test",
+        _H._post_connection_test,
+        "Test a stored connection without a model call (HTTP: model list or one ping; CLI installed; backend health); "
+        "`kind` (`agent`/`llm`) picks between connections of the same name → `{ok, detail, elapsed_ms, verified}`",
+        query="kind=",
+    ),
     # Decision requests (ADR proposal 0078)
     Route(
         "GET",

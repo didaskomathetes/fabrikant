@@ -39,6 +39,7 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `retry` | → `retry` | optional | Retry policy for failed runs (ADR 0036). max: 0 disables retry. Loop-level retry overrides the project-level block. |
 | `vars` | object | optional | Spec-level variables substituted as {name} in all strings (ADR 0047). Keys must be identifiers and must not shadow reserved runtime variables (project, root, issue_number, ...). |
 | `relay` | → `relay` | optional | Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. Generates the loops relay-dispatch, relay-session and relay-audit. |
+| `sandbox` | → `sandbox` | optional | Per-project execution overrides for this project's sandboxed steps; empty fields fall back to the deployment defaults (FABRIKANT_SANDBOX_*). |
 | `loops` | object | required | Loop name -> loop definition. At least one loop is required. |
 
 ## Loop
@@ -148,6 +149,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `fix_commit` | string | optional | pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`. |
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
+| `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |

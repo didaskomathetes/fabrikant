@@ -18,9 +18,9 @@ entry point ([plugins.md](plugins.md)). The table names the main fields; every f
 | `alert_route` | `routes: {category: loop}`, `fallback` | Deterministic routing `{category}` → hotfix loop (no LLM); unmapped → `fallback` or no hotfix. Targets (`none` or another loop of the project) and route cycles are checked at spec load. See [Incident round trip](triggers.md#incident-round-trip) |
 | `verify` | `checks: [{type, ...}]` (each check a normal step def: `shell`\|`http`\|...) | Check-list semantics: all checks are run, output per check goes into the run record. All green → `pass`; one red → `fail` with check name + output. **Caution:** sub-checks have full step semantics — `llm` checks mutate the ctx, `state` checks persist. LLM judges / screenshot diffs may be added later as check types |
 | `issue`  | `action` (`create`\|`edit`\|`label`\|`close`\|`list`\|`block`), `repo`, `number` (except `create`; default `{issue_number}`), `title`, `body`, `labels`, `remove_labels`, `state`, `comment`, `append`, `unless_contains`, `only_if`, `skip_if_empty` | Native GitHub issue operation (REST, no shell/`gh`, no LLM); see [`issue` step](#issue-step) |
-| `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict) → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
-| `pr_review` | `repo`, `pr`, `model` (required), `backend`, `max_rounds` (default 2), `max_findings` (default 5), `comment_only`, `fix_backend`/`fix_model`/`fix_variant` (default: last agent step), `fix_timeout` (default 1800 s), `fix_checks: [cmd]`, `fix_check_timeout` (default 900 s) | LLM review of the PR diff + GitHub review; on `changes_requested` the builder (backend/model/variant of the last `agent` step) fixes and pushes. `fix_checks` (e.g. lint + test) run after the fix **before** commit/push; a red check aborts the step (`outcome`), nothing is pushed. `comment_only: true` posts every verdict as a COMMENT review that names it: the loop never approves or requests changes. `fix_checks_sandboxed: true` runs the `fix_checks` (they execute code the fix agent changed) like a `sandboxed: true` shell step: in the agent container when `FABRIKANT_SANDBOX` is on, without any GitHub identity or token; with the sandbox off they run on the host. **Read-only review:** the PR text is untrusted, so the review rounds run read-only on every backend, whatever the backend default is (opencode/opencode_cli: `read` allowed, shell, edit, web, subagent and skill permissions denied; claude_code: built-ins limited to `Read`, `Grep`, `Glob`; copilot: `--available-tools` limited to `view`, `glob`, `grep`, no `--allow-all-tools`; codex: `--sandbox read-only`), see [backends](backends.md#read-only-review-rounds-pr_review). A backend without a read-only default makes the step refuse to start unless it sets `tools` or `permissions`. A reviewer that has to run commands opts in via `permissions` (opencode), `tools` (claude_code, copilot), `available_tools` (copilot) or `sandbox` (codex) — that re-opens the data path from the PR text to the network and the workdir. The fix rounds keep the builder defaults |
-| `pr_merge` | `repo`, `pr`, `method` (`squash`\|`merge`\|`rebase`), `update_branch` (default `false`) | Merge a PR. `update_branch: true`: if the PR is behind the base, first `update-branch` (merge the base into the PR) and wait for mergeability; conflict = step red (`outcome`). The update merge commit is **not** tested again (trade-off: otherwise the PR would be stranded behind a moving `main`). GitLab has no update-branch: there the step merges without it, and GitLab refuses a merge that conflicts |
+| `review` | `model` (required), `backend`/`endpoint` (as `agent`), `target` (optional), `prompt_file` (optional; resolved as for `agent`) | Cross-model cold critic (ADR 0003): agent session with a **different model** than the builder step (engine check). The reviewer answers with a JSON verdict (`approved`\|`changes_requested` + findings, optional `acceptance` — AC verification `[{criterion, status: met\|unmet\|unverifiable, evidence}]`, ADR 0013; invalid → no verdict). Finding text is mapped from common alternative keys (`description`, `title`, …); a finding without text under any of them → no verdict (an empty `- [severity]` line is never posted). → lands in the run record (`step.review`). `changes_requested` → run `fail`. `target` default: output of the last agent step. See [example](#review-example) |
+| `pr_review` | `repo`, `pr`, `model` (required), `backend`, `max_rounds` (default 2), `max_findings` (default 5), `comment_only`, `fix_backend`/`fix_model`/`fix_variant` (default: last agent step), `fix_timeout` (default 1800 s), `fix_checks: [cmd]`, `fix_check_timeout` (default 900 s) | LLM review of the PR diff + GitHub review; on `changes_requested` the builder (backend/model/variant of the last `agent` step) fixes and pushes. `fix_checks` (e.g. lint + test) run after the fix **before** commit/push; a red check aborts the step (`outcome`), nothing is pushed. `comment_only: true` posts every verdict as a COMMENT review that names it: the loop never approves or requests changes. `fix_checks_sandboxed: true` runs the `fix_checks` (they execute code the fix agent changed) like a `sandboxed: true` shell step: in the agent container when `FABRIKANT_SANDBOX` is on, without any GitHub identity or token; with the sandbox off they run on the host. **Read-only review:** the PR text is untrusted, so the review rounds run read-only on every backend, whatever the backend default is (opencode/opencode_cli: `read` allowed, shell, edit, web, subagent and skill permissions denied; claude_code: built-ins limited to `Read`, `Grep`, `Glob`; copilot: `--available-tools` limited to `view`, `glob`, `grep`, no `--allow-all-tools`; codex: `--sandbox read-only`), see [backends](backends.md#read-only-review-rounds-pr_review). A backend without a read-only default makes the step refuse to start unless it sets `tools` or `permissions`. A reviewer that has to run commands opts in via `permissions` (opencode), `tools` (claude_code, copilot), `available_tools` (copilot) or `sandbox` (codex) — that re-opens the data path from the PR text to the network and the workdir. The fix rounds keep the builder defaults. A finding without text under any of the common keys (`description`, `title`, …) invalidates the verdict: the round is retried a bounded number of times, so the posted review and the fix prompt never carry an empty `- [severity]` line |
+| `pr_merge` | `repo`, `pr`, `method` (`squash`\|`merge`\|`rebase`), `update_branch` (default `false`), `queue` (`auto`\|`always`\|`never`, default `auto`) | Merge a PR. `update_branch: true`: if the PR is behind the base, first `update-branch` (merge the base into the PR) and wait for mergeability; conflict = step red (`outcome`). The update merge commit is **not** tested again (trade-off: otherwise the PR would be stranded behind a moving `main`). GitLab has no update-branch: there the step merges without it, and GitLab refuses a merge that conflicts. A base branch with a GitHub **merge queue** gets the PR enqueued instead of merged (verdict `queued`); see [`pr_merge` and merge queues](#pr_merge-and-merge-queues) |
 | `human_gate` | `repo`, `pr` (default `{pr_number}`), `adr_paths`, `max_files` (default 40), `max_lines` (default 1500), `keywords`, `llm` (default `true`), `provider`, `model`, `max_tokens`, `timeout` | Criticality check on the PR diff (ADR 0010): heuristics (ADR paths, diff size, keywords) plus an LLM opinion, fail-closed. Critical → the run pauses (`needs_approval`), otherwise the loop continues autonomously. The pass is persisted, so a resume doesn't repeat the check |
 | `escalation` | `repo`, `item` (default `{pr_number}`, else `{issue_number}`), `label` (default `needs human`), `grant_rounds` | Escalation to a human (ADR 0059, ADR 0078 stage 2): if the item carries the label, the run turns the last `fabrikant-escalate` comment into a `human_input` decision request (kind `blocked`\|`stalled`\|`exhausted`\|`scope`) and waits on it. An answer removes the label and reaches later runs on the item as trusted input; give up (reject) keeps the label. The label is set by `scripts/pr-status.py` (`escalate`, `escalation-check --escalate`) ([escalations](runs.md#escalations-human_input-requests)) |
 
@@ -47,13 +47,78 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 | `verify` | `checks` | — |
 | `review` | `model` | `extra_context`, `timeout`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `target` |
 | `pr_review` | `model` | `extra_context`, `timeout`, `protected`, `repo`, `prompt_file`, `backend`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `tools`, `available_tools`, `allowed_tools`, `billing`, `workdir`, `permissions`, `retries`, `stale_after`, `max_rounds`, `max_findings`, `fix_backend`, `fix_model`, `fix_variant`, `fix_timeout`, `fix_check_timeout`, `fix_checks`, `allowed_mentions`, `fix_checks_sandboxed`, `comment_only`, `fix_commit`, `pr` |
-| `pr_merge` | — | `repo`, `method`, `pr`, `update_branch` |
+| `pr_merge` | — | `repo`, `method`, `pr`, `update_branch`, `queue` |
 | `issue` | — | `repo`, `title`, `body`, `labels`, `emit`, `action`, `number`, `remove_labels`, `inherit_labels`, `limit`, `append`, `unless_contains`, `state`, `comment`, `state_reason`, `duplicate_of`, `blocked_by`, `prerequisite`, `only_if`, `skip_if_empty` |
 | `human_gate` | — | `extra_context`, `timeout`, `repo`, `model`, `max_tokens`, `provider`, `pr`, `max_files`, `max_lines`, `keywords`, `adr_paths`, `llm` |
 | `alert_route` | `routes` | `fallback` |
 | `escalation` | — | `repo`, `item`, `label`, `grant_rounds` |
 
 <!-- [[[end]]] -->
+
+## `pr_merge` and merge queues
+
+When the base branch requires a GitHub merge queue (a ruleset's `merge_queue` rule or classic branch protection's
+"Require merge queue"), GitHub refuses a direct merge
+(HTTP 405 "Changes must be made through the merge queue"). `pr_merge` then adds the PR to the queue instead
+(GraphQL `enqueuePullRequest`, with `expectedHeadOid` = the head the step read, so a head that moved after the
+approval is never queued). When the step merges the PR that triggered the run, that head must also be the trigger's
+`pr_head_sha` — the commit earlier steps checked — or a head the run pushed itself and checked again: a `pr_review`
+fix round it approved (context variable `pr_verified_head_sha`) or the step's own update-branch. Anyone else's push
+after the trigger is an `outcome` failure ("head moved"), nothing is queued, and the next run checks the new head. GitHub creates the merge commit, so it is signed (`required_signatures` stays satisfied),
+and it merges the PR once the queue's checks pass on the PR merged with the latest base.
+
+| `queue` | Without a queue | With a queue |
+|---|---|---|
+| `auto` (default) | one read of the PR, then the direct merge as before | the first direct merge is refused (405); the step confirms the queue (GraphQL `Repository.mergeQueue`), remembers it for 10 minutes per repo and branch, and enqueues; later runs for that branch in the same process enqueue at once |
+| `always` | `environment` failure, nothing merged | the queue is detected first (GraphQL, same cache), then the PR is enqueued; the merge API is never called |
+| `never` | direct merge | `environment` failure that says the base requires a merge queue (no bare 405) |
+
+**The step does not wait for the queue.** It passes as soon as the PR is in the queue, with the verdict `queued`
+("queued in the merge queue (position N)") in the run log, the run record (`steps[].verdict`, the UI badge) and the
+API. A queue can take up to its check timeout (60 minutes is common) per entry; holding a worker for that long would
+block other runs, so the outcome is read by the next run on the PR instead:
+
+| Next run finds | Step result |
+|---|---|
+| PR still in the queue | pass, `queued` ("already in the merge queue (position N) [STATE]"); nothing is enqueued twice |
+| PR merged | pass, `merged` ("merged by the merge queue"; with `auto`: "already merged", from the read before the merge API — GitHub answers a merge of a merged PR with 200 `merged: true`) |
+| queue removed the PR, no push since | fail (`outcome`), verdict `removed`, with GitHub's reason (`RemovedFromMergeQueueEvent.reason`, e.g. failed checks in the merge group, a conflict, a timeout) |
+| queue removed the PR, a push or update-branch since | enqueued again (new head) |
+
+A removed head is not queued again by fabrikant: an `outcome` failure is not retried by `retry.on: [transient]`, so
+there is no tight re-enqueue loop. The PR's next change (a fix push, `update-branch`, conflict resolution) gives a new
+head that the next run queues; a person can also re-add the PR on GitHub. An enqueue that GitHub refuses (moved head,
+missing approval, not mergeable) is an `outcome` failure with GitHub's message. This holds for a queue the step
+remembered, too: after a rejection it asks for the queue again (bypassing the cache), and only when the queue is gone does
+it merge directly.
+
+**Nothing reports a removal by itself yet.** The verdicts above need another run of `pr_merge` on the same PR. The
+`develop` and `hotfix` templates are triggered by issues and never run again on their PR, so when the queue removes a
+PR they queued (failed merge-group checks, a conflict, a timeout), the run stays green and the PR stays open until
+someone looks. Watch the queue on GitHub (or its notifications) for such PRs; a watcher that reacts to GitHub's
+`dequeued` event is planned (#417). Do not add a loop that re-runs `pr_merge` on every PR update to close the gap: it
+would also queue PRs nothing in that loop checked.
+
+The queue cache lives in the process that runs the step. The local worker keeps it between runs; on Kubernetes every
+step runs in a new job, so each `auto` run without `update_branch` pays one refused merge (405) before it enqueues.
+
+With a queue the queue's merge method applies: a `method` that differs from it is a warning (`⚠` in the run log, a
+note in the summary). `update_branch: true` is skipped with a note: the queue already tests the PR merged with the
+latest base.
+
+**Update-branch loops.** A merge queue gives what "require branches to be up to date before merging" gives, without
+updating each PR branch. A loop that keeps PRs current (e.g. `pr-status.py sync-base` on a cron) should therefore:
+
+- never update a PR that is in the queue: `update-branch` gives it a new head, and GitHub drops it from the queue.
+  `sync-base --merge-queue keep` does that (action `queued`);
+- usually not update behind PRs at all: `sync-base --merge-queue skip` also leaves behind PRs to the queue (action
+  `queue_managed`). Conflicts are labelled in both modes, since the queue cannot merge a conflicting PR. Keep updating
+  (`keep`) only while the branch protection still requires up-to-date branches outside the queue.
+
+Without `--merge-queue`, `sync-base` behaves as before and asks GitHub nothing more.
+
+**GitLab:** merge trains are not supported yet. `queue: auto` merges directly as before; `queue: always` fails with
+"merge trains are not supported", never a silent direct merge.
 
 ## `issue` step
 
@@ -109,6 +174,13 @@ silent pass. The same applies to an invalid `acceptance` field (ADR 0013). In th
 linked issue go into the reviewer's prompt as untrusted data; at least one `unmet` criterion forces
 `changes_requested` (bounded fix rounds), `unverifiable` doesn't block but is traceable in the review text and
 in the run record.
+
+**Findings without text never surface.** A finding dict may carry its text under a common alternative key
+(`description`, `title`, `finding`, `message`, `body`, `detail` — local models deviate from the JSON contract);
+the first non-empty value is mapped to `text`. A finding with no text under any of the keys makes the verdict
+invalid — the same holds for a prose entry (a finding that is not a dict) that is empty, whitespace-only or
+`null`: `pr_review` retries the round a bounded number of times (like an unparseable verdict), `review` fails
+the step — so neither the posted review nor a fix round ever receives an empty `- [severity]` line.
 
 **Review sessions don't change the run.** The reviewer of a `review` or `pr_review` step only answers with a
 verdict. Whatever its session changes in the run worktree (files, index, `HEAD`; also what the sandbox copies back)
