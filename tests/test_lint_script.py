@@ -1,4 +1,4 @@
-"""scripts/lint.sh: Gate (alle Checks, Exit 1 bei rot) und Sonar-Report-Modus (Funde ≠ Fehler)."""
+"""scripts/lint.sh: gate (all checks, exit 1 on findings) and Sonar report mode (findings ≠ errors)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "lint.sh"
 EX_FINDINGS = 1
 EX_CONFIG = 78
-# pyright --outputjson gibt JSON auf stdout aus; die übrigen Tools schreiben per --output-file / -o.
+# pyright --outputjson writes JSON to stdout; the other tools write via --output-file / -o.
 _PYRIGHT_OUT = '{"generalDiagnostics": [{"file": "/x/src/m.py", "severity": "error", "message": "m", "rule": "r", "range": {"start": {"line": 0}}}]}'
 
 
@@ -29,13 +29,13 @@ def _run(tmp_path: Path, uv: str, *args: str) -> subprocess.CompletedProcess:
 def test_gate_green(tmp_path):
     p = _run(tmp_path, "exit 0")
     assert p.returncode == 0, p.stdout + p.stderr
-    assert "alle Checks grün" in p.stdout
+    assert "all checks green" in p.stdout
 
 
 def test_gate_runs_all_checks_and_lists_red_ones(tmp_path):
     p = _run(tmp_path, 'case "$*" in *pyright*|*bandit*) exit 1;; *) exit 0;; esac')
     assert p.returncode == EX_FINDINGS, p.stdout + p.stderr
-    assert "ROT: pyright bandit" in p.stdout
+    assert "FAILED: pyright bandit" in p.stdout
 
 
 def test_reports_mode_tolerates_findings_and_converts_pyright(tmp_path):
@@ -52,10 +52,10 @@ def test_reports_mode_tool_error_is_config(tmp_path, tool):
     uv = f'case "$*" in *{tool}*) exit 2;; *pyright*) echo "{{}}";; esac'
     p = _run(tmp_path, uv, "--reports", str(tmp_path / "reports"))
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
-    assert f"FEHLER: {tool}" in p.stdout
+    assert f"ERROR: {tool}" in p.stdout
 
 
 def test_reports_mode_broken_pyright_output_is_config(tmp_path):
-    p = _run(tmp_path, 'case "$*" in *pyright*) echo "nicht json";; esac', "--reports", str(tmp_path / "r"))
+    p = _run(tmp_path, 'case "$*" in *pyright*) echo "not json";; esac', "--reports", str(tmp_path / "r"))
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
-    assert "FEHLER: sonar_issues" in p.stdout
+    assert "ERROR: sonar_issues" in p.stdout

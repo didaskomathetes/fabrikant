@@ -323,8 +323,11 @@ def test_stale_check_on_sql_backend(sql, monkeypatch):
     assert sql.get_record("old")["status"] == "error" and sql.get_record("new")["status"] == "running"
 
 
-# ---------------------------------------------------------------- Session-Log im Store (ADR 0002)
-def test_session_log_lives_in_the_store(sql):
+# ---------------------------------------------------------------- Session log in the store (ADR 0002)
+def test_session_log_lives_in_the_store(sql, tmp_path, monkeypatch):
+    # Hermetic: point FABRIKANT_HOME at tmp_path so a leftover legacy sessionlog.db
+    # in the real home (e.g. a scaffolded checkout) cannot affect the final assert.
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l", "manual")
     log.start()
@@ -339,7 +342,7 @@ def test_session_log_lives_in_the_store(sql):
     log.event("message", step_name="a", text="hallo")
     log.artifact("a", "report", "/tmp/x")
     log.checkpoint(0, "a", "pass")
-    log.checkpoint(0, "a", "pass")  # Duplikat: append-only, still verschluckt (best-effort)
+    log.checkpoint(0, "a", "pass")  # Duplicate: append-only, silently swallowed (best-effort)
     log.finish("pass")
     step_usages = [
         json.loads(e["data"]).get("usage") or {}
@@ -357,7 +360,7 @@ def test_session_log_lives_in_the_store(sql):
         assert conn.execute(text("SELECT count(*) FROM run_checkpoints")).scalar() == 1
         assert conn.execute(text("SELECT count(*) FROM run_artifacts")).scalar() == 1
     assert kinds == ["run_start", "step_done", "tool_call", "message", "run_end"]
-    assert not sessionlog.db_path().exists()  # keine separate sessionlog.db
+    assert not sessionlog.db_path().exists()  # no separate sessionlog.db
 
 
 def test_session_log_resume_continues_sequence(sql):
@@ -374,7 +377,7 @@ def test_session_log_redacts_and_never_raises(sql, monkeypatch):
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
-    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → warnen und verwerfen
+    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK violated -> warn and discard
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
 
