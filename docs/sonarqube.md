@@ -65,8 +65,10 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `sonar-scan.sh` scans any repo via environment: `SONAR_PROJECT_DIR` (worktree, e.g. `.`), `SONAR_PROJECT_KEY`,
 `SONAR_SCANNER` (`{fabrikant_home}/.venv/bin/pysonar` if the project doesn't have pysonar as a dependency),
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
-`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `pyright-sonar.json` to `$SONAR_LINT_DIR`; without it, no
-import for foreign projects). For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
+`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
+import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
+(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`); shellcheck, hadolint and actionlint must be on PATH.
+For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
 (`--all` = whole matrix, otherwise only packages affected by the diff) writes `D/coverage-<n>.xml`. If pytest dies
 from a signal (e.g. SIGSEGV), the entry is rerun once; if it still crashes and nothing is red, the script exits
 with 75 (`EX_TEMPFAIL` → failure class `transient`, run retry) instead of 1.
@@ -89,6 +91,12 @@ coverage of the changed lines (`diff-cover`), key figures; last line `<!-- fabri
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.
+
+Where the scan cannot run next to the server (kubernetes: the review `extra_context` `cmd` executes in the server
+pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
+`gh` instead — the pod needs only `gh` + GitHub auth:
+`{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
+`--wait` polls until the (external) scan posted the report; a missing report is a note, not an error.
 
 ## Orphaned legacy PR projects (ADR 0053)
 

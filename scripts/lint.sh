@@ -6,10 +6,14 @@
 #                                        generated docs up to date.
 #                                        Runs all checks, exit 1 if any is red.
 #   bash scripts/lint.sh --reports DIR   Sonar reports to DIR (findings are not an error, exit 0):
-#                                          ruff.json           → sonar.python.ruff.reportPaths
-#                                          bandit.json         → sonar.python.bandit.reportPaths
-#                                          pyright-sonar.json  → sonar.externalIssuesReportPaths
-#                                                                (generic issue format: scripts/sonar_issues.py)
+#                                          ruff.json            → sonar.python.ruff.reportPaths
+#                                          bandit.json          → sonar.python.bandit.reportPaths
+#                                          external-issues.json → sonar.externalIssuesReportPaths
+#                                                                (generic issue format: scripts/sonar_issues.py
+#                                                                 merges pyright, shellcheck, hadolint and
+#                                                                 actionlint; a linter with no tracked files
+#                                                                 is skipped — shellcheck, hadolint and
+#                                                                 actionlint must be on PATH)
 #                                        Exit 78 (EX_CONFIG) if a tool itself fails (not: findings).
 #
 # Configuration: [tool.ruff], [tool.pyright], [tool.bandit] in pyproject.toml.
@@ -37,11 +41,39 @@ if [ "${1:-}" = "--reports" ]; then
     "$@" || rc=$?
     if [ "$rc" -gt "$EX_FINDINGS" ]; then log "FEHLER: $name exit $rc"; failed=1; fi
   }
+  # JSON-linter wrapper: writes the tool's stdout to $1, then the tool (exit code passes through
+  # unchanged). Named functions instead of `sh -c '...'` one-liners: no single-quote expansion
+  # trap (SC2016) and the exit code reaches `report` without a shell layer in between.
+  # SC2317 ("unreachable") is a false positive: invoked indirectly through `report`'s "$@".
+  # shellcheck disable=SC2317
+  json_report() {
+    local out="$1"; shift
+    "$@" > "$out"
+  }
   report ruff uv run ruff check --output-format json --output-file "$dir/ruff.json" "${REPORT_RUFF_PATHS[@]}"
   report bandit "${BANDIT[@]}" -f json -o "$dir/bandit.json"
-  report pyright sh -c 'uv run pyright --outputjson > "$1"' _ "$dir/pyright.json"
-  # The converter has no notion of "findings": every exit ≠ 0 is an error.
-  if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/pyright-sonar.json" --pyright "$dir/pyright.json"; then
+  report pyright json_report "$dir/pyright.json" uv run pyright --outputjson
+  # The file linters over the repo's own shell/Docker/workflow files (git ls-files: tracked only).
+  # No tracked files = tool skipped (no report written); tool missing = setup error (exit 78).
+  mapfile -t SHELL_FILES < <(git ls-files '*.sh')
+  if [ "${#SHELL_FILES[@]}" -gt 0 ]; then
+    report shellcheck json_report "$dir/shellcheck.json" shellcheck -f json1 "${SHELL_FILES[@]}"
+  fi
+  mapfile -t DOCKER_FILES < <(git ls-files '*Dockerfile*')
+  if [ "${#DOCKER_FILES[@]}" -gt 0 ]; then
+    report hadolint json_report "$dir/hadolint.json" hadolint --format json "${DOCKER_FILES[@]}"
+  fi
+  mapfile -t WORKFLOW_FILES < <(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
+  if [ "${#WORKFLOW_FILES[@]}" -gt 0 ]; then
+    report actionlint json_report "$dir/actionlint.json" actionlint -format '{{json .}}' "${WORKFLOW_FILES[@]}"
+  fi
+  # One generic issue import report (typing + shell + Docker + workflows). The converter has no
+  # notion of "findings": every exit ≠ 0 is an error. Skipped tools left no file → not passed.
+  CONV_ARGS=(--pyright "$dir/pyright.json")
+  [ ! -s "$dir/shellcheck.json" ] || CONV_ARGS+=(--shellcheck "$dir/shellcheck.json")
+  [ ! -s "$dir/hadolint.json" ] || CONV_ARGS+=(--hadolint "$dir/hadolint.json")
+  [ ! -s "$dir/actionlint.json" ] || CONV_ARGS+=(--actionlint "$dir/actionlint.json")
+  if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/external-issues.json" "${CONV_ARGS[@]}"; then
     log "FEHLER: sonar_issues"; failed=1
   fi
   if [ "$failed" -ne 0 ]; then exit "$EX_CONFIG"; fi

@@ -610,10 +610,10 @@ def test_empty_coverage_paths_passes_no_coverage_arg(tmp_path, green_server):
 def test_lint_reports_are_passed_to_scanner(tmp_path, green_server):
     """Nur vorhandene, nicht leere Reports werden als Import-Parameter übergeben."""
     lint_dir = tmp_path / "lint"
-    cmd = 'echo "[]" > "$SONAR_LINT_DIR/ruff.json"; echo "{}" > "$SONAR_LINT_DIR/pyright-sonar.json"'
+    cmd = 'echo "[]" > "$SONAR_LINT_DIR/ruff.json"; echo "{}" > "$SONAR_LINT_DIR/external-issues.json"'
     args = _scan_args(tmp_path, green_server, {"SONAR_LINT_CMD": cmd, "SONAR_LINT_DIR": str(lint_dir)})
     assert f"-Dsonar.python.ruff.reportPaths={lint_dir}/ruff.json" in args
-    assert f"-Dsonar.externalIssuesReportPaths={lint_dir}/pyright-sonar.json" in args
+    assert f"-Dsonar.externalIssuesReportPaths={lint_dir}/external-issues.json" in args
     assert "bandit" not in args
 
 

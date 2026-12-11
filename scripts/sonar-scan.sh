@@ -7,7 +7,8 @@
 #   3. Wait for readiness (api/system/health → GREEN, auth via token)
 #   3b. For PR runs (SONAR_PR_HEAD_REF) check out the PR head in the worktree (detached)
 #   4. Tests + coverage report (SONAR_TEST_CMD → Cobertura XML)
-#   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright → external issues in Sonar)
+#   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright, shellcheck, hadolint, actionlint →
+#       external issues in Sonar)
 #   5. Run the scanner (pysonar reads [tool.sonar] from pyproject.toml, SONAR_SCANNER_ARGS add to it;
 #      coverage via sonar.python.coverage.reportPaths)
 #   6. Check the quality gate (wait for analysis completion, status must be OK)
@@ -30,7 +31,8 @@
 #   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
 #                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
-#                         bandit.json → sonar.python.bandit.reportPaths, pyright-sonar.json (generic issue format)
+#                         bandit.json → sonar.python.bandit.reportPaths, external-issues.json (generic issue
+#                         format: pyright, shellcheck, hadolint, actionlint via scripts/sonar_issues.py)
 #                         → sonar.externalIssuesReportPaths. Exit ≠ 0 = setup error (findings are not one).
 #   SONAR_LINT_DIR        report directory, relative to the project (default: .fabrikant/sonar/lint; emptied beforehand)
 #   SONAR_SCANNER         scanner command (default: `uv run pysonar` in the project; foreign projects without a
@@ -110,6 +112,8 @@ DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-re
 TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
 DEFAULT_LINT_CMD=""
+# Single quotes are the point: LINT_CMD's executor expands $SONAR_LINT_DIR later, not this shell.
+# shellcheck disable=SC2016
 [ "$PROJECT_DIR" = "$FABRIKANT_DIR" ] && DEFAULT_LINT_CMD='bash scripts/lint.sh --reports "$SONAR_LINT_DIR"'
 LINT_CMD="${SONAR_LINT_CMD-$DEFAULT_LINT_CMD}"  # set empty = no analyzer reports
 LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
@@ -117,7 +121,7 @@ LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
 LINT_REPORTS=(
   "ruff.json=sonar.python.ruff.reportPaths"
   "bandit.json=sonar.python.bandit.reportPaths"
-  "pyright-sonar.json=sonar.externalIssuesReportPaths"
+  "external-issues.json=sonar.externalIssuesReportPaths"
 )
 SCANNER="${SONAR_SCANNER:-}"
 read -ra EXTRA_SCANNER_ARGS <<< "${SONAR_SCANNER_ARGS:-}"

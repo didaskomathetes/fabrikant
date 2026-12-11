@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""sonar-pr-fetch — the posted Sonar quality report of a PR, for the review prompt.
+
+`scripts/sonar-scan.sh --pr <n> --post` (run wherever SonarQube lives) posts its report as
+exactly one PR comment carrying the marker `<!-- fabrikant-quality` (scripts/sonar-pr-report.py).
+A review step includes that report through an `extra_context` `cmd` entry — but the cmd runs in
+the fabrikant server pod, which has neither SonarQube nor its token. This script bridges the
+gap: it fetches the comment through `gh` (the pod has gh + GitHub auth; stdlib only) and prints
+the report body.
+
+    sonar-pr-fetch.py --pr 123 [--repo owner/name] [--wait SECONDS]
+
+- `--repo` default: the repo of the current workdir (`gh repo view`) — the review step's
+  workdir is the run's checkout.
+- `--wait N`: poll every 10 s until the report shows up (the review starts right after the
+  `pr` step; the scan may still be running). Default 0 = a single attempt.
+- Exit 0 when the PR is readable: the report body, or a one-line note that no analysis exists
+  yet (a missing report is information for the reviewer, not a step failure). A `gh` failure
+  (auth, network, PR not found) exits 1 with the reason on stderr — the extra_context block
+  then names it in the prompt.
+
+Spec pattern (review step of a loop spec):
+
+    extra_context:
+      - name: quality
+        trusted: true
+        cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300"
+        timeout: 360
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+
+MARKER = "<!-- fabrikant-quality"  # scripts/sonar-pr-report.py MARKER_PREFIX (at the END of the body)
+POLL_SECONDS = 10
+GH_TIMEOUT_S = 60
+
+
+class GhError(RuntimeError):
+    """`gh` failed (auth, network, bad repo/PR) — the reason is its last output line."""
+
+
+def _gh(args: list[str]) -> str:
+    try:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=GH_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GhError(f"gh not usable: {e}") from e
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip().splitlines()
+        raise GhError(detail[-1] if detail else f"gh exit {p.returncode}")
+    return p.stdout
+
+
+def _repo_name(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    return _gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).strip()
+
+
+def _report_body(repo: str, pr: int) -> str | None:
+    """Body of the (latest) marker comment on the PR, None if it has none."""
+    ids = _gh(
+        [
+            "api",
+            "--paginate",
+            f"repos/{repo}/issues/{pr}/comments",
+            "--jq",
+            f'.[] | select(.body | contains("{MARKER}")) | .id',
+        ]
+    ).split()
+    if not ids:
+        return None
+    body = _gh(["api", f"repos/{repo}/issues/comments/{ids[-1]}"])
+    try:
+        return str(json.loads(body)["body"])
+    except (ValueError, KeyError) as e:
+        raise GhError(f"comment {ids[-1]} returned no body: {e}") from e
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--pr", type=int, required=True, help="pull request number")
+    p.add_argument("--repo", help="owner/name (default: the repo of the current workdir)")
+    p.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="poll until the report shows up")
+    a = p.parse_args(argv)
+    try:
+        repo = _repo_name(a.repo)
+        deadline = time.monotonic() + max(a.wait, 0)
+        while True:
+            body = _report_body(repo, a.pr)
+            if body is not None:
+                sys.stdout.write(body.rstrip() + "\n")
+                return 0
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(POLL_SECONDS)
+    except GhError as e:
+        print(f"[sonar-pr-fetch] ERROR: {e}", file=sys.stderr)
+        return 1
+    print(
+        f"No Sonar quality report on PR #{a.pr} yet — the scan runs outside the cluster "
+        f"(scripts/sonar-scan.sh --pr {a.pr} --post). Review without quality-gate data."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
