@@ -638,7 +638,13 @@ def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> 
     Durable checkpoint (best effort): a failed run's worktree state is archived as a git bundle
     next to its log, and every step's state goes to origin as the run's WIP ref — a fresh run
     for the same project/loop/issue resumes from whichever the last run left. Any problem
-    discards the checkpoint — the run starts from scratch."""
+    discards the checkpoint — the run starts from scratch.
+
+    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned
+    inputs re-execute from the original base, and a recovered checkpoint would break the
+    replay's input determinism and the golden baselines."""
+    if rn.record.get("replay_of"):
+        return None  # replay / eval: pinned inputs start from the original base, not a checkpoint
     issue = str((initial_vars or {}).get("issue_number") or "")
     if not issue or rn.base is None:
         return None

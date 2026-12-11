@@ -605,6 +605,38 @@ def test_build_ctx_never_takes_the_checkpoint_from_start_or_resume_vars(tmp_path
     assert ctx["issue_number"] == "7"
 
 
+def test_recover_checkpoint_skips_a_replay(tmp_path, monkeypatch):
+    """A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers a
+    checkpoint, even when a failed run for the same issue left one behind: its pinned inputs
+    must re-execute from the original base (input determinism, golden baselines). A normal
+    fresh run for the same issue still recovers."""
+    import types
+
+    from fabrikant import engine
+
+    looked_up: list = []
+
+    def fake_restore(*args, **kwargs):
+        looked_up.append(args)
+        return engine.checkpoint.Recovery("deadbeef1234", "tip")
+
+    monkeypatch.setattr(engine.checkpoint, "restore_previous", fake_restore)
+
+    def make_run(record):
+        return types.SimpleNamespace(project="p", record=record, base=tmp_path, emit=lambda m: None)
+
+    # A replay (replay_of set): the checkpoint is not even looked up.
+    replay_rn = make_run({"replay_of": "orig-1"})
+    assert engine._recover_checkpoint(replay_rn, "develop", {"issue_number": "42"}) is None  # type: ignore[arg-type]
+    assert looked_up == []
+
+    # A normal fresh run (no replay_of) recovers from the same checkpoint.
+    fresh_rn = make_run({})
+    rec = engine._recover_checkpoint(fresh_rn, "develop", {"issue_number": "42"})  # type: ignore[arg-type]
+    assert rec is not None and rec.sha == "deadbeef1234"
+    assert looked_up == [("p", "develop", "42", tmp_path)]
+
+
 def test_persist_vars_drops_the_engine_only_keys():
     from fabrikant import engine
 
