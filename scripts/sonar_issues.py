@@ -4,12 +4,14 @@
 Sonar-Python imports Ruff/Bandit natively, Pyright and ShellCheck it does not; this report goes through
 `sonar.externalIssuesReportPaths` (scripts/lint.sh --reports, scripts/sonar-scan.sh):
 
-    sonar_issues.py OUT [--pyright pyright.json] [--shellcheck shellcheck.json] [--base DIR]
+    sonar_issues.py OUT [--pyright pyright.json] [--shellcheck shellcheck.json] [--base DIR] [--skip-rule ID ...]
 
 Inputs: `pyright --outputjson` and `shellcheck -f json1`. Rule IDs are `<tool>:<rule>` (e.g.
 `pyright:reportOptionalMemberAccess`, `shellcheck:SC2086`). Paths are made relative to `--base`
 (default: cwd = Sonar project base). Lines only, no columns: a column beyond the end of the line
-would make Sonar discard the whole report. Standard library only (runs with the system Python).
+would make Sonar discard the whole report. `--skip-rule <tool>:<rule>` (repeatable) drops a rule whose
+findings the scan environment makes meaningless, e.g. `pyright:reportMissingImports` when pyright runs
+against a pinned interpreter without the project's packages. Standard library only (runs with the system Python).
 """
 
 from __future__ import annotations
@@ -144,12 +146,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pyright", type=Path)
     p.add_argument("--shellcheck", type=Path)
     p.add_argument("--base", type=Path, default=Path.cwd())
+    p.add_argument("--skip-rule", action="append", default=[], metavar="ID", help="<tool>:<rule> to drop (repeatable)")
     a = p.parse_args(argv)
     base = a.base.resolve()
     diagnostics: list[Diagnostic] = []
     for path, parse in ((a.pyright, from_pyright), (a.shellcheck, from_shellcheck)):
         if path is not None:
             diagnostics += parse(json.loads(path.read_text(encoding="utf-8")), base)
+    skipped = set(a.skip_rule)
+    diagnostics = [d for d in diagnostics if d.rule_id not in skipped]
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(build_report(diagnostics), indent=1), encoding="utf-8")
     return 0

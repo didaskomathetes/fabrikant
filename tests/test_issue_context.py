@@ -1,10 +1,13 @@
-"""Manual runs fill the issue variables from the hosting provider; unresolved ones are reported."""
+"""Manual runs fill the issue variables from the hosting provider; a prompt that still
+references issue variables the run has no value for fails the step (fail-fast)."""
 
 import pytest
 
 from fabrikant import issue_context
 from fabrikant.hosting import Issue
+from fabrikant.steps import llm as llm_step
 from fabrikant.steps.agent import _step_agent
+from fabrikant.steps.extra_context import KEY, unresolved_issue_vars_failure
 
 SPEC = {"github": "o/r"}
 LOOP = {"triggers": [{"type": "on_issue", "repo": "o/other"}]}
@@ -74,13 +77,52 @@ def test_no_repo_warns(provider):
     assert log and provider.asked == []
 
 
-def test_unresolved_issue_placeholder_in_prompt_is_reported(tmp_path):
+def test_unresolved_issue_placeholder_in_prompt_fails_the_step(tmp_path):
+    """A literal {issue_body} in the prompt would make the agent guess the task — fail instead."""
     (tmp_path / "p.md").write_text('Body: {issue_body} json {"a": {x}} ${HOME}')
-    log = []
     ctx = {"spec_path": str(tmp_path / "spec.yaml"), "project": "p", "run_id": "r", "issue_number": "7"}
-    _step_agent(ctx, {"prompt_file": "p.md"}, log.append)
-    assert any("issue_body" in m for m in log)
-    assert not any("{x}" in m or "HOME" in m for m in log)  # other braces stay quiet
+    res = _step_agent(ctx, {"prompt_file": "p.md"}, lambda _m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"  # config/trigger mismatch — needs a human
+    assert "issue_body" in res["summary"]
+    assert "{x}" not in res["summary"] and "HOME" not in res["summary"]  # other braces stay quiet
+
+
+def test_resolved_issue_placeholder_lets_the_step_proceed(tmp_path):
+    (tmp_path / "p.md").write_text("Body: {issue_body}")
+    ctx = {
+        "spec_path": str(tmp_path / "spec.yaml"),
+        "project": "p",
+        "run_id": "r",
+        "issue_number": "7",
+        "issue_body": "filled",
+    }
+    res = _step_agent(ctx, {"prompt_file": "p.md"}, lambda _m: None)
+    assert res["ok"] is True  # no backend configured → skipped, but not failed
+
+
+def test_issue_var_in_extra_context_value_fails_the_agent_step(tmp_path):
+    """A `value:` source is a prompt template too: an unresolved issue variable there fails the step."""
+    ctx = {"spec_path": str(tmp_path / "spec.yaml"), "project": "p", "run_id": "r"}
+    step = {"prompt": "fix it", KEY: [{"name": "issue", "value": "{issue_title}: {issue_body}"}]}
+    res = _step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "issue_body, issue_title" in res["summary"]
+
+
+def test_guard_ignores_file_and_cmd_sources_and_resolved_values():
+    step = {KEY: [{"name": "f", "file": "{issue_body}.md"}, {"name": "v", "value": "{issue_body} {other}"}]}
+    assert unresolved_issue_vars_failure("{other}", {"issue_body": "b"}, step) is None
+
+
+def test_llm_step_with_unresolved_issue_var_fails_before_the_call(monkeypatch):
+    monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: {"name": "d", "model": "m"})
+    monkeypatch.setattr(llm_step.llm_registry, "complete", lambda *a, **kw: pytest.fail("LLM must not be called"))
+    res = llm_step._step_llm({"run_id": "r"}, {"prompt": "Triage: {issue_title}", "schema": {"a": "integer"}}, print)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "issue_title" in res["summary"]
 
 
 def test_build_ctx_fills_manual_issue_vars(provider, tmp_path, monkeypatch):

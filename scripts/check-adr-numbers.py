@@ -134,7 +134,7 @@ def pr_numbers(repo: str) -> set[int]:
     try:
         prs = _gh_open_prs(repo)
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as e:
-        print(f"Warnung: offene PRs nicht lesbar ({e}) — nur die Base zählt", file=sys.stderr)
+        print(f"Warning: open PRs not readable ({e}) — only the base counts", file=sys.stderr)
         return set()
     adr_dir = _git("rev-parse", "--show-prefix").strip() + ADR_DIR
     branch = _git("rev-parse", "--abbrev-ref", "HEAD").strip()

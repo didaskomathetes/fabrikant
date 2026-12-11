@@ -55,6 +55,7 @@ from .runs import LOCK_KEY_SEP
 from .spec_expand import expand_spec
 from .steps import extra_context
 from .steps import registry as step_registry
+from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 
 
 class SpecConflict(ValueError):
@@ -755,6 +756,11 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
+    # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
+    return _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
+
+
 def _validate_step_git(st: dict, where: str, spec: dict) -> list[str]:
     if not st.get("detach"):
         return []
@@ -780,6 +786,7 @@ _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "agent": _validate_step_agent,
     "review": _validate_step_review,
     "pr_review": _validate_step_pr_review,
+    "pr_merge": _validate_step_pr_merge,
     alerts.STEP_TYPE: _validate_step_alert_route,
 }
 
