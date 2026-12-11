@@ -10,8 +10,7 @@ from helpers import put_run, stored_run
 import fabrikant
 from fabrikant import config, specs
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 # ---------------------------------------------------------------- now_id

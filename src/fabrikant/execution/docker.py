@@ -54,3 +54,7 @@ class DockerRuntime:
     def has_program(self, program: str) -> None:
         """Programs come from the sandbox image, not from the host's ``PATH`` (which the container does not get)."""
         return None
+
+    def egress_allowlist_env(self) -> None:
+        """Docker: the proxy is rendered from the server's own env (``fabrikant egress start``)."""
+        return None

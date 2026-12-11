@@ -52,9 +52,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FABRIKANT_RUN_STORE` | `sql` | `sql`, or the deprecated `json` |
-| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store; may contain a password |
-| `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
+| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password |
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
@@ -63,6 +61,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
 | `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
+| `FABRIKANT_REDACT_PATTERNS` | — | Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains) |
 
 ### Agent backends
 
@@ -88,6 +87,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
 | `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
 | `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` | — | Any value declares the connection's opencode account a subscription (Go) login — the sandboxed opencode backend records runs on a built-in `opencode` connection as `subscription` billing (the sandbox has no opencode login of its own) |
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |

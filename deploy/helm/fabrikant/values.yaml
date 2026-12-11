@@ -144,7 +144,7 @@ ingress:
     # TLS Secret of the Ingress; empty: the controller's default certificate.
     secretName: ""
 
-# FABRIKANT_HOME and HOME of the server: users, run store (SQLite), session log, keys, specs,
+# FABRIKANT_HOME and HOME of the server: users, run logs, keys, specs,
 # registered repositories and their worktrees.
 persistence:
   # Mount path of the data volume (FABRIKANT_HOME and HOME).

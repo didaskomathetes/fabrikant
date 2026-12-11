@@ -1,7 +1,6 @@
 """Tests: Run-Historie (`runsearch`) — Filter, Freitext, Datumsgrenzen, Cursor-Paginierung, API, Performance.
 
-Die Vertragstests laufen gegen beide Run-Store-Backends (Fixture `idx`); Tests zur JSON-Ablage
-(Verzeichnis = Projekt, gleiche Id in zwei Projekten) nur gegen JSON (`json_idx`)."""
+Die Vertragstests laufen gegen den SQL-Store (Fixture `idx`; das JSON-Backend ist weg, #62)."""
 
 import base64
 import json
@@ -13,21 +12,15 @@ import urllib.request
 import pytest
 from helpers import not_none, put_run
 
-from fabrikant import config, runsearch
+from fabrikant import runsearch
 from fabrikant.runstore import STORE
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 @pytest.fixture
 def idx(store_backend, runs_dir):
-    """Run-Verzeichnis; das aktive Backend (JSON | SQL) parametrisiert `store_backend`."""
-    return runs_dir
-
-
-@pytest.fixture
-def json_idx(runs_dir):
+    """Run-Verzeichnis (SQL-Store, #62)."""
     return runs_dir
 
 
@@ -44,14 +37,8 @@ def _rec(i, project="p", loop="lint", status="pass", day=1, **kw):
 
 
 def _save(runs_dir, rec):
-    """Record ablegen wie das aktive Backend: JSON als Datei (inkl. Altbestand), SQL über den Store
-    (ohne Übergangsprüfung — Testdaten setzen Status direkt)."""
-    if config.run_store_backend() == config.RUN_STORE_SQL:
-        put_run(rec["project"], rec)
-        return
-    d = (runs_dir or config.RUNS_DIR) / rec["project"]
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{rec['id']}.json").write_text(json.dumps(rec))
+    """Record über den Store ablegen (ohne Übergangsprüfung — Testdaten setzen Status direkt)."""
+    put_run(rec["project"], rec)
 
 
 def _save_all(recs):
@@ -212,59 +199,6 @@ def test_limit_is_clamped(idx):
     assert len(runsearch.search_runs("p", limit=10_000)["runs"]) == 3
 
 
-@pytest.mark.run_stores("json")
-def test_directory_wins_over_record_project(json_idx):
-    idx = json_idx
-    rec = _rec(1, project="project-b")
-    d = idx / "project-a"
-    d.mkdir()
-    (d / f"{rec['id']}.json").write_text(json.dumps(rec))
-    assert _ids(runsearch.search_runs("project-a")) == [rec["id"]]
-    assert _ids(runsearch.search_runs("project-b")) == []
-
-
-@pytest.mark.run_stores("json")
-def test_project_inferred_from_directory(json_idx):
-    idx = json_idx
-    d = idx / "dirproj"
-    d.mkdir()
-    rec = _rec(1)
-    del rec["project"]
-    (d / f"{rec['id']}.json").write_text(json.dumps(rec))
-    assert _ids(runsearch.search_runs("dirproj")) == [rec["id"]]
-
-
-@pytest.mark.run_stores("json")
-def test_unknown_status_is_excluded_from_search(json_idx):
-    """Record mit unbekanntem Status ist nicht im Modell darstellbar → aus der Suche
-    ausgeschlossen (nicht nur Status-Filter-Verfehlung), nur über load_report sichtbar
-    (ADR 0034, tolerant laden). Nur JSON: der SQL-Store erzwingt den Status-Constraint."""
-    good = _rec(1, status="pass")
-    bad = _rec(2, status="weird_status")
-    _save(json_idx, good)
-    _save(json_idx, bad)
-    assert _ids(runsearch.search_runs("p")) == [good["id"]]
-    assert _ids(runsearch.search_runs("p", status="weird_status")) == []
-    loaded, report = STORE.load_report("p")
-    assert [r.id for r in loaded] == [good["id"]]
-    assert len(report.failures) == 1 and "unknown status" in report.failures[0].reason
-
-
-@pytest.mark.run_stores("json")
-def test_same_run_id_in_two_projects_is_kept_separate(json_idx):
-    idx = json_idx
-    a, b = _rec(1, project="a", note="alpha"), _rec(1, project="b", note="beta")
-    assert a["id"] == b["id"]
-    _save(idx, a)
-    _save(idx, b)
-    _save(idx, {**a, "status": "fail"})  # Update betrifft nur Projekt a
-    assert [(r["project"], r["status"]) for r in runsearch.search_runs()["runs"]] == [("b", "pass"), ("a", "fail")]
-    assert _ids(runsearch.search_runs(q="beta")) == [b["id"]]
-    first = runsearch.search_runs(limit=1)
-    second = runsearch.search_runs(limit=1, cursor=not_none(first["next_cursor"]))
-    assert [r["project"] for r in first["runs"] + second["runs"]] == ["b", "a"]
-
-
 # ---------------------------------------------------------------- API
 @pytest.fixture
 def api(runs_dir, live_server):
@@ -313,7 +247,6 @@ def test_api_bad_params_400(api, qs):
 # ---------------------------------------------------------------- Performance
 # Datei-basierte Suche liest alle Records (O(n)): geprüft wird die heutige Größenordnung
 # (~2 300 Runs). Das 10k-Ziel gilt für die Suche auf den Run-Tabellen (ADR 0034, #277).
-PERF_RUNS_JSON = 3_000
 PERF_RUNS_SQL = 10_000
 PERF_BUDGET_S = 0.2
 PERF_STEPS_PER_RUN = 3
@@ -363,39 +296,17 @@ def _assert_queries_within_budget():
         assert dt < PERF_BUDGET_S, (kw, dt)
 
 
-@pytest.mark.run_stores("json")
-@pytest.mark.perf
-def test_search_under_200ms_with_3k_runs(json_idx):
-    _save_all(_perf_records(PERF_RUNS_JSON))
-    _assert_queries_within_budget()
-
-
 @pytest.mark.perf
 def test_sql_search_under_200ms_with_10k_runs(runs_dir, monkeypatch):
     """Indiziertes SELECT auf den Run-Tabellen: < 200 ms bei 10 000 Runs (ADR 0034, #277)."""
     from fabrikant.runstore_sql import encode_record
 
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
     store = STORE.backend()
     with store.write_tx() as conn:  # Bulk-Seed in einer Transaktion
         for rec in _perf_records(PERF_RUNS_SQL):
             store._save(conn, encode_record(rec, "p", rec["id"]), exists=False)
     assert len(store.load_records("p")) == PERF_RUNS_SQL
     _assert_queries_within_budget()
-
-
-@pytest.mark.run_stores("json")
-def test_api_run_resolves_by_project_for_duplicate_ids(json_idx, api):
-    idx = json_idx
-    for proj in ("p1", "p2"):
-        d = idx / proj
-        d.mkdir()
-        (d / "r1.json").write_text(json.dumps({**_rec(1), "id": "r1", "project": proj}))
-    for proj in ("p1", "p2"):
-        code, body = api(f"/api/run/r1?project={proj}")
-        assert code == 200 and body["project"] == proj
-    code, _ = api("/api/run/r1?project=nope")
-    assert code == 200  # unbekanntes Projekt → Fallback auf Suche über alle Projekte
 
 
 def test_cursor_roundtrip():

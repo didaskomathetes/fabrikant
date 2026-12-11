@@ -376,7 +376,6 @@ def test_remove_worktree_reports_remaining_dir(tmp_path, monkeypatch):
     assert stray.exists()
 
 
-@pytest.mark.run_stores
 def test_cleanup_orphaned_worktrees(tmp_path, monkeypatch, projects_dir, runs_dir):
     """Beim Start: verwaiste Run-Worktrees und Legacy-Worktrees weg; needs_approval bleibt."""
 
@@ -612,7 +611,6 @@ def test_worktree_roots_dedups_same_dir(tmp_path, monkeypatch):
     assert gitops.worktree_roots() == [tmp_path / "wt"]
 
 
-@pytest.mark.run_stores
 def test_cleanup_orphaned_worktrees_covers_legacy_root(tmp_path, monkeypatch, projects_dir, runs_dir):
 
     from fabrikant import config

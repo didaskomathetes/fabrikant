@@ -31,13 +31,12 @@ from fabrikant.runschema import (
     verify_checks,
 )
 from fabrikant.runschema import runs as runs_table
-from fabrikant.runstore import STORE, PreconditionError, RunStore, RunStoreError
+from fabrikant.runstore import STORE, PreconditionError, RunStoreError
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
 
 
 @pytest.fixture
-def sql(monkeypatch, runs_dir) -> SqlRunStore:
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_SQL)
+def sql(runs_dir) -> SqlRunStore:
     store = STORE.backend()
     assert isinstance(store, SqlRunStore)
     return store
@@ -49,21 +48,11 @@ def _rec(**kw):
 
 # ---------------------------------------------------------------- Backend-Auswahl, Engine, Migration
 @sqlite_only
-def test_default_backend_is_sql_and_db_url_lives_in_state_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv(config.RUN_STORE_ENV)
-    assert config.run_store_backend() == config.RUN_STORE_SQL
-    monkeypatch.setenv(config.RUN_STORE_ENV, config.RUN_STORE_JSON)
-    assert isinstance(STORE.backend(), RunStore)
+def test_db_url_lives_in_state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state")
     assert config.db_url() == f"sqlite:///{tmp_path / 'state' / config.DB_FILENAME}"
     monkeypatch.setenv(config.DB_URL_ENV, "sqlite:///x.db")
     assert config.db_url() == "sqlite:///x.db"
-
-
-def test_unknown_backend_is_rejected(monkeypatch):
-    monkeypatch.setenv(config.RUN_STORE_ENV, "mongo")
-    with pytest.raises(ValueError, match="FABRIKANT_RUN_STORE"):
-        config.run_store_backend()
 
 
 @sqlite_only
@@ -334,8 +323,11 @@ def test_stale_check_on_sql_backend(sql, monkeypatch):
     assert sql.get_record("old")["status"] == "error" and sql.get_record("new")["status"] == "running"
 
 
-# ---------------------------------------------------------------- Session-Log im Store (ADR 0002)
-def test_session_log_lives_in_the_store(sql):
+# ---------------------------------------------------------------- Session log in the store (ADR 0002)
+def test_session_log_lives_in_the_store(sql, tmp_path, monkeypatch):
+    # Hermetic: point FABRIKANT_HOME at tmp_path so a leftover legacy sessionlog.db
+    # in the real home (e.g. a scaffolded checkout) cannot affect the final assert.
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l", "manual")
     log.start()
@@ -350,10 +342,16 @@ def test_session_log_lives_in_the_store(sql):
     log.event("message", step_name="a", text="hallo")
     log.artifact("a", "report", "/tmp/x")
     log.checkpoint(0, "a", "pass")
-    log.checkpoint(0, "a", "pass")  # Duplikat: append-only, still verschluckt (best-effort)
-    log.set_status("needs_approval")  # Session-Status = Run-Status: nichts zu tun
+    log.checkpoint(0, "a", "pass")  # Duplicate: append-only, silently swallowed (best-effort)
     log.finish("pass")
-    assert sessionlog.session_totals("r1") == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}
+    step_usages = [
+        json.loads(e["data"]).get("usage") or {}
+        for e in sessionlog.session_log_dump("r1")["events"]
+        if e["kind"] == "step_done"
+    ]
+    assert sum(u.get("prompt_tokens", 0) for u in step_usages) == 3
+    assert sum(u.get("completion_tokens", 0) for u in step_usages) == 4
+    assert sum(u.get("cost_usd", 0.0) for u in step_usages) == 0.5
     entries = sessionlog.transcript("r1")
     assert [(e.role, e.text or e.tool) for e in entries] == [("tool", {"name": "bash"}), ("assistant", "hallo")]
     assert sessionlog.transcript("r1", after=entries[0].id)[0].text == "hallo"
@@ -362,7 +360,7 @@ def test_session_log_lives_in_the_store(sql):
         assert conn.execute(text("SELECT count(*) FROM run_checkpoints")).scalar() == 1
         assert conn.execute(text("SELECT count(*) FROM run_artifacts")).scalar() == 1
     assert kinds == ["run_start", "step_done", "tool_call", "message", "run_end"]
-    assert not sessionlog.db_path().exists()  # keine separate sessionlog.db
+    assert not sessionlog.db_path().exists()  # no separate sessionlog.db
 
 
 def test_session_log_resume_continues_sequence(sql):
@@ -379,14 +377,13 @@ def test_session_log_redacts_and_never_raises(sql, monkeypatch):
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
-    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → lokaler Fallback
-    sessionlog.finish_orphaned_run("r1", "2026-01-01")  # entfällt im SQL-Store
+    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK violated -> warn and discard
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
 
 
-def test_session_log_sql_write_failure_warns_and_falls_back(sql, monkeypatch, caplog):
-    """A failed SQL write is diagnosable and the event lands in the local SQLite log instead of vanishing."""
+def test_session_log_sql_write_failure_warns_and_drops(sql, monkeypatch, caplog):
+    """A failed SQL write is diagnosable (error kind only) and the entry is dropped — no local fallback (#62)."""
     sql.create("p", "r1", _rec())
 
     def boom(*args, **kwargs):
@@ -400,12 +397,6 @@ def test_session_log_sql_write_failure_warns_and_falls_back(sql, monkeypatch, ca
     assert "RunStoreError" in caplog.text
     with sql.engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM run_events")).scalar() == 0
-    assert _fallback_kinds("r1") == [("message",)]
-
-
-def _fallback_kinds(run_id):
-    key = sessionlog.fallback_key(run_id)
-    return sessionlog.connect().execute("SELECT kind FROM events WHERE session_id=?", (key,)).fetchall()
 
 
 def test_session_log_warns_once_per_run_and_never_logs_event_content(sql, caplog):
@@ -422,7 +413,8 @@ def test_session_log_warns_once_per_run_and_never_logs_event_content(sql, caplog
     assert caplog.records[0].exc_info is None
 
 
-def test_session_log_readers_include_the_fallback(sql, monkeypatch):
+def test_session_log_failed_writes_are_dropped_not_partly_stored(sql, monkeypatch):
+    """Failed writes never reach the readers: the dump shows only what the store holds (#62)."""
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="stored")
@@ -434,43 +426,16 @@ def test_session_log_readers_include_the_fallback(sql, monkeypatch):
         for method in ("event", "checkpoint", "artifact"):
             broken.setattr(sql.session_log, method, boom)
         log.event("message", text="rejected")
-        log.event("step_done", usage={"prompt_tokens": 3, "completion_tokens": 4, "cost_usd": 0.5})
         log.checkpoint(0, "build", "pass")
         log.artifact("build", "log", "out.txt")
 
-    first = sessionlog.transcript("r1", limit=1)
-    rest = sessionlog.transcript("r1", after=first[0].id)
-    assert [e.text for e in first + rest] == ["stored", "rejected"]
-    assert sessionlog.transcript("r1", after=rest[-1].id) == []
-    assert sessionlog.session_totals("r1") == {"tokens_in": 3, "tokens_out": 4, "cost_usd": 0.5}
     dump = sessionlog.session_log_dump("r1")
-    assert [e["seq"] for e in dump["events"]] == [1, 2, 3]
-    assert [c["step_name"] for c in dump["checkpoints"]] == ["build"]
-    assert [a["path"] for a in dump["artifacts"]] == ["out.txt"]
-
-    resumed = sessionlog.SessionLog("r1", "p", "l")
-    resumed.start()  # the counter continues after the fallback's events, not only the store's
-    assert [e["seq"] for e in sessionlog.session_log_dump("r1")["events"]] == [1, 4, 2, 3]
+    assert [e["seq"] for e in dump["events"]] == [1]  # no step_done event: nothing to aggregate
+    assert dump["checkpoints"] == [] and dump["artifacts"] == []
 
 
-def test_session_log_does_not_repeat_an_event_the_store_did_commit(sql, monkeypatch):
-    """A commit whose acknowledgement got lost is both stored and in the fallback."""
-    sql.create("p", "r1", _rec())
-    store_event = sql.session_log.event
-
-    def lost_ack(*args):
-        store_event(*args)
-        raise RunStoreError("connection lost")
-
-    monkeypatch.setattr(sql.session_log, "event", lost_ack)
-    sessionlog.SessionLog("r1", "p", "l").event("step_done", usage={"prompt_tokens": 3})
-
-    assert len(sessionlog.session_log_dump("r1")["events"]) == 1
-    assert sessionlog.session_totals("r1")["tokens_in"] == 3
-
-
-def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, caplog):
-    """Even resolving the SQL log fails best-effort: warn and use SQLite instead of dropping the event."""
+def test_session_log_store_lookup_failure_warns_and_drops(monkeypatch, caplog):
+    """Even resolving the SQL log fails best-effort: warn and drop the entry (#62, no local fallback)."""
 
     def boom():
         raise RunStoreError("store unavailable")
@@ -481,7 +446,6 @@ def test_session_log_store_lookup_failure_warns_and_falls_back(monkeypatch, capl
         log.event("message", text="kept")
 
     assert "RunStoreError" in caplog.text
-    assert _fallback_kinds("offline") == [("message",)]
 
 
 # ---------------------------------------------------------------- Engine Ende-zu-Ende auf dem SQL-Store
@@ -537,6 +501,7 @@ RUN_JSON_PATTERNS = (r'glob\("\*\.json"\)', r'glob\("\*/\*\.json"\)', r"\{run_id
 
 
 def test_no_module_outside_the_store_reads_run_json():
+    """runmigrate.py is the one read-only exception: the JSON importer scans runs/ (#62)."""
     import re
     from pathlib import Path
 
@@ -544,7 +509,7 @@ def test_no_module_outside_the_store_reads_run_json():
     offenders = [
         f"{path.relative_to(src)}: {pattern}"
         for path in src.rglob("*.py")
-        if path.name != "runstore.py"
+        if path.name not in ("runstore.py", "runmigrate.py")
         for pattern in RUN_JSON_PATTERNS
         if re.search(pattern, path.read_text(encoding="utf-8"))
     ]

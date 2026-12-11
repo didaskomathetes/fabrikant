@@ -8,7 +8,6 @@ aus (der Step merkt sich den Zustand per ctx-Variable).
 
 from __future__ import annotations
 
-import pytest
 from helpers import approve_gate, gate_context
 
 from fabrikant.engine import run_loop
@@ -22,7 +21,6 @@ def _write_spec(projects_dir, tmp_path, name, steps_yaml):
     (projects_dir / f"{name}.fabrikant.yaml").write_text("\n".join(lines) + "\n")
 
 
-@pytest.mark.run_stores
 def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monkeypatch):
     from fabrikant import engine
 
@@ -70,7 +68,6 @@ def test_dynamic_gate_pauses_and_resumes(runs_dir, projects_dir, tmp_path, monke
     assert merge["status"] == "pass"
 
 
-@pytest.mark.run_stores
 def test_dynamic_gate_not_critical_runs_through(runs_dir, projects_dir, tmp_path, monkeypatch):
     from fabrikant import engine
 
@@ -86,7 +83,6 @@ def test_dynamic_gate_not_critical_runs_through(runs_dir, projects_dir, tmp_path
     assert "approval" not in rec
 
 
-@pytest.mark.run_stores
 def test_dynamic_gate_log_shows_context(runs_dir, projects_dir, tmp_path, monkeypatch):
     from fabrikant import engine
 

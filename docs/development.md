@@ -50,15 +50,9 @@ up to `<!-- [[[end]]] -->`; edit only the text outside it. Cog runs the code bet
 `scripts/docgen.py` refuses anything but the functions in its `BLOCKS`. Always run it through that script, not with
 `cog` directly. A new block needs a function there and, for a new page, an entry in `PAGES`.
 
-### Run store backends in tests
+### Run store in tests
 
-Tests use the SQL run store (SQLite), the production default. The marker `run_stores` (`tests/conftest.py`)
-changes that:
-
-- `pytestmark = pytest.mark.run_stores`: every test of the module runs once on the SQL and once on the JSON
-  backend. Use it whenever the code under test reads or writes runs.
-- `@pytest.mark.run_stores("json")`: only for behaviour of the JSON files themselves (broken files, atomic
-  rename, import source). A marker on the test wins over the module's.
+Tests use the SQL run store (SQLite) — the only backend (#62).
 
 Seed and read runs with `helpers.put_run` / `helpers.stored_run`, not by writing `runs/<project>/<id>.json`:
 the SQL store never sees such a file, and it rejects fields and values the engine does not write. The default

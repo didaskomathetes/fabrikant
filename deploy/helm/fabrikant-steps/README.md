@@ -10,9 +10,11 @@ It installs:
   `fabrikant.egress`, as for the Docker sandbox),
 - **NetworkPolicies**: default deny for every pod of the namespace; execution pods may only reach the proxy (no
   DNS, no Kubernetes API, no cloud metadata, no LAN); the proxy reaches DNS and the internet on 80/443 except
-  private and link-local ranges,
+  private and link-local ranges (`egressProxy.privateHosts` is the one opt-in: listed private CIDRs — RFC1918
+  ranges only — on listed ports, for the proxy pods only; see [security](../../../docs/security.md)),
 - a **Role** for the accounts that create execution pods (`executor.serviceAccounts`): pods and `pods/exec` in
-  this namespace, nothing else,
+  this namespace, and `get` on the egress allowlist ConfigMap (the server's endpoint-host check reads it), nothing
+  else,
 - a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
 - with `chat.enabled`, the **chat profile** (ADR 0078 "Chat copilot"): a second proxy whose allowlist is only the
   chat CLIs' API hosts and the server's chat MCP listener (`chat.mcpUrl`), NetworkPolicies that let chat pods
@@ -25,6 +27,14 @@ It installs:
 The execution pods themselves start with an **isolation gate** (an init container of the server's pod manifest):
 it waits until the Kubernetes API is unreachable and the proxy reachable, checks that metadata, the internet and
 DNS are blocked, and fails the pod otherwise, before any untrusted code runs.
+
+**Allowlist changes — one place, one restart.** `egressProxy.allowlist` is the installation's one egress
+allowlist (`chat.allowlist` for the chat proxy). Add a host there and run `helm upgrade`: the values are hashed
+into a pod annotation, so the proxy restarts by itself and renders its filter from the new list. Execution pods
+need no restart. The server checks an LLM connection's endpoint host against the same ConfigMap (read through
+the API, reused for 30 s), so a missing endpoint host fails when the connection is resolved; any other refused
+host fails inside the session with `ERR_PROXY_TUNNEL: 403 Filtered`, and fabrikant appends a hint naming this value
+(ADR 0051, amendment 2026-12-10). See [operations](../../../docs/operations.md).
 
 ## Requirements
 
