@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Durable run checkpoints (ADR 0081, #298): every step's worktree state goes to origin as the run's
+  WIP ref (`refs/fabrikant/runs/<run-id>-wip`, secret-scanned before the push), and a failed run's
+  state is archived as a git bundle next to its log. A retried run for the same project/loop/issue
+  resumes from the last durable checkpoint instead of starting from scratch — a pod death (SIGKILL)
+  no longer loses the implementation phase. Recovery is best effort and never fails a run;
+  replays/golden evals always start from their pinned base.
+
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
   listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small

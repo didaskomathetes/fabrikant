@@ -54,11 +54,18 @@ FAILURE_COMMIT_MESSAGE = "fabrikant: worktree state at failure"
 #: Commit message of the periodic WIP checkpoint commit (the worktree state between steps).
 WIP_COMMIT_MESSAGE = "fabrikant: WIP checkpoint"
 #: Author of the checkpoint commits (a worktree has no identity of its own).
+#: The dates are FIXED on purpose: checkpoint commits are content-addressed — the same state
+#: must produce the same commit SHA every time, or push_wip's "nothing new" guard
+#: (base == commit) can never fire (commit-tree would embed the current time). The rebase
+#: below is unaffected: it takes the author from the replayed commits, and only the
+#: committer identity comes from here.
 _LOCAL_AUTHOR = {
     "GIT_AUTHOR_NAME": "fabrikant",
     "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
     "GIT_COMMITTER_NAME": "fabrikant",
     "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
+    "GIT_AUTHOR_DATE": "1970-01-01T00:00:00+0000",
+    "GIT_COMMITTER_DATE": "1970-01-01T00:00:00+0000",
 }
 GIT_TIMEOUT_S = 300
 # Upper bound for the diffs a secret scan reads (a checkpoint beyond it is withheld: the
