@@ -49,8 +49,15 @@ def repo(tmp_path):
         "&& git add -A && git commit -qm base",
     )
     assert done.returncode == 0, done.stderr
+    assert _step(root, "record-base").returncode == 0
     (root / ".fabrikant-notes").mkdir()
     return root
+
+
+def _commit(repo, message: str = "agent commit") -> None:
+    """What an agent on the host could do despite the prompt: commit its own changes."""
+    done = _sh(repo, f"git add -A && git commit -qm '{message}'")
+    assert done.returncode == 0, done.stderr
 
 
 def _agree_test(repo, path: str = "tests/test_answer.py") -> None:
@@ -67,6 +74,45 @@ def test_show_test_prints_new_and_changed_tests(repo):
     assert done.returncode == 0, done.stderr
     assert "+assert 'new'" in done.stdout and "+assert 'changed'" in done.stdout
     assert (repo / ".fabrikant-notes/intent.diff").read_text() == done.stdout
+
+
+def test_intent_scope_passes_for_uncommitted_test_changes(repo):
+    _write(repo, "tests/test_answer.py", "assert False\n")
+    _write(repo, ".fabrikant-notes/intent.md", "note\n")
+    done = _step(repo, "intent-scope")
+    assert done.returncode == 0, done.stdout
+
+
+def test_intent_scope_rejects_production_changes(repo):
+    _write(repo, "app.py", "answer = 2\n")
+    done = _step(repo, "intent-scope")
+    assert done.returncode == 1 and "app.py" in done.stdout
+
+
+def test_an_intent_agent_commit_cannot_hide_production_changes(repo):
+    """`git status` is clean after a commit; the recorded base still shows HEAD moved."""
+    _write(repo, "app.py", "answer = 2\n")
+    _write(repo, "tests/test_answer.py", "assert False\n")
+    _commit(repo)
+    done = _step(repo, "intent-scope")
+    assert done.returncode == 1 and "must not commit" in done.stdout
+
+
+def test_show_test_diffs_against_the_recorded_base(repo):
+    _write(repo, "tests/test_answer.py", "assert 'committed'\n")
+    _commit(repo)
+    done = _step(repo, "show-test")
+    assert done.returncode == 0 and "+assert 'committed'" in done.stdout
+
+
+def test_pin_ref_refuses_an_extra_commit_below_the_intent_commit(repo):
+    _write(repo, "app.py", "answer = 2\n")
+    _commit(repo)
+    _write(repo, "tests/test_answer.py", "assert False\n")
+    _commit(repo, "test: reproduce #7")
+    done = _step(repo, "pin-ref")
+    assert done.returncode == 1 and "must not commit" in done.stdout
+    assert _sh(repo, "git rev-parse -q --verify refs/fabrikant/intent/r1").returncode != 0
 
 
 def test_show_test_fails_without_a_new_test(repo):
@@ -92,6 +138,14 @@ def test_pin_intact_notices_a_changed_agreed_test(repo, path):
     assert done.returncode == 1 and "goalposts" in done.stdout
 
 
+def test_pin_intact_notices_a_fix_agent_commit(repo):
+    _agree_test(repo)
+    _write(repo, "app.py", "answer = 2\n")
+    _commit(repo)
+    done = _step(repo, "pin-intact")
+    assert done.returncode == 1 and "must not commit" in done.stdout
+
+
 def test_pin_intact_fails_without_the_pin(repo):
     done = _step(repo, "pin-intact")
     assert done.returncode == 1 and "is gone" in done.stdout
@@ -108,6 +162,29 @@ def test_the_root_cause_stage_may_only_write_notes(repo, edited):
     done = _step(repo, "root-cause-unchanged")
     assert done.returncode == 1 and edited in done.stdout
     assert _sh(repo, "git diff --cached --name-only").stdout == ""  # the real index is never touched
+
+
+def test_the_root_cause_stage_may_not_commit(repo):
+    _agree_test(repo)
+    assert _step(repo, "snapshot").returncode == 0
+    _write(repo, ".fabrikant-notes/root-cause.md", "because\n")
+    _commit(repo)
+    done = _step(repo, "root-cause-unchanged")
+    assert done.returncode == 1 and "must not commit" in done.stdout
+
+
+def test_show_fix_includes_changes_committed_after_the_pin(repo):
+    _agree_test(repo)
+    _write(repo, "app.py", "answer = 'committed'\n")
+    _commit(repo)
+    done = _step(repo, "show-fix")
+    assert done.returncode == 0 and "+answer = 'committed'" in done.stdout
+
+
+def test_drop_pin_removes_both_refs(repo):
+    _agree_test(repo)
+    assert _step(repo, "drop-pin").returncode == 0
+    assert _sh(repo, "git for-each-ref refs/fabrikant").stdout == ""
 
 
 def test_show_fix_prints_the_whole_change_without_the_notes(repo):

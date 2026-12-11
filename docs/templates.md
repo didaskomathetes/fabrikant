@@ -31,7 +31,7 @@ then `fabrikant validate`.
 | `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
-| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, a gate after every stage (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
 `{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
@@ -51,6 +51,19 @@ The posted review text comes from an agent that read the PR — it is sanitized 
 and raw HTML `<img>` is shown as code (no images are rendered); `#123` references and bare links are left as they
 are. The `allowed_mentions` parameter of
 the `pr_review` step lists logins whose mentions still notify; the PR author is always allowed.
+
+`bugfix-hitm` asks the engineer three times (agree the failing test, approve the root cause, approve the push
+after the review); the checks in between fail the run instead of asking. Agents must not commit: the run records
+the commit after `prepare` and the pinned test commit, diffs against them and fails if HEAD moved. Both are refs
+in the run worktree's repository, which an agent running on the host (not sandboxed) could re-point; pins in the
+run record are #211. Things to know before you turn it on:
+
+- A rejected or failed run is not restarted automatically. `reconcile` only starts runs for issues the loop has
+  never had a run for; start a new run on the issue by hand (a rejection note reaches it).
+- `fails_for_right_reason` (the judge's verdict on the failing test) is shown at gate 1 but does not block: a
+  `no` or `unclear` still reaches the engineer, who decides.
+- `max_per_poll: 1` starts one new run per poll, not one run at a time. Runs waiting at a gate do not hold the
+  trigger back, so with a backlog of bug issues waiting runs pile up at gate 1.
 
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).

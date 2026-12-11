@@ -298,6 +298,7 @@ def test_commit_add_param_default_and_override(name):
 # housekeeping on the run worktree (the pin ref must land in the host repository): they stay on the host.
 HOST_SHELL_STEPS = {
     ("review-pr", "escalation-check"),
+    ("bugfix-hitm", "record-base"),
     ("bugfix-hitm", "intent-scope"),
     ("bugfix-hitm", "show-test"),
     ("bugfix-hitm", "snapshot"),
