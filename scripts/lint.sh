@@ -27,7 +27,7 @@ BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 log() { echo "[lint] $*"; }
 
 if [ "${1:-}" = "--reports" ]; then
-  dir="${2:?Aufruf: lint.sh --reports DIR}"
+  dir="${2:?Usage: lint.sh --reports DIR}"
   mkdir -p "$dir"
   failed=0
   # Exit 1 = findings (expected); anything above = tool/configuration error.
@@ -60,7 +60,7 @@ check "ruff format" uv run ruff format --check "${RUFF_PATHS[@]}"
 check "pyright" uv run pyright
 check "bandit" "${BANDIT[@]}" --severity-level medium
 # The spec reference must match the schema (issue #131): scripts/generate-spec-reference.py --check
-check "spec-reference aktuell" uv run python scripts/generate-spec-reference.py --check
+check "spec-reference up to date" uv run python scripts/generate-spec-reference.py --check
 # Generated tables in other pages (issue #105)
 check "generated docs up to date" uv run python scripts/docgen.py --check
 # List of public names, compared by CI for breaking changes (issue #134)
