@@ -70,7 +70,9 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     if not prompt:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
     if unresolved := unresolved_issue_vars(prompt, ctx):
-        emit(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)))
+        # Fail fast: a literal {issue_title}/{issue_body} in the prompt makes the agent guess
+        # (or refuse) — the run would "work" on the wrong task (issue #163's hollow pass).
+        return failed(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)), FailureKind.ENVIRONMENT)
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
     backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
     if backend_name:

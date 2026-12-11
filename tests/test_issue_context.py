@@ -1,4 +1,5 @@
-"""Manual runs fill the issue variables from the hosting provider; unresolved ones are reported."""
+"""Manual runs fill the issue variables from the hosting provider; a prompt that still
+references issue variables the run has no value for fails the step (fail-fast)."""
 
 import pytest
 
@@ -74,13 +75,28 @@ def test_no_repo_warns(provider):
     assert log and provider.asked == []
 
 
-def test_unresolved_issue_placeholder_in_prompt_is_reported(tmp_path):
+def test_unresolved_issue_placeholder_in_prompt_fails_the_step(tmp_path):
+    """A literal {issue_body} in the prompt would make the agent guess the task — fail instead."""
     (tmp_path / "p.md").write_text('Body: {issue_body} json {"a": {x}} ${HOME}')
-    log = []
     ctx = {"spec_path": str(tmp_path / "spec.yaml"), "project": "p", "run_id": "r", "issue_number": "7"}
-    _step_agent(ctx, {"prompt_file": "p.md"}, log.append)
-    assert any("issue_body" in m for m in log)
-    assert not any("{x}" in m or "HOME" in m for m in log)  # other braces stay quiet
+    res = _step_agent(ctx, {"prompt_file": "p.md"}, lambda _m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"  # config/trigger mismatch — needs a human
+    assert "issue_body" in res["summary"]
+    assert "{x}" not in res["summary"] and "HOME" not in res["summary"]  # other braces stay quiet
+
+
+def test_resolved_issue_placeholder_lets_the_step_proceed(tmp_path):
+    (tmp_path / "p.md").write_text("Body: {issue_body}")
+    ctx = {
+        "spec_path": str(tmp_path / "spec.yaml"),
+        "project": "p",
+        "run_id": "r",
+        "issue_number": "7",
+        "issue_body": "filled",
+    }
+    res = _step_agent(ctx, {"prompt_file": "p.md"}, lambda _m: None)
+    assert res["ok"] is True  # no backend configured → skipped, but not failed
 
 
 def test_build_ctx_fills_manual_issue_vars(provider, tmp_path, monkeypatch):

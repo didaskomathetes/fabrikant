@@ -634,7 +634,7 @@ MESSAGES: dict[str, str] = {
     "specs.must_be_registered_provider": "{v1} must be a registered provider {v2} (is {name!r})",
     "specs.loop_trigger_exclude_labels": "loop {lname} trigger {i}: exclude_labels only for on_issue/on_pr, list of non-empty strings (is {exclude!r})",
     "steps.agent.github_identity_only_for_cli": "github_identity: only for CLI backends (claude_code, codex, copilot; opencode in the sandbox), not {v1}",
-    "steps.agent.unresolved_issue_vars": "unresolved issue variable(s) in the prompt, left as literal text: {names}",
+    "steps.agent.unresolved_issue_vars": "agent prompt references issue variable(s) with no value in this run: {names} — provide an issue context (on_issue trigger, or --var issue_<name>=…)",
     "steps.agent.agent_step_prompt_or_prompt": "agent step: prompt or prompt_file missing",
     "steps.agent.agent_step_without_cmd_backend": "  ⚠ agent step without cmd/backend — skipped (no agent CLI configured)",
     "steps.agent.agent_step_unknown_backend_available": "agent step: unknown backend '{backend_name}' (available: {v2})",
