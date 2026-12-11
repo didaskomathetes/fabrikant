@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
+from . import agent_state, checkpoint, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
@@ -532,6 +532,7 @@ def _init_record(
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
     """Variablen-Kontext aufbauen (Worktree, Resume-Vars, Env, Trigger-Vars)."""
     spec = rn.spec
+    recovered = ""
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
@@ -540,6 +541,11 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base
         if spec.get("repo"):
+            # Durable checkpoint: a fresh run for an issue a failed run already worked on
+            # starts from that run's archived worktree state, not from scratch. Never on
+            # resume: the existing worktree (pre-approval work) stays untouched.
+            if not resume:
+                recovered = _recover_checkpoint(rn, loop_name, initial_vars)
             rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
@@ -586,6 +592,9 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         ctx.update({k: str(v) for k, v in initial_vars.items() if not k.startswith(DECISION_VAR_PREFIX)})
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
+    if recovered:
+        # Set by the engine only (recovered checkpoint commit): never from start variables.
+        ctx["checkpoint"] = recovered
     if spec.get("repo") and rn.worktree:
         info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]
@@ -595,6 +604,37 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
     return ctx
+
+
+def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> str:
+    """The recovered worktree state of the last failed run for this issue; ``""`` = start fresh.
+
+    Durable checkpoint (best effort): a failed run's worktree state is archived as a git bundle
+    next to its log; a fresh run for the same project/loop/issue resumes from it. Any problem
+    discards the checkpoint — the run starts from scratch."""
+    issue = str((initial_vars or {}).get("issue_number") or "")
+    if not issue or rn.base is None:
+        return ""
+    sha = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base) or ""
+    if sha:
+        rn.emit(f"checkpoint: vom fehlgeschlagenen Run wiederhergestellt ({sha[:10]})")
+    return sha
+
+
+def _archive_checkpoint(rn: _Run) -> None:
+    """The failed run's worktree state as a git bundle next to the log (durable checkpoint).
+
+    A retried run for the same issue resumes from it (``_recover_checkpoint``). Best effort: a
+    checkpoint error is logged, never fails the run — the failure stands as it is."""
+    if not rn.worktree or not rn.spec.get("repo") or rn.base is None or not rn.run_dir.is_dir():
+        return
+    try:
+        path = checkpoint.archive_failure(rn.base, rn.run_dir, rn.run_id, str(rn.record.get("loop") or ""))
+    except Exception as e:  # noqa: BLE001 - best effort: the run's failure must not become a second error
+        rn.emit(f"⚠ Checkpoint-Archivierung fehlgeschlagen: {e}")
+        return
+    if path is not None:
+        rn.emit(f"checkpoint: {path.name} ({checkpoint.run_ref(rn.run_id)})")
 
 
 def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
@@ -1259,6 +1299,10 @@ def _run_loop(
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
+    # Durable checkpoint: archive the failed run's worktree state as a bundle BEFORE the
+    # workdir cleanup — a retried run for the same issue resumes from it.
+    if record["status"] in FAILED_RUN_STATUSES:
+        _archive_checkpoint(rn)
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)

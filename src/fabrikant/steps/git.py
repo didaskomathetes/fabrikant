@@ -97,6 +97,14 @@ def _ref_exists(base: Path, ref: str) -> bool:
     return _resolve_ref(base, ref) is not None
 
 
+def _is_ancestor(base: Path, ancestor: str, descendant: str) -> bool:
+    """Whether ``ancestor`` is an ancestor of ``descendant`` (False if either is missing)."""
+    for sha in (ancestor, descendant):
+        if _resolve_ref(base, sha) is None:
+            return False
+    return _run_git(base, ("merge-base", "--is-ancestor", ancestor, descendant)).returncode == 0
+
+
 def _nothing_staged(base: Path) -> bool:
     """True if the index has nothing to commit (exit code, locale-independent)."""
     return _run_git(base, ("diff", "--cached", "--quiet")).returncode == 0
@@ -201,6 +209,13 @@ def _step_git(ctx: dict, step: dict) -> dict:
         origin_sha = _origin_head(base, branch) if step.get("track", True) else None
         if origin_sha:
             start_point = _origin_tracking_ref(branch)
+        # Durable checkpoint (engine-recovered): the failed run's worktree state, rebased onto
+        # the current base. It wins over a fresh base — and over the remote work branch while
+        # that branch is an ancestor of the checkpoint (the checkpoint carries the pushed work
+        # plus the unpushed rounds). A diverged remote branch wins: the checkpoint is stale.
+        checkpoint_sha = _resolve_ref(base, str(ctx.get("checkpoint") or "")) if ctx.get("checkpoint") else None
+        if checkpoint_sha and (not origin_sha or _is_ancestor(base, origin_sha, checkpoint_sha)):
+            start_point = checkpoint_sha
         if step.get("detach"):
             # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
             # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
