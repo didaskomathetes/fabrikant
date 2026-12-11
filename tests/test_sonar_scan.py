@@ -405,6 +405,38 @@ def test_cli_pr_scan_overrides_project_key(tmp_path, green_server):
     assert "-Dsonar.projectKey=fabrikant:pr-449" in args
 
 
+# pysonar-Erkennung ok, Scanner-Aufruf fehlschlägt (→ EX_TEMPFAIL); sonstiger Aufruf = Noise.
+_NOISE_UV = 'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo NOISE-ON-STDOUT;; esac'
+
+
+@needs_curl
+def test_cli_pr_mode_keeps_intermediate_output_off_stdout(tmp_path, green_server):
+    """PR-Modus: stdout führt nur den PR-Report — Test-/Analyzer-Ausgabe geht nach stderr."""
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv=_NOISE_UV,
+        args=["--pr", "449"],
+        extra_env={
+            "SONAR_PROJECT_DIR": str(tmp_path),  # hermetisch: kein coverage.xml → Tests laufen immer
+            "SONAR_TEST_CMD": "echo NOISE-ON-STDOUT",
+            "SONAR_LINT_CMD": "echo LINT-NOISE-ON-STDOUT",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "NOISE-ON-STDOUT" not in p.stdout and "LINT-NOISE-ON-STDOUT" not in p.stdout
+    assert "NOISE-ON-STDOUT" in p.stderr and "LINT-NOISE-ON-STDOUT" in p.stderr
+
+
+@needs_curl
+def test_main_mode_keeps_test_output_on_stdout(tmp_path, green_server):
+    """Main-/Branch-Modus: stdout bleibt der Log-Kanal (keine OUT_FD-Umleitung)."""
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=_NOISE_UV)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "NOISE-ON-STDOUT" in p.stdout
+
+
 @needs_curl
 def test_unknown_pr_is_config(tmp_path, green_server):
     """Aufruffehler fällt vor dem Testlauf auf (→ environment, nicht transient)."""

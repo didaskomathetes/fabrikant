@@ -162,6 +162,11 @@ if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+# PR mode: stdout carries only the PR report → intermediate command output (server start,
+# tests, analyzer reports) goes to stderr. Main/branch modes keep everything on stdout.
+OUT_FD=1
+[ -n "$CLI_PR" ] && OUT_FD=2
+
 if [ -n "$CLI_PR" ]; then
   PROJECT_KEY="$PROJECT_KEY:pr-$CLI_PR"
 fi
@@ -179,7 +184,7 @@ log() {
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
 if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
   log "SonarQube nicht erreichbar → docker compose up -d ($COMPOSE_FILE)"
-  if ! docker compose -f "$COMPOSE_FILE" up -d; then
+  if ! docker compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
     log "FEHLER: docker compose up fehlgeschlagen"
     exit "$EX_CONFIG"
   fi
@@ -299,7 +304,7 @@ if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(file_mtime coverage.xml)" -ge
 else
   log "Tests + Coverage-Report ($TEST_CMD) …"
   rc=0
-  bash -c "$TEST_CMD" || rc=$?
+  bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
   # pytest: 1 = tests red, 2 = collection error/aborted (code result); 3–5 = internal/usage error,
   # no tests (setup); pass signals (>128) through unchanged.
   case "$rc" in
@@ -333,7 +338,7 @@ if [ -n "$LINT_CMD" ]; then
   mkdir -p "$LINT_DIR"
   log "Analyzer-Reports ($LINT_CMD) …"
   rc=0
-  SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" || rc=$?
+  SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
     log "FEHLER: Analyzer-Reports fehlgeschlagen (exit $rc)"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.
