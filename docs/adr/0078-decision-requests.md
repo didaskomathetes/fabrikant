@@ -4,7 +4,10 @@
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
-and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420))
+and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421;
+amended 2026-12-10: SQL-only run store (#420); amendment **proposed** in ADR 0079 (2026-12-08, revised 2026-12-10,
+not accepted): an applied `memory_delete` may seal the text fields of `memory_change` requests, the one exception
+to the immutable subject of decision 1)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -69,6 +72,9 @@ flowchart LR
      `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
+     *(Exception proposed, not accepted: ADR 0079's amendment "deleting memories" lets an applied
+     `memory_delete` replace the text fields that a kind declares `sealable_fields` (only `memory_change`) with
+     sealed references; every other field and every other kind stays immutable.)*
    - **Database only:** no request, subject or decision lives in a file. Requests live in the SQL run store
      (SQLite locally, PostgreSQL on Kubernetes), the only run store backend.
 
