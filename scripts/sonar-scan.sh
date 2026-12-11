@@ -119,7 +119,12 @@ with open(sys.argv[1], "rb") as f:
     print(tomllib.load(f).get("tool", {}).get("sonar", {}).get("projectKey", ""))' \
     "$PROJECT_DIR/pyproject.toml" 2>/dev/null || true)"
 fi
-PROJECT_KEY="${PROJECT_KEY:-fabrikant}"
+if [ -z "$PROJECT_KEY" ]; then
+  # A silent fallback would recreate the 404/gate-UNKNOWN bug the derivation exists to prevent
+  # (python3 < 3.11 has no tomllib; a foreign project has no [tool.sonar]) — make it visible.
+  echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
+  PROJECT_KEY="fabrikant"
+fi
 DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
 TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies

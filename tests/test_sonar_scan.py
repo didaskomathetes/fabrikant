@@ -457,7 +457,7 @@ def test_cli_pr_mode_keeps_intermediate_output_off_stdout(tmp_path, green_server
         bindir=bindir,
         args=["--pr", "449"],
         extra_env={
-            "SONAR_PROJECT_DIR": str(tmp_path),  # hermetisch: kein coverage.xml → Tests laufen immer
+            "SONAR_PROJECT_DIR": str(tmp_path),  # hermetic: no coverage.xml → the tests always run
             "SONAR_TEST_CMD": "echo NOISE-ON-STDOUT",
             "SONAR_LINT_CMD": "echo LINT-NOISE-ON-STDOUT",
         },
@@ -469,7 +469,7 @@ def test_cli_pr_mode_keeps_intermediate_output_off_stdout(tmp_path, green_server
 
 @needs_curl
 def test_main_mode_keeps_test_output_on_stdout(tmp_path, green_server):
-    """Main-/Branch-Modus: stdout bleibt der Log-Kanal (keine OUT_FD-Umleitung)."""
+    """Main/branch mode: stdout stays the log channel (no OUT_FD redirection)."""
     p = _run(tmp_path, token="tok", host_url=green_server, uv=_NOISE_UV)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "NOISE-ON-STDOUT" in p.stdout

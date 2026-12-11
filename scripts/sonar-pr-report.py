@@ -104,6 +104,10 @@ class Issue:
         rank = SEVERITY_ORDER.index(self.severity) if self.severity in SEVERITY_ORDER else len(SEVERITY_ORDER)
         return (rank, self.path, self.line, self.rule)
 
+    def list_item(self, indent: str) -> str:
+        """The issue as a Markdown list item: severity/type, path:line, message, rule."""
+        return f"{indent}- [{self.severity}/{self.type}] `{self.path}:{self.line}` {self.message} ({self.rule})"
+
 
 @dataclass(frozen=True)
 class FindingArea:
@@ -164,7 +168,9 @@ class QualityReport:
         if self.findings is not None:
             found = self.findings
             lines += ["", f"### SonarQube findings (PR #{self.pr}, changed lines)", ""]
-            lines.append(f"- Open issues on the diff: **{found.total}** — [view in SonarQube]({found.url})")
+            lines.append(
+                f"- Open issues on the diff: **{found.total}** — [issues browser]({found.url}) (project-wide — filter to the PR)"
+            )
             severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
             if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
                 lines.append(f"- By severity: {severity_line}")
@@ -174,9 +180,7 @@ class QualityReport:
                     rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
                     lines.append(f"  - `{area.path}`: {area.count}{rule}:")
                     for issue in area.findings[:MAX_LISTED_PER_AREA]:
-                        lines.append(
-                            f"    - [{issue.severity}/{issue.type}] `{issue.path}:{issue.line}` {issue.message} ({issue.rule})"
-                        )
+                        lines.append(issue.list_item("    "))
                     extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
                     if extra:
                         lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
@@ -185,9 +189,7 @@ class QualityReport:
             if found.listed:
                 lines.append("- Most severe findings:")
                 for issue in found.listed:
-                    lines.append(
-                        f"  - [{issue.severity}/{issue.type}] `{issue.path}:{issue.line}` {issue.message} ({issue.rule})"
-                    )
+                    lines.append(issue.list_item("  "))
                 if found.omitted:
                     lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
         # The Sonar findings on the diff are the `findings` section above (same data, richer);
@@ -195,9 +197,7 @@ class QualityReport:
         lint_title = "Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)"
         lines.append(f"- {lint_title} on changed lines: **{len(self.lint_issues)}**")
         for issue in self.lint_issues[:MAX_LISTED_ISSUES]:
-            lines.append(
-                f"  - [{issue.severity}/{issue.type}] `{issue.path}:{issue.line}` {issue.message} ({issue.rule})"
-            )
+            lines.append(issue.list_item("  "))
         if len(self.lint_issues) > MAX_LISTED_ISSUES:
             lines.append(f"  - … {len(self.lint_issues) - MAX_LISTED_ISSUES} more")
         lines += ["", f"{MARKER_PREFIX} sha={self.sha} -->"]
@@ -240,9 +240,12 @@ def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[s
     data = sonar_get(host, token, "/api/measures/component", params)
     measures: dict[str, str] = {}
     for measure in (data.get("component") or {}).get("measures") or []:
-        value = measure.get("value")
-        if value is None and isinstance(measure.get("period"), dict):
-            value = measure["period"].get("value")
+        # PR-scoped report: the period value is the PR's one — prefer it when both are present
+        # (the component value can carry the project-wide number).
+        period = measure.get("period")
+        value = period.get("value") if isinstance(period, dict) else None
+        if value is None:
+            value = measure.get("value")
         measures[str(measure.get("metric", ""))] = str(value if value is not None else "")
     return measures
 

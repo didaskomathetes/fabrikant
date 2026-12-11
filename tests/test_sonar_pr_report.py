@@ -191,7 +191,9 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
     assert "Coverage of changed lines: **67 %**" in body
     assert body.index("fabrikant/src/a.py` lines 5, 6") < body.index("fabrikant/src/b.py` lines 9")
     assert "| New violations | 0 |" in body and "| Coverage | 81.0 |" in body
-    assert "- Open issues on the diff: **1** — [view in SonarQube](http://sonar/x)" in body
+    assert (
+        "- Open issues on the diff: **1** — [issues browser](http://sonar/x) (project-wide — filter to the PR)" in body
+    )
     assert "[MAJOR/CODE_SMELL] `fabrikant/src/a.py:4` too complex (python:S1)" in body
     assert (
         "- Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint) on changed lines: **1**"
@@ -241,7 +243,7 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
     assert body == mod.QualityReport(pr=7, sha=SHA, findings=findings).render()  # deterministic
     assert "### SonarQube findings (PR #7, changed lines)" in body
     assert (
-        "- Open issues on the diff: **160** — [view in SonarQube](http://sonar/project/issues?id=fabrikant%3Afabrikant)"
+        "- Open issues on the diff: **160** — [issues browser](http://sonar/project/issues?id=fabrikant%3Afabrikant) (project-wide — filter to the PR)"
         in body
     )
     assert "- By severity: BLOCKER 0 · CRITICAL 5 · MAJOR 78 · MINOR 0 · INFO 0" in body
@@ -279,6 +281,8 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
                     "measures": [
                         {"metric": "bugs", "value": "3"},
                         {"metric": "new_violations", "period": {"value": "0"}},  # PR-scoped: period value
+                        # Both present: the period (PR) value wins over the component (project) value.
+                        {"metric": "duplicated_lines_density", "value": "9.9", "period": {"value": "1.2"}},
                         {"metric": "coverage"},
                     ]
                 }
@@ -287,7 +291,12 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
 
     monkeypatch.setattr(mod, "sonar_get", _get)
     assert len(mod.fetch_issues("h", "t", KEY, pull_request=7)) == 3
-    assert mod.fetch_measures("h", "t", KEY, pull_request=7) == {"bugs": "3", "new_violations": "0", "coverage": ""}
+    assert mod.fetch_measures("h", "t", KEY, pull_request=7) == {
+        "bugs": "3",
+        "new_violations": "0",
+        "duplicated_lines_density": "1.2",
+        "coverage": "",
+    }
     assert [c[0] for c in calls] == ["/api/issues/search", "/api/issues/search", "/api/measures/component"]
     assert all(c[1]["pullRequest"] == 7 for c in calls)  # PR scoping: native branch-plugin analysis
 
@@ -524,7 +533,7 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
     assert "`fabrikant/scripts/lint.sh:4`" in out
     assert "### SonarQube findings" in out
     assert (
-        "- Open issues on the diff: **1** — [view in SonarQube](http://sonar.test/project/issues?id=fabrikant%3Afabrikant)"
+        "- Open issues on the diff: **1** — [issues browser](http://sonar.test/project/issues?id=fabrikant%3Afabrikant) (project-wide — filter to the PR)"
         in out
     )
     assert "- Areas with the most findings:" in out
