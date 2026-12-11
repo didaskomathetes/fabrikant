@@ -1,5 +1,5 @@
-"""scripts/sonar-pr-report.py — Diff-Parsing, Zeilenfilter, Rendering/Marker, diff-cover,
-Kommentar-Upsert und CLI (Sonar-HTTP, git, gh und diff-cover gemockt)."""
+"""scripts/sonar-pr-report.py — diff parsing, line filter, rendering/marker, diff-cover,
+comment upsert and CLI (Sonar HTTP, git, gh and diff-cover mocked)."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def test_parse_changed_lines(mod):
     assert mod.parse_changed_lines(DIFF) == {"fabrikant/src/a.py": {4, 5, 12}}
 
 
-# ---------------------------------------------------------------- Filter + Sortierung
+# ---------------------------------------------------------------- Filter + sorting
 def test_issues_filtered_to_changed_lines_and_sorted(mod):
     changed = {"fabrikant/src/a.py": {4, 5, 12}}
     raw = [
@@ -75,9 +75,9 @@ def test_issues_filtered_to_changed_lines_and_sorted(mod):
         _issue("src/a.py", 5, "CRITICAL", rule="python:S2"),
         _issue("src/a.py", 4, "CRITICAL", rule="python:S1"),
         _issue("src/a.py", 7),  # unchanged
-        _issue("src/b.py", 4),  # Datei ohne neue Zeilen
-        {"component": f"{KEY}:src/a.py", "severity": "MAJOR"},  # Datei-Issue ohne Zeile
-        {"component": "other:src/a.py", "line": 4},  # fremder Key
+        _issue("src/b.py", 4),  # file without new lines
+        {"component": f"{KEY}:src/a.py", "severity": "MAJOR"},  # file-level issue without a line
+        {"component": "other:src/a.py", "line": 4},  # foreign key
         _issue("src/a.py", 12, "WEIRD", message="a\nb"),
     ]
     issues = mod.issues_on_changed_lines(raw, KEY, "fabrikant/", changed)
@@ -98,7 +98,7 @@ def test_lint_issues_filtered_to_changed_lines_and_sorted(mod, monkeypatch):
         {"filename": "src/a.py", "location": {"row": 4}, "message": "Would reformat"},
         # ruff reports absolute paths → must be normalized to the CWD-relative form
         {"filename": str(root / "src" / "a.py"), "location": {"row": 12}, "message": "Again"},
-        {"filename": "src/b.py", "location": {"row": 4}, "message": "Would reformat"},  # keine neuen Zeilen
+        {"filename": "src/b.py", "location": {"row": 4}, "message": "Would reformat"},  # no new lines
     ]
     monkeypatch.setattr(mod, "_run", lambda cmd: json.dumps(ruff_format) if cmd[:2] == ["ruff", "format"] else "")
     issues = mod.lint_issues({"fabrikant/src/a.py": {4, 5, 12}}, "fabrikant/")
@@ -125,7 +125,7 @@ EXTERNAL_REPORT = {
             "ruleId": "shellcheck:SC2086",
             "primaryLocation": {"message": "x", "filePath": "scripts/lint.sh", "textRange": {"startLine": 7}},
         },
-        {  # Regel ohne Metadaten → Fallback (leere Severity, CODE_SMELL)
+        {  # rule without metadata → fallback (empty severity, CODE_SMELL)
             "ruleId": "hadolint:DL3008",
             "primaryLocation": {"message": "Pin versions", "filePath": "Dockerfile", "textRange": {"startLine": 3}},
         },
@@ -133,7 +133,7 @@ EXTERNAL_REPORT = {
             "ruleId": "pyright:reportGeneralTypeIssues",
             "primaryLocation": {"message": "Unknown type", "filePath": "src/a.py", "textRange": {"startLine": 4}},
         },
-        {  # ohne Zeile → raus
+        {  # without line → dropped
             "ruleId": "shellcheck:SC9999",
             "primaryLocation": {"message": "no line", "filePath": "src/a.py"},
         },
@@ -146,7 +146,7 @@ def test_external_issues_filtered_and_sorted(mod, tmp_path):
     (tmp_path / "external-issues.json").write_text(json.dumps(EXTERNAL_REPORT))
     changed = {"fabrikant/scripts/lint.sh": {4, 5}, "fabrikant/Dockerfile": {3}, "fabrikant/src/a.py": {4}}
     issues = mod.external_issues(tmp_path, changed, "fabrikant/")
-    # Sortierung: Severity-Rank zuerst (MAJOR vor leerer Severity), dann Pfad
+    # sorting: severity rank first (MAJOR before empty severity), then path
     assert [(i.path, i.line, i.rule, i.severity, i.type) for i in issues] == [
         ("fabrikant/scripts/lint.sh", 4, "shellcheck:SC2086", "MAJOR", "BUG"),
         ("fabrikant/src/a.py", 4, "pyright:reportGeneralTypeIssues", "MAJOR", "BUG"),
@@ -201,8 +201,67 @@ def test_render_is_deterministic_and_ends_with_marker(mod):
 def test_render_without_data_and_with_overflow(mod):
     empty = mod.QualityReport(pr=1, sha=SHA).render()
     assert "**–**" in empty and "| – | – |" in empty and "**0**" in empty
+    assert "SonarQube findings" not in empty  # findings not fetched → no section
     many = [mod.Issue("p", n, "INFO", "CODE_SMELL", "r", "m") for n in range(mod.MAX_LISTED_ISSUES + 3)]
     assert "… 3 more" in mod.QualityReport(pr=1, sha=SHA, issues=many).render()
+
+
+def test_render_findings_section_truncates_and_shows_areas(mod):
+    """The actual findings: total + deep link + per-severity counts + areas with their findings (truncated)."""
+    findings = mod.FindingsSummary(
+        total=160,
+        severities={"MAJOR": 78, "CRITICAL": 5},
+        url="http://sonar/project/issues?id=fabrikant%3Afabrikant",
+        areas=[
+            mod.FindingArea(
+                "fabrikant/src/web/app.js",
+                findings=[
+                    mod.Issue("fabrikant/src/web/app.js", 173 + n, "MAJOR", "BUG", "javascript:S9383", "await it")
+                    for n in range(7)  # 7 findings → 5 shown, 2 overflow
+                ],
+                top_rule="javascript:S9383",
+                top_rule_count=7,
+            ),
+            mod.FindingArea(
+                "fabrikant/src/a.py",
+                findings=[
+                    mod.Issue("fabrikant/src/a.py", 4, "CRITICAL", "VULNERABILITY", "python:S2068", "use a password")
+                ],
+                top_rule="",
+                top_rule_count=1,
+            ),  # no rule → no rule part
+        ],
+        more_areas=47,
+        listed=[mod.Issue("fabrikant/src/a.py", 4, "CRITICAL", "VULNERABILITY", "python:S2068", "use a password")],
+        omitted=150,
+    )
+    body = mod.QualityReport(pr=7, sha=SHA, project_key=KEY, findings=findings).render()
+    assert body == mod.QualityReport(pr=7, sha=SHA, project_key=KEY, findings=findings).render()  # deterministic
+    assert "### SonarQube findings (project `fabrikant:fabrikant`, all open)" in body
+    assert (
+        "- Open issues: **160** — [view the findings in SonarQube](http://sonar/project/issues?id=fabrikant%3Afabrikant)"
+        in body
+    )
+    assert "- By severity: BLOCKER 0 · CRITICAL 5 · MAJOR 78 · MINOR 0 · INFO 0" in body
+    assert "- Areas with the most findings:" in body
+    assert "  - `fabrikant/src/web/app.js`: 7 (javascript:S9383 ×7):" in body
+    assert "    - [MAJOR/BUG] `fabrikant/src/web/app.js:173` await it (javascript:S9383)" in body
+    assert "    - … 2 more in this area — open the SonarQube link above" in body
+    assert "  - `fabrikant/src/a.py`: 1:" in body  # no rule → plain count
+    assert "  - … 47 more areas — open the SonarQube link above" in body
+    assert "- Most severe findings:" in body
+    assert "  - [CRITICAL/VULNERABILITY] `fabrikant/src/a.py:4` use a password (python:S2068)" in body
+    assert "  - … 150 more — open the SonarQube link above" in body
+
+
+def test_render_findings_without_severities_omits_the_line(mod):
+    """Facets unavailable (empty severities) → total + link still render, no severity line."""
+    findings = mod.FindingsSummary(total=3, url="http://sonar/x")
+    body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
+    assert "### SonarQube findings (all open)" in body
+    assert "- Open issues: **3**" in body
+    assert "By severity" not in body
+    assert "Areas with the most findings" not in body and "Most severe findings" not in body  # nothing to show
 
 
 # ---------------------------------------------------------------- Sonar-API
@@ -228,7 +287,7 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
     assert len(mod.fetch_issues("h", "t", KEY, pull_request=7)) == 3
     assert mod.fetch_measures("h", "t", KEY, pull_request=7) == {"bugs": "3", "new_violations": "0", "coverage": ""}
     assert [c[0] for c in calls] == ["/api/issues/search", "/api/issues/search", "/api/measures/component"]
-    assert all(c[1]["pullRequest"] == 7 for c in calls)  # PR-Scoping: native Plugin-Analyse
+    assert all(c[1]["pullRequest"] == 7 for c in calls)  # PR scoping: native branch-plugin analysis
 
 
 def test_fetch_without_pull_request_has_no_pr_param(mod, monkeypatch):
@@ -250,10 +309,68 @@ def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
 
     def _get(host, token, path, params):
         assert params["p"] <= 2
-        return {"issues": [{"n": 1}, {"n": 2}]}  # immer volle Seite → Cap greift
+        return {"issues": [{"n": 1}, {"n": 2}]}  # always a full page → the cap kicks in
 
     monkeypatch.setattr(mod, "sonar_get", _get)
     assert len(mod.fetch_issues("h", "t", KEY)) == 4
+
+
+def test_fetch_findings_summary_parses_total_and_severities(mod, monkeypatch):
+    """(total, per-severity counts) of the project-wide issues page numbers; no PR scoping."""
+    seen = {}
+
+    def _get(host, token, path, params):
+        seen.update(path=path, params=params)
+        return {
+            "paging": {"total": 160},
+            "facets": [
+                {"property": "types", "values": [{"val": "BUG", "count": 66}]},  # ignored
+                {"property": "severities", "values": [{"val": "MAJOR", "count": 78}, {"val": "CRITICAL", "count": 5}]},
+            ],
+        }
+
+    monkeypatch.setattr(mod, "sonar_get", _get)
+    assert mod.fetch_findings_summary("h", "t", KEY) == (160, {"MAJOR": 78, "CRITICAL": 5})
+    assert seen["path"] == "/api/issues/search"
+    assert seen["params"]["resolved"] == "false" and seen["params"]["ps"] == 1
+    assert "pullRequest" not in seen["params"]  # project-wide, not PR-scoped
+
+
+def test_all_findings_keep_every_locatable_issue_sorted(mod):
+    """No line filter: every issue with a location of the project key, stably sorted."""
+    raw = [
+        _issue("src/b.py", 9, "MINOR"),
+        _issue("src/a.py", 4, "CRITICAL", "python:S1", type="VULNERABILITY"),
+        {"component": f"{KEY}:src/c.py", "severity": "MAJOR"},  # no line → dropped
+        {"component": "other:src/a.py", "line": 1},  # foreign key → dropped
+    ]
+    found = mod.all_findings(raw, KEY, "fabrikant/")
+    assert [(i.path, i.line, i.severity) for i in found] == [
+        ("fabrikant/src/a.py", 4, "CRITICAL"),
+        ("fabrikant/src/b.py", 9, "MINOR"),
+    ]
+    assert found[0].type == "VULNERABILITY"
+
+
+def test_finding_areas_group_by_file_with_top_rule(mod):
+    """Duplications stay visible: one area per file, most affected first, with the most common rule."""
+    findings = [
+        mod.Issue("fabrikant/app.js", 1, "MAJOR", "BUG", "js:S9383", "m"),
+        mod.Issue("fabrikant/app.js", 2, "MAJOR", "BUG", "js:S9383", "m"),
+        mod.Issue("fabrikant/app.js", 3, "MAJOR", "BUG", "js:S2871", "m"),
+        mod.Issue("fabrikant/a.py", 4, "CRITICAL", "CODE_SMELL", "py:S8786", "m"),
+        mod.Issue("fabrikant/a.py", 5, "MINOR", "CODE_SMELL", "", "m"),  # empty rule counts too
+        mod.Issue("fabrikant/z.py", 1, "MINOR", "CODE_SMELL", "py:S1", "m"),
+    ]
+    areas = mod.finding_areas(findings)
+    assert [(a.path, a.count, a.top_rule, a.top_rule_count) for a in areas] == [
+        ("fabrikant/app.js", 3, "js:S9383", 2),  # most affected first
+        ("fabrikant/a.py", 2, "py:S8786", 1),  # tie 1:1 → the non-empty rule wins
+        ("fabrikant/z.py", 1, "py:S1", 1),
+    ]
+    # the area keeps its findings (severity-sorted: CRITICAL before MINOR)
+    assert [i.severity for i in areas[1].findings] == ["CRITICAL", "MINOR"]
+    assert mod.finding_areas([]) == []
 
 
 def test_sonar_get_uses_basic_auth(mod, monkeypatch):
@@ -304,7 +421,7 @@ def test_diff_coverage_without_measurable_lines(mod, monkeypatch, tmp_path):
     assert mod.diff_coverage(tmp_path / "c.xml", "origin/main") == (None, {})
 
 
-# ---------------------------------------------------------------- Kommentar-Upsert
+# ---------------------------------------------------------------- Comment upsert
 @pytest.fixture
 def fake_gh(mod, monkeypatch):
     state = {"comments": [], "calls": []}
@@ -353,6 +470,8 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
     monkeypatch.setattr(mod, "_git", lambda *a: git[a])
     monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {"new_violations": "0"})
     monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [_issue("src/a.py", 4)])
+    monkeypatch.setattr(mod, "fetch_findings_summary", lambda h, t, k: (3, {"MAJOR": 3}))
+    monkeypatch.setenv("SONAR_HOST_URL", "http://sonar.test")
     monkeypatch.setattr(
         mod,
         "lint_issues",
@@ -379,6 +498,15 @@ def test_main_builds_report_and_posts(mod, monkeypatch, tmp_path, capsys, fake_g
         in out
     )
     assert "`fabrikant/scripts/lint.sh:4`" in out
+    assert "### SonarQube findings" in out
+    assert (
+        "- Open issues: **3** — [view the findings in SonarQube](http://sonar.test/project/issues?id=fabrikant%3Afabrikant)"
+        in out
+    )
+    assert "- Areas with the most findings:" in out
+    assert "  - `fabrikant/src/a.py`: 1 (python:S1 ×1):" in out
+    assert "    - [MAJOR/CODE_SMELL] `fabrikant/src/a.py:4` msg (python:S1)" in out
+    assert "- Most severe findings:" in out
     assert out.strip().endswith(f"sha={SHA} -->")
     assert "PR comment created" in err
     assert any(c[0][:2] == ("repo", "view") for c in fake_gh["calls"])
@@ -388,6 +516,7 @@ def test_main_without_coverage_file(mod, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(mod, "_git", lambda *a: SHA if a == ("rev-parse", "HEAD") else "")
     monkeypatch.setattr(mod, "fetch_measures", lambda h, t, k, pull_request=None: {})
     monkeypatch.setattr(mod, "fetch_issues", lambda h, t, k, pull_request=None: [])
+    monkeypatch.setattr(mod, "fetch_findings_summary", lambda h, t, k: (0, {}))
     monkeypatch.setattr(mod, "lint_issues", lambda changed, prefix: [])
     monkeypatch.setattr(mod, "external_issues", lambda lint_dir, changed, prefix: [])
     args = ["--pr", "7", "--project-key", KEY, "--coverage", str(tmp_path / "nope.xml"), "--lint-dir", str(tmp_path)]

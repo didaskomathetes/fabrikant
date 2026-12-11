@@ -349,6 +349,10 @@ All notable changes to fabrikant are documented here. The format follows
   finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
   Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
   Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
+  The report additionally lists the project's **actual open findings**: total, per severity, the
+  most severe findings, and the most affected areas — each listing its findings at `file:line`
+  (truncated) — plus a deep link into the SonarQube findings browser; the builder needs the
+  severity and location of a finding to fix it, not just the new-issues count.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are

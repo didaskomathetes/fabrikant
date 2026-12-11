@@ -10,6 +10,10 @@ plugin) succeeded: the scan uploads under the main project key tagged with
         [--base main] [--coverage coverage.xml] [--lint-dir DIR] [--repo owner/name] [--post]
 
 - Sonar issues (`api/issues/search` + `pullRequest`) on the changed lines, stably sorted.
+- The project's open findings beyond the PR (`api/issues/search` without `pullRequest`):
+  total, per severity, the most severe findings, and the most affected areas — each area
+  lists its findings at `file:line` (truncated at `MAX_LISTED_PER_AREA`) — so the builder
+  knows the severity and location of every shown finding — plus a deep link into SonarQube.
 - Lint & external linters on the changed lines: `ruff format` (live) plus
   `<lint-dir>/external-issues.json` (pyright, shellcheck, hadolint, actionlint). Sonar
   discards the external findings for files it does not index (scripts/, Dockerfiles,
@@ -58,6 +62,9 @@ COMMENT_PAGE_SIZE = 100
 MAX_COMMENT_PAGES = 10  # upper bound: 1000 comments are enough for a PR
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
+MAX_LISTED_FINDINGS = 10  # truncate the project-wide list (areas + the deep link cover the rest)
+MAX_LISTED_AREAS = 10  # most-affected files shown in the areas summary
+MAX_LISTED_PER_AREA = 5  # findings listed inside one area (the rest stays under the deep link)
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -97,15 +104,52 @@ class Issue:
         return (rank, self.path, self.line, self.rule)
 
 
+@dataclass(frozen=True)
+class FindingArea:
+    """One file (an area of the code): its open findings and the most common rule.
+
+    `findings` is severity-sorted — the report shows the first `MAX_LISTED_PER_AREA` of
+    them, so the builder sees severity + location instead of a bare count."""
+
+    path: str
+    findings: list[Issue]
+    top_rule: str  # "" when none of the findings carries a rule
+    top_rule_count: int
+
+    @property
+    def count(self) -> int:
+        return len(self.findings)
+
+
+@dataclass
+class FindingsSummary:
+    """The project's open findings — the numbers the SonarQube issues page shows.
+
+    `total`/`severities` come from the API (authoritative, also for the truncated lists);
+    `areas` groups the findings by file — each area lists its findings at `file:line`
+    (duplications stay visible via `top_rule`) — `listed` the most severe findings overall;
+    both capped, `more_areas`/`omitted` the rest (all of them under `url`)."""
+
+    total: int
+    severities: dict[str, int] = field(default_factory=dict)  # severity → count (empty: facets unavailable)
+    url: str = ""  # deep link into the SonarQube findings browser
+    areas: list[FindingArea] = field(default_factory=list)  # most affected first (capped)
+    more_areas: int = 0  # areas beyond `areas`
+    listed: list[Issue] = field(default_factory=list)  # most severe first (capped)
+    omitted: int = 0  # findings beyond `listed`
+
+
 @dataclass
 class QualityReport:
     """Everything that goes into the PR comment; `render()` is deterministic."""
 
     pr: int
     sha: str
+    project_key: str = ""
     measures: dict[str, str] = field(default_factory=dict)
     issues: list[Issue] = field(default_factory=list)
     lint_issues: list[Issue] = field(default_factory=list)  # ruff format + external linter findings
+    findings: FindingsSummary | None = None  # project-wide open findings (None: not fetched)
     diff_coverage: float | None = None  # percent of the changed, measurable lines
     uncovered: dict[str, list[int]] = field(default_factory=dict)
 
@@ -118,6 +162,36 @@ class QualityReport:
         lines += ["", "### Metrics (PR analysis)", "", "| Metric | Value |", "| --- | --- |"]
         rows = [(METRIC_LABELS.get(m, m), self.measures[m]) for m in METRICS if m in self.measures]
         lines += [f"| {label} | {value} |" for label, value in rows] or ["| – | – |"]
+        if self.findings is not None:
+            found = self.findings
+            scope = f"project `{self.project_key}`, " if self.project_key else ""
+            lines += ["", f"### SonarQube findings ({scope}all open)", ""]
+            lines.append(f"- Open issues: **{found.total}** — [view the findings in SonarQube]({found.url})")
+            severity_line = " · ".join(f"{sev} {found.severities.get(sev, 0)}" for sev in SEVERITY_ORDER)
+            if any(found.severities.get(sev, 0) for sev in SEVERITY_ORDER):
+                lines.append(f"- By severity: {severity_line}")
+            if found.areas:
+                lines.append("- Areas with the most findings:")
+                for area in found.areas:
+                    rule = f" ({area.top_rule} ×{area.top_rule_count})" if area.top_rule else ""
+                    lines.append(f"  - `{area.path}`: {area.count}{rule}:")
+                    for issue in area.findings[:MAX_LISTED_PER_AREA]:
+                        lines.append(
+                            f"    - [{issue.severity}/{issue.type}] `{issue.path}:{issue.line}` {issue.message} ({issue.rule})"
+                        )
+                    extra = area.count - min(area.count, MAX_LISTED_PER_AREA)
+                    if extra:
+                        lines.append(f"    - … {extra} more in this area — open the SonarQube link above")
+                if found.more_areas:
+                    lines.append(f"  - … {found.more_areas} more areas — open the SonarQube link above")
+            if found.listed:
+                lines.append("- Most severe findings:")
+                for issue in found.listed:
+                    lines.append(
+                        f"  - [{issue.severity}/{issue.type}] `{issue.path}:{issue.line}` {issue.message} ({issue.rule})"
+                    )
+                if found.omitted:
+                    lines.append(f"  - … {found.omitted} more — open the SonarQube link above")
         for title, found in (
             ("Sonar issues (PR analysis)", self.issues),
             ("Lint & external analyzers (ruff format, pyright, shellcheck, hadolint, actionlint)", self.lint_issues),
@@ -179,29 +253,76 @@ def fetch_measures(host: str, token: str, key: str, pull_request: int | None = N
     return measures
 
 
-def issues_on_changed_lines(raw: list[dict], key: str, prefix: str, changed: dict[str, set[int]]) -> list[Issue]:
-    """Sonar issues → only those on changed lines, stably sorted.
+def fetch_findings_summary(host: str, token: str, key: str) -> tuple[int, dict[str, int]]:
+    """(total open issues, count per severity) of the project key — the SonarQube issues page numbers.
+
+    Project-wide (no `pullRequest`); one `api/issues/search` with the `severities` facet and
+    `ps=1` — only the counts are read, the items come from `fetch_issues`/`all_findings`."""
+    params = {"componentKeys": key, "resolved": "false", "facets": "severities", "ps": 1}
+    data = sonar_get(host, token, "/api/issues/search", params)
+    total = int(data.get("paging", {}).get("total", 0))
+    severities: dict[str, int] = {}
+    for facet in data.get("facets") or []:
+        if facet.get("property") == "severities":
+            severities = {str(v.get("val", "")): int(v.get("count", 0)) for v in facet.get("values") or []}
+    return total, severities
+
+
+def _issue_of(item: dict, key: str, prefix: str) -> Issue | None:
+    """One `api/issues/search` item → Issue; None when it has no locatable position.
 
     `component` is `<key>:<path relative to the scan directory>`; `prefix` turns it into
     the repo-relative path of the diff (e.g. `fabrikant/`)."""
-    result = []
-    for item in raw:
-        component, line = str(item.get("component", "")), item.get("line")
-        if not component.startswith(f"{key}:") or not isinstance(line, int):
-            continue
-        path = prefix + component[len(key) + 1 :]
-        if line in changed.get(path, set()):
-            result.append(
-                Issue(
-                    path=path,
-                    line=line,
-                    severity=str(item.get("severity", "")),
-                    type=str(item.get("type", "")),
-                    rule=str(item.get("rule", "")),
-                    message=str(item.get("message", "")).replace("\n", " "),
-                )
+    component, line = str(item.get("component", "")), item.get("line")
+    if not component.startswith(f"{key}:") or not isinstance(line, int):
+        return None
+    return Issue(
+        path=prefix + component[len(key) + 1 :],
+        line=line,
+        severity=str(item.get("severity", "")),
+        type=str(item.get("type", "")),
+        rule=str(item.get("rule", "")),
+        message=str(item.get("message", "")).replace("\n", " "),
+    )
+
+
+def issues_on_changed_lines(raw: list[dict], key: str, prefix: str, changed: dict[str, set[int]]) -> list[Issue]:
+    """Sonar issues → only those on changed lines, stably sorted."""
+    found = [issue for issue in (_issue_of(item, key, prefix) for item in raw) if issue is not None]
+    return sorted((issue for issue in found if issue.line in changed.get(issue.path, set())), key=Issue.sort_key)
+
+
+def all_findings(raw: list[dict], key: str, prefix: str) -> list[Issue]:
+    """Sonar issues → every locatable finding of the project (no line filter), stably sorted."""
+    return sorted(
+        (issue for issue in (_issue_of(item, key, prefix) for item in raw) if issue is not None), key=Issue.sort_key
+    )
+
+
+def finding_areas(findings: list[Issue]) -> list[FindingArea]:
+    """Group findings by file (area of the code), most affected first (ties: path).
+
+    The same rule repeated in one area is noise as a flat list — each area carries its
+    findings (severity-sorted) and its most common rule (ties: non-empty rule first, then
+    rule name), so the duplications stay visible."""
+    by_path: dict[str, list[Issue]] = {}
+    for issue in findings:
+        by_path.setdefault(issue.path, []).append(issue)
+    areas = []
+    for path, issues in by_path.items():
+        rule_counts: dict[str, int] = {}
+        for issue in issues:
+            rule_counts[issue.rule] = rule_counts.get(issue.rule, 0) + 1
+        top_rule, top_count = min(rule_counts.items(), key=lambda kv: (-kv[1], kv[0] == "", kv[0]))
+        areas.append(
+            FindingArea(
+                path=path,
+                findings=sorted(issues, key=Issue.sort_key),
+                top_rule=top_rule,
+                top_rule_count=top_count,
             )
-    return sorted(result, key=Issue.sort_key)
+        )
+    return sorted(areas, key=lambda area: (-area.count, area.path))
 
 
 # ---------------------------------------------------------------- Lint
@@ -390,10 +511,22 @@ def build_report(args: argparse.Namespace, host: str, token: str) -> QualityRepo
     # the range identical to `origin/<base>...HEAD` (see diff_coverage).
     merge_base = _git("merge-base", compare_ref, "HEAD").strip()
     prefix = _git("rev-parse", "--show-prefix").strip()
-    report = QualityReport(pr=args.pr, sha=_git("rev-parse", "HEAD").strip())
+    report = QualityReport(pr=args.pr, sha=_git("rev-parse", "HEAD").strip(), project_key=args.project_key)
     report.measures = fetch_measures(host, token, args.project_key, pull_request=args.pr)
     report.issues = issues_on_changed_lines(
         fetch_issues(host, token, args.project_key, pull_request=args.pr), args.project_key, prefix, changed
+    )
+    total, severities = fetch_findings_summary(host, token, args.project_key)
+    found = all_findings(fetch_issues(host, token, args.project_key), args.project_key, prefix)
+    areas = finding_areas(found)
+    report.findings = FindingsSummary(
+        total=total,
+        severities=severities,
+        url=f"{host.rstrip('/')}/project/issues?id={urllib.parse.quote(args.project_key, safe='')}",
+        areas=areas[:MAX_LISTED_AREAS],
+        more_areas=max(0, len(areas) - MAX_LISTED_AREAS),
+        listed=found[:MAX_LISTED_FINDINGS],
+        omitted=max(0, len(found) - MAX_LISTED_FINDINGS),
     )
     report.lint_issues = sorted(
         lint_issues(changed, prefix) + external_issues(args.lint_dir, changed, prefix), key=Issue.sort_key
