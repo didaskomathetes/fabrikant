@@ -31,7 +31,7 @@ BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 log() { echo "[lint] $*"; }
 
 if [ "${1:-}" = "--reports" ]; then
-  dir="${2:?Aufruf: lint.sh --reports DIR}"
+  dir="${2:?Usage: lint.sh --reports DIR}"
   mkdir -p "$dir"
   failed=0
   # Exit 1 = findings (expected); anything above = tool/configuration error.
@@ -39,7 +39,7 @@ if [ "${1:-}" = "--reports" ]; then
     local name="$1"; shift
     local rc=0
     "$@" || rc=$?
-    if [ "$rc" -gt "$EX_FINDINGS" ]; then log "FEHLER: $name exit $rc"; failed=1; fi
+    if [ "$rc" -gt "$EX_FINDINGS" ]; then log "ERROR: $name exit $rc"; failed=1; fi
   }
   # JSON-linter wrapper: writes the tool's stdout to $1, then the tool (exit code passes through
   # unchanged). Named functions instead of `sh -c '...'` one-liners: no single-quote expansion
@@ -74,7 +74,7 @@ if [ "${1:-}" = "--reports" ]; then
   [ ! -s "$dir/hadolint.json" ] || CONV_ARGS+=(--hadolint "$dir/hadolint.json")
   [ ! -s "$dir/actionlint.json" ] || CONV_ARGS+=(--actionlint "$dir/actionlint.json")
   if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/external-issues.json" "${CONV_ARGS[@]}"; then
-    log "FEHLER: sonar_issues"; failed=1
+    log "ERROR: sonar_issues"; failed=1
   fi
   if [ "$failed" -ne 0 ]; then exit "$EX_CONFIG"; fi
   log "Reports in $dir"
@@ -92,13 +92,13 @@ check "ruff format" uv run ruff format --check "${RUFF_PATHS[@]}"
 check "pyright" uv run pyright
 check "bandit" "${BANDIT[@]}" --severity-level medium
 # The spec reference must match the schema (issue #131): scripts/generate-spec-reference.py --check
-check "spec-reference aktuell" uv run python scripts/generate-spec-reference.py --check
+check "spec-reference up to date" uv run python scripts/generate-spec-reference.py --check
 # Generated tables in other pages (issue #105)
 check "generated docs up to date" uv run python scripts/docgen.py --check
 # List of public names, compared by CI for breaking changes (issue #134)
 check "public names up to date" uv run python scripts/contract.py --check
 if [ "${#failed[@]}" -gt 0 ]; then
-  log "ROT: ${failed[*]}"
+  log "FAILED: ${failed[*]}"
   exit "$EX_FINDINGS"
 fi
-log "alle Checks grün"
+log "all checks green"

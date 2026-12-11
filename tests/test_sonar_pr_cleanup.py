@@ -1,7 +1,7 @@
-"""scripts/sonar-pr-cleanup.py (ADR 0053) — verwaiste Sonar-PR-Projekte aufräumen.
+"""scripts/sonar-pr-cleanup.py (ADR 0053) — clean up orphaned Sonar PR projects.
 
-Sonar-API als lokaler HTTP-Stub, GitHub (`gh api`) gemockt. Fail-safe:
-unbestimmbarer PR-Status → kein Löschen; jeder Fehlschlag → Warnung, Exit 0.
+Sonar API as a local HTTP stub, GitHub (`gh api`) mocked. Fail-safe:
+undeterminable PR status → no deletion; every failure → warning, exit 0.
 """
 
 from __future__ import annotations
@@ -52,9 +52,9 @@ def _gh_states(mod, states: dict[int, object], monkeypatch) -> None:
 
 
 def _sonar_handler(projects: list[str], *, delete_status: int = 200, search_status: int = 200):
-    """SonarQube-Stub: paginierte `api/projects/search` + `api/projects/delete`.
+    """SonarQube stub: paginated `api/projects/search` + `api/projects/delete`.
 
-    `state["requests"]` sammelt (Method, Path) für Assertions."""
+    `state["requests"]` collects (Method, Path) for assertions."""
     state: dict = {"requests": []}
 
     class Handler(BaseHTTPRequestHandler):
@@ -211,23 +211,23 @@ def test_cleanup_unknown_status_is_kept(mod, monkeypatch, capsys):
 
 
 def test_cleanup_delete_failure_warns_and_continues(mod, monkeypatch, capsys):
-    """Abgelehntes Löschen (400) → Warnung, weitere Projekte werden trotzdem versucht."""
+    """Rejected deletion (400) → warning, remaining projects are still attempted."""
     projects = [f"{BASE}:pr-1", f"{BASE}:pr-2"]
     _gh_states(mod, {1: _pr("closed"), 2: _pr("closed")}, monkeypatch)
     with _serve(_sonar_handler(projects, delete_status=400)) as (url, state):
         stats = mod.cleanup(url, "tok", REPO, BASE)
-    assert len([p for m, p in state["requests"] if m == "DELETE"]) == 2  # beide versucht
+    assert len([p for m, p in state["requests"] if m == "DELETE"]) == 2  # both attempted
     assert stats["failed"] == 2 and stats["deleted"] == 0
-    assert "WARNUNG" in capsys.readouterr().out
+    assert "WARNING" in capsys.readouterr().out
 
 
 def test_cleanup_search_failure_is_noop(mod, capsys):
-    """Sonar-API nicht erreichbar/500 → kein Löschen, keine Exception."""
+    """Sonar API unreachable/500 → no deletion, no exception."""
     with _serve(_sonar_handler([], search_status=500)) as (url, state):
         stats = mod.cleanup(url, "tok", REPO, BASE)
     assert stats == {"found": 0, "deleted": 0, "kept_open": 0, "skipped": 0, "failed": 0}
     assert not [p for m, p in state["requests"] if m == "DELETE"]
-    assert "WARNUNG" in capsys.readouterr().out
+    assert "WARNING" in capsys.readouterr().out
 
 
 def test_cleanup_dry_run_does_not_delete(mod, monkeypatch):
@@ -246,14 +246,14 @@ def test_main_returns_zero_when_sonar_unreachable(mod, monkeypatch, capsys):
     monkeypatch.setenv("SONAR_TOKEN", "tok")
     monkeypatch.delenv("SONAR_TOKEN_FILE", raising=False)
     assert mod.main(["--host-url", "http://127.0.0.1:1", "--repo", REPO, "--base-key", BASE]) == 0
-    assert "WARNUNG" in capsys.readouterr().out
+    assert "WARNING" in capsys.readouterr().out
 
 
 def test_main_without_token_is_noop(mod, monkeypatch, capsys):
     monkeypatch.delenv("SONAR_TOKEN", raising=False)
     monkeypatch.setenv("SONAR_TOKEN_FILE", "/nonexistent/sonar-token.txt")
     assert mod.main(["--repo", REPO]) == 0
-    assert "kein Scanner-Token" in capsys.readouterr().out
+    assert "no scanner token" in capsys.readouterr().out
 
 
 def test_main_reads_token_from_env_and_runs(mod, monkeypatch, capsys):
@@ -263,4 +263,4 @@ def test_main_reads_token_from_env_and_runs(mod, monkeypatch, capsys):
     with _serve(_sonar_handler(projects)) as (url, state):
         assert mod.main(["--host-url", url, "--repo", REPO, "--base-key", BASE]) == 0
     assert len([p for m, p in state["requests"] if m == "DELETE"]) == 1
-    assert "erledigt" in capsys.readouterr().out
+    assert "done:" in capsys.readouterr().out
