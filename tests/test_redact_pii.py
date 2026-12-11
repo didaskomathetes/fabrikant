@@ -26,14 +26,23 @@ from fabrikant import config, secrets
         ("ping build-node.internal ... timeout", "build-node.internal"),
         ("service on web01.lan unreachable", "web01.lan"),
         ("endpoint gpu.ts.net/v1 refused", "gpu.ts.net"),
-        # Private / loopback / link-local addresses
+        # Bare local hostnames: `localhost`, and bare names with a port (no suffix to match on)
+        ("service localhost:8080 refused", "localhost"),
+        ("connect gpu01:8080 failed", "gpu01"),
+        # Private / loopback / link-local addresses (IPv4 incl. CGNAT 100.64.0.0/10, IPv6 incl. ULA fc00::/7)
         ("curl http://192.168.1.50:9090/health", "192.168.1.50"),
         ("ssh operator@10.0.0.7", "10.0.0.7"),
         ("bind 127.0.0.1:8321", "127.0.0.1"),
         ("dial [fe80::1]:443", "fe80::1"),
         ("addr ::1 port 80", "::1"),
-        # Email addresses (usernames)
+        ("dial fd12:3456:789a::1 port 443", "fd12:3456:789a::1"),
+        ("tunnel 100.64.5.6 flapping", "100.64.5.6"),
+        # Email addresses (usernames) — the domain may also be a bare hostname
         ("mail ops@example.com about it", "ops@example.com"),
+        ("ssh alice@gpu01 refused", "alice"),
+        ("mail alice@localhost now", "alice"),
+        # Deployment paths inside URLs (after host:port)
+        ("open http://host:8080/home/alice", "/home/alice"),
     ],
 )
 def test_pii_redacted(text: str, forbidden: str) -> None:
@@ -49,7 +58,9 @@ def test_pii_redacted(text: str, forbidden: str) -> None:
         "see https://github.com/didaskomathetes/fabrikant for details",  # public host
         "upstream 8.8.8.8 reachable",  # public IP
         "172.32.0.1 is public, not RFC1918",  # 172.32.x is NOT private
+        "100.128.0.1 is public, outside the CGNAT range",  # 100.128.x is NOT 100.64.0.0/10
         "version 1.2.3.4 reported",  # dotted version, not a private IP
+        "run started at 10:30 sharp",  # time, not a bare host:port
         "redirected to /dev/null",  # standard system dir stays
     ],
 )

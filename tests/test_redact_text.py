@@ -48,6 +48,46 @@ def test_redact_keeps_harmless_text() -> None:
     assert secrets.redact_text(text) == text
 
 
+_LONG_TOKEN = "qkcegjzcfn83x2vd01lmwp9kruhbtsypzvdx"  # 36-char base64-like run with digits
+_SHA1 = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b"  # exactly 40 lowercase hex chars
+
+
+@pytest.mark.parametrize(
+    ("line", "secret"),
+    [
+        # Bare long tokens with no known prefix and no registered secret value: default-deny in the
+        # published (alert) text (issue #321)
+        (f"token payload {_LONG_TOKEN} seen in log", _LONG_TOKEN),
+        ("hex key 0123456789abcdef0123456789ABCDEF sent", "0123456789abcdef0123456789ABCDEF"),
+        (f"weird {_SHA1}c9 run", _SHA1 + "c9"),  # 42 lowercase hex — not exactly 40/64, so a token
+    ],
+)
+def test_alert_text_redacts_long_bare_token(line: str, secret: str) -> None:
+    out = secrets.redact_alert_text(line)
+    assert secret not in out
+    assert "[REDACTED]" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"fixed in commit {_SHA1}",  # exactly 40 lowercase hex = commit SHA, stays
+        "object " + "deadbeef" * 8 + " verified",  # exactly 64 lowercase hex = SHA-256, stays
+        "the lowercasewordwithoutanydigitsoruppercasestays is long",  # all-lowercase run = a word
+        "short abc123XYZ stays",  # under the 32-char bound
+    ],
+)
+def test_alert_text_keeps_long_lookalikes(text: str) -> None:
+    assert secrets.redact_alert_text(text) == text
+
+
+def test_redact_text_does_not_eat_run_ids_or_links() -> None:
+    """The long-token pattern is alert-scoped: `redact_text` (MCP/decision payloads) must leave
+    run IDs and decision links alone — masking them there breaks those tools."""
+    text = "run 20261211T021458Z-011fa9ee093a471bb21f28027d8be47b-t at http://h:8321/#/requests/dr_b19fdf6e9dd82581d0927e12"
+    assert secrets.redact_text(text) == text
+
+
 def test_alert_text_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(secrets.config, "ALERT_LOG_REDACTION", False)
     assert secrets.redact_alert_text("token=abc12345") == "token=abc12345"

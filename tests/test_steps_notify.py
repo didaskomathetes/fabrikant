@@ -250,6 +250,22 @@ def test_notify_log_tail_pii_redacted(runs_dir: Path, monkeypatch: pytest.Monkey
     assert "[REDACTED]" in tail
 
 
+def test_notify_log_tail_bare_token_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ein langes base64/hex-Token ohne Known-Prefix, das kein registrierter Secret-Wert ist, wird
+    trotzdem redigiert: default-deny für token-ähnliche Shapes (Issue #321)."""
+    token = "qkcegjzcfn83x2vd01lmwp9kruhbtsypzvdx"
+    d = runs_dir / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text(f"session payload {token} issued\n")
+    seen: dict = {}
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: seen.update(payload=payload) or (200, "ok"))
+    spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
+    notify._notify(spec, _record(status="fail"))
+    tail = seen["payload"]["log_tail"]
+    assert token not in tail
+    assert "[REDACTED]" in tail
+
+
 def test_alert_issue_scrubs_pii_from_title_and_body(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Der Alert-Issue-Text (Titel: Fehlertext, Body: Log-Tail) ist vor dem Posten von Secrets und
     PII gescrubt; der Dedup-Fingerprint bleibt unverändert (aus dem rohen Record)."""
