@@ -9,6 +9,8 @@ from helpers import http_error
 
 from fabrikant import connection_check
 from fabrikant.connections import Connection, ConnectionKind
+from fabrikant.execution import runtime_for
+from fabrikant.sandbox import SandboxError, sandbox_enabled
 
 
 def _http(endpoint="http://llm.example/v1/chat/completions", secret="sk-test-secret-1") -> Connection:
@@ -115,13 +117,53 @@ def test_no_key_sends_no_authorization(monkeypatch):
     assert seen["auth"] is None
 
 
-def test_cli_driver_must_be_installed(monkeypatch):
-    conn = Connection("c", ConnectionKind.LLM, "claude", model="m")
-    monkeypatch.setattr(connection_check.shutil, "which", lambda name: None)
-    res = connection_check.check_connection(conn)
+def _cli() -> Connection:
+    return Connection("c", ConnectionKind.LLM, "claude", model="m")
+
+
+def _host_path(monkeypatch, found: bool) -> None:
+    """The server's PATH as the host runtime sees it."""
+    from fabrikant.execution import host
+
+    monkeypatch.setattr(host.shutil, "which", lambda name: "/usr/bin/claude" if found else None)
+
+
+def test_cli_driver_must_be_installed_on_the_host(monkeypatch):
+    """Sandbox off: the CLI runs on the server, so its PATH decides."""
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    _host_path(monkeypatch, found=False)
+    res = connection_check.check_connection(_cli())
     assert res.ok is False and "claude" in res.detail
-    monkeypatch.setattr(connection_check.shutil, "which", lambda name: "/usr/bin/claude")
-    assert connection_check.check_connection(conn).ok is True
+    _host_path(monkeypatch, found=True)
+    res = connection_check.check_connection(_cli())
+    assert res.ok is True and res.verified is True
+
+
+@pytest.mark.parametrize("on_host", [False, True])
+def test_cli_driver_under_an_isolated_runtime_passes_unverified(monkeypatch, on_host):
+    """Sandbox on (ADR 0054): the CLI comes from the image, which only an execution can see, so the pass
+    stays unverified — even when the server's own PATH happens to have the CLI."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    _host_path(monkeypatch, found=on_host)
+    res = connection_check.check_connection(_cli())
+    assert res.ok is True and res.verified is False and "claude" in res.detail
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "runtime"),
+    [("1", "nope"), ("", "kubernetes")],  # unknown runtime; a non-default runtime with the sandbox off
+)
+def test_cli_driver_with_a_broken_runtime_fails_with_its_error(monkeypatch, sandbox, runtime):
+    """A runtime that cannot be loaded fails every real call, so the test fails with that error instead of
+    passing unverified or blaming a missing CLI."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX", sandbox)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", runtime)
+    _host_path(monkeypatch, found=True)
+    with pytest.raises(SandboxError) as err:
+        runtime_for(sandbox_enabled())
+    res = connection_check.check_connection(_cli())
+    assert res.ok is False and res.detail == str(err.value)
 
 
 class _Backend:
