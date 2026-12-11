@@ -445,6 +445,12 @@ All notable changes to fabrikant are documented here. The format follows
   the default model, which is what the server stores as `model` (the wire field stays `model` — a
   rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
   saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+- Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
+  image. It now asks the runtime that will start the CLI (`has_program`, ADR 0075), like a real LLM CLI call: with
+  `FABRIKANT_SANDBOX` on, the CLI comes from the agent image (ADR 0054), so the test passes unverified ("runs in
+  the sandbox image"), even when the server's own PATH has the CLI. Without the sandbox a missing CLI still fails,
+  and a runtime that cannot be loaded (unknown `FABRIKANT_SANDBOX_RUNTIME`, missing `fabrikant[k8s]` extra, or a
+  non-default runtime with the sandbox off) fails the test with that error.
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
