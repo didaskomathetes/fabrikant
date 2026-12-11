@@ -16,6 +16,8 @@ Amendment 2026-12-02: `github_identity` on an agent or sandboxed step needs the 
 (breaking from 0.3.0); the 2026-11-28 warning becomes a validation error.
 Amendment 2026-12-09: per-project `sandbox:` overrides — the image is chosen by operator-configured name (#163),
 resource caps per project within deployment bounds.
+Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent steps (agent images are
+backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -263,3 +265,26 @@ containers with `--pull never`, so a configured reference must already be presen
 operator pull step is open (#163). Caps without a deployment-set ceiling can exceed machine
 capacity; the sanity check and optional LimitRange are follow-ups (#414). For measurements,
 history and golden-run evaluation the resolved image must be recorded per run — follow-up issue.
+
+### Addition 2026-12-11: per-step `image:` (#163)
+
+**Decision:** a shell or agent step may name its own image with `image: <name>`, from the same
+operator-configured names (`FABRIKANT_SANDBOX_IMAGE_<NAME>`) as `sandbox.image`.
+
+- **Agent steps too, not only shell steps.** An agent step needs an image specific to its agent
+  backend; installing several agent backends into one image makes no sense. An image for an agent step
+  must contain that agent's CLI. Images carry tools, never credentials: credentials reach the step at
+  run time through the agent env allowlist (ADR 0050).
+- **Precedence:** the most specific level wins. Every level only names an operator-configured image,
+  so the trust model above is unchanged; existing specs without `image:` are unaffected.
+
+  | Level | Set by | Applies to |
+  |---|---|---|
+  | step `image:` | spec (name only) | that step's executions |
+  | project `sandbox.image` | spec (name only) | every isolated step of the project without its own `image:` |
+  | `FABRIKANT_SANDBOX_IMAGE` | operator | everything else |
+
+- **Only where the step runs isolated.** A shell step needs `sandboxed: true`; an agent step a backend
+  (its legacy `cmd` runs on the host). With the sandbox on, an unconfigured name or `image:` on a shell
+  step that runs on the host is a validation error; with the sandbox off, or for an agent step that may
+  run its legacy `cmd`, it is a warning (the run log notes an ignored image).

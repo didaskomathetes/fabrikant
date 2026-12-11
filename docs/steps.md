@@ -55,6 +55,22 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 <!-- [[[end]]] -->
 
+## Step images (`image:`)
+
+Shell and agent steps may name a sandbox image; the most specific level wins (ADR 0054, amendment
+2026-12-09 and its 2026-12-11 addition). Every level is a name the operator maps with
+`FABRIKANT_SANDBOX_IMAGE_<NAME>`, never an image reference. An image for an agent step must contain that
+agent's CLI; credentials never live in an image (they reach the step through the env allowlist, ADR 0050).
+
+| Level | Set by | Applies to |
+|---|---|---|
+| step `image:` | spec | that step's executions |
+| `sandbox.image` | spec | every isolated step of the project without its own `image:` |
+| `FABRIKANT_SANDBOX_IMAGE` | operator | everything else |
+
+The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
+backend (a legacy `cmd` runs on the host).
+
 ## `pr_merge` and merge queues
 
 When the base branch requires a GitHub merge queue (a ruleset's `merge_queue` rule or classic branch protection's
