@@ -27,7 +27,7 @@ BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 log() { echo "[lint] $*"; }
 
 if [ "${1:-}" = "--reports" ]; then
-  dir="${2:?Aufruf: lint.sh --reports DIR}"
+  dir="${2:?Usage: lint.sh --reports DIR}"
   mkdir -p "$dir"
   failed=0
   # Exit 1 = findings (expected); anything above = tool/configuration error.
@@ -35,14 +35,14 @@ if [ "${1:-}" = "--reports" ]; then
     local name="$1"; shift
     local rc=0
     "$@" || rc=$?
-    if [ "$rc" -gt "$EX_FINDINGS" ]; then log "FEHLER: $name exit $rc"; failed=1; fi
+    if [ "$rc" -gt "$EX_FINDINGS" ]; then log "ERROR: $name exit $rc"; failed=1; fi
   }
   report ruff uv run ruff check --output-format json --output-file "$dir/ruff.json" "${REPORT_RUFF_PATHS[@]}"
   report bandit "${BANDIT[@]}" -f json -o "$dir/bandit.json"
   report pyright sh -c 'uv run pyright --outputjson > "$1"' _ "$dir/pyright.json"
   # The converter has no notion of "findings": every exit ≠ 0 is an error.
   if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/pyright-sonar.json" --pyright "$dir/pyright.json"; then
-    log "FEHLER: sonar_issues"; failed=1
+    log "ERROR: sonar_issues"; failed=1
   fi
   if [ "$failed" -ne 0 ]; then exit "$EX_CONFIG"; fi
   log "Reports in $dir"
@@ -60,13 +60,13 @@ check "ruff format" uv run ruff format --check "${RUFF_PATHS[@]}"
 check "pyright" uv run pyright
 check "bandit" "${BANDIT[@]}" --severity-level medium
 # The spec reference must match the schema (issue #131): scripts/generate-spec-reference.py --check
-check "spec-reference aktuell" uv run python scripts/generate-spec-reference.py --check
+check "spec-reference up to date" uv run python scripts/generate-spec-reference.py --check
 # Generated tables in other pages (issue #105)
 check "generated docs up to date" uv run python scripts/docgen.py --check
 # List of public names, compared by CI for breaking changes (issue #134)
 check "public names up to date" uv run python scripts/contract.py --check
 if [ "${#failed[@]}" -gt 0 ]; then
-  log "ROT: ${failed[*]}"
+  log "FAILED: ${failed[*]}"
   exit "$EX_FINDINGS"
 fi
-log "alle Checks grün"
+log "all checks green"
