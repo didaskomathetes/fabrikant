@@ -344,7 +344,9 @@ All notable changes to fabrikant are documented here. The format follows
   `scripts/sonar_probe.py` (python3 stdlib, curl-compatible exit codes 0/22/6/28), so the script
   runs in the curl-free agent sandbox (ADR 0054). A `SONAR_TOKEN` environment variable now wins
   over the token file and the admin-creds generation, so a sandboxed run takes the scanner token
-  from the step env instead of a token file (ADR 0050).
+  from the step env instead of a token file (ADR 0050). Credentials reach the probe through its environment
+  (`SONAR_PROBE_AUTH`), never its command line, and `SONAR_TEST_CMD` / `SONAR_LINT_CMD` (which run the
+  scanned PR head's code) run without `SONAR_TOKEN` and `SONAR_ADMIN_PASSWORD`.
 
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose

@@ -5,11 +5,13 @@ Läuft gegen einen garantiert geschlossenen Port bzw. einen Health-Stub; `docker
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -126,13 +128,13 @@ def _run(
 def test_unreachable_server_with_cached_token_is_tempfail(tmp_path):
     p = _run(tmp_path, token="tok")
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
-    assert "nicht GREEN" in p.stdout
+    assert "not GREEN" in p.stdout
 
 
 def test_unreachable_server_without_token_is_tempfail(tmp_path):
     p = _run(tmp_path, token=None)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
-    assert "Token-Erzeugung fehlgeschlagen" in p.stdout
+    assert "token generation failed" in p.stdout
 
 
 def test_docker_start_failure_is_config(tmp_path):
@@ -161,14 +163,14 @@ def test_rejected_cached_token_is_config_not_tempfail(tmp_path, status):
     with _serve(_sonar_stub(health_status=status)) as url:
         p = _run(tmp_path, token="alt", host_url=url)
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
-    assert "Scanner-Token abgelehnt" in p.stdout
+    assert "scanner token rejected" in p.stdout
 
 
 def test_malformed_token_response_is_config_not_outcome(tmp_path):
     with _serve(_sonar_stub(token_body=b"<html>proxy</html>")) as url:
         p = _run(tmp_path, token=None, host_url=url)
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
-    assert "keinen Token" in p.stdout
+    assert "contains no token" in p.stdout
 
 
 @pytest.mark.parametrize(("pytest_exit", "expected"), [(1, EX_GATE_RED), (2, EX_GATE_RED), (4, EX_CONFIG), (137, 137)])
@@ -177,6 +179,96 @@ def test_pytest_exit_maps_to_kind(tmp_path, green_server, pytest_exit, expected)
     uv = f'case "$*" in *pytest*) exit {pytest_exit};; *) exit 0;; esac'
     p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
     assert p.returncode == expected, p.stdout + p.stderr
+
+
+# --- Secrets: never on a command line, never in the PR head's test/lint commands ---------------------------
+def _recording_stub(seen: list[tuple[str, str | None]]) -> type[BaseHTTPRequestHandler]:
+    """SonarQube stub (health GREEN, token generation OK) that records (method, Authorization) per request."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, body: bytes) -> None:
+            seen.append((self.command, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
+            self._reply(b'{"health": "GREEN"}')
+
+        def do_POST(self):  # noqa: N802
+            self._reply(b'{"token": "generated-token"}')
+
+        def log_message(self, *_args):
+            pass
+
+    return Handler
+
+
+def _basic(user_pass: str) -> str:
+    return "Basic " + base64.b64encode(user_pass.encode()).decode()
+
+
+@pytest.mark.parametrize("token_file", [None, "file-token"])
+def test_sonar_token_from_env_wins_over_token_file_and_generation(tmp_path, token_file):
+    seen: list[tuple[str, str | None]] = []
+    with _serve(_recording_stub(seen)) as url:
+        p = _run(tmp_path, token=token_file, host_url=url, uv="exit 1", extra_env={"SONAR_TOKEN": "env-token"})
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr  # stubbed red test run, after the readiness check
+    assert "Using SONAR_TOKEN from the environment" in p.stdout
+    assert ("POST", _basic("admin:admin")) not in seen  # no token generation
+    authed = [auth for method, auth in seen if auth is not None]
+    assert authed and set(authed) == {_basic("env-token:")}
+    if token_file is None:
+        assert not (tmp_path / "sonar-token.txt").exists()  # nothing generated, nothing cached
+
+
+def test_credentials_never_appear_on_a_command_line(tmp_path):
+    """Admin password and scanner token reach the HTTP probe through its environment, not argv (ps, /proc)."""
+    argv_log = tmp_path / "python-argv"
+    bindir = _bindir_with(tmp_path, python3=f'printf "%s\\n" "$*" >> "{argv_log}"; exec "{sys.executable}" "$@"')
+    seen: list[tuple[str, str | None]] = []
+    with _serve(_recording_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token=None,
+            host_url=url,
+            uv="exit 1",
+            bindir=bindir,
+            extra_env={"SONAR_ADMIN_PASSWORD": "admin-secret"},
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert ("POST", _basic("admin:admin-secret")) in seen
+    assert ("GET", _basic("generated-token:")) in seen
+    argv = argv_log.read_text()
+    assert "sonar_probe.py" in argv
+    assert "admin-secret" not in argv and "generated-token" not in argv
+
+
+def test_test_and_lint_cmds_run_without_sonar_secrets(tmp_path, green_server):
+    """SONAR_TEST_CMD / SONAR_LINT_CMD run the scanned (PR head) code: no SONAR_TOKEN, no admin password."""
+    report = 'echo "token=${SONAR_TOKEN-unset} admin=${SONAR_ADMIN_PASSWORD-unset} lint_dir=${SONAR_LINT_DIR-unset}"'
+    test_env, lint_env = tmp_path / "test-env", tmp_path / "lint-env"
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    p = _run(
+        tmp_path,
+        token=None,
+        host_url=green_server,
+        bindir=bindir,
+        extra_env={
+            "SONAR_TOKEN": "env-token",
+            "SONAR_ADMIN_PASSWORD": "admin-secret",
+            "SONAR_TEST_CMD": f'{report} > "{test_env}"',
+            "SONAR_LINT_CMD": f'{report} > "{lint_env}"',
+            "SONAR_LINT_DIR": str(tmp_path / "lint"),
+            "SONAR_SCANNER": "scanner",
+            "SONAR_COVERAGE_PATHS": "",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed scanner failure, after both commands
+    assert test_env.read_text().split()[:2] == ["token=unset", "admin=unset"]
+    assert lint_env.read_text().split() == ["token=unset", "admin=unset", f"lint_dir={tmp_path / 'lint'}"]
 
 
 def _full_scan_stub() -> type[BaseHTTPRequestHandler]:

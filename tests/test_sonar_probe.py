@@ -7,21 +7,27 @@ exit 0/22/6/28 like curl -f, body via --output, status via --write-status.
 from __future__ import annotations
 
 import base64
+import importlib.util
+import os
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 PROBE = Path(__file__).resolve().parent.parent / "scripts" / "sonar_probe.py"
 
 EXIT_HTTP = 22
 EXIT_CONN = 6
 EXIT_TIMEOUT = 28
+AUTH_ENV = "SONAR_PROBE_AUTH"
 
 
 def _closed_port() -> int:
@@ -74,8 +80,22 @@ def _serve(classes: list[type[_Handler]] | None = None, **attrs: object) -> Iter
         srv.server_close()
 
 
-def _run(url: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(PROBE), url, *args], capture_output=True, text=True, timeout=timeout)
+def _run(url: str, *args: str, auth: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    """Run the probe; `auth` goes into SONAR_PROBE_AUTH (``None`` = unset, also when inherited)."""
+    env = {k: v for k, v in os.environ.items() if k != AUTH_ENV}
+    if auth is not None:
+        env[AUTH_ENV] = auth
+    return subprocess.run(
+        [sys.executable, str(PROBE), url, *args], capture_output=True, text=True, timeout=timeout, env=env
+    )
+
+
+def _load_probe():
+    spec = importlib.util.spec_from_file_location("sonar_probe", PROBE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_200_writes_body_and_exits_zero(tmp_path):
@@ -123,12 +143,39 @@ def test_output_is_truncated_before_the_request(tmp_path):
     assert out.read_text() == ""
 
 
-def test_user_sends_basic_auth():
+def test_connect_timeout_exits_28(monkeypatch, capsys):
+    """urllib wraps a connect timeout in URLError (a read timeout comes as TimeoutError): both are 28."""
+    probe = _load_probe()
+
+    def connect_times_out(*_args, **_kwargs):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", connect_times_out)
+    assert probe.main(["http://192.0.2.1/x", "--max-time", "1"]) == EXIT_TIMEOUT
+    assert "timeout after 1s" in capsys.readouterr().err
+
+
+def test_auth_env_sends_basic_auth():
     handlers: list[type[_Handler]] = []
     with _serve(handlers) as url:
-        p = _run(f"{url}/x", "--user", "tok:")
+        p = _run(f"{url}/x", auth="tok:")
     assert p.returncode == 0, p.stderr
     assert handlers[0].seen_auth == "Basic " + base64.b64encode(b"tok:").decode()
+
+
+@pytest.mark.parametrize("auth", [None, ""])
+def test_no_auth_without_auth_env(auth):
+    handlers: list[type[_Handler]] = []
+    with _serve(handlers) as url:
+        p = _run(f"{url}/x", auth=auth)
+    assert p.returncode == 0, p.stderr
+    assert handlers[0].seen_auth is None
+
+
+def test_credentials_are_not_an_option():
+    """Credentials on argv would be world-readable (ps, /proc/<pid>/cmdline): there is no --user."""
+    p = _run("http://127.0.0.1:1/x", "--user", "tok:")
+    assert p.returncode == 2
 
 
 def test_method_post_is_sent():
