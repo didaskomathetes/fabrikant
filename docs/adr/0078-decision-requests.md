@@ -4,7 +4,7 @@
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
-and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420))
+and ends the waiting run; PR notices quote text inert, secret-shaped answers withheld (#359); amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420))
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -457,8 +457,30 @@ to the kind.
    - Every request gets one comment on the item with a link to the request: `FABRIKANT_URL` when it is
      configured, otherwise the request id. Its marker keeps it out of the builder's new comments. *(Amended
      2026-12-07: the comment quotes the question, why and options and links the marker comment, and the answered
-     notice quotes the answer, so people without inbox access see both. Quoted text is truncated and neutralized:
-     no mention pings, no HTML tags or comments. A comment is still never the channel the answer reaches work by.)*
+     notice quotes the answer, so people without inbox access see both. A comment is still never the channel the
+     answer reaches work by.)*
+   - **Quoted text is inert.** *(Amended 2026-12-08, #359.)* The question and the answer are written by agents and
+     humans, and the comment is posted under fabrikant's identity, possibly on a public repository. Before it is
+     quoted, every line becomes a quote line (nothing can end the quote), the text is truncated (3000 characters,
+     with a note), and it is neutralized so that nothing in it acts on the code host:
+     - no mention pings (`@name`, `@org/team`, also after any character but an ASCII letter or digit, and the
+       `&commat;` / `&#64;` / `&#x40;` entities that render as `@`; e-mail addresses stay);
+     - no cross-references or backlinks (`#123`, `org/repo#123`, `GH-123`, GitLab's `!123` merge requests and
+       `&123` epics);
+     - no links or images (`[text](url)`, `[text][ref]`, `![alt](src)` — an image is fetched by every reader);
+     - no autolinks (`https://…`, `www.…`);
+     - no HTML tags, comments or `<url>` autolinks: no forged marker, no `<!--` hiding text, no `<human_decision>`
+       prompt tag (builders read PR comments; the same escaping as the prompt-tag neutralization).
+
+     Neutralization changes how the text renders, not what people read (zero-width breaks and escapes); it is
+     applied inside code spans too, since a missed one would ping or link. The mention and entity rules live in
+     the shared module `src/fabrikant/inert.py` (also used by PR review comments); the list follows the code
+     (#391).
+   - **A secret-shaped answer is never quoted.** *(Amended 2026-12-08, #359.)* A secret-shaped answer is refused
+     when it is given, like a note (decision 3). The notice checks again with the same detector, as a second layer:
+     an answer that slipped through (stored before the check, or by a path that skipped it) is not quoted; the
+     notice says that an answer was given and points to the inbox, where access control applies. The comment may
+     be public; the store is not.
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
