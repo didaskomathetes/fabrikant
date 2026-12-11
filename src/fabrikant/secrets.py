@@ -241,16 +241,83 @@ def redact_text(text: str) -> str:
     return text
 
 
-def redact_log_tail(text: str) -> str:
-    """`redact_text` controlled via `config.ALERT_LOG_REDACTION`. Fail-safe: on
-    a redaction error the text is returned unredacted (+ warning), so
-    an alert is never lost."""
+# PII scrubbing for text that gets published (alert issues are public by default): deployment-layout
+# paths, local/self-hosted hostnames, private addresses and email addresses — the operator's own
+# identity, next to the credential shapes of `redact_text` (which stay default-deny).
+_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Absolute paths under deployment-layout roots (e.g. /data/…, /home/<user>/… — the username travels
+    # with the path). A preceding word/dot character (URL host, file name) keeps the match out. Standard
+    # system dirs (/dev, /proc, /bin, …) are left alone: no PII value, and e.g. `/dev/null` is everywhere.
+    re.compile(r"(?<![\w.~])/(?:home|root|data|mnt|opt|srv|var|etc|usr|tmp|run|media)(?:/[\w.+\-@]+)+"),
+    # Hostnames under a local/self-hosted suffix (e.g. a self-hosted LLM endpoint under *.duckdns.org,
+    # Tailscale MagicDNS, router-internal names).
+    re.compile(
+        r"\b[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home\.arpa|ts\.net|duckdns\.org|dyndns\.org"
+        r"|no-ip\.(?:org|net)|ddns\.net|hopto\.org|sytes\.net|zapto\.org)\b",
+        re.I,
+    ),
+    # Email addresses (usernames in logs) — first, so `user@10.0.0.7` goes as a whole.
+    re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9\-]+)+\b"),
+    # Private, loopback and link-local IPv4 (the operator's infrastructure; public IPs are not PII here).
+    re.compile(
+        r"\b(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])"
+        r"(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})\b"
+    ),
+    # IPv6 loopback and link-local (with optional zone id).
+    re.compile(r"(?i)(?:::1\b|fe80:[0-9a-f:]*(?:%\w+)?)"),
+)
+
+
+def redact_pii(text: str) -> str:
+    """Masks personally identifiable / infrastructure data in free text with `[REDACTED]`: absolute paths
+    under deployment roots (``/data/…``, ``/home/<user>/…``), hostnames under a local/self-hosted suffix
+    (``*.duckdns.org``, ``*.ts.net``, ``*.internal``, …), private/loopback/link-local IPs and email
+    addresses. Complements :func:`redact_text` (credentials); used before text is published (alerts)."""
+    for pat in _PII_PATTERNS:
+        text = pat.sub(REDACTED, text)
+    return text
+
+
+_extra_patterns_cache: tuple[str, tuple[re.Pattern[str], ...]] | None = None
+
+
+def _extra_patterns() -> tuple[re.Pattern[str], ...]:
+    """Operator-defined redaction patterns from ``config.REDACT_PATTERNS_ENV`` (one regex per line, or
+    ``;``-separated), compiled; an invalid pattern is skipped with a warning. Cached per raw value so
+    the env is not re-parsed (and the warning not re-emitted) on every alert."""
+    global _extra_patterns_cache
+    raw = os.environ.get(config.REDACT_PATTERNS_ENV, "")
+    if _extra_patterns_cache is not None and _extra_patterns_cache[0] == raw:
+        return _extra_patterns_cache[1]
+    patterns = []
+    for entry in re.split(r"[\n;]+", raw):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            patterns.append(re.compile(entry))
+        except re.error:
+            log.warning(t("secrets.invalid_redact_pattern", pattern=entry, env=config.REDACT_PATTERNS_ENV))
+    _extra_patterns_cache = (raw, tuple(patterns))
+    return _extra_patterns_cache[1]
+
+
+def redact_alert_text(text: str) -> str:
+    """Scrub text before it is published with an alert (issue body/title, slack, webhook): secret
+    patterns (:func:`redact_text`), PII (:func:`redact_pii`) and operator patterns
+    (``FABRIKANT_REDACT_PATTERNS``, e.g. the operator's own subdomains). Controlled via
+    ``config.ALERT_LOG_REDACTION``. Fail-safe: on a redaction error the text is returned as far as it
+    was scrubbed (+ warning), so an alert is never lost."""
     if not config.ALERT_LOG_REDACTION:
         return text
     try:
-        return redact_text(text)
+        text = redact_text(text)
+        text = redact_pii(text)
+        for pat in _extra_patterns():
+            text = pat.sub(REDACTED, text)
+        return text
     except Exception:
-        log.warning(t("secrets.log_tail_redaction_failed_alert"), exc_info=True)
+        log.warning(t("secrets.alert_text_redaction_failed"), exc_info=True)
         return text
 
 

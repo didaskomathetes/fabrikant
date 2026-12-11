@@ -235,6 +235,40 @@ def test_notify_log_tail_redaction_disabled(runs_dir: Path, monkeypatch: pytest.
     assert "supersecret" in seen["payload"]["log_tail"]
 
 
+def test_notify_log_tail_pii_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PII im Log-Tail (Hostnames, Pfade) wird vor dem Versand redigiert — Alert-Kanäle sind
+    öffentlich (Issue: Alert-Issues lekten lokale Hostnames/Deployment-Pfade)."""
+    d = runs_dir / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\nworkdir /home/alice/llama\n")
+    seen: dict = {}
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: seen.update(payload=payload) or (200, "ok"))
+    spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
+    notify._notify(spec, _record(status="fail"))
+    tail = seen["payload"]["log_tail"]
+    assert "duckdns.org" not in tail and "/home/alice" not in tail
+    assert "[REDACTED]" in tail
+
+
+def test_alert_issue_scrubs_pii_from_title_and_body(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Der Alert-Issue-Text (Titel: Fehlertext, Body: Log-Tail) ist vor dem Posten von Secrets und
+    PII gescrubt; der Dedup-Fingerprint bleibt unverändert (aus dem rohen Record)."""
+    d = runs_dir / "fabrikant"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\n")
+    fake = _FakeGitHub()
+    _patch_gh(monkeypatch, fake)
+    rec = _failed("r1", summary="egress to llama.duckdns.org failed from /data/serve")
+    notify._notify(_gh_spec(), rec)
+    (_, _, payload) = fake.posts("/issues")[0]
+    assert payload is not None
+    text = payload["title"] + payload["body"]
+    assert "duckdns.org" not in text
+    assert "/data/serve" not in text
+    assert "[REDACTED]" in text
+    assert f"fabrikant-alert:fp={notify._alert_fingerprint(rec)}" in payload["body"]
+
+
 # ---------------------------------------------------------------- Alert-Dedup
 _COPILOT_FAIL = "agent session failed: copilot: Session endete ohne finale Antwort (session copilot-{sid})"
 

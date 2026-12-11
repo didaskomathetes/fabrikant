@@ -189,8 +189,12 @@ After every run whose status is in `events`:
   `config.py`: `ALERT_OPEN_ISSUES_PAGE` (max. 100), `ALERT_LOOKUP_MAX_PAGES`, `ALERT_FP_LEN`,
   `ALERT_REASON_CAP` (details: ADR 0025)
 - **log_tail policy:** known secrets (env/token files) are already masked in the log; in addition
-  fabrikant redacts bearer/API/AWS keys, private key blocks and `key=`/`token=` assignments to
-  `[REDACTED]` (switch `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
-  warning). Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
+  fabrikant redacts bearer/API/AWS keys, private key blocks and `key=`/`token=` assignments **and PII**
+  (absolute paths under deployment roots such as `/data/…` and `/home/<user>/…`, hostnames under a
+  local/self-hosted suffix like `*.duckdns.org`, `*.ts.net`, `*.internal`, private/loopback IPs, email
+  addresses) to `[REDACTED]` — in the log tail (issue body, slack, webhook) and in the issue title
+  (switch `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
+  warning). Own patterns (e.g. your subdomain): `FABRIKANT_REDACT_PATTERNS`, one regex per line.
+  Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
 
 Test: `fabrikant alert test [--project X]` or `alert test` in the chat.

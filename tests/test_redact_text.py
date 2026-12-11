@@ -1,4 +1,4 @@
-"""Tests für die pattern-basierte Redaction (secrets.redact_text / redact_log_tail)."""
+"""Tests für die pattern-basierte Redaction (secrets.redact_text / redact_alert_text)."""
 
 from __future__ import annotations
 
@@ -48,16 +48,16 @@ def test_redact_keeps_harmless_text() -> None:
     assert secrets.redact_text(text) == text
 
 
-def test_log_tail_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_alert_text_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(secrets.config, "ALERT_LOG_REDACTION", False)
-    assert secrets.redact_log_tail("token=abc12345") == "token=abc12345"
+    assert secrets.redact_alert_text("token=abc12345") == "token=abc12345"
 
 
-def test_log_tail_failsafe(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_alert_text_failsafe(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     def _boom(_: str) -> str:
         raise ValueError("kaputt")
 
     monkeypatch.setattr(secrets, "redact_text", _boom)
     with caplog.at_level(logging.WARNING, logger="fabrikant.secrets"):
-        assert secrets.redact_log_tail("token=abc12345") == "token=abc12345"
+        assert secrets.redact_alert_text("token=abc12345") == "token=abc12345"
     assert "unredigiert" in caplog.text

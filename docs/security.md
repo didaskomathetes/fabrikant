@@ -33,6 +33,10 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
   data)
 - Secrets are masked from logs **and** run records (env + `fabrikant.env` + spec env values); git error messages
   are redacted
+- Alert issues are posted to the (public) repository: before posting, the log tail (issue body, slack, webhook)
+  and the issue title are scrubbed of secrets **and** PII — deployment paths (`/data/…`, `/home/<user>/…`),
+  local/self-hosted hostnames (`*.duckdns.org`, `*.ts.net`, `*.internal`, …), private IPs, email addresses —
+  plus operator patterns from `FABRIKANT_REDACT_PATTERNS` ([triggers](triggers.md))
 - Webhook/alert intake is HMAC-signed; webhooks can add replay protection (`replay_protection`, [triggers](triggers.md))
 - SonarQube: use only the cached token from `state/sonar-token.txt` (`state/` and `fabrikant.env` are
   gitignored); `SONAR_ADMIN_PASSWORD` serves exclusively to mint a fresh token — never write it to the repo,
