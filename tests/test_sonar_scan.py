@@ -311,6 +311,65 @@ def test_no_pr_scans_default_checkout(tmp_path, green_server, pr_repo, ref):
     assert _scan_head(tmp_path, pr_repo, green_server, ref) == pr_repo["main"]
 
 
+def _advance_origin_main(tmp_path: Path) -> str:
+    """One more commit on origin's main (after the clone): the clone's local `main` is now stale."""
+    origin = tmp_path / "origin"
+    (origin / "g.txt").write_text("later on main")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "later")
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def _pr_scan(tmp_path: Path, repo: dict, green_server: str) -> subprocess.CompletedProcess:
+    """PR-mode run (PR 42, feat → main) that stops at the red test run, after the base update."""
+    bindir = _bindir_with(tmp_path, gh=f"printf '42\\tfeat\\tmain\\t{repo['feat']}\\n'")
+    return _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        uv="exit 1",
+        bindir=bindir,
+        script=repo["script"],
+        extra_env={"SONAR_PR": "42"},
+    )
+
+
+@needs_curl
+def test_pr_scan_fast_forwards_stale_local_base(tmp_path, green_server, pr_repo):
+    """SCM changed lines resolve refs/heads/<base> first: a stale one counts the base's later commits as new."""
+    new_main = _advance_origin_main(tmp_path)
+    p = _pr_scan(tmp_path, pr_repo, green_server)
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert _git(pr_repo["clone"], "rev-parse", "refs/heads/main") == new_main
+
+
+@needs_curl
+def test_pr_scan_keeps_local_base_with_own_commits(tmp_path, green_server, pr_repo):
+    clone = pr_repo["clone"]
+    _advance_origin_main(tmp_path)
+    _git(clone, "checkout", "-q", "main")
+    (clone / "local.txt").write_text("local only")
+    _git(clone, "add", "local.txt")
+    _git(clone, "commit", "-qm", "local")
+    local_main = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "checkout", "-q", "--detach")
+    p = _pr_scan(tmp_path, pr_repo, green_server)
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert _git(clone, "rev-parse", "refs/heads/main") == local_main
+    assert "eigene Commits" in p.stdout
+
+
+@needs_curl
+def test_pr_scan_keeps_checked_out_local_base(tmp_path, green_server, pr_repo):
+    clone = pr_repo["clone"]
+    _advance_origin_main(tmp_path)
+    _git(clone, "checkout", "-q", "main")
+    p = _pr_scan(tmp_path, pr_repo, green_server)
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert _git(clone, "rev-parse", "refs/heads/main") == pr_repo["main"]
+    assert "ausgecheckt" in p.stdout
+
+
 @needs_curl
 def test_unfetchable_pr_head_is_tempfail(tmp_path, green_server, pr_repo):
     p = _run(

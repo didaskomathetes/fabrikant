@@ -268,6 +268,22 @@ if [ -n "$PR" ]; then
   if [ "$(git -C "$PROJECT_DIR" rev-parse HEAD)" != "$PR_SHA" ]; then
     log "WARNUNG: lokaler HEAD ≠ PR-Head ($PR_SHA) — Kommentare können auf falschen Zeilen landen (gh pr checkout $PR)"
   fi
+  # The scanner's SCM "changed lines" look the base up as refs/heads/<base> before
+  # refs/remotes/origin/<base>: a stale local base branch moves the merge base back, and everything the
+  # base gained since then counts as new code of the PR. Fast-forward it (never rewind, never a checked-out one).
+  if git -C "$PROJECT_DIR" fetch --quiet origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE"; then
+    if ! git -C "$PROJECT_DIR" rev-parse --verify --quiet "refs/heads/$PR_BASE" >/dev/null; then
+      :  # no local branch: the scanner falls back to origin/<base>
+    elif git -C "$PROJECT_DIR" worktree list --porcelain | grep -qx "branch refs/heads/$PR_BASE"; then
+      log "WARNUNG: lokaler Branch $PR_BASE ist ausgecheckt — nicht vorgespult; neue Zeilen können zu viele sein"
+    elif git -C "$PROJECT_DIR" merge-base --is-ancestor "refs/heads/$PR_BASE" "refs/remotes/origin/$PR_BASE"; then
+      git -C "$PROJECT_DIR" update-ref "refs/heads/$PR_BASE" "refs/remotes/origin/$PR_BASE"
+    else
+      log "WARNUNG: lokaler Branch $PR_BASE hat eigene Commits — nicht vorgespult; neue Zeilen können zu viele sein"
+    fi
+  else
+    log "WARNUNG: git fetch origin $PR_BASE fehlgeschlagen — Basis für neue Zeilen kann veraltet sein"
+  fi
   SCAN_ARGS=("-Dsonar.pullrequest.key=$PR" "-Dsonar.pullrequest.branch=$PR_HEAD" "-Dsonar.pullrequest.base=$PR_BASE")
   GATE_QUERY="&pullRequest=$PR"
   log "Ziel: PR #$PR ($PR_HEAD → $PR_BASE)"
