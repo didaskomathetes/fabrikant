@@ -67,6 +67,13 @@ class Kind(ABC):
     #: Whether a human operator may withdraw a request of this kind; a ``step_run`` withdrawal would end its run like
     #: a rejection without a note, so a human rejects it instead (with a note). Its source may always withdraw.
     human_withdraw: ClassVar[bool] = True
+    #: Whether the server's periodic reconcile checks pending requests of this kind for staleness
+    #: (:func:`~fabrikant.decisions.staleness.reconcile_pending`). ``human_input`` has its own escalation reconcile.
+    reconcile_stale: ClassVar[bool] = False
+    #: Whether a run that waits on a request of this kind ends when the request goes ``stale`` (instead of resuming
+    #: into the step, which reads the outcome): the loop's next trigger redoes the work on the new state. The
+    #: escalation step of ``human_input`` resumes to clean up its label.
+    stale_ends_run: ClassVar[bool] = True
 
     @abstractmethod
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
@@ -108,7 +115,9 @@ class Kind(ABC):
 
     @abstractmethod
     def stale_reason(self, req: DecisionRequest) -> str:
-        """Why the subject no longer applies ("" if it still does)."""
+        """Why the subject no longer applies ("" if it still does). Raises if the check cannot be made (the code host
+        does not answer): that is *unknown*, never stale (:mod:`~fabrikant.decisions.staleness`). Host lookups go
+        through :func:`~fabrikant.decisions.staleness.cached`, so a reconcile poll asks the host once per item."""
 
     @abstractmethod
     def apply(self, req: DecisionRequest) -> str:
@@ -183,4 +192,4 @@ def kind_names() -> list[str]:
 
 def _load_builtin() -> None:
     """Import the built-in kind modules (they register themselves); lazy, so that the store needs no git code."""
-    from . import git_push, human_input, spec_change, step_run  # noqa: F401
+    from . import git_push, human_input, memory_change, spec_change, step_run  # noqa: F401

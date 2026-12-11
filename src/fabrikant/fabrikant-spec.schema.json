@@ -160,6 +160,9 @@
     "relay": {
       "$ref": "#/$defs/relay"
     },
+    "sandbox": {
+      "$ref": "#/$defs/sandbox"
+    },
     "loops": {
       "type": "object",
       "minProperties": 1,
@@ -231,6 +234,26 @@
         "model": { "type": "string", "description": "Model name (default: backend default)." }
       }
     },
+    "sandbox": {
+      "type": "object",
+      "description": "Per-project execution overrides for this project's sandboxed steps; empty fields fall back to the deployment defaults (FABRIKANT_SANDBOX_*).",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$",
+          "description": "Sandbox image NAME configured by the operator (e.g. \"godot\"); the deployment maps it to its reference (FABRIKANT_SANDBOX_IMAGE_<NAME>, ideally digest-pinned). Never an image reference: a spec can come from a target repository (ADR 0047), so the image choice stays with the operator (#163, ADR 0054 amendment 2026-12-09)."
+        },
+        "memory": {
+          "type": "string",
+          "description": "Memory limit for this project's executions (e.g. \"8g\")."
+        },
+        "cpus": {
+          "type": "string",
+          "description": "CPU limit for this project's executions (e.g. \"4\")."
+        }
+      }
+    },
     "relay": {
       "type": "object",
       "description": "Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. Generates the loops relay-dispatch, relay-session and relay-audit.",
@@ -292,6 +315,11 @@
           "type": "string",
           "enum": ["default", "system"],
           "description": "default = trigger runs wait for a slot in the worker pool (FABRIKANT_WORKERS). system = trigger runs use the system lane, a separate bounded pool (FABRIKANT_SYSTEM_WORKERS, default 2, with its own queue), so short housekeeping loops (token refresh, merge checks) never queue behind long agent runs. The lane's cap is the enforcement: beyond it, system-lane runs wait in the lane's queue. Shell steps without their own timeout get 120 s there. The step allowlist is descriptive, not proof that a loop is light: validation accepts only loops with worktree: false and light steps (shell without sandboxed, http, pr_merge, issue, notify, state, alert_route)."
+        },
+        "max_parallel": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum parallel runs of this loop across all issues/PRs (integer >= 1; default: no loop limit), e.g. 1 for a loop that uses a host-wide resource such as a docker compose stack with fixed names and ports. Applies on top of the project's max_parallel, also to worktree: false and lane: system loops. Same rules as the project slots: a trigger run over the limit is dropped (with reconcile it fires again on the next poll); manual, chat and API runs and approved resumes wait for a free loop slot without holding a worker and without asking again for approval; a run paused for approval holds no loop slot. Per fabrikant process (ADR 0028)."
         },
         "exclusive_group": {
           "type": "string",
@@ -426,13 +454,18 @@
         "endpoint": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend endpoint override." },
         "connection": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: named connection (ADR 0052) providing the backend credentials; unknown names are a warning, not an error (host state)." },
         "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
-        "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write)." },
+        "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write). pr_review: review rounds default to read-only." },
         "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
         "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD; prefer the env var or a connection over a password in the spec)." },
         "tools": {
           "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
           "description": "agent (claude_code, copilot): restrict the available tools. claude_code: hard limit on the built-ins that exist, passed to --tools (e.g. [Read, Grep, Edit]; MCP tools unaffected); copilot: --allow-tool value (default: all tools)."
+        },
+        "available_tools": {
+          "x-types": ["agent", "review", "pr_review"],
+          "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+          "description": "agent (copilot): hard limit on the tools that exist, passed to --available-tools (tool names, e.g. [view, glob, grep]). The run then never gets --allow-all-tools: approvals are tools (default: read), built-in MCP servers are off. pr_review: review rounds default to view, glob, grep."
         },
         "allowed_tools": {
           "x-types": ["agent", "review", "pr_review"],
@@ -444,7 +477,12 @@
           "x-types": ["agent", "shell"],
           "type": "string",
           "enum": ["dev", "reviewer"],
-          "description": "agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps `fabrikant validate` and spec loading warn: the agent/step can read the token."
+          "description": "agent/shell: GitHub identity (token) for `gh`/`git` in the step (ADR 0010). Agent: pushes/PRs; shell: e.g. posting as the reviewer app. In a sandboxed shell step only this token enters the container. On agent and sandboxed shell steps the token is readable by what runs in them; from 0.3.0 this is a validation error unless the step opts in with `allow_agent_token: true`."
+        },
+        "allow_agent_token": {
+          "x-types": ["agent", "shell"],
+          "type": "boolean",
+          "description": "agent/shell: opt in to the `github_identity` token being readable by the step (0.3.0, ADR 0054 amendment). Without this, a step with `github_identity` on an agent or sandboxed shell step is a validation error. Set to `true` only where the step cannot be split into a non-sandboxed part."
         },
         "sandboxed": { "x-types": ["shell"], "type": "boolean", "description": "shell: run the command in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054) — for steps that execute repo code (lint, tests). The container gets a clone of the worktree plus the remote default branch, the scrubbed agent env and the step's env:; changes come back via the checked bundle exchange. Without FABRIKANT_SANDBOX the step runs on the host." },
         "workdir": { "x-types": ["shell", "agent", "review", "pr_review"], "type": "string", "description": "agent: working directory inside the worktree." },
@@ -461,7 +499,7 @@
             },
             "additionalProperties": false
           },
-          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; bash, edit, webfetch, websearch denied)."
+          "description": "agent (opencode): tool permission rules `{permission, pattern, action}` for the session. With rules, every built-in permission not named is denied. pr_review: review rounds default to read-only (read allowed; shell, edit, web, subagent, skill and outside-workdir permissions denied)."
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
         "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
@@ -555,6 +593,7 @@
         "fix_commit": { "x-types": ["pr_review"], "type": "string", "default": "fabrikant: review fixes ({run_id})", "description": "pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`." },
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
+        "queue": { "x-types": ["pr_merge"], "type": "string", "enum": ["auto", "always", "never"], "default": "auto", "description": "pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
         "remove_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue: labels to remove." },
         "inherit_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue (create): whitelist of labels inherited from the referenced issue (e.g. priority)." },
@@ -673,7 +712,7 @@
           "enum": ["manual", "cron", "on_file", "on_issue", "on_pr", "on_webhook", "on_alert", "on_slack"],
           "description": "Trigger kind."
         },
-        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time)." },
+        "cron": { "x-types": ["cron"], "type": "string", "description": "cron: 5-field cron expression (local time). A due minute a slow scheduler tick jumped over fires late, once (see docs/triggers.md)." },
         "on_start": { "x-types": ["cron"], "type": "boolean", "description": "cron: fire once when the scheduler starts (default false)." },
         "glob": { "x-types": ["on_file"], "type": "string", "description": "on_file: glob pattern relative to the project root (default *)." },
         "debounce": { "x-types": ["on_file"], "$ref": "#/$defs/numeric", "description": "on_file: seconds the newest mtime must be stable before firing (>= 0, default 60)." },

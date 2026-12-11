@@ -52,9 +52,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FABRIKANT_RUN_STORE` | `sql` | `sql`, or the deprecated `json` |
-| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store; may contain a password |
-| `FABRIKANT_SESSIONLOG` | `$FABRIKANT_HOME/sessionlog.db` | Session log file of the JSON run store |
+| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password |
 | `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
 | `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
 | `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
@@ -63,6 +61,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
 | `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
 | `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
+| `FABRIKANT_REDACT_PATTERNS` | — | Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains) |
 
 ### Agent backends
 
@@ -88,6 +87,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
 | `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
 | `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` | — | Any value declares the connection's opencode account a subscription (Go) login — the sandboxed opencode backend records runs on a built-in `opencode` connection as `subscription` billing (the sandbox has no opencode login of its own) |
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
@@ -112,6 +112,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
+| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
 | `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
 | `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
@@ -215,6 +216,8 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   With `skip_blocked: true` an `on_issue` poll on GitLab starts nothing: the `develop` template has the parameter
   `skip_blocked` (default `true`), set it to `false` there;
 - `update_branch` of `pr_merge`: on GitLab the step merges without it, and GitLab refuses a merge that conflicts;
+- merge queues (`queue` of `pr_merge`): GitLab merge trains are not supported; `queue: always` fails with a clear
+  message, `queue: auto` merges directly as before;
 - the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
   with the review marker for `escalation-check` to find it;

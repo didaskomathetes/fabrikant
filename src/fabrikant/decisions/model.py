@@ -92,12 +92,6 @@ class DecisionError(Exception):
     status = 400
 
 
-class DecisionsUnsupported(DecisionError):
-    """The active run store cannot hold decision requests (the JSON store)."""
-
-    status = 501
-
-
 class RequestNotFound(DecisionError):
     status = 404
 
@@ -110,6 +104,13 @@ class RequestConflict(DecisionError):
     """The request is not in a state that allows the operation (already decided, stale, withdrawn)."""
 
     status = 409
+
+
+class StaleCheckFailed(DecisionError):
+    """An approval whose stale check could not be made (the code host did not answer): refused for now, the request
+    stays pending — a check that cannot be made never opens a decision, and never marks it stale either."""
+
+    status = 503
 
 
 class RequestInvalid(DecisionError):

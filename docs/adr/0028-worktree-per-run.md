@@ -1,7 +1,8 @@
 # ADR 0028: Worktree per run instead of project lock
 
-**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed 2026-10-23: worktree lease instead of single-process guarantee; amended 2026-11-28: corrections to match the implementation); references fixed 2026-12-02; amended 2026-12-08: loop-level `max_parallel`
 **Amendment 2026-11-28:** `exclusive_group` for loops that must not run on the same issue/PR at once.
+**Amendment 2026-12-08:** loop-level `max_parallel` for loops that must not run more than n times at once across all issues/PRs (issue #387).
 **Replaces:** the project lock (`runs.project_lock`, reference in the issue: ADR 0001 §4).
 **Changes:** ADR 0015 (waiting for the project lock becomes waiting for a run slot) and
 ADR 0020 (`worktree: false` loops occupy no slot instead of having their own lock).
@@ -169,3 +170,26 @@ issue/PR (for example review and reply on one PR).
 - **Sandbox:** the per-run agent sandbox (ADR 0054) works on its own clone and applies the result to the host
   worktree. Specs without `repo:` remain fixed at `max_parallel: 1`.
 
+## Amendment 2026-12-08: loop-level `max_parallel`
+
+A loop that uses a host-wide resource (for example a local docker compose stack with a fixed project name, container
+names and ports) must run at most once at a time across all issues/PRs. The project's `max_parallel` and
+`exclusive_group` (per issue/PR) do not cover that, so a loop can set its own `max_parallel` (integer ≥ 1; no loop
+limit by default). It mirrors the project slots:
+
+- **Both limits apply.** A claim needs a free project slot (worktree loops) and a free loop slot. The loop slots are
+  the loop's claimed runs (`runs.loop_limits`, counted from the active claim keys).
+- **Trigger runs** over the loop limit are dropped like those over the project limit; with `reconcile` they fire again
+  on the next poll, since no run record was written.
+- **Manual, chat and API runs and approved resumes** wait for a free loop slot on their own thread (no pool worker,
+  ADR 0015) and keep their approval: a resume continues the paused run and asks for nothing again.
+- **Paused runs** (`needs_approval`) hold no loop slot, as they hold no project slot.
+- **`worktree: false` and `lane: system` loops** are limited too: the limit is about the loop, not the worktree or the
+  pool, and the system lane's cap stays a separate limit.
+- **Priority:** a queued run that waits only for its loop slot does not count as a priority waiter of the project, so
+  trigger runs of other loops are not held back (as for `exclusive_group` waits); trigger runs of the same loop yield
+  to it. Once the loop slot is free but the project is full, it waits with priority like any queued run.
+- **Visibility:** `/api/schedule` lists each loop with its own limit under `queue.loops` (`limit`, `running`,
+  `waiting`); the schedule view shows it next to the project slots.
+- **Process-local**, like slots, dedup and `exclusive_group`: the guarantee holds only within one fabrikant process
+  (issue #86).

@@ -26,8 +26,17 @@ egressProxy:
   image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
   # Port the proxy listens on.
   port: 8888
-  # Domains in addition to the built-in allowlist (subdomains included).
+  # Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist
+  # value: add a host here and run `helm upgrade`, which restarts the proxy (its filter is rendered at start).
   allowlist: []
+  # Private-network hosts the proxy may reach on exactly the listed ports (additive NetworkPolicy for the proxy
+  # pods only, never for execution or sandbox pods), e.g. an LLM server in your LAN whose DNS name is public:
+  #   - {cidr: 192.168.0.10/32, ports: [443]}
+  # Only a single host (/32) or a small prefix (/24 or narrower) and explicit ports, and only within the private
+  # ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16): loopback, link-local (cloud metadata) and other
+  # special-purpose ranges are rejected (values.schema.json). The name must also be in the allowlist above: each
+  # entry makes that host reachable for every agent whose allowlist includes it (docs/security.md).
+  privateHosts: []
   # Requests and limits of the proxy pod.
   resources:
     requests: {cpu: 10m, memory: 32Mi}
@@ -78,6 +87,6 @@ chat:
 
 # The accounts that create execution pods here (the server's ServiceAccount), e.g.
 #   - {name: fabrikant, namespace: fabrikant}
-# They get a Role limited to pods and pods/exec in this namespace.
+# They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace.
 executor:
   serviceAccounts: []

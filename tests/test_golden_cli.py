@@ -127,7 +127,6 @@ def test_eval_releases_claim_and_exits_error_on_exception(golden_known, claim, m
     assert claim.released
 
 
-@pytest.mark.run_stores
 def test_golden_capture(monkeypatch, capsys):
     saved = {}
     monkeypatch.setattr(cli, "capture_golden", lambda project, loop, run_id: {"loop": loop})

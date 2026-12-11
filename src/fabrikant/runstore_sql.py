@@ -1,9 +1,10 @@
 """SQL run store (ADR 0034, step 3): SQLAlchemy Core on the schema from :mod:`fabrikant.runschema`.
 
-Same operations and preconditions as the JSON backend (:class:`~fabrikant.runstore.BaseRunStore`);
+Same operations and preconditions as :class:`~fabrikant.runstore.BaseRunStore` defines;
 every write operation is a DB transaction: read run row exclusively (SQLite: ``BEGIN IMMEDIATE``,
 otherwise ``SELECT … FOR UPDATE``) → check precondition → update run row and replace its child
-rows. The session log (ADR 0002) lives in the same table space (:class:`SqlSessionLog`).
+rows. The session log (``run_events``, ``run_checkpoints``, ``run_artifacts``) lives in the same table
+space (:class:`SqlSessionLog`).
 
 Record ↔ rows (:func:`encode_record`, :func:`decode_record`): the store accepts the engine's run records
 (``dict``) strictly — an unknown field or a wrong type raises
@@ -50,19 +51,22 @@ from sqlalchemy import (
     insert,
     inspect,
     literal,
+    not_,
     or_,
     select,
     true,
     tuple_,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from . import config
 from .i18n import t as _t
-from .runmodel import FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
+from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
     RECORD_CHILD_TABLES,
@@ -638,12 +642,22 @@ def _word_filter(word: str) -> ColumnElement[bool]:
     return or_(*in_run, in_steps)
 
 
+def _status_filter(statuses: frozenset[str]) -> ColumnElement[bool]:
+    """SQL form of :func:`fabrikant.runquery.status_view`: ``needs_approval`` = awaiting a human, ``approval_queued``
+    = approved and waiting for a slot (issue #397)."""
+    queued = and_(runs.c.status == RunStatus.NEEDS_APPROVAL.value, func.coalesce(runs.c.approval_queued, "") != "")
+    conds: list[ColumnElement[bool]] = [and_(runs.c.status.in_(sorted(statuses)), not_(queued))]
+    if APPROVAL_QUEUED_VIEW in statuses:
+        conds.append(queued)
+    return or_(*conds)
+
+
 def _search_filter(q: RunQuery) -> ColumnElement[bool]:
     conds: list[ColumnElement[bool]] = [SqlRunStore._filter(q.project)]
     if q.loop:
         conds.append(runs.c.loop == q.loop)
     if q.statuses:
-        conds.append(runs.c.status.in_(sorted(q.statuses)))
+        conds.append(_status_filter(q.statuses))
     if q.failure_kinds:
         failed = sorted(s.value for s in FAILED_RUN_STATUSES)
         effective = func.coalesce(runs.c.failure_kind, FailureKind.UNKNOWN.value)
@@ -677,9 +691,19 @@ class SqlSessionLog:
             ).scalar_one()
         return int(seq)
 
-    def _insert(self, table: Table, **values: Any) -> None:
+    def seqs(self, run_id: str) -> set[int]:
+        """Sequence numbers of the stored events of a run."""
+        stmt = select(run_events.c.seq).where(run_events.c.run_id == run_id)
+        with self._store.read_tx() as conn:
+            return set(conn.execute(stmt).scalars())
+
+    def _insert(self, table: Table, *, ignore_conflicts: bool = False, **values: Any) -> None:
         with self._store.write_tx() as conn:
-            conn.execute(insert(table).values(**values))
+            stmt = insert(table).values(**values)
+            if ignore_conflicts:
+                dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+                stmt = dialect_insert(table).values(**values).on_conflict_do_nothing()
+            conn.execute(stmt)
 
     def event(self, run_id: str, seq: int, ts: str, kind: str, step_name: str, step_type: str, status: str, data: str):
         """Append an event (``data``: opaque, redacted JSON text)."""
@@ -700,8 +724,16 @@ class SqlSessionLog:
         self._insert(run_artifacts, run_id=run_id, step_name=step_name, kind=kind, path=path, created_at=created_at)
 
     def checkpoint(self, run_id: str, step_idx: int, step_name: str, status: str, data: str) -> None:
-        """Append a checkpoint; a second one for the same step violates the primary key (append-only)."""
-        self._insert(run_checkpoints, run_id=run_id, step_idx=step_idx, step_name=step_name, status=status, data=data)
+        """Append a checkpoint; a second one for the same step is a no-op (append-only)."""
+        self._insert(
+            run_checkpoints,
+            ignore_conflicts=True,
+            run_id=run_id,
+            step_idx=step_idx,
+            step_name=step_name,
+            status=status,
+            data=data,
+        )
 
     def event_data(self, run_id: str, kind: str) -> list[str]:
         """``data`` of all events of ``kind`` of a run, in order."""

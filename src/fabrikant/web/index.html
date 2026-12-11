@@ -13,6 +13,8 @@
     <nav class="topnav">
       <a id="navprojects" href="#/" class="active" data-i18n="nav.projects">Projects</a>
       <a id="inboxlink" href="#/requests"><span data-i18n="nav.approvals">Approvals</span> <span id="inboxcount" class="inboxcount hidden">0</span></a>
+      <a id="navmemory" href="#/memory" data-i18n="nav.memory">Memory</a>
+      <a id="navdashboard" href="#/dashboard" data-i18n="nav.dashboard">Dashboard</a>
     </nav>
   </div>
   <div class="hdr-right">
@@ -22,14 +24,15 @@
     <button id="settingstoggle" class="ghost" title="Settings" data-i18n-title="header.settings">⚙</button>
     <button id="chattoggle" class="ghost" data-i18n="header.chat">✉ chat</button>
     <button id="schattoggle" class="ghost" data-i18n="header.schedule">📅 schedule</button>
-    <button id="kpitoggle" class="ghost" data-i18n="header.kpis">📊 KPIs</button>
   </div>
 </header>
 <div id="loginview" class="hidden">
-  <form id="loginform">
+  <!-- app.js submits this by fetch. method/action only matter if a native submit ever happens:
+       a GET would put the credentials in the URL. -->
+  <form id="loginform" method="post" action="/api/login">
     <h2 data-i18n="login.title">Sign in</h2>
-    <input id="login-user" autocomplete="username" placeholder="User" data-i18n-ph="login.user" required>
-    <input id="login-pass" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
+    <input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="User" data-i18n-ph="login.user" required>
+    <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Password" data-i18n-ph="login.password" required>
     <button type="submit" data-i18n="login.submit">login</button>
     <div id="login-error" class="error"></div>
   </form>
@@ -44,6 +47,8 @@
     <div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">Select a project</div>
   </section>
   <section id="inbox" class="col inboxview hidden" aria-live="polite"></section>
+  <section id="memory" class="col inboxview memoryview hidden" aria-live="polite"></section>
+  <section id="dashboard" class="col dashview hidden"></section>
 </main>
 <div id="runbackdrop" class="runbackdrop hidden"></div>
 <div id="runpanel" class="runpanel hidden" role="dialog" aria-modal="true" aria-labelledby="runtitle">
@@ -79,6 +84,7 @@
       <label class="llm-sel" title="Chat model (active LLM provider)" data-i18n-title="chat.llmTitle">
         <span class="llm-label" data-i18n="chat.llm">LLM</span>
         <select id="llmselect"></select>
+        <select id="llmmodelselect" class="hidden" title="Model within the provider" aria-label="Model within the provider" data-i18n-title="chat.modelTitle"></select>
       </label>
       <button id="llmhint" class="ghost" hidden data-i18n="llm.setup" data-i18n-title="llm.setupTitle">⚙ set up</button>
       <button id="chatclose" class="ghost">✕</button>
@@ -98,18 +104,13 @@
   <div id="schedform"></div>
   <div id="schedbody" class="schedbody"></div>
 </div>
-<div id="kpipanel" class="schedpanel hidden">
-  <div class="chatbar">
-    <span data-i18n="kpis.title">Factory KPIs</span>
-    <span class="chatbar-right"><button id="kpiclose" class="ghost">✕</button></span>
-  </div>
-  <div id="kpibody" class="schedbody"></div>
-</div>
 <footer>
   <span id="clock"></span> · 127.0.0.1 · <a href="/api/health" id="foothealth" data-i18n="footer.api">api</a>
 </footer>
 <div id="graphctx" class="graphctx hidden"></div>
 <script src="/vendor/cytoscape.min.js"></script>
+<script src="/vendor/chart.umd.min.js"></script>
+<script src="/dashboard.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -78,7 +78,7 @@ open (P2).
 | `review` step — cross-model cold critic | shipped | ADR 0003, `steps/review.py` |
 | `verify` step (check-list semantics) | shipped | `steps/verify.py` |
 | `file` step (only if P0 use cases need it) | dropped | no use case appeared |
-| Session log in SQLite, defined as the end schema | shipped, partly superseded | ADR 0002 → ADR 0034 (typed run model + relational store) |
+| Session log in SQLite, defined as the end schema | shipped, superseded | ADR 0002 (retired) → ADR 0034 (typed run model + relational store) |
 | No new agent-step spec keys in P0 | shipped | `backend`/`model`/`endpoint` in the agent step |
 | Model routing: cost follows difficulty, critique on a different model | shipped | ADR 0022 (model choice is config), ADR 0003 |
 | `continue_on_fail` for non-blocking steps (P1 follow-up of the "no `gate` flag" rule) | dropped | never needed; every step stops the run by default |

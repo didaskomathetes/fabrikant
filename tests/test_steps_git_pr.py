@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
+import urllib.error
 
 import pytest
 from helpers import http_error, not_none
 
 from fabrikant import gitops, validation
 from fabrikant.engine import run_loop
-from fabrikant.steps import git, pr
+from fabrikant.hosting import CompareResult, HostingNotSupported, MergeQueueEntry, MergeQueueStatus, PullRequest
+from fabrikant.steps import git, pr, pr_merge
 
 
 def _make_repo(tmp_path):
@@ -257,7 +260,6 @@ def test_step_git_push_custom_protected(tmp_path):
     assert "dev" in res["summary"]
 
 
-@pytest.mark.run_stores
 def test_run_loop_continues_after_clean_tree_commit(runs_dir, projects_dir, tmp_path):
     # run_loop bricht bei einem No-Op-Commit nicht ab und fährt mit dem
     # nächsten Step fort (Regression: Issue #62).
@@ -341,6 +343,16 @@ def test_pr_head_and_base_substitute_variables(monkeypatch, tmp_path):
     assert seen["payload"]["base"] == "main"
 
 
+def _get_answer(url: str, listing: list[dict]):
+    """Fake-GitHub GET: PR-Liste (Reuse-Lookup); ``/pulls/{n}`` (get_pr des Reuse-Checks) → der gelistete PR;
+    ``/compare/`` → nicht hinter der Base (kein update-branch)."""
+    if "/compare/" in url:
+        return {"ahead_by": 1, "behind_by": 0}
+    if re.search(r"/pulls/\d+$", url):
+        return listing[0] if listing else {}
+    return listing
+
+
 def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
     """Idempotenz: offener PR mit gleichem Head-Branch → wiederverwendet, kein Create."""
     repo = _make_repo(tmp_path)
@@ -349,7 +361,7 @@ def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
     def _fake(method, url, token, payload=None):
         calls.append((method, url))
         if method == "GET":
-            return [{"number": 42, "html_url": "https://gh/pr/42"}]
+            return _get_answer(url, [{"number": 42, "html_url": "https://gh/pr/42"}])
         return {"number": 43, "html_url": "https://gh/pr/43"}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -359,14 +371,225 @@ def test_pr_reuses_existing_open_pr(monkeypatch, tmp_path):
     assert res["ok"] is True
     assert "PR #42" in res["summary"]
     assert "wiederverwendet" in res["summary"]
-    # Nur der Lookup-Call (head=owner:branch), kein Create-Call
-    assert [m for m, _ in calls] == ["GET"]
+    # Nur Lese-Calls (Lookup head=owner:branch, Reuse-Check), kein Create-Call
+    assert {m for m, _ in calls} == {"GET"}
     assert "head=o%3Adev" in calls[0][1]
     assert "state=open" in calls[0][1]
     # Folge-Steps (pr_review, pr_merge) bekommen die BESTEHENDE PR
     assert ctx["pr_number"] == "42"
     assert ctx["pr_url"] == "https://gh/pr/42"
     assert "pr_title" not in ctx  # API-Antwort ohne Titel → kein leerer Wert
+
+
+_OLD_HEAD, _NEW_HEAD = "abc123def0000", "fff999eee0000"
+
+
+def _pr(*, head=_OLD_HEAD, mergeable=None, state=None):
+    raw = {} if state is None else {"mergeable_state": state}
+    return PullRequest(
+        number=42,
+        title="",
+        body="",
+        state="open",
+        labels=[],
+        url="https://gh/pr/42",
+        head_ref="dev",
+        head_sha=head,
+        base_ref="main",
+        mergeable=mergeable,
+        raw=raw,
+    )
+
+
+class _ReuseHost:
+    """Fake host: open PR #42 whose list entry lacks mergeability (like GitHub's list payload); ``get_pr`` answers
+    from ``reads`` (the last one repeats), ``compare`` reports ``behind_by``; ``update_error`` makes update-branch
+    fail; ``queued`` puts the PR into the merge queue (``None``: host without merge queues)."""
+
+    def __init__(self, reads, *, behind_by=3, update_error=None, queued: bool | None = False):
+        self.reads, self.behind_by, self.update_error, self.queued = list(reads), behind_by, update_error, queued
+        self.updates: list[str | None] = []
+
+    def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
+        return [_pr()]
+
+    def add_pr_labels(self, ref, number, labels):
+        pass
+
+    def get_pr(self, ref, number):
+        return self.reads.pop(0) if len(self.reads) > 1 else self.reads[0]
+
+    def compare(self, ref, base, head):
+        return CompareResult(ahead_by=1, behind_by=self.behind_by)
+
+    def merge_queue_status(self, ref, number):
+        if self.queued is None:
+            raise HostingNotSupported("gitlab: merge_queue_status")
+        return MergeQueueStatus(entry=MergeQueueEntry(position=1, state="QUEUED") if self.queued else None)
+
+    def update_branch(self, ref, number, *, expected_head_sha=None):
+        self.updates.append(expected_head_sha)
+        if self.update_error is not None:
+            raise self.update_error
+
+
+def _run_reuse(monkeypatch, tmp_path, host, ctx=None):
+    monkeypatch.setattr(pr, "get_provider", lambda repo: host)
+    monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    ctx = ctx if ctx is not None else _ctx(tmp_path)
+    return pr._step_pr(ctx, {"repo": "o/r", "head": "dev"}), ctx
+
+
+def test_pr_reused_pr_behind_base_updates_and_records_new_head(monkeypatch, tmp_path):
+    """Issue case: the base moved while the run waited (mergeable, ``behind``; the list entry has no mergeability) →
+    update-branch bound to the read head, wait for the new head, record it for later steps."""
+    host = _ReuseHost(
+        [
+            _pr(mergeable=True, state="behind"),
+            _pr(mergeable=None),  # GitHub has not moved the branch yet
+            _pr(head=_NEW_HEAD, mergeable=True, state="clean"),
+        ]
+    )
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert "PR #42" in res["summary"] and "update-branch" in res["summary"]
+    assert _NEW_HEAD[:12] in res["summary"]
+    assert host.updates == [_OLD_HEAD]  # bound to the head read
+    assert ctx["pr_number"] == "42"
+    assert ctx[pr_merge.VERIFIED_HEAD_CTX] == _NEW_HEAD  # pr_merge's queue binding sees the updated head
+
+
+def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path):
+    """The run is bound to the trigger's head and someone else pushed since: the update's head is not recorded."""
+    host = _ReuseHost([_pr(mergeable=True, state="behind"), _pr(head=_NEW_HEAD, mergeable=True)])
+    ctx = _ctx(tmp_path) | {"pr_head_sha": "0ther0head"}
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host, ctx)
+    assert res["ok"] is True and host.updates == [_OLD_HEAD]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
+def _git_out(repo, *args) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo_with_pr_branch(tmp_path):
+    """Worktree on ``dev`` (pushed); origin's ``dev`` then gains a merge-like commit (what update-branch makes).
+    Returns (repo, old head, new head)."""
+    repo = _make_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "-b", "dev")
+    _git_out(repo, "commit", "-q", "--allow-empty", "-m", "work")
+    _git_out(repo, "push", "-q", "origin", "dev")
+    old = _git_out(repo, "rev-parse", "HEAD")
+    _git_out(repo, "commit", "-q", "--allow-empty", "-m", "merge base")
+    _git_out(repo, "push", "-q", "origin", "dev")
+    new = _git_out(repo, "rev-parse", "HEAD")
+    _git_out(repo, "reset", "-q", "--hard", old)
+    return repo, old, new
+
+
+def test_pr_reused_pr_update_fast_forwards_worktree(monkeypatch, tmp_path):
+    """Regression: after update-branch the worktree moves to the new head, so a later push (pr_review fix round,
+    git push step) is a fast-forward of the remote branch."""
+    repo, old, new = _repo_with_pr_branch(tmp_path)
+    host = _ReuseHost([_pr(head=old, mergeable=True, state="behind"), _pr(head=new, mergeable=True)])
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host, {**_ctx(tmp_path), "workdir": str(repo)})
+    assert res["ok"] is True and host.updates == [old]
+    assert _git_out(repo, "rev-parse", "HEAD") == new
+    assert ctx[pr_merge.VERIFIED_HEAD_CTX] == new
+
+
+@pytest.mark.parametrize("local_change", ["commit", "dirty"])
+def test_pr_reused_pr_worktree_off_head_skips_update(monkeypatch, tmp_path, local_change):
+    """A worktree with unpushed commits or changes → no update-branch (its push would no longer fast-forward)."""
+    repo, old, _ = _repo_with_pr_branch(tmp_path)
+    if local_change == "commit":
+        _git_out(repo, "commit", "-q", "--allow-empty", "-m", "unpushed")
+    else:
+        (repo / "f.txt").write_text("changed")
+    host = _ReuseHost([_pr(head=old, mergeable=True, state="behind")])
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host, {**_ctx(tmp_path), "workdir": str(repo)})
+    assert res["ok"] is True and host.updates == []
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
+def test_pr_reused_pr_update_head_timeout_is_transient(monkeypatch, tmp_path):
+    """update-branch accepted, but the host never reports a new head → transient failure (a retry reads it)."""
+    host = _ReuseHost([_pr(mergeable=True, state="behind")])
+    monkeypatch.setattr(pr_merge, "_UPDATE_WAIT_TIMEOUT_S", 0)
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
+@pytest.mark.parametrize("behind_by", [0, None])
+def test_pr_reused_pr_up_to_date_skips_update_branch(monkeypatch, tmp_path, behind_by):
+    """Not behind (or unknown) → no update-branch, no note."""
+    host = _ReuseHost([_pr(mergeable=True, state="clean")], behind_by=behind_by)
+    res, _ = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert host.updates == []
+    assert "update-branch" not in res["summary"]
+
+
+@pytest.mark.parametrize(("mergeable", "state"), [(False, None), (None, "dirty")])
+def test_pr_reused_pr_conflict_is_noted_without_update(monkeypatch, tmp_path, mergeable, state):
+    """A conflict with the base (``mergeable: false`` or ``dirty``) → no update-branch (GitHub rejects it), a note."""
+    host = _ReuseHost([_pr(mergeable=mergeable, state=state)])
+    res, _ = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert host.updates == []
+    assert "Konflikt" in res["summary"]  # deutscher Katalog (conftest: FABRIKANT_LANG=de)
+
+
+def test_pr_reused_pr_in_merge_queue_is_not_updated(monkeypatch, tmp_path):
+    """A queued PR is never updated: a new head would drop it from the queue (docs/steps.md)."""
+    host = _ReuseHost([_pr(mergeable=True, state="behind")], queued=True)
+    res, _ = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert host.updates == []
+    assert "Merge-Queue" in res["summary"]
+
+
+def test_pr_reused_pr_real_conflict_422_continues_with_note(monkeypatch, tmp_path):
+    """update-branch answers 422 and the head is unchanged → a real conflict: step ok, conflict noted."""
+    err = http_error(422, "u", "Merge conflict", body=b"{}")
+    host = _ReuseHost([_pr(mergeable=True, state="behind")], update_error=err)
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert "Konflikt" in res["summary"]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
+def test_pr_reused_pr_stale_head_422_is_no_conflict(monkeypatch, tmp_path):
+    """422 because the head moved between the read and the PUT (stale expected_head_sha) → no conflict note."""
+    err = http_error(422, "u", "expected head sha didn't match current head ref", body=b"{}")
+    host = _ReuseHost([_pr(mergeable=True, state="behind"), _pr(head=_NEW_HEAD, mergeable=True)], update_error=err)
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert "Konflikt" not in res["summary"] and "update-branch" not in res["summary"]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
+def test_pr_reused_pr_update_branch_transient_error_propagates(monkeypatch, tmp_path):
+    """A 5xx from update-branch is no conflict → propagated (the engine classifies it as transient)."""
+    host = _ReuseHost([_pr(mergeable=True, state="behind")], update_error=http_error(500, "u", "Server error"))
+    with pytest.raises(urllib.error.HTTPError):
+        _run_reuse(monkeypatch, tmp_path, host)
+
+
+def test_pr_reused_pr_host_without_update_branch(monkeypatch, tmp_path):
+    """GitLab (no merge queue status, no update-branch): skipped, the PR is reused without a note."""
+    host = _ReuseHost(
+        [_pr(mergeable=True, state="behind")],
+        update_error=HostingNotSupported("gitlab: update_branch"),
+        queued=None,
+    )
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host)
+    assert res["ok"] is True
+    assert host.updates == [_OLD_HEAD]
+    assert "PR #42" in res["summary"] and "update-branch" not in res["summary"]
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
 
 
 @pytest.mark.parametrize("existing", [True, False])
@@ -376,7 +599,7 @@ def test_pr_exports_title_for_approval_context(monkeypatch, tmp_path, existing):
 
     def _fake(method, url, token, payload=None):
         if method == "GET":
-            return [{"number": 42, "html_url": "u", "title": "Alt-Titel"}] if existing else []
+            return _get_answer(url, [{"number": 42, "html_url": "u", "title": "Alt-Titel"}] if existing else [])
         return {"number": 43, "html_url": "u", "title": payload["title"]}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -486,7 +709,7 @@ def _label_calls(monkeypatch, *, existing: dict | None = None) -> list[tuple[str
     def _fake(method, url, token, payload=None):
         calls.append((method, url, payload))
         if method == "GET":
-            return [existing] if existing else []
+            return _get_answer(url, [existing] if existing else [])
         if url.endswith("/pulls"):
             return {"number": 8, "html_url": "https://gh/pr/8"}
         return {}
@@ -518,7 +741,7 @@ def test_pr_labels_added_to_reused_pr(monkeypatch, tmp_path):
     """Wiederverwendeter PR bekommt die Labels ebenfalls (heilt PRs ohne Label)."""
     calls = _label_calls(monkeypatch, existing={"number": 42, "html_url": "https://gh/pr/42"})
     pr._step_pr(_ctx(_make_repo(tmp_path)), {"repo": "o/r", "head": "dev", "labels": ["fabrikant"]})
-    assert [m for m, _, _ in calls] == ["GET", "POST"]
+    assert [m for m, _, _ in calls if m != "GET"] == ["POST"]
     assert calls[1][1].endswith("/issues/42/labels")
 
 

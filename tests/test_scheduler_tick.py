@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from helpers import put_run, stored_run
@@ -18,8 +16,7 @@ from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
 from fabrikant.steps.notify import ChannelResult, alert_summary
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 class _FakeSched(Scheduler):
@@ -152,6 +149,172 @@ def test_tick_cron_on_start_fires_on_first_tick_after_resume(projects_dir, tmp_p
     paused["v"] = False
     _tick_at(monkeypatch, s, 27)
     assert fired == ["cron"]
+
+
+# ---------------------------------------------------------------- cron catch-up and tick order (#389)
+def _tick_at_time(monkeypatch, s, t: datetime) -> None:
+    """One tick at the local time `t` (seconds included: a slow tick ends mid-minute)."""
+
+    class _Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return t
+
+    monkeypatch.setattr(scheduler, "datetime", _Fixed)
+    monkeypatch.setattr(scheduler.config, "utcnow", lambda: t.replace(tzinfo=UTC))
+    s.tick()
+
+
+def _recorded_cron(monkeypatch) -> list[str]:
+    fired: list[str] = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(f"{n}/{ln}"))
+    return fired
+
+
+def test_cron_slow_tick_across_due_minute_fires_once_late(projects_dir, tmp_path, monkeypatch, capsys):
+    """Regression (#389): a 90 s tick jumped over 10:00 and token-refresh (*/30) never fired; 401s for 90 min."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 59, 30))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 0))  # the tick before took 90 s
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1, 2))
+    assert fired == ["p/l"]
+    assert "Cron p/l 60 s verspätet gefeuert (fällig 10:00)" in capsys.readouterr().out
+    fire = scheduler.schedule.last_cron_fire("p", "l")
+    assert (fire.due, fire.late_s) == (datetime(2026, 12, 8, 10, 0), 60)
+
+
+def test_cron_two_missed_minutes_in_one_tick_fire_once(projects_dir, tmp_path, monkeypatch):
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 29))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1))  # 9:30 and 10:00 passed in between
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 2))
+    assert fired == ["p/l"]
+    assert scheduler.schedule.last_cron_fire("p", "l").due == datetime(2026, 12, 8, 10, 0)  # the latest one
+
+
+def test_cron_catchup_is_bounded_after_a_long_stop(projects_dir, tmp_path, monkeypatch):
+    """No catch-up storm: a long gap fires at most once, and only a minute within 2x the cron's shortest interval."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 1))
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 15, 7))  # 10 due minutes passed: one fire
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 15, 8))
+    assert fired == ["p/l"]
+    assert scheduler.schedule.last_cron_fire("p", "l").due == datetime(2026, 12, 8, 15, 0)
+
+
+def test_cron_catchup_ignores_minutes_older_than_the_window():
+    # Shortest interval 1 h → window 2 h; the last due minute (10:00 the day before) is 22 h old.
+    assert scheduler.due_cron_minute("0 9,10 * * *", datetime(2026, 12, 7, 8, 0), datetime(2026, 12, 8, 8, 0)) is None
+    assert scheduler.due_cron_minute("0 9,10 * * *", datetime(2026, 12, 8, 8, 0), datetime(2026, 12, 8, 10, 30)) == (
+        datetime(2026, 12, 8, 10, 0)
+    )
+
+
+def test_cron_first_evaluation_after_start_has_no_catchup(projects_dir, tmp_path, monkeypatch):
+    """After a server start only the current minute counts (plus `on_start`): nothing missed while it was down."""
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    _tick_at_time(monkeypatch, _FakeSched(), datetime(2026, 12, 8, 10, 1))
+    assert fired == []
+
+
+def test_cron_clock_going_back_counts_the_current_minute_only():
+    """DST fall-back: the local clock jumps back an hour; the repeated hour's due minutes still fire."""
+    assert scheduler.due_cron_minute("*/30 * * * *", datetime(2026, 10, 25, 2, 59), datetime(2026, 10, 25, 2, 0)) == (
+        datetime(2026, 10, 25, 2, 0)
+    )
+
+
+def test_cron_paused_loop_does_not_catch_up_after_resume(projects_dir, tmp_path, monkeypatch):
+    _cron_spec(projects_dir, tmp_path, '{type: cron, cron: "*/30 * * * *"}')
+    fired = _recorded_cron(monkeypatch)
+    paused = {"v": False}
+    monkeypatch.setattr(scheduler.pause, "trigger_blocked", lambda n, ln: paused["v"])
+    s = _FakeSched()
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 9, 59))
+    paused["v"] = True
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))  # due while paused: skipped
+    paused["v"] = False
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 2))  # resumed: 10:00 is not caught up
+    assert fired == []
+
+
+def _poll_and_cron_specs(projects_dir, tmp_path) -> None:
+    """Project a (polled first by name) with an on_pr loop, project b with a cron loop."""
+    step = '    steps:\n      - {type: shell, cmd: "true"}\n'
+    for name, trigger in (("a", "{type: on_pr, repo: o/a}"), ("b", '{type: cron, cron: "* * * * *"}')):
+        root = tmp_path / name
+        root.mkdir()
+        (projects_dir / f"{name}.fabrikant.yaml").write_text(
+            f"name: {name}\nroot: {root}\nloops:\n  l:\n    triggers:\n      - {trigger}\n" + step
+        )
+
+
+def _slow_polls(monkeypatch, s, events: list[str], took: float) -> None:
+    """Every PR poll of `s` takes `took` seconds on a fake monotonic clock."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock["t"])
+
+    def slow_poll(n, ln, spec, trig):
+        events.append(f"poll {n}/{ln}")
+        clock["t"] += took
+
+    monkeypatch.setattr(s, "_check_pr", slow_poll)
+
+
+def test_tick_evaluates_crons_of_all_projects_before_the_polls(projects_dir, tmp_path, monkeypatch):
+    """A slow poll of project a must not delay project b's cron in the same tick (#389)."""
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    events: list[str] = []
+    monkeypatch.setattr(scheduler, "_safe_run", lambda n, ln, t, **kw: events.append(f"cron {n}/{ln}"))
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, events, took=90)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert events == ["cron b/l", "poll a/l"]
+
+
+def test_tick_slower_than_threshold_logs_a_warning_with_the_slowest_trigger(
+    projects_dir, tmp_path, monkeypatch, capsys
+):
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, [], took=45)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert "WARNUNG: Scheduler-Tick dauerte 45 s (langsamster: a/l on_pr, 45 s)" in capsys.readouterr().out
+
+
+def test_tick_fast_does_not_warn(projects_dir, tmp_path, monkeypatch, capsys):
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    _recorded_cron(monkeypatch)
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, [], took=1)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert "Scheduler-Tick dauerte" not in capsys.readouterr().out
+
+
+def test_tick_poll_budget_defers_the_rest_to_the_next_tick_first(projects_dir, tmp_path, monkeypatch, capsys):
+    """Polls past the budget wait for the next tick and go first there: a slow repo cannot starve the others."""
+    _poll_and_cron_specs(projects_dir, tmp_path)
+    (projects_dir / "c.fabrikant.yaml").write_text(
+        f"name: c\nroot: {tmp_path / 'b'}\nloops:\n  l:\n    triggers:\n      - {{type: on_pr, repo: o/c}}\n"
+        '    steps:\n      - {type: shell, cmd: "true"}\n'
+    )
+    _recorded_cron(monkeypatch)
+    events: list[str] = []
+    s = _FakeSched()
+    _slow_polls(monkeypatch, s, events, took=scheduler.POLL_BUDGET_S)
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0))
+    assert events == ["poll a/l"]
+    assert "1 Trigger-Poll(s) laufen im nächsten Tick weiter" in capsys.readouterr().out
+    _tick_at_time(monkeypatch, s, datetime(2026, 12, 8, 10, 0, 30))
+    assert events == ["poll a/l", "poll c/l"]
 
 
 def _start_gate_spec(projects_dir, tmp_path) -> None:
@@ -364,6 +527,32 @@ def _write_run(num, status="pass", loop="l", project="p"):
     put_run(project, rec)
 
 
+def test_loop_run_triggers_reads_the_store():
+    """Trigger strings of one project/loop from the SQL store, optionally filtered by status (#62)."""
+    _write_run(1, status="running")
+    _write_run(2, status="pass")
+    _write_run(3, status="running", loop="other")
+    _write_run(4, status="running", project="q")
+    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1", "on_issue:#2"}
+    assert scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES) == {"on_issue:#1"}
+    assert scheduler.loop_run_triggers("missing", "l") == set()
+    assert scheduler.loop_run_triggers("../p", "l") == set()  # invalid project name: no query
+
+
+def test_loop_run_triggers_propagates_store_errors(monkeypatch):
+    """A DB error is not swallowed: an incomplete set would break the reconcile idempotence (double run)."""
+    from fabrikant.runstore import RunStoreError
+
+    _write_run(1)
+
+    def _down(*_args, **_kwargs):
+        raise SQLAlchemyError("db down")
+
+    monkeypatch.setattr(SqlRunStore, "_filter", _down)
+    with pytest.raises((RunStoreError, SQLAlchemyError)):
+        scheduler.loop_run_triggers("p", "l")
+
+
 def _mk_reconcile_test(monkeypatch, issues, **trig_extra):
     """Fake-API mit Pagination: liefert `issues` (älteste zuerst) seitenweise."""
     s = _FakeSched()
@@ -552,73 +741,6 @@ def test_skip_blocked_logs_only_on_change(monkeypatch, tmp_path, capsys):
     assert "#9, #10" in capsys.readouterr().out
 
 
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="running")
-    _write_run(2, status="pass")
-    (tmp_path / "p" / "broken.json").write_text("{nicht json")
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1", "on_issue:#2"}
-    assert scheduler.loop_run_triggers("p", "l", scheduler.ACTIVE_RUN_STATUSES) == {"on_issue:#1"}
-    assert scheduler.loop_run_triggers("missing", "l") == set()
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_unexpected_read_error_propagates(tmp_path, monkeypatch):
-    """Unerwartete Read-Fehler (z. B. PermissionError) propagieren — ein
-    unvollständiges Set würde die Reconcile-Idempotenz brechen (Doppel-Run)."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "boom.json").write_text("{}")
-
-    real_read_text = Path.read_text
-
-    def _boom(self, *args, **kwargs):
-        if self.name == "boom.json":
-            raise PermissionError("simulated")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", _boom)
-    with pytest.raises(PermissionError):
-        scheduler.loop_run_triggers("p", "l")
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_io_error_skipped(tmp_path, monkeypatch, capsys):
-    """I/O-Fehler (Datei zwischen glob und read gelöscht) werden übersprungen."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "gone.json").write_text("{}")
-
-    real_read_text = Path.read_text
-
-    def _gone(self, *args, **kwargs):
-        if self.name == "gone.json":
-            raise FileNotFoundError("simulated")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", _gone)
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1"}
-    out = capsys.readouterr().out
-    assert "gone.json" in out
-
-
-@pytest.mark.run_stores("json")
-def test_loop_run_triggers_wrong_toplevel_structure_skipped(tmp_path, monkeypatch, capsys):
-    """Syntaktisch gültiges JSON mit falscher Top-Level-Struktur (z. B. [],
-    null, String) wird übersprungen, statt mit AttributeError abzubrechen."""
-    monkeypatch.setattr(scheduler.config, "RUNS_DIR", tmp_path)
-    _write_run(1, status="pass")
-    (tmp_path / "p" / "list.json").write_text("[]")
-    (tmp_path / "p" / "null.json").write_text("null")
-    (tmp_path / "p" / "string.json").write_text('"boom"')
-    assert scheduler.loop_run_triggers("p", "l") == {"on_issue:#1"}
-    out = capsys.readouterr().out
-    assert "list.json" in out
-    assert "null.json" in out
-    assert "string.json" in out
-
-
 def test_check_issue_reconcile_unexpected_run_read_error_aborts_poll(monkeypatch, tmp_path, capsys):
     """Unerwarteter Fehler beim Lesen der Run-Records bricht den Reconcile-Poll
     ab (kein Feuer) — kein Doppel-Run, wenn ein Run-Record existiert."""
@@ -655,27 +777,6 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
     assert rec["status"] == "error"
     assert "stale" in rec["error"]
     assert rec["failure_kind"] == "interrupted"  # ADR 0035: Dead-Man's-Switch → interrupted
-
-
-@pytest.mark.run_stores("json")
-def test_stale_runs_write_is_atomic(runs_dir, projects_dir, monkeypatch):
-    """Crash beim Rename: alter Record bleibt intakt (kein 0-Byte-/Halb-Record)."""
-    from datetime import datetime
-
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    started = datetime.fromtimestamp(time.time() - 10 * 3600, tz=UTC).isoformat()
-    rec = {"id": "r1", "project": "p", "loop": "l", "status": "running", "started": started}
-    (d / "r1.json").write_text(json.dumps(rec))
-
-    def _boom(self, target):
-        raise OSError("simulated crash")
-
-    monkeypatch.setattr(Path, "replace", _boom)
-    monkeypatch.setattr(scheduler, "_notify", lambda spec, rec, **kw: [])
-    # I/O-Fehler beim Reap werden geschluckt (Run wird übersprungen), der alte Record bleibt intakt.
-    _FakeSched()._check_stale_runs()
-    assert json.loads((d / "r1.json").read_text()) == rec
 
 
 def test_stale_runs_increments_reaped_metric(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -732,21 +833,11 @@ def test_stale_runs_ignores_non_running(runs_dir, monkeypatch):
     assert rec["status"] == "pass"
 
 
-@pytest.mark.run_stores("json")
-def test_stale_runs_skips_corrupt(runs_dir, monkeypatch):
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "bad.json").write_text("{not json")
-    s = _FakeSched()
-    s._check_stale_runs()  # darf nicht crashen
-
-
 def _reap_stale() -> list:
     _FakeSched()._check_stale_runs()
     return []
 
 
-@pytest.mark.run_stores("sql")
 @pytest.mark.parametrize("reap", [_reap_stale, runs.reap_orphaned_runs], ids=["stale", "orphaned"])
 def test_reaping_rolls_back_when_the_db_write_fails(projects_dir, monkeypatch, reap):
     """A failing transaction leaves run and child rows untouched (SQL counterpart of the atomic rename)."""
@@ -843,8 +934,6 @@ def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     put_run("p", rec)
     put_run("p", appr)
     appr = stored_run("r2", "p")
-    if config.run_store_backend() == config.RUN_STORE_JSON:
-        (runs_dir / "p" / "broken.json").write_text("{nicht json")  # a broken record must not stop the reaper
     sent = []
     monkeypatch.setattr(scheduler, "_notify", lambda spec, r, **kw: sent.append(1) or [])
     assert runs.reap_orphaned_runs() == ["r1"]
@@ -859,24 +948,8 @@ def test_reap_orphaned_runs_restart(runs_dir, monkeypatch):
     assert active == {"on_pr:#2"}
 
 
-@pytest.mark.run_stores("json")
-def test_reap_orphaned_runs_write_failure_keeps_record(runs_dir, monkeypatch):
-    """Schlägt das atomare Schreiben fehl, bleibt der alte Record intakt und wird übersprungen."""
-    d = runs_dir / "p"
-    d.mkdir(parents=True, exist_ok=True)
-    rec = {"id": "r1", "project": "p", "loop": "l", "status": "running"}
-    (d / "r1.json").write_text(json.dumps(rec))
-
-    def boom(self, target):
-        raise OSError("rename failed")
-
-    monkeypatch.setattr(Path, "replace", boom)
-    assert runs.reap_orphaned_runs() == []
-    assert json.loads((d / "r1.json").read_text()) == rec
-
-
 def test_reap_orphaned_runs_no_runs_dir(tmp_path, monkeypatch):
-    from fabrikant import config, runs
+    from fabrikant import runs
 
     monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "missing")
     assert runs.reap_orphaned_runs() == []
@@ -914,3 +987,27 @@ def test_cron_chain_pending_tolerates_corrupt_store(monkeypatch, tmp_path):
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     spec = {"loops": {"l": {"triggers": [{"type": "cron", "cron": "* * * * *"}]}}}
     assert _cron_chain_pending("p", "l", spec) is False
+
+
+# ---------------------------------------------------------------- the stale check of decision requests (#378)
+def test_tick_checks_pending_requests_for_staleness_every_reconcile(projects_dir, monkeypatch):
+    from fabrikant import chat
+    from fabrikant.decisions import staleness
+
+    calls = []
+    monkeypatch.setattr(staleness, "reconcile_pending", lambda wake=None: calls.append(wake) or [])
+    s = _FakeSched()
+    for _ in range(scheduler.HUMAN_INPUT_RECONCILE_TICKS):
+        s.tick()
+    assert calls == [chat.wake_waiting_run]  # once per reconcile period, ending runs with the server's waker
+
+
+def test_a_failing_stale_check_never_stops_the_tick(monkeypatch, capsys):
+    from fabrikant.decisions import staleness
+
+    def broken(wake=None):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(staleness, "reconcile_pending", broken)
+    Scheduler._reconcile_stale_requests()
+    assert "database is locked" in capsys.readouterr().out

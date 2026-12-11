@@ -25,7 +25,7 @@ def _catalog(lang: str) -> dict[str, str]:
 
 
 def _app_js() -> str:
-    return (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    return "\n".join((WEB_DIR / name).read_text(encoding="utf-8") for name in ("app.js", "dashboard.js"))
 
 
 def _index_html() -> str:
@@ -121,6 +121,17 @@ def test_no_unused_catalog_keys():
             continue
         unused.append(key)
     assert not unused, "Unbenutzte Katalog-Keys: " + ", ".join(unused)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_inbox_kind_labels_are_unique(lang):
+    """#395: two kinds with one label read as one option twice in the inbox kind filter."""
+    labels: dict[str, list[str]] = {}
+    for key, value in _catalog(lang).items():
+        if key.startswith("inbox.kind."):
+            labels.setdefault(value, []).append(key)
+    dupes = {label: keys for label, keys in labels.items() if len(keys) > 1}
+    assert not dupes, f"{lang}: inbox.kind.* labels used twice: {dupes}"
 
 
 def test_langtoggle_button_exists_in_index_html():

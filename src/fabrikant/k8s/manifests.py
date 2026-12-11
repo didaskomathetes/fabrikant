@@ -19,6 +19,7 @@ links.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from typing import Any
@@ -146,6 +147,27 @@ def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
             env[name] = value
             env[name.lower()] = value
     return env
+
+
+# The steps chart's ConfigMap with the installation's one egress allowlist value (ADR 0051, amendment 2026-12-10).
+# Its name mirrors the chart helper `steps.allowlistConfigMap`: an installation is a label value (may carry '_' and
+# uppercase), so it is slugged to DNS-1123 and a short hash of the raw value keeps `Prod`/`prod` or `a_b`/`a.b` apart.
+_CONFIGMAP_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_CONFIGMAP_HASH_LEN = 8
+
+
+def _configmap_slug(installation: str) -> str:
+    """installation → lowercase, every run outside ``[a-z0-9]`` one ``-``, then ``-`` + the first
+    :data:`_CONFIGMAP_HASH_LEN` hex digits of the SHA-256 of the raw installation (mirrors the chart)."""
+    digest = hashlib.sha256(installation.encode("utf-8")).hexdigest()[:_CONFIGMAP_HASH_LEN]
+    return f"{_CONFIGMAP_SLUG_RE.sub('-', installation.lower())}-{digest}"
+
+
+def allowlist_configmap(settings: K8sSettings) -> str:
+    """Name of the steps chart's ConfigMap that holds the installation's one egress allowlist value
+    (``egressProxy.allowlist``): the proxy's init container renders the filter from it, and the server's
+    pre-flight check reads it through the API (:meth:`fabrikant.k8s.runtime.KubernetesRuntime.egress_allowlist_env`)."""
+    return f"{_configmap_slug(settings.installation)}-egress-allowlist"
 
 
 def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict[str, Any]:

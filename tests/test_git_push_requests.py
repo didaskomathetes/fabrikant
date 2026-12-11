@@ -19,9 +19,10 @@ from pathlib import Path
 import pytest
 from test_apicommit import FakeGitHub
 
-from fabrikant import apicommit, config, gitops, pushpolicy, specs
-from fabrikant.decisions import git_push, owner, service, store
-from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
+from fabrikant import apicommit, chat, config, gitops, pushpolicy, specs
+from fabrikant.decisions import api as decision_api
+from fabrikant.decisions import git_push, owner, service, staleness, store
+from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid, StaleCheckFailed
 from fabrikant.decisions.owner import EffectOwner
 from fabrikant.engine import run_loop
 from fabrikant.failures import GitError
@@ -358,14 +359,123 @@ def test_moved_remote_makes_the_request_stale(host, projects_dir):
     # Someone creates the branch on the remote meanwhile.
     _git(repo, "push", "-q", "origin", "main:refs/heads/feat")
 
-    decided = service.respond(request_id, "approve", actor=OPERATOR, wake=_resume)
+    decided = service.respond(request_id, "approve", actor=OPERATOR, wake=chat.wake_waiting_run)
 
     assert decided.status is S.STALE and "now exists" in (decided.result or "")
+    assert decided.decided_by == staleness.STALE_ACTOR and decided.decided_at
     assert minted == []
-    push = next(s for s in get_run(rec["id"], "dp")["steps"] if s["name"] == "push")
-    assert push["status"] == "fail" and "stale" in push["summary"]
+    ended = get_run(rec["id"], "dp")
+    assert ended["status"] == "rejected"  # ended, never resumed into the push: the next trigger redoes the work
+    assert "went stale" in _run_log("dp", rec["id"])
     with pytest.raises(RequestConflict):
         service.respond(request_id, "approve", actor=OPERATOR)
+
+
+def _run_log(project: str, run_id: str) -> str:
+    return (config.RUNS_DIR / project / f"{run_id}.log").read_text(encoding="utf-8")
+
+
+def _existing_branch_request(host, projects_dir) -> tuple[dict, str]:
+    """A run that pushes to the existing remote branch ``feat`` waits on its git_push request (the live case of
+    #378: an open PR's branch)."""
+    repo, _origin, _fake, _minted = host
+    _git(repo, "push", "-q", "origin", "main:refs/heads/feat")
+    _spec(projects_dir, repo)
+    rec = run_loop("dp", "s")
+    request_id = rec["approval"]["decision_request"]
+    assert service.get(request_id).subject["new_branch"] is False
+    return rec, request_id
+
+
+def _move_remote_branch(repo: Path) -> str:
+    """pr-sync merged main into the PR branch: the remote branch moves past the request's base."""
+    _git(repo, "checkout", "-q", "-b", "sync", "origin/feat")
+    _write(repo, "synced.txt", "from main\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "merge main")
+    _git(repo, "push", "-q", "origin", "sync:refs/heads/feat")
+    return _git(repo, "rev-parse", "sync")
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_moved_branch_is_stored_stale_on_read_and_ends_the_run(host, projects_dir):
+    repo, _origin, _fake, minted = host
+    rec, request_id = _existing_branch_request(host, projects_dir)
+    assert service.detail(request_id, wake=chat.wake_waiting_run)["status"] == "pending"
+    moved = _move_remote_branch(repo)
+
+    detail = service.detail(request_id, wake=chat.wake_waiting_run)
+
+    assert detail["status"] == "stale" and moved[:12] in detail["stale_reason"]
+    stored = service.get(request_id)
+    assert stored.status is S.STALE and stored.result == detail["stale_reason"] and stored.decided_at
+    ended = get_run(rec["id"], "dp")
+    assert ended["status"] == "rejected" and "went stale" in _run_log("dp", rec["id"])
+    listed = decision_api.list_payload({"status": "stale"})["items"]
+    assert [(i["id"], i["stale_reason"]) for i in listed] == [(request_id, stored.result)]
+    assert decision_api.list_payload({})["items"] == []  # no longer pending
+    with pytest.raises(RequestConflict):
+        service.respond(request_id, "approve", actor=OPERATOR)
+    assert minted == []
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_the_reconcile_stores_a_moved_branch_stale_and_ends_the_run(host, projects_dir):
+    repo, _origin, _fake, _minted = host
+    rec, request_id = _existing_branch_request(host, projects_dir)
+    assert staleness.reconcile_pending(wake=chat.wake_waiting_run) == []  # current: untouched
+    _move_remote_branch(repo)
+
+    assert staleness.reconcile_pending(wake=chat.wake_waiting_run) == [request_id]
+
+    assert service.get(request_id).status is S.STALE
+    assert get_run(rec["id"], "dp")["status"] == "rejected"
+    assert staleness.reconcile_pending(wake=chat.wake_waiting_run) == []  # once
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_a_host_error_never_marks_stale(host, projects_dir, monkeypatch):
+    rec, request_id = _existing_branch_request(host, projects_dir)
+    calls: list[str] = []
+
+    def unreachable(self, branch):
+        calls.append(branch)
+        raise GitError("git ls-remote failed: Could not resolve host: github.com", "")
+
+    monkeypatch.setattr(git_push.Project, "remote_head", unreachable)
+
+    assert staleness.reconcile_pending(wake=chat.wake_waiting_run) == []
+    detail = service.detail(request_id, wake=chat.wake_waiting_run)
+    assert detail["status"] == "pending" and "could not check" in detail["stale_reason"]
+    with pytest.raises(StaleCheckFailed):
+        service.respond(request_id, "approve", actor=OPERATOR, wake=chat.wake_waiting_run)
+    assert service.get(request_id).status is S.PENDING
+    assert get_run(rec["id"], "dp")["status"] == "needs_approval"
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_host_lookups_are_cached_per_reconcile_poll(host, projects_dir, monkeypatch):
+    _rec, first = _existing_branch_request(host, projects_dir)
+    second = service.create(
+        "git_push",
+        dict(service.get(first).subject),
+        actor=Actor.agent("run:x"),
+        project="dp",
+        run_id=service.get(first).run_id,
+        blocks=False,
+    )
+    asked: list[str] = []
+    real = git_push.Project.remote_head
+
+    def counting(self, branch):
+        asked.append(branch)
+        return real(self, branch)
+
+    monkeypatch.setattr(git_push.Project, "remote_head", counting)
+
+    assert staleness.reconcile_pending() == []
+    assert asked == ["feat"]  # two requests on one branch: one lookup per poll
+    assert {service.get(first).status, service.get(second.id).status} == {S.PENDING}
 
 
 @pytest.mark.usefixtures("runs_dir")
@@ -538,19 +648,6 @@ def test_patch_that_does_not_apply_is_refused(project):
 def test_malformed_subjects_are_refused(project, override, match):
     with pytest.raises(RequestInvalid, match=match or None):
         _create({**_subject(project, _patch(project, "app.py", "a\n")), **override})
-
-
-@pytest.mark.run_stores("json")
-def test_git_step_fails_clearly_without_the_sql_store(host, monkeypatch, tmp_path):
-    repo = host[0]
-    policy = pushpolicy.PushPolicy.from_spec({"protected_paths": [{"paths": [".github/"], "action": "decide"}]})
-    monkeypatch.setattr(pushpolicy, "current_policy", lambda: policy)
-    _write(repo, WORKFLOW, "on: push\n")
-    res = git_step._step_git(
-        {"project": "dp", "run_id": "r1", "workdir": str(repo)},
-        {"branch": "feat", "commit": {"message": "c"}, "push": True},
-    )
-    assert res["ok"] is False and "SQL run store" in res["summary"]
 
 
 def test_withdraw_by_source_or_operator_only(project):

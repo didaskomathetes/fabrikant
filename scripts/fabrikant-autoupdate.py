@@ -21,13 +21,11 @@ Exit 0 = up to date or restarted or deferred until idle; != 0 = error
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from pathlib import Path
 
 FABRIKANT_HOME = Path(__file__).resolve().parent.parent
-RUNS_DIR = FABRIKANT_HOME / "runs"
 SERVE_COMMIT_FILE = FABRIKANT_HOME / "state" / "serve-commit"
 REMOTE = "origin"
 BRANCH = "main"
@@ -72,32 +70,20 @@ def serve_commit() -> str | None:
         return None
 
 
-def busy_runs(runs_dir: Path | None = None) -> list[str]:
-    """Run IDs with a status from BUSY_STATUSES, from the run store of the installation
-    (`FABRIKANT_RUN_STORE`, ADR 0034); `runs_dir` forces the JSON files there.
+def busy_runs() -> list[str]:
+    """Run IDs with a status from BUSY_STATUSES, from the SQL run store of the installation
+    (ADR 0034; read only — no migration, the running service owns the schema).
 
-    JSON: broken records are ignored. SQL: read only (no migration, the running service owns
-    the schema); an unreadable database raises RuntimeError."""
+    An unreadable database raises RuntimeError."""
     # Imported here, after `pull` and `uv sync`: a broken import must not keep a fix from being pulled.
     from fabrikant import config
+    from fabrikant.runstore import RunStoreError
+    from fabrikant.runstore_sql import peek_run_ids
 
-    if runs_dir is None and config.run_store_backend() == config.RUN_STORE_SQL:
-        from fabrikant.runstore import RunStoreError
-        from fabrikant.runstore_sql import peek_run_ids
-
-        try:
-            return peek_run_ids(config.db_url(), BUSY_STATUSES)
-        except RunStoreError as e:
-            raise RuntimeError(f"cannot read the run store: {e}") from e
-    busy = []
-    for f in (runs_dir or RUNS_DIR).glob("*/*.json"):
-        try:
-            rec = json.loads(f.read_text())
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        if isinstance(rec, dict) and rec.get("status") in BUSY_STATUSES:
-            busy.append(f.stem)
-    return busy
+    try:
+        return peek_run_ids(config.db_url(), BUSY_STATUSES)
+    except RunStoreError as e:
+        raise RuntimeError(f"cannot read the run store: {e}") from e
 
 
 def main() -> int:

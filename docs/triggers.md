@@ -7,7 +7,18 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
 - **cron** — 5 fields (`min hour dom mon dow`, `*`, `*/n`, `a-b`, lists). `on_start: true` additionally fires
   once after server start (or on the first tick after a resume) — e.g. for `token-refresh`, so that after a
   server pause no loop starts with an expired 1h token. Until this run is done (max. 2 min), the project's other
-  triggers (cron, file, issue and PR polls) wait
+  triggers (cron, file, issue and PR polls) wait.
+  **Catch-up (#389):** the scheduler remembers the minute it last evaluated each cron trigger. If a tick took longer
+  than a minute and jumped over a due minute (say `:00` of `*/30`), the next tick fires it late, once, and logs
+  `cron <project>/<loop> fired late by N s`. Several minutes missed in one gap fire once (the latest). The look-back
+  is bounded to twice the cron's shortest interval (1 h if that can't be computed), so a long gap fires at most once.
+  There is no catch-up for the time before the server started or while the loop was paused or disabled: the first
+  evaluation then counts only the current minute. For loops like `token-refresh`, combine the schedule with
+  `on_start: true`; that covers the restart and the resume, catch-up covers slow ticks while the server runs.
+  Each tick evaluates the cron triggers of all projects before any polls; the polls (file, issue, PR, Slack) stop
+  20 s after the tick start, and the rest continue first in the next tick. A tick slower than 30 s logs a warning
+  with its slowest trigger. `GET /api/schedule` shows per cron loop `next_due` and `last_fire` (`at`, `due`,
+  `late_s`, since server start)
 - **on_file** — fires when a file in the glob (relative to `root`) changes and has been stable for `debounce`
   seconds
 - **on_issue** — polls the code host, GitHub or GitLab (`repo` from spec or trigger, optional `labels`), starts the loop for every new
@@ -178,8 +189,15 @@ After every run whose status is in `events`:
   `config.py`: `ALERT_OPEN_ISSUES_PAGE` (max. 100), `ALERT_LOOKUP_MAX_PAGES`, `ALERT_FP_LEN`,
   `ALERT_REASON_CAP` (details: ADR 0025)
 - **log_tail policy:** known secrets (env/token files) are already masked in the log; in addition
-  fabrikant redacts bearer/API/AWS keys, private key blocks and `key=`/`token=` assignments to
-  `[REDACTED]` (switch `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
-  warning). Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
+  fabrikant redacts bearer/API/AWS keys, private key blocks, `key=`/`token=` assignments **and long
+  base64/hex token shapes** (default-deny; commit SHAs stay) **and PII** (absolute paths under
+  deployment roots such as `/data/…` and `/home/<user>/…`, local hostnames — `localhost`, bare names
+  with a port like `gpu01:8080`, names under a self-hosted suffix like `*.duckdns.org`, `*.ts.net`,
+  `*.internal`, private/loopback/CGNAT IPs incl. IPv6 unique-local, email addresses and `user@host`)
+  to `[REDACTED]` — in the log tail (issue body, slack, webhook) and in the issue title (switch
+  `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
+  warning). Bare hostnames without port and everything else you want scrubbed (e.g. your subdomain):
+  `FABRIKANT_REDACT_PATTERNS`, one regex per line.
+  Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
 
 Test: `fabrikant alert test [--project X]` or `alert test` in the chat.

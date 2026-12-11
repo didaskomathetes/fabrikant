@@ -11,10 +11,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import sys
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -59,7 +58,7 @@ def is_source_checkout(root: Path) -> bool:
 
 
 def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, cwd: Path | None = None) -> Path:
-    """Writable installation home (runs, state, sessionlog, `fabrikant.env`), ADR 0069.
+    """Writable installation home (run logs, state incl. the default SQLite run store, `fabrikant.env`), ADR 0069.
 
     `FABRIKANT_HOME` wins; then a directory scaffolded by `fabrikant init` (the cwd holds a `fabrikant.env`);
     a source checkout uses its own root (legacy/dev mode); an installed wheel falls back to
@@ -252,6 +251,10 @@ ALERT_REASON_CAP = 200
 ALERT_LOOKUP_MAX_PAGES = 50
 # Alert (notify): redact log_tail pattern-based before sending (ADR 0026).
 ALERT_LOG_REDACTION = True
+# Operator-defined redaction patterns for alert texts (secrets.redact_alert_text): one regex per
+# line or `;`-separated; every match is replaced with `[REDACTED]` before an alert is posted
+# (e.g. the operator's own subdomain). Invalid patterns are skipped with a warning.
+REDACT_PATTERNS_ENV = "FABRIKANT_REDACT_PATTERNS"
 STEP_TYPES = (
     "shell",
     "git",
@@ -294,43 +297,32 @@ WORKTREE_STEP_TYPES = ("git", "pr", "agent", "review", "pr_review")
 # Workdir for loops without worktree: empty directory per run (ADR 0020).
 SCRATCH_DIR = STATE_DIR / "scratch"
 
-# Run store (ADR 0034): backend and DB URL, read at call time (tests set the env).
-# Default `sql` (switch #278, existing data via `fabrikant migrate-runs`); `json` = old run-JSON storage.
+# Run store (ADR 0034): the SQL store is the only backend (the JSON backend was removed, #62).
+# A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` fails at startup instead of pretending
+# an empty history.
 RUN_STORE_ENV = "FABRIKANT_RUN_STORE"
-RUN_STORE_JSON = "json"
-RUN_STORE_SQL = "sql"
-RUN_STORE_BACKENDS = (RUN_STORE_JSON, RUN_STORE_SQL)
+SESSIONLOG_ENV = "FABRIKANT_SESSIONLOG"
+# Removed variable → its rejection text for a leftover value (each points at `fabrikant migrate-runs`).
+REMOVED_RUN_STORE_ENVS: dict[str, Callable[[str], str]] = {
+    RUN_STORE_ENV: lambda value: t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value),
+    SESSIONLOG_ENV: lambda value: t("config.sessionlog_env_removed", env=SESSIONLOG_ENV, value=value),
+}
 DB_URL_ENV = "FABRIKANT_DB_URL"
 DB_FILENAME = "fabrikant.db"
 # SQLite: wait this long (ms) for a write lock of another process instead of failing immediately.
 SQLITE_BUSY_TIMEOUT_MS = 10_000
 
 
-def run_store_backend() -> str:
-    """Active run store backend from ``FABRIKANT_RUN_STORE`` (default ``sql``); unknown → ValueError."""
-    backend = os.environ.get(RUN_STORE_ENV, RUN_STORE_SQL).strip().lower() or RUN_STORE_SQL
-    if backend not in RUN_STORE_BACKENDS:
-        raise ValueError(
-            t("config.expected_one_of", v1=RUN_STORE_ENV, backend=backend, v3=", ".join(RUN_STORE_BACKENDS))
-        )
-    return backend
+def reject_run_store_env() -> None:
+    """Fail when a removed run-store variable (``REMOVED_RUN_STORE_ENVS``) is still set (#62).
 
-
-def run_store_deprecation() -> str | None:
-    """Warning for the deprecated JSON backend (removal: #62), or None if it isn't selected.
-
-    Reads the raw value, so that an unknown value is still only reported when the store is used.
-    """
-    if os.environ.get(RUN_STORE_ENV, "").strip().lower() != RUN_STORE_JSON:
-        return None
-    return t("config.run_store_json_deprecated", env=RUN_STORE_ENV, value=RUN_STORE_JSON)
-
-
-def warn_deprecated_run_store() -> None:
-    """Print :func:`run_store_deprecation` to stderr (stdout carries command output and MCP messages)."""
-    warning = run_store_deprecation()
-    if warning:
-        print(f"⚠ {warning}", file=sys.stderr)
+    Any non-blank value fails — including ``FABRIKANT_RUN_STORE=sql`` (the default, so setting it is
+    redundant) — with a pointer to ``fabrikant migrate-runs`` for history that was never imported.
+    The CLI exempts that command: the escape hatch the hint points at must not be blocked by the guard."""
+    for env, rejection in REMOVED_RUN_STORE_ENVS.items():
+        value = os.environ.get(env, "").strip()
+        if value:
+            raise ValueError(rejection(value))
 
 
 def db_url() -> str:
@@ -513,15 +505,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _S,
         "Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off",
     ),
-    EnvVar("FABRIKANT_RUN_STORE", _R, "`sql`, or the deprecated `json`", "`sql`"),
     EnvVar(
         "FABRIKANT_DB_URL",
         _R,
-        "SQLAlchemy URL of the SQL run store; may contain a password",
+        "SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password",
         "SQLite under the state directory",
         secret=True,
     ),
-    EnvVar("FABRIKANT_SESSIONLOG", _R, "Session log file of the JSON run store", "`$FABRIKANT_HOME/sessionlog.db`"),
     EnvVar(
         "FABRIKANT_SECRET_KEY",
         _R,
@@ -551,6 +541,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
     ),
     EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
+    EnvVar(
+        "FABRIKANT_REDACT_PATTERNS",
+        _R,
+        "Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; "
+        "matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains)",
+    ),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),
@@ -576,6 +572,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_<NAME>_CLI", _L, "Command-line provider instead of a URL"),
     EnvVar("FABRIKANT_LLM_<NAME>_MODEL", _L, "Model of the provider"),
     EnvVar("FABRIKANT_LLM_<NAME>_KEY", _L, "API key of an HTTP provider", secret=True),
+    EnvVar(
+        "FABRIKANT_LLM_<NAME>_SUBSCRIPTION",
+        _L,
+        "Any value declares the connection's opencode account a subscription (Go) login — the "
+        "sandboxed opencode backend records runs on a built-in `opencode` connection as "
+        "`subscription` billing (the sandbox has no opencode login of its own)",
+    ),
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
@@ -652,6 +655,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_IMAGE_<NAME>",
+        _X,
+        "Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
+        "images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09)",
+    ),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
     EnvVar("FABRIKANT_SANDBOX_CPUS", _X, "CPU limit per container", "`2`"),
     EnvVar("FABRIKANT_SANDBOX_PIDS_LIMIT", _X, "Process limit per container", "`512`"),

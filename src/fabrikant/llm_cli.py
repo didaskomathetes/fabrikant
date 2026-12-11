@@ -53,10 +53,12 @@ from urllib.parse import urlsplit
 from . import config, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
-from .backends.copilot import CopilotBackend
+from .backends.copilot import COPILOT_NO_TOOLS, CopilotBackend
 from .backends.opencode_cli import (
     CONFIG_CONTENT_VAR,
     ISOLATION_ENV,
+    OPENCODE_BUILTIN_HOST,
+    OPENCODE_BUILTIN_PROVIDER_IDS,
     OpenCodeCliBackend,
     opencode_model_ref,
 )
@@ -81,9 +83,6 @@ MCP_SERVER_NAME = "fabrikant"
 MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
 _MCP_URL_SCHEMES = ("http", "https")
 _MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_]+")
-#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
-#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
-COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
 _CLAUDE_MCP_FORMAT = (
     '{"mcpServers":{"' + MCP_SERVER_NAME + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"}}}}'
@@ -242,6 +241,13 @@ class _OpenCodeChat(OpenCodeCliBackend):
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         # No connection lookup (the agent backend's `<connection>/<model>`): the provider is already resolved.
         return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+    def _egress_host(self) -> str:
+        # The refused connection's host, for the egress refusal hint: the chat model's provider — the built-in
+        # provider routes via opencode.ai; any other provider (an opencode login's) has no host we know, so the
+        # hint then names only the setting.
+        provider = self.model.partition("/")[0]
+        return OPENCODE_BUILTIN_HOST if provider in OPENCODE_BUILTIN_PROVIDER_IDS else ""
 
     def _env(self) -> dict:
         env = {CONFIG_CONTENT_VAR: opencode_chat_config(self.model, self.system_ref), **ISOLATION_ENV}
@@ -420,5 +426,7 @@ def complete(
         failure = from_result(res)
         if failure.kind is FailureKind.UNKNOWN:
             failure = classify_agent_output(text)
+        # The egress refusal hint (if any) is already in the text: the session's poll appends it once
+        # (`_oneshot._annotate_refusal`, the setting of the session's egress profile).
         raise LlmCliError(f"{cli}: {text or 'fehlgeschlagen'}", failure.kind, failure.retry_after)
     return res.get("text") or "", res.get("tokens") or {}

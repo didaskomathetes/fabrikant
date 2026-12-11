@@ -1,7 +1,7 @@
-"""Run records: run slots (max_parallel, dedup, priority), directories, list/get.
+"""Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
-Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034) — JSON or
-SQL backend. Run logs (``runs/<project>/<id>.log``) remain files."""
+Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
+only). Run logs (``runs/<project>/<id>.log``) remain files."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import TypedDict
 
 from . import config, metrics, run_lease, sessionlog
 from .i18n import t
-from .runmodel import Run, RunStatus, StepStatus
+from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
 from .safepath import path_below
 
@@ -108,6 +108,9 @@ _active_keys: set[tuple[str, str, str]] = set()
 # Priority waiters per scope (approved resumes, queued manual runs): new
 # trigger runs yield to them, otherwise they starve (ADR 0015).
 _priority_waiters: dict[str, int] = {}
+# Blocking (queued) claims per (project, loop): trigger runs of a loop with its own `max_parallel` yield to them,
+# and the schedule view shows them as the loop's waiting runs (ADR 0028, amendment 2026-12-08).
+_loop_waiters: dict[tuple[str, str], int] = {}
 
 
 def max_parallel_for(project: str, spec: dict | None = None) -> int:
@@ -148,6 +151,36 @@ def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
         for name, lp in loops.items()
         if isinstance(lp, dict) and isinstance((group := lp.get("exclusive_group")), str) and group
     }
+
+
+def loop_limits(project: str, spec: dict | None = None) -> dict[str, int]:
+    """Loop → its own `max_parallel` (loops without one are left out): at most that many runs of the loop at once,
+    across all issues/PRs, on top of the project's limit. Applies to every loop of the project, also
+    ``worktree: false`` and ``lane: system`` loops. Process-local like the project slots (ADR 0028)."""
+    from .specs import load_projects
+
+    try:
+        if spec is None:
+            spec = load_projects().get(project) or {}
+    except (OSError, ValueError) as e:
+        log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
+        return {}
+    loops = spec.get("loops") or {}
+    if not isinstance(loops, dict):
+        return {}
+    return {
+        name: limit
+        for name, lp in loops.items()
+        if isinstance(lp, dict)
+        and isinstance((limit := lp.get("max_parallel")), int)
+        and not isinstance(limit, bool)
+        and limit >= 1
+    }
+
+
+def loop_running(project: str, loop: str) -> int:
+    """Claimed (running) runs of a loop in this process (call under `_slots_cond`); dedup makes keys unique."""
+    return sum(1 for p, lp, _ in _active_keys if p == project and lp == loop)
 
 
 def _group_busy(key: tuple[str, str, str], groups: Mapping[str, str]) -> bool:
@@ -235,14 +268,35 @@ class _ClaimRequest:
     groups: Mapping[str, str]  # loop -> exclusive_group
     blocking: bool
     exclude_run_id: str | None
+    loop_limit: int | None = None  # the loop's own max_parallel; None = no loop limit
 
-    def is_free(self) -> bool:
-        """No active run holds the key or its group and a slot is available (call under `_slots_cond`)."""
+    def _free_apart_from_loop_limit(self) -> bool:
         project = self.key[0]
         return (
             self.key not in _active_keys
             and not _group_busy(self.key, self.groups)
             and (self.limit is None or _slots_used.get(project, 0) < self.limit)
+        )
+
+    def _loop_full(self) -> bool:
+        return self.loop_limit is not None and loop_running(self.key[0], self.key[1]) >= self.loop_limit
+
+    def is_free(self) -> bool:
+        """No active run holds the key or its group and a project and loop slot is available
+        (call under `_slots_cond`)."""
+        return self._free_apart_from_loop_limit() and not self._loop_full()
+
+    def waits_for_loop_slot_only(self) -> bool:
+        """Only the loop's own limit is in the way (call under `_slots_cond`): the claim then waits without
+        holding back trigger runs of the project's other loops."""
+        return self._loop_full() and self._free_apart_from_loop_limit()
+
+    def must_yield(self) -> bool:
+        """A non-blocking claim yields to queued claims of its scope, and to queued runs of its own loop if
+        the loop has a limit (call under `_slots_cond`)."""
+        project, loop, _ = self.key
+        return bool(
+            _priority_waiters.get(self.scope) or (self.loop_limit is not None and _loop_waiters.get((project, loop)))
         )
 
     def paused_loops(self) -> list[str]:
@@ -280,7 +334,7 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float) -> None:
+def _wait_without_priority(scope: str, seconds: float | None) -> None:
     """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
     can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
     _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
@@ -299,10 +353,14 @@ def _take(request: _ClaimRequest) -> bool:
     retry = _StoreRetry(request.key[0], request.blocking)
     while True:
         with _slots_cond:
-            if not (request.is_free() and (request.blocking or not _priority_waiters.get(request.scope))):
+            if not (request.is_free() and (request.blocking or not request.must_yield())):
                 if not request.blocking:
                     return False
-                _slots_cond.wait()
+                if request.waits_for_loop_slot_only():
+                    # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
+                    _wait_without_priority(request.scope, None)
+                else:
+                    _slots_cond.wait()
                 continue
             seen = _release_seq
         pause_for = 0.0
@@ -319,7 +377,7 @@ def _take(request: _ClaimRequest) -> bool:
                 continue
             if seen != _release_seq or not request.is_free():
                 continue
-            if not request.blocking and _priority_waiters.get(request.scope):
+            if not request.blocking and request.must_yield():
                 return False
             _active_keys.add(request.key)
             if request.limit is not None:
@@ -336,7 +394,8 @@ def claim_run(
     registered: bool = False,
     exclude_run_id: str | None = None,
 ) -> RunClaim | None:
-    """Reserves a run (ADR 0028): dedup, `exclusive_group` and slot (max_parallel, worktree loops only).
+    """Reserves a run (ADR 0028): dedup, `exclusive_group`, project slot (max_parallel, worktree loops only) and
+    loop slot (the loop's own max_parallel, :func:`loop_limits`, every loop).
 
     None if for loop + issue/PR a run is already active or paused
     (`needs_approval`) (dedup), another loop of the same `exclusive_group` runs for this
@@ -352,10 +411,13 @@ def claim_run(
     (same `exclusive_group`) is paused for approval on the same issue/PR; it
     does not count as a priority waiter meanwhile. `exclude_run_id` (resume):
     the resumed run itself does not block its own claim. A blocking claim
-    retries run-store errors and raises after `CLAIM_STORE_MAX_ATTEMPTS`."""
+    retries run-store errors and raises after `CLAIM_STORE_MAX_ATTEMPTS`. A blocking claim that waits only
+    for a loop slot does not hold back trigger runs of other loops."""
     scope = lock_key(project, loop)
     if blocking and not registered:
         mark_priority_waiter(scope, +1)
+    if blocking:
+        _mark_loop_waiter(project, loop, +1)
     try:
         resumed = _read_resumed(exclude_run_id, project, _StoreRetry(project, blocking)) if exclude_run_id else None
         item = ((resumed or {}).get("vars") or {}).get(CLAIM_KEY_VAR) or claim_item(variables)
@@ -366,13 +428,25 @@ def claim_run(
             groups=exclusive_groups(project) if item else {},
             blocking=blocking,
             exclude_run_id=exclude_run_id,
+            loop_limit=loop_limits(project).get(loop),
         )
         if not _take(request):
             return None
     finally:
         if blocking:
             mark_priority_waiter(scope, -1)
+            _mark_loop_waiter(project, loop, -1)
     return RunClaim(project, scope, request.key)
+
+
+def _mark_loop_waiter(project: str, loop: str, delta: int) -> None:
+    """Count queued (blocking) claims of a loop (+1 while it waits, -1 when it got or gave up its claim)."""
+    with _slots_cond:
+        n = _loop_waiters.get((project, loop), 0) + delta
+        if n > 0:
+            _loop_waiters[(project, loop)] = n
+        else:
+            _loop_waiters.pop((project, loop), None)
 
 
 def has_priority_waiter(scope: str) -> bool:
@@ -386,12 +460,14 @@ def slot_snapshot() -> dict:
 
     `slots_used`/`priority_waiters` per scope, `active` = active (project, loop,
     dedupe) keys — the UI can derive from them what a waiting run is
-    concretely waiting for (slot free? same loop+issue active?)."""
+    concretely waiting for (slot free? same loop+issue active?). `loop_waiters` = queued runs per
+    ``project::loop`` (manual/chat/API runs, approved resumes)."""
     with _slots_cond:
         return {
             "slots_used": dict(_slots_used),
             "active": [list(k) for k in _active_keys],
             "priority_waiters": {k: v for k, v in _priority_waiters.items() if v},
+            "loop_waiters": {f"{p}{LOCK_KEY_SEP}{lp}": n for (p, lp), n in _loop_waiters.items() if n},
         }
 
 
@@ -404,7 +480,8 @@ def runs_dir_for(project: str) -> Path:
 def load_runs(project: str | None = None) -> list[Run]:
     """Typed runs of all or one project (unsorted); unloadable records are skipped.
 
-    Read path of the :class:`~fabrikant.runstore.RunStore`; ``project`` is the directory name. Unloadable
+    Read path of the run store (:class:`~fabrikant.runstore.BaseRunStore`); ``project`` is the directory name.
+    Unloadable
     records (with reason) are provided by ``STORE.load_report()``."""
     return STORE.load_all(project)
 
@@ -415,12 +492,13 @@ def find_run(run_id: str, project: str | None = None) -> Run | None:
 
 
 def pending_approval_runs(project: str | None = None) -> list[Run]:
-    """Runs in status ``needs_approval`` (approval open or queued), newest first.
+    """Runs that wait for a human decision (:func:`awaits_human`; not the approved ones waiting for a slot), newest
+    first.
 
     Typed counterpart to :func:`pending_approvals` (``list[dict]``). The dict-based
     function is replaced by this one in step 2 (ADR 0034, #276) and removed —
     callers should use :func:`pending_approval_runs`."""
-    out = [r for r in load_runs(project) if r.status is RunStatus.NEEDS_APPROVAL]
+    out = [r for r in load_runs(project) if awaits_human(r)]
     out.sort(key=lambda r: r.started, reverse=True)
     return out
 
@@ -432,6 +510,7 @@ class LastRun(TypedDict):
     finished: str
     id: str
     failure_kind: str
+    approval_queued: str  # set: approved, waiting for a slot (:func:`is_queued_resume`); "" otherwise
 
 
 def last_run_per_loop(runs: Iterable[Run]) -> dict[str, LastRun]:
@@ -452,25 +531,35 @@ def last_run_per_loop(runs: Iterable[Run]) -> dict[str, LastRun]:
             "finished": r.finished,
             "id": r.id,
             "failure_kind": r.failure_kind.value if r.failure_kind else "",
+            "approval_queued": r.approval_queued if is_queued_resume(r) else "",
         }
         for loop, r in newest.items()
     }
 
 
-def _started_key(r: dict) -> str:
-    """Sort key: `started` as string (damaged non-strings sort as empty)."""
+def _list_key(r: dict) -> tuple[str, str, str]:
+    """Sort key of ``list_runs``: (started, project, id) — the fields of :func:`runquery.sort_key`.
+
+    Started alone leaves runs that began at the same instant in storage scan order (glob order of
+    the JSON directory, SQLite natural order): the list would flip between calls and machines.
+    The project/id tie-break makes it deterministic — newest first, id descending among equal
+    timestamps."""
     started = r.get("started")
-    return started if isinstance(started, str) else ""
+    return (
+        started if isinstance(started, str) else "",
+        str(r.get("project") or ""),
+        str(r.get("id") or ""),
+    )
 
 
 def list_runs(project: str | None = None, limit: int | None = 50) -> list[dict]:
     """Run records (without steps_output), newest first; limit=None = all."""
-    # Collect all runs, then sort globally by start time and only then
+    # Collect all runs, then sort globally by (started, project, id) and only then
     # truncate. (Formerly: early return per project directory → with several
     # projects the "newest" of the first directory came first, no matter
     # how old they were.)
     out = STORE.load_records(project)
-    out.sort(key=_started_key, reverse=True)
+    out.sort(key=_list_key, reverse=True)
     return out[:limit]
 
 
@@ -490,15 +579,135 @@ def parse_runs(records: Iterable[dict], project: str) -> list[Run]:
     return out
 
 
+def awaits_human(run: Mapping | Run) -> bool:
+    """The run waits for a human decision: paused (``needs_approval``) and not yet approved.
+
+    An approved run whose resume waits for a free project or loop slot keeps the status ``needs_approval`` and gets
+    ``approval_queued`` (ADR 0015, ADR 0028 amendment 2026-12-08): it is decided and only waits for a slot
+    (:func:`is_queued_resume`). Every count or list of "awaiting approval" goes through this helper (issue #397);
+    the web UI mirrors it as ``awaitsHuman`` in ``app.js``."""
+    if isinstance(run, Run):
+        return run.status is RunStatus.NEEDS_APPROVAL and not run.approval_queued
+    return run.get("status") == RunStatus.NEEDS_APPROVAL.value and not run.get("approval_queued")
+
+
+def is_queued_resume(run: Mapping | Run) -> bool:
+    """Approved, and its resume waits for a free slot (``needs_approval`` + ``approval_queued``, ADR 0015)."""
+    if isinstance(run, Run):
+        return run.status is RunStatus.NEEDS_APPROVAL and bool(run.approval_queued)
+    return run.get("status") == RunStatus.NEEDS_APPROVAL.value and bool(run.get("approval_queued"))
+
+
+def display_status(run: Mapping) -> str:
+    """Status to show: :data:`~fabrikant.runmodel.APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot,
+    otherwise the stored status (CLI lists; the web UI mirrors it as ``runStatusKey``)."""
+    return APPROVAL_QUEUED_VIEW if is_queued_resume(run) else str(run.get("status") or "")
+
+
+class QueuedResume(TypedDict):
+    """An approved run that waits for a slot (``queue.queued_resumes`` of ``/api/schedule``, the project view, the run
+    view). ``waits_for``: ``loop`` (the loop's own ``max_parallel``), ``project`` (the project's ``max_parallel``) or
+    ``run`` (a ``worktree: false`` loop without a limit: another run of the loop on the same issue/PR). ``limit`` and
+    ``running`` belong to that scope (``running``/``limit`` are 0 for ``run``). ``position``: 1-based place in line
+    among the scope's waiting runs (approved resumes and queued runs, by the time they started waiting; the slot
+    goes to whichever waiter is woken first, so it is a good estimate, not a promise); ``waiting`` = the length of
+    that line. ``approved_by``/``approved_at``: who approved (``None`` without auth or when it was decided on a
+    decision request) and when the approval was queued."""
+
+    id: str
+    project: str
+    loop: str
+    trigger: str
+    note: str
+    approved_by: str | None
+    approved_at: str
+    waits_for: str
+    limit: int
+    running: int
+    position: int
+    waiting: int
+
+
+def _str_field(rec: Mapping, key: str) -> str:
+    value = rec.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def queued_resumes(
+    records: Iterable[Mapping], specs: Mapping[str, dict], snap: Mapping | None = None
+) -> list[QueuedResume]:
+    """Approved runs waiting for a slot (:func:`is_queued_resume`) in ``records`` with what they wait for and their
+    place in line (:class:`QueuedResume`), oldest approval first. ``specs``: project → spec (limits); ``snap``: a
+    :func:`slot_snapshot` (taken here if omitted). Slot counts are process-local like the slots themselves."""
+    records = [r for r in records if isinstance(r.get("id"), str) and r["id"]]
+    if not any(is_queued_resume(r) for r in records):
+        return []
+    snap = snap if snap is not None else slot_snapshot()
+    loop_running: dict[tuple[str, str], int] = {}
+    for project, loop, _item in snap["active"]:
+        loop_running[(project, loop)] = loop_running.get((project, loop), 0) + 1
+
+    def scope_of(rec: Mapping) -> tuple[str, tuple[str, ...], int, int]:
+        """(waits_for, line key, limit, running) of a waiting run."""
+        project, loop = _str_field(rec, "project"), _str_field(rec, "loop")
+        spec = specs.get(project) or {}
+        limit = loop_limits(project, spec).get(loop)
+        if limit is not None:
+            return "loop", (project, loop), limit, loop_running.get((project, loop), 0)
+        loop_def = (spec.get("loops") or {}).get(loop) if isinstance(spec.get("loops"), dict) else None
+        if loop_def is None or uses_worktree(loop_def):
+            return "project", (project,), max_parallel_for(project, spec), snap["slots_used"].get(project, 0)
+        return "run", (project, loop), 0, 0
+
+    def since(rec: Mapping) -> str:
+        return _str_field(rec, "approval_queued") if is_queued_resume(rec) else _str_field(rec, "started")
+
+    lines: dict[tuple[str, ...], list[Mapping]] = {}
+    scopes: dict[str, tuple[str, tuple[str, ...], int, int]] = {}
+    for rec in records:
+        if not (is_queued_resume(rec) or rec.get("status") == RunStatus.QUEUED.value):
+            continue
+        scope = scope_of(rec)
+        scopes[rec["id"]] = scope
+        lines.setdefault(scope[1], []).append(rec)
+    out: list[QueuedResume] = []
+    for line in lines.values():
+        line.sort(key=lambda r: (since(r), r["id"]))
+        for pos, rec in enumerate(line, 1):
+            if not is_queued_resume(rec):
+                continue
+            waits_for, _key, limit, running = scopes[rec["id"]]
+            approver = rec.get("approved_by")
+            out.append(
+                {
+                    "id": rec["id"],
+                    "project": _str_field(rec, "project"),
+                    "loop": _str_field(rec, "loop"),
+                    "trigger": _str_field(rec, "trigger"),
+                    "note": _str_field(rec, "note"),
+                    "approved_by": approver if isinstance(approver, str) and approver else None,
+                    "approved_at": _str_field(rec, "approval_queued"),
+                    "waits_for": waits_for,
+                    "limit": limit,
+                    "running": running,
+                    "position": pos,
+                    "waiting": len(line),
+                }
+            )
+    out.sort(key=lambda e: (e["approved_at"], e["id"]))
+    return out
+
+
 def select_pending_approvals(records: Iterable[dict]) -> list[dict]:
-    """Records in status `needs_approval` with valid `id` from `records`, newest first."""
-    out = [r for r in records if r.get("status") == "needs_approval" and isinstance(r.get("id"), str) and r["id"]]
-    out.sort(key=_started_key, reverse=True)
+    """Records that wait for a human decision (:func:`awaits_human`) with valid `id` from `records`, newest first.
+    Approved runs waiting for a slot are not among them (:func:`queued_resumes`)."""
+    out = [r for r in records if awaits_human(r) and isinstance(r.get("id"), str) and r["id"]]
+    out.sort(key=_list_key, reverse=True)
     return out
 
 
 def pending_approvals(project: str | None = None) -> list[dict]:
-    """Open approval requests: runs in status `needs_approval`, newest first.
+    """Open approval requests: runs that wait for a human decision (:func:`awaits_human`), newest first.
 
     .. note::
         Typed counterpart: :func:`pending_approval_runs` (``list[Run]``). This
@@ -558,7 +767,6 @@ def reap_orphaned_runs() -> list[str]:
             r = STORE.reap(project, run_id, error=t("runs.restart_error"))
         except (RunStoreError, OSError):
             continue
-        sessionlog.finish_orphaned_run(run_id, r["finished"])
         if projects is None:
             projects = load_projects()
         retry_chains.record_run_end(project, r, projects)
@@ -592,7 +800,7 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
 def export_run(run_id: str, project: str | None = None) -> dict | None:
     """Run record + session log as a JSON-capable dict (``fabrikant runs export``).
 
-    ``session_log`` contains ``events``/``checkpoints``/``artifacts`` (both backends).
+    ``session_log`` contains ``events``/``checkpoints``/``artifacts`` (from the SQL store).
     None if the run is unknown (like :func:`get_run`)."""
     rec = get_run(run_id, project)
     if rec is None:
@@ -607,10 +815,12 @@ def show_run(run_id: str, project: str | None = None) -> str | None:
     if rec is None:
         return None
     lines = [
-        f"{rec['id']}  {rec['project']}/{rec['loop']}  {rec['status']}",
+        f"{rec['id']}  {rec['project']}/{rec['loop']}  {display_status(rec)}",
         t("runs.started_ended", v1=rec.get("started", ""), v2=rec.get("finished", "")),
         f"  Trigger: {rec.get('trigger', '')}" + (f"  Notiz: {rec['note']}" if rec.get("note") else ""),
     ]
+    if is_queued_resume(rec):
+        lines.append(t("runs.approval_queued", by=rec.get("approved_by") or "-", at=rec.get("approval_queued", "")))
     for s in rec.get("steps", []):
         lines.append(
             f"  {STEP_MARKS.get(s.get('status'), '?')} {s.get('name', '')} [{s.get('type', '')}] {s.get('summary', '')}"

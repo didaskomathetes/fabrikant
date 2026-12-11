@@ -12,6 +12,8 @@ from helpers import put_run, stored_run
 from test_ui_browser import (  # noqa: F401
     RUN_ID_APPROVAL,
     RUN_ID_APPROVAL_OLD,
+    RUN_RECORD_APPROVAL,
+    RUN_RECORD_APPROVAL_OLD,
     fabrikant_home,
     fabrikant_url,
     page,
@@ -150,6 +152,43 @@ def test_filter_by_project_kind_and_legacy_links(page, fabrikant_url, two_projec
     page.wait_for_selector("#inbox [data-act=inbox-approve]")
 
 
+def _kind_options(page) -> list[tuple[str, str, str]]:
+    return page.evaluate(
+        "[...document.querySelectorAll('#inbox-kind option')].map((o) => [o.value, o.textContent, o.title])"
+    )
+
+
+def _assert_unique_labels(options) -> None:
+    labels = [label for _value, label, _title in options]
+    assert len(labels) == len(set(labels)), labels
+
+
+def test_kind_filter_offers_the_legacy_run_gate_only_when_one_is_listed(page, fabrikant_url, two_projects):
+    """#395: without a legacy paused run there is no run_gate option; no two kind options share a label."""
+    for record in (RUN_RECORD_APPROVAL, RUN_RECORD_APPROVAL_OLD):
+        put_run("uitest", {**record, "status": "pass"})
+    _open_inbox(page)
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 1")
+    options = _kind_options(page)
+    values = [v for v, _label, _title in options]
+    assert "run_gate" not in values
+    assert {"git_push", "human_input", "step_run", "spec_change"} <= set(values)
+    _assert_unique_labels(options)
+    _goto(page, fabrikant_url, "#/requests?kind=run_gate")  # a deep link keeps its filter selectable
+    page.wait_for_function("document.querySelector('#inbox-kind').value === 'run_gate'")
+    _assert_unique_labels(_kind_options(page))
+
+
+def test_kind_filter_labels_the_legacy_run_gate_apart_from_step_run(page, fabrikant_url, two_projects):
+    """#395: with a legacy paused run both run_gate and step_run are offered, with distinct labels."""
+    _open_inbox(page)
+    page.wait_for_function("document.querySelectorAll('#inbox .inboxrow').length === 3")
+    options = {v: (label, title) for v, label, title in _kind_options(page)}
+    assert options["run_gate"][0] != options["step_run"][0]
+    assert options["run_gate"][1]  # the tooltip explains the legacy kind
+    _assert_unique_labels(_kind_options(page))
+
+
 def test_request_page_shows_per_file_diff_protected_first(page, fabrikant_url, two_projects):
     _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
     page.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
@@ -241,7 +280,7 @@ def test_past_decisions_filter_and_load_more(page, fabrikant_url, two_projects):
 
 
 def test_reject_a_run_gate_from_its_page(page, fabrikant_url, two_projects):
-    """A run gate without a request (JSON store, before the migration): a rejection needs a note too (ADR 0078)."""
+    """A run gate without a request (before the stage-2 migration): a rejection needs a note too (ADR 0078)."""
     _goto(page, fabrikant_url, f"#/requests/run:{RUN_ID_APPROVAL}?project=uitest")
     page.wait_for_selector("#inbox [data-act=inbox-reject]")
     page.click("#inbox [data-act=inbox-reject]")  # without a note: refused before any confirmation or request
@@ -283,6 +322,7 @@ def test_viewer_sees_requests_without_controls(fabrikant_url, two_projects, monk
         pg.click("#loginform button[type=submit]")
         pg.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
         assert pg.locator("#inbox [data-act=dr-approve], #inbox [data-act=dr-reject], #inbox #dr-note").count() == 0
+        pg.wait_for_function("document.querySelector('#login-pass').value === ''")
         browser.close()
 
 
@@ -298,3 +338,45 @@ def test_run_modal_links_the_request_it_waits_on(page, fabrikant_url, two_projec
     page.click("#runpanel .appr-inbox a[data-act=run-to-inbox]")
     page.wait_for_selector("#inbox .inboxdetail .appr-diffwrap")
     assert page.is_hidden("#runpanel")
+
+
+def test_a_request_found_stale_on_its_page_is_stored_listed_under_stale_and_has_no_controls(
+    page, fabrikant_url, two_projects, monkeypatch
+):
+    """#378: opening a pending request whose branch moved stores it ``stale`` — the page shows the reason without
+    response controls, and the inbox's "stale" filter lists it with the reason. (That its run ends:
+    test_git_push_requests.)"""
+    reason = "the remote branch fix-7 moved (aaaaaaaaaaaa → cccccccccccc)"
+    monkeypatch.setattr(git_push.GitPush, "stale_reason", lambda self, req: reason)
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
+    page.wait_for_selector("#inbox .drdecision")
+    assert reason in page.inner_text("#inbox .inboxdetail .proposal-warn")
+    assert page.locator("#inbox [data-act=dr-approve], #inbox [data-act=dr-reject], #inbox #dr-note").count() == 0
+    stored = store.decision_store().require(two_projects.id)
+    assert stored.status is DecisionStatus.STALE and stored.result == reason and stored.decided_at
+
+    _goto(page, fabrikant_url, "#/requests")
+    page.wait_for_selector("#inbox-status")
+    page.select_option("#inbox-status", "stale")
+    page.wait_for_selector(f"#inbox .inboxpast .inboxrow[data-id='{two_projects.id}']")
+    assert page.evaluate("location.hash") == "#/requests?status=stale"
+    row = page.locator("#inbox .inboxpast .inboxrow")
+    assert row.count() == 1 and reason in row.inner_text()
+
+
+def test_a_stale_check_that_cannot_be_made_disables_approval_and_changes_nothing(
+    page, fabrikant_url, two_projects, monkeypatch
+):
+    """A host error is unknown, never stale: the request stays pending, approve is disabled, reject stays possible."""
+
+    def unreachable(self, req):
+        raise RuntimeError("git ls-remote failed: Could not resolve host")
+
+    monkeypatch.setattr(git_push.GitPush, "stale_reason", unreachable)
+    _goto(page, fabrikant_url, f"#/requests/{two_projects.id}")
+    page.wait_for_selector("#inbox [data-act=dr-approve]")
+    assert page.is_disabled("#inbox [data-act=dr-approve]")
+    assert page.is_enabled("#inbox [data-act=dr-reject]")
+    assert "Could not resolve host" in page.inner_text("#inbox .inboxdetail .proposal-warn")
+    assert store.decision_store().require(two_projects.id).status is DecisionStatus.PENDING
+    assert stored_run(WAITING_RUN_ID, "other")["status"] == "needs_approval"

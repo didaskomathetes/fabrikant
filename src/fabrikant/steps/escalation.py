@@ -20,9 +20,9 @@ state, the label and the comment are its notification:
    - **given up** (``rejected``): the label stays, no loop picks the item up; a notification. Closing the PR is
      left to the human.
    - ``stale``/``withdrawn``/``failed``: the label is removed unless another request about the item is open.
-3. Compatibility: with the JSON run store (no decision requests) the step pauses on a run approval as before
-   (``reason: escalation``; approve = resume, reject = give up), and a run approved that way still resumes.
-   Open runs from before stage 2 are migrated at server start (:func:`migrate_waiting_runs`). The server's reconcile
+3. Compatibility: a run approved before stage 2 (no decision request, ``escalation_acknowledged`` in its vars)
+   still resumes through its run approval as before (approve = resume, reject = give up). Open runs from before
+   stage 2 are migrated at server start (:func:`migrate_waiting_runs`). The server's reconcile
    (:func:`reconcile_open_requests`) ends an open escalation whose item was closed (``stale``) or whose label a human
    removed (``withdrawn``); it never sets the label again.
 
@@ -42,12 +42,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import config
-from ..context import _substitute
+from ..context import _substitute, neutralize_prompt_tags
 from ..decisions.model import DecisionRequest
 from ..decisions.runlink import DECISION_CTX
 from ..failures import ConfigError
 from ..hosting import Provider, get_provider
 from ..i18n import t
+from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..secrets import secret_shapes
 
 COMMENTS_PER_PAGE = 100
@@ -144,35 +145,40 @@ def _notice_marker(request_id: str, event: str) -> str:
     return NOTICE_MARKER.format(id=request_id, event=event)
 
 
-def _where(request_id: str) -> str:
-    """Where to answer: the request's page when a public base URL is configured, otherwise its id."""
+def _where(request_id: str, *, open_request: bool = True) -> str:
+    """Where the request is: its page when a public base URL is configured, otherwise its id. For an open request
+    the text says where to answer it (inbox or CLI); once it is answered or given up only where to find it, so the
+    notice invites no second answer (#375)."""
     from ..decisions.runlink import public_request_link
 
     link = public_request_link(request_id)
-    return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    if open_request:
+        return t("escalation.where_link", link=link) if link else t("escalation.where_id", id=request_id)
+    return t("escalation.closed_where_link", link=link) if link else t("escalation.closed_where_id", id=request_id)
 
 
 #: Most characters of quoted request text (question, why, options; or the answer) in a notification; the rest is in
 #: the inbox.
 NOTICE_QUOTE_MAX_CHARS = 3000
-_ZWSP = "\u200b"
 # What the code host would turn into a side effect or active content, and how it is made inert. A zero-width space
 # breaks a token without changing what people read; it is inserted inside code spans too (a code span cannot be told
 # apart reliably from an unclosed backtick, and a missed one would ping or link).
 _NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # `@name` / `@org/team` would ping people (not an e-mail address: a word character before `@`).
-    (re.compile(r"(?<!\w)@(?=[A-Za-z0-9])"), "@" + _ZWSP),
-    # `#123`, `org/repo#123` and `GH-123` would cross-reference the item: a backlink on it.
-    (re.compile(r"#(?=\d)"), "#" + _ZWSP),
-    (re.compile(r"\b(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + _ZWSP),
+    # `@name` / `@org/team` would ping people.
+    (re.compile(MENTION_AT + r"(?=[A-Za-z0-9])"), "@" + ZWSP),
+    # `#123`, `org/repo#123`, `GH-123` and GitLab's `!123` (merge request) and `&123` (epic) would cross-reference
+    # the item: a backlink on it.
+    (re.compile(r"([#!&])(?=\d)"), r"\g<1>" + ZWSP),
+    (re.compile(r"(?<![A-Za-z0-9])(GH-)(?=\d)", re.IGNORECASE), r"\g<1>" + ZWSP),
     # `[text](url)`, `[text][ref]` and `![alt](src)` (an image is fetched by every reader) render no link or image.
     (re.compile(r"!(?=\[)"), r"\\!"),
     (re.compile(r"\["), r"\\["),
-    # `https://…` and `www.…` would be autolinked.
-    (re.compile(r"(?<=://)|(?<=\bwww\.)", re.IGNORECASE), _ZWSP),
+    # `https://…` and `www.…` would be autolinked; the break has to come before `://` and the dot, GitHub still
+    # links an address with a zero-width space after them.
+    (re.compile(r"(?=://)"), ZWSP),
+    (re.compile(r"(?<![A-Za-z0-9])(www)(?=\.)", re.IGNORECASE), r"\g<1>" + ZWSP),
     # `<` that starts an HTML tag, comment or `<url>` autolink: a forged marker, `<!--` hiding text,
-    # `</blockquote>`, `<details>`, and the `<human_decision>` prompt tag (builders read PR comments; same `&lt;` as
-    # fabrikant.context.neutralize_prompt_tags).
+    # `</blockquote>`, `<details>`.
     (re.compile(r"<(?=[!/?A-Za-z])"), "&lt;"),
 )
 
@@ -180,6 +186,8 @@ _NEUTRALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
 def _neutralize(text: str) -> str:
     """Quoted request text made inert: no mention pings, cross-references, links, images, HTML tags or comments
     (markers, prompt tags)."""
+    # Builders read PR comments: prompt tags go first, also the spaced forms (`< /human_decision>`).
+    text = defuse_at_entities(neutralize_prompt_tags(text))
     for pattern, replacement in _NEUTRALIZERS:
         text = pattern.sub(replacement, text)
     return text
@@ -216,7 +224,7 @@ def notice(req: DecisionRequest, event: str) -> str:
     options) and links the marker comment it was made from, so people without inbox access see what is asked;
     the answered notice quotes the answer (trusted human text; it reaches the work from the store, never from this
     comment) unless it looks like a secret (the comment may be public). Quoted text is neutralized; the marker keeps the comment out of the builder's new comments."""
-    where = _where(req.id)
+    where = _where(req.id, open_request=event == "asked")
     if event == "asked":
         quoted = _quoted(t("escalation.notice_question"), _question_text(req.subject))
         if marker := _marker(req):
@@ -320,17 +328,12 @@ def _wake(req) -> None:
 
 
 def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: int, label: str, pull_request: bool):
-    """First run with decision requests: make the item's `human_input` request (or find it) and wait on it.
-
-    Returns the step result, or ``None`` when the run store has no decision requests (legacy run approval)."""
+    """First run with decision requests: make the item's `human_input` request (or find it) and wait on it."""
     from ..decisions import human_input, service
-    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+    from ..decisions.model import Actor, DecisionError
 
     project = str(ctx.get("project") or "")
-    try:
-        open_reqs = _open_escalations(project, repo, pull_request, number)
-    except DecisionsUnsupported:
-        return None
+    open_reqs = _open_escalations(project, repo, pull_request, number)
     item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
     if label not in item.labels:  # removed by hand while a question was open: resolved outside fabrikant
         for req in open_reqs:
@@ -343,7 +346,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
         esc = Escalation(MANUAL_KIND, t("escalation.relabeled", id=decided.id))
     run_id = str(ctx.get("run_id") or "")
     actor = Actor.agent(f"run:{run_id}")
-    approval = _legacy_approval(esc, item, pull_request)
+    approval = _approval_record(esc, item, pull_request)
     for req in open_reqs:
         if req.run_id == run_id:  # this run's own request (a re-executed step): keep waiting on it
             return _wait_on(req, approval, emit)
@@ -375,7 +378,7 @@ def _ask(ctx: dict, step: dict, emit, *, provider: Provider, repo: str, number: 
     return _wait_on(req, approval, emit)
 
 
-def _legacy_approval(esc: Escalation, item, pull_request: bool) -> dict:
+def _approval_record(esc: Escalation, item, pull_request: bool) -> dict:
     approval = {"reason": "escalation", "kind": esc.kind, "why": esc.why, "what": ACTIONS}
     approval["pr" if pull_request or getattr(item, "is_pr", False) else "issue"] = item.url
     if pull_request or getattr(item, "is_pr", False):
@@ -457,7 +460,8 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
         return _after_decision(ctx, step, decided, **where)
 
     if str(ctx.get(RESUME_FLAG, "")) == "true":
-        # A run approval (JSON run store, or a run approved before the stage-2 migration): resume as before.
+        # Migration-only branch: nothing sets this flag any more; it serves pre-stage-2 runs whose vars
+        # carry it (resume as before).
         # ADR 0059: approval = fresh round budget (hook for pr_review and the lapsed
         # `exhausted` path), not just a resume with the old budget.
         granted = max(0, int(step.get("grant_rounds", DEFAULT_GRANT_ROUNDS)))
@@ -469,28 +473,7 @@ def _step_escalation(ctx: dict, step: dict, emit) -> dict:
             "summary": f"escalation: #{number} resumed — label '{label}' {state}, +{granted} rounds",
         }
 
-    asked = _ask(ctx, step, emit, **where)
-    if asked is not None:
-        return asked
-
-    # No decision requests (JSON run store): the run approval of ADR 0059.
-    item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-    if label not in item.labels:
-        return {
-            "ok": True,
-            "done": True,
-            "summary": f"escalation: #{number} does not (or no longer) carry '{label}' — nothing to do",
-        }
-
-    esc = Escalation.from_comments(_comments(provider, repo, number, pull_request=pull_request))
-    ctx[RESUME_FLAG] = "true"  # set before the pause: persisted with record["vars"]
-    emit(f"  ⚠ eskaliert ({esc.kind}): {esc.url or item.url}")
-    return {
-        "ok": True,
-        "needs_approval": True,
-        "approval": _legacy_approval(esc, item, pull_request),
-        "summary": f"escalation: #{number} ({esc.kind}) is waiting for a human",
-    }
+    return _ask(ctx, step, emit, **where)
 
 
 # ── server: migration of open escalation runs, reconcile of open requests ────
@@ -536,18 +519,16 @@ def migrate_waiting_runs() -> list[str]:
     """Server start (ADR 0078, "Stage 2: ``human_input``", 6): an escalation run paused on a run approval — made
     before stage 2, no decision request — gets a `human_input` request built from its approval, and waits on it from
     now on (nothing is resumed). Idempotent: a run that already waits on a request, or whose approval was already
-    given (its resume is pending), is left alone. Returns the migrated run ids; without the SQL store, none."""
+    given (its resume is pending), is left alone. Returns the migrated run ids."""
     from ..approval import ApprovalRequest
     from ..decisions import human_input, service
-    from ..decisions.model import Actor, DecisionError, DecisionsUnsupported
+    from ..decisions.model import Actor, DecisionError
     from ..gitops import project_github
     from ..hosting import spec_context
     from ..runmodel import RunStatus
     from ..runstore import STORE, PreconditionError, RunStoreError
     from ..specs import load_projects
 
-    if config.run_store_backend() != config.RUN_STORE_SQL:
-        return []
     projects = load_projects()
     migrated: list[str] = []
     for record in STORE.load_records(status=RunStatus.NEEDS_APPROVAL):
@@ -576,8 +557,6 @@ def migrate_waiting_runs() -> list[str]:
                 blocks=True,
                 server_context={human_input.ESCALATION_CONTEXT: {"marker": "", "migrated": True}},
             )
-        except DecisionsUnsupported:
-            return migrated
         except DecisionError as e:
             print(t("escalation.migrate_failed", run_id=run_id, error=e))
             continue
@@ -666,44 +645,26 @@ def reconcile_open_requests(projects: dict) -> list[str]:
       again.
 
     Returns the ids of the requests it acted on. Errors are logged per request."""
-    from ..decisions import human_input, store
-    from ..decisions.model import DecisionError, DecisionsUnsupported
-    from ..gitops import project_github
-    from ..hosting import spec_context
-    from ..runmodel import DecisionStatus
+    from ..decisions import human_input, staleness
 
-    try:
-        pending = _pending_human_input()
-    except DecisionsUnsupported:
-        return []
+    pending = _pending_human_input()
     acted: list[str] = []
-    for req in pending:
-        spec = projects.get(req.project or "")
-        if not spec or spec.get("_error") or not human_input.is_escalation(req):
-            continue  # a question asked over the API or MCP: no host side effects
-        s = req.subject
-        repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
-        label = escalation_label(spec, repo)
-        try:
-            with project_github(spec), spec_context(spec):
-                provider = get_provider(repo, spec)
-                item = provider.get_pr(repo, number) if pull_request else provider.get_issue(repo, number)
-            if str(item.state or "").lower() in ("closed", "merged"):
-                try:
-                    done = store.decision_store().transition(
-                        req.id,
-                        DecisionStatus.STALE,
-                        expect=[DecisionStatus.PENDING],
-                        decided_by="system:reconcile",
-                        decided_at=store.utc_now(),
-                        result=t("escalation.item_closed"),
-                    )
-                except DecisionError:
-                    continue
-                acted.append(req.id)
-                _wake(done)
-            elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
-                acted.append(req.id)
-        except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
-            print(t("escalation.reconcile_failed", id=req.id, error=e))
+    with staleness.host_lookups():
+        for req in pending:
+            spec = projects.get(req.project or "")
+            if not spec or spec.get("_error") or not human_input.is_escalation(req):
+                continue  # a question asked over the API or MCP: no host side effects
+            s = req.subject
+            repo, number, pull_request = str(s["repo"]), int(s["item"]["number"]), s["item"]["type"] == "pr"
+            label = escalation_label(spec, repo)
+            try:
+                item = human_input.fetch_item(spec, repo, number, pull_request=pull_request)
+                if human_input.is_closed(item):
+                    # The one stale transition (compare-and-set, reason and time stored, the run woken once).
+                    if staleness.mark_stale(req, t("escalation.item_closed"), wake=_wake) is not None:
+                        acted.append(req.id)
+                elif label not in item.labels and withdraw_by_hand(req, label, by="system:reconcile") is not None:
+                    acted.append(req.id)
+            except Exception as e:  # noqa: BLE001 — one unreachable item must not stop the others
+                print(t("escalation.reconcile_failed", id=req.id, error=e))
     return acted

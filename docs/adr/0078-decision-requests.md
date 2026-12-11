@@ -3,12 +3,13 @@
 **Status:** Accepted (2026-12-06; proposed 2026-12-04, revised 2026-12-05: from "typed change proposals" to decision
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
-the chat copilot's read-only tools; stage 3, `spec_change`)
+the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
+and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420))
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
 (project memory), ADR 0080 (typed step results)
-**Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments")
+**Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments"); under evaluation: ADR 0010's merge identity (amendment 2026-12-10)
 
 ## Context
 
@@ -68,8 +69,8 @@ flowchart LR
      `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
-   - **Database only:** no request, subject or decision lives in a file. Requests need the SQL run store
-     (SQLite locally, PostgreSQL on Kubernetes); the JSON store does not support them.
+   - **Database only:** no request, subject or decision lives in a file. Requests live in the SQL run store
+     (SQLite locally, PostgreSQL on Kubernetes), the only run store backend.
 
 2. **Kinds, registered like steps.** A kind module defines the subject schema and validation, the renderer for
    the review, the response type, the stale check, the effect and its class (internal, or external with an
@@ -183,6 +184,14 @@ flowchart LR
    or when the effect runs) or `withdrawn` (the source cancelled it). A request that is still `approved` (its
    effect running or being reconciled, 13) does not wake the run. Waiting on other events (a check run that completes) can
    reuse it later and is not decided here.
+   *(Amended 2026-12-08, #378: staleness is stored, never only shown. A pending request whose subject no longer
+   applies becomes `stale` wherever that is noticed — when the request is read (its page, `requests show`), at a
+   response, and in the server's light reconcile (about every two minutes, beside the `human_input` one; host
+   lookups cached per poll) — as a compare-and-set from `pending` that stores the reason and the time, so an
+   approval racing it either wins or is refused. A check that cannot be made (the host does not answer) is unknown,
+   never stale. The waiting run then ends `rejected` with a log line naming the request and the reason, instead of
+   resuming into its step, so the loop's next trigger redoes the work on the new state; an escalation run still
+   resumes, to clean up its label (stage 2 `human_input`, 5). The list (12) carries the stored `stale_reason`.)*
 
 7. **Policy is server configuration.** Which sources may create which kinds, limits per run or chat session
    (e.g. `memory_change: {max_pending_per_run: 3}`, so reviews are not trained into click-through), and whether
@@ -488,8 +497,7 @@ to the kind.
      request from the latest marker.
    - Both are generic, for every project with the `escalation` loop.
    - A run that a human approves through the old run approval before the migration ran still resumes as
-     before. With the JSON run store, which has no decision requests, the escalation step keeps its run
-     approval.
+     before.
 7. **Effect class: internal** (decision 13). The answer is stored with `applied` in one transaction, and the run
    is woken after it. Recovery has nothing to recover; an answer left `approved` by an earlier version is
    completed and its run woken once.
@@ -518,7 +526,10 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
    run waits and on what; everything that is decided lives in the subject only.
 3. **The response** is approve (a note is optional) or reject (a note is required: `respond` refuses a rejection
    without one with `400`, for every caller). Internal effect (decision 13): `pending → applied` or
-   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request. People see
+   `pending → rejected` in one transaction; `stale` if the run no longer waits on the request *(amended 2026-12-08,
+   #378: or, for a run triggered by a PR or an issue, once the item was closed or merged after the request — unless
+   the loop's `on_pr` trigger fires on closed PRs — or, for `reconcile: head`, once the PR's head moved off the head
+   the run was triggered for; an item the host cannot be asked about counts as current)*. People see
    `applied` as "approved". The run is woken once:
    - **applied:** the run resumes at the gate and runs the step without a second gate; `approved_by` is the
      decider, and the `decision_*` variables carry the response and the note.
@@ -560,9 +571,7 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
    approval without a request (reason `step`, `gate`, `tier` or `criticality`), whose approval was not given yet,
    gets a `step_run` request built from its approval record and the loop in its spec, and its approval record is
    replaced by the reference of 2. Nothing is resumed. An approval already given (a resume is queued) is left to
-   resume; escalations are migrated by "Stage 2: `human_input`". With the JSON run store, which has no requests,
-   run gates keep the run approval, with the same rules: a rejection needs a note, which is stored as
-   `decision_note`, and only human principals decide.
+   resume; escalations are migrated by "Stage 2: `human_input`".
 9. **Who decides** stays as it is: a human principal with the `operator` role or above (ADR 0030) decides any run
    gate, whatever the loop's tier; viewers see them. There is no per-tier rule today, and none is added;
    `self_approval` (decision 7) stays follow-up #343.
@@ -754,6 +763,35 @@ reconciler, the old proposals and how a rejection reaches the next suggestion.
    merged).
 8. **Not part of this stage:** the server policy of decision 7 (limits per source, `self_approval`, #343) — the
    chat's requests are bounded by its token's call budget only; specs managed in the database (decision 11).
+
+## Merging through the push identity (amendment 2026-12-10, under evaluation)
+
+**Status: under evaluation** (#421). Nothing here is implemented or binding yet; until this amendment is accepted,
+`pr_merge` merges with the builder identity (ADR 0010).
+
+**Context.** `pr_merge` merges with the builder identity. GitHub has no separate merge permission: the merge APIs
+(`PUT …/pulls/{n}/merge`, `PUT …/pulls/{n}/merge-async`) need `contents: write`, which the builder needs anyway to
+push its branches. So the builder's token can merge whatever it can push, and that token can reach agent code
+(`allow_agent_token`, ADR 0054) and push around the push policy (#338).
+
+**Proposed decision.**
+1. Merging a pull request, and adding it to a merge queue, is a **server-side effect of the push identity**
+   (decision 9): the token is minted per merge, narrowed to the repository and `contents: write` +
+   `metadata: read` (no `workflows`), and never leaves the server process.
+2. `pr_merge` **requests** the merge instead of holding a credential, on the path of the `git_push` effect; under
+   ADR 0075 stage 3 the run job asks the server for it. This is a second step towards #338.
+3. The base branch can then be locked to the push identity: a ruleset with "Restrict updates" and the push app
+   as the bypass actor. The builder can only push pull-request branches.
+4. Without a configured push identity, `pr_merge` merges as the builder identity, as today (not breaking).
+
+**To evaluate before acceptance** (on a test repository):
+- whether "Restrict updates" with a bypass actor works together with a merge queue, where GitHub performs the
+  final merge;
+- which permissions enqueueing needs: GraphQL `enqueuePullRequest` documents none; `PUT …/merge-async`
+  (`merge_action: default`: merge queue if the branch has one, direct merge otherwise) documents
+  `contents: write` and works with installation tokens;
+- whether the merge is a decision-request kind or an effect without a human decision. It follows an approved
+  review, so no new human step is intended.
 
 ## Amendments
 

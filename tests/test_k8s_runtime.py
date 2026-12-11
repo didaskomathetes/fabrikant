@@ -7,9 +7,11 @@ test (marker ``k8s``).
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
+import re
 import select
 import shlex
 import socket
@@ -318,6 +320,76 @@ def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
 
     monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(list_namespaced_pod=forbidden))
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
+
+
+# ── the installation's one egress allowlist value (ADR 0051 amendment 2026-12-10, issue #239 AC1) ──
+@pytest.fixture
+def _allowlist_cache(monkeypatch):
+    monkeypatch.setattr(runtime, "_ALLOWLIST_CACHE", {})
+
+
+def _configmap_api(reads: list, data: dict | None = None, status: int | None = None) -> NS:
+    def read(name, namespace, **kw):
+        reads.append((namespace, name))
+        if status is not None:
+            raise ApiException(status=status, reason="Not Found" if status == 404 else "Forbidden")
+        return NS(data=data)
+
+    return NS(read_namespaced_config_map=read)
+
+
+def test_the_preflight_reads_the_steps_configmap(monkeypatch, _allowlist_cache):
+    """The server's pre-flight reads the ConfigMap the proxy's init container renders its filter from."""
+    reads: list = []
+    api = _configmap_api(reads, {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example"})
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    settings = K8sSettings(namespace="steps", installation="inst")
+    assert runtime.KubernetesRuntime(settings).egress_allowlist_env() == {"FABRIKANT_EGRESS_ALLOWLIST": "llm.example"}
+    assert reads == [("steps", "inst-9db333d8-egress-allowlist")]
+
+
+def test_the_allowlist_value_is_reused_for_its_ttl(monkeypatch, _allowlist_cache):
+    reads: list = []
+    api = _configmap_api(reads, {"FABRIKANT_EGRESS_ALLOWLIST": ""})
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: api)
+    rt = runtime.KubernetesRuntime(SETTINGS)
+    assert rt.egress_allowlist_env() == rt.egress_allowlist_env() == {"FABRIKANT_EGRESS_ALLOWLIST": ""}
+    assert len(reads) == 1
+    monkeypatch.setattr(runtime, "ALLOWLIST_TTL_S", 0)
+    rt.egress_allowlist_env()
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize(
+    ("data", "status", "expected"),
+    [
+        (None, 404, "404"),  # no steps chart (or another installation's): the proxy does not start either
+        (None, 403, "403"),  # the server's account lacks `get` on the ConfigMap
+        ({}, None, "FABRIKANT_EGRESS_ALLOWLIST"),  # key missing: the proxy's non-optional keyRef fails too
+    ],
+)
+def test_an_unreadable_allowlist_fails_closed(monkeypatch, _allowlist_cache, data, status, expected):
+    reads: list = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _configmap_api(reads, data, status))
+    rt = runtime.KubernetesRuntime(SETTINGS)
+    with pytest.raises(sandbox.SandboxError, match=expected) as exc:
+        rt.egress_allowlist_env()
+    assert manifests.allowlist_configmap(SETTINGS) in str(exc.value)
+    with pytest.raises(sandbox.SandboxError):
+        rt.egress_allowlist_env()
+    assert len(reads) == 2  # a failed read is not cached
+
+
+def test_the_configmap_name_is_dns1123_and_keeps_installations_apart():
+    """Mirrors the chart's `steps.allowlistConfigMap` (tests/test_helm_steps_chart.py checks they agree)."""
+
+    def name(installation: str) -> str:
+        return manifests.allowlist_configmap(K8sSettings(namespace="ns", installation=installation))
+
+    for installation in ("inst", "my_inst", "My.Inst-2", "a_b__C"):
+        assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name(installation))
+    assert name("Prod") != name("prod") and name("a_b") != name("a.b")
+    assert name("inst") == f"inst-{hashlib.sha256(b'inst').hexdigest()[:8]}-egress-allowlist"
 
 
 def test_stop_looks_again_for_a_pod_created_late(monkeypatch):

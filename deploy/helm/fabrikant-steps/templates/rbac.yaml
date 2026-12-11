@@ -1,6 +1,7 @@
 {{- if .Values.executor.serviceAccounts }}
 # What the server's account may do here (stage 1: the server creates execution pods): manage pods and exec into
-# them to stream the exchange. No Secrets, no other resources; the namespace holds no Secrets (#140).
+# them to stream the exchange, and read the one egress allowlist ConfigMap for its pre-flight check of an LLM
+# endpoint host (ADR 0051 amendment 2026-12-10). No Secrets, no other resources; the namespace holds no Secrets (#140).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -14,6 +15,10 @@ rules:
   - apiGroups: [""]
     resources: [pods/exec]
     verbs: [create, get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ include "steps.allowlistConfigMap" . | quote }}]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

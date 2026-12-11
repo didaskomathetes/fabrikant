@@ -62,6 +62,26 @@ a sandboxed `opencode` agent step references `<env-provider>/<model>`. Other age
 (`connection: env`). Stage 3 will resolve connections in the run orchestrator, which has the database, and hand only
 the values a step needs to the execution explicitly; execution pods still get no database access (ADR 0075).
 
+### Egress allowlist: one value, one place
+
+Each installation has one egress allowlist value (ADR 0051, amendment 2026-12-10):
+
+- **Kubernetes:** the Helm value `egressProxy.allowlist` of
+  [deploy/helm/fabrikant-steps](../deploy/helm/fabrikant-steps/README.md) (`chat.allowlist` for the chat proxy).
+  Add a host and run `helm upgrade`; it restarts the proxy, which renders its filter at start. Execution pods need
+  no restart. The server checks an LLM connection's endpoint host against the same value: it reads the chart's
+  ConfigMap through the Kubernetes API (the chart's Role grants `get` on it; the value is reused for 30 s), so a
+  missing host fails when the connection is resolved. A missing or unreadable ConfigMap fails that check closed,
+  as the proxy does not start without it either.
+- **Docker:** `FABRIKANT_EGRESS_ALLOWLIST` (or `FABRIKANT_EGRESS_ALLOWLIST_FILE`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST`
+  for the chat proxy) in the server's env. Run `fabrikant egress start` to replace the proxy with the new filter.
+  The same variable feeds the endpoint-host check, so a missing host fails when the connection is resolved
+  (`… is not on the egress allowlist`).
+
+When a sandboxed session fails with `403 Filtered`, fabrikant appends a hint naming the setting and the restart for
+the current runtime, and the host when it knows it (an opencode connection's endpoint). Otherwise the proxy log
+names the refused host.
+
 ## Worker pool
 
 Trigger runs execute on a bounded pool of daemon workers (`FABRIKANT_WORKERS`, default 4). For local development
@@ -103,9 +123,33 @@ same time for the same issue/PR.
 - A run paused for approval holds its issue/PR for the whole group until it is decided; of two paused group-mates on
   the same issue/PR, the older one resumes first. Waiting runs recheck the run store every five seconds, so decisions
   made by another process release them too.
-- Slots, dedup and `exclusive_group` only hold within one fabrikant process: a standalone `fabrikant run`/`approve`
-  next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
+- Slots, dedup, loop limits and `exclusive_group` only hold within one fabrikant process: a standalone
+  `fabrikant run`/`approve` next to a running server sees only the server's paused runs (from the run store), not its running ones, and can
   start a group-mate for the same issue/PR. Don't start loops of a project by CLI while its server is running.
+
+**Loop `max_parallel`** (loop option, integer ≥ 1, ADR 0028 amendment 2026-12-08): at most that many runs of
+the loop at once, across all issues/PRs, e.g. `max_parallel: 1` for a loop that uses a host-wide resource (a local
+docker compose stack with a fixed project name, container names and ports). The project's `max_parallel` still
+applies; both limits must have room.
+
+- Same rules as the project slots: a trigger run over the loop limit is dropped (with `reconcile` it fires again on
+  the next poll); manual, chat and API runs and approved resumes are queued and wait for a free loop slot on their
+  own thread, without holding a pool worker and without asking again for approval.
+- A run paused for approval holds no loop slot; its resume waits for one like any queued run.
+- It applies to every loop that sets it, also `worktree: false` and `lane: system` loops: the limit is about the
+  loop, not the worktree or the pool.
+- While a queued run waits only for its loop slot, trigger runs of the project's other loops are not held back;
+  trigger runs of the same loop yield to it.
+- `/api/schedule` lists every loop with its own limit under `queue.loops` (`limit`, `running`, `waiting`); the
+  schedule view shows them next to the project slots.
+- An approved run whose resume waits for a loop or project slot is decided: it keeps the status `needs_approval`
+  (with `approval_queued: <time>`) but is shown as **"approved, waiting for a slot"** with the limit and its place in
+  line (e.g. `trace-run 1/1, #2 of 2 in line`), who approved it and when (issue #397). It is not counted as awaiting
+  approval anywhere: not in the project card's ⏸ badge (it gets its own ⏳ badge), the approvals inbox, the run list
+  filter `needs_approval` (filter `approval_queued` instead), `/api/schedule` `queue.approval` (it is listed under
+  `queue.queued_resumes`) or MCP `queue_status`/`list_approvals`. The place in line orders the scope's waiting runs
+  by the time they started waiting; the slot goes to whichever waiter wakes first, so it is an estimate.
+- Like the project slots, the loop limit holds only within one fabrikant process (see above).
 
 ## One-off: label migration (`ready to develop` → `ready for development`)
 

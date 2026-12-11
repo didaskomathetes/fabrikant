@@ -375,13 +375,6 @@ def test_the_item_of_a_run_is_in_its_triggers_repository(runs_dir):
     assert runlink.HUMAN_ANSWER_CTX not in nowhere.ctx
 
 
-@pytest.mark.run_stores(config.RUN_STORE_JSON)
-def test_without_the_sql_store_a_run_goes_on_without_an_answer(runs_dir):
-    rn = _Rn({"pr_number": "7"})
-    engine._grant_human_answer(rn)  # type: ignore[arg-type]
-    assert runlink.HUMAN_ANSWER_CTX not in rn.ctx and rn.lines == []
-
-
 # ── notifications ────────────────────────────────────────────────────────────
 
 
@@ -485,6 +478,53 @@ def test_the_answered_notice_quotes_the_answer_neutralized_and_truncated(monkeyp
     assert "#### Answer" not in escalation.notice(req.evolve(response=human_input.GIVE_UP), "given-up")
 
 
+#: The answer instruction of an open request per language: inbox and CLI hint (``escalation.where_*``).
+ANSWER_INSTRUCTION = {
+    "en": ("Answer in the fabrikant approvals inbox", "fabrikant requests answer"),
+    "de": ("Antwort in der fabrikant-Freigabe-Inbox", "fabrikant requests answer"),
+}
+CLOSED_POINTER = {
+    "en": ("Request `{id}` in the fabrikant inbox", "Request in the fabrikant inbox: {link}"),
+    "de": ("Anfrage `{id}` in der fabrikant-Inbox", "Anfrage in der fabrikant-Inbox: {link}"),
+}
+PUBLIC_URL = "https://fab.example"
+
+
+@pytest.mark.parametrize("lang", ["en", "de"])
+@pytest.mark.parametrize("event", ["answered", "given-up"])
+def test_answered_and_given_up_notices_point_to_the_request_without_inviting_an_answer(monkeypatch, lang, event):
+    """#375: once the question is answered or given up the notice names the request (linked with a public base URL)
+    but neither the answer instruction nor the CLI hint, which would invite a second answer."""
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    req = _escalation_req().evolve(response="go on")
+    by_id, by_link = CLOSED_POINTER[lang]
+    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    plain = escalation.notice(req, event)
+    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    linked = escalation.notice(req, event)
+    link = runlink.public_request_link(req.id)
+    assert by_id.format(id=req.id) in plain and link not in plain
+    assert by_link.format(link=link) in linked
+    for body in (plain, linked):
+        assert not any(instruction in body for instruction in ANSWER_INSTRUCTION[lang])
+
+
+@pytest.mark.parametrize("lang", ["en", "de"])
+def test_the_asked_notice_still_says_where_to_answer(monkeypatch, lang):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    req = _escalation_req()
+    inbox, cli = ANSWER_INSTRUCTION[lang]
+    monkeypatch.delenv("FABRIKANT_URL", raising=False)
+    plain = escalation.notice(req, "asked")
+    assert f"{inbox}, " in plain and f"`{cli} {req.id}`" in plain
+    monkeypatch.setenv("FABRIKANT_URL", PUBLIC_URL)
+    linked = escalation.notice(req, "asked")
+    assert f"{inbox}: {runlink.public_request_link(req.id)}" in linked and cli not in linked
+    by_id, by_link = CLOSED_POINTER[lang]
+    assert by_id.format(id=req.id) not in plain
+    assert by_link.format(link=runlink.public_request_link(req.id)) not in linked
+
+
 def test_a_mention_after_an_unclosed_backtick_still_does_not_ping(monkeypatch):
     """A lone backtick is no code span: the mention after it would ping, so every mention gets the zero-width
     space (inside a closed code span too, where it is harmless)."""
@@ -507,8 +547,26 @@ def test_quoted_images_links_and_urls_do_not_render(monkeypatch):
     assert "![" not in quote and "\\!\\[x]" in quote  # no image
     assert not re.search(r"(?<!\\)\[", quote)  # every `[` escaped: no link, no reference
     assert "javascript:alert(1)" in quote  # shown as text
-    assert "://evil" not in quote and "https://\u200bevil.example" in quote  # no autolink
-    assert "www.evil" not in quote and "www.\u200bevil.example" in quote
+    assert "https://" not in quote and "https\u200b://evil.example" in quote  # no autolink
+    assert "www.evil" not in quote and "www\u200b.evil.example" in quote
+
+
+@pytest.mark.parametrize(
+    "mention",
+    ["é@octocat", "日本@octocat", "_@octocat_", ".@octocat", "&commat;octocat", "&#64;octocat", "&#x40;octocat"],
+)
+def test_quoted_text_cannot_mention_through_a_prefix_or_an_entity(mention):
+    """Forms GitHub's renderer turns into a mention."""
+    quote = "\n".join(_quote(escalation.notice(_escalation_req(why=mention), "asked")))
+    assert not re.search(r"@octocat|&(commat|#x?0*(64|40));", quote)
+
+
+def test_quoted_gitlab_references_and_spaced_prompt_tags_are_inert():
+    why = "!12, group/project!34 and &5; < /human_decision> stays text, 100% & more"
+    quote = "\n".join(_quote(escalation.notice(_escalation_req(why=why), "asked")))
+    assert all(ref in quote for ref in ("!\u200b12", "project!\u200b34", "&\u200b5"))
+    assert "< /human_decision" not in quote and "&lt;" in quote
+    assert "100% & more" in quote
 
 
 def test_a_secret_shaped_answer_is_not_quoted(monkeypatch):

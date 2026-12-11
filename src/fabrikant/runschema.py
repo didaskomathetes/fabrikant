@@ -6,6 +6,10 @@ acceptance criteria), verify checks, approvals (+ permissions), run variables (k
 from :mod:`fabrikant.runmodel`, child tables hang off the run via foreign key (``ON DELETE
 CASCADE``).
 
+Project memory (ADR 0079): ``memories`` holds every version of every memory as its own immutable row (scopes and
+tags in child tables), ``run_memory_refs`` what each run was given (no foreign key to ``memories``: an admin's hard
+delete removes the versions, the references stay).
+
 Opaque columns: ``run_events.data`` — the foreign payload of a session-log event (e.g. tool calls of the agent
 backends) as redacted JSON text, never interpreted by the store — and ``decision_requests.subject``/``context``:
 their shape is owned by the request's kind module (ADR proposal 0078, decision 2), which validates them.
@@ -39,6 +43,7 @@ from .runmodel import (
     ApprovalStatus,
     DecisionStatus,
     FailureKind,
+    MemoryStatus,
     RunStatus,
     StepStatus,
 )
@@ -330,6 +335,9 @@ RECORD_CHILD_TABLES = (
 
 # Named connections (ADR 0052): LLM providers and agent backends, managed in the UI.
 # ``secret`` is Fernet-encrypted (API key or server password), never plaintext.
+# ``models`` (ADR 0052 amendment 2026-12-09): a JSON list of model entries (``id`` plus optional
+# per-model pricing) served by one endpoint/credential set; ``model`` above stays the default model.
+# Stored as JSON text (like ``run_events.data``) — the default store is SQLite, which has no JSONB.
 connections = Table(
     "connections",
     metadata,
@@ -338,6 +346,7 @@ connections = Table(
     Column("driver", Text, nullable=False, server_default=""),
     Column("endpoint", Text, nullable=False, server_default=""),
     Column("model", Text, nullable=False, server_default=""),
+    Column("models", Text, nullable=False, server_default="[]"),
     Column("username", Text, nullable=False, server_default=""),
     Column("secret", Text, nullable=False, server_default=""),
     Column("is_default", Boolean, nullable=False, server_default="0"),
@@ -377,3 +386,88 @@ decision_requests = Table(
 Index("ix_decision_requests_status_order", decision_requests.c.status, decision_requests.c.requested_at)
 Index("ix_decision_requests_order", decision_requests.c.requested_at, decision_requests.c.id)
 Index("ix_decision_requests_run", decision_requests.c.run_id)
+
+
+# Project memory (ADR 0079, decision 1). Every version of a memory is its own row (``id``, ``mv_…``) and never changes
+# its content: a change inserts ``version + 1`` with ``supersedes_id`` naming the previous row, which becomes
+# ``superseded``; an expiry sets the newest row ``expired``. ``memory_id`` (``mem_…``) names the memory across its
+# versions. ``project`` NULL = a global memory. Scope bindings and tags are child rows (data, never code); the
+# request that created a version is ``request_id`` (a ``memory_change`` decision request, ADR 0078).
+memories = Table(
+    "memories",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("memory_id", Text, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("project", Text),
+    Column("kind", Text, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("body", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("valid_until", Text),
+    Column("supersedes_id", Text),
+    Column("content_hash", Text, nullable=False),
+    Column("created_by", Text, nullable=False),
+    Column("approved_by", Text, nullable=False),
+    Column("request_id", Text),
+    Column("source_run_id", Text),
+    Column("created_at", Text, nullable=False),
+    Column("expired_at", Text),
+    Column("expired_by", Text),
+    Column("expire_request_id", Text),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("memory_id <> ''", name="memory_id_not_empty"),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("title <> ''", name="title_not_empty"),
+    CheckConstraint("version >= 1", name="version_positive"),
+    CheckConstraint(in_enum("status", MemoryStatus), name="status"),
+)
+Index("ix_memories_memory_version", memories.c.memory_id, memories.c.version, unique=True)
+Index("ix_memories_project_status", memories.c.project, memories.c.status)
+Index("ix_memories_order", memories.c.created_at, memories.c.id)
+# At most one active version per memory, enforced by the database too (a partial unique index).
+Index(
+    "ix_memories_one_active",
+    memories.c.memory_id,
+    unique=True,
+    sqlite_where=memories.c.status == "active",
+    postgresql_where=memories.c.status == "active",
+)
+
+
+def _memory_fk() -> ForeignKey:
+    return ForeignKey("memories.id", ondelete="CASCADE")
+
+
+memory_scopes = Table(
+    "memory_scopes",
+    metadata,
+    Column("memory_version_id", Text, _memory_fk(), primary_key=True),
+    Column("position", Integer, primary_key=True),
+    Column("scope", Text, nullable=False),
+    Column("value", Text, nullable=False, server_default=""),
+    CheckConstraint("scope <> ''", name="scope_not_empty"),
+)
+Index("ix_memory_scopes_scope_value", memory_scopes.c.scope, memory_scopes.c.value)
+
+memory_tags = Table(
+    "memory_tags",
+    metadata,
+    Column("memory_version_id", Text, _memory_fk(), primary_key=True),
+    Column("tag", Text, primary_key=True),
+    CheckConstraint("tag <> ''", name="tag_not_empty"),
+)
+Index("ix_memory_tags_tag", memory_tags.c.tag)
+
+# What a run was given (ADR 0079, decision 6): the memory, its version and the content hash, so a replay gets the
+# same entries — or learns that an entry was deleted. Written from stage 3 (injection at run start) on.
+run_memory_refs = Table(
+    "run_memory_refs",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("memory_id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("content_hash", Text, nullable=False),
+    CheckConstraint("version >= 1", name="version_positive"),
+)
+Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)

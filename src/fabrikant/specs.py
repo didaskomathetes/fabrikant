@@ -37,6 +37,7 @@ from . import (
     filelock,
     pushpolicy,
     pushtarget,
+    sandbox,
     slack,
     spec_sources,
     specschema,
@@ -539,24 +540,43 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
             yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
 
 
+def _unconfigured_sandbox_image(spec: dict) -> str:
+    """The spec's ``sandbox.image`` name when this process's deployment config has no reference for it, else "".
+
+    The answer depends on the environment, not on the spec alone: where the spec is validated without the
+    deployment's ``FABRIKANT_SANDBOX_IMAGE_<NAME>`` (a developer machine, a target repository's CI) or with
+    the sandbox off, the name is unconfigured but harmless; :func:`_validate_spec` makes it an error only
+    when the sandbox is on, :func:`identity_warnings` reports it otherwise. A run still fails closed
+    (:meth:`fabrikant.sandbox.SandboxOverrides.apply`)."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    name = block.get("image") if isinstance(block, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    return "" if sandbox.image_reference_for(name.strip()) else name.strip()
+
+
 def identity_warnings(spec: dict) -> list[str]:
-    """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
-    ``sandboxed: true`` shell steps; and the deprecated step-level ``protected`` key (protected branches are a
-    project setting now: ``protected_branches``); push branch templates with variables a trigger does not provide
-    (:func:`fabrikant.pushtarget.template_warnings`). Warnings only, never validation errors."""
+    """Deprecated step-level ``protected`` key (protected branches are a project setting now:
+    ``protected_branches``); push branch templates with variables a trigger does not provide
+    (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` name this environment does not
+    configure while the sandbox is off. Warnings only, never validation errors.
+
+    The ``github_identity`` token-readable warning is a validation error since 0.3.0
+    (see :func:`_validate_step_common`); it is no longer listed here."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if isinstance(ldef, dict):
             found += pushtarget.template_warnings(lname, ldef, spec)
         steps = ldef.get("steps") if isinstance(ldef, dict) else None
         for where, st in _walk_steps(steps, f"loop {lname} step"):
-            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
-            if exposed and st.get("github_identity"):
-                found.append(_t("specs.github_identity_token_readable", where=where))
             if "protected" in st:
                 found.append(
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
                 )
+    if (name := _unconfigured_sandbox_image(spec)) and not sandbox.sandbox_enabled():
+        found.append(
+            _t("specs.sandbox_image_name_unconfigured_warning", name=name, env_var=sandbox.image_name_env_var(name))
+        )
     return found
 
 
@@ -595,12 +615,18 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
+    if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
+        errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
             errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
         elif gid not in GH_TOKEN_ENV:
             errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
+        else:
+            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+            if exposed and not st.get("allow_agent_token"):
+                errs.append(_t("specs.github_identity_requires_opt_in", where=where))
     return errs
 
 
@@ -819,6 +845,10 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
+    # `sandbox.image` names an operator-configured image (#163, ADR 0054 amendment): with the sandbox on, an
+    # unconfigured name is a spec error; with it off the image is never used, so only a warning (identity_warnings).
+    if (name := _unconfigured_sandbox_image(spec)) and sandbox.sandbox_enabled():
+        errs.append(_t("specs.sandbox_image_name_not_configured", name=name, env_var=sandbox.image_name_env_var(name)))
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
     loops = spec.get("loops")

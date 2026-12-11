@@ -29,12 +29,16 @@ double posts, wrong merges). This script encapsulates that via `gh`:
       (ADR 0032; repair: `scripts/check-adr-numbers.py fix`). Label
       'needs approval' → "wait": such PRs are merged only by the approval loop (ADR 0011).
       Label `needs human` (`--human-label`) → "wait": escalated (ADR 0059).
-  sync-base <num> --repo R [--conflict-label L]
+  sync-base <num> --repo R [--conflict-label L] [--merge-queue keep|skip]
       Keep the PR up to date with its base (no merge, no review): if the branch is behind, GitHub
       updates it via `update-branch` (the merge commit is signed by GitHub); on a conflict the PR
       gets the label L (default `fabrikant-conflict`), which an agent loop resolves; once it is
       up to date again, the label is removed.
       → {"action": "updated" | "up_to_date" | "conflict" | "pending", "reason": "...", "head": "<sha>"}
+      `--merge-queue keep|skip` (off by default; issue #399), for a base branch with a GitHub merge queue:
+      `keep` never updates a PR that is in the queue (an update gives it a new head, which drops it from
+      the queue) → action "queued"; `skip` also leaves behind PRs alone, since the queue tests every PR merged
+      with the latest base → action "queue_managed". Conflicts are labelled in both modes.
   new-comments <num> --repo R [--state state/replied-comments.json] [--ignore-bots [--keep-bot LOGIN]...]
       → [{"key", "kind", "id", "author", "created", "body", ...}] (chronological)
       Answered = the key is listed in a reply marker `re=` on the PR (stateless: survives
@@ -467,6 +471,61 @@ def sync_decision(pr: dict, behind_by: int) -> dict:
     return {"action": SYNC_CURRENT, "reason": "auf Base-Stand"}
 
 
+SYNC_QUEUED, SYNC_QUEUE_MANAGED = "queued", "queue_managed"
+QUEUE_KEEP, QUEUE_SKIP = "keep", "skip"
+MERGE_QUEUE_MODES = (QUEUE_KEEP, QUEUE_SKIP)
+# `PullRequest.mergeQueue`: the queue of the PR's base branch (null: none); `mergeQueueEntry`: its place in it.
+MERGE_QUEUE_QUERY = """
+query($owner: String!, $name: String!, $num: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $num) { mergeQueue { id } mergeQueueEntry { state position } }
+  }
+}
+"""
+
+
+class MergeQueueUnknown(Exception):
+    """The merge-queue state of a PR could not be read."""
+
+
+def fetch_merge_queue(repo: str, num: int) -> tuple[bool, dict | None]:
+    """(the PR's base requires a merge queue, the PR's queue entry or None)."""
+    owner, name = repo.split("/", 1)
+    data = _gh_json(
+        "api",
+        "graphql",
+        "-f",
+        f"query={MERGE_QUEUE_QUERY}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"name={name}",
+        "-F",
+        f"num={num}",
+    )
+    pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if data.get("errors") or not isinstance(pr, dict):
+        # an answer without the PR must not read as "no queue": updating a queued PR drops it from the queue
+        raise MergeQueueUnknown(str(data.get("errors") or "pull request missing in the answer")[:200])
+    return pr.get("mergeQueue") is not None, pr.get("mergeQueueEntry")
+
+
+def queue_sync_decision(has_queue: bool, entry: dict | None, mode: str) -> dict | None:
+    """Replaces an "update" decision for a base with a merge queue (None: update as usual)."""
+    if entry:
+        position = entry.get("position") or "?"
+        return {
+            "action": SYNC_QUEUED,
+            "reason": f"in der Merge-Queue (Position {position}) — update-branch würde ihn entfernen",
+        }
+    if has_queue and mode == QUEUE_SKIP:
+        return {
+            "action": SYNC_QUEUE_MANAGED,
+            "reason": "Base mit Merge-Queue — die Queue testet den PR mit der aktuellen Base",
+        }
+    return None
+
+
 def _set_label(repo: str, num: int, label: str, *, present: bool, labels: set[str]) -> None:
     """Add/remove a label, only when needed (GitHub creates a missing label when adding it)."""
     if present and label not in labels:
@@ -475,13 +534,20 @@ def _set_label(repo: str, num: int, label: str, *, present: bool, labels: set[st
         _gh_text("api", "-X", "DELETE", f"repos/{repo}/issues/{num}/labels/{label}")
 
 
-def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL) -> dict:
-    """Keep the PR up to date with its base: update-branch when behind, conflict label on a conflict."""
+def sync_base(repo: str, num: int, conflict_label: str = CONFLICT_LABEL, merge_queue: str = "") -> dict:
+    """Keep the PR up to date with its base: update-branch when behind, conflict label on a conflict.
+
+    ``merge_queue`` (``keep``/``skip``, "" = off): see the usage text; asked only when the PR would be updated."""
     pr = _gh_json("api", f"repos/{repo}/pulls/{num}")
     head = pr["head"]["sha"]
     labels = {str(lbl.get("name", "")) for lbl in pr.get("labels") or []}
     cmp = _gh_json("api", f"repos/{repo}/compare/{pr['base']['ref']}...{head}")
     result = sync_decision(pr, int(cmp.get("behind_by") or 0))
+    if result["action"] == "update" and merge_queue:
+        try:
+            result = queue_sync_decision(*fetch_merge_queue(repo, num), merge_queue) or result
+        except MergeQueueUnknown as e:
+            result = {"action": SYNC_PENDING, "reason": f"Merge-Queue-Status unbekannt, kein Update ({e})"}
     if result["action"] == "update":
         try:
             _gh_text("api", "-X", "PUT", f"repos/{repo}/pulls/{num}/update-branch", "-f", f"expected_head_sha={head}")
@@ -955,7 +1021,8 @@ class RefContext:
 def _safe_title(title: str) -> str:
     """Issue title (untrusted) for a comment: single line, truncated, without markers/mentions/autolinks."""
     t = " ".join(_strip_markers(title).split())[:MAX_TITLE_IN_REF]
-    return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("@", "@​"))
+    # A title is plain text: no entity of it may decode (`&commat;name` would mention).
+    return _FREE_ISSUE_REF_RE.sub(r"`#\1`", t.replace("&", "&\u200b").replace("@", "@\u200b"))
 
 
 def defuse_issue_refs(text: str, allowed: set[int]) -> str:
@@ -1750,6 +1817,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     cmds["resolve-thread"].add_argument("--comment-id", type=int, required=True)
     cmds["sync-base"].add_argument("--conflict-label", default=CONFLICT_LABEL)
+    cmds["sync-base"].add_argument(
+        "--merge-queue",
+        choices=MERGE_QUEUE_MODES,
+        default="",
+        help="base with a merge queue: keep = never update a queued PR; skip = also leave behind PRs to the queue",
+    )
     cmds["reply-context"].add_argument("--out", type=Path, required=True)
     cmds["reply-context"].add_argument("--head-prefix", default="")
     cmds["reply-context"].add_argument("--keep-bot", action="append", default=[])
@@ -1802,7 +1875,7 @@ def main(argv: list[str] | None = None) -> int:
             else merge_decision(pr, reviewer_login(), len(open_threads(fetch_threads(repo, num))), args.human_label)
         )
     elif args.cmd == "sync-base":
-        result = sync_base(repo, num, args.conflict_label)
+        result = sync_base(repo, num, args.conflict_label, args.merge_queue)
     elif args.cmd == "new-comments":
         items = collect_comments(
             num,
