@@ -340,8 +340,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- An agent step whose prompt references issue variables (`{issue_title}`, `{issue_body}`, …) that the run has
-  no value for now **fails** (`environment`) instead of running with the literal placeholders in the prompt —
+- An agent or llm step whose prompt (or an `extra_context` `value:` source) references issue variables
+  (`{issue_title}`, `{issue_body}`, …) that the run has no value for now **fails** (`environment`) instead of
+  running with the literal placeholders in the prompt —
   the agent would otherwise guess the task or refuse it (a hollow "pass" on the wrong work). Runs get the
   values from the `on_issue` trigger or from `--var issue_<name>=…`.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the

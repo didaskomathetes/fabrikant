@@ -5,7 +5,9 @@ import pytest
 
 from fabrikant import issue_context
 from fabrikant.hosting import Issue
+from fabrikant.steps import llm as llm_step
 from fabrikant.steps.agent import _step_agent
+from fabrikant.steps.extra_context import KEY, unresolved_issue_vars_failure
 
 SPEC = {"github": "o/r"}
 LOOP = {"triggers": [{"type": "on_issue", "repo": "o/other"}]}
@@ -97,6 +99,30 @@ def test_resolved_issue_placeholder_lets_the_step_proceed(tmp_path):
     }
     res = _step_agent(ctx, {"prompt_file": "p.md"}, lambda _m: None)
     assert res["ok"] is True  # no backend configured → skipped, but not failed
+
+
+def test_issue_var_in_extra_context_value_fails_the_agent_step(tmp_path):
+    """A `value:` source is a prompt template too: an unresolved issue variable there fails the step."""
+    ctx = {"spec_path": str(tmp_path / "spec.yaml"), "project": "p", "run_id": "r"}
+    step = {"prompt": "fix it", KEY: [{"name": "issue", "value": "{issue_title}: {issue_body}"}]}
+    res = _step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "issue_body, issue_title" in res["summary"]
+
+
+def test_guard_ignores_file_and_cmd_sources_and_resolved_values():
+    step = {KEY: [{"name": "f", "file": "{issue_body}.md"}, {"name": "v", "value": "{issue_body} {other}"}]}
+    assert unresolved_issue_vars_failure("{other}", {"issue_body": "b"}, step) is None
+
+
+def test_llm_step_with_unresolved_issue_var_fails_before_the_call(monkeypatch):
+    monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: {"name": "d", "model": "m"})
+    monkeypatch.setattr(llm_step.llm_registry, "complete", lambda *a, **kw: pytest.fail("LLM must not be called"))
+    res = llm_step._step_llm({"run_id": "r"}, {"prompt": "Triage: {issue_title}", "schema": {"a": "integer"}}, print)
+    assert res["ok"] is False
+    assert res["failure_kind"] == "environment"
+    assert "issue_title" in res["summary"]
 
 
 def test_build_ctx_fills_manual_issue_vars(provider, tmp_path, monkeypatch):

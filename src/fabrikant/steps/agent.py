@@ -12,7 +12,7 @@ from ..backends import AgentBackend, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
-from ..context import _cap, _substitute, step_workdir, unresolved_issue_vars
+from ..context import _cap, _substitute, step_workdir
 from ..failures import (
     ConfigError,
     Failure,
@@ -28,7 +28,7 @@ from ..runmodel import FailureKind
 from ..secrets import _redact
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context, with_human_decision
+from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
 from .shell import _step_shell
 
 # Failure text of a failed session in the summary: cut ONCE, at the end — the backends already
@@ -69,10 +69,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         prompt = pf.read_text(encoding="utf-8").strip()
     if not prompt:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
-    if unresolved := unresolved_issue_vars(prompt, ctx):
-        # Fail fast: a literal {issue_title}/{issue_body} in the prompt makes the agent guess
-        # (or refuse) — the run would "work" on the wrong task (issue #163's hollow pass).
-        return failed(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)), FailureKind.ENVIRONMENT)
+    if missing := unresolved_issue_vars_failure(prompt, ctx, step):
+        return missing
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
     backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
     if backend_name:
