@@ -23,8 +23,9 @@ plugin) succeeded: the scan uploads under the main project key tagged with
 - Coverage of the changed lines via `diff-cover` (JSON report).
 
 Output: Markdown to stdout, last line `<!-- fabrikant-quality sha=<head> -->`.
-`--post` creates the report as exactly one PR comment or updates the
-existing one with the marker (gh CLI, auth as in `scripts/pr-status.py`).
+`--post` creates the report as exactly one PR comment or updates the existing one: the
+token's own marker comment, never a foreign one quoting the marker (lookup shared with
+`scripts/sonar-pr-fetch.py`: `scripts/quality_comment.py`; gh CLI, auth as in `scripts/pr-status.py`).
 Env: `SONAR_HOST_URL` (Default http://127.0.0.1:9000), `SONAR_TOKEN`.
 """
 
@@ -43,8 +44,10 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MARKER_PREFIX = "<!-- fabrikant-quality"
-MARKER_RE = re.compile(r"<!-- fabrikant-quality sha=([0-9a-f]{7,40}) -->")
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module, also when loaded by path (tests)
+import quality_comment  # noqa: E402 — needs the path above
+from quality_comment import MARKER_PREFIX, MARKER_RE  # noqa: E402, F401 — MARKER_RE: part of this script's API
+
 DEFAULT_HOST = "http://127.0.0.1:9000"
 DEFAULT_BASE = "main"
 DEFAULT_LINT_DIR = Path(".fabrikant/sonar/lint")
@@ -59,8 +62,6 @@ METRIC_LABELS = {
 SEVERITY_ORDER = ("BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO")
 ISSUE_PAGE_SIZE = 500
 MAX_ISSUE_PAGES = 20  # upper bound: 10k issues are enough for a PR report
-COMMENT_PAGE_SIZE = 100
-MAX_COMMENT_PAGES = 10  # upper bound: 1000 comments are enough for a PR
 HTTP_TIMEOUT_S = 30
 MAX_LISTED_ISSUES = 50
 MAX_LISTED_FINDINGS = 10  # truncate the listed findings (areas + the deep link cover the rest)
@@ -463,33 +464,25 @@ def _gh(*args: str, stdin: str | None = None) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True, input=stdin).stdout
 
 
-def find_marker_comment(comments: list[dict]) -> int | None:
-    """ID of the (first) comment with the quality marker, otherwise None."""
-    for c in comments:
-        if MARKER_PREFIX in str(c.get("body", "")):
-            return int(c["id"])
-    return None
+def _gh_get(path: str) -> str:
+    return _gh("api", path)
 
 
-def list_comments(repo: str, pr: int) -> list[dict]:
-    """All PR comments (paginated, max. `MAX_COMMENT_PAGES` pages)."""
-    comments: list[dict] = []
-    page = 1
-    while page <= MAX_COMMENT_PAGES:
-        batch = json.loads(_gh("api", f"repos/{repo}/issues/{pr}/comments?per_page={COMMENT_PAGE_SIZE}&page={page}"))
-        comments.extend(batch)
-        if len(batch) < COMMENT_PAGE_SIZE:
-            return comments
-        page += 1
-    return comments
+def _own_login() -> str:
+    """The token's account, "" if it may not query `/user` (GitHub App token)."""
+    try:
+        return _gh("api", "user", "--jq", ".login").strip()
+    except subprocess.CalledProcessError:
+        return ""
 
 
 def upsert_comment(repo: str, pr: int, body: str) -> str:
-    """Exactly one quality comment per PR: update the existing one, otherwise create. → 'updated'|'created'."""
+    """Exactly one quality comment per PR: update our existing one, otherwise create. → 'updated'|'created'."""
     payload = json.dumps({"body": body})
-    existing = find_marker_comment(list_comments(repo, pr))
+    author = quality_comment.resolve_author(None, _own_login)
+    existing = quality_comment.find_marker_comment(quality_comment.list_comments(_gh_get, repo, pr), author)
     if existing is not None:
-        _gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing}", "--input", "-", stdin=payload)
+        _gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing['id']}", "--input", "-", stdin=payload)
         return "updated"
     _gh("api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "--input", "-", stdin=payload)
     return "created"

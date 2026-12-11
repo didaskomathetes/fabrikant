@@ -352,6 +352,13 @@ All notable changes to fabrikant are documented here. The format follows
   The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
   severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
   flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
+- **Breaking:** `scripts/lint.sh --reports` writes the generic Sonar issue report as `external-issues.json`
+  (was `pyright-sonar.json`). It now merges pyright, shellcheck, hadolint and actionlint, and `sonar-scan.sh`
+  imports only the new name. **Migration:** a `SONAR_LINT_CMD` of another project that writes
+  `pyright-sonar.json` must write `external-issues.json` instead, otherwise its findings are no longer imported.
+  A missing shellcheck, hadolint or actionlint is skipped with a warning (`--strict` makes it exit 78).
+  `scripts/sonar-pr-fetch.py` gives a review step the posted quality report. It only returns the trusted
+  author's report comment for the current PR head; `sonar-pr-report.py --post` updates only its own comment.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are

@@ -458,13 +458,17 @@ def test_diff_coverage_without_measurable_lines(mod, monkeypatch, tmp_path):
 # ---------------------------------------------------------------- Comment upsert
 @pytest.fixture
 def fake_gh(mod, monkeypatch):
+    """gh stand-in; the token's account is `ME` (`gh api user`)."""
     state = {"comments": [], "calls": []}
+    monkeypatch.delenv("FABRIKANT_REVIEWER_LOGIN", raising=False)
 
     def _gh(*args, stdin=None):
         state["calls"].append((args, stdin))
-        if args[0] == "api" and len(args) == 2:  # GET-Liste
+        if args[:2] == ("api", "user"):
+            return ME + "\n"
+        if args[0] == "api" and len(args) == 2:  # GET list
             page = int(args[1].rsplit("page=", 1)[1])
-            size = mod.COMMENT_PAGE_SIZE
+            size = mod.quality_comment.COMMENT_PAGE_SIZE
             return json.dumps(state["comments"][(page - 1) * size : page * size])
         if args[:2] == ("repo", "view"):
             return "o/r\n"
@@ -474,23 +478,37 @@ def fake_gh(mod, monkeypatch):
     return state
 
 
+ME = "fabrikant-reviewer"
+
+
+def _by(login: str, cid: int, body: str, user_type: str = "Bot") -> dict:
+    return {"id": cid, "body": body, "user": {"login": login, "type": user_type}}
+
+
 def test_upsert_creates_when_no_marker_comment(mod, fake_gh):
-    fake_gh["comments"] = [{"id": 1, "body": "human"}]
+    fake_gh["comments"] = [_by("human", 1, "human", "User")]
     assert mod.upsert_comment("o/r", 7, "report") == "created"
     args, stdin = fake_gh["calls"][-1]
     assert args[:4] == ("api", "-X", "POST", "repos/o/r/issues/7/comments")
     assert json.loads(stdin) == {"body": "report"}
 
 
-def test_upsert_updates_existing_marker_comment_across_pages(mod, fake_gh, monkeypatch):
-    monkeypatch.setattr(mod, "COMMENT_PAGE_SIZE", 2)
+def test_upsert_updates_own_marker_comment_across_pages(mod, fake_gh, monkeypatch):
+    monkeypatch.setattr(mod.quality_comment, "COMMENT_PAGE_SIZE", 2)
     fake_gh["comments"] = [
-        {"id": 1, "body": "a"},
-        {"id": 2, "body": "b"},
-        {"id": 9, "body": f"old\n<!-- fabrikant-quality sha={SHA} -->"},
+        _by("human", 1, "a", "User"),
+        _by("human", 2, "b", "User"),
+        _by(f"{ME}[bot]", 9, f"old\n<!-- fabrikant-quality sha={SHA} -->"),
     ]
     assert mod.upsert_comment("o/r", 7, "new") == "updated"
     assert fake_gh["calls"][-1][0][:4] == ("api", "-X", "PATCH", "repos/o/r/issues/comments/9")
+
+
+def test_upsert_never_overwrites_a_foreign_marker_comment(mod, fake_gh):
+    """A user quoting the marker: their comment stays, ours is created (and found by sonar-pr-fetch)."""
+    fake_gh["comments"] = [_by("mallory", 3, f"quote\n<!-- fabrikant-quality sha={SHA} -->", "User")]
+    assert mod.upsert_comment("o/r", 7, "new") == "created"
+    assert not any(c[0][:3] == ("api", "-X", "PATCH") for c in fake_gh["calls"])
 
 
 # ---------------------------------------------------------------- CLI

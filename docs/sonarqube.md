@@ -103,7 +103,12 @@ Where the scan cannot run next to the server (kubernetes: the review `extra_cont
 pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
 `gh` instead — the pod needs only `gh` + GitHub auth:
 `{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
-`--wait` polls until the (external) scan posted the report; a missing report is a note, not an error.
+`--wait` polls until the (external) scan posted the report for the PR's current head (`sha=` in the marker); a
+missing or outdated report is a note, not an error. Because the body is trusted context, only the comment of the
+posting account counts, never a foreign one quoting the marker: `--author <login>`, otherwise
+`FABRIKANT_REVIEWER_LOGIN`, otherwise the token's own account (`gh api user`), otherwise any bot (GitHub App
+tokens). Set `--author` when the scan posts with a different account than the one the pod's `gh` uses.
+`sonar-pr-report.py --post` uses the same lookup (`scripts/quality_comment.py`) and only updates its own comment.
 
 ## Orphaned legacy PR projects (ADR 0053)
 
