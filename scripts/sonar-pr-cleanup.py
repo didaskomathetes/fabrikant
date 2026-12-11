@@ -55,7 +55,7 @@ def _log(msg: str) -> None:
 
 
 def _warn(msg: str) -> None:
-    print(f"[sonar-pr-cleanup] WARNUNG: {msg}")
+    print(f"[sonar-pr-cleanup] WARNING: {msg}")
 
 
 def _gh_json(*args: str):
@@ -178,10 +178,10 @@ def main(argv: list[str] | None = None) -> int:
 
     token = args.token or os.environ.get("SONAR_TOKEN") or read_token_file()
     if not token:
-        _warn("kein Scanner-Token (SONAR_TOKEN / Token-File) — Aufräumen übersprungen")
+        _warn("no scanner token (SONAR_TOKEN / token file) — cleanup skipped")
         return 0
     stats = cleanup(args.host_url, token, args.repo, args.base_key, dry_run=args.dry_run)
-    _log(f"erledigt: {stats}")
+    _log(f"done: {stats}")
     return 0
 
 

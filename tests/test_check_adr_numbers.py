@@ -200,7 +200,7 @@ def test_next_without_gh_falls_back_to_base(mod, repo, monkeypatch, capsys):
     monkeypatch.setattr(mod, "_gh_open_prs", boom)
     mod.main(["next"])
     out = capsys.readouterr()
-    assert out.out.strip() == "0006" and "Warnung" in out.err
+    assert out.out.strip() == "0006" and "Warning" in out.err
 
 
 def test_fix_skips_numbers_reserved_by_open_prs(mod, repo, open_prs):
