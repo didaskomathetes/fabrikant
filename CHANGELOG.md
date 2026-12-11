@@ -352,10 +352,6 @@ All notable changes to fabrikant are documented here. The format follows
   The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
   severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
   flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
-  The report additionally lists the project's **actual open findings**: total, per severity, the
-  most severe findings, and the most affected areas — each listing its findings at `file:line`
-  (truncated) — plus a deep link into the SonarQube findings browser; the builder needs the
-  severity and location of a finding to fix it, not just the new-issues count.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are

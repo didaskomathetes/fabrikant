@@ -88,8 +88,9 @@ plugin) of the current workdir (PR head): the scan uploads under the main projec
 the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
 HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
 writes a deterministic Markdown report to stdout: the PR's open findings **on the diff** — total, per severity,
-the most affected areas with their findings at `file:line`, deep link (`pullRequest` query; deliberately never
-the project's backlog — that is the sonar-main loop's job: it turns the backlog into refactoring issues),
+the most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser
+(the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
+it turns the backlog into refactoring issues),
 lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
 workflows — read from the lint reports, Sonar discards them there), coverage of the changed lines (`diff-cover`),
 PR key figures; last line `<!-- fabrikant-quality sha=<head> -->`.

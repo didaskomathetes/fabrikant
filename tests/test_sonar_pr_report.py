@@ -107,7 +107,7 @@ def test_lint_issues_filtered_to_changed_lines_and_sorted(mod, monkeypatch):
     assert all(i.type == "LINT" and i.path == "fabrikant/src/a.py" for i in issues)
 
 
-# ---------------------------------------------------------------- Externe Linter (external-issues.json)
+# ---------------------------------------------------------------- External linters (external-issues.json)
 EXTERNAL_REPORT = {
     "rules": [
         {"id": "shellcheck:SC2086", "engineId": "shellcheck", "type": "BUG", "severity": "MAJOR"},
@@ -130,7 +130,7 @@ EXTERNAL_REPORT = {
             "ruleId": "hadolint:DL3008",
             "primaryLocation": {"message": "Pin versions", "filePath": "Dockerfile", "textRange": {"startLine": 3}},
         },
-        {  # Regel bekannt
+        {  # known rule
             "ruleId": "pyright:reportGeneralTypeIssues",
             "primaryLocation": {"message": "Unknown type", "filePath": "src/a.py", "textRange": {"startLine": 4}},
         },
@@ -237,8 +237,8 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
         listed=[mod.Issue("fabrikant/src/a.py", 4, "CRITICAL", "VULNERABILITY", "python:S2068", "use a password")],
         omitted=150,
     )
-    body = mod.QualityReport(pr=7, sha=SHA, project_key=KEY, findings=findings).render()
-    assert body == mod.QualityReport(pr=7, sha=SHA, project_key=KEY, findings=findings).render()  # deterministic
+    body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
+    assert body == mod.QualityReport(pr=7, sha=SHA, findings=findings).render()  # deterministic
     assert "### SonarQube findings (PR #7, changed lines)" in body
     assert (
         "- Open issues on the diff: **160** — [view in SonarQube](http://sonar/project/issues?id=fabrikant%3Afabrikant)"
@@ -257,7 +257,7 @@ def test_render_findings_section_truncates_and_shows_areas(mod):
 
 
 def test_render_findings_without_severities_omits_the_line(mod):
-    """Facets unavailable (empty severities) → total + link still render, no severity line."""
+    """Defensive: empty severities (summarize_findings only produces that with total=0) → total + link still render, no severity line."""
     findings = mod.FindingsSummary(total=3, url="http://sonar/x")
     body = mod.QualityReport(pr=7, sha=SHA, findings=findings).render()
     assert "### SonarQube findings (PR #7, changed lines)" in body
@@ -292,7 +292,8 @@ def test_fetch_issues_paginates_and_measures(mod, monkeypatch):
     assert all(c[1]["pullRequest"] == 7 for c in calls)  # PR scoping: native branch-plugin analysis
 
 
-def test_fetch_without_pull_request_has_no_pr_param(mod, monkeypatch):
+def test_fetch_always_scopes_to_the_pr(mod, monkeypatch):
+    """Both fetchers require the PR number and always send it — a backlog query cannot creep back in."""
     seen = []
 
     def _get(host, token, path, params):
@@ -300,9 +301,9 @@ def test_fetch_without_pull_request_has_no_pr_param(mod, monkeypatch):
         return {"issues": [], "component": {"measures": []}}
 
     monkeypatch.setattr(mod, "sonar_get", _get)
-    mod.fetch_issues("h", "t", KEY)
-    mod.fetch_measures("h", "t", KEY)
-    assert len(seen) == 2 and all("pullRequest" not in params for params in seen)
+    mod.fetch_issues("h", "t", KEY, 7)
+    mod.fetch_measures("h", "t", KEY, 7)
+    assert len(seen) == 2 and all(params.get("pullRequest") == 7 for params in seen)
 
 
 def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
@@ -314,7 +315,7 @@ def test_fetch_issues_stops_at_page_cap(mod, monkeypatch):
         return {"issues": [{"n": 1}, {"n": 2}]}  # always a full page → the cap kicks in
 
     monkeypatch.setattr(mod, "sonar_get", _get)
-    assert len(mod.fetch_issues("h", "t", KEY)) == 4
+    assert len(mod.fetch_issues("h", "t", KEY, 7)) == 4
 
 
 def test_summarize_findings_counts_severities_and_caps_lists(mod):

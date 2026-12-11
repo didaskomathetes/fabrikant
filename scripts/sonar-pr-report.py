@@ -146,7 +146,6 @@ class QualityReport:
 
     pr: int
     sha: str
-    project_key: str = ""
     measures: dict[str, str] = field(default_factory=dict)
     lint_issues: list[Issue] = field(default_factory=list)  # ruff format + external linter findings
     findings: FindingsSummary | None = None  # the PR's open findings on the diff (None: not fetched)
@@ -215,13 +214,12 @@ def sonar_get(host: str, token: str, path: str, params: dict) -> dict:
         return json.loads(resp.read())
 
 
-def fetch_issues(host: str, token: str, key: str, pull_request: int | None = None) -> list[dict]:
-    """All open issues of the project key (paginated, at most `MAX_ISSUE_PAGES` pages).
+def fetch_issues(host: str, token: str, key: str, pull_request: int) -> list[dict]:
+    """All open issues of the project key **scoped to the PR** (paginated, at most `MAX_ISSUE_PAGES` pages).
 
-    `pull_request` scopes the query to the PR's changed lines (community branch plugin)."""
-    params = {"componentKeys": key, "resolved": "false", "ps": ISSUE_PAGE_SIZE}
-    if pull_request is not None:
-        params["pullRequest"] = pull_request
+    `pull_request` is required: this report never queries the project's whole backlog (that is the
+    sonar-main loop's job); the community branch plugin scopes the query to the PR's changed lines."""
+    params = {"componentKeys": key, "resolved": "false", "ps": ISSUE_PAGE_SIZE, "pullRequest": pull_request}
     issues: list[dict] = []
     page = 1
     while page <= MAX_ISSUE_PAGES:
@@ -234,13 +232,11 @@ def fetch_issues(host: str, token: str, key: str, pull_request: int | None = Non
     return issues
 
 
-def fetch_measures(host: str, token: str, key: str, pull_request: int | None = None) -> dict[str, str]:
-    """Measures of the project — or of the PR with `pull_request` (new_* metrics of its changes).
+def fetch_measures(host: str, token: str, key: str, pull_request: int) -> dict[str, str]:
+    """Measures of the PR (`pull_request` required) — its changes' `new_*` metrics.
 
     PR-scoped `new_*` measures arrive nested under `period`; flatten them to plain values."""
-    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS)}
-    if pull_request is not None:
-        params["pullRequest"] = pull_request
+    params: dict[str, str | int] = {"component": key, "metricKeys": ",".join(METRICS), "pullRequest": pull_request}
     data = sonar_get(host, token, "/api/measures/component", params)
     measures: dict[str, str] = {}
     for measure in (data.get("component") or {}).get("measures") or []:
@@ -333,7 +329,7 @@ def _run(cmd: list[str]) -> str:
 
 
 def _json_values(text: str) -> list[dict]:
-    """JSON array OR JSON lines (mypy) → list of objects; [] on empty/invalid output."""
+    """JSON array OR JSON lines → list of objects; [] on empty/invalid output."""
     text = text.strip()
     if not text:
         return []
@@ -508,7 +504,7 @@ def build_report(args: argparse.Namespace, host: str, token: str) -> QualityRepo
     # the range identical to `origin/<base>...HEAD` (see diff_coverage).
     merge_base = _git("merge-base", compare_ref, "HEAD").strip()
     prefix = _git("rev-parse", "--show-prefix").strip()
-    report = QualityReport(pr=args.pr, sha=_git("rev-parse", "HEAD").strip(), project_key=args.project_key)
+    report = QualityReport(pr=args.pr, sha=_git("rev-parse", "HEAD").strip())
     report.measures = fetch_measures(host, token, args.project_key, pull_request=args.pr)
     pr_issues = issues_on_changed_lines(
         fetch_issues(host, token, args.project_key, pull_request=args.pr), args.project_key, prefix, changed
