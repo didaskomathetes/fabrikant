@@ -594,6 +594,7 @@
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
         "queue": { "x-types": ["pr_merge"], "type": "string", "enum": ["auto", "always", "never"], "default": "auto", "description": "pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message." },
+        "update_branch_checks_timeout": { "x-types": ["pr_merge"], "$ref": "#/$defs/numeric", "description": "pr_merge: seconds to wait for the required checks on the head `update_branch` creates before merging (default 1800; 0 = don't wait, merge at once)." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue)." },
         "remove_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue: labels to remove." },
         "inherit_labels": { "x-types": ["issue"], "type": "array", "items": { "type": "string" }, "description": "issue (create): whitelist of labels inherited from the referenced issue (e.g. priority)." },

@@ -10,13 +10,20 @@ Step def:
     pr: {pr_number}        # optional; default: ctx variable pr_number (pr step)
     method: squash         # squash | merge | rebase (default: squash)
     update_branch: false   # true: bring the PR branch up to the base before merging (default false)
+    update_branch_checks_timeout: 1800  # s to wait for required checks on the updated head (0 = don't wait)
 
 `update_branch`: if the PR branch falls behind the base (e.g. while a human_gate waits),
 the step calls `PUT /pulls/{n}/update-branch` (with `expected_head_sha`), waits a bounded time until
-GitHub reports the new head and mergeability, and then merges. A real conflict (HTTP 422
+GitHub reports the new head and mergeability, and then merges. The update creates a new head, which
+invalidates the checks a `wait-ci` gate passed on the old head: the step therefore also waits (bounded by
+`update_branch_checks_timeout`, default 1800 s, `0` disables) while the host still reports the new head
+blocked by pending required checks (`mergeable_state` `blocked`/`unknown`), so the merge API does not
+answer HTTP 405 on a PR that is green seconds later. When the wait runs out it merges anyway and the
+host's answer decides. A real conflict (HTTP 422
 or `mergeable: false`) makes the step red (`outcome`) with a message including the PR — a human resolves
 it, there is no automatic routing. Trade-off: the resulting update-merge commit
-is **not** linted/tested again; the base's branch protection remains the gate.
+is **not** linted/tested again locally, but the host's required checks on the new head have passed;
+the base's branch protection remains the gate.
 On a host without update-branch (GitLab, ADR 0062) the step merges without it: the host merges the target in
 itself, and a conflict makes it refuse the merge (`outcome`).
 
@@ -62,6 +69,8 @@ _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conf
 _UPDATE_CONFLICT_STATUS = 422  # update-branch: merge conflict or stale expected_head_sha
 _UPDATE_WAIT_TIMEOUT_S = 120  # GitHub recomputes head/mergeability asynchronously after update-branch
 _UPDATE_POLL_INTERVAL_S = 3
+_UPDATE_CHECKS_WAIT_TIMEOUT_S = 1800  # required checks on the new head (CI duration; step-overridable)
+_UPDATE_CHECKS_POLL_INTERVAL_S = 15  # checks take minutes; polling every few seconds only burns API quota
 
 QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
 _QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
@@ -74,6 +83,9 @@ VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
 # it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
 VERIFIED_HEAD_CTX = "pr_verified_head_sha"
 _MERGEABLE_STATE_DIRTY = "dirty"  # GitHub's `mergeable_state` for a branch that conflicts with its base
+# GitHub's `mergeable_state` while required checks/approvals on the head are still outstanding
+# ("blocked") or mergeability is still being computed ("unknown"): the merge API would refuse (HTTP 405).
+_MERGEABLE_STATES_PENDING = frozenset({"blocked", "unknown"})
 
 Emit = Callable[[str], None]
 
@@ -125,10 +137,24 @@ def wait_for_updated_pr(provider: Provider, repo: str, pr_number: int, old_sha: 
         time.sleep(_UPDATE_POLL_INTERVAL_S)
 
 
-def _wait_for_updated_head(provider: Provider, repo: str, pr_number: int, old_sha: str) -> str:
+def _checks_pending(pr: PullRequest) -> bool:
+    """Whether the host still blocks ``pr`` on outstanding required checks for its head.
+
+    Reads GitHub's ``mergeable_state`` (``blocked`` = required checks/approvals outstanding,
+    ``unknown`` = still computing). A host that reports no ``mergeable_state`` is never pending here:
+    the old behaviour (merge at once, the host decides) stands."""
+    return pr.raw.get("mergeable_state") in _MERGEABLE_STATES_PENDING
+
+
+def _wait_for_updated_head(
+    provider: Provider, repo: str, pr_number: int, old_sha: str, checks_timeout_s: int = _UPDATE_CHECKS_WAIT_TIMEOUT_S
+) -> str:
     """Polls the PR until the host reports a new head with computed mergeability; returns the new head.
 
-    Conflict (``mergeable: false``) → :class:`_UpdateBranchError`; timeout → transient."""
+    The new head invalidates the checks passed on the old one, so the wait then also polls (up to
+    ``checks_timeout_s``) while the host reports the new head blocked by pending required checks;
+    on timeout it returns the head anyway and the merge API decides. Conflict (``mergeable: false``)
+    → :class:`_UpdateBranchError`; head timeout → transient."""
     pr = wait_for_updated_pr(provider, repo, pr_number, old_sha)
     if pr is None:
         raise _UpdateBranchError(
@@ -139,10 +165,20 @@ def _wait_for_updated_head(provider: Provider, repo: str, pr_number: int, old_sh
         )
     if pr.mergeable is False:
         raise _UpdateBranchError(_conflict(repo, pr_number, t("steps.pr_merge.not_mergeable_after_update_branch")))
+    deadline = time.monotonic() + checks_timeout_s
+    while _checks_pending(pr):
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(_UPDATE_CHECKS_POLL_INTERVAL_S)
+        pr = provider.get_pr(repo, pr_number)
+        if pr.mergeable is False:
+            raise _UpdateBranchError(_conflict(repo, pr_number, t("steps.pr_merge.not_mergeable_after_update_branch")))
     return pr.head_sha
 
 
-def _update_branch_if_behind(provider: Provider, repo: str, pr_number: int) -> str:
+def _update_branch_if_behind(
+    provider: Provider, repo: str, pr_number: int, checks_timeout_s: int = _UPDATE_CHECKS_WAIT_TIMEOUT_S
+) -> str:
     """Bring the PR branch up to the base if it is behind. Returns the new head ("" = unchanged).
 
     Conflict/timeout → :class:`_UpdateBranchError`."""
@@ -162,7 +198,7 @@ def _update_branch_if_behind(provider: Provider, repo: str, pr_number: int) -> s
         if e.code == _UPDATE_CONFLICT_STATUS:
             raise _UpdateBranchError(_conflict(repo, pr_number, "update-branch rejected (HTTP 422)")) from e
         raise
-    return _wait_for_updated_head(provider, repo, pr_number, head)
+    return _wait_for_updated_head(provider, repo, pr_number, head, checks_timeout_s)
 
 
 def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
@@ -204,9 +240,20 @@ def _merge_directly(
     sha: str | None = None
     note = ""
     if step.get("update_branch"):
+        checks_timeout = step.get("update_branch_checks_timeout")
+        if checks_timeout is None:
+            checks_timeout_s = _UPDATE_CHECKS_WAIT_TIMEOUT_S
+        else:
+            try:
+                checks_timeout_s = max(0, int(checks_timeout))
+            except (TypeError, ValueError):
+                return failed(
+                    f"pr_merge: update_branch_checks_timeout {checks_timeout!r} invalid (seconds >= 0)",
+                    FailureKind.ENVIRONMENT,
+                )
         try:
             # merge only the freshly updated head
-            sha = _update_branch_if_behind(provider, repo, pr_number) or None
+            sha = _update_branch_if_behind(provider, repo, pr_number, checks_timeout_s) or None
             if sha:
                 merge.accept_own_head(sha)
         except HostingNotSupported:

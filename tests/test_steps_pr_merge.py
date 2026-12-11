@@ -164,6 +164,7 @@ def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", _api)
     monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
     return calls
 
 
@@ -176,6 +177,65 @@ def test_update_branch_behind_updates_then_merges(monkeypatch):
     assert res["ok"] is True
     assert ("PUT", "/pulls/7/update-branch", {"expected_head_sha": OLD}) in calls
     assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_waits_for_checks_on_new_head(monkeypatch):
+    """Regression: update-branch creates a new head whose required checks are pending again
+    (`mergeable_state: blocked`); merging at once makes GitHub answer HTTP 405 and drops the run.
+    The step polls until the new head is no longer blocked, then merges exactly that head."""
+    calls = _patch_update(
+        monkeypatch,
+        pr_seq=[
+            _pr(OLD),
+            _pr(OLD, None, "unknown"),
+            _pr(NEW, True, "blocked"),  # new head, required checks pending
+            _pr(NEW, True, "blocked"),
+            _pr(NEW, True, "clean"),  # checks green on the new head
+        ],
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 60})
+    assert res["ok"] is True
+    upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
+    merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
+    polls_after_update = [c for c in calls[upd + 1 : merge] if c[0] == "GET"]
+    assert len(polls_after_update) >= 3  # blocked, blocked, clean — the merge did not race the checks
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
+    """`update_branch_checks_timeout: 0`: merge the updated head at once (old behaviour)."""
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 0})
+    assert res["ok"] is True
+    upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
+    # one poll finds the new head, then straight to the merge — no check-wait polls in between
+    assert calls[upd + 1] == ("GET", "/pulls/7", None) and calls[upd + 2][1].endswith("/merge")
+
+
+def test_update_branch_checks_never_settle_falls_through_to_merge(monkeypatch):
+    """Bounded wait: checks still pending at the deadline → the step merges anyway and the host
+    decides (HTTP 405 stays an `outcome` failure), instead of waiting forever."""
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")])
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_WAIT_TIMEOUT_S", 0)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is True  # the fake host accepts; a real one would answer 405 (outcome)
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_conflict_during_checks_wait_is_outcome(monkeypatch):
+    """A conflict surfacing while waiting for the new head's checks fails the step (`outcome`)
+    and never reaches the merge API."""
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, False, "dirty")])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert not any(u.endswith("/merge") for _, u, _ in calls)
+
+
+def test_update_branch_checks_timeout_invalid_is_environment(monkeypatch):
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": "soon"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert not any(u.endswith("/update-branch") for _, u, _ in calls)
 
 
 def test_update_branch_not_behind_skips_update(monkeypatch):
