@@ -340,6 +340,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sonar PR quality report runs on the **native PR analysis** (community branch plugin):
+  `sonar-scan.sh --pr <n>` no longer creates a throwaway separate project (`<key>:pr-<n>`), but analyzes the
+  PR head under the main project key with `sonar.pullrequest.*` — the plugin scopes the analysis to the PR's
+  changes. The report (`sonar-pr-report.py`) queries issues and metrics PR-scoped (`pullRequest=<n>`), and
+  reads the lint reports directly for the files Sonar does not index (`scripts/`, Dockerfiles, workflows:
+  pyright, shellcheck, hadolint, actionlint — Sonar discards their findings there), so the builder gets every
+  finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
+  Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
+  Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
@@ -412,6 +421,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
+  key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
+  so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
+  including the PR analyses of the `sonar-pr` loop. `sonar-scan.sh` now derives the key from the project's
+  `pyproject.toml` (the same source the scanner reads); `SONAR_PROJECT_KEY` still overrides.
 - Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
   `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
   the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run

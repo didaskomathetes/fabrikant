@@ -22,6 +22,7 @@ selftest/reports/
 .idea/
 .fabrikant/
 .coverage
+.scannerwork/
 features.md
 # old local env file name; may still contain secrets on a developer machine
 fabrik.env*

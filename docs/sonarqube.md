@@ -83,11 +83,14 @@ If the project ships its own scan script (own `sonar-project.properties`, linter
 
 ## PR mode: quality report in the review
 
-`bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` scans the current workdir (PR head) under its own
-key `<projectKey>:pr-<n>` (advisory; the main analysis stays untouched). A `coverage.xml` newer than the HEAD
-commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py` writes a
-deterministic Markdown report to stdout: Sonar issues only on the changed lines, lint on the changed lines,
-coverage of the changed lines (`diff-cover`), key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
+`bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` runs the **native PR analysis** (community branch
+plugin) of the current workdir (PR head): the scan uploads under the main project key with `sonar.pullrequest.*`,
+the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
+HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
+writes a deterministic Markdown report to stdout: the PR's Sonar issues (`pullRequest` query, so only the PR's
+changed lines), lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
+workflows — read from the lint reports, Sonar discards them there), coverage of the changed lines (`diff-cover`),
+PR key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.
