@@ -18,6 +18,8 @@
 #
 # Env overrides:
 #   SONAR_HOST_URL        (default: http://127.0.0.1:9000)
+#   SONAR_TOKEN           scanner token from the environment — wins over the token file and the
+#                         admin-creds generation (the agent sandbox has no token file; ADR 0050)
 #   SONAR_ADMIN_USER      (default: admin)
 #   SONAR_ADMIN_PASSWORD  (default: admin — only relevant if no token is cached)
 #   SONAR_COMPOSE_FILE    (default: <fabrikant>/compose.yaml)
@@ -100,6 +102,8 @@ case "$(uname -s)" in
 esac
 
 FABRIKANT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# HTTP via the stdlib probe, not curl: the agent sandbox image is deliberately curl-free (ADR 0054).
+PROBE="$FABRIKANT_DIR/scripts/sonar_probe.py"
 HOST_URL="${SONAR_HOST_URL:-http://127.0.0.1:9000}"
 ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
 ADMIN_PASS="${SONAR_ADMIN_PASSWORD:-admin}"
@@ -173,7 +177,7 @@ log() {
 
 # 1) Start SonarQube (if not up)
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
-if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
+if ! python3 "$PROBE" "$HOST_URL/api/system/status" --max-time 3 --output /dev/null; then
   log "SonarQube nicht erreichbar → docker compose up -d ($COMPOSE_FILE)"
   if ! docker compose -f "$COMPOSE_FILE" up -d; then
     log "FEHLER: docker compose up fehlgeschlagen"
@@ -181,46 +185,54 @@ if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
   fi
 fi
 
-# 2) Token (cache it, otherwise create a new one).
+# 2) Token (env var wins; otherwise cache it, create a new one).
 #    Before the readiness check, so that the cached token also serves as the auth
 #    source — the admin password changes after the first login and is
 #    no longer known afterwards (and e.g. in worktrees).
-mkdir -p "$(dirname "$TOKEN_FILE")"
-if [ -s "$TOKEN_FILE" ]; then
-  TOKEN="$(cat "$TOKEN_FILE")"
-  log "Nutze gecachten Scanner-Token"
+if [ -n "${SONAR_TOKEN:-}" ]; then
+  # Agent sandbox: no token file, the token comes from the step env (ADR 0050 allowlist).
+  TOKEN="$SONAR_TOKEN"
+  log "Using SONAR_TOKEN from the environment"
 else
-  log "Erzeuge Scanner-Token (Admin-Creds: $ADMIN_USER) …"
-  rc=0
-  resp="$(curl -sf --max-time 10 -u "$ADMIN_USER:$ADMIN_PASS" \
-    -X POST "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner")" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    # curl 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
-    log "FEHLER: Token-Erzeugung fehlgeschlagen (curl exit $rc)"
-    if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
-    exit "$EX_TEMPFAIL"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  if [ -s "$TOKEN_FILE" ]; then
+    TOKEN="$(cat "$TOKEN_FILE")"
+    log "Nutze gecachten Scanner-Token"
+  else
+    log "Erzeuge Scanner-Token (Admin-Creds: $ADMIN_USER) …"
+    rc=0
+    resp="$(python3 "$PROBE" "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner" \
+      --method POST --user "$ADMIN_USER:$ADMIN_PASS" --max-time 10)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      # probe exit 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
+      log "FEHLER: Token-Erzeugung fehlgeschlagen (probe exit $rc)"
+      if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
+      exit "$EX_TEMPFAIL"
+    fi
+    if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
+      log "FEHLER: Antwort der Token-Erzeugung enthält keinen Token"
+      exit "$EX_CONFIG"
+    fi
+    printf '%s' "$TOKEN" > "$TOKEN_FILE"
+    log "Token erzeugt"
   fi
-  if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
-    log "FEHLER: Antwort der Token-Erzeugung enthält keinen Token"
-    exit "$EX_CONFIG"
-  fi
-  printf '%s' "$TOKEN" > "$TOKEN_FILE"
-  log "Token erzeugt"
 fi
 
 # 3) Wait for readiness (health=GREEN, basic auth with scanner token).
 #    401/403: token revoked or SonarQube reset — waiting does not heal that (→ environment).
 log "Warte auf SonarQube-Readiness (max. ${READY_TIMEOUT}s) …"
 status=""
+HEALTH_FILE="$(mktemp)"
 for i in $(seq 1 "$READY_TIMEOUT"); do
-  resp="$(curl -s --max-time 3 -u "$TOKEN:" -w '\n%{http_code}' "$HOST_URL/api/system/health" 2>/dev/null || true)"
-  http_code="${resp##*$'\n'}"
-  if [ "$http_code" = 401 ] || [ "$http_code" = 403 ]; then
-    log "FEHLER: Scanner-Token abgelehnt (HTTP $http_code) — $TOKEN_FILE löschen, dann neu erzeugen lassen"
+  # probe --write-status: body → HEALTH_FILE, status code → stdout (the old curl -s -w shape).
+  # A connection failure prints no status → empty → the loop simply retries.
+  http_code="$(python3 "$PROBE" "$HOST_URL/api/system/health" --user "$TOKEN:" --max-time 3 \
+    --write-status --output "$HEALTH_FILE" 2>/dev/null || true)"
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    log "FEHLER: Scanner-Token abgelehnt (HTTP $http_code) — SONAR_TOKEN bzw. $TOKEN_FILE prüfen"
     exit "$EX_CONFIG"
   fi
-  status="$(printf '%s' "${resp%$'\n'*}" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("health",""))' 2>/dev/null || true)"
+  status="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("health",""))' "$HEALTH_FILE" 2>/dev/null || true)"
   if [ "$status" = "GREEN" ]; then
     log "SonarQube ist bereit (GREEN)"
     break
@@ -231,6 +243,7 @@ for i in $(seq 1 "$READY_TIMEOUT"); do
   fi
   sleep 1
 done
+rm -f "$HEALTH_FILE"
 
 # 3b) PR run: run worktrees are detached on origin/<repo.branch> — without a checkout the PR trigger
 #     would scan main. Empty or starting with `{` (unresolved placeholder, cron) = no PR.
@@ -396,8 +409,7 @@ fi
 log "Warte auf Analyse-Completion (CE-Task $TASK_ID) …"
 task_status=""
 for i in $(seq 1 300); do
-  task_status="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/ce/task?id=$TASK_ID" \
+  task_status="$(python3 "$PROBE" "$HOST_URL/api/ce/task?id=$TASK_ID" --user "$TOKEN:" --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["task"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$task_status" in SUCCESS|FAILED|CANCELED) break ;; esac
   sleep 1
@@ -419,8 +431,8 @@ fi
 log "Prüfe Quality Gate …"
 gate="UNKNOWN"
 for i in $(seq 1 60); do
-  gate="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+  gate="$(python3 "$PROBE" "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+    --user "$TOKEN:" --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["projectStatus"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$gate" in OK|ERROR|WARN) break ;; esac
   sleep 1
@@ -436,7 +448,7 @@ fi
 #     Follow-up steps thus need no Sonar token.
 if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
-  sonar_get() { curl -sf --max-time 10 -u "$TOKEN:" -o "$RAW_DIR/$1.json" "$HOST_URL/api/$2"; }
+  sonar_get() { python3 "$PROBE" "$HOST_URL/api/$2" --user "$TOKEN:" --max-time 10 --output "$RAW_DIR/$1.json"; }
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
       && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
