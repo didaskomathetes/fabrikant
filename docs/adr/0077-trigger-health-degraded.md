@@ -1,6 +1,6 @@
 # ADR 0077: Observable trigger health on credential rejection
 
-**Status:** Proposed (2026-12-03)
+**Status:** Accepted (2026-12-11; proposed 2026-12-03; shipped in #241, silent-failure poll fixed in #305; run-store migration pending stage 2 of #86)
 **Affects:** ADR 0075 (run store). Issue #241.
 
 ## Context
