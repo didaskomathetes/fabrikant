@@ -35,10 +35,12 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..context import _cap, _substitute, prompt_block, step_workdir, untrusted_blocks
+from ..context import _cap, _substitute, prompt_block, step_workdir, unresolved_issue_vars, untrusted_blocks
 from ..decisions.runlink import GATE_DECISIONS_CTX, HUMAN_ANSWER_CTX, HumanAnswer
+from ..failures import failed
 from ..gitops import process_env
 from ..i18n import t as _t
+from ..runmodel import FailureKind
 from ..secrets import _redact
 from .shell import run_shell
 
@@ -196,6 +198,19 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
     if as_context:
         out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in as_context)
     return out + untrusted_blocks(untrusted)
+
+
+def unresolved_issue_vars_failure(template: str, ctx: dict, step: dict) -> dict | None:
+    """Failed step result if ``template`` or a ``value:`` source of the step's ``extra_context`` uses issue
+    variables ``ctx`` has no value for; ``None`` otherwise.
+
+    Fail fast: a literal ``{issue_title}``/``{issue_body}`` in a prompt makes the model guess (or refuse) and the
+    run "works" on the wrong task (issue #163's hollow pass)."""
+    values = [src.source for src in map(ContextSource.parse, step.get(KEY) or []) if src.kind == "value"]
+    names = sorted({name for text in (template, *values) for name in unresolved_issue_vars(text, ctx)})
+    if not names:
+        return None
+    return failed(_t("steps.extra_context.unresolved_issue_vars", names=", ".join(names)), FailureKind.ENVIRONMENT)
 
 
 # A `<human_decision>` tag anywhere in a prompt before the engine appends the real block (trigger text substituted

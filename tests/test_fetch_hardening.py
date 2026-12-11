@@ -113,6 +113,7 @@ def test_void_embed_does_not_swallow_following_text():
     assert "visible" in clean.clean_html("<embed src=x><p>visible</p>")
 
 
+@pytest.mark.perf  # wall-clock budget — flakes under xdist load; CI runs the perf job serially
 def test_scan_regexes_do_not_blow_up():
     evil = ("DAN " * 50_000) + ("color:#fff " * 20_000)
     t0 = time.monotonic()

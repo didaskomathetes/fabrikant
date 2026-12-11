@@ -32,10 +32,16 @@ Ruff, Bandit (SAST) and Pyright; Sonar shows them as external issues (they count
 gate). Sonar-Python imports Ruff and Bandit natively (`sonar.python.{ruff,bandit}.reportPaths`); it doesn't know
 Pyright, so `scripts/sonar_issues.py` converts to the generic issue format (`sonar.externalIssuesReportPaths`,
 rule IDs `<tool>:<rule>`, e.g. `pyright:reportOptionalMemberAccess`; it also converts ShellCheck output via
-`--shellcheck`).
+`--shellcheck`). `--skip-rule <tool>:<rule>` (repeatable) drops a rule whose findings the scan environment makes
+meaningless, e.g. `pyright:reportMissingImports` when a foreign project's `SONAR_LINT_CMD` runs pyright against a
+pinned interpreter without the project's packages; the ID needs the tool prefix.
 Report findings don't fail the scan — the gate for that is plain `scripts/lint.sh` (CI, the `lint` step of
 develop/refactor). "New code" of a branch/PR is computed against the analysis of the target branch, which is why
-`sonar-scan` runs daily on `main`.
+`sonar-scan` runs daily on `main`. For a PR the scanner computes the changed lines against the PR base; it would
+prefer a local `refs/heads/<base>`, which in a run worktree is usually the user's stale checked-out branch. The
+script therefore fetches `origin/<base>` and makes the scanner look that up first (`CIRCLECI=true` for the
+scanner process only); the local branch is never moved. If the fetch fails it warns and the scanner keeps its
+default lookup.
 
 ## PR comments (loops)
 

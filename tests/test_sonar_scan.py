@@ -5,11 +5,13 @@ Runs against a guaranteed-closed port resp. a health stub; `docker` and `uv` are
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,11 +21,20 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sonar-scan.sh"
+PROBE = SCRIPT.parent / "sonar_probe.py"
+
+
+def _copy_scan_script(dest: Path) -> None:
+    """Copy the script together with its HTTP probe (sonar-scan.sh resolves it next to itself)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(SCRIPT, dest)
+    shutil.copy(PROBE, dest.parent / PROBE.name)
+
+
 EX_GATE_RED = 1
 EX_TEMPFAIL = 75
 EX_CONFIG = 78
 EX_NOTFOUND = 127
-needs_curl = pytest.mark.skipif(shutil.which("curl") is None, reason="curl fehlt")
 
 
 def _closed_port() -> int:
@@ -115,18 +126,16 @@ def _run(
     return subprocess.run(["bash", str(script), *(args or [])], env=env, capture_output=True, text=True, timeout=60)
 
 
-@needs_curl
 def test_unreachable_server_with_cached_token_is_tempfail(tmp_path):
     p = _run(tmp_path, token="tok")
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
     assert "not GREEN" in p.stdout
 
 
-@needs_curl
 def test_unreachable_server_without_token_is_tempfail(tmp_path):
     p = _run(tmp_path, token=None)
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
-    assert "token creation failed" in p.stdout
+    assert "token generation failed" in p.stdout
 
 
 def test_docker_start_failure_is_config(tmp_path):
@@ -134,7 +143,6 @@ def test_docker_start_failure_is_config(tmp_path):
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
 
 
-@needs_curl
 def test_missing_pysonar_is_not_found_not_tempfail(tmp_path, green_server):
     """`uv run pysonar` ends with 2 when the scanner is missing — the script must report 127, not 75."""
     uv = 'case "$*" in *"command -v pysonar"*) exit 1;; *pysonar*) exit 2;; *) exit 0;; esac'
@@ -143,7 +151,6 @@ def test_missing_pysonar_is_not_found_not_tempfail(tmp_path, green_server):
     assert "pysonar not found" in p.stdout
 
 
-@needs_curl
 def test_failed_upload_is_tempfail(tmp_path, green_server):
     uv = 'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) exit 0;; esac'
     p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
@@ -151,7 +158,6 @@ def test_failed_upload_is_tempfail(tmp_path, green_server):
     assert "scanner failed" in p.stdout
 
 
-@needs_curl
 @pytest.mark.parametrize("status", [401, 403])
 def test_rejected_cached_token_is_config_not_tempfail(tmp_path, status):
     """Widerrufener Token: Warten heilt das nicht (ADR 0035 → environment)."""
@@ -161,7 +167,6 @@ def test_rejected_cached_token_is_config_not_tempfail(tmp_path, status):
     assert "scanner token rejected" in p.stdout
 
 
-@needs_curl
 def test_malformed_token_response_is_config_not_outcome(tmp_path):
     with _serve(_sonar_stub(token_body=b"<html>proxy</html>")) as url:
         p = _run(tmp_path, token=None, host_url=url)
@@ -169,13 +174,102 @@ def test_malformed_token_response_is_config_not_outcome(tmp_path):
     assert "contains no token" in p.stdout
 
 
-@needs_curl
 @pytest.mark.parametrize(("pytest_exit", "expected"), [(1, EX_GATE_RED), (2, EX_GATE_RED), (4, EX_CONFIG), (137, 137)])
 def test_pytest_exit_maps_to_kind(tmp_path, green_server, pytest_exit, expected):
     """Failing tests/collection errors → outcome (1); invocation/setup errors → 78; signal unchanged."""
     uv = f'case "$*" in *pytest*) exit {pytest_exit};; *) exit 0;; esac'
     p = _run(tmp_path, token="tok", host_url=green_server, uv=uv)
     assert p.returncode == expected, p.stdout + p.stderr
+
+
+# --- Secrets: never on a command line, never in the PR head's test/lint commands ---------------------------
+def _recording_stub(seen: list[tuple[str, str | None]]) -> type[BaseHTTPRequestHandler]:
+    """SonarQube stub (health GREEN, token generation OK) that records (method, Authorization) per request."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, body: bytes) -> None:
+            seen.append((self.command, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
+            self._reply(b'{"health": "GREEN"}')
+
+        def do_POST(self):  # noqa: N802
+            self._reply(b'{"token": "generated-token"}')
+
+        def log_message(self, *_args):
+            pass
+
+    return Handler
+
+
+def _basic(user_pass: str) -> str:
+    return "Basic " + base64.b64encode(user_pass.encode()).decode()
+
+
+@pytest.mark.parametrize("token_file", [None, "file-token"])
+def test_sonar_token_from_env_wins_over_token_file_and_generation(tmp_path, token_file):
+    seen: list[tuple[str, str | None]] = []
+    with _serve(_recording_stub(seen)) as url:
+        p = _run(tmp_path, token=token_file, host_url=url, uv="exit 1", extra_env={"SONAR_TOKEN": "env-token"})
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr  # stubbed red test run, after the readiness check
+    assert "Using SONAR_TOKEN from the environment" in p.stdout
+    assert ("POST", _basic("admin:admin")) not in seen  # no token generation
+    authed = [auth for method, auth in seen if auth is not None]
+    assert authed and set(authed) == {_basic("env-token:")}
+    if token_file is None:
+        assert not (tmp_path / "sonar-token.txt").exists()  # nothing generated, nothing cached
+
+
+def test_credentials_never_appear_on_a_command_line(tmp_path):
+    """Admin password and scanner token reach the HTTP probe through its environment, not argv (ps, /proc)."""
+    argv_log = tmp_path / "python-argv"
+    bindir = _bindir_with(tmp_path, python3=f'printf "%s\\n" "$*" >> "{argv_log}"; exec "{sys.executable}" "$@"')
+    seen: list[tuple[str, str | None]] = []
+    with _serve(_recording_stub(seen)) as url:
+        p = _run(
+            tmp_path,
+            token=None,
+            host_url=url,
+            uv="exit 1",
+            bindir=bindir,
+            extra_env={"SONAR_ADMIN_PASSWORD": "admin-secret"},
+        )
+    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
+    assert ("POST", _basic("admin:admin-secret")) in seen
+    assert ("GET", _basic("generated-token:")) in seen
+    argv = argv_log.read_text()
+    assert "sonar_probe.py" in argv
+    assert "admin-secret" not in argv and "generated-token" not in argv
+
+
+def test_test_and_lint_cmds_run_without_sonar_secrets(tmp_path, green_server):
+    """SONAR_TEST_CMD / SONAR_LINT_CMD run the scanned (PR head) code: no SONAR_TOKEN, no admin password."""
+    report = 'echo "token=${SONAR_TOKEN-unset} admin=${SONAR_ADMIN_PASSWORD-unset} lint_dir=${SONAR_LINT_DIR-unset}"'
+    test_env, lint_env = tmp_path / "test-env", tmp_path / "lint-env"
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    p = _run(
+        tmp_path,
+        token=None,
+        host_url=green_server,
+        bindir=bindir,
+        extra_env={
+            "SONAR_TOKEN": "env-token",
+            "SONAR_ADMIN_PASSWORD": "admin-secret",
+            "SONAR_TEST_CMD": f'{report} > "{test_env}"',
+            "SONAR_LINT_CMD": f'{report} > "{lint_env}"',
+            "SONAR_LINT_DIR": str(tmp_path / "lint"),
+            "SONAR_SCANNER": "scanner",
+            "SONAR_COVERAGE_PATHS": "",
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed scanner failure, after both commands
+    assert test_env.read_text().split()[:2] == ["token=unset", "admin=unset"]
+    assert lint_env.read_text().split() == ["token=unset", "admin=unset", f"lint_dir={tmp_path / 'lint'}"]
 
 
 def _full_scan_stub() -> type[BaseHTTPRequestHandler]:
@@ -217,7 +311,6 @@ _FULL_SCAN_UV = (
 )
 
 
-@needs_curl
 def test_cleanup_failure_does_not_break_scan(tmp_path):
     """Legacy PR project cleanup is advisory (ADR 0053): failure → warning, exit 0."""
     with _serve(_full_scan_stub()) as url:
@@ -227,7 +320,6 @@ def test_cleanup_failure_does_not_break_scan(tmp_path):
     assert "WARNING" in p.stdout and "cleaning up" in p.stdout
 
 
-@needs_curl
 def test_pr_scan_skips_cleanup(tmp_path):
     """PR scan (SONAR_PR set): the legacy cleanup does not run (ADR 0053)."""
     bindir = _bindir_with(
@@ -249,7 +341,6 @@ def test_pr_scan_skips_cleanup(tmp_path):
     assert "Cleaning up orphaned" not in p.stdout  # cleanup only in the main scan
 
 
-@needs_curl
 def test_unexpected_command_failure_is_config(tmp_path, green_server):
     """An unprotected command fails (set -e): not exit 1 (= "gate red"), but 78."""
     bindir = tmp_path / "bin"
@@ -286,8 +377,7 @@ def pr_repo(tmp_path) -> dict[str, Path | str]:
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
     _git(clone, "checkout", "-q", "--detach", "origin/main")
     script = clone / "fabrikant" / "scripts" / "sonar-scan.sh"
-    script.parent.mkdir(parents=True)
-    shutil.copy(SCRIPT, script)
+    _copy_scan_script(script)
     return {"clone": clone, "script": script, "feat": feat_sha, "main": main_sha}
 
 
@@ -301,18 +391,102 @@ def _scan_head(tmp_path: Path, repo: dict, green_server: str, ref: str | None) -
     return (tmp_path / "head.txt").read_text().strip()
 
 
-@needs_curl
 def test_pr_run_checks_out_pr_head(tmp_path, green_server, pr_repo):
     assert _scan_head(tmp_path, pr_repo, green_server, "feat") == pr_repo["feat"]
 
 
-@needs_curl
 @pytest.mark.parametrize("ref", [None, "", "{pr_head_ref}"])
 def test_no_pr_scans_default_checkout(tmp_path, green_server, pr_repo, ref):
     assert _scan_head(tmp_path, pr_repo, green_server, ref) == pr_repo["main"]
 
 
-@needs_curl
+def _advance_origin_main(tmp_path: Path) -> str:
+    """One more commit on origin's main (after the clone): the clone's local `main` is now stale."""
+    origin = tmp_path / "origin"
+    (origin / "g.txt").write_text("later on main")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "later")
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def _pr_scan_env(tmp_path: Path, repo: dict, green_server: str, project_dir: Path) -> dict[str, str]:
+    """PR-mode run (PR 42, feat → main) up to the scanner; returns what the scanner saw.
+
+    The scanner stub records its base-lookup environment and the refs it would resolve, then fails
+    (no upload → 75), which is enough to check the scanner's view.
+    """
+    out = tmp_path / "scanner-view"
+    record = (
+        f'git -C "{project_dir}" rev-parse refs/remotes/origin/main > "{out}.origin"; '
+        f'git -C "{project_dir}" rev-parse -q --verify refs/heads/main > "{out}.local"; '
+        f'printf "%s\\n%s" "${{CIRCLECI:-}}" "${{CIRCLE_SHA1:-}}" > "{out}.env"; exit 1'
+    )
+    bindir = _bindir_with(tmp_path, gh=f"printf '42\\tfeat\\tmain\\t{repo['feat']}\\n'", scanner=record)
+    p = _run(
+        tmp_path,
+        token="tok",
+        host_url=green_server,
+        bindir=bindir,
+        script=repo["script"],
+        extra_env={
+            "SONAR_PR": "42",
+            "SONAR_PROJECT_DIR": str(project_dir),
+            "SONAR_SCANNER": "scanner",
+            "SONAR_TEST_CMD": "true",
+            "SONAR_COVERAGE_PATHS": "",
+            "CIRCLECI": None,
+            "CIRCLE_SHA1": None,
+        },
+    )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload failure
+    circleci, sha = (Path(f"{out}.env").read_text().split("\n") + [""])[:2]
+    return {
+        "origin": Path(f"{out}.origin").read_text().strip(),
+        "local": Path(f"{out}.local").read_text().strip(),
+        "circleci": circleci,
+        "sha": sha,
+        "head": _git(project_dir, "rev-parse", "HEAD"),
+        "log": p.stdout,
+    }
+
+
+def test_pr_scan_points_scanner_at_fresh_origin_base_when_base_is_checked_out(tmp_path, green_server, pr_repo):
+    """Usual layout: the user's checkout has a stale `main` checked out, the run worktree is detached.
+
+    The scanner resolves refs/heads/<base> first; the local branch must not move, so the scan refreshes
+    origin/<base> and makes the scanner look that up first (CIRCLECI=true).
+    """
+    clone = pr_repo["clone"]
+    new_main = _advance_origin_main(tmp_path)
+    _git(clone, "checkout", "-q", "main")
+    run_dir = tmp_path / "run"
+    _git(clone, "worktree", "add", "-q", "--detach", str(run_dir), "origin/main")
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, run_dir)
+    assert view["origin"] == new_main
+    assert view["local"] == pr_repo["main"]  # checked-out local base untouched
+    assert view["circleci"] == "true"
+    assert view["sha"] == view["head"]
+
+
+def test_pr_scan_without_local_base_creates_none(tmp_path, green_server, pr_repo):
+    clone = pr_repo["clone"]
+    new_main = _advance_origin_main(tmp_path)
+    _git(clone, "branch", "-q", "-D", "main")
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, clone)
+    assert view["origin"] == new_main
+    assert view["local"] == ""
+    assert view["circleci"] == "true"
+
+
+def test_pr_scan_with_failed_base_fetch_warns_and_keeps_scanner_defaults(tmp_path, green_server, pr_repo):
+    clone = pr_repo["clone"]
+    _git(clone, "remote", "set-url", "origin", str(tmp_path / "nowhere"))
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, clone)
+    assert "WARNING: git fetch origin main failed" in view["log"]
+    assert view["circleci"] == ""
+    assert view["sha"] == ""
+
+
 def test_unfetchable_pr_head_is_tempfail(tmp_path, green_server, pr_repo):
     p = _run(
         tmp_path,
@@ -364,27 +538,23 @@ def _bindir_with(tmp_path: Path, **stubs: str) -> Path:
     return bindir
 
 
-@needs_curl
 def test_default_scan_has_no_branch_params(tmp_path, green_server):
     """Ohne SONAR_BRANCH/SONAR_PR bleibt es bei der Main-Branch-Analyse (Loop `sonar-scan`)."""
     args = _scan_args(tmp_path, green_server, {})
     assert "sonar.branch" not in args and "sonar.pullrequest" not in args
 
 
-@needs_curl
 def test_explicit_branch_is_passed_to_scanner(tmp_path, green_server):
     args = _scan_args(tmp_path, green_server, {"SONAR_BRANCH": "feature/x"})
     assert "-Dsonar.branch.name=feature/x" in args
 
 
-@needs_curl
 def test_auto_branch_uses_current_git_branch(tmp_path, green_server):
     bindir = _bindir_with(tmp_path, git='case "$*" in *symbolic-ref*) echo topic/y;; esac')
     args = _scan_args(tmp_path, green_server, {"SONAR_BRANCH": "auto"}, bindir=bindir)
     assert "-Dsonar.branch.name=topic/y" in args
 
 
-@needs_curl
 def test_pr_passes_pull_request_params(tmp_path, green_server):
     bindir = _bindir_with(
         tmp_path,
@@ -397,7 +567,6 @@ def test_pr_passes_pull_request_params(tmp_path, green_server):
     assert "sonar.branch.name" not in args  # PR hat Vorrang
 
 
-@needs_curl
 def test_cli_pr_scan_uses_native_pull_request_params(tmp_path, green_server):
     """CLI PR mode (--pr N): native plugin PR analysis (sonar.pullrequest.*), no separate key —
     the project key comes from [tool.sonar] (pyproject.toml), no -Dsonar.projectKey override."""
@@ -412,7 +581,6 @@ def test_cli_pr_scan_uses_native_pull_request_params(tmp_path, green_server):
     assert "sonar.projectKey" not in args
 
 
-@needs_curl
 def test_project_key_for_api_queries_comes_from_pyproject(tmp_path, green_server):
     """Without SONAR_PROJECT_KEY the key for the API queries (Gate/Measures/Issues) is derived
     from [tool.sonar] of the project — the same source as the scanner. A wrong key =
@@ -441,7 +609,6 @@ def test_project_key_for_api_queries_comes_from_pyproject(tmp_path, green_server
 _NOISE_UV = 'case "$*" in *"command -v pysonar"*) exit 0;; *pysonar*) exit 1;; *) echo NOISE-ON-STDOUT;; esac'
 
 
-@needs_curl
 def test_cli_pr_mode_keeps_intermediate_output_off_stdout(tmp_path, green_server):
     """PR mode: stdout carries only the PR report — test/analyzer output goes to stderr."""
     bindir = _bindir_with(
@@ -467,7 +634,6 @@ def test_cli_pr_mode_keeps_intermediate_output_off_stdout(tmp_path, green_server
     assert "NOISE-ON-STDOUT" in p.stderr and "LINT-NOISE-ON-STDOUT" in p.stderr
 
 
-@needs_curl
 def test_main_mode_keeps_test_output_on_stdout(tmp_path, green_server):
     """Main/branch mode: stdout stays the log channel (no OUT_FD redirection)."""
     p = _run(tmp_path, token="tok", host_url=green_server, uv=_NOISE_UV)
@@ -475,7 +641,6 @@ def test_main_mode_keeps_test_output_on_stdout(tmp_path, green_server):
     assert "NOISE-ON-STDOUT" in p.stdout
 
 
-@needs_curl
 def test_unknown_pr_is_config(tmp_path, green_server):
     """Invocation error is caught before the test run (→ environment, not transient)."""
     bindir = _bindir_with(tmp_path, gh="exit 1")
@@ -484,7 +649,6 @@ def test_unknown_pr_is_config(tmp_path, green_server):
     assert "PR '999' not found" in p.stdout
 
 
-@needs_curl
 def test_auto_on_detached_head_is_config(tmp_path, green_server):
     bindir = _bindir_with(tmp_path, git="exit 1")
     p = _run(tmp_path, token="tok", host_url=green_server, bindir=bindir, extra_env={"SONAR_BRANCH": "auto"})
@@ -492,7 +656,6 @@ def test_auto_on_detached_head_is_config(tmp_path, green_server):
     assert "detached" in p.stdout
 
 
-@needs_curl
 def test_unresolved_placeholder_means_no_pr(tmp_path, green_server):
     """Cron-Run desselben Loops: `{pr_number}` bleibt literal → Main-Branch-Analyse, kein gh-Aufruf."""
     bindir = _bindir_with(tmp_path, gh="exit 99")
@@ -550,7 +713,6 @@ def _report_stub() -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-@needs_curl
 def test_report_file_is_written_even_when_gate_is_red(tmp_path):
     """Rotes Gate: Exit 1 (outcome), aber der Report liegt vor — der PR-Kommentar braucht ihn."""
     report = tmp_path / "out" / "report.json"
@@ -587,7 +749,6 @@ def test_report_file_is_written_even_when_gate_is_red(tmp_path):
 # --- Fremde Projekte (SONAR_PROJECT_DIR, SONAR_TEST_CMD, SONAR_SCANNER, SONAR_SCANNER_ARGS) ------------
 
 
-@needs_curl
 def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_server):
     """Merchant-Assistant & Co.: Tests/Scanner laufen im Projekt, nicht im fabrikant-Verzeichnis."""
     project = tmp_path / "proj"
@@ -617,7 +778,6 @@ def test_other_project_uses_its_dir_test_cmd_scanner_and_args(tmp_path, green_se
         assert arg in call
 
 
-@needs_curl
 def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):
     project = tmp_path / "proj"
     (project / "cov").mkdir(parents=True)
@@ -639,7 +799,6 @@ def test_existing_coverage_report_gives_no_warning(tmp_path, green_server):
     assert "no coverage report" not in p.stdout
 
 
-@needs_curl
 def test_missing_custom_scanner_is_not_found(tmp_path, green_server):
     p = _run(
         tmp_path,
@@ -652,7 +811,6 @@ def test_missing_custom_scanner_is_not_found(tmp_path, green_server):
     assert "scanner not found" in p.stdout
 
 
-@needs_curl
 @pytest.mark.parametrize(("gate_status", "expected"), [("OK", EX_GATE_RED), ("ERROR", EX_GATE_RED)])
 def test_scanner_failure_after_upload_is_outcome_with_report(tmp_path, gate_status, expected, monkeypatch):
     """Project script uploads and then reports failing tests (exit 1): not "transient", the report is still produced."""
@@ -673,7 +831,6 @@ def test_scanner_failure_after_upload_is_outcome_with_report(tmp_path, gate_stat
     assert "no coverage report" not in p.stdout  # empty = project config, no warning
 
 
-@needs_curl
 def test_empty_coverage_paths_passes_no_coverage_arg(tmp_path, green_server):
     out = tmp_path / "scanner-call"
     bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')
@@ -692,7 +849,6 @@ def test_empty_coverage_paths_passes_no_coverage_arg(tmp_path, green_server):
 # --- Analyzer-Reports (SONAR_LINT_CMD → ruff/bandit/pyright als externe Issues) ---------------------------------
 
 
-@needs_curl
 def test_lint_reports_are_passed_to_scanner(tmp_path, green_server):
     """Only existing, non-empty reports are passed as import parameters."""
     lint_dir = tmp_path / "lint"
@@ -703,7 +859,6 @@ def test_lint_reports_are_passed_to_scanner(tmp_path, green_server):
     assert "bandit" not in args
 
 
-@needs_curl
 def test_stale_lint_reports_are_removed_before_run(tmp_path, green_server):
     lint_dir = tmp_path / "lint"
     lint_dir.mkdir()
@@ -713,7 +868,6 @@ def test_stale_lint_reports_are_removed_before_run(tmp_path, green_server):
     assert not (lint_dir / "bandit.json").exists()
 
 
-@needs_curl
 @pytest.mark.parametrize(("lint_exit", "expected"), [(1, EX_CONFIG), (2, EX_CONFIG), (127, EX_NOTFOUND), (137, 137)])
 def test_lint_failure_maps_to_kind(tmp_path, green_server, lint_exit, expected):
     """Findings are not exit ≠ 0 (lint.sh --reports) — a failure is setup (78), a missing tool is 127, the signal stays."""
@@ -728,7 +882,6 @@ def test_lint_failure_maps_to_kind(tmp_path, green_server, lint_exit, expected):
     assert "analyzer reports failed" in p.stdout
 
 
-@needs_curl
 def test_other_project_has_no_default_lint_cmd(tmp_path, green_server):
     """Without SONAR_LINT_CMD no fabrikant lint runs for foreign projects (their tools/config are missing there)."""
     project = tmp_path / "proj"
@@ -745,13 +898,12 @@ def test_other_project_has_no_default_lint_cmd(tmp_path, green_server):
     assert "Analyzer reports" not in p.stdout
 
 
-@needs_curl
 def test_fabrikant_default_lint_cmd_runs_lint_reports(tmp_path, green_server):
     """Ohne SONAR_LINT_CMD ruft der fabrikant-Scan `scripts/lint.sh --reports <SONAR_LINT_DIR>` im Projekt auf."""
     scripts = tmp_path / "fab" / "scripts"
     scripts.mkdir(parents=True)
     script = scripts / "sonar-scan.sh"
-    shutil.copy(SCRIPT, script)
+    _copy_scan_script(script)
     (scripts / "lint.sh").write_text('[ "$1" = --reports ] && echo "[]" > "$2/ruff.json"\n')
     out = tmp_path / "scanner-call"
     bindir = _bindir_with(tmp_path, scanner=f'echo "$*" > "{out}"; exit 1')

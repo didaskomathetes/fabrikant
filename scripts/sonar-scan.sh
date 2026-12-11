@@ -19,6 +19,8 @@
 #
 # Env overrides:
 #   SONAR_HOST_URL        (default: http://127.0.0.1:9000)
+#   SONAR_TOKEN           scanner token from the environment — wins over the token file and the
+#                         admin-creds generation (the agent sandbox has no token file; ADR 0050)
 #   SONAR_ADMIN_USER      (default: admin)
 #   SONAR_ADMIN_PASSWORD  (default: admin — only relevant if no token is cached)
 #   SONAR_COMPOSE_FILE    (default: <fabrikant>/compose.yaml)
@@ -93,6 +95,10 @@ EX_SIGNAL_BASE=128
 
 # Unexpectedly failed command (set -e): otherwise exit 1 = "gate/tests red" (outcome) for a setup error.
 trap 'rc=$?; echo "[sonar-scan] ERROR: unexpected error (exit $rc, line $LINENO)"; exit "$EX_CONFIG"' ERR
+# Temporary files/directories, removed on every exit (including early error exits).
+TMP_PATHS=()
+cleanup_tmp() { rm -rf ${TMP_PATHS[@]+"${TMP_PATHS[@]}"}; }
+trap cleanup_tmp EXIT
 
 # Platform: the userland differs between GNU/Linux and BSD/macOS (stat flags), and macOS ships bash 3.2,
 # where "${arr[@]}" of an empty array fails under `set -u` — so possibly empty arrays expand as
@@ -103,6 +109,19 @@ case "$(uname -s)" in
 esac
 
 FABRIKANT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# HTTP via the stdlib probe, not curl: the agent sandbox image is deliberately curl-free (ADR 0054).
+PROBE="$FABRIKANT_DIR/scripts/sonar_probe.py"
+# probe AUTH URL [OPTION ...] — AUTH ("user:pass", empty = none) goes to the probe through its environment, never
+# through argv: the command line of every process is world-readable (ps, /proc/<pid>/cmdline).
+probe() {
+  local auth="$1"
+  shift
+  SONAR_PROBE_AUTH="$auth" python3 "$PROBE" "$@"
+}
+# sonar_api URL [OPTION ...] — probe authenticated with the scanner token (set in step 2).
+sonar_api() { probe "$TOKEN:" "$@"; }
+# Secrets that must not reach commands running the scanned (PR head) code: SONAR_TEST_CMD and SONAR_LINT_CMD.
+SECRET_ENV_UNSET=(-u SONAR_TOKEN -u SONAR_ADMIN_PASSWORD)
 HOST_URL="${SONAR_HOST_URL:-http://127.0.0.1:9000}"
 ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
 ADMIN_PASS="${SONAR_ADMIN_PASSWORD:-admin}"
@@ -203,7 +222,7 @@ log() {
 
 # 1) Start SonarQube (if not up)
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
-if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
+if ! probe "" "$HOST_URL/api/system/status" --max-time 3 --output /dev/null; then
   log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
   if ! docker compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
     log "ERROR: docker compose up failed"
@@ -211,46 +230,55 @@ if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
   fi
 fi
 
-# 2) Token (cache it, otherwise create a new one).
+# 2) Token (env var wins; otherwise cache it, create a new one).
 #    Before the readiness check, so that the cached token also serves as the auth
 #    source — the admin password changes after the first login and is
 #    no longer known afterwards (and e.g. in worktrees).
-mkdir -p "$(dirname "$TOKEN_FILE")"
-if [ -s "$TOKEN_FILE" ]; then
-  TOKEN="$(cat "$TOKEN_FILE")"
-  log "Using cached scanner token"
+if [ -n "${SONAR_TOKEN:-}" ]; then
+  # Agent sandbox: no token file, the token comes from the step env (ADR 0050 allowlist).
+  TOKEN="$SONAR_TOKEN"
+  log "Using SONAR_TOKEN from the environment"
 else
-  log "Creating scanner token (admin user: $ADMIN_USER) …"
-  rc=0
-  resp="$(curl -sf --max-time 10 -u "$ADMIN_USER:$ADMIN_PASS" \
-    -X POST "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner")" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    # curl 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
-    log "ERROR: token creation failed (curl exit $rc)"
-    if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
-    exit "$EX_TEMPFAIL"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  if [ -s "$TOKEN_FILE" ]; then
+    TOKEN="$(cat "$TOKEN_FILE")"
+    log "Using the cached scanner token"
+  else
+    log "Generating a scanner token (admin creds: $ADMIN_USER) …"
+    rc=0
+    resp="$(probe "$ADMIN_USER:$ADMIN_PASS" "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner" \
+      --method POST --max-time 10)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      # probe exit 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
+      log "ERROR: token generation failed (probe exit $rc)"
+      if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
+      exit "$EX_TEMPFAIL"
+    fi
+    if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
+      log "ERROR: the token generation response contains no token"
+      exit "$EX_CONFIG"
+    fi
+    printf '%s' "$TOKEN" > "$TOKEN_FILE"
+    log "Token generated"
   fi
-  if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
-    log "ERROR: token creation response contains no token"
-    exit "$EX_CONFIG"
-  fi
-  printf '%s' "$TOKEN" > "$TOKEN_FILE"
-  log "Token created"
 fi
 
 # 3) Wait for readiness (health=GREEN, basic auth with scanner token).
 #    401/403: token revoked or SonarQube reset — waiting does not heal that (→ environment).
 log "Waiting for SonarQube readiness (max ${READY_TIMEOUT}s) …"
 status=""
+HEALTH_FILE="$(mktemp)"
+TMP_PATHS+=("$HEALTH_FILE")
 for i in $(seq 1 "$READY_TIMEOUT"); do
-  resp="$(curl -s --max-time 3 -u "$TOKEN:" -w '\n%{http_code}' "$HOST_URL/api/system/health" 2>/dev/null || true)"
-  http_code="${resp##*$'\n'}"
-  if [ "$http_code" = 401 ] || [ "$http_code" = 403 ]; then
-    log "ERROR: scanner token rejected (HTTP $http_code) — delete $TOKEN_FILE so a new one is created"
+  # probe --write-status: body → HEALTH_FILE, status code → stdout (the old curl -s -w shape).
+  # A connection failure prints no status → empty → the loop simply retries.
+  http_code="$(sonar_api "$HOST_URL/api/system/health" --max-time 3 \
+    --write-status --output "$HEALTH_FILE" 2>/dev/null || true)"
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    log "ERROR: scanner token rejected (HTTP $http_code) — check SONAR_TOKEN or $TOKEN_FILE"
     exit "$EX_CONFIG"
   fi
-  status="$(printf '%s' "${resp%$'\n'*}" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("health",""))' 2>/dev/null || true)"
+  status="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("health",""))' "$HEALTH_FILE" 2>/dev/null || true)"
   if [ "$status" = "GREEN" ]; then
     log "SonarQube is ready (GREEN)"
     break
@@ -279,6 +307,7 @@ fi
 # After the PR head checkout (3b, HEAD comparison) and before the expensive test run (call errors early).
 SCAN_ARGS=()
 GATE_QUERY=""
+SCANNER_ENV=()  # environment for the scanner process only (PR mode: base ref lookup, see below)
 if [ "$BRANCH" = "$AUTO" ] || [ "$PR" = "$AUTO" ]; then
   BRANCH_AUTO="$(git -C "$PROJECT_DIR" symbolic-ref --short -q HEAD || true)"
   if [ -z "$BRANCH_AUTO" ]; then
@@ -297,6 +326,18 @@ if [ -n "$PR" ]; then
   IFS=$'\t' read -r PR PR_HEAD PR_BASE PR_SHA <<< "$pr_info"
   if [ "$(git -C "$PROJECT_DIR" rev-parse HEAD)" != "$PR_SHA" ]; then
     log "WARNING: local HEAD ≠ PR head ($PR_SHA) — comments may land on the wrong lines (gh pr checkout $PR)"
+  fi
+  # The scanner's SCM "changed lines" resolve the PR base as refs/heads/<base> before
+  # refs/remotes/origin/<base> (GitScmProvider.resolveTargetRef in sonar-scanner-engine). A stale local base
+  # branch moves the merge base back, and everything the base gained since then counts as new code of the
+  # PR. That local branch is often checked out (run worktrees are added from the user's checkout, which has
+  # <base> checked out) and must not be moved. So refresh origin/<base> instead and make the scanner prefer it:
+  # with CIRCLECI=true it looks the remote ref up first (its workaround for CircleCI's missing local refs).
+  # CIRCLE_SHA1 pins the analysed revision to HEAD, the scanner's default anyway. refs/heads/<base> stays as is.
+  if git -C "$PROJECT_DIR" fetch --quiet origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE"; then
+    SCANNER_ENV=(CIRCLECI=true "CIRCLE_SHA1=$(git -C "$PROJECT_DIR" rev-parse HEAD)")
+  else
+    log "WARNING: git fetch origin $PR_BASE failed — the base for new lines may be stale"
   fi
   SCAN_ARGS=("-Dsonar.pullrequest.key=$PR" "-Dsonar.pullrequest.branch=$PR_HEAD" "-Dsonar.pullrequest.base=$PR_BASE")
   GATE_QUERY="&pullRequest=$PR"
@@ -318,7 +359,7 @@ if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(file_mtime coverage.xml)" -ge
 else
   log "Tests + coverage report ($TEST_CMD) …"
   rc=0
-  bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
+  env "${SECRET_ENV_UNSET[@]}" bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
   # pytest: 1 = tests red, 2 = collection error/aborted (code result); 3–5 = internal/usage error,
   # no tests (setup); pass signals (>128) through unchanged.
   case "$rc" in
@@ -352,7 +393,7 @@ if [ -n "$LINT_CMD" ]; then
   mkdir -p "$LINT_DIR"
   log "Analyzer reports ($LINT_CMD) …"
   rc=0
-  SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
+  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
     log "ERROR: analyzer reports failed (exit $rc)"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.
@@ -387,15 +428,15 @@ else
   exit "$EX_NOTFOUND"
 fi
 SCAN_LOG="$(mktemp)"
-trap 'rm -f "$SCAN_LOG"' EXIT
+TMP_PATHS+=("$SCAN_LOG")
 rc=0
 if [ -n "$CLI_PR" ]; then
   # PR mode: logs to stderr, stdout carries only the PR report (sonar-pr-report.py).
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" >&2 || rc=$?
 else
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" || rc=$?
 fi
@@ -425,8 +466,7 @@ fi
 log "Waiting for analysis completion (CE task $TASK_ID) …"
 task_status=""
 for i in $(seq 1 300); do
-  task_status="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/ce/task?id=$TASK_ID" \
+  task_status="$(sonar_api "$HOST_URL/api/ce/task?id=$TASK_ID" --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["task"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$task_status" in SUCCESS|FAILED|CANCELED) break ;; esac
   sleep 1
@@ -451,8 +491,8 @@ fi
 log "Checking the quality gate …"
 gate="UNKNOWN"
 for i in $(seq 1 60); do
-  gate="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+  gate="$(sonar_api "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+    --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["projectStatus"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$gate" in OK|ERROR|WARN) break ;; esac
   sleep 1
@@ -468,7 +508,8 @@ fi
 #     Follow-up steps thus need no Sonar token.
 if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
-  sonar_get() { curl -sf --max-time 10 -u "$TOKEN:" -o "$RAW_DIR/$1.json" "$HOST_URL/api/$2"; }
+  TMP_PATHS+=("$RAW_DIR")
+  sonar_get() { sonar_api "$HOST_URL/api/$2" --max-time 10 --output "$RAW_DIR/$1.json"; }
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
       && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
