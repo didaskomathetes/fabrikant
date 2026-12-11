@@ -208,6 +208,20 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+# Long opaque tokens with no known prefix (base64/base64url/hex): default-deny for token shapes
+# that no secret value list knows. A run of ≥ 32 alphabet chars with at least one digit or
+# uppercase — random keys/tokens; an all-lowercase run is a word. Commit SHAs (exactly 40/64
+# lowercase hex chars) stay: logs are full of them and they carry no secret value.
+# Applied only to published text (`redact_alert_text`), NOT in `redact_text`/`redact_for_agent`:
+# run IDs, decision IDs and URL path segments are long digit-bearing runs too, and masking them
+# out of MCP/decision payloads breaks those tools. In a public alert the over-redaction is
+# acceptable (ADR 0026: mask too much rather than too little).
+_ALERT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])(?!(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f]))"
+    r"(?=[A-Za-z0-9+/=_-]*[0-9A-Z])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"
+)
+
+
 # Literal credentials in text that is to be published (ADR proposal 0078: a reviewed subject is refused, not
 # masked). Narrower than _REDACT_PATTERNS: a reference such as `${{ secrets.TOKEN }}` or `$TOKEN` is no secret.
 _SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -241,16 +255,100 @@ def redact_text(text: str) -> str:
     return text
 
 
-def redact_log_tail(text: str) -> str:
-    """`redact_text` controlled via `config.ALERT_LOG_REDACTION`. Fail-safe: on
-    a redaction error the text is returned unredacted (+ warning), so
-    an alert is never lost."""
+# PII scrubbing for text that gets published (alert issues are public by default): deployment-layout
+# paths, local/self-hosted hostnames, private addresses and email addresses/usernames — the operator's
+# own identity, next to the credential shapes of `redact_text` (which stay default-deny).
+# Order matters: email runs before the IP/host patterns (they would split `user@10.0.0.7` apart), and
+# the IPv6 pattern runs before the bare-hostname heuristic (it would cut `fd12:3456:…` at the colon).
+_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Email addresses / usernames — before the IP patterns, so `user@10.0.0.7` goes as a whole; the
+    # domain may also be a bare hostname (`alice@gpu01`), so the username travels no further.
+    re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9\-]+)*\b"),
+    # Hostnames under a local/self-hosted suffix (e.g. a self-hosted LLM endpoint under *.duckdns.org,
+    # Tailscale MagicDNS, router-internal names) and `localhost`. Bare hostnames without a port and
+    # without such a suffix are not recognizable as hostnames — add them via FABRIKANT_REDACT_PATTERNS.
+    re.compile(
+        r"\b(?:localhost|[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home\.arpa|ts\.net|duckdns\.org|dyndns\.org"
+        r"|no-ip\.(?:org|net)|ddns\.net|hopto\.org|sytes\.net|zapto\.org))\b",
+        re.I,
+    ),
+    # Private, loopback, link-local and CGNAT (100.64.0.0/10) IPv4 — the operator's infrastructure;
+    # public IPs are not PII here.
+    re.compile(
+        r"\b(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])"
+        r"(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})\b"
+    ),
+    # IPv6 loopback, link-local (with optional zone id) and unique-local addresses (fc00::/7 —
+    # first hextet fc00–fdff). Runs before the bare-hostname heuristic: `fd12:3456:…` would
+    # otherwise be cut apart at the first colon.
+    re.compile(r"(?i)(?:::1\b|fe80:[0-9a-f:]*(?:%\w+)?|f[cd][0-9a-f]{2}(?::[0-9a-f]*){2,}(?:%\w+)?)"),
+    # Bare hostnames used with a port (e.g. `gpu01:8080`): no suffix to match on, but a port follows.
+    # The name must contain a letter, so times and versions (`10:30`, `1.2:3`) stay.
+    re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)*:\d{2,5}\b"),
+    # Absolute paths under deployment-layout roots (e.g. /data/…, /home/<user>/… — the username travels
+    # with the path), also inside URLs (`http://host:8080/home/alice`). Standard system dirs (/dev,
+    # /proc, /bin, …) are left alone: no PII value, and e.g. `/dev/null` is everywhere.
+    re.compile(r"/(?:home|root|data|mnt|opt|srv|var|etc|usr|tmp|run|media)(?:/[\w.+\-@]+)+"),
+)
+
+
+def redact_pii(text: str) -> str:
+    """Masks personally identifiable / infrastructure data in free text with `[REDACTED]`: email
+    addresses and usernames (`user@host`), absolute paths under deployment roots (``/data/…``,
+    ``/home/<user>/…`` — also inside URLs), local hostnames (``localhost``, bare names with a port
+    like ``gpu01:8080``, names under a local/self-hosted suffix like ``*.duckdns.org``, ``*.ts.net``,
+    ``*.internal``, …) and private/loopback/link-local/CGNAT addresses (IPv4 incl. ``100.64.0.0/10``,
+    IPv6 incl. unique-local ``fc00::/7``). Bare hostnames without port/suffix are not recognizable —
+    add them via ``FABRIKANT_REDACT_PATTERNS``. Complements :func:`redact_text` (credentials); used
+    before text is published (alerts)."""
+    for pat in _PII_PATTERNS:
+        text = pat.sub(REDACTED, text)
+    return text
+
+
+_extra_patterns_cache: tuple[str, tuple[re.Pattern[str], ...]] | None = None
+
+
+def _extra_patterns() -> tuple[re.Pattern[str], ...]:
+    """Operator-defined redaction patterns from ``config.REDACT_PATTERNS_ENV`` (one regex per line, or
+    ``;``-separated), compiled; an invalid pattern is skipped with a warning. Cached per raw value so
+    the env is not re-parsed (and the warning not re-emitted) on every alert."""
+    global _extra_patterns_cache
+    raw = os.environ.get(config.REDACT_PATTERNS_ENV, "")
+    if _extra_patterns_cache is not None and _extra_patterns_cache[0] == raw:
+        return _extra_patterns_cache[1]
+    patterns = []
+    for entry in re.split(r"[\n;]+", raw):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            patterns.append(re.compile(entry))
+        except re.error:
+            log.warning(t("secrets.invalid_redact_pattern", pattern=entry, env=config.REDACT_PATTERNS_ENV))
+    _extra_patterns_cache = (raw, tuple(patterns))
+    return _extra_patterns_cache[1]
+
+
+def redact_alert_text(text: str) -> str:
+    """Scrub text before it is published with an alert (issue body/title, slack, webhook): secret
+    patterns (:func:`redact_text`), long bare base64/hex tokens (:data:`_ALERT_TOKEN_RE` —
+    default-deny for token shapes no secret value list knows), PII (:func:`redact_pii`) and
+    operator patterns (``FABRIKANT_REDACT_PATTERNS``, e.g. the operator's own subdomains).
+    Controlled via ``config.ALERT_LOG_REDACTION``. Fail-safe (ADR 0026): all-or-nothing — on a
+    redaction error the original text is returned unredacted (+ warning), so an alert is never
+    lost."""
     if not config.ALERT_LOG_REDACTION:
         return text
     try:
-        return redact_text(text)
+        scrubbed = redact_text(text)
+        scrubbed = _ALERT_TOKEN_RE.sub(REDACTED, scrubbed)
+        scrubbed = redact_pii(scrubbed)
+        for pat in _extra_patterns():
+            scrubbed = pat.sub(REDACTED, scrubbed)
+        return scrubbed
     except Exception:
-        log.warning(t("secrets.log_tail_redaction_failed_alert"), exc_info=True)
+        log.warning(t("secrets.alert_text_redaction_failed"), exc_info=True)
         return text
 
 
