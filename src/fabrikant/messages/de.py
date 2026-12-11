@@ -255,6 +255,7 @@ MESSAGES: dict[str, str] = {
     "connections.model_entry_id_invalid": "jede 'models'-id muss druckbar sein (keine Steuerzeichen): {v1!r}",
     "connection_check.cli_missing": "CLI {cli} nicht im PATH gefunden",
     "connection_check.cli_found": "CLI {cli} gefunden",
+    "connection_check.cli_in_sandbox": "CLI {cli} läuft im Sandbox-Image; vom Server aus nicht prüfbar",
     "connection_check.http_denied": "HTTP {status}: der Endpoint weist den Key ab (Berechtigung)",
     "connection_check.http_not_found": "HTTP {status}: unter dieser URL ist nichts — Endpoint prüfen",
     "connection_check.http_server_error": "HTTP {status}: der Server meldet einen Fehler",
