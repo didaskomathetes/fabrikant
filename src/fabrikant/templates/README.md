@@ -30,6 +30,7 @@ Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs 
 | `docs` | documentation issues → PR | `repo`, `prompt_file`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged

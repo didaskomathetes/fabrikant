@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Loop template `bugfix-hitm` (human in the middle): bug issue → agreed failing test → root cause → fix →
+  checks → cross-model review → pull request, with an engineer gate after the test, the root cause and the review.
+  The agreed test is pinned: the run fails if the fix changes it. It never merges.
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
   listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small

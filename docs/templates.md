@@ -31,6 +31,7 @@ then `fabrikant validate`.
 | `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
+| `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
 `{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
@@ -51,6 +52,19 @@ and raw HTML `<img>` is shown as code (no images are rendered); `#123` reference
 are. The `allowed_mentions` parameter of
 the `pr_review` step lists logins whose mentions still notify; the PR author is always allowed.
 
+`bugfix-hitm` asks the engineer three times (agree the failing test, approve the root cause, approve the push
+after the review); the checks in between fail the run instead of asking. Agents must not commit: the run records
+the commit after `prepare` and the pinned test commit, diffs against them and fails if HEAD moved. Both are refs
+in the run worktree's repository, which an agent running on the host (not sandboxed) could re-point; pins in the
+run record are #211. Things to know before you turn it on:
+
+- A rejected or failed run is not restarted automatically. `reconcile` only starts runs for issues the loop has
+  never had a run for; start a new run on the issue by hand (a rejection note reaches it).
+- `fails_for_right_reason` (the judge's verdict on the failing test) is shown at gate 1 but does not block: a
+  `no` or `unclear` still reaches the engineer, who decides.
+- `max_per_poll: 1` starts one new run per poll, not one run at a time. Runs waiting at a gate do not hold the
+  trigger back, so with a backlog of bug issues waiting runs pile up at gate 1.
+
 On GitLab, `develop`, `review-pr` and `escalation` work; set `skip_blocked: false` for `develop` there. Details and
 the GitHub-only features: [GitLab](configuration.md#gitlab).
 
@@ -67,6 +81,33 @@ several of these labels, `feat` wins over `fix`, and `fix` over `docs`. Mark a b
 Generated from the `params:` block of each bundled template; the comment next to a parameter is its description.
 
 <!-- [[[cog gen.template_parameters() ]]] -->
+
+### `bugfix-hitm`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `repo` | **required** | owner/name — issue and pull request |
+| `test_pathspec` | **required** | git pathspec (a directory or file, e.g. tests) the intent stage may write; also what the intent commit stages |
+| `lint_cmd` | **required** | lint command (check stage) |
+| `test_cmd` | **required** | test command; must fail after the intent stage and pass after the fix |
+| `builder_model` | **required** | model of the intent, root-cause and fix agents (ADR 0022) |
+| `builder_variant` | `""` | opencode: model variant (reasoning effort); empty = model default |
+| `builder_backend` | `"claude_code"` | agent backend of the intent, root-cause and fix agents |
+| `reviewer_model` | **required** | cross-model reviewer: ≠ builder (ADR 0001) |
+| `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
+| `base` | `"main"` | base branch of the pull request |
+| `branch_prefix` | `"fabrikant/bugfix"` | work branch is <prefix>/<issue number> |
+| `title_prefix` | `"fix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
+| `issue_label` | `"bug"` | issues with this label are picked up |
+| `pr_label` | `"fabrikant-bugfix"` | label of the pull requests this loop opens |
+| `commit_add` | `[":/"]` | what the fix commit stages; the repo root by default — workdir can be a subpath |
+| `builder_context` | `[]` | extra_context of the agent steps (e.g. AGENTS.md) |
+| `review_context` | `[]` | extra_context of the review step |
+| `builder_timeout` | `3600` | timeout of each agent step, in seconds |
+| `poll` | `60` | seconds between two polls of the trigger |
+| `skip_blocked` | `true` | skip issues with unresolved "blocked by" dependencies (ADR 0031); false on GitLab |
+| `priority_labels` | `["p0", "p1", "p2", "p3"]` | pick order by label, first is most urgent (ADR 0021) |
+| `human_label` | `"needs human"` | do not (re)pick up escalated issues (ADR 0059) |
 
 ### `develop`
 
