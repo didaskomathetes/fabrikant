@@ -6,7 +6,7 @@
 `branch` reuses an existing work branch: with `track` (default) the remote branch is fetched first, so a
 re-triggered run continues the previous attempt even in a fresh clone (issue #323); a tracking ref whose
 remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
-else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0081) is the start point of
+else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
 the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
 diverged from it; that step consumes it.
 
@@ -52,7 +52,7 @@ STAGE_ALL = ":/"
 SUMMARY_SEPARATOR = ", "
 COMMIT_SUMMARY = "commit"
 PUSH_SUMMARY_PREFIX = "push "
-CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0081)
+CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0082)
 CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
 
 
@@ -246,7 +246,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
         origin_sha = _origin_head(base, branch) if step.get("track", True) else None
         if origin_sha:
             start_point = _origin_tracking_ref(branch)
-        # Durable checkpoint (engine-recovered, ADR 0081): the first work-branch checkout consumes it, so a later
+        # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
         # git step with `branch:` never resets to it again.
         recovered = {} if step.get("detach") else checkpoint.consume(ctx)
         checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)

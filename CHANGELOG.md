@@ -8,7 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
-- Durable run checkpoints (ADR 0081, #298) for loops with a pushing step: after every step a run with
+- Durable run checkpoints (ADR 0082, #298) for loops with a pushing step: after every step a run with
   changes of its own pushes its worktree state to origin as its WIP ref
   (`refs/fabrikant/runs/<run-id>-wip`; protected-path policy and secret scan apply, a withheld push is
   a warning in the run log), and a failed run's state is archived as a git bundle next to its log. A

@@ -1,4 +1,4 @@
-"""Durable run checkpoints: the worktree state of a run as a git bundle / WIP ref, and recovery (ADR 0081).
+"""Durable run checkpoints: the worktree state of a run as a git bundle / WIP ref, and recovery (ADR 0082).
 
 A run's worktree state exists in one durable place — nowhere — until the push step: the run worktree dies with the
 run (a pod's emptyDir on k8s, ADR 0075), and the first git push happens in `ship`, after the whole implementation
@@ -193,7 +193,7 @@ class ScanFinding(StrEnum):
 
 
 def push_wip(worktree: Path, run_id: str, policy: PushPolicy | None = None) -> WipResult:
-    """The run's worktree state as its WIP ref on origin, force-pushed (durable checkpoint, ADR 0081).
+    """The run's worktree state as its WIP ref on origin, force-pushed (durable checkpoint, ADR 0082).
 
     Pushed only if the snapshot carries changes of the run's own — commits origin has on none of its refs (a review
     run on a pull request's head has none) — and if it differs from the run's last push. What would be pushed is

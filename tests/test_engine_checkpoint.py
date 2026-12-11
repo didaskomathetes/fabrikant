@@ -1,4 +1,4 @@
-"""Engine ↔ durable-checkpoint glue (ADR 0081): the run lifecycle calls the checkpoint
+"""Engine ↔ durable-checkpoint glue (ADR 0082): the run lifecycle calls the checkpoint
 machinery at the right points — WIP ref after every step, failure bundle at the end, and a
 retry of the same issue resumes from it. The checkpoint module itself is tested in
 test_checkpoint.py; here only the glue (engine.py `_wip_checkpoint`/`_archive_checkpoint`/

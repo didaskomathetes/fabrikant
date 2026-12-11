@@ -331,7 +331,7 @@ class _Run:
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
-    checkpoints: bool = False  # durable checkpoints (ADR 0081): a repo worktree run of a loop that produces changes
+    checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -635,7 +635,7 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
 
 
 def _produces_changes(spec: dict, loop_name: str) -> bool:
-    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0081): the loop has a pushing step
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
     (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
     return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
 
@@ -674,7 +674,7 @@ def _take_over_checkpoint(rn: _Run, recovery: checkpoint.Recovery) -> None:
 
 
 def _wip_checkpoint(rn: _Run) -> checkpoint.WipResult | None:
-    """The run's worktree state as a WIP ref on origin (durable checkpoint, ADR 0081); ``None``: not applicable.
+    """The run's worktree state as a WIP ref on origin (durable checkpoint, ADR 0082); ``None``: not applicable.
 
     Pushed after every step (and at a failed run's end, before the cleanup): a pod death (SIGKILL) bypasses the
     failure-path bundle, so this is what a killed run leaves behind — at most the in-flight step is lost, and a
@@ -703,7 +703,7 @@ def _drop_wip(rn: _Run, run_id: str) -> None:
 
 
 def _end_checkpoint(rn: _Run, status: str) -> None:
-    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0081).
+    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
 
     Failed: the final WIP push and the bundle next to the log — a retried run for the same issue resumes from them.
     Finished otherwise (``pass``, ``rejected``): the run's WIP ref is deleted — its work is on its branch, or a human
@@ -1190,7 +1190,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         finally:
             rn.ctx.pop(DECISION_CTX, None)
         if outcome in ("pass", "done", "waiting"):
-            # Durable checkpoint (ADR 0081): the worktree state goes to origin as the run's
+            # Durable checkpoint (ADR 0082): the worktree state goes to origin as the run's
             # WIP ref after every step — a pod death loses at most the in-flight step.
             _wip_checkpoint(rn)
         if outcome == "waiting":
@@ -1400,7 +1400,7 @@ def _run_loop(
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
-    # Durable checkpoint (ADR 0081): BEFORE the workdir cleanup.
+    # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
     _end_checkpoint(rn, str(record["status"]))
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
