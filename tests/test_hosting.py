@@ -21,6 +21,7 @@ from fabrikant.hosting import (
     Issue,
     PullRequest,
     RepoRef,
+    RequiredChecks,
     get_provider,
     spec_context,
 )
@@ -1317,3 +1318,76 @@ def test_port_default_has_no_delete_branch():
 
     with pytest.raises(HostingNotSupported):
         Provider.delete_branch(GitHubProvider(), "o/n", "b")  # the port's default, not GitHub's
+
+
+# --------------------------------------------------------------------------- required checks (pr_merge, #451)
+
+
+def _rollup_answer(*contexts, oid="abc"):
+    commit = {"oid": oid, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}}
+    return {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": commit}]}}}}}
+
+
+def _check_run(name, status="COMPLETED", conclusion: str | None = "SUCCESS", required=True):
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "isRequired": required}
+
+
+def _status_context(context, state, required=True):
+    return {"__typename": "StatusContext", "context": context, "state": state, "isRequired": required}
+
+
+class TestGitHubRequiredChecks:
+    def _ask(self, monkeypatch, answer):
+        seen = []
+
+        def api(method, url, token, payload=None, accept=None):
+            seen.append(payload)
+            return answer
+
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", api)
+        return GitHubProvider().required_checks("o/r", 7), seen
+
+    def test_failed_and_pending_required_checks(self, monkeypatch):
+        checks, seen = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("lint"),
+                _check_run("test", conclusion="FAILURE"),
+                _check_run("e2e", conclusion="TIMED_OUT"),
+                _check_run("build", status="IN_PROGRESS", conclusion=None),
+                _check_run("superseded", conclusion="CANCELLED"),  # a concurrency group cancels the older run
+                _check_run("optional", conclusion="FAILURE", required=False),
+                _status_context("ci/legacy", "ERROR"),
+                _status_context("ci/deploy", "PENDING"),
+            ),
+        )
+        assert checks == RequiredChecks(
+            head_sha="abc", failed=("ci/legacy", "e2e", "test"), pending=("build", "ci/deploy")
+        )
+        (payload,) = seen
+        assert payload["variables"] == {"owner": "o", "name": "r", "number": 7}
+        assert "isRequired(pullRequestNumber: $number)" in payload["query"]
+
+    def test_a_rerun_check_is_pending_not_failed(self, monkeypatch):
+        checks, _ = self._ask(
+            monkeypatch,
+            _rollup_answer(
+                _check_run("test", conclusion="FAILURE"), _check_run("test", status="QUEUED", conclusion=None)
+            ),
+        )
+        assert checks.failed == () and checks.pending == ("test",)
+
+    def test_no_checks_yet(self, monkeypatch):
+        checks, _ = self._ask(monkeypatch, {"data": {"repository": {"pullRequest": {"commits": {"nodes": []}}}}})
+        assert checks == RequiredChecks(head_sha="")
+
+    def test_graphql_error_is_a_host_error(self, monkeypatch):
+        monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
+        monkeypatch.setattr(gitops, "_gh_api", lambda *a, **k: {"errors": [{"message": "nope"}]})
+        with pytest.raises(HostingError, match="nope"):
+            GitHubProvider().required_checks("o/r", 7)
+
+    def test_not_supported_by_default(self):
+        with pytest.raises(HostingNotSupported, match="required_checks"):
+            GitLabProvider(host="gitlab.example").required_checks("g/p", 1)

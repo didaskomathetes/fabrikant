@@ -413,10 +413,14 @@ All notable changes to fabrikant are documented here. The format follows
 ### Fixed
 
 - `pr_merge` with `update_branch`: after the head update the step waits for the required checks on
-  the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait) before merging
-  — the update invalidates the checks a previous `wait-ci` gate passed on the old head, and merging
-  while they are pending makes the merge API answer HTTP 405, dropping an otherwise-green run
-  (#451). When the wait runs out the step merges anyway; the host's answer decides.
+  the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait; an integer >= 0, checked
+  when the spec loads) before merging — the update invalidates the checks a previous `wait-ci` gate passed on the
+  old head, and merging while they are pending makes the merge API answer HTTP 405, dropping an otherwise-green run
+  (#451). The step merges only the commit update-branch created: a push by anyone else during the wait fails the
+  step (`outcome`). A red required check fails it at once; a base that moves on during the wait gets another
+  update (at most 3 in all). When the wait runs out the step merges anyway and the host's answer decides (HTTP 405
+  is an `outcome` failure). New hosting port operation `Provider.required_checks` (GitHub: GraphQL
+  `statusCheckRollup`; GitLab: not supported).
 
 - Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
   `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which

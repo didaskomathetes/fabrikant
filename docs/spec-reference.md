@@ -150,7 +150,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `pr` | string | optional | pr_review/pr_merge: PR number or owner/name#number. |
 | `update_branch` | boolean | optional | pr_merge: update the branch before merging. |
 | `queue` | `auto` \| `always` \| `never` | optional | pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message. |
-| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds to wait for the required checks on the head `update_branch` creates before merging (default 1800; 0 = don't wait, merge at once). |
+| `update_branch_checks_timeout` | → `numeric` | optional | pr_merge: seconds (integer >= 0) to wait for the required checks on the head `update_branch` creates before merging (default 1800; 0 = don't wait, merge at once). A red required check or a push by someone else fails the step. |
 | `number` | string | optional | issue: issue number (for edit/label/close/block; default: the triggering issue). |
 | `remove_labels` | list of string | optional | issue: labels to remove. |
 | `inherit_labels` | list of string | optional | issue (create): whitelist of labels inherited from the referenced issue (e.g. priority). |
