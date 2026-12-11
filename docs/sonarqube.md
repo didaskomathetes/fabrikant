@@ -67,7 +67,8 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
 `SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
 import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
-(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`); shellcheck, hadolint and actionlint must be on PATH.
+(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`). A missing shellcheck, hadolint or actionlint is skipped
+with a warning and the other analyzers still report; `lint.sh --reports DIR --strict` makes it an error (exit 78).
 For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
 (`--all` = whole matrix, otherwise only packages affected by the diff) writes `D/coverage-<n>.xml`. If pytest dies
 from a signal (e.g. SIGSEGV), the entry is rerun once; if it still crashes and nothing is red, the script exits

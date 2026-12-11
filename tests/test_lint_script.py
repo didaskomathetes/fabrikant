@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -28,17 +29,38 @@ _FILE_LINTER_FIXTURES = {
 }
 
 
-def _run(tmp_path: Path, uv: str, *args: str, tools: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+# What lint.sh --reports needs besides the stubs — the whole PATH when a tool must be missing.
+_BASE_COMMANDS = ("bash", "sh", "git", "python3", "dirname", "mkdir", "cat")
+
+
+def _isolated_path(tmp_path: Path) -> Path:
+    """A directory with only the base commands: a linter installed on the host can't fill a gap."""
+    sysbin = tmp_path / "sysbin"
+    sysbin.mkdir(exist_ok=True)
+    for name in _BASE_COMMANDS:
+        found = shutil.which(name)
+        assert found, f"{name} is required to run lint.sh"
+        (sysbin / name).symlink_to(found)
+    return sysbin
+
+
+def _run(
+    tmp_path: Path, uv: str, *args: str, tools: dict[str, str] | None = None, missing: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess:
+    """Run lint.sh with a `uv` stub and linter stubs; `missing` linters are absent from PATH altogether."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     stub = bindir / "uv"
     stub.write_text(f"#!/bin/sh\n{uv}\n")
     stub.chmod(0o755)
     for name, body in {**_DEFAULT_TOOL_STUBS, **(tools or {})}.items():
+        if name in missing:
+            continue
         tool = bindir / name
         tool.write_text(f"#!/bin/sh\n{body}\n")
         tool.chmod(0o755)
-    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+    rest = _isolated_path(tmp_path) if missing else os.environ["PATH"]
+    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{rest}"}
     return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -107,3 +129,36 @@ def test_reports_mode_broken_pyright_output_is_config(tmp_path):
     p = _run(tmp_path, 'case "$*" in *pyright*) echo "not json";; esac', "--reports", str(tmp_path / "r"))
     assert p.returncode == EX_CONFIG, p.stdout + p.stderr
     assert "ERROR: sonar_issues" in p.stdout
+
+
+_PYRIGHT_EMPTY_UV = 'case "$*" in *pyright*) echo "{}";; *) exit 1;; esac'
+
+
+@pytest.mark.parametrize("tool", ["shellcheck", "hadolint", "actionlint"])
+def test_reports_mode_skips_a_missing_file_linter_with_a_warning(tmp_path, tool):
+    """A missing analyzer must not cost the others' findings: warn, skip it, still write the report."""
+    out = tmp_path / "reports"
+    p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(out), tools=_FILE_LINTER_FIXTURES, missing=(tool,))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert f"WARNING: {tool} not installed" in p.stdout
+    engines = {r["engineId"] for r in json.loads((out / "external-issues.json").read_text())["rules"]}
+    assert engines == {"actionlint", "hadolint", "shellcheck"} - {tool}
+
+
+def test_reports_mode_strict_fails_on_a_missing_file_linter(tmp_path):
+    p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(tmp_path / "r"), "--strict", missing=("hadolint",))
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "ERROR: hadolint not installed (--strict)" in p.stdout
+
+
+def test_reports_mode_strict_passes_with_all_linters(tmp_path):
+    out = tmp_path / "r"
+    p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(out), "--strict")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (out / "external-issues.json").is_file()
+
+
+def test_reports_mode_rejects_unknown_option(tmp_path):
+    p = _run(tmp_path, _PYRIGHT_EMPTY_UV, "--reports", str(tmp_path / "r"), "--bogus")
+    assert p.returncode == EX_CONFIG, p.stdout + p.stderr
+    assert "unknown option: --bogus" in p.stdout

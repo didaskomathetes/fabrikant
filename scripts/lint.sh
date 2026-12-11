@@ -12,9 +12,11 @@
 #                                                                (generic issue format: scripts/sonar_issues.py
 #                                                                 merges pyright, shellcheck, hadolint and
 #                                                                 actionlint; a linter with no tracked files
-#                                                                 is skipped — shellcheck, hadolint and
-#                                                                 actionlint must be on PATH)
+#                                                                 is skipped, so is a missing shellcheck,
+#                                                                 hadolint or actionlint, with a warning)
 #                                        Exit 78 (EX_CONFIG) if a tool itself fails (not: findings).
+#   bash scripts/lint.sh --reports DIR --strict
+#                                        As above, but a missing shellcheck/hadolint/actionlint is exit 78.
 #
 # Configuration: [tool.ruff], [tool.pyright], [tool.bandit] in pyproject.toml.
 set -euo pipefail
@@ -31,7 +33,13 @@ BANDIT=(uv run bandit -c pyproject.toml -q -r "${BANDIT_PATHS[@]}")
 log() { echo "[lint] $*"; }
 
 if [ "${1:-}" = "--reports" ]; then
-  dir="${2:?Usage: lint.sh --reports DIR}"
+  dir="${2:?Usage: lint.sh --reports DIR [--strict]}"
+  strict=""
+  case "${3:-}" in
+    "") ;;
+    --strict) strict=1 ;;
+    *) log "ERROR: unknown option: $3 (usage: lint.sh --reports DIR [--strict])"; exit "$EX_CONFIG" ;;
+  esac
   mkdir -p "$dir"
   failed=0
   # Exit 1 = findings (expected); anything above = tool/configuration error.
@@ -40,6 +48,27 @@ if [ "${1:-}" = "--reports" ]; then
     local rc=0
     "$@" || rc=$?
     if [ "$rc" -gt "$EX_FINDINGS" ]; then log "ERROR: $name exit $rc"; failed=1; fi
+  }
+  # file_linter NAME PATTERN... -- CMD...: run CMD over the git-tracked files matching PATTERN, its JSON
+  # stdout → $dir/NAME.json. No matching files = skipped, no report. CMD not installed = skipped with a
+  # warning (the other analyzers still report), or a setup error (exit 78) with --strict.
+  # A `while read` loop instead of `mapfile`: macOS ships bash 3.2 (sonar-scan.sh runs this there).
+  file_linter() {
+    local name="$1" patterns=() files=() f
+    shift
+    while [ "$1" != "--" ]; do patterns+=("$1"); shift; done
+    shift
+    while IFS= read -r f; do files+=("$f"); done < <(git ls-files -- "${patterns[@]}")
+    if [ "${#files[@]}" -eq 0 ]; then return 0; fi
+    if ! command -v "$1" >/dev/null 2>&1; then
+      if [ -n "$strict" ]; then
+        log "ERROR: $name not installed (--strict)"; failed=1
+      else
+        log "WARNING: $name not installed — skipped, its findings are missing from the report"
+      fi
+      return 0
+    fi
+    report "$name" json_report "$dir/$name.json" "$@" "${files[@]}"
   }
   # JSON-linter wrapper: writes the tool's stdout to $1, then the tool (exit code passes through
   # unchanged). Named functions instead of `sh -c '...'` one-liners: no single-quote expansion
@@ -53,26 +82,16 @@ if [ "${1:-}" = "--reports" ]; then
   report ruff uv run ruff check --output-format json --output-file "$dir/ruff.json" "${REPORT_RUFF_PATHS[@]}"
   report bandit "${BANDIT[@]}" -f json -o "$dir/bandit.json"
   report pyright json_report "$dir/pyright.json" uv run pyright --outputjson
-  # The file linters over the repo's own shell/Docker/workflow files (git ls-files: tracked only).
-  # No tracked files = tool skipped (no report written); tool missing = setup error (exit 78).
-  mapfile -t SHELL_FILES < <(git ls-files '*.sh')
-  if [ "${#SHELL_FILES[@]}" -gt 0 ]; then
-    report shellcheck json_report "$dir/shellcheck.json" shellcheck -f json1 "${SHELL_FILES[@]}"
-  fi
-  mapfile -t DOCKER_FILES < <(git ls-files '*Dockerfile*')
-  if [ "${#DOCKER_FILES[@]}" -gt 0 ]; then
-    report hadolint json_report "$dir/hadolint.json" hadolint --format json "${DOCKER_FILES[@]}"
-  fi
-  mapfile -t WORKFLOW_FILES < <(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml')
-  if [ "${#WORKFLOW_FILES[@]}" -gt 0 ]; then
-    report actionlint json_report "$dir/actionlint.json" actionlint -format '{{json .}}' "${WORKFLOW_FILES[@]}"
-  fi
+  # The file linters over the repo's own shell/Docker/workflow files (tracked files only).
+  file_linter shellcheck '*.sh' -- shellcheck -f json1
+  file_linter hadolint '*Dockerfile*' -- hadolint --format json
+  file_linter actionlint '.github/workflows/*.yml' '.github/workflows/*.yaml' -- actionlint -format '{{json .}}'
   # One generic issue import report (typing + shell + Docker + workflows). The converter has no
   # notion of "findings": every exit ≠ 0 is an error. Skipped tools left no file → not passed.
   CONV_ARGS=(--pyright "$dir/pyright.json")
-  [ ! -s "$dir/shellcheck.json" ] || CONV_ARGS+=(--shellcheck "$dir/shellcheck.json")
-  [ ! -s "$dir/hadolint.json" ] || CONV_ARGS+=(--hadolint "$dir/hadolint.json")
-  [ ! -s "$dir/actionlint.json" ] || CONV_ARGS+=(--actionlint "$dir/actionlint.json")
+  for linter in shellcheck hadolint actionlint; do
+    [ ! -s "$dir/$linter.json" ] || CONV_ARGS+=("--$linter" "$dir/$linter.json")
+  done
   if [ "$failed" -eq 0 ] && ! python3 scripts/sonar_issues.py "$dir/external-issues.json" "${CONV_ARGS[@]}"; then
     log "ERROR: sonar_issues"; failed=1
   fi
