@@ -280,6 +280,12 @@ elif [ -n "$BRANCH" ]; then
   GATE_QUERY="&branch=$BRANCH"
   log "Ziel: Branch $BRANCH"
 fi
+if [ -n "$CLI_PR" ]; then
+  # CLI PR mode scans under its own key (<PROJECT_KEY>:pr-<n>): pass the key explicitly,
+  # otherwise the scanner reads [tool.sonar] from pyproject.toml and would (re-)analyze
+  # the MAIN project instead of the throwaway PR project.
+  SCAN_ARGS+=("-Dsonar.projectKey=$PROJECT_KEY")
+fi
 
 # 4) Tests + coverage report (Cobertura XML) — without coverage data the quality gate fails on
 #    new_coverage (default: >= 80 %). fabrikant default: perf tests excluded (as in CI), their

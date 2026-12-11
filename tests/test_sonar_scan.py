@@ -88,6 +88,7 @@ def _run(
     bindir: Path | None = None,
     script: Path = SCRIPT,
     extra_env: dict[str, str | None] | None = None,
+    args: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
     """Skript mit Stubs ausführen; ``extra_env``-Wert ``None`` entfernt die Variable."""
     if bindir is None:
@@ -111,7 +112,7 @@ def _run(
         **(extra_env or {}),
     }
     env = {k: v for k, v in env.items() if v is not None}
-    return subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
+    return subprocess.run(["bash", str(script), *(args or [])], env=env, capture_output=True, text=True, timeout=60)
 
 
 @needs_curl
@@ -334,7 +335,13 @@ _UV_RECORD = (
 PR_HEAD_SHA = "abc123"
 
 
-def _scan_args(tmp_path: Path, green_server: str, env: dict[str, str], bindir: Path | None = None) -> str:
+def _scan_args(
+    tmp_path: Path,
+    green_server: str,
+    env: dict[str, str],
+    bindir: Path | None = None,
+    args: list[str] | None = None,
+) -> str:
     args_file = tmp_path / "scan-args"
     p = _run(
         tmp_path,
@@ -343,6 +350,7 @@ def _scan_args(tmp_path: Path, green_server: str, env: dict[str, str], bindir: P
         uv=_UV_RECORD,
         bindir=bindir,
         extra_env={**env, "SCAN_ARGS_FILE": str(args_file)},
+        args=args,
     )
     assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # gestubbter Upload-Fehler
     return args_file.read_text()
@@ -387,6 +395,14 @@ def test_pr_passes_pull_request_params(tmp_path, green_server):
     for param in ("sonar.pullrequest.key=42", "sonar.pullrequest.branch=feat/z", "sonar.pullrequest.base=main"):
         assert f"-D{param}" in args
     assert "sonar.branch.name" not in args  # PR hat Vorrang
+
+
+@needs_curl
+def test_cli_pr_scan_overrides_project_key(tmp_path, green_server):
+    """CLI-PR-Modus (--pr N) scannt unter <PROJECT_KEY>:pr-N: der Key muss [tool.sonar] aus
+    pyproject.toml überschreiben, sonst analysiert der Scanner das MAIN-Projekt."""
+    args = _scan_args(tmp_path, green_server, {}, args=["--pr", "449"])
+    assert "-Dsonar.projectKey=fabrikant:pr-449" in args
 
 
 @needs_curl
