@@ -140,6 +140,11 @@ def test_lint_issues_tolerates_missing_or_broken_tools(mod, monkeypatch):
     assert mod.lint_issues({"fabrikant/src/a.py": {4}}, "fabrikant/") == []
 
 
+def test_run_returns_empty_when_tool_not_installed(mod):
+    """_run keeps its contract ('' for a missing tool) against a real non-existent executable."""
+    assert mod._run(["fabrikant-no-such-tool-42", "--version"]) == ""
+
+
 # ---------------------------------------------------------------- Rendering
 def test_render_is_deterministic_and_ends_with_marker(mod):
     report = mod.QualityReport(

@@ -179,7 +179,10 @@ def issues_on_changed_lines(raw: list[dict], key: str, prefix: str, changed: dic
 # ---------------------------------------------------------------- Lint
 def _run(cmd: list[str]) -> str:
     """Subprocess (advisory): stdout whether exit 0 or not, '' if the tool is missing."""
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        return ""  # missing/unexecutable tool → advisory section stays empty
     return proc.stdout
 
 
