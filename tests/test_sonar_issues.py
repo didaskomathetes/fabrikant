@@ -92,3 +92,27 @@ def test_main_without_inputs_writes_empty_report(tmp_path):
     out = tmp_path / "r.json"
     assert si.main([str(out)]) == 0
     assert json.loads(out.read_text()) == {"rules": [], "issues": []}
+
+
+def test_main_drops_skipped_rules_and_their_rule_entries(tmp_path):
+    pyright = tmp_path / "pyright.json"
+    diagnostics = [_pyright(tmp_path, rule="reportMissingImports"), _pyright(tmp_path, rule="reportX", line=9)]
+    pyright.write_text(json.dumps({"generalDiagnostics": diagnostics}))
+    out = tmp_path / "r.json"
+    args = [str(out), "--pyright", str(pyright), "--base", str(tmp_path), "--skip-rule", "pyright:reportMissingImports"]
+    assert si.main(args) == 0
+    data = json.loads(out.read_text())
+    assert [i["ruleId"] for i in data["issues"]] == ["pyright:reportX"]
+    assert [r["id"] for r in data["rules"]] == ["pyright:reportX"]
+
+
+def test_skip_rule_needs_the_tool_prefix(tmp_path):
+    """A bare rule name matches nothing: the ID is `<tool>:<rule>`, as in the report."""
+    pyright = tmp_path / "pyright.json"
+    pyright.write_text(json.dumps({"generalDiagnostics": [_pyright(tmp_path, rule="reportMissingImports")]}))
+    out = tmp_path / "r.json"
+    assert (
+        si.main([str(out), "--pyright", str(pyright), "--base", str(tmp_path), "--skip-rule", "reportMissingImports"])
+        == 0
+    )
+    assert [i["ruleId"] for i in json.loads(out.read_text())["issues"]] == ["pyright:reportMissingImports"]

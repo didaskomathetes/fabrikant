@@ -249,6 +249,7 @@ fi
 # After the PR head checkout (3b, HEAD comparison) and before the expensive test run (call errors early).
 SCAN_ARGS=()
 GATE_QUERY=""
+SCANNER_ENV=()  # environment for the scanner process only (PR mode: base ref lookup, see below)
 if [ "$BRANCH" = "$AUTO" ] || [ "$PR" = "$AUTO" ]; then
   BRANCH_AUTO="$(git -C "$PROJECT_DIR" symbolic-ref --short -q HEAD || true)"
   if [ -z "$BRANCH_AUTO" ]; then
@@ -267,6 +268,18 @@ if [ -n "$PR" ]; then
   IFS=$'\t' read -r PR PR_HEAD PR_BASE PR_SHA <<< "$pr_info"
   if [ "$(git -C "$PROJECT_DIR" rev-parse HEAD)" != "$PR_SHA" ]; then
     log "WARNUNG: lokaler HEAD ≠ PR-Head ($PR_SHA) — Kommentare können auf falschen Zeilen landen (gh pr checkout $PR)"
+  fi
+  # The scanner's SCM "changed lines" resolve the PR base as refs/heads/<base> before
+  # refs/remotes/origin/<base> (GitScmProvider.resolveTargetRef in sonar-scanner-engine). A stale local base
+  # branch moves the merge base back, and everything the base gained since then counts as new code of the
+  # PR. That local branch is often checked out (run worktrees are added from the user's checkout, which has
+  # <base> checked out) and must not be moved. So refresh origin/<base> instead and make the scanner prefer it:
+  # with CIRCLECI=true it looks the remote ref up first (its workaround for CircleCI's missing local refs).
+  # CIRCLE_SHA1 pins the analysed revision to HEAD, the scanner's default anyway. refs/heads/<base> stays as is.
+  if git -C "$PROJECT_DIR" fetch --quiet origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE"; then
+    SCANNER_ENV=(CIRCLECI=true "CIRCLE_SHA1=$(git -C "$PROJECT_DIR" rev-parse HEAD)")
+  else
+    log "WARNING: git fetch origin $PR_BASE failed — the base for new lines may be stale"
   fi
   SCAN_ARGS=("-Dsonar.pullrequest.key=$PR" "-Dsonar.pullrequest.branch=$PR_HEAD" "-Dsonar.pullrequest.base=$PR_BASE")
   GATE_QUERY="&pullRequest=$PR"
@@ -362,11 +375,11 @@ trap 'rm -f "$SCAN_LOG"' EXIT
 rc=0
 if [ -n "$CLI_PR" ]; then
   # PR mode: logs to stderr, stdout carries only the PR report (sonar-pr-report.py).
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" >&2 || rc=$?
 else
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" || rc=$?
 fi
