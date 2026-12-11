@@ -69,6 +69,20 @@ IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
 GIT_TIMEOUT_S = 300
+#: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
+#: no rename detection (the header paths must be the paths that change), full blob ids.
+DIFF_OPTS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index")
+#: Identity of fabrikant's own local commits (a worktree or project repository need not carry one).
+LOCAL_IDENTITY = {
+    "GIT_AUTHOR_NAME": "fabrikant",
+    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
+    "GIT_COMMITTER_NAME": "fabrikant",
+    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
+}
+#: :data:`LOCAL_IDENTITY` with fixed dates, for content-addressed local commits: the same tree and parents give the
+#: same commit id every time (an intermediate own base, a run checkpoint). Only for commits fabrikant creates itself
+#: (``commit-tree``) — never for a rebase, whose replayed commits would get the fixed committer date.
+DETERMINISTIC_IDENTITY = {**LOCAL_IDENTITY, "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
 
 
 class PolicyAction(StrEnum):
@@ -377,29 +391,19 @@ def own_base_tree(root: Path, base: str, merged: Iterable[str] = ()) -> str:
         tree = out.split()[0]
         if i < len(merged) - 1:  # chain: merge-tree merges commits, so the intermediate result becomes one
             current = git(
-                root, "commit-tree", tree, "-p", current, "-p", other, stdin="own base\n", env=_LOCAL_IDENTITY
+                root, "commit-tree", tree, "-p", current, "-p", other, stdin="own base\n", env=DETERMINISTIC_IDENTITY
             )
             current = current.strip()
     return tree
 
 
-# Identity of throwaway local commits (an intermediate own base): never pushed.
-_LOCAL_IDENTITY = {
-    "GIT_AUTHOR_NAME": "fabrikant",
-    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
-    "GIT_COMMITTER_NAME": "fabrikant",
-    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
-    "GIT_AUTHOR_DATE": "@0 +0000",
-    "GIT_COMMITTER_DATE": "@0 +0000",
-}
-
-
-def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
+def plan_push(root: Path, branch: str, *, tracked: bool, head: str | None = None) -> PushPlan:
     """The commits ``branch`` would push (not on any ``origin`` ref) and the paths of the run's own change.
 
-    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote."""
+    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote. ``head``: the commit to push, if not
+    the local ``branch`` (a run checkpoint pushes a bare commit to a ref that is no branch)."""
     root = Path(root)
-    head = git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+    head = git(root, "rev-parse", "--verify", f"{head or f'refs/heads/{branch}'}^{{commit}}").strip()
     rev_args = [head, "--not", f"--remotes={gitops.ORIGIN}"]
     commits = tuple(git(root, "rev-list", "--reverse", "--topo-order", *rev_args).split())
     if tracked:
@@ -498,16 +502,25 @@ def evaluate(context: PushContext, subject: PushSubject, *, as_decision: bool = 
         )
     if branchprotection.is_protected(branch, context.spec):
         raise _refuse(t("apicommit.blocked_push_to_protected_branch", branch=branch))
-    policy = context.policy
-    if blocked := policy.matched(subject.net, PolicyAction.BLOCK):
-        msg = t("pushpolicy.blocked", branch=branch, paths=", ".join(blocked))
-        raise PushBlocked(msg, msg)
-    decide = policy.matched(subject.net, PolicyAction.DECIDE)
+    verdict = evaluate_paths(context.policy, subject)
     if as_decision:
-        if not decide:
+        if verdict is not Verdict.DECIDE:
             raise _refuse(t("pushpolicy.decision_without_decide_path", branch=branch))
         return Verdict.PUSH  # one commit, the net patch: no history reaches the remote
-    if decide:
+    return verdict
+
+
+def evaluate_paths(policy: PushPolicy, subject: PushSubject) -> Verdict:
+    """The protected-path part of :func:`evaluate` (rule 3) — also for a push that is no branch push: a run's
+    checkpoint ref (:mod:`fabrikant.checkpoint`) has no run binding and is no branch, but its content passes the same
+    path rules.
+
+    Raises :class:`PushBlocked` for a ``block`` path in the net patch; :data:`Verdict.DECIDE` for a ``decide`` path in
+    it; :data:`Verdict.SQUASH` for a protected path only in the pending history; else :data:`Verdict.PUSH`."""
+    if blocked := policy.matched(subject.net, PolicyAction.BLOCK):
+        msg = t("pushpolicy.blocked", branch=subject.branch, paths=", ".join(blocked))
+        raise PushBlocked(msg, msg)
+    if policy.matched(subject.net, PolicyAction.DECIDE):
         return Verdict.DECIDE
     protected_history = set(policy.matched(subject.history, PolicyAction.BLOCK)) | set(
         policy.matched(subject.history, PolicyAction.DECIDE)
