@@ -468,6 +468,50 @@ def test_pr_reused_pr_update_keeps_foreign_head_unrecorded(monkeypatch, tmp_path
     assert pr_merge.VERIFIED_HEAD_CTX not in ctx
 
 
+def _git_out(repo, *args) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repo_with_pr_branch(tmp_path):
+    """Worktree on ``dev`` (pushed); origin's ``dev`` then gains a merge-like commit (what update-branch makes).
+    Returns (repo, old head, new head)."""
+    repo = _make_repo(tmp_path)
+    _git_out(repo, "checkout", "-q", "-b", "dev")
+    _git_out(repo, "commit", "-q", "--allow-empty", "-m", "work")
+    _git_out(repo, "push", "-q", "origin", "dev")
+    old = _git_out(repo, "rev-parse", "HEAD")
+    _git_out(repo, "commit", "-q", "--allow-empty", "-m", "merge base")
+    _git_out(repo, "push", "-q", "origin", "dev")
+    new = _git_out(repo, "rev-parse", "HEAD")
+    _git_out(repo, "reset", "-q", "--hard", old)
+    return repo, old, new
+
+
+def test_pr_reused_pr_update_fast_forwards_worktree(monkeypatch, tmp_path):
+    """Regression: after update-branch the worktree moves to the new head, so a later push (pr_review fix round,
+    git push step) is a fast-forward of the remote branch."""
+    repo, old, new = _repo_with_pr_branch(tmp_path)
+    host = _ReuseHost([_pr(head=old, mergeable=True, state="behind"), _pr(head=new, mergeable=True)])
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host, {**_ctx(tmp_path), "workdir": str(repo)})
+    assert res["ok"] is True and host.updates == [old]
+    assert _git_out(repo, "rev-parse", "HEAD") == new
+    assert ctx[pr_merge.VERIFIED_HEAD_CTX] == new
+
+
+@pytest.mark.parametrize("local_change", ["commit", "dirty"])
+def test_pr_reused_pr_worktree_off_head_skips_update(monkeypatch, tmp_path, local_change):
+    """A worktree with unpushed commits or changes → no update-branch (its push would no longer fast-forward)."""
+    repo, old, _ = _repo_with_pr_branch(tmp_path)
+    if local_change == "commit":
+        _git_out(repo, "commit", "-q", "--allow-empty", "-m", "unpushed")
+    else:
+        (repo / "f.txt").write_text("changed")
+    host = _ReuseHost([_pr(head=old, mergeable=True, state="behind")])
+    res, ctx = _run_reuse(monkeypatch, tmp_path, host, {**_ctx(tmp_path), "workdir": str(repo)})
+    assert res["ok"] is True and host.updates == []
+    assert pr_merge.VERIFIED_HEAD_CTX not in ctx
+
+
 def test_pr_reused_pr_update_head_timeout_is_transient(monkeypatch, tmp_path):
     """update-branch accepted, but the host never reports a new head → transient failure (a retry reads it)."""
     host = _ReuseHost([_pr(mergeable=True, state="behind")])

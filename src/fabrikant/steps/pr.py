@@ -8,7 +8,9 @@ Conflict recovery (cheap path): while a run waits (review, human gate) the base 
 and the reused PR falls behind it. The step reads the PR in full (`get_pr`; list responses
 lack mergeability) and, if it is behind the base (`compare().behind_by`), calls
 `update-branch` bound to the head it read, waits until the host reports the new head and
-records it as this run's head (`pr_verified_head_sha`, see `pr_merge`). It never updates a
+records it as this run's head (`pr_verified_head_sha`, see `pr_merge`); the run's worktree is fast-forwarded to
+it, so later pushes stay fast-forwards. A worktree with local commits or changes leaves the PR alone (`pr_merge`
+updates it after all pushes). It never updates a
 PR that is in the merge queue (an update would drop it). A real conflict cannot be resolved
 this way: the step notes it and continues; the merge step reports it. A 422 for a head
 that moved meanwhile is no conflict and leaves the PR alone. A host without update-branch
@@ -45,6 +47,7 @@ from typing import Any
 
 from ..context import _substitute
 from ..failures import ConfigError, failed
+from ..gitops import _git_fetch, repo_lock
 from ..hosting import HostingNotSupported, Provider, PullRequest, get_provider
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -82,7 +85,7 @@ def _step_pr(ctx: dict, step: dict) -> dict:
         _label(provider, repo_cfg, existing.number, labels)
         summary = t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch)
         try:
-            note = _bring_up_to_base(ctx, provider, repo_cfg, existing.number)
+            note = _bring_up_to_base(ctx, provider, repo_cfg, existing.number, head_branch)
         except HostingNotSupported:
             note = ""  # a host without get_pr/compare/update-branch (GitLab, plugins) merges the base in itself
         except _UpdateNotObserved:
@@ -114,8 +117,11 @@ def _export_pr(ctx: dict, pr: PullRequest) -> None:
         ctx["pr_title"] = pr.title
 
 
-def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int) -> str:
+def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int, branch: str) -> str:
     """Cheap conflict recovery for a reused PR that fell behind its base (see the module docstring).
+
+    The run's worktree must sit cleanly on the head read: it is fast-forwarded to the new head afterwards, so later
+    pushes from it stay fast-forwards. Otherwise the PR is left alone (``pr_merge`` updates it after all pushes).
 
     Returns a summary note (``""`` = nothing to do). Raises :class:`_UpdateNotObserved` when the host accepted
     ``update-branch`` but did not report the new head in time, and :class:`HostingNotSupported` for a host without
@@ -128,6 +134,9 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int) -> 
         return ""
     if _in_merge_queue(provider, repo, number):
         return t("steps.pr.pr_reused_pr_queued")
+    worktree = _run_worktree(ctx)
+    if worktree is not None and not _clean_at(ctx, worktree, head):
+        return ""  # local commits/changes on another head: an update would make their push a non-fast-forward
     try:
         provider.update_branch(repo, number, expected_head_sha=head)
     except urllib.error.HTTPError as e:
@@ -139,8 +148,29 @@ def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int) -> 
     updated = wait_for_updated_pr(provider, repo, number, head)
     if updated is None:
         raise _UpdateNotObserved
+    if worktree is not None:
+        _fast_forward(ctx, worktree, branch, updated.head_sha)
     _record_updated_head(ctx, head, updated.head_sha)
     return t("steps.pr.pr_reused_pr_update_branch", head=updated.head_sha[:12])
+
+
+def _run_worktree(ctx: dict) -> Path | None:
+    """The run's git checkout, or ``None`` for a worktree-free loop (ADR 0020): nothing local to keep in sync."""
+    workdir = ctx.get("workdir")
+    return Path(workdir) if workdir and (Path(workdir) / ".git").exists() else None
+
+
+def _clean_at(ctx: dict, worktree: Path, head: str) -> bool:
+    """Whether the worktree's HEAD is ``head`` and it has no uncommitted changes."""
+    return _git(ctx, worktree, "rev-parse", "HEAD") == head and not _git(ctx, worktree, "status", "--porcelain")
+
+
+def _fast_forward(ctx: dict, worktree: Path, branch: str, new_head: str) -> None:
+    """Fetch ``branch`` and fast-forward the worktree to ``new_head`` (the merge commit update-branch made), so
+    later pushes from it (a ``pr_review`` fix round, a ``git push`` step) build on the remote head."""
+    with repo_lock(worktree):  # shared repo: not parallel to worktree add (issue #460)
+        _git_fetch(worktree, branch)
+    _git(ctx, worktree, "merge", "--ff-only", "--quiet", new_head)
 
 
 def _in_merge_queue(provider: Provider, repo: str, number: int) -> bool:
