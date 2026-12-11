@@ -60,7 +60,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -334,7 +335,10 @@ class SandboxConfig:
         so there is no import cycle."""
         from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
 
-        return SandboxOverrides.from_spec(current_spec()).apply(cls.from_env(env), env)
+        overrides = SandboxOverrides.from_spec(current_spec())
+        if step_image := _step_image.get():
+            overrides = replace(overrides, image=step_image)
+        return overrides.apply(cls.from_env(env), env)
 
     @property
     def effective_user(self) -> str:
@@ -349,6 +353,31 @@ class SandboxConfig:
 # Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
 # run spec and `SandboxConfig.for_run` reads it. Empty fields keep the deployment defaults (`FABRIKANT_SANDBOX_*`).
 SANDBOX_SPEC_KEY = "sandbox"
+
+
+# Per-step image NAME (`image:` on a shell/agent step, #164): same allowlist as `sandbox.image`, takes precedence
+# over it for the step's executions. Bound by the engine per step (:func:`step_image_context`).
+STEP_IMAGE_KEY = "image"
+_step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
+
+
+def step_image_name(step: Mapping[str, object]) -> str:
+    """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
+    raw = step.get(STEP_IMAGE_KEY)
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+@contextlib.contextmanager
+def step_image_context(step: Mapping[str, object]) -> Iterator[None]:
+    """Bind ``step``'s image name for :meth:`SandboxConfig.for_run` while the step executes.
+
+    Per thread like the run spec (``hosting.spec_context``); a step without ``image`` binds "" so the spec's
+    ``sandbox.image`` or the default applies."""
+    token = _step_image.set(step_image_name(step))
+    try:
+        yield
+    finally:
+        _step_image.reset(token)
 
 
 def image_name_env_var(name: str) -> str:

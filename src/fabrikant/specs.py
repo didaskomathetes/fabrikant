@@ -540,19 +540,26 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
             yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
 
 
-def _unconfigured_sandbox_image(spec: dict) -> str:
-    """The spec's ``sandbox.image`` name when this process's deployment config has no reference for it, else "".
+def _image_names(spec: dict) -> list[str]:
+    """Every image name the spec uses: ``sandbox.image`` and each step's ``image`` (#164), in order, deduplicated."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    project = block.get("image") if isinstance(block, dict) else None
+    names = [project.strip()] if isinstance(project, str) else []
+    for ldef in (spec.get("loops") or {}).values():
+        steps = ldef.get("steps") if isinstance(ldef, dict) else None
+        names += [sandbox.step_image_name(st) for _, st in _walk_steps(steps, "")]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def _unconfigured_sandbox_images(spec: dict) -> list[str]:
+    """The image names of the spec (:func:`_image_names`) this process's deployment config has no reference for.
 
     The answer depends on the environment, not on the spec alone: where the spec is validated without the
     deployment's ``FABRIKANT_SANDBOX_IMAGE_<NAME>`` (a developer machine, a target repository's CI) or with
     the sandbox off, the name is unconfigured but harmless; :func:`_validate_spec` makes it an error only
     when the sandbox is on, :func:`identity_warnings` reports it otherwise. A run still fails closed
     (:meth:`fabrikant.sandbox.SandboxOverrides.apply`)."""
-    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
-    name = block.get("image") if isinstance(block, dict) else None
-    if not isinstance(name, str) or not name.strip():
-        return ""
-    return "" if sandbox.image_reference_for(name.strip()) else name.strip()
+    return [name for name in _image_names(spec) if not sandbox.image_reference_for(name)]
 
 
 def identity_warnings(spec: dict) -> list[str]:
@@ -573,10 +580,11 @@ def identity_warnings(spec: dict) -> list[str]:
                 found.append(
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
                 )
-    if (name := _unconfigured_sandbox_image(spec)) and not sandbox.sandbox_enabled():
-        found.append(
+    if not sandbox.sandbox_enabled():
+        found += [
             _t("specs.sandbox_image_name_unconfigured_warning", name=name, env_var=sandbox.image_name_env_var(name))
-        )
+            for name in _unconfigured_sandbox_images(spec)
+        ]
     return found
 
 
@@ -601,6 +609,10 @@ def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
 _STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
 
 
+# Step types whose executions run in a sandbox image, so they may name one (`image:`, #164).
+_IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
@@ -615,6 +627,8 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
+    if "image" in st and (st.get("type") not in _IMAGE_STEP_TYPES or not sandbox.step_image_name(st)):
+        errs.append(_t("specs.step_image_invalid", where=where, types=sorted(_IMAGE_STEP_TYPES)))
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")
@@ -845,10 +859,14 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
-    # `sandbox.image` names an operator-configured image (#163, ADR 0054 amendment): with the sandbox on, an
-    # unconfigured name is a spec error; with it off the image is never used, so only a warning (identity_warnings).
-    if (name := _unconfigured_sandbox_image(spec)) and sandbox.sandbox_enabled():
-        errs.append(_t("specs.sandbox_image_name_not_configured", name=name, env_var=sandbox.image_name_env_var(name)))
+    # `sandbox.image` and a step's `image` name an operator-configured image (#163/#164, ADR 0054 amendment): with
+    # the sandbox on, an unconfigured name is a spec error; with it off the image is never used, so only a warning
+    # (identity_warnings).
+    if sandbox.sandbox_enabled():
+        errs += [
+            _t("specs.sandbox_image_name_not_configured", name=name, env_var=sandbox.image_name_env_var(name))
+            for name in _unconfigured_sandbox_images(spec)
+        ]
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
     loops = spec.get("loops")

@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
+from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease, sandbox
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
@@ -1323,7 +1323,8 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
         return failed(str(e), FailureKind.ENVIRONMENT)
     builtin = _builtin_handlers().get(t)
     if builtin is not None:
-        return builtin(ctx, step, emit)
+        with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#164)
+            return builtin(ctx, step, emit)
     if t == "report":
         text = _substitute(step.get("text", ""), ctx)
         w = step.get("write")
