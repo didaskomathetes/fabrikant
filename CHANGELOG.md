@@ -412,6 +412,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_merge` with `update_branch`: after the head update the step waits for the required checks on
+  the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait) before merging
+  — the update invalidates the checks a previous `wait-ci` gate passed on the old head, and merging
+  while they are pending makes the merge API answer HTTP 405, dropping an otherwise-green run
+  (#451). When the wait runs out the step merges anyway; the host's answer decides.
+
 - Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
   `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
   the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run
