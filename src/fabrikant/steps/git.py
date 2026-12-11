@@ -214,8 +214,16 @@ def _step_git(ctx: dict, step: dict) -> dict:
         # that branch is an ancestor of the checkpoint (the checkpoint carries the pushed work
         # plus the unpushed rounds). A diverged remote branch wins: the checkpoint is stale.
         checkpoint_sha = _resolve_ref(base, str(ctx.get("checkpoint") or "")) if ctx.get("checkpoint") else None
-        if checkpoint_sha and (not origin_sha or _is_ancestor(base, origin_sha, checkpoint_sha)):
-            start_point = checkpoint_sha
+        if checkpoint_sha:
+            # The recovery rebase rewrote the checkpoint's SHAs: a pushed remote branch is an
+            # ancestor of the checkpoint's ORIGINAL tip (ctx["checkpoint_source"]), not of the
+            # rebased one — comparing against the rebase result would discard the unpushed
+            # rounds the checkpoint carries.
+            source_sha = (
+                _resolve_ref(base, str(ctx.get("checkpoint_source") or "")) if ctx.get("checkpoint_source") else None
+            )
+            if not origin_sha or _is_ancestor(base, origin_sha, source_sha or checkpoint_sha):
+                start_point = checkpoint_sha
         if step.get("detach"):
             # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
             # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at

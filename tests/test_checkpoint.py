@@ -1,8 +1,11 @@
-"""Durable run checkpoints: the failure-path bundle (write) and the recovery (read).
+"""Durable run checkpoints: the write side (failure-path bundle, WIP ref) and the recovery.
 
-A failed run archives its worktree state as a git bundle next to the log; a fresh run for
-the same project/loop/issue resumes from it (secret scan + prerequisite + rebase). The git
-step's branch start point picks the recovered state up (``ctx["checkpoint"]``).
+A run's worktree state goes to origin as its WIP ref after every step — a pod death (SIGKILL:
+no bundle) leaves it behind — and a failed run additionally archives it as a git bundle next
+to the log; a fresh run for the same project/loop/issue resumes from whichever the last run
+left (secret scan + prerequisite + rebase). The git step's branch start point picks the
+recovered state up (``ctx["checkpoint"]``); ``ctx["checkpoint_source"]`` is the pre-rebase
+tip a pushed remote work branch is compared against.
 """
 
 from __future__ import annotations
@@ -62,6 +65,17 @@ def _write(path: Path, name: str, text: str) -> None:
     (path / name).write_text(text, encoding="utf-8")
 
 
+def _has_ref(repo: Path, ref: str) -> bool:
+    """Whether ``repo`` carries ``ref`` (a missing ref is the answer, not an error)."""
+    p = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return p.returncode == 0
+
+
 # ── write side: the failure-path bundle ───────────────────────────────────────
 
 
@@ -110,6 +124,71 @@ def test_archive_failure_no_commits_is_none(tmp_path):
     assert checkpoint.archive_failure(empty, run_dir, RUN_OLD, LOOP) is None
 
 
+# ── write side: the periodic WIP ref (what a pod death leaves behind) ─────────
+
+
+def _wip_origin(tmp_path: Path) -> tuple[Path, Path]:
+    """(origin, worktree clone) for the WIP-ref tests."""
+    origin = _repo(tmp_path / "origin")
+    return origin, _clone(origin, tmp_path / "wt")
+
+
+def test_push_wip_pushes_the_state_without_moving_the_branch(tmp_path):
+    origin, wt = _wip_origin(tmp_path)
+    base = _sh(origin, "rev-parse", "HEAD")
+    _write(wt, "work.txt", "in-flight work\n")  # the uncommitted state the steps left behind
+    head = _sh(wt, "rev-parse", "HEAD")
+    branch = _sh(wt, "rev-parse", "--abbrev-ref", "HEAD")
+
+    sha = checkpoint.push_wip(wt, RUN_OLD, "main")
+
+    assert sha and sha != head
+    # The WIP commit is a bare object: the run's branch and index are never moved, so the
+    # ship step still commits and pushes as usual.
+    assert _sh(wt, "rev-parse", "HEAD") == head
+    assert _sh(wt, "rev-parse", "--abbrev-ref", "HEAD") == branch
+    assert _sh(wt, "status", "--porcelain") != ""  # the worktree keeps its state
+    assert _sh(origin, "rev-parse", checkpoint.wip_ref(RUN_OLD)) == sha
+    assert "in-flight work" in _sh(origin, "show", f"{sha}:work.txt")  # the state is carried
+    assert _sh(origin, "rev-parse", "refs/heads/main") == base  # no run branch moved
+    # Nothing new since the last push: no ref update, no push.
+    assert checkpoint.push_wip(wt, RUN_OLD, "main") is None
+
+
+def test_push_wip_withholds_a_secret(tmp_path):
+    _origin, wt = _wip_origin(tmp_path)
+    _write(wt, "work.txt", f"token = {AWS_KEY}\n")
+
+    assert checkpoint.push_wip(wt, RUN_OLD, "main") is None  # withheld: a ref cannot be redacted
+    assert not _has_ref(wt, checkpoint.wip_ref(RUN_OLD))  # nothing pushed, nothing remembered
+
+
+def test_push_wip_scans_every_commit_since_the_last_push(tmp_path):
+    """A secret added in one commit and removed in a later one stays in the ref's history —
+    the net diff would miss it, the per-commit scan does not."""
+    origin, wt = _wip_origin(tmp_path)
+    _write(wt, "work.txt", "clean work\n")
+    first = checkpoint.push_wip(wt, RUN_OLD, "main")
+    assert first
+    _write(wt, "secret.txt", f"token = {AWS_KEY}\n")  # the secret arrives…
+    _sh(wt, "add", "-A")
+    _sh(wt, "commit", "-q", "-m", "add secret")
+    _write(wt, "secret.txt", "clean\n")  # …and is removed again: the net diff stays clean
+    _sh(wt, "add", "-A")
+    _sh(wt, "commit", "-q", "-m", "remove secret")
+
+    assert checkpoint.push_wip(wt, RUN_OLD, "main") is None  # the scan sees the intermediate commit
+    assert _sh(origin, "rev-parse", checkpoint.wip_ref(RUN_OLD)) == first  # the ref stays behind
+
+
+def test_push_wip_without_a_scan_base_is_withheld(tmp_path):
+    repo = _repo(tmp_path / "repo")  # no origin, no earlier WIP ref: nothing sound to scan against
+    _write(repo, "work.txt", "in-flight work\n")
+
+    assert checkpoint.push_wip(repo, RUN_OLD) is None
+    assert not _has_ref(repo, checkpoint.wip_ref(RUN_OLD))
+
+
 # ── read side: fetch, prerequisite, secret scan, rebase ───────────────────────
 
 
@@ -131,10 +210,10 @@ def _checkpoint_bundle(tmp_path: Path, *, content: str = "work\n") -> tuple[Path
 def test_recover_resumes_from_the_checkpoint(tmp_path):
     bundle, fresh, base = _checkpoint_bundle(tmp_path)
 
-    sha = checkpoint.recover(fresh, bundle, RUN_OLD)
+    rec = checkpoint.recover(fresh, bundle, RUN_OLD)
 
-    assert sha and sha != base
-    assert _sh(fresh, "rev-parse", "HEAD") == sha
+    assert rec and rec.sha != base
+    assert _sh(fresh, "rev-parse", "HEAD") == rec.sha
     assert (fresh / "file.txt").read_text() == "work\n"  # the recovered work is in place
 
 
@@ -148,12 +227,12 @@ def test_recover_rebases_onto_a_moved_main(tmp_path):
     _sh(fresh, "fetch", "-q", "origin")
     _sh(fresh, "reset", "-q", "--hard", main_now)  # the fresh run stands on the new main
 
-    sha = checkpoint.recover(fresh, bundle, RUN_OLD)
+    rec = checkpoint.recover(fresh, bundle, RUN_OLD)
 
-    assert sha and sha != base
+    assert rec and rec.sha != base and rec.sha != rec.source_tip  # the rebase rewrote the SHAs
     assert (fresh / "file.txt").read_text() == "work\n"  # the checkpoint's work…
     assert (fresh / "other.txt").read_text() == "from main\n"  # …and the new main are both there
-    assert _is_ancestor(fresh, main_now, sha)  # linear on top of main
+    assert _is_ancestor(fresh, main_now, rec.sha)  # linear on top of main
 
 
 def test_recover_discards_a_secret(tmp_path):
@@ -162,6 +241,53 @@ def test_recover_discards_a_secret(tmp_path):
     assert checkpoint.recover(fresh, bundle, RUN_OLD) is None  # withheld, never recovered
     assert _sh(fresh, "rev-parse", "HEAD") == base
     assert (fresh / "file.txt").read_text() == "base\n"
+
+
+def test_recover_discards_a_secret_added_and_removed_between_commits(tmp_path):
+    """The net diff stays clean, but the checkpoint's history carries the secret — recovery
+    replays it, so the per-commit scan withholds it like the push path does."""
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _write(old_wt, "secret.txt", f"token = {AWS_KEY}\n")
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "add secret")
+    _write(old_wt, "secret.txt", "clean\n")
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "remove secret")
+    bundle_dir = tmp_path / "runs"
+    bundle_dir.mkdir()
+    bundle = checkpoint.archive_failure(old_wt, bundle_dir, RUN_OLD, LOOP)
+    assert bundle is not None
+    fresh = _clone(origin, tmp_path / "fresh")
+    base = _sh(origin, "rev-parse", "HEAD")
+
+    assert checkpoint.recover(fresh, bundle, RUN_OLD) is None  # withheld, never recovered
+    assert _sh(fresh, "rev-parse", "HEAD") == base
+
+
+def test_recover_discards_a_secret_on_an_added_line_starting_with_plus_plus(tmp_path):
+    """An added line whose content starts with ``++`` looks like a ``+++`` file header to a
+    naive scan — the push path's parser treats it as an added line, and so must this one."""
+    bundle, fresh, base = _checkpoint_bundle(tmp_path, content=f"++{AWS_KEY}\n")
+
+    assert checkpoint.recover(fresh, bundle, RUN_OLD) is None
+    assert _sh(fresh, "rev-parse", "HEAD") == base
+
+
+def test_recover_discards_a_binary_addition(tmp_path):
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    (old_wt / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary\x01")  # binary: git prints no lines
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "binary")
+    bundle_dir = tmp_path / "runs"
+    bundle_dir.mkdir()
+    bundle = checkpoint.archive_failure(old_wt, bundle_dir, RUN_OLD, LOOP)
+    assert bundle is not None
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    assert checkpoint.recover(fresh, bundle, RUN_OLD) is None  # the push path refuses binary too
+    assert not (fresh / "img.png").exists()
 
 
 def test_recover_discards_a_conflict(tmp_path):
@@ -192,6 +318,41 @@ def test_recover_discards_an_unrelated_bundle(tmp_path):
 
     assert checkpoint.recover(fresh, unrelated, "x") is None  # the ref is not in the bundle
     assert _sh(fresh, "rev-parse", "HEAD") == base
+
+
+# ── read side: the WIP ref of a killed run (SIGKILL writes no bundle) ─────────
+
+
+def test_recover_wip_resumes_from_the_origin_ref(tmp_path):
+    origin, old_wt = _wip_origin(tmp_path)
+    _write(old_wt, "work.txt", "in-flight work\n")
+    sha = checkpoint.push_wip(old_wt, RUN_OLD, "main")
+    assert sha
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    rec = checkpoint.recover_wip(fresh, RUN_OLD)
+
+    assert rec is not None
+    assert rec.sha == rec.source_tip == sha  # fresh stands on the same base: the rebase is a no-op
+    assert _sh(fresh, "rev-parse", "HEAD") == sha
+    assert (fresh / "work.txt").read_text() == "in-flight work\n"  # the killed run's state is in place
+    assert checkpoint.recover_wip(fresh, RUN_NEW) is None  # a run without a WIP ref: nothing
+
+
+def test_recover_wip_discards_a_secret(tmp_path):
+    origin, old_wt = _wip_origin(tmp_path)
+    _write(old_wt, "work.txt", f"token = {AWS_KEY}\n")
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "wip with secret")
+    # A ref that carries a secret (pushed before the scan, e.g. by an older version) is never
+    # recovered: the read side scans it like the write side does.
+    _sh(old_wt, "push", "-q", "origin", f"HEAD:{checkpoint.wip_ref(RUN_OLD)}")
+    fresh = _clone(origin, tmp_path / "fresh")
+    base = _sh(origin, "rev-parse", "HEAD")
+
+    assert checkpoint.recover_wip(fresh, RUN_OLD) is None  # withheld, never recovered
+    assert _sh(fresh, "rev-parse", "HEAD") == base  # the fresh run starts from main
+    assert not (fresh / "work.txt").exists()
 
 
 # ── locate: the last failed run of the same issue ─────────────────────────────
@@ -256,6 +417,48 @@ def test_find_checkpoint_never_resumes_another_issue(store):
     assert checkpoint.find_checkpoint(PROJECT, LOOP, "") is None  # no issue: no resume
 
 
+def test_find_checkpoint_falls_back_to_the_wip_ref(store, tmp_path):
+    """A killed run writes no bundle: its WIP ref on origin is the checkpoint (and the run
+    record carries the issue number from its start vars, not only from the first persist)."""
+    runs_dir, add = store
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _write(old_wt, "work.txt", "wip work\n")
+    assert checkpoint.push_wip(old_wt, RUN_OLD, "main")  # the run died before its ship step
+    add((RUN_OLD, "fail", LOOP, "42"))  # no bundle next to the log
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    found = checkpoint.find_checkpoint(PROJECT, LOOP, "42", worktree=fresh)
+
+    assert found is not None and found.run_id == RUN_OLD and found.path is None
+    # Without the worktree there is no origin lookup: only bundles are found.
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "42") is None
+    # …and the recovery resumes from the ref end to end.
+    rec = checkpoint.restore_previous(PROJECT, LOOP, "42", fresh)
+    assert rec is not None and (fresh / "work.txt").read_text() == "wip work\n"
+
+
+def test_find_checkpoint_matches_a_running_run_only_when_its_lease_is_gone(store, tmp_path, monkeypatch):
+    """A ``running`` record is a killed run the reaper has not ended yet — it matches only
+    while its liveness lease is gone: a run that is still alive keeps its own worktree."""
+    runs_dir, add = store
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _write(old_wt, "work.txt", "wip work\n")
+    assert checkpoint.push_wip(old_wt, RUN_OLD, "main")
+    add((RUN_OLD, "running", LOOP, "42"))
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    def _alive(project, run_id, now=None):
+        return True
+
+    monkeypatch.setattr(checkpoint.run_lease, "is_held_elsewhere", _alive)
+    assert checkpoint.find_checkpoint(PROJECT, LOOP, "42", worktree=fresh) is None  # alive elsewhere
+    monkeypatch.setattr(checkpoint.run_lease, "is_held_elsewhere", lambda project, run_id, now=None: False)
+    found = checkpoint.find_checkpoint(PROJECT, LOOP, "42", worktree=fresh)
+    assert found is not None and found.run_id == RUN_OLD  # the lease is gone: the run died
+
+
 def test_restore_previous_end_to_end(store, tmp_path):
     runs_dir, add = store
     origin = _repo(tmp_path / "origin")
@@ -268,9 +471,9 @@ def test_restore_previous_end_to_end(store, tmp_path):
     add((RUN_OLD, "fail", LOOP, "42"))
     fresh = _clone(origin, tmp_path / "fresh")
 
-    sha = checkpoint.restore_previous(PROJECT, LOOP, "42", fresh)
+    rec = checkpoint.restore_previous(PROJECT, LOOP, "42", fresh)
 
-    assert sha and _sh(fresh, "rev-parse", "HEAD") == sha
+    assert rec and _sh(fresh, "rev-parse", "HEAD") == rec.sha
     assert (fresh / "file.txt").read_text() == "recovered work\n"
     # Nothing to recover → the run starts fresh.
     assert checkpoint.restore_previous(PROJECT, LOOP, "43", fresh) is None
@@ -331,3 +534,104 @@ def test_git_step_keeps_a_diverged_remote_branch(tmp_path):
 
     assert res["ok"]
     assert _sh(repo, "rev-parse", "HEAD") == remote_sha  # the diverged remote branch wins
+
+
+def test_git_step_checkpoint_wins_over_a_pushed_ancestor_after_the_rebase(tmp_path):
+    """The recovery rebase rewrote the checkpoint's SHAs: the pushed remote work branch is an
+    ancestor of the checkpoint's ORIGINAL tip (``checkpoint_source``), not of the rebased one —
+    the checkpoint still wins over it (it carries the pushed work plus the unpushed rounds)."""
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _sh(old_wt, "checkout", "-q", "-b", "work")
+    _write(old_wt, "file.txt", "pushed work\n")
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "pushed")
+    pushed_sha = _sh(old_wt, "rev-parse", "HEAD")
+    _sh(old_wt, "push", "-q", "origin", "work")  # the run pushed its first round…
+    _write(old_wt, "file.txt", "unpushed work\n")
+    _sh(old_wt, "add", "-A")
+    _sh(old_wt, "commit", "-q", "-m", "unpushed")  # …and kept working without pushing
+    bundle_dir = tmp_path / "runs"
+    bundle_dir.mkdir()
+    bundle = checkpoint.archive_failure(old_wt, bundle_dir, RUN_OLD, LOOP)
+    assert bundle is not None
+    _write(origin, "other.txt", "from main\n")  # meanwhile main moves
+    _sh(origin, "add", "-A")
+    _sh(origin, "commit", "-q", "-m", "main moved")
+    fresh = _clone(origin, tmp_path / "fresh")  # the retry stands on the new main
+
+    rec = checkpoint.recover(fresh, bundle, RUN_OLD)
+
+    assert rec and rec.sha != rec.source_tip  # the rebase rewrote the SHAs
+    res = git_step._step_git(
+        _git_ctx(fresh, checkpoint=rec.sha, checkpoint_source=rec.source_tip), {"type": "git", "branch": "work"}
+    )
+
+    assert res["ok"]
+    assert _sh(fresh, "rev-parse", "HEAD") == rec.sha  # the checkpoint wins over the pushed branch
+    assert _sh(fresh, "rev-parse", "--abbrev-ref", "HEAD") == "work"
+    assert _sh(fresh, "rev-parse", "origin/work") == pushed_sha  # its ancestor the checkpoint still carries
+
+
+# ── engine: the checkpoint vars are engine-only ───────────────────────────────
+
+
+def test_build_ctx_never_takes_the_checkpoint_from_start_or_resume_vars(tmp_path, monkeypatch):
+    """``ctx["checkpoint"]`` is set by the engine only (a recovered checkpoint): start
+    variables and the persisted record vars must not pick the start commit."""
+    import types
+
+    from fabrikant import config, engine
+
+    monkeypatch.setattr(config, "SCRATCH_DIR", tmp_path)
+    rn = types.SimpleNamespace(
+        spec={"root": "/r", "loops": {"l": {}}},
+        worktree=False,
+        project="p",
+        run_id="r1",
+        record={},
+        trigger="cron",
+        log=None,
+        emit=lambda m: None,
+    )
+    start_vars = {"issue_number": "7", "checkpoint": "abc123", "checkpoint_source": "def456"}
+    ctx = engine._build_ctx(rn, "l", "", False, start_vars)  # type: ignore[arg-type]
+    assert "checkpoint" not in ctx and "checkpoint_source" not in ctx
+    assert ctx["issue_number"] == "7"  # the other start vars land
+    # Resume: the record's vars drop the engine-only keys, too.
+    rn.record = {"vars": {"checkpoint": "abc123", "checkpoint_source": "def456", "issue_number": "7"}}
+    ctx = engine._build_ctx(rn, "l", "", True, None)  # type: ignore[arg-type]
+    assert "checkpoint" not in ctx and "checkpoint_source" not in ctx
+    assert ctx["issue_number"] == "7"
+
+
+def test_persist_vars_drops_the_engine_only_keys():
+    from fabrikant import engine
+
+    record: dict = {}
+    engine._persist_vars(record, {"issue_number": "7", "checkpoint": "abc", "checkpoint_source": "def", "n": 3})
+
+    assert record["vars"] == {"issue_number": "7", "n": 3}
+
+
+def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
+    """A run that dies before it ends — a pod death — still carries its issue number in the
+    record from the start: that is what the durable checkpoint matches a retried run against."""
+    from fabrikant import engine
+
+    spec = {"_path": str(tmp_path / "none.yaml")}
+    rec, _, _ = engine._init_record(
+        spec,
+        "p",
+        {},
+        "l",
+        "manual",
+        "",
+        None,
+        "r1",
+        runs_dir,
+        initial_vars={"issue_number": "42", "decision_token": "forge"},
+    )
+
+    assert rec["vars"]["issue_number"] == "42"
+    assert "decision_token" not in rec["vars"]  # decision_* stay engine-only
