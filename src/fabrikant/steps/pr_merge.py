@@ -73,6 +73,7 @@ VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
 # Context variable: a head of the trigger's PR that this run pushed itself and then checked (a `pr_review` fix round
 # it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
 VERIFIED_HEAD_CTX = "pr_verified_head_sha"
+_MERGEABLE_STATE_DIRTY = "dirty"  # GitHub's `mergeable_state` for a branch that conflicts with its base
 
 Emit = Callable[[str], None]
 
@@ -97,6 +98,13 @@ class _UpdateBranchError(Exception):
         self.failure = failure
 
 
+def conflicts_with_base(pr: PullRequest) -> bool:
+    """Whether the host reports a merge conflict with the base (``update-branch`` cannot resolve it: HTTP 422).
+
+    Needs a full PR read (``get_pr``): list responses often lack ``mergeable``/``mergeable_state``."""
+    return pr.mergeable is False or pr.raw.get("mergeable_state") == _MERGEABLE_STATE_DIRTY
+
+
 def _conflict(repo: str, pr_number: int, why: str) -> dict:
     return failed(
         t("steps.pr_merge.pr_merge_pr_has_a", pr_number=pr_number, repo=repo, why=why),
@@ -104,28 +112,34 @@ def _conflict(repo: str, pr_number: int, why: str) -> dict:
     )
 
 
+def wait_for_updated_pr(provider: Provider, repo: str, pr_number: int, old_sha: str) -> PullRequest | None:
+    """Polls the PR after ``update-branch`` (GitHub moves the branch asynchronously) until the host reports a head
+    other than ``old_sha`` with computed mergeability; returns that PR, or ``None`` after ``_UPDATE_WAIT_TIMEOUT_S``."""
+    deadline = time.monotonic() + _UPDATE_WAIT_TIMEOUT_S
+    while True:
+        pr = provider.get_pr(repo, pr_number)
+        if pr.head_sha and pr.head_sha != old_sha and pr.mergeable is not None:
+            return pr
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_UPDATE_POLL_INTERVAL_S)
+
+
 def _wait_for_updated_head(provider: Provider, repo: str, pr_number: int, old_sha: str) -> str:
     """Polls the PR until the host reports a new head with computed mergeability; returns the new head.
 
     Conflict (``mergeable: false``) → :class:`_UpdateBranchError`; timeout → transient."""
-    deadline = time.monotonic() + _UPDATE_WAIT_TIMEOUT_S
-    while True:
-        pr = provider.get_pr(repo, pr_number)
-        head = pr.head_sha
-        if head and head != old_sha and pr.mergeable is not None:
-            if pr.mergeable is False:
-                raise _UpdateBranchError(
-                    _conflict(repo, pr_number, t("steps.pr_merge.not_mergeable_after_update_branch"))
-                )
-            return head
-        if time.monotonic() >= deadline:
-            raise _UpdateBranchError(
-                failed(
-                    t("steps.pr_merge.pr_merge_after_update_branch", pr_number=pr_number, v2=_UPDATE_WAIT_TIMEOUT_S),
-                    FailureKind.TRANSIENT,
-                )
+    pr = wait_for_updated_pr(provider, repo, pr_number, old_sha)
+    if pr is None:
+        raise _UpdateBranchError(
+            failed(
+                t("steps.pr_merge.pr_merge_after_update_branch", pr_number=pr_number, v2=_UPDATE_WAIT_TIMEOUT_S),
+                FailureKind.TRANSIENT,
             )
-        time.sleep(_UPDATE_POLL_INTERVAL_S)
+        )
+    if pr.mergeable is False:
+        raise _UpdateBranchError(_conflict(repo, pr_number, t("steps.pr_merge.not_mergeable_after_update_branch")))
+    return pr.head_sha
 
 
 def _update_branch_if_behind(provider: Provider, repo: str, pr_number: int) -> str:
@@ -134,7 +148,7 @@ def _update_branch_if_behind(provider: Provider, repo: str, pr_number: int) -> s
     Conflict/timeout → :class:`_UpdateBranchError`."""
     pr = provider.get_pr(repo, pr_number)
     head = pr.head_sha
-    if pr.mergeable is False or pr.raw.get("mergeable_state") == "dirty":
+    if conflicts_with_base(pr):
         raise _UpdateBranchError(_conflict(repo, pr_number, "conflict before update-branch"))
     base_ref = pr.base_ref
     if not (head and base_ref):

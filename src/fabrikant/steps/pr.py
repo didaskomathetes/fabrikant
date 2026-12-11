@@ -5,12 +5,14 @@ branch, it is reused — GitHub allows only one open PR per head branch
 anyway, so the create call would fail. Important for re-runs/resumes of the same issue.
 
 Conflict recovery (cheap path): while a run waits (review, human gate) the base can move
-and the reused PR becomes not mergeable. The step then calls `update-branch` (with
-`expected_head_sha`) so the host brings the branch up to the base — the run continues
-with the updated head (CI reruns on the new commit). A real conflict (HTTP 422) cannot
-be resolved this way: the step notes it and continues; the merge step (`pr_merge` with
-`update_branch`) reports the conflict. A host without update-branch (GitLab, ADR 0062)
-skips it — the host merges the base in itself at merge time.
+and the reused PR falls behind it. The step reads the PR in full (`get_pr`; list responses
+lack mergeability) and, if it is behind the base (`compare().behind_by`), calls
+`update-branch` bound to the head it read, waits until the host reports the new head and
+records it as this run's head (`pr_verified_head_sha`, see `pr_merge`). It never updates a
+PR that is in the merge queue (an update would drop it). A real conflict cannot be resolved
+this way: the step notes it and continues; the merge step reports it. A 422 for a head
+that moved meanwhile is no conflict and leaves the PR alone. A host without update-branch
+(GitLab, ADR 0062) skips it — the host merges the base in itself at merge time.
 
 Empty head: if `head` has no commits ahead of `base` (e.g. the agent found nothing to
 do, `ship` was a no-op), the host rejects the create with 422. The step checks
@@ -42,16 +44,20 @@ from pathlib import Path
 from typing import Any
 
 from ..context import _substitute
-from ..failures import ConfigError
+from ..failures import ConfigError, failed
 from ..hosting import HostingNotSupported, Provider, PullRequest, get_provider
 from ..i18n import t
+from ..runmodel import FailureKind
 from ..validation import validate_branch_name
 from .git import _git
+from .pr_merge import VERIFIED_HEAD_CTX, conflicts_with_base, wait_for_updated_pr
 
-# update-branch answers 422 for a real merge conflict (and a stale expected_head_sha);
-# GitHub's `mergeable_state` for a branch that conflicts with the base.
-_UPDATE_CONFLICT_STATUS = 422
-_MERGEABLE_STATE_DIRTY = "dirty"
+# update-branch answers 422 for a real merge conflict and for a stale expected_head_sha.
+_UPDATE_REJECTED_STATUS = 422
+
+
+class _UpdateNotObserved(Exception):
+    """update-branch was accepted, but the host did not report the new head in time."""
 
 
 def _step_pr(ctx: dict, step: dict) -> dict:
@@ -75,7 +81,13 @@ def _step_pr(ctx: dict, step: dict) -> dict:
         _export_pr(ctx, existing)
         _label(provider, repo_cfg, existing.number, labels)
         summary = t("steps.pr.pr_already_exists_head_reused", v1=existing.number, head_branch=head_branch)
-        if note := _resolve_reuse_conflict(provider, repo_cfg, existing):
+        try:
+            note = _bring_up_to_base(ctx, provider, repo_cfg, existing.number)
+        except HostingNotSupported:
+            note = ""  # a host without get_pr/compare/update-branch (GitLab, plugins) merges the base in itself
+        except _UpdateNotObserved:
+            return failed(t("steps.pr.update_branch_head_timeout", number=existing.number), FailureKind.TRANSIENT)
+        if note:
             summary = f"{summary}; {note}"
         return {"ok": True, "summary": summary}
     if _commits_ahead(provider, repo_cfg, base_branch, head_branch) == 0:
@@ -102,26 +114,50 @@ def _export_pr(ctx: dict, pr: PullRequest) -> None:
         ctx["pr_title"] = pr.title
 
 
-def _resolve_reuse_conflict(provider: Provider, repo: str, pr: PullRequest) -> str:
-    """Cheap conflict recovery for a reused PR: the base moved while the run waited, so the host reports the PR
-    not mergeable. Trigger ``update-branch`` (bound to the head we read) so the host brings the branch up to the
-    base; the run continues with the updated head (CI reruns on the new commit).
+def _bring_up_to_base(ctx: dict, provider: Provider, repo: str, number: int) -> str:
+    """Cheap conflict recovery for a reused PR that fell behind its base (see the module docstring).
 
-    Returns a summary note (``""`` = nothing to do / done). A real conflict (HTTP 422) cannot be resolved this way
-    — the note says so and the merge step (``pr_merge`` with ``update_branch``) reports the conflict. A host without
-    update-branch (GitLab) skips it: the host merges the base in itself at merge time. Other host errors propagate
-    (the engine classifies them); this path stays best-effort only for the conflict case."""
-    if pr.mergeable is not False and pr.raw.get("mergeable_state") != _MERGEABLE_STATE_DIRTY:
+    Returns a summary note (``""`` = nothing to do). Raises :class:`_UpdateNotObserved` when the host accepted
+    ``update-branch`` but did not report the new head in time, and :class:`HostingNotSupported` for a host without
+    one of the operations; other host errors propagate (the engine classifies them)."""
+    pr = provider.get_pr(repo, number)  # list responses often lack mergeable/mergeable_state
+    if conflicts_with_base(pr):
+        return t("steps.pr.pr_reused_pr_conflicts_with_base")  # update-branch would be rejected (422)
+    head = pr.head_sha
+    if not (head and pr.base_ref) or not provider.compare(repo, pr.base_ref, head).behind_by:
         return ""
+    if _in_merge_queue(provider, repo, number):
+        return t("steps.pr.pr_reused_pr_queued")
     try:
-        provider.update_branch(repo, pr.number, expected_head_sha=pr.head_sha or None)
-    except HostingNotSupported:
-        return ""  # no update-branch on this host: nothing to bring the branch up to date here
+        provider.update_branch(repo, number, expected_head_sha=head)
     except urllib.error.HTTPError as e:
-        if e.code != _UPDATE_CONFLICT_STATUS:
+        if e.code != _UPDATE_REJECTED_STATUS:
             raise
-        return t("steps.pr.pr_reused_pr_conflicts_with_base", number=pr.number)
-    return t("steps.pr.pr_reused_pr_update_branch", number=pr.number)
+        if provider.get_pr(repo, number).head_sha != head:
+            return ""  # stale expected_head_sha: someone pushed meanwhile — no conflict, and not our head to update
+        return t("steps.pr.pr_reused_pr_conflicts_with_base")
+    updated = wait_for_updated_pr(provider, repo, number, head)
+    if updated is None:
+        raise _UpdateNotObserved
+    _record_updated_head(ctx, head, updated.head_sha)
+    return t("steps.pr.pr_reused_pr_update_branch", head=updated.head_sha[:12])
+
+
+def _in_merge_queue(provider: Provider, repo: str, number: int) -> bool:
+    """Whether the PR is queued (updating it would drop it from the queue); a host without queues: never."""
+    try:
+        return provider.merge_queue_status(repo, number).entry is not None
+    except HostingNotSupported:
+        return False
+
+
+def _record_updated_head(ctx: dict, old_head: str, new_head: str) -> None:
+    """The head update-branch made from ``old_head`` is this run's head for later steps (``pr_merge``'s queue binding,
+    reviews) — unless the run was bound to another head (e.g. the trigger's), which a push by someone else replaced:
+    that push is never laundered into a head of this run."""
+    bound = str(ctx.get(VERIFIED_HEAD_CTX) or ctx.get("pr_head_sha") or "").strip()
+    if not bound or bound == old_head:
+        ctx[VERIFIED_HEAD_CTX] = new_head
 
 
 def _find_open_pr(provider: Provider, repo_cfg: str, head_branch: str) -> PullRequest | None:
