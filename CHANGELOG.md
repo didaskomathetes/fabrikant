@@ -8,6 +8,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
+  chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
+  listed private CIDRs on the listed ports; the chart's values schema keeps every entry to a `/32` or a small
+  prefix (never wider than `/24`) within the private ranges only (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`; loopback, link-local and other special-purpose ranges are rejected), with explicit ports, and
+  the default-deny behaviour is unchanged without the value. Each entry makes that host reachable for every agent
+  whose name allowlist (`egressProxy.allowlist`) includes it; a private-network host must be in both lists
+  (docs/security.md).
+
 - Sandbox exchange measurement (#148): `scripts/measure-sandbox-exchange.py` times the phases of one isolated
   execution's exchange — the full-history bundle of the old way, the shallow bundle now, the Kubernetes transfer
   payload, the container-side clone, (with `--docker IMAGE`) the whole `docker run`, and (with `--k8s` and a
@@ -286,8 +295,83 @@ All notable changes to fabrikant are documented here. The format follows
   they run on the host with the engine's credentials and feed the review prompt, which again checks the
   linked issue's criteria and reads the quality report despite the tokenless reviewer (ADR 0071 s.2).
 
+- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
+  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
+  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
+  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
+- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
+  keys each type reads, generated from the spec schema.
+- Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
+  (default unchanged), e.g. for repositories that require Conventional Commits.
+- Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
+  `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
+- GitLab: `pr-status.py escalation-check` and `escalate` (what the templates `review-pr` and `escalation` run) work
+  on merge requests through fabrikant's hosting provider, without `gh`. Shell steps of a run get the spec's
+  `hosting`, `gitlab_host` and `gitlab_base_url` as `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
+  `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
+  GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
+  `Provider.authenticated_login` (default: not supported).
+- GitLab support for the bundled loops `develop`, `review-pr` and `escalation`: the `develop` loop runs end to end on
+  a real GitLab in CI with a stand-in agent. What is GitHub-only (relay, `commit_via: api`, native issue
+  dependencies, `update_branch`) is listed in [configuration](docs/configuration.md#gitlab). Template `develop`:
+  parameter `skip_blocked` (default `true`, unchanged); set it to `false` on GitLab, which has no issue dependencies.
+  Spec fields `gitlab_host` and `gitlab_base_url` are now in the schema and the spec reference.
+- Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
+- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
+  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
+  output is forwarded while the command runs (frame by frame, bounded while reading), and credentials travel into a
+  memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
+  the runtime setting is an error, never a silent fallback to the host.
+  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
+- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
+  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
+  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
+  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
+  the `kind` CI job tests it (#115, #140).
+- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
+- A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
+  Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
+  Docker sandbox.
+- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
+  uninstall; the server waits for it, bounded by `postgresql.waitTimeoutSeconds`) or an external database from a
+  Secret with certificate verification; the server's ServiceAccount and the settings of the Kubernetes sandbox runtime
+  (`sandbox.kubernetes.*`, step namespace from `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in
+  #174, #115).
+
 ### Changed
 
+- Sonar PR quality report runs on the **native PR analysis** (community branch plugin):
+  `sonar-scan.sh --pr <n>` no longer creates a throwaway separate project (`<key>:pr-<n>`), but analyzes the
+  PR head under the main project key with `sonar.pullrequest.*` — the plugin scopes the analysis to the PR's
+  changes. The report (`sonar-pr-report.py`) queries issues and metrics PR-scoped (`pullRequest=<n>`), and
+  reads the lint reports directly for the files Sonar does not index (`scripts/`, Dockerfiles, workflows:
+  pyright, shellcheck, hadolint, actionlint — Sonar discards their findings there), so the builder gets every
+  finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
+  Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
+  Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
+  The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
+  severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
+  flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
+- **Breaking:** `scripts/lint.sh --reports` writes the generic Sonar issue report as `external-issues.json`
+  (was `pyright-sonar.json`). It now merges pyright, shellcheck, hadolint and actionlint, and `sonar-scan.sh`
+  imports only the new name. **Migration:** a `SONAR_LINT_CMD` of another project that writes
+  `pyright-sonar.json` must write `external-issues.json` instead, otherwise its findings are no longer imported.
+  A missing shellcheck, hadolint or actionlint is skipped with a warning (`--strict` makes it exit 78).
+  `scripts/sonar-pr-fetch.py` gives a review step the posted quality report. It only returns the trusted
+  author's report comment for the current PR head; `sonar-pr-report.py --post` updates only its own comment.
+- `sonar-scan.sh` no longer needs `curl`: every SonarQube HTTP call goes through
+  `scripts/sonar_probe.py` (python3 stdlib, curl-compatible exit codes 0/22/6/28), so the script
+  runs in the curl-free agent sandbox (ADR 0054). A `SONAR_TOKEN` environment variable now wins
+  over the token file and the admin-creds generation, so a sandboxed run takes the scanner token
+  from the step env instead of a token file (ADR 0050). Credentials reach the probe through its environment
+  (`SONAR_PROBE_AUTH`), never its command line, and `SONAR_TEST_CMD` / `SONAR_LINT_CMD` (which run the
+  scanned PR head's code) run without `SONAR_TOKEN` and `SONAR_ADMIN_PASSWORD`.
+
+- An agent or llm step whose prompt (or an `extra_context` `value:` source) references issue variables
+  (`{issue_title}`, `{issue_body}`, …) that the run has no value for now **fails** (`environment`) instead of
+  running with the literal placeholders in the prompt —
+  the agent would otherwise guess the task or refuse it (a hollow "pass" on the wrong work). Runs get the
+  values from the `on_issue` trigger or from `--var issue_<name>=…`.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
@@ -330,7 +414,50 @@ All notable changes to fabrikant are documented here. The format follows
   (`specs.github_identity_token_readable`) is gone. Relay-generated agent steps carry the opt-in automatically;
   bundled templates are unaffected (they do not use `github_identity`).
 
+- Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
+  of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
+  **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should
+  catch `fabrikant.hosting.base.HostingRefused` instead; other HTTP errors are unchanged. The trigger-health
+  alert is the dedicated `trigger_degraded` notify event (deduped per repo), not a synthetic run record —
+  receivers of `run_failed` no longer see outage alerts as runs.
+- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
+  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
+- **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
+  review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
+  must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
+  without `{target}` is a configuration error.
+- Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
+  workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
+  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
+  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
+  it, and a CLI missing there fails the step as `environment` with a message naming it. A
+  contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
+  timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
+  stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
+  why the runtime cannot work (e.g. no `docker` CLI).
+- Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
+- A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
+  [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
+  the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
+- Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
+- Contributing: CI fails a pull request that removes or newly requires a public name without `!` in its title.
+
 ### Fixed
+
+- Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
+  key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
+  so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
+  including the PR analyses of the `sonar-pr` loop. `sonar-scan.sh` now derives the key from the project's
+  `pyproject.toml` (the same source the scanner reads); `SONAR_PROJECT_KEY` still overrides.
+- `pr_merge` with `update_branch`: after the head update the step waits for the required checks on
+  the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait; an integer >= 0, checked
+  when the spec loads) before merging — the update invalidates the checks a previous `wait-ci` gate passed on the
+  old head, and merging while they are pending makes the merge API answer HTTP 405, dropping an otherwise-green run
+  (#451). The step merges only the commit update-branch created: a push by anyone else during the wait fails the
+  step (`outcome`). A red required check fails it at once; a base that moves on during the wait gets another
+  update (at most 3 in all). When the wait runs out the step merges anyway and the host's answer decides (HTTP 405
+  is an `outcome` failure). New hosting port operation `Provider.required_checks` (GitHub: GraphQL
+  `statusCheckRollup`; GitLab: not supported).
 
 - Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
   `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
@@ -365,6 +492,12 @@ All notable changes to fabrikant are documented here. The format follows
   the default model, which is what the server stores as `model` (the wire field stays `model` — a
   rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
   saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+- Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
+  image. It now asks the runtime that will start the CLI (`has_program`, ADR 0075), like a real LLM CLI call: with
+  `FABRIKANT_SANDBOX` on, the CLI comes from the agent image (ADR 0054), so the test passes unverified ("runs in
+  the sandbox image"), even when the server's own PATH has the CLI. Without the sandbox a missing CLI still fails,
+  and a runtime that cannot be loaded (unknown `FABRIKANT_SANDBOX_RUNTIME`, missing `fabrikant[k8s]` extra, or a
+  non-default runtime with the sandbox off) fails the test with that error.
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
@@ -471,125 +604,6 @@ All notable changes to fabrikant are documented here. The format follows
   logged and does not stop the start. An agent prompt that still contains an unresolved issue placeholder
   (e.g. `{issue_body}`) now logs a warning naming it (#257).
 
-### Deprecated
-
-- Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
-  compatibility wrapper that logs a warning, and will be rejected by a later release.
-
-### Removed
-
-- **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
-  `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
-  migration hint, instead of a deprecation warning (`fabrikant migrate-runs` itself still starts). The local
-  `sessionlog.db` fallback and the command `fabrikant import-runs` were removed; run history from before arrives
-  via `fabrikant migrate-runs` (still reads the legacy `runs/*.json` and `sessionlog.db` read-only, and archives
-  imported JSON to `state/runs-archive/`; new `--sessionlog PATH` for a session log file that lived outside
-  `$FABRIKANT_HOME`; its report follows `FABRIKANT_LANG`). Run logs stay files. Memory and decision requests no
-  longer answer "unsupported" — they always live in the SQL store.
-
-### Security
-
-- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
-  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
-  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
-  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
-  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
-  has no read-only default (no documented read-only tool list).
-- `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
-  agent's text — an injected reviewer can no longer plant a verdict marker.
-- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
-  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
-  credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
-  should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
-  sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
-  as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
-- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
-  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
-  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
-  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
-  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
-  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
-  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
-  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
-  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
-
-### Added
-
-- The public-contract check (issue #134) now lists the values of the Helm charts `deploy/helm/fabrikant` and
-  `deploy/helm/fabrikant-steps` as `helm/<chart>/...` entries in `docs/public-contract.json`: the properties of a
-  chart's `values.schema.json` (path, type, enum, required), else the keys of its `values.yaml`. Removing or renaming a value, making one required,
-  or narrowing its type or enum is reported as a breaking change and needs `!` in the PR title.
-- [Step types](docs/steps.md#keys-per-step-type) and [triggers](docs/triggers.md#keys-per-trigger-type): a table of the
-  keys each type reads, generated from the spec schema.
-- Templates `develop` and `hotfix`: parameter `title_prefix` sets what the PR title and commit subject start with
-  (default unchanged), e.g. for repositories that require Conventional Commits.
-- Runtime variable `{issue_commit_type}` for issue runs: `feat`, `fix` or `docs` from the label `enhancement`, `bug` (or
-  `hotfix`) or `documentation`, else `chore`. Use it as `title_prefix` to type each pull request.
-- GitLab: `pr-status.py escalation-check` and `escalate` (what the templates `review-pr` and `escalation` run) work
-  on merge requests through fabrikant's hosting provider, without `gh`. Shell steps of a run get the spec's
-  `hosting`, `gitlab_host` and `gitlab_base_url` as `FABRIKANT_HOSTING`, `FABRIKANT_GITLAB_HOST` and
-  `FABRIKANT_GITLAB_BASE_URL`, so the script picks the same provider. The other `pr-status.py` commands stay
-  GitHub-only and say so instead of failing in `gh`. New port methods `Provider.pr_commits` and
-  `Provider.authenticated_login` (default: not supported).
-- GitLab support for the bundled loops `develop`, `review-pr` and `escalation`: the `develop` loop runs end to end on
-  a real GitLab in CI with a stand-in agent. What is GitHub-only (relay, `commit_via: api`, native issue
-  dependencies, `update_branch`) is listed in [configuration](docs/configuration.md#gitlab). Template `develop`:
-  parameter `skip_blocked` (default `true`, unchanged); set it to `false` on GitLab, which has no issue dependencies.
-  Spec fields `gitlab_host` and `gitlab_base_url` are now in the schema and the spec reference.
-- Connection form: hints for the name rule and, for HTTP LLM providers, the full endpoint URL.
-- Kubernetes sandbox runtime (`FABRIKANT_SANDBOX_RUNTIME=kubernetes`, extra `fabrikant[k8s]`, ADR 0075 stage 1): each
-  agent session and sandboxed shell step runs in its own hardened pod, with the same git exchange and checks as Docker;
-  output is forwarded while the command runs (frame by frame, bounded while reading), and credentials travel into a
-  memory-backed volume only (#115, #138). `FABRIKANT_K8S_INSTALLATION` is required. Without `FABRIKANT_SANDBOX=1`
-  the runtime setting is an error, never a silent fallback to the host.
-  A `kind` CI job runs the runtime contract suite and the `develop` loop on Kubernetes (#169).
-- Network isolation of Kubernetes execution pods (ADR 0075): the step namespace chart `deploy/helm/fabrikant-steps`
-  (egress proxy with the ADR 0051 allowlist, default-deny NetworkPolicies, a Role limited to pods and `pods/exec`)
-  and an isolation gate in every pod that fails it before untrusted code runs unless the policies are in force.
-  Required by default (`FABRIKANT_K8S_NETWORK_ISOLATION`, `FABRIKANT_K8S_PROXY_URL`, `FABRIKANT_K8S_GATE_IMAGE`);
-  the `kind` CI job tests it (#115, #140).
-- Extra `postgres` (the PostgreSQL driver); the server image contains the extras `k8s` and `postgres` (ADR 0075).
-- A [Helm chart](deploy/helm/fabrikant/README.md) for the fabrikant server on Kubernetes (restricted Pod Security
-  Standard, persistent volume, login required, optional ingress). Runs execute inside the server pod, without the
-  Docker sandbox.
-- Helm chart: PostgreSQL by default (`postgresql.enabled`, official image, generated password kept across upgrades and
-  uninstall; the server waits for it, bounded by `postgresql.waitTimeoutSeconds`) or an external database from a
-  Secret with certificate verification; the server's ServiceAccount and the settings of the Kubernetes sandbox runtime
-  (`sandbox.kubernetes.*`, step namespace from `deploy/helm/fabrikant-steps`) (Kubernetes execution ADR proposed in
-  #174, #115).
-
-### Changed
-
-- Trigger health (#241): the hosting adapters raise the port error `HostingRefused` (ADR 0076 "refused") instead
-  of a raw `urllib.error.HTTPError` when the host rejects the credentials (401/403, but not a rate-limited 403).
-  **Breaking:** code (plugins) that catches `HTTPError` from provider calls to handle a rejected token should
-  catch `fabrikant.hosting.base.HostingRefused` instead; other HTTP errors are unchanged. The trigger-health
-  alert is the dedicated `trigger_degraded` notify event (deduped per repo), not a synthetic run record —
-  receivers of `run_failed` no longer see outage alerts as runs.
-- Trace: tool calls of the `opencode` sandbox backend carry their arguments (capped), status, result size and start
-  time (`opencode` and `claude_code`; `claude_code` now runs with `--output-format stream-json --verbose`), and the trace view shows the tool name with its first argument in the summary line (#252, part 3).
-- **Breaking:** the `review-pr` template now uses a `pr_review` step with `max_rounds: 0`: the engine posts the
-  review with the reviewer identity, and the review agent no longer gets a host token. A custom `prompt_file`
-  must contain the `{target}` placeholder (the PR diff) and the JSON verdict contract the engine parses; a prompt
-  without `{target}` is a configuration error.
-- Sandbox: shell steps and one-shot CLI agents run through a sandbox runtime port ("run this command on this
-  workspace", `fabrikant.execution`, ADR 0075): on the host in the worktree, or isolated through the ADR 0054
-  exchange in Docker (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). Host and Docker behaviour are unchanged,
-  except that an isolated agent CLI no longer has to be on the server's `PATH` as well: only the sandbox image needs
-  it, and a CLI missing there fails the step as `environment` with a message naming it. A
-  contract suite pins what every runtime must do, including output forwarded while a command runs and kept after a
-  timeout; a test keeps the core from importing an adapter; the bundled `develop` loop runs end to end with a
-  stand-in agent on the host and in Docker (#162, #169). With `FABRIKANT_SANDBOX` on, the server reports at start
-  why the runtime cannot work (e.g. no `docker` CLI).
-- Clearer `fabrikant --help` texts (and the command tables in the CLI docs generated from them).
-- A registry of the `FABRIKANT_*` environment variables (`fabrikant.config.ENV_VARS`): the table in
-  [configuration](docs/configuration.md#environment-variables) is generated from it, and a test fails for a variable
-  the code reads but the registry lacks. `fabrikant.env.example` names every operator setting.
-- Contributing: commit subjects and PR titles follow Conventional Commits; CI checks PR titles.
-- Contributing: CI fails a pull request that removes or newly requires a public name without `!` in its title.
-
-### Fixed
-
 - Spec schema: `pr_review` `fix_commit` is the commit message of fix rounds (a string, default
   `fabrikant: review fixes ({run_id})`), not a boolean; specs that set a message validate again.
 - A missing home directory (no `HOME`, no passwd entry) now fails with a message that names the way out
@@ -634,6 +648,48 @@ All notable changes to fabrikant are documented here. The format follows
   and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+### Deprecated
+
+- Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
+  compatibility wrapper that logs a warning, and will be rejected by a later release.
+
+### Removed
+
+- **Breaking:** the JSON run store backend (#62). The SQL store is the only backend since 0.3.0:
+  `FABRIKANT_RUN_STORE` and `FABRIKANT_SESSIONLOG` are gone — a leftover value is rejected at startup with a
+  migration hint, instead of a deprecation warning (`fabrikant migrate-runs` itself still starts). The local
+  `sessionlog.db` fallback and the command `fabrikant import-runs` were removed; run history from before arrives
+  via `fabrikant migrate-runs` (still reads the legacy `runs/*.json` and `sessionlog.db` read-only, and archives
+  imported JSON to `state/runs-archive/`; new `--sessionlog PATH` for a session log file that lived outside
+  `$FABRIKANT_HOME`; its report follows `FABRIKANT_LANG`). Run logs stay files. Memory and decision requests no
+  longer answer "unsupported" — they always live in the SQL store.
+
+### Security
+
+- `pr_review`: **Breaking:** the review rounds are read-only by default — `read` is allowed, `bash`, `edit`, `webfetch` and `websearch` are
+  denied (opencode/opencode_cli: deny rules; claude_code: built-ins limited to `Read`, `Grep`, `Glob`), whatever
+  the backend default is. The PR text is untrusted: a reviewer with shell and web tools is a data path out for an
+  instruction injected into the diff. A reviewer that needs to look at files or run commands opts in via
+  `permissions` (opencode) or `tools` (claude_code, copilot). The fix rounds keep the builder defaults. copilot
+  has no read-only default (no documented read-only tool list).
+- `pr_review`: the review body and inline comments the engine posts no longer carry fabrikant markers from the
+  agent's text — an injected reviewer can no longer plant a verdict marker.
+- `on_pr` triggers skip pull requests from forks. **Breaking:** loops that are meant to handle them need
+  `forks: true` on the trigger. Their text and diff come from outsiders and reach agents that may hold
+  credentials. Retries of a run on such a pull request start nothing either. Third-party hosting providers
+  should set `PullRequest.from_fork`: left unset (`None`), their pull requests are skipped unless the trigger
+  sets `forks: true`, and the log names the provider and the field. Without `updated_at`, only new commits count
+  as a change, which the log says as well. Earlier versions: restrict the trigger with a label only maintainers can set.
+- Git commands fabrikant runs on the host (`git` step, run worktrees, relay commits and pushes, the sandbox
+  exchange, the review worktree) no longer run the repository's hooks or its `core.fsmonitor` command. A hook in
+  a `core.hooksPath` inside the worktree (husky, for example), or one that reads tracked config such as
+  `.pre-commit-config.yaml`, ran with fabrikant's rights on content an agent session could change.
+  **Breaking:** no hook runs on these commands, including git-lfs's `pre-push` hook (LFS objects are no longer
+  uploaded by fabrikant's push) and operator `pre-commit`/`commit-msg` hooks; there is no setting to turn them
+  back on. Run such checks as a `sandboxed: true` shell step before the `git` step, and upload LFS objects with
+  `git lfs push` in a shell step before the push. Earlier versions: do not set `core.hooksPath` to a directory
+  inside the repository and keep `.git/hooks` free of hooks that run tracked code.
 
 ## [0.2.4] - 2026-12-02
 
@@ -819,7 +875,10 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
+[0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3
+[0.2.2]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.2
 [0.2.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.1
 [0.2.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.0
 [0.1.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.1.0

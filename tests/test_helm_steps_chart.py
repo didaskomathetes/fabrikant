@@ -243,3 +243,114 @@ def test_chat_profile_needs_the_mcp_url(needs_helm):
         check=False,
     )
     assert result.returncode != 0 and "chat.mcpUrl" in result.stderr
+
+
+# ── egressProxy.privateHosts: the opt-in for a private-network LLM host ──
+PRIVATE_HOSTS = {
+    "egressProxy": {
+        "privateHosts": [
+            {"cidr": "192.168.0.10/32", "ports": [443]},
+            {"cidr": "10.20.0.0/24", "ports": [80, 8443]},
+            {"cidr": "172.20.0.0/24", "ports": [443]},
+        ]
+    }
+}
+
+
+def _render_raw(data: dict, tmp_path, *args: str) -> subprocess.CompletedProcess:
+    """`helm template` with a values file (--set would stringify the ports, which the schema rejects)."""
+    values_file = tmp_path / "values.yaml"
+    values_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return subprocess.run(
+        [
+            "helm",
+            "template",
+            "steps",
+            str(CHART),
+            "--namespace",
+            "steps",
+            "--set",
+            "installation=inst",
+            "-f",
+            str(values_file),
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_no_private_hosts_policy_by_default(needs_helm):
+    """Without the value the default-deny behaviour is unchanged: no additive policy, nothing private reachable."""
+    names = {o["metadata"]["name"] for o in _render(*EXECUTOR)}
+    assert not {n for n in names if "private" in n}
+
+
+def test_private_hosts_add_only_the_listed_cidrs_and_ports_to_the_proxy(needs_helm, tmp_path):
+    result = _render_raw(PRIVATE_HOSTS, tmp_path)
+    assert result.returncode == 0, result.stderr
+    policies = _by_name([doc for doc in yaml.safe_load_all(result.stdout) if doc], "NetworkPolicy")
+    policy = policies["steps-fabrikant-steps-proxy-private-hosts"]["spec"]
+    # The proxy pods only, never execution or sandbox pods: no matchExpressions, one component label.
+    assert policy["podSelector"] == {
+        "matchLabels": {"fabrikant.dev/installation": "inst", "fabrikant.dev/component": "egress-proxy"}
+    }
+    assert policy["policyTypes"] == ["Egress"]
+    assert policy["egress"] == [
+        {"to": [{"ipBlock": {"cidr": "192.168.0.10/32"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+        {
+            "to": [{"ipBlock": {"cidr": "10.20.0.0/24"}}],
+            "ports": [{"protocol": "TCP", "port": 80}, {"protocol": "TCP", "port": 8443}],
+        },
+        {"to": [{"ipBlock": {"cidr": "172.20.0.0/24"}}], "ports": [{"protocol": "TCP", "port": 443}]},
+    ]
+    # The additive policy renders with the root context (the `with` block must not hide it): same labels as the
+    # default-deny policy.
+    assert (
+        policies["steps-fabrikant-steps-proxy-private-hosts"]["metadata"]["labels"]
+        == (policies["steps-fabrikant-steps-default-deny"]["metadata"]["labels"])
+    )
+    # Additive: the default-deny and the other policies stay as they are, execution pods reach only the proxy.
+    assert "steps-fabrikant-steps-default-deny" in policies
+    assert (
+        "169.254.0.0/16" in policies["steps-fabrikant-steps-proxy"]["spec"]["egress"][1]["to"][0]["ipBlock"]["except"]
+    )
+    assert policies["steps-fabrikant-steps-to-proxy"]["spec"]["egress"] == [
+        {
+            "to": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            manifests.LABEL_INSTALLATION: "inst",
+                            manifests.LABEL_COMPONENT: "egress-proxy",
+                        }
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": egress.PROXY_PORT_IN_CONTAINER}],
+        }
+    ]
+
+
+def test_private_hosts_reject_invalid_entries(needs_helm, tmp_path):
+    """The schema (values.schema.json) keeps the value narrow: a /32 or a small prefix within the private ranges
+    (10/8, 172.16/12, 192.168/16), explicit ports. Loopback, link-local (cloud metadata) and other
+    special-purpose ranges are rejected, so the opt-in cannot pierce what the default policy excepts."""
+    bad = {
+        "whole internet": {"cidr": "0.0.0.0/0", "ports": [443]},
+        "wider than /24": {"cidr": "10.0.0.0/8", "ports": [443]},
+        "no prefix": {"cidr": "192.168.0.10", "ports": [443]},
+        "not a CIDR": {"cidr": "llm.example", "ports": [443]},
+        "no ports": {"cidr": "192.168.0.10/32"},
+        "empty ports": {"cidr": "192.168.0.10/32", "ports": []},
+        "port out of range": {"cidr": "192.168.0.10/32", "ports": [0]},
+        "unknown key": {"cidr": "192.168.0.10/32", "ports": [443], "host": "llm.example"},
+        "link-local (cloud metadata)": {"cidr": "169.254.169.254/32", "ports": [443]},
+        "loopback": {"cidr": "127.0.0.1/32", "ports": [443]},
+        "carrier-grade NAT": {"cidr": "100.64.0.0/24", "ports": [443]},
+        "public range (needs no opt-in)": {"cidr": "8.8.8.8/32", "ports": [443]},
+    }
+    for name, entry in bad.items():
+        result = _render_raw({"egressProxy": {"privateHosts": [entry]}}, tmp_path)
+        assert result.returncode != 0, f"{name} must be rejected"

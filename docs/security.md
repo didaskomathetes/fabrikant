@@ -33,6 +33,11 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
   data)
 - Secrets are masked from logs **and** run records (env + `fabrikant.env` + spec env values); git error messages
   are redacted
+- Alert issues are posted to the (public) repository: before posting, the log tail (issue body, slack, webhook)
+  and the issue title are scrubbed of secrets **and** PII — deployment paths (`/data/…`, `/home/<user>/…`),
+  local hostnames (`localhost`, `gpu01:8080`, `*.duckdns.org`, `*.ts.net`, `*.internal`, …), private IPs
+  (incl. IPv6 unique-local), email addresses, long base64/hex token shapes — plus operator patterns from
+  `FABRIKANT_REDACT_PATTERNS` ([triggers](triggers.md))
 - Webhook/alert intake is HMAC-signed; webhooks can add replay protection (`replay_protection`, [triggers](triggers.md))
 - SonarQube: use only the cached token from `state/sonar-token.txt` (`state/` and `fabrikant.env` are
   gitignored); `SONAR_ADMIN_PASSWORD` serves exclusively to mint a fresh token — never write it to the repo,
@@ -40,3 +45,12 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
 - Spec changes from the LLM chat are written only after `apply`
 - Agent containment: file tools confined to the workdir; shell access requires a non-root/container deployment
   for real isolation
+- The Kubernetes egress proxy is default-deny: it reaches the internet on 80/443 except the private, link-local and
+  other special-purpose ranges (ADR 0051/0075). The one opt-in is `egressProxy.privateHosts` of the
+  `fabrikant-steps` chart — an additive NetworkPolicy that lets the **proxy pods only** (never execution or sandbox
+  pods) reach the listed CIDRs on the listed ports; the schema allows a `/32` or a small prefix (never wider than
+  `/24`) only within the private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) — loopback, link-local
+  (cloud metadata) and other special-purpose ranges are rejected, so the opt-in cannot pierce the ranges the
+  default policy excepts. Trade-off: each entry makes that host reachable for every agent whose name allowlist
+  (`egressProxy.allowlist`) includes it — a private-network LLM host must be in both lists. Without the value the
+  default-deny behaviour is unchanged. See [helm values](helm-values.md).

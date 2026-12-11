@@ -107,5 +107,6 @@ loop:
       type: pr_merge
       repo: "{repo}"
       method: squash
-      # PR fell behind the base during review/gate → catch up before merge; conflict = red run.
+      # PR fell behind the base during review/gate → catch up before merge and wait for the host's required
+      # checks on the updated head; conflict, red check or foreign push = red run.
       update_branch: true

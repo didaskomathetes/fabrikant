@@ -79,3 +79,33 @@ spec:
     {{- with $policy.proxyExtraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+{{- with .Values.egressProxy.privateHosts }}
+---
+# Additive opt-in (egressProxy.privateHosts): the proxy may reach these private-network hosts on exactly the
+# listed ports — a /32 or a small prefix, only within the private ranges (values.schema.json). It selects the
+# proxy pods only, never execution or sandbox pods; everything else stays default-deny. The name must also be in
+# the allowlist: each entry makes that host reachable for every agent whose allowlist includes it
+# (docs/security.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-proxy-private-hosts
+  labels:
+    {{- include "steps.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ $installation | quote }}
+      fabrikant.dev/component: egress-proxy
+  policyTypes: [Egress]
+  egress:
+    {{- range . }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        {{- range .ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+{{- end }}
