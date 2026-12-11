@@ -53,6 +53,7 @@ from .hosting import registered_providers
 from .hosting.select import HOSTING_KEY
 from .relay.config import expand_loops as expand_relay_loops
 from .runs import LOCK_KEY_SEP
+from .sandbox import STEP_IMAGE_KEY  # by name: tests/test_spec_key_types.py resolves module constants
 from .spec_expand import expand_spec
 from .steps import extra_context
 from .steps import registry as step_registry
@@ -699,7 +700,7 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
 def _validate_step_image(st: dict, where: str) -> list[str]:
     """A step's ``image`` (#163): a non-empty name, only on shell/agent steps, and (sandbox on) not on a shell step
     that runs on the host, where it would be ignored silently."""
-    if sandbox.STEP_IMAGE_KEY not in st:
+    if STEP_IMAGE_KEY not in st:
         return []
     if st.get("type") not in _IMAGE_STEP_TYPES:
         return [_t("specs.step_image_wrong_step_type", where=where, types=sorted(_IMAGE_STEP_TYPES))]
