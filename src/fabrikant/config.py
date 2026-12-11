@@ -251,6 +251,10 @@ ALERT_REASON_CAP = 200
 ALERT_LOOKUP_MAX_PAGES = 50
 # Alert (notify): redact log_tail pattern-based before sending (ADR 0026).
 ALERT_LOG_REDACTION = True
+# Operator-defined redaction patterns for alert texts (secrets.redact_alert_text): one regex per
+# line or `;`-separated; every match is replaced with `[REDACTED]` before an alert is posted
+# (e.g. the operator's own subdomain). Invalid patterns are skipped with a warning.
+REDACT_PATTERNS_ENV = "FABRIKANT_REDACT_PATTERNS"
 STEP_TYPES = (
     "shell",
     "git",
@@ -537,6 +541,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
     ),
     EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
+    EnvVar(
+        "FABRIKANT_REDACT_PATTERNS",
+        _R,
+        "Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; "
+        "matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains)",
+    ),
     EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
     EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
     EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),
