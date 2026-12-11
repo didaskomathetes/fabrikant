@@ -87,8 +87,10 @@ If the project ships its own scan script (own `sonar-project.properties`, linter
 plugin) of the current workdir (PR head): the scan uploads under the main project key with `sonar.pullrequest.*`,
 the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
 HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
-writes a deterministic Markdown report to stdout: the PR's Sonar issues (`pullRequest` query, so only the PR's
-changed lines), lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
+writes a deterministic Markdown report to stdout: the PR's open findings **on the diff** — total, per severity,
+the most affected areas with their findings at `file:line`, deep link (`pullRequest` query; deliberately never
+the project's backlog — that is the sonar-main loop's job: it turns the backlog into refactoring issues),
+lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
 workflows — read from the lint reports, Sonar discards them there), coverage of the changed lines (`diff-cover`),
 PR key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see

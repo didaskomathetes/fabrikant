@@ -349,6 +349,9 @@ All notable changes to fabrikant are documented here. The format follows
   finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
   Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
   Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
+  The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
+  severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
+  flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
   The report additionally lists the project's **actual open findings**: total, per severity, the
   most severe findings, and the most affected areas — each listing its findings at `file:line`
   (truncated) — plus a deep link into the SonarQube findings browser; the builder needs the
