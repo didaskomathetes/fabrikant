@@ -367,11 +367,12 @@ loops:
       test_cmd: uv run pytest -m "not browser" --cov=src --cov-report=xml:coverage.xml
       adr_paths: [docs/adr]  # PR paths are repo-relative
       builder_context: [*agents_md]
-      # Review + fix round (builder). quality: Sonar scan of the PR head under its own key,
-      # report (Sonar issues + lint via ruff/mypy on changed lines, diff coverage)
-      # as a PR comment + prompt context; re-runs every round (advisory, README
-      # "sonar-scan PR mode"). agents_md stays: the same context also goes to the
-      # fix round (builder claude_code), which does not load AGENTS.md itself.
+      # Review + fix round (builder). quality: native Sonar PR analysis (community branch
+      # plugin) of the PR head — report (PR-scoped Sonar issues + external linter findings
+      # and lint on changed lines, diff coverage) as a PR comment + prompt context;
+      # re-runs every round (advisory, README "sonar-scan PR mode"). agents_md stays: the
+      # same context also goes to the fix round (builder claude_code), which does not load
+      # AGENTS.md itself.
       review_context:
         - *agents_md
         - {name: quality, cmd: "bash $PWD/scripts/sonar-scan.sh --pr {pr_number} --post", trusted: true, timeout: 1800}

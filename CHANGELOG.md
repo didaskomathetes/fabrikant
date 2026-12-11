@@ -340,6 +340,25 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sonar PR quality report runs on the **native PR analysis** (community branch plugin):
+  `sonar-scan.sh --pr <n>` no longer creates a throwaway separate project (`<key>:pr-<n>`), but analyzes the
+  PR head under the main project key with `sonar.pullrequest.*` — the plugin scopes the analysis to the PR's
+  changes. The report (`sonar-pr-report.py`) queries issues and metrics PR-scoped (`pullRequest=<n>`), and
+  reads the lint reports directly for the files Sonar does not index (`scripts/`, Dockerfiles, workflows:
+  pyright, shellcheck, hadolint, actionlint — Sonar discards their findings there), so the builder gets every
+  finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
+  Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
+  Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
+  The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
+  severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
+  flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
+- **Breaking:** `scripts/lint.sh --reports` writes the generic Sonar issue report as `external-issues.json`
+  (was `pyright-sonar.json`). It now merges pyright, shellcheck, hadolint and actionlint, and `sonar-scan.sh`
+  imports only the new name. **Migration:** a `SONAR_LINT_CMD` of another project that writes
+  `pyright-sonar.json` must write `external-issues.json` instead, otherwise its findings are no longer imported.
+  A missing shellcheck, hadolint or actionlint is skipped with a warning (`--strict` makes it exit 78).
+  `scripts/sonar-pr-fetch.py` gives a review step the posted quality report. It only returns the trusted
+  author's report comment for the current PR head; `sonar-pr-report.py --post` updates only its own comment.
 - `sonar-scan.sh` no longer needs `curl`: every SonarQube HTTP call goes through
   `scripts/sonar_probe.py` (python3 stdlib, curl-compatible exit codes 0/22/6/28), so the script
   runs in the curl-free agent sandbox (ADR 0054). A `SONAR_TOKEN` environment variable now wins
@@ -425,6 +444,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
+  key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
+  so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
+  including the PR analyses of the `sonar-pr` loop. `sonar-scan.sh` now derives the key from the project's
+  `pyproject.toml` (the same source the scanner reads); `SONAR_PROJECT_KEY` still overrides.
 - `pr_merge` with `update_branch`: after the head update the step waits for the required checks on
   the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait; an integer >= 0, checked
   when the spec loads) before merging — the update invalidates the checks a previous `wait-ci` gate passed on the

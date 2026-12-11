@@ -71,8 +71,11 @@ with **Checks: Read & write**; without it the check run fails and the comment is
 `sonar-scan.sh` scans any repo via environment: `SONAR_PROJECT_DIR` (worktree, e.g. `.`), `SONAR_PROJECT_KEY`,
 `SONAR_SCANNER` (`{fabrikant_home}/.venv/bin/pysonar` if the project doesn't have pysonar as a dependency),
 `SONAR_SCANNER_ARGS` (`-Dsonar.…`, replaces `[tool.sonar]`), `SONAR_TEST_CMD` + `SONAR_COVERAGE_PATHS`,
-`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `pyright-sonar.json` to `$SONAR_LINT_DIR`; without it, no
-import for foreign projects). For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
+`SONAR_LINT_CMD` (writes `ruff.json`, `bandit.json`, `external-issues.json` to `$SONAR_LINT_DIR`; without it, no
+import for foreign projects). The generic report merges pyright, shellcheck, hadolint and actionlint
+(`scripts/lint.sh --reports` → `scripts/sonar_issues.py`). A missing shellcheck, hadolint or actionlint is skipped
+with a warning and the other analyzers still report; `lint.sh --reports DIR --strict` makes it an error (exit 78).
+For uv monorepos with a CI test matrix, `scripts/ci-matrix-pytest.py --cov-dir D`
 (`--all` = whole matrix, otherwise only packages affected by the diff) writes `D/coverage-<n>.xml`. If pytest dies
 from a signal (e.g. SIGSEGV), the entry is rerun once; if it still crashes and nothing is red, the script exits
 with 75 (`EX_TEMPFAIL` → failure class `transient`, run retry) instead of 1.
@@ -87,14 +90,31 @@ If the project ships its own scan script (own `sonar-project.properties`, linter
 
 ## PR mode: quality report in the review
 
-`bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` scans the current workdir (PR head) under its own
-key `<projectKey>:pr-<n>` (advisory; the main analysis stays untouched). A `coverage.xml` newer than the HEAD
-commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py` writes a
-deterministic Markdown report to stdout: Sonar issues only on the changed lines, lint on the changed lines,
-coverage of the changed lines (`diff-cover`), key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
+`bash scripts/sonar-scan.sh --pr <n> [--post] [--base main]` runs the **native PR analysis** (community branch
+plugin) of the current workdir (PR head): the scan uploads under the main project key with `sonar.pullrequest.*`,
+the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` newer than the
+HEAD commit is reused (the develop `test` step produces it). Instead of the gate, `scripts/sonar-pr-report.py`
+writes a deterministic Markdown report to stdout: the PR's open findings **on the diff** — total, per severity,
+the most affected areas with their findings at `file:line`, and a deep link into the SonarQube issues browser
+(the listed findings are deliberately only the PR's — the project's backlog is the sonar-main loop's job:
+it turns the backlog into refactoring issues),
+lint & external linter findings for files Sonar does not index (`scripts/`, Dockerfiles,
+workflows — read from the lint reports, Sonar discards them there), coverage of the changed lines (`diff-cover`),
+PR key figures; last line `<!-- fabrikant-quality sha=<head> -->`.
 `--post` creates it as a single PR comment or updates it. As an `extra_context` source (`trusted: true`, see
 [steps.md](steps.md#extra_context-all-llm-nodes)) it lands in every `pr_review` prompt; `review-pr` reads the
 comment. Logs go to stderr.
+
+Where the scan cannot run next to the server (kubernetes: the review `extra_context` `cmd` executes in the server
+pod, which has neither SonarQube nor its token), `scripts/sonar-pr-fetch.py` fetches the posted comment through
+`gh` instead — the pod needs only `gh` + GitHub auth:
+`{name: quality, trusted: true, cmd: "python3 scripts/sonar-pr-fetch.py --pr {pr_number} --wait 300", timeout: 360}`.
+`--wait` polls until the (external) scan posted the report for the PR's current head (`sha=` in the marker); a
+missing or outdated report is a note, not an error. Because the body is trusted context, only the comment of the
+posting account counts, never a foreign one quoting the marker: `--author <login>`, otherwise
+`FABRIKANT_REVIEWER_LOGIN`, otherwise the token's own account (`gh api user`), otherwise any bot (GitHub App
+tokens). Set `--author` when the scan posts with a different account than the one the pod's `gh` uses.
+`sonar-pr-report.py --post` uses the same lookup (`scripts/quality_comment.py`) and only updates its own comment.
 
 ## Orphaned legacy PR projects (ADR 0053)
 
