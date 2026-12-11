@@ -340,6 +340,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- `sonar-scan.sh` no longer needs `curl`: every SonarQube HTTP call goes through
+  `scripts/sonar_probe.py` (python3 stdlib, curl-compatible exit codes 0/22/6/28), so the script
+  runs in the curl-free agent sandbox (ADR 0054). A `SONAR_TOKEN` environment variable now wins
+  over the token file and the admin-creds generation, so a sandboxed run takes the scanner token
+  from the step env instead of a token file (ADR 0050). Credentials reach the probe through its environment
+  (`SONAR_PROBE_AUTH`), never its command line, and `SONAR_TEST_CMD` / `SONAR_LINT_CMD` (which run the
+  scanned PR head's code) run without `SONAR_TOKEN` and `SONAR_ADMIN_PASSWORD`.
+
 - An agent or llm step whose prompt (or an `extra_context` `value:` source) references issue variables
   (`{issue_title}`, `{issue_body}`, …) that the run has no value for now **fails** (`environment`) instead of
   running with the literal placeholders in the prompt —
