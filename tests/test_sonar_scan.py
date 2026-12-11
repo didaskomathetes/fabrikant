@@ -320,54 +320,85 @@ def _advance_origin_main(tmp_path: Path) -> str:
     return _git(origin, "rev-parse", "HEAD")
 
 
-def _pr_scan(tmp_path: Path, repo: dict, green_server: str) -> subprocess.CompletedProcess:
-    """PR-mode run (PR 42, feat → main) that stops at the red test run, after the base update."""
-    bindir = _bindir_with(tmp_path, gh=f"printf '42\\tfeat\\tmain\\t{repo['feat']}\\n'")
-    return _run(
+def _pr_scan_env(tmp_path: Path, repo: dict, green_server: str, project_dir: Path) -> dict[str, str]:
+    """PR-mode run (PR 42, feat → main) up to the scanner; returns what the scanner saw.
+
+    The scanner stub records its base-lookup environment and the refs it would resolve, then fails
+    (no upload → 75), which is enough to check the scanner's view.
+    """
+    out = tmp_path / "scanner-view"
+    record = (
+        f'git -C "{project_dir}" rev-parse refs/remotes/origin/main > "{out}.origin"; '
+        f'git -C "{project_dir}" rev-parse -q --verify refs/heads/main > "{out}.local"; '
+        f'printf "%s\\n%s" "${{CIRCLECI:-}}" "${{CIRCLE_SHA1:-}}" > "{out}.env"; exit 1'
+    )
+    bindir = _bindir_with(tmp_path, gh=f"printf '42\\tfeat\\tmain\\t{repo['feat']}\\n'", scanner=record)
+    p = _run(
         tmp_path,
         token="tok",
         host_url=green_server,
-        uv="exit 1",
         bindir=bindir,
         script=repo["script"],
-        extra_env={"SONAR_PR": "42"},
+        extra_env={
+            "SONAR_PR": "42",
+            "SONAR_PROJECT_DIR": str(project_dir),
+            "SONAR_SCANNER": "scanner",
+            "SONAR_TEST_CMD": "true",
+            "SONAR_COVERAGE_PATHS": "",
+            "CIRCLECI": None,
+            "CIRCLE_SHA1": None,
+        },
     )
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr  # stubbed upload failure
+    circleci, sha = (Path(f"{out}.env").read_text().split("\n") + [""])[:2]
+    return {
+        "origin": Path(f"{out}.origin").read_text().strip(),
+        "local": Path(f"{out}.local").read_text().strip(),
+        "circleci": circleci,
+        "sha": sha,
+        "head": _git(project_dir, "rev-parse", "HEAD"),
+        "log": p.stdout,
+    }
 
 
 @needs_curl
-def test_pr_scan_fast_forwards_stale_local_base(tmp_path, green_server, pr_repo):
-    """SCM changed lines resolve refs/heads/<base> first: a stale one counts the base's later commits as new."""
+def test_pr_scan_points_scanner_at_fresh_origin_base_when_base_is_checked_out(tmp_path, green_server, pr_repo):
+    """Usual layout: the user's checkout has a stale `main` checked out, the run worktree is detached.
+
+    The scanner resolves refs/heads/<base> first; the local branch must not move, so the scan refreshes
+    origin/<base> and makes the scanner look that up first (CIRCLECI=true).
+    """
+    clone = pr_repo["clone"]
     new_main = _advance_origin_main(tmp_path)
-    p = _pr_scan(tmp_path, pr_repo, green_server)
-    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
-    assert _git(pr_repo["clone"], "rev-parse", "refs/heads/main") == new_main
+    _git(clone, "checkout", "-q", "main")
+    run_dir = tmp_path / "run"
+    _git(clone, "worktree", "add", "-q", "--detach", str(run_dir), "origin/main")
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, run_dir)
+    assert view["origin"] == new_main
+    assert view["local"] == pr_repo["main"]  # checked-out local base untouched
+    assert view["circleci"] == "true"
+    assert view["sha"] == view["head"]
 
 
 @needs_curl
-def test_pr_scan_keeps_local_base_with_own_commits(tmp_path, green_server, pr_repo):
+def test_pr_scan_without_local_base_creates_none(tmp_path, green_server, pr_repo):
     clone = pr_repo["clone"]
-    _advance_origin_main(tmp_path)
-    _git(clone, "checkout", "-q", "main")
-    (clone / "local.txt").write_text("local only")
-    _git(clone, "add", "local.txt")
-    _git(clone, "commit", "-qm", "local")
-    local_main = _git(clone, "rev-parse", "HEAD")
-    _git(clone, "checkout", "-q", "--detach")
-    p = _pr_scan(tmp_path, pr_repo, green_server)
-    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
-    assert _git(clone, "rev-parse", "refs/heads/main") == local_main
-    assert "eigene Commits" in p.stdout
+    new_main = _advance_origin_main(tmp_path)
+    _git(clone, "branch", "-q", "-D", "main")
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, clone)
+    assert view["origin"] == new_main
+    assert view["local"] == ""
+    assert view["circleci"] == "true"
 
 
 @needs_curl
-def test_pr_scan_keeps_checked_out_local_base(tmp_path, green_server, pr_repo):
+def test_pr_scan_with_failed_base_fetch_warns_and_keeps_scanner_defaults(tmp_path, green_server, pr_repo):
     clone = pr_repo["clone"]
-    _advance_origin_main(tmp_path)
-    _git(clone, "checkout", "-q", "main")
-    p = _pr_scan(tmp_path, pr_repo, green_server)
-    assert p.returncode == EX_GATE_RED, p.stdout + p.stderr
-    assert _git(clone, "rev-parse", "refs/heads/main") == pr_repo["main"]
-    assert "ausgecheckt" in p.stdout
+    _git(clone, "remote", "set-url", "origin", str(tmp_path / "nowhere"))
+    view = _pr_scan_env(tmp_path, pr_repo, green_server, clone)
+    assert "WARNING: git fetch origin main failed" in view["log"]
+    assert view["circleci"] == ""
+    assert view["sha"] == ""
 
 
 @needs_curl
