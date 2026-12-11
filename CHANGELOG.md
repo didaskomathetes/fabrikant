@@ -350,6 +350,38 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Sonar PR quality report runs on the **native PR analysis** (community branch plugin):
+  `sonar-scan.sh --pr <n>` no longer creates a throwaway separate project (`<key>:pr-<n>`), but analyzes the
+  PR head under the main project key with `sonar.pullrequest.*` — the plugin scopes the analysis to the PR's
+  changes. The report (`sonar-pr-report.py`) queries issues and metrics PR-scoped (`pullRequest=<n>`), and
+  reads the lint reports directly for the files Sonar does not index (`scripts/`, Dockerfiles, workflows:
+  pyright, shellcheck, hadolint, actionlint — Sonar discards their findings there), so the builder gets every
+  finding of the PR at `file:line`. The live `ruff check`/`mypy` runs are gone: Ruff reaches the report through
+  Sonar's Ruff import, Pyright replaced mypy (issue #18) and comes through the external-issues report.
+  Report and script output are in English; the metrics render as a labeled table instead of a `key=value` dump.
+  The findings section is strictly PR-scoped — it lists only the open findings **on the PR's diff** (total, per
+  severity, most-affected areas with their findings at `file:line`, deep link), never the project's backlog; the
+  flat "Sonar issues (PR analysis)" list merged into it (same data, one section).
+- **Breaking:** `scripts/lint.sh --reports` writes the generic Sonar issue report as `external-issues.json`
+  (was `pyright-sonar.json`). It now merges pyright, shellcheck, hadolint and actionlint, and `sonar-scan.sh`
+  imports only the new name. **Migration:** a `SONAR_LINT_CMD` of another project that writes
+  `pyright-sonar.json` must write `external-issues.json` instead, otherwise its findings are no longer imported.
+  A missing shellcheck, hadolint or actionlint is skipped with a warning (`--strict` makes it exit 78).
+  `scripts/sonar-pr-fetch.py` gives a review step the posted quality report. It only returns the trusted
+  author's report comment for the current PR head; `sonar-pr-report.py --post` updates only its own comment.
+- `sonar-scan.sh` no longer needs `curl`: every SonarQube HTTP call goes through
+  `scripts/sonar_probe.py` (python3 stdlib, curl-compatible exit codes 0/22/6/28), so the script
+  runs in the curl-free agent sandbox (ADR 0054). A `SONAR_TOKEN` environment variable now wins
+  over the token file and the admin-creds generation, so a sandboxed run takes the scanner token
+  from the step env instead of a token file (ADR 0050). Credentials reach the probe through its environment
+  (`SONAR_PROBE_AUTH`), never its command line, and `SONAR_TEST_CMD` / `SONAR_LINT_CMD` (which run the
+  scanned PR head's code) run without `SONAR_TOKEN` and `SONAR_ADMIN_PASSWORD`.
+
+- An agent or llm step whose prompt (or an `extra_context` `value:` source) references issue variables
+  (`{issue_title}`, `{issue_body}`, …) that the run has no value for now **fails** (`environment`) instead of
+  running with the literal placeholders in the prompt —
+  the agent would otherwise guess the task or refuse it (a hollow "pass" on the wrong work). Runs get the
+  values from the `on_issue` trigger or from `--var issue_<name>=…`.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
@@ -422,6 +454,21 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
+  key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
+  so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
+  including the PR analyses of the `sonar-pr` loop. `sonar-scan.sh` now derives the key from the project's
+  `pyproject.toml` (the same source the scanner reads); `SONAR_PROJECT_KEY` still overrides.
+- `pr_merge` with `update_branch`: after the head update the step waits for the required checks on
+  the NEW head (`update_branch_checks_timeout`, default 1800 s, `0` disables the wait; an integer >= 0, checked
+  when the spec loads) before merging — the update invalidates the checks a previous `wait-ci` gate passed on the
+  old head, and merging while they are pending makes the merge API answer HTTP 405, dropping an otherwise-green run
+  (#451). The step merges only the commit update-branch created: a push by anyone else during the wait fails the
+  step (`outcome`). A red required check fails it at once; a base that moves on during the wait gets another
+  update (at most 3 in all). When the wait runs out the step merges anyway and the host's answer decides (HTTP 405
+  is an `outcome` failure). New hosting port operation `Provider.required_checks` (GitHub: GraphQL
+  `statusCheckRollup`; GitLab: not supported).
+
 - Kubernetes: one egress allowlist value per installation (#239, #426; ADR 0051 amended). The steps chart value
   `egressProxy.allowlist` is rendered once into a ConfigMap (`<installation-slug>-<hash>-egress-allowlist`), which
   the proxy's init container reads. A missing ConfigMap keeps the proxy from starting. Add a host there and run
@@ -455,6 +502,12 @@ All notable changes to fabrikant are documented here. The format follows
   the default model, which is what the server stores as `model` (the wire field stays `model` — a
   rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
   saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+- Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
+  image. It now asks the runtime that will start the CLI (`has_program`, ADR 0075), like a real LLM CLI call: with
+  `FABRIKANT_SANDBOX` on, the CLI comes from the agent image (ADR 0054), so the test passes unverified ("runs in
+  the sandbox image"), even when the server's own PATH has the CLI. Without the sandbox a missing CLI still fails,
+  and a runtime that cannot be loaded (unknown `FABRIKANT_SANDBOX_RUNTIME`, missing `fabrikant[k8s]` extra, or a
+  non-default runtime with the sandbox off) fails the test with that error.
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper

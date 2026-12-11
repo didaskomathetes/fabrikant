@@ -7,7 +7,8 @@
 #   3. Wait for readiness (api/system/health → GREEN, auth via token)
 #   3b. For PR runs (SONAR_PR_HEAD_REF) check out the PR head in the worktree (detached)
 #   4. Tests + coverage report (SONAR_TEST_CMD → Cobertura XML)
-#   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright → external issues in Sonar)
+#   4b. Analyzer reports (SONAR_LINT_CMD: ruff, bandit, pyright, shellcheck, hadolint, actionlint →
+#       external issues in Sonar)
 #   5. Run the scanner (pysonar reads [tool.sonar] from pyproject.toml, SONAR_SCANNER_ARGS add to it;
 #      coverage via sonar.python.coverage.reportPaths)
 #   6. Check the quality gate (wait for analysis completion, status must be OK)
@@ -18,6 +19,8 @@
 #
 # Env overrides:
 #   SONAR_HOST_URL        (default: http://127.0.0.1:9000)
+#   SONAR_TOKEN           scanner token from the environment — wins over the token file and the
+#                         admin-creds generation (the agent sandbox has no token file; ADR 0050)
 #   SONAR_ADMIN_USER      (default: admin)
 #   SONAR_ADMIN_PASSWORD  (default: admin — only relevant if no token is cached)
 #   SONAR_COMPOSE_FILE    (default: <fabrikant>/compose.yaml)
@@ -30,7 +33,8 @@
 #   SONAR_LINT_CMD        writes analyzer reports to $SONAR_LINT_DIR, `bash -c` in the project (default for fabrikant:
 #                         scripts/lint.sh --reports; for foreign projects (SONAR_PROJECT_DIR) empty = no import).
 #                         Recognized files → scanner parameters: ruff.json → sonar.python.ruff.reportPaths,
-#                         bandit.json → sonar.python.bandit.reportPaths, pyright-sonar.json (generic issue format)
+#                         bandit.json → sonar.python.bandit.reportPaths, external-issues.json (generic issue
+#                         format: pyright, shellcheck, hadolint, actionlint via scripts/sonar_issues.py)
 #                         → sonar.externalIssuesReportPaths. Exit ≠ 0 = setup error (findings are not one).
 #   SONAR_LINT_DIR        report directory, relative to the project (default: .fabrikant/sonar/lint; emptied beforehand)
 #   SONAR_SCANNER         scanner command (default: `uv run pysonar` in the project; foreign projects without a
@@ -61,13 +65,14 @@
 #
 # PR mode (advisory, for extra_context in pr_review):
 #   sonar-scan.sh --pr <n> [--post] [--base <branch>]
-#   Scan of the current workdir under its own key <PROJECT_KEY>:pr-<n> (Community
-#   Edition cannot do PR analysis; the main analysis stays untouched). A
+#   Native PR analysis (community branch plugin): scans the current workdir (PR head)
+#   under the main key with sonar.pullrequest.* — the plugin scopes the analysis to
+#   the PR's changes (no throwaway key; the main analysis stays untouched). A
 #   coverage.xml younger than the HEAD commit is reused. Instead of
-#   the quality gate (meaningless on a fresh key),
-#   scripts/sonar-pr-report.py writes the report to stdout (Sonar issues, lint via
-#   ruff + mypy and diff coverage — each only on the changed lines);
-#   --post additionally creates it as a PR comment or updates it.
+#   the quality gate, scripts/sonar-pr-report.py writes the report to stdout
+#   (PR-scoped Sonar issues, external linter findings and lint + diff coverage —
+#   each only on the changed lines); --post additionally creates it as a PR
+#   comment or updates it.
 #
 # Logs go to stderr, stdout carries only the PR report.
 #
@@ -89,7 +94,11 @@ EX_NOTFOUND=127
 EX_SIGNAL_BASE=128
 
 # Unexpectedly failed command (set -e): otherwise exit 1 = "gate/tests red" (outcome) for a setup error.
-trap 'rc=$?; echo "[sonar-scan] FEHLER: unerwarteter Fehler (exit $rc, Zeile $LINENO)"; exit "$EX_CONFIG"' ERR
+trap 'rc=$?; echo "[sonar-scan] ERROR: unexpected error (exit $rc, line $LINENO)"; exit "$EX_CONFIG"' ERR
+# Temporary files/directories, removed on every exit (including early error exits).
+TMP_PATHS=()
+cleanup_tmp() { rm -rf ${TMP_PATHS[@]+"${TMP_PATHS[@]}"}; }
+trap cleanup_tmp EXIT
 
 # Platform: the userland differs between GNU/Linux and BSD/macOS (stat flags), and macOS ships bash 3.2,
 # where "${arr[@]}" of an empty array fails under `set -u` — so possibly empty arrays expand as
@@ -100,16 +109,47 @@ case "$(uname -s)" in
 esac
 
 FABRIKANT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# HTTP via the stdlib probe, not curl: the agent sandbox image is deliberately curl-free (ADR 0054).
+PROBE="$FABRIKANT_DIR/scripts/sonar_probe.py"
+# probe AUTH URL [OPTION ...] — AUTH ("user:pass", empty = none) goes to the probe through its environment, never
+# through argv: the command line of every process is world-readable (ps, /proc/<pid>/cmdline).
+probe() {
+  local auth="$1"
+  shift
+  SONAR_PROBE_AUTH="$auth" python3 "$PROBE" "$@"
+}
+# sonar_api URL [OPTION ...] — probe authenticated with the scanner token (set in step 2).
+sonar_api() { probe "$TOKEN:" "$@"; }
+# Secrets that must not reach commands running the scanned (PR head) code: SONAR_TEST_CMD and SONAR_LINT_CMD.
+SECRET_ENV_UNSET=(-u SONAR_TOKEN -u SONAR_ADMIN_PASSWORD)
 HOST_URL="${SONAR_HOST_URL:-http://127.0.0.1:9000}"
 ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
 ADMIN_PASS="${SONAR_ADMIN_PASSWORD:-admin}"
 COMPOSE_FILE="${SONAR_COMPOSE_FILE:-$FABRIKANT_DIR/compose.yaml}"
-PROJECT_KEY="${SONAR_PROJECT_KEY:-fabrikant}"
 PROJECT_DIR="$(cd "${SONAR_PROJECT_DIR:-$FABRIKANT_DIR}" && pwd)"
+# Project key of the API queries (gate, measures, issues, dashboard): SONAR_PROJECT_KEY
+# overrides, otherwise [tool.sonar] projectKey of the project's pyproject.toml — the same
+# source the scanner (pysonar) reads, so the queries cannot drift from the uploaded
+# project (wrong key = 404 = gate UNKNOWN). Fallback: fabrikant.
+PROJECT_KEY="${SONAR_PROJECT_KEY:-}"
+if [ -z "$PROJECT_KEY" ]; then
+  PROJECT_KEY="$(python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print(tomllib.load(f).get("tool", {}).get("sonar", {}).get("projectKey", ""))' \
+    "$PROJECT_DIR/pyproject.toml" 2>/dev/null || true)"
+fi
+if [ -z "$PROJECT_KEY" ]; then
+  # A silent fallback would recreate the 404/gate-UNKNOWN bug the derivation exists to prevent
+  # (python3 < 3.11 has no tomllib; a foreign project has no [tool.sonar]) — make it visible.
+  echo "[sonar-scan] WARNING: project key not derivable from $PROJECT_DIR/pyproject.toml — falling back to 'fabrikant' (set SONAR_PROJECT_KEY)" >&2
+  PROJECT_KEY="fabrikant"
+fi
 DEFAULT_TEST_CMD='uv run pytest -m "not browser and not perf" --cov=src --cov-report=xml:coverage.xml -q'
 TEST_CMD="${SONAR_TEST_CMD:-$DEFAULT_TEST_CMD}"
 COVERAGE_PATHS="${SONAR_COVERAGE_PATHS-coverage.xml}"  # set empty = project config applies
 DEFAULT_LINT_CMD=""
+# Single quotes are the point: LINT_CMD's executor expands $SONAR_LINT_DIR later, not this shell.
+# shellcheck disable=SC2016
 [ "$PROJECT_DIR" = "$FABRIKANT_DIR" ] && DEFAULT_LINT_CMD='bash scripts/lint.sh --reports "$SONAR_LINT_DIR"'
 LINT_CMD="${SONAR_LINT_CMD-$DEFAULT_LINT_CMD}"  # set empty = no analyzer reports
 LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
@@ -117,7 +157,7 @@ LINT_DIR="${SONAR_LINT_DIR:-.fabrikant/sonar/lint}"
 LINT_REPORTS=(
   "ruff.json=sonar.python.ruff.reportPaths"
   "bandit.json=sonar.python.bandit.reportPaths"
-  "pyright-sonar.json=sonar.externalIssuesReportPaths"
+  "external-issues.json=sonar.externalIssuesReportPaths"
 )
 SCANNER="${SONAR_SCANNER:-}"
 read -ra EXTRA_SCANNER_ARGS <<< "${SONAR_SCANNER_ARGS:-}"
@@ -136,8 +176,9 @@ REPORT_MAX_ISSUES=100
 case "$BRANCH" in "{"*) BRANCH="" ;; esac
 case "$PR" in "{"*) PR="" ;; esac
 
-# PR mode (advisory, CLI): --pr <n> [--post] [--base <branch>] — own key, report instead of gate.
-# Independent of SONAR_PR (native PR analysis): CLI mode scans under <PROJECT_KEY>:pr-<n>.
+# PR mode (advisory, CLI): --pr <n> [--post] [--base <branch>] — native PR analysis, report instead of gate.
+# Reuses the SONAR_PR analysis path: the community branch plugin diffs the PR head against the base
+# branch (sonar.pullrequest.*), so the analysis is scoped to the PR's changes (no throwaway key).
 CLI_PR=""
 POST=""
 BASE="main"
@@ -158,8 +199,16 @@ if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+# PR mode: stdout carries only the PR report → intermediate command output (server start,
+# tests, analyzer reports) goes to stderr. Main/branch modes keep everything on stdout.
+OUT_FD=1
+[ -n "$CLI_PR" ] && OUT_FD=2
+
 if [ -n "$CLI_PR" ]; then
-  PROJECT_KEY="$PROJECT_KEY:pr-$CLI_PR"
+  # Native PR analysis (community branch plugin): analyze under the MAIN key tagged with
+  # sonar.pullrequest.* (the plugin diffs against the base branch and scopes issues to the PR's
+  # changes). PR reuses the SONAR_PR analysis path below; the report replaces the gate (step 6b).
+  PR="$CLI_PR"
 fi
 
 # PR mode: logs to stderr (stdout carries only the PR report); default: stdout (as for main).
@@ -173,60 +222,69 @@ log() {
 
 # 1) Start SonarQube (if not up)
 # (api/system/status needs no auth — api/system/health always answers 401 without a token.)
-if ! curl -sf -o /dev/null --max-time 3 "$HOST_URL/api/system/status"; then
-  log "SonarQube nicht erreichbar → docker compose up -d ($COMPOSE_FILE)"
-  if ! docker compose -f "$COMPOSE_FILE" up -d; then
-    log "FEHLER: docker compose up fehlgeschlagen"
+if ! probe "" "$HOST_URL/api/system/status" --max-time 3 --output /dev/null; then
+  log "SonarQube not reachable → docker compose up -d ($COMPOSE_FILE)"
+  if ! docker compose -f "$COMPOSE_FILE" up -d >&"$OUT_FD"; then
+    log "ERROR: docker compose up failed"
     exit "$EX_CONFIG"
   fi
 fi
 
-# 2) Token (cache it, otherwise create a new one).
+# 2) Token (env var wins; otherwise cache it, create a new one).
 #    Before the readiness check, so that the cached token also serves as the auth
 #    source — the admin password changes after the first login and is
 #    no longer known afterwards (and e.g. in worktrees).
-mkdir -p "$(dirname "$TOKEN_FILE")"
-if [ -s "$TOKEN_FILE" ]; then
-  TOKEN="$(cat "$TOKEN_FILE")"
-  log "Nutze gecachten Scanner-Token"
+if [ -n "${SONAR_TOKEN:-}" ]; then
+  # Agent sandbox: no token file, the token comes from the step env (ADR 0050 allowlist).
+  TOKEN="$SONAR_TOKEN"
+  log "Using SONAR_TOKEN from the environment"
 else
-  log "Erzeuge Scanner-Token (Admin-Creds: $ADMIN_USER) …"
-  rc=0
-  resp="$(curl -sf --max-time 10 -u "$ADMIN_USER:$ADMIN_PASS" \
-    -X POST "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner")" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    # curl 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
-    log "FEHLER: Token-Erzeugung fehlgeschlagen (curl exit $rc)"
-    if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
-    exit "$EX_TEMPFAIL"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  if [ -s "$TOKEN_FILE" ]; then
+    TOKEN="$(cat "$TOKEN_FILE")"
+    log "Using the cached scanner token"
+  else
+    log "Generating a scanner token (admin creds: $ADMIN_USER) …"
+    rc=0
+    resp="$(probe "$ADMIN_USER:$ADMIN_PASS" "$HOST_URL/api/user_tokens/generate?name=fabrikant-scanner" \
+      --method POST --max-time 10)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      # probe exit 22 = HTTP error (e.g. 401: admin password changed) → human; otherwise network/timeout.
+      log "ERROR: token generation failed (probe exit $rc)"
+      if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
+      exit "$EX_TEMPFAIL"
+    fi
+    if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
+      log "ERROR: the token generation response contains no token"
+      exit "$EX_CONFIG"
+    fi
+    printf '%s' "$TOKEN" > "$TOKEN_FILE"
+    log "Token generated"
   fi
-  if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
-    log "FEHLER: Antwort der Token-Erzeugung enthält keinen Token"
-    exit "$EX_CONFIG"
-  fi
-  printf '%s' "$TOKEN" > "$TOKEN_FILE"
-  log "Token erzeugt"
 fi
 
 # 3) Wait for readiness (health=GREEN, basic auth with scanner token).
 #    401/403: token revoked or SonarQube reset — waiting does not heal that (→ environment).
-log "Warte auf SonarQube-Readiness (max. ${READY_TIMEOUT}s) …"
+log "Waiting for SonarQube readiness (max ${READY_TIMEOUT}s) …"
 status=""
+HEALTH_FILE="$(mktemp)"
+TMP_PATHS+=("$HEALTH_FILE")
 for i in $(seq 1 "$READY_TIMEOUT"); do
-  resp="$(curl -s --max-time 3 -u "$TOKEN:" -w '\n%{http_code}' "$HOST_URL/api/system/health" 2>/dev/null || true)"
-  http_code="${resp##*$'\n'}"
-  if [ "$http_code" = 401 ] || [ "$http_code" = 403 ]; then
-    log "FEHLER: Scanner-Token abgelehnt (HTTP $http_code) — $TOKEN_FILE löschen, dann neu erzeugen lassen"
+  # probe --write-status: body → HEALTH_FILE, status code → stdout (the old curl -s -w shape).
+  # A connection failure prints no status → empty → the loop simply retries.
+  http_code="$(sonar_api "$HOST_URL/api/system/health" --max-time 3 \
+    --write-status --output "$HEALTH_FILE" 2>/dev/null || true)"
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    log "ERROR: scanner token rejected (HTTP $http_code) — check SONAR_TOKEN or $TOKEN_FILE"
     exit "$EX_CONFIG"
   fi
-  status="$(printf '%s' "${resp%$'\n'*}" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("health",""))' 2>/dev/null || true)"
+  status="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("health",""))' "$HEALTH_FILE" 2>/dev/null || true)"
   if [ "$status" = "GREEN" ]; then
-    log "SonarQube ist bereit (GREEN)"
+    log "SonarQube is ready (GREEN)"
     break
   fi
   if [ "$i" = "$READY_TIMEOUT" ]; then
-    log "FEHLER: SonarQube nach ${READY_TIMEOUT}s nicht GREEN (letzter Status: ${status:-?})"
+    log "ERROR: SonarQube not GREEN after ${READY_TIMEOUT}s (last status: ${status:-?})"
     exit "$EX_TEMPFAIL"
   fi
   sleep 1
@@ -237,10 +295,10 @@ done
 PR_HEAD_REF="${SONAR_PR_HEAD_REF:-}"
 case "$PR_HEAD_REF" in "{"*) PR_HEAD_REF="" ;; esac
 if [ -n "$PR_HEAD_REF" ]; then
-  log "PR-Run: checke PR-Head '$PR_HEAD_REF' aus (detached)"
+  log "PR run: checking out PR head '$PR_HEAD_REF' (detached)"
   if ! git -C "$PROJECT_DIR" fetch --quiet origin "refs/heads/$PR_HEAD_REF" \
     || ! git -C "$PROJECT_DIR" checkout --quiet --detach FETCH_HEAD; then
-    log "FEHLER: PR-Head '$PR_HEAD_REF' nicht abrufbar/auscheckbar (Branch gelöscht? Netzwerk?)"
+    log "ERROR: PR head '$PR_HEAD_REF' not fetchable/checkoutable (branch deleted? network?)"
     exit "$EX_TEMPFAIL"
   fi
 fi
@@ -249,10 +307,11 @@ fi
 # After the PR head checkout (3b, HEAD comparison) and before the expensive test run (call errors early).
 SCAN_ARGS=()
 GATE_QUERY=""
+SCANNER_ENV=()  # environment for the scanner process only (PR mode: base ref lookup, see below)
 if [ "$BRANCH" = "$AUTO" ] || [ "$PR" = "$AUTO" ]; then
   BRANCH_AUTO="$(git -C "$PROJECT_DIR" symbolic-ref --short -q HEAD || true)"
   if [ -z "$BRANCH_AUTO" ]; then
-    log "FEHLER: SONAR_BRANCH/SONAR_PR=auto, aber HEAD ist detached"
+    log "ERROR: SONAR_BRANCH/SONAR_PR=auto, but HEAD is detached"
     exit "$EX_CONFIG"
   fi
   [ "$BRANCH" = "$AUTO" ] && BRANCH="$BRANCH_AUTO"
@@ -261,22 +320,33 @@ if [ -n "$PR" ]; then
   pr_ref="$PR"; [ "$PR" = "$AUTO" ] && pr_ref="$BRANCH_AUTO"
   if ! pr_info="$(cd "$PROJECT_DIR" && gh pr view "$pr_ref" --json number,headRefName,baseRefName,headRefOid \
       -q '[.number, .headRefName, .baseRefName, .headRefOid] | @tsv' 2>/dev/null)"; then
-    log "FEHLER: PR '$pr_ref' nicht gefunden (gh installiert/eingeloggt?)"
+    log "ERROR: PR '$pr_ref' not found (is gh installed/logged in?)"
     exit "$EX_CONFIG"
   fi
   IFS=$'\t' read -r PR PR_HEAD PR_BASE PR_SHA <<< "$pr_info"
   if [ "$(git -C "$PROJECT_DIR" rev-parse HEAD)" != "$PR_SHA" ]; then
-    log "WARNUNG: lokaler HEAD ≠ PR-Head ($PR_SHA) — Kommentare können auf falschen Zeilen landen (gh pr checkout $PR)"
+    log "WARNING: local HEAD ≠ PR head ($PR_SHA) — comments may land on the wrong lines (gh pr checkout $PR)"
+  fi
+  # The scanner's SCM "changed lines" resolve the PR base as refs/heads/<base> before
+  # refs/remotes/origin/<base> (GitScmProvider.resolveTargetRef in sonar-scanner-engine). A stale local base
+  # branch moves the merge base back, and everything the base gained since then counts as new code of the
+  # PR. That local branch is often checked out (run worktrees are added from the user's checkout, which has
+  # <base> checked out) and must not be moved. So refresh origin/<base> instead and make the scanner prefer it:
+  # with CIRCLECI=true it looks the remote ref up first (its workaround for CircleCI's missing local refs).
+  # CIRCLE_SHA1 pins the analysed revision to HEAD, the scanner's default anyway. refs/heads/<base> stays as is.
+  if git -C "$PROJECT_DIR" fetch --quiet origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE"; then
+    SCANNER_ENV=(CIRCLECI=true "CIRCLE_SHA1=$(git -C "$PROJECT_DIR" rev-parse HEAD)")
+  else
+    log "WARNING: git fetch origin $PR_BASE failed — the base for new lines may be stale"
   fi
   SCAN_ARGS=("-Dsonar.pullrequest.key=$PR" "-Dsonar.pullrequest.branch=$PR_HEAD" "-Dsonar.pullrequest.base=$PR_BASE")
   GATE_QUERY="&pullRequest=$PR"
-  log "Ziel: PR #$PR ($PR_HEAD → $PR_BASE)"
+  log "Target: PR #$PR ($PR_HEAD → $PR_BASE)"
 elif [ -n "$BRANCH" ]; then
   SCAN_ARGS=("-Dsonar.branch.name=$BRANCH")
   GATE_QUERY="&branch=$BRANCH"
-  log "Ziel: Branch $BRANCH"
+  log "Target: branch $BRANCH"
 fi
-
 # 4) Tests + coverage report (Cobertura XML) — without coverage data the quality gate fails on
 #    new_coverage (default: >= 80 %). fabrikant default: perf tests excluded (as in CI), their
 #    wall-clock budget breaks under coverage instrumentation.
@@ -285,18 +355,18 @@ cd "$PROJECT_DIR"
 # the expensive test run is skipped, the scan only runs for the report. `git log` only in
 # PR mode (condition): in foreign project dirs without a git repo it would otherwise fail.
 if [ -n "$CLI_PR" ] && [ -f coverage.xml ] && [ "$(file_mtime coverage.xml)" -ge "$(git log -1 --format=%ct)" ]; then
-  log "Nutze vorhandenen Coverage-Report (jünger als HEAD) — Tests übersprungen"
+  log "Using existing coverage report (newer than HEAD) — tests skipped"
 else
-  log "Tests + Coverage-Report ($TEST_CMD) …"
+  log "Tests + coverage report ($TEST_CMD) …"
   rc=0
-  bash -c "$TEST_CMD" || rc=$?
+  env "${SECRET_ENV_UNSET[@]}" bash -c "$TEST_CMD" >&"$OUT_FD" || rc=$?
   # pytest: 1 = tests red, 2 = collection error/aborted (code result); 3–5 = internal/usage error,
   # no tests (setup); pass signals (>128) through unchanged.
   case "$rc" in
     0) ;;
-    1|2) log "FEHLER: Tests rot (pytest exit $rc)"; exit "$EX_GATE_RED" ;;
+    1|2) log "ERROR: tests failed (pytest exit $rc)"; exit "$EX_GATE_RED" ;;
     *)
-      log "FEHLER: pytest fehlgeschlagen (exit $rc)"
+      log "ERROR: pytest failed (exit $rc)"
       if [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
       exit "$EX_CONFIG"
       ;;
@@ -313,7 +383,7 @@ if [ -n "$COVERAGE_PATHS" ]; then
   for pattern in ${cov_patterns[@]+"${cov_patterns[@]}"}; do
     if compgen -G "$pattern" >/dev/null; then cov_found=1; fi
   done
-  [ -n "$cov_found" ] || log "WARNUNG: kein Coverage-Report für '$COVERAGE_PATHS' in $PROJECT_DIR"
+  [ -n "$cov_found" ] || log "WARNING: no coverage report for '$COVERAGE_PATHS' in $PROJECT_DIR"
 fi
 
 # 4b) Analyzer reports (ruff/bandit/pyright) → external issues. Empty beforehand: no upload of stale reports.
@@ -321,11 +391,11 @@ LINT_ARGS=()
 if [ -n "$LINT_CMD" ]; then
   rm -rf "$LINT_DIR"
   mkdir -p "$LINT_DIR"
-  log "Analyzer-Reports ($LINT_CMD) …"
+  log "Analyzer reports ($LINT_CMD) …"
   rc=0
-  SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" || rc=$?
+  env "${SECRET_ENV_UNSET[@]}" SONAR_LINT_DIR="$LINT_DIR" bash -c "$LINT_CMD" >&"$OUT_FD" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    log "FEHLER: Analyzer-Reports fehlgeschlagen (exit $rc)"
+    log "ERROR: analyzer reports failed (exit $rc)"
     # 126/127 (tool missing) and signals unchanged; otherwise setup error — findings themselves are not an exit ≠ 0.
     if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
     exit "$EX_CONFIG"
@@ -334,7 +404,7 @@ if [ -n "$LINT_CMD" ]; then
     file="$LINT_DIR/${entry%%=*}"
     if [ -s "$file" ]; then LINT_ARGS+=("-D${entry#*=}=$file"); fi
   done
-  log "Analyzer-Reports: ${#LINT_ARGS[@]} von ${#LINT_REPORTS[@]} gefunden"
+  log "Analyzer reports: ${#LINT_ARGS[@]} of ${#LINT_REPORTS[@]} found"
 fi
 
 # 5) Scan (pysonar reads [tool.sonar] from pyproject.toml in PROJECT_DIR, if present).
@@ -342,31 +412,31 @@ fi
 #    (pysonar prints: …/api/ce/task?id=<uuid>).
 export SONAR_HOST_URL="$HOST_URL"
 export SONAR_TOKEN="$TOKEN"
-log "Führe Scanner aus (projectKey=$PROJECT_KEY) …"
+log "Running the scanner (projectKey=$PROJECT_KEY) …"
 # Check the scanner beforehand: `uv run` reports a missing command with exit 2 — below that would look like a
 # failed upload (75, transient) instead of an environment error (127, ADR 0035).
 if [ -n "$SCANNER" ]; then
   read -ra SCANNER_CMD <<< "$SCANNER"
   if ! command -v "${SCANNER_CMD[0]}" >/dev/null 2>&1; then
-    log "FEHLER: Scanner nicht gefunden: ${SCANNER_CMD[0]} (SONAR_SCANNER)"
+    log "ERROR: scanner not found: ${SCANNER_CMD[0]} (SONAR_SCANNER)"
     exit "$EX_NOTFOUND"
   fi
 elif uv run --no-sync sh -c 'command -v pysonar' >/dev/null 2>&1; then
   SCANNER_CMD=(uv run pysonar)
 else
-  log "FEHLER: pysonar nicht gefunden (uv sync / pyproject.toml prüfen)"
+  log "ERROR: pysonar not found (check uv sync / pyproject.toml)"
   exit "$EX_NOTFOUND"
 fi
 SCAN_LOG="$(mktemp)"
-trap 'rm -f "$SCAN_LOG"' EXIT
+TMP_PATHS+=("$SCAN_LOG")
 rc=0
 if [ -n "$CLI_PR" ]; then
   # PR mode: logs to stderr, stdout carries only the PR report (sonar-pr-report.py).
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" >&2 || rc=$?
 else
-  "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
+  env ${SCANNER_ENV[@]+"${SCANNER_ENV[@]}"} "${SCANNER_CMD[@]}" ${COVERAGE_ARGS[@]+"${COVERAGE_ARGS[@]}"} ${LINT_ARGS[@]+"${LINT_ARGS[@]}"} \
     ${EXTRA_SCANNER_ARGS[@]+"${EXTRA_SCANNER_ARGS[@]}"} ${SCAN_ARGS[@]+"${SCAN_ARGS[@]}"} 2>&1 \
     | tee "$SCAN_LOG" || rc=$?
 fi
@@ -376,9 +446,9 @@ if [ "$rc" -ne 0 ] && [ -n "$TASK_ID" ]; then
   # Upload succeeded, the project's scan script then reports an error (e.g. tests red):
   # gate + report anyway (PR comment), exit 1 at the end instead of "transient".
   SCANNER_RC="$rc"
-  log "WARNUNG: Scanner meldet exit $rc nach dem Upload — Analyse wird ausgewertet, Ergebnis rot"
+  log "WARNING: scanner reports exit $rc after the upload — the analysis is still evaluated, result red"
 elif [ "$rc" -ne 0 ]; then
-  log "FEHLER: Scanner fehlgeschlagen (exit $rc)"
+  log "ERROR: scanner failed (exit $rc)"
   # 126/127: scanner not executable (environment); signal: unknown; otherwise the upload to SonarQube fails.
   if [ "$rc" -eq "$EX_NOEXEC" ] || [ "$rc" -eq "$EX_NOTFOUND" ] || [ "$rc" -gt "$EX_SIGNAL_BASE" ]; then exit "$rc"; fi
   exit "$EX_TEMPFAIL"
@@ -390,44 +460,46 @@ fi
 #    synchronous, processing asynchronous) → false 'ERROR' despite a green result.
 #    After CE SUCCESS the gate status of the current analysis is definitive.
 if [ -z "$TASK_ID" ]; then
-  log "FEHLER: keine CE-Task-ID im pysonar-Output gefunden"
+  log "ERROR: no CE task ID found in the pysonar output"
   exit "$EX_CONFIG"  # scanner output does not match the script
 fi
-log "Warte auf Analyse-Completion (CE-Task $TASK_ID) …"
+log "Waiting for analysis completion (CE task $TASK_ID) …"
 task_status=""
 for i in $(seq 1 300); do
-  task_status="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/ce/task?id=$TASK_ID" \
+  task_status="$(sonar_api "$HOST_URL/api/ce/task?id=$TASK_ID" --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["task"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$task_status" in SUCCESS|FAILED|CANCELED) break ;; esac
   sleep 1
 done
-log "CE-Task: $task_status"
+log "CE task: $task_status"
 if [ "$task_status" != "SUCCESS" ]; then
-  log "FEHLER: Analyse-Task nicht SUCCESS ($task_status)"
+  log "ERROR: analysis task not SUCCESS ($task_status)"
   exit "$EX_TEMPFAIL"  # FAILED/CANCELED/not retrievable: server side, no code result
 fi
 
-# PR mode (advisory, CLI): report instead of gate.
+# PR mode (advisory, CLI): report instead of gate. The report queries the native PR analysis
+# (pullRequest=<n>, scoped to the PR's changes) and reads the lint reports directly — Sonar
+# discards external findings for files it does not index (scripts/, Dockerfiles, workflows).
 if [ -n "$CLI_PR" ]; then
-  git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE fehlgeschlagen — nutze lokalen Stand"
-  uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" $POST
+  git fetch -q origin "$BASE" >&2 || log "WARN: git fetch origin $BASE failed — using the local state"
+  uv run python scripts/sonar-pr-report.py --pr "$CLI_PR" --project-key "$PROJECT_KEY" --base "$BASE" \
+    --lint-dir "$LINT_DIR" $POST
   exit 0
 fi
 
 # Gate status (definitive after CE completion; transient values: UNKNOWN/NONE).
-log "Prüfe Quality Gate …"
+log "Checking the quality gate …"
 gate="UNKNOWN"
 for i in $(seq 1 60); do
-  gate="$(curl -sf --max-time 10 -u "$TOKEN:" \
-    "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+  gate="$(sonar_api "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
+    --max-time 10 \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["projectStatus"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$gate" in OK|ERROR|WARN) break ;; esac
   sleep 1
 done
-log "Quality Gate: $gate"
+log "Quality gate: $gate"
 if [ "$gate" = "UNKNOWN" ]; then
-  log "FEHLER: Quality-Gate-Status nicht abrufbar"
+  log "ERROR: quality gate status not fetchable"
   exit "$EX_TEMPFAIL"
 fi
 
@@ -436,37 +508,38 @@ fi
 #     Follow-up steps thus need no Sonar token.
 if [ -n "$REPORT_FILE" ]; then
   RAW_DIR="$(mktemp -d)"
-  sonar_get() { curl -sf --max-time 10 -u "$TOKEN:" -o "$RAW_DIR/$1.json" "$HOST_URL/api/$2"; }
+  TMP_PATHS+=("$RAW_DIR")
+  sonar_get() { sonar_api "$HOST_URL/api/$2" --max-time 10 --output "$RAW_DIR/$1.json"; }
   if ! { sonar_get gate "qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
       && sonar_get measures "measures/component?component=$PROJECT_KEY$GATE_QUERY&metricKeys=$REPORT_METRICS" \
       && sonar_get issues "issues/search?components=$PROJECT_KEY$GATE_QUERY&resolved=false&ps=$REPORT_MAX_ISSUES"; }; then
-    log "FEHLER: Report-Daten nicht abrufbar"
+    log "ERROR: report data not fetchable"
     exit "$EX_TEMPFAIL"
   fi
   report_args=(--gate "$RAW_DIR/gate.json" --measures "$RAW_DIR/measures.json" --issues "$RAW_DIR/issues.json"
     --project-key "$PROJECT_KEY" --repo-prefix "$(git -C "$PROJECT_DIR" rev-parse --show-prefix)"
     --dashboard "$HOST_URL/dashboard?id=$PROJECT_KEY$GATE_QUERY" --report "$REPORT_FILE")
   if [ -n "$COMMENT_FILE" ]; then
-    report_args+=(--comment "$COMMENT_FILE" --link-base "${SONAR_LINK_BASE:?SONAR_LINK_BASE fehlt (für SONAR_COMMENT_FILE)}")
+    report_args+=(--comment "$COMMENT_FILE" --link-base "${SONAR_LINK_BASE:?SONAR_LINK_BASE missing (needed for SONAR_COMMENT_FILE)}")
   fi
   python3 "$FABRIKANT_DIR/scripts/sonar_report.py" "${report_args[@]}"
   rm -rf "$RAW_DIR"
-  log "Report geschrieben: $REPORT_FILE${COMMENT_FILE:+ + Kommentar $COMMENT_FILE}"
+  log "Report written: $REPORT_FILE${COMMENT_FILE:+ + comment $COMMENT_FILE}"
 fi
 
 if [ "$gate" = "NONE" ]; then
-  log "FEHLER: kein Quality Gate für $PROJECT_KEY konfiguriert"
+  log "ERROR: no quality gate configured for $PROJECT_KEY"
   exit "$EX_CONFIG"
 fi
 if [ "$gate" != "OK" ]; then
-  log "FEHLER: Quality Gate ist '$gate' (erwartet: OK)"
+  log "ERROR: quality gate is '$gate' (expected: OK)"
   exit "$EX_GATE_RED"
 fi
 if [ "$SCANNER_RC" -ne 0 ]; then
-  log "FEHLER: Quality Gate OK, aber der Scanner meldete exit $SCANNER_RC (z. B. Tests rot)"
+  log "ERROR: quality gate OK, but the scanner reported exit $SCANNER_RC (e.g. failing tests)"
   exit "$EX_GATE_RED"
 fi
-log "SonarQube-Scan erfolgreich (Quality Gate OK)"
+log "SonarQube scan succeeded (Quality Gate OK)"
 
 # 7) Clean up orphaned legacy PR projects (ADR 0053, advisory) — only in the main scan
 #    (SONAR_PR empty), not in PR scans: delete `<PROJECT_KEY>:pr-<n>` projects from the time before
@@ -475,8 +548,8 @@ log "SonarQube-Scan erfolgreich (Quality Gate OK)"
 #    the additional `if !` guard ensures that no failure breaks the successful
 #    scan.
 if [ -z "$PR" ]; then
-  log "Räume verwaiste Sonar-PR-Projekte auf …"
+  log "Cleaning up orphaned Sonar PR projects …"
   if ! uv run python scripts/sonar-pr-cleanup.py; then
-    log "WARNUNG: Aufräumen der Sonar-PR-Projekte fehlgeschlagen (ignoriert)"
+    log "WARNING: cleaning up the Sonar PR projects failed (ignored)"
   fi
 fi
