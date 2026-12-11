@@ -6,7 +6,9 @@
 `branch` reuses an existing work branch: with `track` (default) the remote branch is fetched first, so a
 re-triggered run continues the previous attempt even in a fresh clone (issue #323); a tracking ref whose
 remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
-else at the workdir's HEAD (the project branch).
+else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
+the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
+diverged from it; that step consumes it.
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
@@ -27,7 +29,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .. import netretry
+from .. import checkpoint, netretry
 from ..apicommit import push_branch
 from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
@@ -50,6 +52,8 @@ STAGE_ALL = ":/"
 SUMMARY_SEPARATOR = ", "
 COMMIT_SUMMARY = "commit"
 PUSH_SUMMARY_PREFIX = "push "
+CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0082)
+CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
 
 
 # git subcommands with network access: retry on transient errors (netretry).
@@ -95,6 +99,47 @@ def _resolve_ref(base: Path, ref: str) -> str | None:
 def _ref_exists(base: Path, ref: str) -> bool:
     """Whether ``ref`` exists (see :func:`_resolve_ref`)."""
     return _resolve_ref(base, ref) is not None
+
+
+def _is_ancestor(base: Path, ancestor: str, descendant: str) -> bool:
+    """Whether ``ancestor`` is an ancestor of ``descendant`` (False if either is missing)."""
+    for sha in (ancestor, descendant):
+        if _resolve_ref(base, sha) is None:
+            return False
+    return _run_git(base, ("merge-base", "--is-ancestor", ancestor, descendant)).returncode == 0
+
+
+def _checkpoint_start(base: Path, recovered: dict[str, str], origin_sha: str | None) -> str | None:
+    """The recovered checkpoint commit a work branch starts at; ``None``: none, or the remote branch diverged.
+
+    The checkpoint wins over a fresh base and over a local branch — and over the remote work branch while that branch
+    is an ancestor of the checkpoint (it carries the pushed work plus the unpushed rounds). A diverged remote branch
+    wins: the checkpoint is stale. The recovery rebase rewrote the checkpoint's SHAs, so a pushed remote branch is an
+    ancestor of the checkpoint's ORIGINAL tip (:data:`~fabrikant.checkpoint.CHECKPOINT_SOURCE_VAR`), not of the rebased
+    one — comparing against the rebase result would discard the unpushed rounds."""
+    sha = _resolve_ref(base, recovered[checkpoint.CHECKPOINT_VAR]) if checkpoint.CHECKPOINT_VAR in recovered else None
+    if not sha:
+        return None
+    source = recovered.get(checkpoint.CHECKPOINT_SOURCE_VAR)
+    source_sha = _resolve_ref(base, source) if source else None
+    return sha if not origin_sha or _is_ancestor(base, origin_sha, source_sha or sha) else None
+
+
+def _checkpoint_on_base(ctx: dict, base: Path, sha: str, recovered: dict[str, str], name: str) -> tuple[str, str]:
+    """``(start point, summary note)`` of a new work branch from the loop's base ``name`` with a recovered checkpoint:
+    the checkpoint's own commits (since the commit the recovery rebased them onto) replayed onto the fetched base. A
+    conflict discards the checkpoint: the branch starts at the base."""
+    fetched = _fetched_base(ctx, base, name)
+    onto = recovered.get(checkpoint.CHECKPOINT_ONTO_VAR)
+    if not onto:
+        return sha, CHECKPOINT_SUMMARY  # no recovery base known: the checkpoint as recovered
+    try:
+        rebased = checkpoint.rebase_onto(base, sha, upstream=onto, onto=fetched)
+    except GitError:
+        rebased = None
+    if rebased is None:
+        return fetched, CHECKPOINT_DISCARDED_SUMMARY
+    return rebased, CHECKPOINT_SUMMARY
 
 
 def _nothing_staged(base: Path) -> bool:
@@ -201,6 +246,12 @@ def _step_git(ctx: dict, step: dict) -> dict:
         origin_sha = _origin_head(base, branch) if step.get("track", True) else None
         if origin_sha:
             start_point = _origin_tracking_ref(branch)
+        # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
+        # git step with `branch:` never resets to it again.
+        recovered = {} if step.get("detach") else checkpoint.consume(ctx)
+        checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)
+        if checkpoint_sha:
+            start_point = checkpoint_sha
         if step.get("detach"):
             # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
             # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
@@ -216,6 +267,14 @@ def _step_git(ctx: dict, step: dict) -> dict:
             if start_point == "HEAD" and step.get("base"):
                 start_point = _fetched_base(ctx, base, str(step["base"]))
                 options = ["--no-track"]  # the base must not become the upstream of the work branch
+            elif checkpoint_sha and not origin_sha and step.get("base"):
+                # A new branch from the loop's base: the recovered work moves onto it (the engine rebased it onto
+                # the worktree's HEAD, which need not be the base).
+                start_point, note = _checkpoint_on_base(ctx, base, checkpoint_sha, recovered, str(step["base"]))
+                summary_parts.append(note)
+                options = ["--no-track"]
+            elif checkpoint_sha:
+                summary_parts.append(CHECKPOINT_SUMMARY)
             _git(ctx, base, "checkout", *options, "-B", branch, start_point)
             summary_parts.append(f"branch {branch}")
     commit = step.get("commit")

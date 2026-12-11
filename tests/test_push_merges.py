@@ -271,3 +271,30 @@ def test_squash_refuses_a_message_with_a_secret(repo):
         pushpolicy.authorize(repo, "feature", context=_context("decide"))
 
     assert _git(repo, "rev-parse", "feature") == head
+
+
+@pytest.mark.parametrize(
+    ("net", "history", "expected"),
+    [
+        ({"src/a.py"}, {"src/a.py"}, Verdict.PUSH),
+        ({".github/workflows/ci.yml"}, set(), Verdict.DECIDE),
+        ({"src/a.py"}, {"deploy/x"}, Verdict.SQUASH),
+        ({"deploy/x"}, set(), pushpolicy.PushBlocked),
+    ],
+)
+def test_evaluate_paths_is_the_path_part_of_evaluate(net, history, expected):
+    """The path rules alone (no run binding, no protected branch) — what a run checkpoint ref passes."""
+    policy = PushPolicy.from_spec(
+        {
+            "protected_paths": [
+                {"paths": [".github/workflows/"], "action": "decide"},
+                {"paths": ["deploy/"], "action": "block"},
+            ]
+        }
+    )
+    subject = PushSubject("refs/fabrikant/runs/r-wip", frozenset(net), frozenset(history))
+    if expected is pushpolicy.PushBlocked:
+        with pytest.raises(pushpolicy.PushBlocked):
+            pushpolicy.evaluate_paths(policy, subject)
+    else:
+        assert pushpolicy.evaluate_paths(policy, subject) is expected
