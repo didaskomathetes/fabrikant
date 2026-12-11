@@ -11,6 +11,8 @@ coverage.json
 fabrikant.env*
 .fabrikant.env*
 !fabrikant.env.example
+# docker compose override file (local image tags etc.)
+.env
 selftest/reports/
 # GitHub-App-Private-Keys gehören nach ~/.config/fabrikant/ (0600), nie ins Repo
 *.pem
