@@ -410,8 +410,8 @@ The policy keys live in the server configuration with the other ADR 0078 decisio
 **J. Out of scope, and what operators must do.** Deletion acts on the run-store database only. It does not reach:
 - **Run logs and agent transcripts.** Already in stage 1 the **proposing** run holds the text: memories are
   proposed through the MCP tool `propose_memory` and the chat copilot, so the transcript, the events
-  (`run_events.data`, or the local `sessionlog.db` fallback) and the artifacts of the `source_run_id` run and of
-  the request's `run_id` can contain it. From stage 3 on, every run that received the memory has the injected
+  (`run_events.data`) and the artifacts of the `source_run_id` run and of the request's `run_id` can contain
+  it. From stage 3 on, every run that received the memory has the injected
   block too. The deletion's result lists all of them: the source run, the request's run, and the runs in
   `run_memory_refs`, so the operator can delete or prune those runs' logs; run-log retention should be set
   accordingly.
