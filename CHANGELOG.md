@@ -340,6 +340,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- An agent or llm step whose prompt (or an `extra_context` `value:` source) references issue variables
+  (`{issue_title}`, `{issue_body}`, …) that the run has no value for now **fails** (`environment`) instead of
+  running with the literal placeholders in the prompt —
+  the agent would otherwise guess the task or refuse it (a hollow "pass" on the wrong work). Runs get the
+  values from the `on_issue` trigger or from `--var issue_<name>=…`.
 - Sandbox exchange (#148): every isolated execution ships a *shallow* bundle — the worktree state, not the
   full repository history. A step without a diff base gets the state as one parentless commit; a step whose
   scripts diff against a ref (the remote default branch) gets a *grafted* history: the state and that ref are
@@ -455,6 +460,12 @@ All notable changes to fabrikant are documented here. The format follows
   the default model, which is what the server stores as `model` (the wire field stays `model` — a
   rename would break existing payloads; the UI no longer exposes it for LLM connections). Repeated ids are
   saved once, and a single-model connection saved unchanged keeps its empty list (no one-entry chat picker).
+- Connection test (Settings → Test) no longer fails CLI-driver LLM connections whose CLI lives in the sandbox
+  image. It now asks the runtime that will start the CLI (`has_program`, ADR 0075), like a real LLM CLI call: with
+  `FABRIKANT_SANDBOX` on, the CLI comes from the agent image (ADR 0054), so the test passes unverified ("runs in
+  the sandbox image"), even when the server's own PATH has the CLI. Without the sandbox a missing CLI still fails,
+  and a runtime that cannot be loaded (unknown `FABRIKANT_SANDBOX_RUNTIME`, missing `fabrikant[k8s]` extra, or a
+  non-default runtime with the sandbox off) fails the test with that error.
 
 - Approved runs waiting for a loop or project slot no longer show as awaiting approval (issue #397). A run with
   `approval_queued` keeps the status `needs_approval` but every consumer now goes through one helper
