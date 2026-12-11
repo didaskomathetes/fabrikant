@@ -340,6 +340,20 @@ def test_validate_pr_review_int_field_wrong_type(tmp_path, value):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
+@pytest.mark.parametrize("value", [0, 1800])
+def test_validate_pr_merge_checks_timeout_ok(tmp_path, value):
+    step = {"type": "pr_merge", "repo": "o/r", "update_branch": True, "update_branch_checks_timeout": value}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
+
+
+@pytest.mark.parametrize("value", [-1, "soon", "60", 1.5, True])
+def test_validate_pr_merge_checks_timeout_rejected_at_load(tmp_path, value):
+    """`update_branch_checks_timeout` is checked when the spec loads, not when the merge runs."""
+    step = {"type": "pr_merge", "repo": "o/r", "update_branch": True, "update_branch_checks_timeout": value}
+    with pytest.raises(ValueError, match="update_branch_checks_timeout muss int >= 0"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
 # ------------------------------------------------- Step-Validierungs-Helfer (direkt)
 def test_step_validators_map_covers_all_inline_types():
     """Jeder Step-Type mit Typ-spezifischer Validierung hat einen Eintrag in der Map."""
@@ -353,6 +367,7 @@ def test_step_validators_map_covers_all_inline_types():
         "agent",
         "review",
         "pr_review",
+        "pr_merge",
         "alert_route",
     }
 

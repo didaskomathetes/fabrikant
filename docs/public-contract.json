@@ -559,6 +559,7 @@
   "spec/$defs/step/untrusted": {"types": ["array"]},
   "spec/$defs/step/untrusted/[]": {"types": ["string"]},
   "spec/$defs/step/update_branch": {"types": ["boolean"]},
+  "spec/$defs/step/update_branch_checks_timeout": {},
   "spec/$defs/step/url": {"types": ["string"]},
   "spec/$defs/step/username": {"types": ["number", "string"]},
   "spec/$defs/step/value": {},

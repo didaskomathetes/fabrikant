@@ -124,6 +124,7 @@ loop:
       type: pr_merge
       repo: "{repo}"
       method: squash
-      # PR fell behind the base during review/gate → update before merging; conflict = red run
-      # (failure alert). The update merge commit is not tested again (see pr_merge).
+      # PR fell behind the base during review/gate → update before merging, then wait for the host's
+      # required checks on the updated head; conflict, red check or foreign push = red run (failure alert).
+      # The update merge commit is not tested again locally (see pr_merge).
       update_branch: true
