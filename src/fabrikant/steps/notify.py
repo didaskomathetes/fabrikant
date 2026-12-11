@@ -17,7 +17,7 @@ from ..gitops import _http_post
 from ..hosting import HostingError, Provider, get_provider
 from ..i18n import t as _t
 from ..runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind
-from ..secrets import redact_log_tail
+from ..secrets import redact_alert_text
 
 log = logging.getLogger("fabrikant.notify")
 
@@ -132,13 +132,13 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[Ch
     if not ev or not (ev in events or (ev == "run_exhausted" and "run_failed" in events)):
         return []
     # log_tail: known secrets are already masked by emit() at log write; additionally
-    # pattern-based redaction (ADR 0026) — single call point for all channels. A
-    # trigger outage has no run log.
+    # pattern-based redaction of secrets and PII (ADR 0026) — single call point for all
+    # channels. A trigger outage has no run log.
     tail = ""
     logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log" if record.get("id") else None
     if logf is not None and logf.is_file():
         tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-15:])
-        tail = redact_log_tail(tail)
+        tail = redact_alert_text(tail)
     payload = {
         "event": ev,
         "projekt": record["project"],
@@ -269,6 +269,10 @@ def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, t
     do not count — if the error occurs again after closing, there is a
     new issue. → channel result labelled `issue#N`, `issue#N(+)` (commented) or an error."""
     step, reason = _failure_reason(record)
+    # The title carries the error text into the (public) issue: scrub secrets and PII from it
+    # too. The fingerprint stays computed from the raw record (`_alert_fingerprint`), so
+    # redaction does not disturb dedup.
+    reason = redact_alert_text(reason)
     marker = _ALERT_MARKER.format(fp=_alert_fingerprint(record))
     kind = parse_kind(record.get("failure_kind"))
     run_info = (
