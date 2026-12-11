@@ -254,6 +254,19 @@ class MergeQueueStatus:
     removed_reason: str = ""
 
 
+@dataclass(frozen=True)
+class RequiredChecks:
+    """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
+
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
+    checks that finished red and are not running again; ``pending``: names of required checks still running. A
+    required check that has not started yet may be in neither (the host lists checks once they exist)."""
+
+    head_sha: str
+    failed: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
+
+
 @dataclass
 class WebhookEvent:
     """A parsed inbound webhook payload (``on_webhook`` trigger, ADR 0027).
@@ -489,6 +502,13 @@ class Provider(ABC):
         The host refuses (:class:`EnqueueRejected`) when the head is no longer ``expected_head_sha``, so a head
         nobody approved is never queued. Default: not supported."""
         raise HostingNotSupported(f"{self.name}: enqueue_pr")
+
+    def required_checks(self, ref: str, number: int) -> RequiredChecks:
+        """The state of the checks pull request ``number`` must pass on its current head before it merges.
+
+        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on the host's merge
+        answer)."""
+        raise HostingNotSupported(f"{self.name}: required_checks")
 
     @abstractmethod
     def pr_files(self, ref: str, number: int) -> list[FileChange]: ...

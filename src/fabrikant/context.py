@@ -31,7 +31,7 @@ def _substitute(text: str, ctx: Mapping[str, object]) -> str:
     return _PLACEHOLDER_RE.sub(repl, text)
 
 
-# Variables the on_issue trigger sets; a manual run without them leaves the prompt placeholders unresolved.
+# Variables the on_issue trigger sets; an agent/llm step whose prompt uses one the run lacks fails (fail fast).
 ISSUE_VAR_NAMES = frozenset({"issue_number", "issue_title", "issue_body", "issue_commit_type"})
 
 
