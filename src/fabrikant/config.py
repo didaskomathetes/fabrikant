@@ -658,7 +658,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_SANDBOX_IMAGE_<NAME>",
         _X,
-        "Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
+        "Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; "
+        "`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
         "images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09)",
     ),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),

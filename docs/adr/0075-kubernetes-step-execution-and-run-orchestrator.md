@@ -3,6 +3,7 @@
 **Status:** Accepted (2026-12-01). Proposed 2026-11-30 and revised the same day with the maintainer's decisions
 on isolation, step images, run log, run Job dispatch, shell steps and database deployment; accepted as a whole on
 2026-12-01. The follow-up amendments listed below still need their own approval.
+Open question 1 (image mapping, `image:` on agent steps) answered 2026-12-11 (ADR 0054 amendment).
 **Replaces:** the design proposed in PR #136 ("Remote run execution", numbered 0073 there; not on `main`).
 **Affects:** ADR 0034 (run store), ADR 0035/0036 (failure classes, retry), ADR 0047 (spec sources),
 ADR 0050 (agent env), ADR 0051 (egress), ADR 0054 (sandbox exchange), ADR 0056 (deployment profile),
@@ -334,8 +335,11 @@ ADR 0035/0036 (cancelled outcome), ADR 0054 (runtime port, image allowlist, isol
 
 ## Open questions
 
-1. Where the image name-to-reference mapping lives (environment, Helm values, connections), and whether
-   `image:` applies to agent steps as well as shell steps.
+1. ~~Where the image name-to-reference mapping lives (environment, Helm values, connections), and whether
+   `image:` applies to agent steps as well as shell steps.~~ Answered 2026-12-11: the mapping lives in the
+   deployment's environment, one `FABRIKANT_SANDBOX_IMAGE_<NAME>` per name; `image:` applies to agent steps
+   as well (backend-specific images), with precedence step > project > installation default — see ADR 0054,
+   amendment 2026-12-09 and its 2026-12-11 addition.
 2. Declaration format of services (#80).
 3. Name and schema of the orchestrator step type for relay.
 4. Size limits of the run log in the database, and when object storage is needed.

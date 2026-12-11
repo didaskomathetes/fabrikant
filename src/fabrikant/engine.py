@@ -24,8 +24,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
+from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease, sandbox
 from .approval import ApprovalRequest
+from .backends import agent_backend_name
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
@@ -165,7 +166,7 @@ def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
     elif t == "agent":
         with contextlib.suppress(connections.InvalidConnection):
             step = connections.apply_to_step(step, with_secret=False)  # display only: no decrypting
-        backend = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
+        backend = agent_backend_name(step)
         model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
         bits = [f"Agent-Backend: {backend or '(unset)'}"]
         if model:
@@ -1323,7 +1324,8 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
         return failed(str(e), FailureKind.ENVIRONMENT)
     builtin = _builtin_handlers().get(t)
     if builtin is not None:
-        return builtin(ctx, step, emit)
+        with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#163)
+            return builtin(ctx, step, emit)
     if t == "report":
         text = _substitute(step.get("text", ""), ctx)
         w = step.get("write")
