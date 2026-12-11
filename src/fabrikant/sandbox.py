@@ -355,7 +355,7 @@ class SandboxConfig:
 SANDBOX_SPEC_KEY = "sandbox"
 
 
-# Per-step image NAME (`image:` on a shell/agent step, #164): same allowlist as `sandbox.image`, takes precedence
+# Per-step image NAME (`image:` on a shell/agent step, #163): same allowlist as `sandbox.image`, takes precedence
 # over it for the step's executions. Bound by the engine per step (:func:`step_image_context`).
 STEP_IMAGE_KEY = "image"
 _step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")

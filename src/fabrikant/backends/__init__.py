@@ -13,7 +13,7 @@ from .codex import CodexBackend
 from .copilot import CopilotBackend
 from .opencode import OpenCodeBackend
 from .port import AgentBackend
-from .registry import ADAPTERS, create_backend, known_backends
+from .registry import ADAPTERS, agent_backend_name, create_backend, known_backends
 
 __all__ = [
     "ADAPTERS",
@@ -23,6 +23,7 @@ __all__ = [
     "CopilotBackend",
     "OneShotCliBackend",
     "OpenCodeBackend",
+    "agent_backend_name",
     "create_backend",
     "known_backends",
 ]

@@ -8,7 +8,7 @@ import os
 import time
 
 from .. import config, pushpolicy, sandbox
-from ..backends import AgentBackend, create_backend, known_backends
+from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
@@ -72,7 +72,7 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
     if unresolved := unresolved_issue_vars(prompt, ctx):
         emit(_t("steps.agent.unresolved_issue_vars", names=", ".join(unresolved)))
     prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
-    backend_name = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
+    backend_name = agent_backend_name(step)
     if backend_name:
         return _step_agent_backend(ctx, step, emit, backend_name, prompt)
     # Legacy: Agent-CLI via cmd (z.B. claude -p {prompt_file})

@@ -43,8 +43,9 @@ from . import (
     specschema,
     webhook,
 )
-from .backends import known_backends
+from .backends import agent_backend_name, known_backends
 from .backends._oneshot import csv_arg
+from .backends.registry import BACKEND_ENV_VAR
 from .failures import SPEC_FAILURE_KINDS
 from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
@@ -540,33 +541,76 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
             yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
 
 
-def _image_names(spec: dict) -> list[str]:
-    """Every image name the spec uses: ``sandbox.image`` and each step's ``image`` (#164), in order, deduplicated."""
+def _walk_spec_steps(spec: dict) -> Iterator[tuple[str, dict]]:
+    """:func:`_walk_steps` over every loop of ``spec``, located as ``loop <name> step <i>``."""
+    for lname, ldef in (spec.get("loops") or {}).items():
+        yield from _walk_steps(ldef.get("steps") if isinstance(ldef, dict) else None, f"loop {lname} step")
+
+
+@dataclass(frozen=True)
+class _ImageUse:
+    """One image name the spec uses: the spec's ``sandbox.image`` (``where`` "") or a step's ``image`` (#163)."""
+
+    name: str
+    where: str = ""
+
+    def unconfigured(self, *, error: bool) -> str:
+        """The message for a name this environment does not configure: a spec error (sandbox on) or a warning."""
+        fields = {"name": self.name, "env_var": sandbox.image_name_env_var(self.name)}
+        if self.where and error:
+            return _t("specs.step_image_not_configured", where=self.where, **fields)
+        if self.where:
+            return _t("specs.step_image_unconfigured_warning", where=self.where, **fields)
+        if error:
+            return _t("specs.sandbox_image_name_not_configured", **fields)
+        return _t("specs.sandbox_image_name_unconfigured_warning", **fields)
+
+
+def _image_uses(spec: dict) -> list[_ImageUse]:
+    """Every image name the spec uses: ``sandbox.image``, then each step's ``image`` (#163) with its location."""
     block = spec.get(sandbox.SANDBOX_SPEC_KEY)
     project = block.get("image") if isinstance(block, dict) else None
-    names = [project.strip()] if isinstance(project, str) else []
-    for ldef in (spec.get("loops") or {}).values():
-        steps = ldef.get("steps") if isinstance(ldef, dict) else None
-        names += [sandbox.step_image_name(st) for _, st in _walk_steps(steps, "")]
-    return list(dict.fromkeys(name for name in names if name))
+    uses = [_ImageUse(project.strip())] if isinstance(project, str) and project.strip() else []
+    return uses + [
+        _ImageUse(name, where) for where, st in _walk_spec_steps(spec) if (name := sandbox.step_image_name(st))
+    ]
 
 
-def _unconfigured_sandbox_images(spec: dict) -> list[str]:
-    """The image names of the spec (:func:`_image_names`) this process's deployment config has no reference for.
+def _unconfigured_sandbox_images(spec: dict) -> list[_ImageUse]:
+    """The image uses of the spec (:func:`_image_uses`) this process's deployment config has no reference for.
 
     The answer depends on the environment, not on the spec alone: where the spec is validated without the
     deployment's ``FABRIKANT_SANDBOX_IMAGE_<NAME>`` (a developer machine, a target repository's CI) or with
     the sandbox off, the name is unconfigured but harmless; :func:`_validate_spec` makes it an error only
     when the sandbox is on, :func:`identity_warnings` reports it otherwise. A run still fails closed
     (:meth:`fabrikant.sandbox.SandboxOverrides.apply`)."""
-    return [name for name in _image_names(spec) if not sandbox.image_reference_for(name)]
+    return [use for use in _image_uses(spec) if not sandbox.image_reference_for(use.name)]
+
+
+def _image_ignored_on_host(st: dict) -> bool:
+    """A shell step names an ``image`` but runs on the host (no ``sandboxed: true``), where no image applies."""
+    return st.get("type") == "shell" and bool(sandbox.step_image_name(st)) and st.get("sandboxed") is not True
+
+
+def _image_may_be_ignored_by_legacy_agent(st: dict) -> bool:
+    """An agent step names an ``image`` but may run its legacy ``cmd`` on the host: no backend in the step or
+    ``FABRIKANT_AGENT_BACKEND`` and no ``connection``. Only a guess at validation time: a default connection
+    can still supply the backend, so this is a warning, never an error."""
+    return (
+        st.get("type") == "agent"
+        and bool(sandbox.step_image_name(st))
+        and bool(st.get("cmd"))
+        and not agent_backend_name(st)
+        and not st.get("connection")
+    )
 
 
 def identity_warnings(spec: dict) -> list[str]:
     """Deprecated step-level ``protected`` key (protected branches are a project setting now:
     ``protected_branches``); push branch templates with variables a trigger does not provide
-    (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` name this environment does not
-    configure while the sandbox is off. Warnings only, never validation errors.
+    (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
+    does not configure while the sandbox is off; a step ``image`` a host execution would ignore
+    (:func:`_host_image_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -581,10 +625,19 @@ def identity_warnings(spec: dict) -> list[str]:
                     _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
                 )
     if not sandbox.sandbox_enabled():
-        found += [
-            _t("specs.sandbox_image_name_unconfigured_warning", name=name, env_var=sandbox.image_name_env_var(name))
-            for name in _unconfigured_sandbox_images(spec)
-        ]
+        found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
+    return found + _host_image_warnings(spec)
+
+
+def _host_image_warnings(spec: dict) -> list[str]:
+    """Steps whose ``image`` would be ignored because they run on the host (#163). With the sandbox on, the shell
+    case is a validation error instead (:func:`_validate_step_common`)."""
+    found: list[str] = []
+    for where, st in _walk_spec_steps(spec):
+        if _image_ignored_on_host(st) and not sandbox.sandbox_enabled():
+            found.append(_t("specs.step_image_on_host_warning", where=where))
+        if _image_may_be_ignored_by_legacy_agent(st):
+            found.append(_t("specs.step_image_legacy_agent_warning", where=where, env_var=BACKEND_ENV_VAR))
     return found
 
 
@@ -609,7 +662,7 @@ def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
 _STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
 
 
-# Step types whose executions run in a sandbox image, so they may name one (`image:`, #164).
+# Step types whose executions run in a sandbox image, so they may name one (`image:`, #163).
 _IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
 
 
@@ -627,8 +680,7 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
         errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
     # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
     errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
-    if "image" in st and (st.get("type") not in _IMAGE_STEP_TYPES or not sandbox.step_image_name(st)):
-        errs.append(_t("specs.step_image_invalid", where=where, types=sorted(_IMAGE_STEP_TYPES)))
+    errs += _validate_step_image(st, where)
     if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
         errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")
@@ -642,6 +694,20 @@ def _validate_step_common(st: dict, where: str) -> list[str]:
             if exposed and not st.get("allow_agent_token"):
                 errs.append(_t("specs.github_identity_requires_opt_in", where=where))
     return errs
+
+
+def _validate_step_image(st: dict, where: str) -> list[str]:
+    """A step's ``image`` (#163): a non-empty name, only on shell/agent steps, and (sandbox on) not on a shell step
+    that runs on the host, where it would be ignored silently."""
+    if sandbox.STEP_IMAGE_KEY not in st:
+        return []
+    if st.get("type") not in _IMAGE_STEP_TYPES:
+        return [_t("specs.step_image_wrong_step_type", where=where, types=sorted(_IMAGE_STEP_TYPES))]
+    if not sandbox.step_image_name(st):
+        return [_t("specs.step_image_not_a_name", where=where)]
+    if _image_ignored_on_host(st) and sandbox.sandbox_enabled():
+        return [_t("specs.step_image_on_host", where=where)]
+    return []
 
 
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
@@ -859,14 +925,11 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
-    # `sandbox.image` and a step's `image` name an operator-configured image (#163/#164, ADR 0054 amendment): with
+    # `sandbox.image` and a step's `image` name an operator-configured image (#163, ADR 0054 amendment): with
     # the sandbox on, an unconfigured name is a spec error; with it off the image is never used, so only a warning
     # (identity_warnings).
     if sandbox.sandbox_enabled():
-        errs += [
-            _t("specs.sandbox_image_name_not_configured", name=name, env_var=sandbox.image_name_env_var(name))
-            for name in _unconfigured_sandbox_images(spec)
-        ]
+        errs += [use.unconfigured(error=True) for use in _unconfigured_sandbox_images(spec)]
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
     loops = spec.get("loops")
