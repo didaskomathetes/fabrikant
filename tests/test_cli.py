@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 
 import pytest
 from helpers import put_run, stored_run
@@ -372,6 +374,21 @@ def test_main_chat(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: "chat-ans")
     cli.main(["chat", "hi"])
     assert "chat-ans" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [OSError("No username set in the environment"), KeyError(10001)])
+def test_cli_actor_falls_back_without_a_resolvable_username(monkeypatch, error):
+    """Containerized callers can have no resolvable username — no ``USER``/``LOGNAME``
+    env and no passwd entry for the uid (``getpass.getuser`` raises then, e.g. in the
+    k8s agent sandbox). The audit name must fall back to the uid instead of crashing
+    every CLI command (issue #469)."""
+
+    def _getuser():
+        raise error
+
+    monkeypatch.setattr(getpass, "getuser", _getuser)
+    expected = f"cli:uid{os.getuid()}" if hasattr(os, "getuid") else "cli:unknown"
+    assert cli._cli_actor() == expected
 
 
 def test_main_chat_passes_cli_actor(monkeypatch, capsys):
