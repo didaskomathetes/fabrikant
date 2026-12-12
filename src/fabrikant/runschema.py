@@ -17,6 +17,11 @@ their shape is owned by the request's kind module (ADR proposal 0078, decision 2
 This module is the target definition for ``alembic`` (``target_metadata``). Every change needs
 a new revision under ``fabrikant/migrations/versions``; a test compares ``upgrade head`` with
 these tables.
+
+Run liveness (ADR 0075 stage 2): ``run_leases`` holds one heartbeat row per live run — the
+orchestrator's lease in the shared store, so a reaper on another host/process sees it (the
+host-local file lease of :mod:`fabrikant.run_lease` cannot). No foreign key to ``runs``: the
+lease is claimed before the run record exists.
 """
 
 from __future__ import annotations
@@ -471,3 +476,22 @@ run_memory_refs = Table(
     CheckConstraint("version >= 1", name="version_positive"),
 )
 Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
+
+# Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
+# the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat
+# (``heartbeat`` = epoch seconds of the last renewal, owner = opaque per-process token).
+# A starting server/MCP process reaps a ``running`` record only when no fresh foreign row
+# (and no fresh host-local file lease) exists — several processes on one database, on
+# different hosts, must not fail each other's runs.
+run_leases = Table(
+    "run_leases",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("project", Text, nullable=False),
+    Column("owner", Text, nullable=False),
+    Column("heartbeat", Float, nullable=False),
+    CheckConstraint("run_id <> ''", name="id_not_empty"),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("owner <> ''", name="owner_not_empty"),
+    CheckConstraint("heartbeat > 0", name="heartbeat_positive"),
+)
