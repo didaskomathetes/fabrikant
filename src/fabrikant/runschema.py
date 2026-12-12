@@ -155,6 +155,12 @@ steps = Table(
     Column("failure_kind", Text),
     Column("retry_after", Text),
     Column("verdict", Text),  # fachliches Ergebnis (Migration 0003)
+    # Sandbox failure evidence (ADR 0081, Migration 0014): pod diagnostics as opaque JSON
+    # text (shape owned by the k8s runtime, like `run_events.data`) plus the byte-level
+    # liveness counts of the failed session (`idle_s` since the last byte, `output_bytes`).
+    Column("pod_diagnostics", Text),
+    Column("idle_s", Float),
+    Column("output_bytes", Integer),
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),

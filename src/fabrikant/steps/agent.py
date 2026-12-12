@@ -25,7 +25,7 @@ from ..failures import (
 from ..gitops import cleared_tokens, github_env, subprocess_env, token_overrides
 from ..i18n import t as _t
 from ..runmodel import FailureKind
-from ..secrets import _redact
+from ..secrets import _redact, _redact_any
 from ..spec_sources import resolve_relative
 from ..tokens import TokenCounts
 from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
@@ -228,6 +228,42 @@ def _pod_diagnostics_lines(diag: dict) -> list[str]:
     return lines
 
 
+def _liveness(evidence: dict) -> tuple[float, int] | None:
+    """Byte-level liveness of a snapshot `(idle_s, output_bytes)`, or None without one.
+
+    A snapshot exists when the evidence carries either key — even at `0` bytes: for a
+    CLI that was silent the whole time that absence is itself the evidence (#427)."""
+    if "idle_s" not in evidence and "output_bytes" not in evidence:
+        return None
+    try:
+        return float(evidence.get("idle_s") or 0), int(evidence.get("output_bytes") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _emit_liveness(emit, evidence: dict, *, at_timeout: bool = False) -> str:
+    """Emit the partial-output liveness line when a snapshot exists; return its summary suffix."""
+    live = _liveness(evidence)
+    if live is None:
+        return ""
+    idle_s, nbytes = live
+    emit(f"  agent partial output: {nbytes} bytes, idle {idle_s:.0f}s" + (" at timeout" if at_timeout else ""))
+    return f" · partial output {nbytes} bytes (idle {idle_s:.0f}s)"
+
+
+def _evidence_extra(evidence: dict) -> dict:
+    """Record-bound failure evidence of a poll/partial snapshot: pod diagnostics + liveness counts.
+
+    `pod_diagnostics` is redacted (the run log lines already are; the structured copy must be too)."""
+    extra: dict = {}
+    diag = evidence.get("pod_diagnostics")
+    if isinstance(diag, dict) and diag:
+        extra["pod_diagnostics"] = _redact_any(diag)
+    if live := _liveness(evidence):
+        extra["idle_s"], extra["output_bytes"] = live
+    return extra
+
+
 def _emit_failure_evidence(emit, evidence: dict) -> str:
     """Partial CLI output + pod diagnostics into the run log (#427); returns the combined tail for `output`.
 
@@ -269,6 +305,8 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
         extra["output"] = _cap(tail)
     elif model_output := str(last.get("model_output") or ""):
         extra["output"] = _cap(model_output)
+    liveness = _emit_liveness(emit, last)
+    extra.update(_evidence_extra(last))
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
@@ -277,7 +315,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
-        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid})",
+        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}",
         failure,
         usage=usage,
         **extra,
@@ -536,6 +574,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     failure = _session_failure(last)
                     reason = _restart_reason(last, failure)
                     if reason and not exhausted and attempt < max_retries:
+                        # Flush the evidence before restarting (#427): a stale session the
+                        # retry heals must still leave its partial output/pod state in the
+                        # run log — `_session_failed` (below) never runs on this path.
+                        _emit_failure_evidence(emit, last)
+                        _emit_liveness(emit, last)
                         wait = 5 * (attempt + 1)
                         # Note: the message key must be a literal inside `_t(...)` — the
                         # i18n guard test (tests/test_backend_i18n.py) statically extracts
@@ -591,7 +634,12 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 partial = partial_fn(sid) if callable(partial_fn) else {}
                 if not isinstance(partial, dict):
                     partial = {}
-                evidence = {**last, **{k: v for k, v in partial.items() if v}}
+                # Keep falsy-but-present snapshot values: `0` bytes / `0.0`s idle is the
+                # silent-hang evidence, not absence of evidence.
+                evidence = {
+                    **last,
+                    **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}},
+                }
                 tail = _emit_failure_evidence(emit, evidence)
                 last_txt = (last.get("text") or "").strip()
                 tools = last.get("tools") or []
@@ -600,21 +648,20 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     extra += f" · last text: {last_txt[:160]}"
                 if tools:
                     extra += f" · Tools: {', '.join(tools[:8])}"
-                idle_s = float(evidence.get("idle_s") or 0)
-                nbytes = int(evidence.get("output_bytes") or 0)
-                if nbytes or evidence.get("stdout_tail") or evidence.get("stderr_tail"):
-                    emit(f"  agent partial output: {nbytes} bytes, idle {idle_s:.0f}s at timeout")
-                    extra += f" · partial output {nbytes} bytes (idle {idle_s:.0f}s)"
+                extra += _emit_liveness(emit, evidence, at_timeout=True)
+                idle_s = (_liveness(evidence) or (0.0, 0))[0]
                 kind = progress.timeout_kind(time.time(), stale_after, observable=not isinstance(be, OneShotCliBackend))
-                if kind is FailureKind.UNKNOWN and idle_s >= stale_after:
+                stale_fn = getattr(be, "_stale_after", None)
+                backend_stale = stale_fn() if callable(stale_fn) else None
+                if kind is FailureKind.UNKNOWN and backend_stale is not None and idle_s >= stale_after:
                     # Byte-level evidence: the CLI was silent for the full staleness
                     # window — a stalled session, not slow work (retryable/transient).
+                    # Backends that opt out of staleness (`_stale_after() is None`, e.g.
+                    # claude_code) keep their `unknown` timeout class (ADR 0081).
                     kind = FailureKind.TRANSIENT
-                result_extra: dict = {"usage": usage}
+                result_extra: dict = {"usage": usage, **_evidence_extra(evidence)}
                 if tail:
                     result_extra["output"] = _cap(tail)
-                if isinstance(evidence.get("pod_diagnostics"), dict) and evidence["pod_diagnostics"]:
-                    result_extra["pod_diagnostics"] = evidence["pod_diagnostics"]
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,
