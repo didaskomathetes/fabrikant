@@ -24,7 +24,19 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, checkpoint, config, connections, hosting, pause, pushtarget, retry_chains, run_lease, slack
+from . import (
+    agent_state,
+    checkpoint,
+    config,
+    connections,
+    hosting,
+    pause,
+    pushtarget,
+    retry_chains,
+    run_lease,
+    runartifacts,
+    slack,
+)
 from .approval import ApprovalRequest
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
@@ -332,6 +344,7 @@ class _Run:
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
     checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
+    checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -559,7 +572,7 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
             if not resume:
                 recovered = _recover_checkpoint(rn, loop_name, initial_vars)
                 if recovered is not None:
-                    _take_over_checkpoint(rn, recovered)
+                    _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
             rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
@@ -641,96 +654,97 @@ def _produces_changes(spec: dict, loop_name: str) -> bool:
 
 
 def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
-    """The recovered worktree state of the last failed (or killed) run for this issue;
-    ``None`` = start fresh.
+    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
 
-    Durable checkpoint (best effort): a failed run's worktree state is archived as a git bundle
-    next to its log, and every step's state goes to origin as the run's WIP ref — a fresh run
-    for the same project/loop/issue resumes from whichever the last run left. Any problem
-    discards the checkpoint — the run starts from scratch.
+    Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
+    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
+    the run starts from scratch.
 
-    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned
-    inputs re-execute from the original base, and a recovered checkpoint would break the
-    replay's input determinism and the golden baselines."""
+    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned inputs re-execute from
+    the original base, and a recovered checkpoint would break the replay's input determinism and the golden
+    baselines."""
     if not rn.checkpoints or rn.record.get("replay_of"):
         return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
     issue = str((initial_vars or {}).get("issue_number") or "")
     if not issue or rn.base is None:
         return None
-    recovery = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base)
-    if recovery is not None:
-        rn.emit(_t("engine.checkpoint_recovered", run_id=recovery.run_id, sha=recovery.sha[:10]))
-    return recovery
+    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    source = restore.source
+    if restore.recovery is not None and source is not None:
+        rn.checkpoint_source = source
+        rn.emit(_t("engine.checkpoint_recovered", run_id=source.run_id, sha=restore.recovery.sha[:10]))
+    elif restore.discarded is not None and source is not None:
+        rn.emit(_t("engine.checkpoint_discarded", run_id=source.run_id, reason=restore.discarded))
+    return restore.recovery
 
 
-def _take_over_checkpoint(rn: _Run, recovery: checkpoint.Recovery) -> None:
-    """Hand a recovered checkpoint over to this run: push it as this run's WIP ref, then delete the source run's.
+def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
+    """The run's worktree state as its checkpoint in the run-artifact store (ADR 0082); ``None``: not applicable.
 
-    In this order, so the work is on origin at every moment: until this run's ref carries it, the source's stays (a
-    later retry finds it, as this run has not failed yet)."""
-    result = _wip_checkpoint(rn)
-    if result is not None and result.pushed and recovery.run_id and rn.base is not None:
-        _drop_wip(rn, recovery.run_id)
-
-
-def _wip_checkpoint(rn: _Run) -> checkpoint.WipResult | None:
-    """The run's worktree state as a WIP ref on origin (durable checkpoint, ADR 0082); ``None``: not applicable.
-
-    Pushed after every step (and at a failed run's end, before the cleanup): a pod death (SIGKILL) bypasses the
-    failure-path bundle, so this is what a killed run leaves behind — at most the in-flight step is lost, and a
-    retried run for the same issue resumes from it. Only for runs with changes of their own; the project's
-    protected-path policy and the secret scan decide push vs. withhold. A withheld or failed push is logged as a
-    warning; best effort: it never fails the run."""
+    After every step (and at a failed run's end, before the cleanup): a pod death bypasses the end of the run, so this
+    is what a killed run leaves behind — at most the in-flight step is lost. A stored checkpoint is recorded on the
+    run record at once (store + sha: what a retry reads and accepts); the first one after a recovery deletes the
+    source run's checkpoint — the work is in a store at every moment. A checkpoint that cannot be stored is logged as
+    a warning; best effort: it never fails the run."""
     if not rn.checkpoints or rn.base is None:
         return None
-    ref = checkpoint.wip_ref(rn.run_id)
+    previous = str(rn.record.get(checkpoint.STORE_FIELD) or "")
     try:
-        result = checkpoint.push_wip(rn.base, rn.run_id, PushPolicy.from_spec(rn.spec))
+        store = runartifacts.configured_store()
+        result = checkpoint.save(rn.base, rn.project, rn.run_id, store, str(rn.record.get(checkpoint.SHA_FIELD) or ""))
+        if result.saved:
+            fields = {checkpoint.STORE_FIELD: store.name.value, checkpoint.SHA_FIELD: result.sha}
+            STORE.update_fields(rn.project, rn.run_id, fields)
+            rn.record.update(fields)
     except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
         rn.emit(_t("engine.checkpoint_failed", e=e))
         return None
-    if result.pushed:
-        rn.emit(_t("engine.checkpoint_wip_pushed", ref=ref, sha=result.sha[:10]))
+    if result.saved:
+        rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
+        if previous and previous != store.name.value:  # the operator switched the store mid-run: no orphan behind
+            checkpoint.drop(rn.project, rn.run_id, previous)
+        _drop_source_checkpoint(rn)
     elif result.outcome.notable:
-        rn.emit(_t("engine.checkpoint_wip_not_pushed", ref=ref, outcome=result.outcome, detail=result.detail))
+        rn.emit(_t("engine.checkpoint_not_saved", outcome=result.outcome, detail=result.detail))
     return result
 
 
-def _drop_wip(rn: _Run, run_id: str) -> None:
-    """Delete run ``run_id``'s WIP ref on origin (best effort; logged when it was deleted)."""
-    if rn.base is not None and checkpoint.drop_wip(rn.base, run_id):
-        rn.emit(_t("engine.checkpoint_wip_dropped", ref=checkpoint.wip_ref(run_id)))
+def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
+    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record (best effort; logged)."""
+    if not store or not checkpoint.drop(rn.project, run_id, store):
+        return
+    cleared = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+    try:
+        STORE.update_fields(rn.project, run_id, cleared)
+    except RunStoreError as e:
+        rn.emit(_t("engine.checkpoint_failed", e=e))
+        return
+    if run_id == rn.run_id:
+        rn.record.update(cleared)
+    rn.emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+
+
+def _drop_source_checkpoint(rn: _Run) -> None:
+    """Delete the checkpoint this run recovered from (once): this run carries the work on."""
+    source, rn.checkpoint_source = rn.checkpoint_source, None
+    if source is not None:
+        _drop_checkpoint(rn, source.run_id, source.store)
 
 
 def _end_checkpoint(rn: _Run, status: str) -> None:
     """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
 
-    Failed: the final WIP push and the bundle next to the log — a retried run for the same issue resumes from them.
-    Finished otherwise (``pass``, ``rejected``): the run's WIP ref is deleted — its work is on its branch, or a human
-    turned it down."""
+    Failed: the final checkpoint — a retried run for the same issue resumes from it. Finished otherwise (``pass``,
+    ``rejected``): the run's own checkpoint and the one it recovered from are deleted — the work is on its branch, or
+    a human turned it down (minimal retention; the full policy is #493)."""
     if not rn.checkpoints or rn.base is None:
         return
     if status in FAILED_RUN_STATUSES:
-        _wip_checkpoint(rn)
-        _archive_checkpoint(rn)
-    elif status in TERMINAL_RUN_STATUSES and checkpoint.pushed_wip(rn.base, rn.run_id):
-        _drop_wip(rn, rn.run_id)
-
-
-def _archive_checkpoint(rn: _Run) -> None:
-    """The failed run's worktree state as a git bundle next to the log (durable checkpoint).
-
-    A retried run for the same issue resumes from it (``_recover_checkpoint``). Best effort: a
-    checkpoint error is logged, never fails the run — the failure stands as it is."""
-    if not rn.checkpoints or rn.base is None or not rn.run_dir.is_dir():
-        return
-    try:
-        path = checkpoint.archive_failure(rn.base, rn.run_dir, rn.run_id, str(rn.record.get("loop") or ""))
-    except Exception as e:  # noqa: BLE001 - best effort: the run's failure must not become a second error
-        rn.emit(_t("engine.checkpoint_failed", e=e))
-        return
-    if path is not None:
-        rn.emit(_t("engine.checkpoint_archived", name=path.name, ref=checkpoint.run_ref(rn.run_id)))
+        _save_checkpoint(rn)
+    elif status in TERMINAL_RUN_STATUSES:
+        _drop_source_checkpoint(rn)
+        _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
 
 
 def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
@@ -1190,9 +1204,9 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         finally:
             rn.ctx.pop(DECISION_CTX, None)
         if outcome in ("pass", "done", "waiting"):
-            # Durable checkpoint (ADR 0082): the worktree state goes to origin as the run's
-            # WIP ref after every step — a pod death loses at most the in-flight step.
-            _wip_checkpoint(rn)
+            # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
+            # after every step — a pod death loses at most the in-flight step.
+            _save_checkpoint(rn)
         if outcome == "waiting":
             return record
         if outcome == "done":

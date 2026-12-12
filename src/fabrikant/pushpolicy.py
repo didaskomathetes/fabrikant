@@ -397,13 +397,12 @@ def own_base_tree(root: Path, base: str, merged: Iterable[str] = ()) -> str:
     return tree
 
 
-def plan_push(root: Path, branch: str, *, tracked: bool, head: str | None = None) -> PushPlan:
+def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
     """The commits ``branch`` would push (not on any ``origin`` ref) and the paths of the run's own change.
 
-    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote. ``head``: the commit to push, if not
-    the local ``branch`` (a run checkpoint pushes a bare commit to a ref that is no branch)."""
+    ``tracked``: ``origin/<branch>`` exists and was just synced with the remote."""
     root = Path(root)
-    head = git(root, "rev-parse", "--verify", f"{head or f'refs/heads/{branch}'}^{{commit}}").strip()
+    head = git(root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
     rev_args = [head, "--not", f"--remotes={gitops.ORIGIN}"]
     commits = tuple(git(root, "rev-list", "--reverse", "--topo-order", *rev_args).split())
     if tracked:
@@ -502,25 +501,16 @@ def evaluate(context: PushContext, subject: PushSubject, *, as_decision: bool = 
         )
     if branchprotection.is_protected(branch, context.spec):
         raise _refuse(t("apicommit.blocked_push_to_protected_branch", branch=branch))
-    verdict = evaluate_paths(context.policy, subject)
+    policy = context.policy
+    if blocked := policy.matched(subject.net, PolicyAction.BLOCK):
+        msg = t("pushpolicy.blocked", branch=branch, paths=", ".join(blocked))
+        raise PushBlocked(msg, msg)
+    decide = policy.matched(subject.net, PolicyAction.DECIDE)
     if as_decision:
-        if verdict is not Verdict.DECIDE:
+        if not decide:
             raise _refuse(t("pushpolicy.decision_without_decide_path", branch=branch))
         return Verdict.PUSH  # one commit, the net patch: no history reaches the remote
-    return verdict
-
-
-def evaluate_paths(policy: PushPolicy, subject: PushSubject) -> Verdict:
-    """The protected-path part of :func:`evaluate` (rule 3) — also for a push that is no branch push: a run's
-    checkpoint ref (:mod:`fabrikant.checkpoint`) has no run binding and is no branch, but its content passes the same
-    path rules.
-
-    Raises :class:`PushBlocked` for a ``block`` path in the net patch; :data:`Verdict.DECIDE` for a ``decide`` path in
-    it; :data:`Verdict.SQUASH` for a protected path only in the pending history; else :data:`Verdict.PUSH`."""
-    if blocked := policy.matched(subject.net, PolicyAction.BLOCK):
-        msg = t("pushpolicy.blocked", branch=subject.branch, paths=", ".join(blocked))
-        raise PushBlocked(msg, msg)
-    if policy.matched(subject.net, PolicyAction.DECIDE):
+    if decide:
         return Verdict.DECIDE
     protected_history = set(policy.matched(subject.history, PolicyAction.BLOCK)) | set(
         policy.matched(subject.history, PolicyAction.DECIDE)

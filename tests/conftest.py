@@ -134,6 +134,8 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
         monkeypatch.delenv(removed, raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
+    for checkpoint_env in ("FABRIKANT_CHECKPOINT_STORE", "FABRIKANT_CHECKPOINT_DIR"):  # ADR 0082: the host default
+        monkeypatch.delenv(checkpoint_env, raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)

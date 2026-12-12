@@ -9,14 +9,22 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - Durable run checkpoints (ADR 0082, #298) for loops with a pushing step: after every step a run with
-  changes of its own pushes its worktree state to origin as its WIP ref
-  (`refs/fabrikant/runs/<run-id>-wip`; protected-path policy and secret scan apply, a withheld push is
-  a warning in the run log), and a failed run's state is archived as a git bundle next to its log. A
-  retried run for the same project/loop/issue resumes from the last durable checkpoint (newer than the
-  issue's last finished run) instead of starting from scratch — a pod death (SIGKILL) no longer loses
-  the implementation phase. WIP refs are deleted when the run succeeds and once a recovering run has
-  taken them over. Recovery is best effort and never fails a run; replays/golden evals always start
-  from their pinned base.
+  changes of its own stores its worktree state (its own commits plus a snapshot of the uncommitted
+  changes, as a git bundle) in the installation's run-artifact store, and the run record names the store
+  and the sha. `FABRIKANT_CHECKPOINT_STORE` picks the adapter per installation: `directory` (next to the
+  run logs, or under `FABRIKANT_CHECKPOINT_DIR`; the default on a host and in the Docker sandbox) or
+  `database` (1 MiB `BLOB`/`bytea` chunks in the run store, new migration 0015; the default on
+  Kubernetes); 64 MiB cap per checkpoint. The server start warns about `directory` on Kubernetes (it
+  needs `ReadWriteMany` storage every run job reaches) and refuses it for a launcher that starts runs
+  outside the server pod without `FABRIKANT_CHECKPOINT_DIR`. A retried run for the same
+  project/loop/issue resumes from the last checkpoint (newer than the issue's last finished run): only
+  from the recorded store, only the recorded sha, after the push policy's protected-path check and the
+  secret scan, rebased onto the current base; the snapshot becomes uncommitted changes again, so no
+  "run checkpoint" commit reaches the pull request. A pod death loses at most the in-flight step.
+  Retention is minimal: a checkpoint is deleted once a successor has taken it over or the work shipped
+  (`pass`/`rejected`); the full policy is #493. Recovery is best effort and never fails a run;
+  replays/golden evals always start from their pinned base. A checkpoint ref on the code host is not
+  part of this release (#495).
 
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the

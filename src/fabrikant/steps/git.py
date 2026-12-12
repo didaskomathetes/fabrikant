@@ -8,7 +8,7 @@ re-triggered run continues the previous attempt even in a fresh clone (issue #32
 remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
 else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
 the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
-diverged from it; that step consumes it.
+diverged from it; that step consumes it and turns the checkpoint's snapshot commit back into uncommitted changes.
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
@@ -54,6 +54,7 @@ COMMIT_SUMMARY = "commit"
 PUSH_SUMMARY_PREFIX = "push "
 CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0082)
 CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
+CHECKPOINT_UNCOMMITTED_SUMMARY = "uncommitted changes restored"
 
 
 # git subcommands with network access: retry on transient errors (netretry).
@@ -264,6 +265,7 @@ def _step_git(ctx: dict, step: dict) -> dict:
             summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
         else:
             options: list[str] = []
+            note = CHECKPOINT_SUMMARY if checkpoint_sha else ""
             if start_point == "HEAD" and step.get("base"):
                 start_point = _fetched_base(ctx, base, str(step["base"]))
                 options = ["--no-track"]  # the base must not become the upstream of the work branch
@@ -271,11 +273,14 @@ def _step_git(ctx: dict, step: dict) -> dict:
                 # A new branch from the loop's base: the recovered work moves onto it (the engine rebased it onto
                 # the worktree's HEAD, which need not be the base).
                 start_point, note = _checkpoint_on_base(ctx, base, checkpoint_sha, recovered, str(step["base"]))
-                summary_parts.append(note)
                 options = ["--no-track"]
-            elif checkpoint_sha:
-                summary_parts.append(CHECKPOINT_SUMMARY)
+            if note:
+                summary_parts.append(note)
             _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+            if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
+                # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
+                # stay on the branch, the commit step commits the rest as usual.
+                summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)
             summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:

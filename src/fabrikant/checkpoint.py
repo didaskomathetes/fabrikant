@@ -1,40 +1,34 @@
-"""Durable run checkpoints: the worktree state of a run as a git bundle / WIP ref, and recovery (ADR 0082).
+"""Durable run checkpoints: a run's worktree state as a git bundle in the run-artifact store, and recovery (ADR 0082).
 
 A run's worktree state exists in one durable place — nowhere — until the push step: the run worktree dies with the
-run (a pod's emptyDir on k8s, ADR 0075), and the first git push happens in `ship`, after the whole implementation
-phase. A run that fails at the test gate (or a pod that dies) loses the phase, and a retry starts from main.
+run, and the first git push happens in `ship`, after the whole implementation phase. A run that fails at the test
+gate (or a pod that dies) loses the phase, and a retry starts from main.
 
 Only loops that produce changes take part — a loop with a pushing step (:func:`fabrikant.pushtarget.pushing_steps`);
 the engine decides that. A read-only loop (review, scan) neither writes nor recovers checkpoints.
 
-**Write side** — the state is a *snapshot*: HEAD, or for a dirty worktree a bare commit of it on HEAD, built in a
-temporary index (:func:`_snapshot`): the run's branch, index and merge state are never touched.
-
-- :func:`archive_failure` — when a run ends *failed*, its snapshot ("worktree state at failure") is archived as a git
-  bundle next to the run log — ``<runs>/<project>/<run_id>-<loop>.bundle``, carrying the ref
-  ``refs/fabrikant/runs/<run_id>`` (the result-bundle family).
-- :func:`push_wip` — after every step (and at a failed run's end) the snapshot is force-pushed to the run's ref
-  ``refs/fabrikant/runs/<run_id>-wip`` on origin, if the run has changes of its own (commits origin does not have).
-  Pod death (SIGKILL/preemption) bypasses the failure path, so the WIP ref is what a killed run leaves behind. The
-  push passes the protected-path policy (:func:`fabrikant.pushpolicy.evaluate_paths`, ADR 0078 decision 8: a
-  ``block`` or ``decide`` path withholds it — nothing unreviewed reaches origin) and the secret scan of the push path.
-  The result says what happened and why (:class:`WipResult`).
-- :func:`drop_wip` — the ref is deleted when the run ends successfully, and once a run that recovered it has pushed
-  its own WIP ref (which carries the recovered work on).
+**Write side** (:func:`save`) — after every step and at a failed run's end the engine stores a *snapshot*: HEAD, or
+for a dirty worktree a commit of the uncommitted changes on HEAD (:data:`SNAPSHOT_MESSAGE`), built in a temporary
+index (:func:`_snapshot`): the run's branch, index and merge state are never touched. The snapshot is bundled with
+the run's own commits (those origin lacks) under ``refs/fabrikant/runs/<run_id>`` and put into the installation's
+run-artifact store (:mod:`fabrikant.runartifacts`: ``directory`` or ``database``). The engine records the store and
+the snapshot's sha on the run record (:data:`STORE_FIELD`, :data:`SHA_FIELD`).
 
 **Read side** (:func:`restore_previous`): a fresh run for the same project/loop/issue looks up the last failed (or
-killed) run's state — newer than any finished run of that issue — the bundle first, else the run's WIP ref on origin,
-fetches it, and verifies it before it becomes the run's starting state:
+killed) run that recorded a checkpoint — newer than any finished run of that issue — and recovers it:
 
+- only from the store its record names, and only the sha its record names (a bundle whose tip differs is refused);
 - prerequisite: the checkpoint and the current base share history (mismatch → discard);
-- secret scan: the same scan as the push path (added lines and commit messages of every commit in the range) — a
-  bundle/ref cannot be redacted, so a checkpoint that contains a secret is withheld, never recovered;
+- the project's protected paths (``block``/``decide``, the push policy of ADR 0078) in the net change or the history
+  → discard: a checkpoint never carries what a human must decide on into a new run;
+- secret scan (defense in depth): the push path's scan over the added lines and messages of every commit;
 - rebase onto the current base (conflict → discard).
 
 The recovered commit is handed to the run as its starting state (:meth:`Recovery.ctx_vars`); the first git step that
-starts a work branch consumes it (:func:`consume`) and rebases the recovered work onto the loop's ``base`` when the
-branch starts from one (:func:`rebase_onto`). Recovery is best effort: any problem discards the checkpoint and the run
-starts from scratch.
+starts a work branch consumes it (:func:`consume`), rebases it onto the loop's ``base`` when the branch starts from
+one (:func:`rebase_onto`), and turns the snapshot commit back into uncommitted changes (:func:`unsnapshot`) — the
+fixed-date snapshot commit never reaches a pull request. Recovery is best effort: any problem discards the checkpoint
+and the run starts from scratch.
 """
 
 from __future__ import annotations
@@ -48,20 +42,19 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from . import gitops, pushpolicy, run_lease
+from . import gitops, run_lease
 from .failures import GitError
 from .pushpolicy import DETERMINISTIC_IDENTITY, DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushPolicy, git
+from .runartifacts import ArtifactKind, ArtifactStore, ArtifactStoreError, ArtifactTooLarge, store_for
 from .secrets import secret_shapes
 
 #: Ref family of the run checkpoints (the result-bundle namespace).
 RUN_REF_PREFIX = "refs/fabrikant/runs/"
-#: Suffix of a run's WIP ref (:func:`wip_ref`).
-WIP_REF_SUFFIX = "-wip"
-#: Commit message of the failure-path snapshot — the state is "at failure", not "before the agent step" (it may carry
-#: fix-round commits after a green round).
-FAILURE_COMMIT_MESSAGE = "fabrikant: worktree state at failure"
-#: Commit message of the periodic WIP snapshot (the worktree state between steps).
-WIP_COMMIT_MESSAGE = "fabrikant: WIP checkpoint"
+#: Commit message of the snapshot of a run's uncommitted changes (:func:`unsnapshot` recognises it by it).
+SNAPSHOT_MESSAGE = "fabrikant: run checkpoint (uncommitted changes)"
+#: Run-record fields: the store that holds the run's checkpoint and the commit it must carry ("" = none).
+STORE_FIELD = "checkpoint_store"
+SHA_FIELD = "checkpoint_sha"
 #: Upper bound for the diffs a secret scan reads (a checkpoint beyond it is withheld: the scan must see every added
 #: line).
 SCAN_MAX_DIFF_BYTES = 50 * 1024 * 1024
@@ -81,16 +74,6 @@ def run_ref(run_id: str) -> str:
     return f"{RUN_REF_PREFIX}{run_id}"
 
 
-def wip_ref(run_id: str) -> str:
-    """The ref a run's periodic WIP checkpoint lives on: ``refs/fabrikant/runs/<run_id>-wip``."""
-    return f"{RUN_REF_PREFIX}{run_id}{WIP_REF_SUFFIX}"
-
-
-def bundle_path(run_dir: Path, run_id: str, loop: str) -> Path:
-    """Where a run's checkpoint bundle lives: next to the log, ``<run_id>-<loop>.bundle``."""
-    return run_dir / f"{run_id}-{loop}.bundle"
-
-
 def _rev(workdir: Path, rev: str) -> str:
     """The commit ``rev`` names; :class:`GitError` if none."""
     return git(workdir, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
@@ -104,13 +87,13 @@ def _local_tip(workdir: Path, ref: str) -> str | None:
         return None
 
 
-def _snapshot(worktree: Path, message: str) -> str:
-    """The worktree state as a commit: HEAD if the worktree is clean, else a bare commit of it on HEAD.
+def _snapshot(worktree: Path) -> str:
+    """The worktree state as a commit: HEAD if the worktree is clean, else a commit of it on HEAD.
 
     The tree is built in a temporary index (a copy of the real one, for its stat cache): the run's index, branch and
     merge state (``MERGE_HEAD``, staged changes) are never touched. The commit has fixed dates
     (:data:`~fabrikant.pushpolicy.DETERMINISTIC_IDENTITY`): the same state gives the same commit id, which is what
-    :func:`push_wip`'s "unchanged since the last push" guard compares. Raises :class:`GitError` without a HEAD."""
+    :func:`save`'s "unchanged" guard compares. Raises :class:`GitError` without a HEAD."""
     head = _rev(worktree, "HEAD")
     head_tree = git(worktree, "rev-parse", f"{head}^{{tree}}").strip()
     real_index = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
@@ -125,153 +108,98 @@ def _snapshot(worktree: Path, message: str) -> str:
         tree = git(worktree, "write-tree", env=env).strip()
     if tree == head_tree:
         return head
-    return git(worktree, "commit-tree", tree, "-p", head, stdin=f"{message}\n", env=DETERMINISTIC_IDENTITY).strip()
+    return git(
+        worktree, "commit-tree", tree, "-p", head, stdin=f"{SNAPSHOT_MESSAGE}\n", env=DETERMINISTIC_IDENTITY
+    ).strip()
 
 
-# ── write side: the failure path and the periodic WIP ref ─────────────────────
+# ── write side ────────────────────────────────────────────────────────────────
 
 
-def archive_failure(worktree: Path, run_dir: Path, run_id: str, loop: str) -> Path | None:
-    """The failed run's worktree state as a git bundle next to the log; ``None`` if none.
+class SaveOutcome(StrEnum):
+    """What :func:`save` did."""
 
-    Bundles the snapshot (:func:`_snapshot`, "worktree state at failure") under :func:`run_ref` and drops the
-    temporary ref again (the bundle file is the durable artifact). Best effort: ``None`` when there is nothing to
-    archive (no commits) or git fails — a checkpoint error must never turn into a second failure."""
-    try:
-        commit = _snapshot(worktree, FAILURE_COMMIT_MESSAGE)
-    except _GIT_ERRORS:
-        return None  # empty repository (or git failed): nothing to checkpoint
-    path = bundle_path(run_dir, run_id, loop)
-    ref = run_ref(run_id)
-    try:
-        git(worktree, "update-ref", ref, commit)
-        git(worktree, "bundle", "create", "-q", str(path), ref)
-    except _GIT_ERRORS:
-        return None
-    finally:
-        # The temporary ref only keeps the commit reachable until the bundle is written.
-        with contextlib.suppress(*_GIT_ERRORS):
-            git(worktree, "update-ref", "-d", ref)
-    return path if path.is_file() else None
-
-
-class WipOutcome(StrEnum):
-    """What :func:`push_wip` did."""
-
-    PUSHED = "pushed"
+    SAVED = "saved"
     NO_COMMITS = "no_commits"  # empty repository: nothing to checkpoint
     NO_CHANGES = "no_changes"  # the run has no changes of its own (nothing origin lacks)
-    UNCHANGED = "unchanged"  # the same state as the run's last push
-    WITHHELD = "withheld"  # the push policy or the secret scan keeps it off origin (``detail`` says why)
-    FAILED = "failed"  # git failed (``detail``: the error)
+    UNCHANGED = "unchanged"  # the same state as the run's last checkpoint
+    TOO_LARGE = "too_large"  # the bundle exceeds the store's cap (``detail``)
+    FAILED = "failed"  # git or the store failed (``detail``: the error)
 
     @property
     def notable(self) -> bool:
-        """Whether an operator should see it: a checkpoint that was withheld or failed."""
-        return self in (WipOutcome.WITHHELD, WipOutcome.FAILED)
+        """Whether an operator should see it: a checkpoint that could not be stored."""
+        return self in (SaveOutcome.TOO_LARGE, SaveOutcome.FAILED)
 
 
 @dataclass(frozen=True)
-class WipResult:
-    """The result of :func:`push_wip`: the outcome, the snapshot commit (if one was made) and why."""
+class SaveResult:
+    """The result of :func:`save`: the outcome, the snapshot commit (if one was made) and why."""
 
-    outcome: WipOutcome
+    outcome: SaveOutcome
     sha: str = ""
     detail: str = ""
 
     @property
-    def pushed(self) -> bool:
-        return self.outcome is WipOutcome.PUSHED
+    def saved(self) -> bool:
+        return self.outcome is SaveOutcome.SAVED
 
 
-class ScanFinding(StrEnum):
-    """Why the secret scan withholds a checkpoint (it can be neither redacted nor published in part)."""
+def _bundle(worktree: Path, ref: str, commit: str) -> bytes:
+    """A git bundle of ``commit`` under ``ref`` with the commits origin lacks (origin's are its prerequisites)."""
+    git(worktree, "update-ref", ref, commit)
+    try:
+        with tempfile.TemporaryDirectory(prefix="fabrikant-checkpoint-") as tmp:
+            path = Path(tmp) / "checkpoint.bundle"
+            git(worktree, "bundle", "create", "-q", str(path), ref, "--not", f"--remotes={gitops.ORIGIN}")
+            return path.read_bytes()
+    finally:
+        # The temporary ref only keeps the commit reachable until the bundle is written.
+        with contextlib.suppress(*_GIT_ERRORS):
+            git(worktree, "update-ref", "-d", ref)
 
-    SECRET = "secret"  # a secret shape in an added line or a commit message
-    BINARY = "binary"  # a binary addition (the push path refuses binary, too)
-    OVERSIZE = "oversize"  # more diff than the scan reads: it must see every added line
 
+def save(worktree: Path, project: str, run_id: str, store: ArtifactStore, last_sha: str = "") -> SaveResult:
+    """Store the run's worktree state as its checkpoint in ``store`` (durable checkpoint, ADR 0082).
 
-def push_wip(worktree: Path, run_id: str, policy: PushPolicy | None = None) -> WipResult:
-    """The run's worktree state as its WIP ref on origin, force-pushed (durable checkpoint, ADR 0082).
-
-    Pushed only if the snapshot carries changes of the run's own — commits origin has on none of its refs (a review
-    run on a pull request's head has none) — and if it differs from the run's last push. What would be pushed is
-    judged like a branch push (:func:`~fabrikant.pushpolicy.plan_push`: the run's own change since the published
-    base): ``policy``'s protected paths first — a ``block`` or ``decide`` path, also one only in the pending history,
-    withholds it (a checkpoint is never reviewed, so it never publishes what a human must decide on) — then the push
-    path's secret scan over every pending commit. Best effort: never raises; the result says what happened."""
+    Stored only if the snapshot carries changes of the run's own — commits origin has on none of its refs — and if it
+    differs from ``last_sha`` (the run's last checkpoint). The caller records the store and the sha on the run record.
+    Best effort: never raises; the result says what happened."""
     try:
         if _local_tip(worktree, "HEAD") is None:
-            return WipResult(WipOutcome.NO_COMMITS)
-        commit = _snapshot(worktree, WIP_COMMIT_MESSAGE)
-        ref = wip_ref(run_id)
-        if _local_tip(worktree, ref) == commit:
-            return WipResult(WipOutcome.UNCHANGED, commit)
-        plan = pushpolicy.plan_push(worktree, ref, tracked=False, head=commit)
-        if not plan.commits:
-            return WipResult(WipOutcome.NO_CHANGES, commit)
-        if reason := _policy_withholds(policy or PushPolicy(), plan):
-            return WipResult(WipOutcome.WITHHELD, commit, reason)
-        if finding := _scan(worktree, plan.own_base or plan.base, commit, plan.commits):
-            return WipResult(WipOutcome.WITHHELD, commit, f"secret scan: {finding}")
-        gitops._git_remote(worktree, "push", "--force", gitops.ORIGIN, f"{commit}:{ref}")
-        git(worktree, "update-ref", ref, commit)  # what origin carries: the "unchanged" guard compares against it
-    except _GIT_ERRORS as e:
-        return WipResult(WipOutcome.FAILED, detail=str(e))
-    return WipResult(WipOutcome.PUSHED, commit)
+            return SaveResult(SaveOutcome.NO_COMMITS)
+        commit = _snapshot(worktree)
+        if commit == last_sha:
+            return SaveResult(SaveOutcome.UNCHANGED, commit)
+        if not git(worktree, "rev-list", "-n1", commit, "--not", f"--remotes={gitops.ORIGIN}").strip():
+            return SaveResult(SaveOutcome.NO_CHANGES, commit)
+        store.put(project, run_id, ArtifactKind.CHECKPOINT, _bundle(worktree, run_ref(run_id), commit))
+    except ArtifactTooLarge as e:
+        return SaveResult(SaveOutcome.TOO_LARGE, detail=str(e))
+    except (*_GIT_ERRORS, ArtifactStoreError) as e:
+        return SaveResult(SaveOutcome.FAILED, detail=str(e))
+    return SaveResult(SaveOutcome.SAVED, commit)
 
 
-def _policy_withholds(policy: PushPolicy, plan: pushpolicy.PushPlan) -> str:
-    """Why the protected-path policy keeps a checkpoint off origin; ``""``: it does not.
-
-    The policy's own judgement (:func:`~fabrikant.pushpolicy.evaluate_paths`); everything but a plain push withholds:
-    a checkpoint can neither wait for a decision nor be squashed (it is a snapshot of the run, not its result)."""
-    if not policy.active:
-        return ""
-    subject = pushpolicy.PushSubject(plan.branch, frozenset(plan.net), frozenset(plan.history))
+def drop(project: str, run_id: str, store_name: str) -> bool:
+    """Delete run ``run_id``'s checkpoint from the store ``store_name``; whether that worked. Best effort."""
     try:
-        verdict = pushpolicy.evaluate_paths(policy, subject)
-    except pushpolicy.PushBlocked:
-        verdict = None
-    if verdict is pushpolicy.Verdict.PUSH:
-        return ""
-    paths = sorted(
-        {*policy.matched(plan.touched, PolicyAction.BLOCK), *policy.matched(plan.touched, PolicyAction.DECIDE)}
-    )
-    return f"protected paths ({verdict or PolicyAction.BLOCK}): {', '.join(paths)}"
-
-
-def drop_wip(worktree: Path, run_id: str) -> bool:
-    """Delete run ``run_id``'s WIP ref on origin (and the local copy); whether the push that deletes it succeeded.
-
-    Called when the run ends successfully (its work is on its branch) and when a later run that recovered the
-    checkpoint has pushed its own WIP ref (which carries the work on). Best effort: never raises."""
-    ref = wip_ref(run_id)
-    try:
-        gitops._git_remote(worktree, "push", gitops.ORIGIN, f":{ref}")
-    except _GIT_ERRORS:
+        store_for(store_name).delete(project, run_id, ArtifactKind.CHECKPOINT)
+    except Exception:  # noqa: BLE001 - best effort: a store error must not fail the run
         return False
-    with contextlib.suppress(*_GIT_ERRORS):
-        git(worktree, "update-ref", "-d", ref)
     return True
 
 
-def pushed_wip(worktree: Path, run_id: str) -> bool:
-    """Whether a WIP ref was pushed for run ``run_id`` from this repository (its local copy exists): no remote call."""
-    return _local_tip(worktree, wip_ref(run_id)) is not None
-
-
-# ── read side: locate, fetch, scan, rebase ────────────────────────────────────
+# ── read side: locate, fetch, verify, rebase ──────────────────────────────────
 
 
 @dataclass(frozen=True)
 class Checkpoint:
-    """A located checkpoint: the failed run it comes from; its bundle file next to the log, or ``None`` for the run's
-    WIP ref on origin (a killed run writes no bundle)."""
+    """A located checkpoint, as the source run's record names it: the run, the store that holds it, the commit."""
 
     run_id: str
-    path: Path | None
+    store: str
+    sha: str
 
 
 @dataclass(frozen=True)
@@ -293,6 +221,37 @@ class Recovery:
         return {CHECKPOINT_VAR: self.sha, CHECKPOINT_SOURCE_VAR: self.source_tip, CHECKPOINT_ONTO_VAR: self.onto}
 
 
+class Discard(StrEnum):
+    """Why a located checkpoint was not recovered."""
+
+    MISSING = "missing"  # not (any more) in the store its record names
+    SHA_MISMATCH = "sha_mismatch"  # the stored bundle does not carry the recorded commit
+    UNRELATED = "unrelated"  # no common history with the base (or a prerequisite is missing)
+    ALREADY_IN_BASE = "already_in_base"
+    PROTECTED_PATHS = "protected_paths"  # a block/decide path of the push policy
+    SECRET_SCAN = "secret_scan"
+    CONFLICT = "conflict"  # the rebase onto the base conflicts
+    ERROR = "error"
+
+
+class Discarded(Exception):
+    """A checkpoint that is not recovered: the reason and the detail (paths, scan finding, error)."""
+
+    def __init__(self, reason: Discard, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else str(reason))
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Restore:
+    """The result of :func:`restore_previous`: the recovery, the checkpoint it came from, or why it was discarded."""
+
+    recovery: Recovery | None = None
+    source: Checkpoint | None = None
+    discarded: Discarded | None = None
+
+
 def consume(ctx: dict) -> dict[str, str]:
     """Take the recovered checkpoint's variables out of ``ctx`` (the first git step that starts a work branch does):
     a later git step must not reset its branch to the checkpoint again."""
@@ -300,23 +259,19 @@ def consume(ctx: dict) -> dict[str, str]:
     return {k: v for k, v in taken.items() if v}
 
 
-def find_checkpoint(project: str, loop: str, issue_number: str, worktree: Path | None = None) -> Checkpoint | None:
-    """The newest failed run of the same project/loop/issue whose state is durable — the bundle next to its log, else
-    (a killed run: SIGKILL writes no bundle) its WIP ref on origin; ``None``.
+def find_checkpoint(project: str, loop: str, issue_number: str) -> Checkpoint | None:
+    """The newest failed (or killed) run of the same project/loop/issue that recorded a checkpoint; ``None``.
 
     Newer first (run ids are timestamps). The search stops at a run of the issue that finished without failing
     (``pass``, ``rejected``): a checkpoint older than it is stale — its work shipped, or a human turned it down. A run
     without the issue number never matches: a checkpoint of another issue must not resume into this one. A
     ``running`` record matches only when its liveness lease is gone (the run died; the reaper has not ended it yet) —
-    a run that is still alive keeps its own worktree. ``worktree``: a repo of the project, for the origin WIP-ref
-    lookup (without it only bundles are found)."""
+    a run that is still alive keeps its own worktree."""
     from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, RunStatus
-    from .runs import list_runs, runs_dir_for
+    from .runs import list_runs
 
     if not issue_number:
         return None
-    run_dir = runs_dir_for(project)
-    wip_refs: set[str] | None = None  # lazy: one ls-remote per call
     for rec in list_runs(project):  # newest first
         if rec.get("loop") != loop or str((rec.get("vars") or {}).get("issue_number") or "") != issue_number:
             continue
@@ -326,16 +281,12 @@ def find_checkpoint(project: str, loop: str, issue_number: str, worktree: Path |
         if status not in FAILED_RUN_STATUSES and status != RunStatus.RUNNING:
             continue  # queued / waiting for approval: no checkpoint of its own
         run_id = str(rec.get("id") or "")
+        store, sha = str(rec.get(STORE_FIELD) or ""), str(rec.get(SHA_FIELD) or "")
+        if not (store and sha):
+            continue  # no durable checkpoint of its own
         if status == RunStatus.RUNNING and _run_alive(project, run_id):
             continue  # still running somewhere: its worktree is the live one
-        path = bundle_path(run_dir, run_id, loop)
-        if path.is_file():
-            return Checkpoint(run_id, path)
-        if worktree is not None:
-            if wip_refs is None:
-                wip_refs = _remote_wip_refs(worktree)
-            if wip_ref(run_id) in wip_refs:
-                return Checkpoint(run_id, None)
+        return Checkpoint(run_id, store, sha)
     return None
 
 
@@ -348,69 +299,98 @@ def _run_alive(project: str, run_id: str) -> bool:
         return True
 
 
-def _remote_wip_refs(worktree: Path) -> set[str]:
-    """The run WIP refs origin carries (``refs/fabrikant/runs/<run_id>-wip``); empty when origin cannot be asked."""
+def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy | None = None) -> Recovery:
+    """Fetch ``found`` from the store its record names, verify it and rebase it onto the worktree HEAD.
+
+    Only the recorded sha is accepted: a bundle whose ref names another commit is refused before anything is fetched.
+    Raises :class:`Discarded` with the reason; see :func:`_recover_fetched` for the checks after the fetch."""
     try:
-        p = gitops._git_remote(worktree, "ls-remote", gitops.ORIGIN, ok_codes=gitops.LS_REMOTE_OK_CODES)
-    except _GIT_ERRORS:
-        return set()
-    refs = set()
-    for ln in p.stdout.splitlines():
-        _, _, name = ln.partition("\t")
-        name = name.strip()
-        if name.startswith(RUN_REF_PREFIX) and name.endswith(WIP_REF_SUFFIX):
-            refs.add(name)
-    return refs
-
-
-def recover(worktree: Path, bundle: Path, src_run_id: str) -> Recovery | None:
-    """Fetch ``bundle`` into ``worktree``, verify it, and rebase it onto the worktree HEAD (:func:`_recover_fetched`);
-    ``None`` = nothing recovered."""
-    ref = run_ref(src_run_id)
+        data = store_for(found.store).get(project, found.run_id, ArtifactKind.CHECKPOINT)
+    except (ArtifactStoreError, OSError) as e:
+        raise Discarded(Discard.ERROR, str(e)) from e
+    if data is None:
+        raise Discarded(Discard.MISSING, found.store)
+    ref = run_ref(found.run_id)
+    with tempfile.TemporaryDirectory(prefix="fabrikant-checkpoint-") as tmp:
+        path = Path(tmp) / "checkpoint.bundle"
+        path.write_bytes(data)
+        try:
+            heads = _bundle_heads(worktree, path)
+        except _GIT_ERRORS as e:
+            raise Discarded(Discard.ERROR, str(e)) from e
+        if heads.get(ref) != found.sha:
+            raise Discarded(Discard.SHA_MISMATCH, heads.get(ref, ""))
+        _fetch_bundle(worktree, path, ref)
     try:
-        git(worktree, "fetch", str(bundle), f"+{ref}:{ref}")
-    except _GIT_ERRORS:
-        return None
-    return _recover_fetched(worktree, ref, src_run_id)
-
-
-def recover_wip(worktree: Path, src_run_id: str) -> Recovery | None:
-    """Recover a killed run's checkpoint: its WIP ref from origin (SIGKILL writes no bundle).
-
-    The same verification, secret scan and rebase as :func:`recover`."""
-    ref = wip_ref(src_run_id)
-    try:
-        gitops._git_remote(worktree, "fetch", gitops.ORIGIN, f"+{ref}:{ref}")
-    except _GIT_ERRORS:
-        return None
-    return _recover_fetched(worktree, ref, src_run_id)
-
-
-def _recover_fetched(worktree: Path, ref: str, src_run_id: str) -> Recovery | None:
-    """Verify the fetched checkpoint ``ref``, scan it and rebase it onto the worktree HEAD.
-
-    Prerequisite: the checkpoint and HEAD share history — a checkpoint without common history or one already contained
-    in HEAD is discarded. The secret scan decides recover vs. withhold: a bundle cannot be redacted, so a checkpoint
-    that contains a secret is never recovered. A conflicting rebase is discarded. The local ref is dropped again
-    afterwards (the commits live on in the rebased HEAD); ``None`` = nothing recovered."""
-    try:
-        tip = _rev(worktree, ref)
-        head = _rev(worktree, "HEAD")
-        if tip == head:
-            return None
-        base = git(worktree, "merge-base", head, tip).strip()
-        if base == tip:  # the checkpoint is already in the base: nothing to recover
-            return None
-        commits = git(worktree, "rev-list", "--reverse", f"{base}..{tip}").split()
-        if _scan(worktree, base, tip, commits):
-            return None  # withheld: a bundle cannot be redacted
-        recovered = rebase_onto(worktree, tip, upstream=base, onto=head)
-    except _GIT_ERRORS:
-        return None
+        if _rev(worktree, ref) != found.sha:
+            raise Discarded(Discard.SHA_MISMATCH)
+        return _recover_fetched(worktree, ref, found.run_id, policy or PushPolicy())
+    except _GIT_ERRORS as e:
+        raise Discarded(Discard.ERROR, str(e)) from e
     finally:
         with contextlib.suppress(*_GIT_ERRORS):
             git(worktree, "update-ref", "-d", ref)
-    return Recovery(sha=recovered, source_tip=tip, onto=head, run_id=src_run_id) if recovered else None
+
+
+def _bundle_heads(worktree: Path, path: Path) -> dict[str, str]:
+    """``ref → sha`` of the refs the bundle at ``path`` carries."""
+    heads: dict[str, str] = {}
+    for ln in git(worktree, "bundle", "list-heads", str(path)).splitlines():
+        sha, _, name = ln.partition(" ")
+        heads[name.strip()] = sha.strip()
+    return heads
+
+
+def _fetch_bundle(worktree: Path, path: Path, ref: str) -> None:
+    """Fetch ``ref`` from the bundle at ``path``; its prerequisites (origin's commits) are fetched first if missing."""
+    try:
+        git(worktree, "bundle", "verify", "-q", str(path))
+    except _GIT_ERRORS:
+        with contextlib.suppress(*_GIT_ERRORS):
+            gitops._git_remote(worktree, "fetch", "-q", gitops.ORIGIN)
+    try:
+        git(worktree, "fetch", "-q", str(path), f"+{ref}:{ref}")
+    except _GIT_ERRORS as e:
+        raise Discarded(Discard.UNRELATED, str(e)) from e
+
+
+def _recover_fetched(worktree: Path, ref: str, src_run_id: str, policy: PushPolicy) -> Recovery:
+    """Verify the fetched checkpoint ``ref``, check and scan it, and rebase it onto the worktree HEAD.
+
+    Prerequisite: the checkpoint and HEAD share history — a checkpoint without common history or one already contained
+    in HEAD is discarded. The protected-path policy and the secret scan decide recover vs. discard: what a human must
+    decide on, or a secret, never comes back. A conflicting rebase is discarded."""
+    tip = _rev(worktree, ref)
+    head = _rev(worktree, "HEAD")
+    if tip == head:
+        raise Discarded(Discard.ALREADY_IN_BASE)
+    try:
+        base = git(worktree, "merge-base", head, tip).strip()
+    except _GIT_ERRORS as e:
+        raise Discarded(Discard.UNRELATED) from e
+    if base == tip:
+        raise Discarded(Discard.ALREADY_IN_BASE)
+    commits = git(worktree, "rev-list", "--reverse", f"{base}..{tip}").split()
+    if paths := _protected(worktree, base, tip, policy):
+        raise Discarded(Discard.PROTECTED_PATHS, ", ".join(paths))
+    if finding := _scan(worktree, base, tip, commits):
+        raise Discarded(Discard.SECRET_SCAN, str(finding))
+    recovered = rebase_onto(worktree, tip, upstream=base, onto=head)
+    if recovered is None:
+        raise Discarded(Discard.CONFLICT)
+    return Recovery(sha=recovered, source_tip=tip, onto=head, run_id=src_run_id)
+
+
+def _protected(worktree: Path, base: str, tip: str, policy: PushPolicy) -> tuple[str, ...]:
+    """The paths of ``base..tip`` — the net change and every commit of the history — that the project's push policy
+    protects with ``block`` or ``decide`` (ADR 0078). Recovery has no decision to wait for, so any such path discards
+    the checkpoint; ``ship`` would judge it again anyway."""
+    if not policy.active:
+        return ()
+    net = git(worktree, "diff", "--name-only", "--no-renames", base, tip, "--").splitlines()
+    history = git(worktree, "log", "--format=", "--name-only", "--no-renames", f"{base}..{tip}", "--").splitlines()
+    touched = {p for p in (*net, *history) if p}
+    return tuple(sorted({*policy.matched(touched, PolicyAction.BLOCK), *policy.matched(touched, PolicyAction.DECIDE)}))
 
 
 def rebase_onto(worktree: Path, tip: str, *, upstream: str, onto: str) -> str | None:
@@ -436,13 +416,38 @@ def rebase_onto(worktree: Path, tip: str, *, upstream: str, onto: str) -> str | 
     return _rev(worktree, "HEAD")
 
 
+def unsnapshot(worktree: Path) -> bool:
+    """Turn a snapshot commit at HEAD back into uncommitted changes (``reset --mixed HEAD^``); whether it did.
+
+    The work branch then carries only the run's real commits, and the snapshot (fixed 1970 dates, fabrikant's
+    identity) never reaches a push: the next commit step commits the changes as usual. Only a HEAD that is a snapshot
+    — fabrikant's message and identity, one parent — is reset; a rebase may have dropped the snapshot (its change
+    already in the base), then HEAD is a real commit and stays."""
+    try:
+        subject, email, parents = git(worktree, "log", "-1", "--format=%s%n%ae%n%p", "HEAD").split("\n")[:3]
+        if subject != SNAPSHOT_MESSAGE or email != LOCAL_IDENTITY["GIT_AUTHOR_EMAIL"] or len(parents.split()) != 1:
+            return False
+        git(worktree, "reset", "-q", "--mixed", "HEAD^")
+    except (*_GIT_ERRORS, ValueError):
+        return False
+    return True
+
+
+class ScanFinding(StrEnum):
+    """Why the secret scan withholds a checkpoint (it can be neither redacted nor recovered in part)."""
+
+    SECRET = "secret"  # a secret shape in an added line or a commit message
+    BINARY = "binary"  # a binary addition (the push path refuses binary, too)
+    OVERSIZE = "oversize"  # more diff than the scan reads: it must see every added line
+
+
 def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFinding | None:
     """The push path's secret scan over everything a checkpoint carries; ``None``: nothing found.
 
-    Reads the net diff ``base..tip`` (merge results included; ``base`` may be a tree) and the patch and message of
-    EVERY one of ``commits`` — a secret added in one commit and removed in a later one stays in the history and is
-    replayed on recovery, so it counts too (the net diff alone would miss it). The patches are parsed like the push
-    path (:func:`~fabrikant.decisions.git_push.split_patch` over the same diff options): a content line starting with
+    Reads the net diff ``base..tip`` (merge results included) and the patch and message of EVERY one of ``commits`` —
+    a secret added in one commit and removed in a later one stays in the history and is replayed on recovery, so it
+    counts too (the net diff alone would miss it). The patches are parsed like the push path
+    (:func:`~fabrikant.decisions.git_push.split_patch` over the same diff options): a content line starting with
     ``++`` is an added line, a binary addition is refused. Oversized scans are withheld: the scan must see every added
     line."""
     from .decisions.git_push import split_patch  # lazy: the decisions stack is heavy
@@ -465,20 +470,22 @@ def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFi
     return ScanFinding.SECRET if secret_shapes("\n".join([*added, messages])) else None
 
 
-def restore_previous(project: str, loop: str, issue_number: str, worktree: Path) -> Recovery | None:
-    """Locate + recover the last failed (or killed) run's checkpoint for this issue; ``None`` = start fresh.
+def restore_previous(
+    project: str, loop: str, issue_number: str, worktree: Path, policy: PushPolicy | None = None
+) -> Restore:
+    """Locate + recover the last failed (or killed) run's checkpoint for this issue.
 
-    The engine's entry point: best effort, never raises — a problem discards the checkpoint and the run starts from
-    scratch."""
+    The engine's entry point: best effort, never raises — a problem discards the checkpoint (the result says why)
+    and the run starts from scratch."""
     try:
-        found = find_checkpoint(project, loop, issue_number, worktree)
+        found = find_checkpoint(project, loop, issue_number)
     except Exception:  # noqa: BLE001 - best effort: a store error must not fail the run
-        return None
+        return Restore()
     if found is None:
-        return None
+        return Restore()
     try:
-        if found.path is not None:
-            return recover(worktree, found.path, found.run_id)
-        return recover_wip(worktree, found.run_id)
-    except Exception:  # noqa: BLE001 - best effort: recovery problems discard the checkpoint
-        return None
+        return Restore(recover(worktree, project, found, policy), found)
+    except Discarded as d:
+        return Restore(source=found, discarded=d)
+    except Exception as e:  # noqa: BLE001 - best effort: recovery problems discard the checkpoint
+        return Restore(source=found, discarded=Discarded(Discard.ERROR, str(e)))

@@ -1,127 +1,102 @@
-# ADR 0082: Durable Run Checkpoints — Recovery from the Failed Run's Bundle or WIP Ref
+# ADR 0082: Durable Run Checkpoints — a Run-Artifact Store with Interchangeable Adapters
 
-**Status:** Proposed (2026-12-10; revised 2026-12-11: renumbered from 0081, scope, push policy, cleanup,
-Kubernetes durability gaps)
-**Affects:** ADR 0028 (worktree per run), ADR 0036 (run retry), ADR 0054/0075 (sandbox exchange, k8s execution),
-ADR 0078 (decision 8: the push service's policy, which the WIP push passes).
+**Status:** Proposed (2026-12-10; revised 2026-12-11: renumbered from 0081; revised 2026-12-13: reduced scope for
+0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host)
+**Affects:** ADR 0028 (worktree per run), ADR 0035 (failure classes), ADR 0036 (run retry), ADR 0072 (configuration
+registry), ADR 0075 (k8s execution, the run-artifacts port of #141), ADR 0078 (the push policy's protected paths).
 
 ## Context
 
-A run's worktree state exists in no durable place until the push step: the run worktree dies with the
-run (an emptyDir volume on k8s, ADR 0075), and the first git push happens in `ship` — after the whole
-implementation phase (agent → autofix → lint → test). A run that fails at the test gate loses the
-phase; a pod death loses it with no way to resume; a retry starts from main. Observed 2026-12-03:
-~20 min of builder work lost at the test gate; a fix-round commit recovered from the failure-path
-bundle only by hand.
-
-Two gaps remain even with the failure-path archive next to the log
-(`<run-id>-<loop>.bundle`, ref `refs/fabrikant/runs/<run-id>` — the result-bundle family): nothing
-reads those bundles back, and the failure path only runs on a *graceful* end — a pod death
-(SIGKILL/preemption) writes no bundle at all.
+A run's worktree state exists in no durable place until the push step: the run worktree dies with the run (a pod's
+volume on Kubernetes), and the first git push happens in `ship` — after the whole implementation phase (agent →
+autofix → lint → test). A run that fails at the test gate loses the phase; a pod death loses it with no way to
+resume; a retry starts from main. Observed 2026-12-03: ~20 min of builder work lost at the test gate; a fix-round
+commit recovered from a failure bundle only by hand.
 
 ## Decision
 
 ### Scope
 
-Only loops with a pushing step take part: a read-only loop (review, scan) has no work of its own to lose
-and neither writes nor recovers checkpoints. A WIP push happens only when the run has commits origin
-lacks (a review run on a pull request's head has none).
+Only loops with a pushing step take part: a read-only loop (review, scan) has no work of its own to lose and neither
+writes nor recovers checkpoints. A checkpoint is stored only when the run has changes of its own (commits origin
+lacks, or uncommitted changes). Replays and golden evals never recover (pinned inputs).
 
-### The snapshot
+### The checkpoint
 
-Both write sides store a *snapshot*: HEAD, or for a dirty worktree a commit of it on HEAD, built in a
-temporary index (`GIT_INDEX_FILE`, a copy of the real one). The run's branch, index, staging and merge
-state are never touched, so `ship` still commits and pushes as usual. Snapshot commits have fixed dates,
-so the same state gives the same commit id (the "unchanged since the last push" guard); the recovery
-rebase never uses fixed dates.
+After every step and at a failed run's end the engine takes a *snapshot*: HEAD, or for a dirty worktree a commit of
+the uncommitted changes on HEAD, built in a temporary index — the run's branch, index, staging and merge state are
+never touched. Snapshot commits have fixed dates and fabrikant's identity, so the same state gives the same sha (an
+unchanged state is not stored again). The snapshot is bundled under `refs/fabrikant/runs/<run-id>` with the run's own
+commits; origin's commits are the bundle's prerequisites.
 
-### Write side 1: the failure-path bundle
+### The store: a run-artifacts port with interchangeable adapters
 
-A run that ends failed (`fail`/`error`, ADR 0035) takes a snapshot ("worktree state at
-failure") and bundles it under `refs/fabrikant/runs/<run-id>` to `<runs>/<project>/<run-id>-<loop>.bundle`
-before the workdir cleanup. Best effort: a checkpoint error is logged, never fails the run.
+The bundle goes to a *run-artifacts* port (`fabrikant.runartifacts`, the port ADR 0075 plans for #141). The adapter is
+an operator setting per installation, `FABRIKANT_CHECKPOINT_STORE` (registered per ADR 0072), never chosen by a spec:
 
-### Write side 2: the periodic WIP ref
+| Adapter | Where | Default |
+|---|---|---|
+| `directory` | `<runs>/<project>/<run-id>.checkpoint`, or under `FABRIKANT_CHECKPOINT_DIR` | host, Docker sandbox |
+| `database` | `BLOB`/`bytea` chunks of 1 MiB in the run store (`run_artifact_chunks`, SQLite and PostgreSQL) | Kubernetes |
+| `codehost` | a WIP ref on the code host — opt-in, refused for public repositories; needs the ADR 0078 decision-8 exception and the instance id in the ref (#487) | 0.4.0, #495 |
+| `s3` | object storage | later, #492 |
 
-After *every step* (and at a failed run's end, before the cleanup) the snapshot — including the
-uncommitted changes the steps leave behind — is force-pushed to the run's ref
-`refs/fabrikant/runs/<run-id>-wip` on origin, if it changed since the last push. Two checks decide
-push vs. withhold, judged like a branch push (the run's own change since the published base):
+Every adapter caps an artifact at 64 MiB (a larger checkpoint is not stored; a warning in the run log). `directory`
+on Kubernetes needs `ReadWriteMany` storage every run job reaches: the server start warns while runs share the
+server pod's volume (launcher `inprocess`) and refuses a launcher that starts runs elsewhere without
+`FABRIKANT_CHECKPOINT_DIR`.
 
-- **Protected paths** (ADR 0078, decision 8): the project's policy via `pushpolicy.evaluate_paths`. A
-  `block` or `decide` path — including one that is only in the pending history — withholds the
-  checkpoint: a checkpoint is never reviewed, so it never publishes what a human must decide on.
-- **Secret scan**: the push path's, over the run's own pending commits since the published base: a ref
-  that carries a secret is never published.
+### The same rules for every adapter
 
-A withheld or failed push is logged as a warning with its reason; it never fails the run.
+- The run record stores the checkpoint's store and sha (`runs.checkpoint_store`, `runs.checkpoint_sha`), written as
+  soon as a checkpoint is stored — a killed run leaves them behind.
+- Recovery reads only from the store the record names and accepts only the recorded sha (a bundle whose ref names
+  another commit is refused before the fetch). Switching the setting keeps older checkpoints findable.
+- The secret scan stays (defense in depth): the push path's scan over the added lines and messages of every commit.
 
-Pod death (SIGKILL/preemption) bypasses the failure path, so the WIP ref is what a killed run
-leaves behind: at most the in-flight step is lost, and a retried run resumes from it.
-
-### Cleanup
-
-A run deletes its WIP ref when it ends `pass` or `rejected` (its work is on its branch, or a human turned
-it down). A recovering run first pushes its own WIP ref, which carries the recovered work, and only then
-deletes the source run's — the work is on origin at every moment. Remaining gap: orphaned refs of a
-killed run that no later run recovered; a sweep is a follow-up.
-
-### Read side: recovery, at run start — not a template step
+### Recovery, at run start — not a template step
 
 A fresh run (not a resume) for the same project/loop/issue:
 
-1. **Locate**: the newest failed run of the same project/loop/issue whose state is durable — the
-   bundle next to its log, else (a killed run writes no bundle) its WIP ref on origin. A
-   `running` record matches only when its liveness lease is gone (the run died; the reaper has
-   not ended it yet) — a run that is still alive keeps its own worktree. The search stops at a newer
-   finished run (`pass` or `rejected`) of the same issue: every older checkpoint is stale. A run without an issue
-   number never matches: a checkpoint of another issue must not resume into this one (the start
-   variables are part of the record from the start, so a killed run carries its issue number).
-2. **Fetch + verify**: the bundle (or the WIP ref) is fetched under the ref family. Prerequisite:
-   the checkpoint and the current base share history (merge-base); a checkpoint already contained
-   in the base, or without common history, is discarded.
-3. **Secret scan**: the same scan as the push path — the added lines and commit messages of
-   *every* commit in the range (`secrets.secret_shapes`, patches parsed like the push path) —
-   decides recover vs. withhold: neither a bundle nor a ref can be redacted, so a checkpoint that
-   contains a secret (added in one commit and removed in a later one included — the history is
-   replayed) is never recovered, never published.
-4. **Rebase** onto the current base (conflict → discard), and hand the result to the run as its
-   starting worktree state (`ctx["checkpoint"]`, plus `ctx["checkpoint_source"]` — the
-   checkpoint's tip before the rebase — and `ctx["checkpoint_onto"]` — the commit it was rebased onto).
-   The first git step that starts a work branch consumes all three, so a later git step does not reset
-   its branch to the checkpoint again. With a loop `base`, the recovered commits (since
-   `checkpoint_onto`) are rebased onto the fetched base; a conflict discards the checkpoint. The git step's branch start point uses them: the
-   recovered state wins over a fresh base, and over the remote work branch while that branch is
-   an ancestor of the checkpoint's *original* tip (the rebase rewrote the SHAs; the checkpoint
-   carries the pushed work plus the unpushed rounds); a diverged remote branch wins — the
-   checkpoint is stale then. All three context keys are engine-only: never from start variables or
-   persisted record vars, so a caller cannot pick the start commit and a stale value cannot
-   override a later git step's start point on resume.
+1. **Locate** the newest failed run of the issue whose record names a checkpoint; a `running` record only when its
+   liveness lease is gone. The search stops at a newer `pass`/`rejected` run of the issue (every older checkpoint is
+   stale). The start variables are on the record from the start, so a killed run carries its issue number.
+2. **Fetch + verify** the recorded sha from the recorded store; the checkpoint and the current base share history
+   (else discard; already contained → discard).
+3. **Protected paths**: a `block` or `decide` path of the project's push policy (ADR 0078) in the net change or in
+   any commit of the history discards the checkpoint — recovery has no decision to wait for.
+4. **Secret scan** (as above) → discard on a finding.
+5. **Rebase** onto the current base (conflict → discard) and hand the result to the run (`ctx["checkpoint"]`,
+   `checkpoint_source`, `checkpoint_onto` — engine-only, never from start or record variables). The first git step
+   that starts a work branch consumes them (rebasing onto a loop `base` if set; a diverged remote work branch wins)
+   and turns the snapshot commit back into uncommitted changes (`reset --mixed`): no fixed-date "run checkpoint"
+   commit reaches a pull request; the commit step commits the changes as usual.
 
-The loop then starts "fresh" with the recovered state in place: the builder sees the existing
-work, lint/test re-run, no step-skipping logic. Recovery is best effort end to end: any problem
-discards the checkpoint and the run starts from scratch. The refs live in the
-`refs/fabrikant/runs/` namespace family so no PR/CI can bind to them and tooling can tell them
-from real branches.
+A discarded checkpoint is a warning in the run log with its reason; the run starts from scratch. Recovery never
+fails a run.
+
+### Retention (minimal)
+
+A recovering run stores its own checkpoint at once and then deletes the source run's; a run that ends `pass` or
+`rejected` deletes its own and the one it recovered from (store entry and record fields). Checkpoints of failed runs
+that no later run picks up stay; the full policy is #493.
 
 ### Consequence for retry (ADR 0036)
 
-A retried run continues from the last checkpoint instead of from scratch — closing this issue's
-checkpoint gap is the prerequisite for giving the develop loop `retry` chains (ADR 0036: "`develop`
-only gets `retry` once that is clarified").
+A retried run continues from the last checkpoint instead of from scratch — the prerequisite for giving the develop
+loop `retry` chains.
 
 ## Consequences
 
-- On Kubernetes the failure bundle lives next to the run log in the run's storage; its durability
-  depends on the run-artifacts port that ADR 0075 still lacks (issue #141). Today only the WIP ref on
-  origin survives the loss of a node.
-- Liveness of a `running` source run uses the host-local `run_lease`; a cluster-wide lease is #51/#165.
-  Until then the "still alive" check is only reliable on one host.
+- Local (host, Docker sandbox) and Kubernetes both work: `directory` next to the run logs, `database` in the run store
+  every run job reaches. A pod death loses at most the in-flight step.
+- The checkpoint never leaves the installation in 0.3.0: no ref on the code host, no exception to the push service's
+  policy. Node loss with `directory` on node-local storage still loses it — hence `database` on Kubernetes.
+- Liveness of a `running` source run uses the run lease (#51/#165).
 
 ## Alternatives
 
-- **Persistent volume instead of the emptyDir worktree**: k8s-specific, does not cover host runs,
-  and still does not survive the node. Rejected as the primary mechanism.
-- **Bundle upload to object storage**: covers node loss, but adds a storage dependency and still
-  needs the secret scan and the resume logic — the local bundle next to the log is the smaller step
-  that closes the observed losses; object storage stays an option for the node-loss gap.
+- **WIP ref on the code host** (the first version of this ADR): publishes unreviewed agent output and needs a
+  push-policy exception; moved to the opt-in `codehost` adapter (#495).
+- **Persistent volume instead of the run worktree volume**: k8s-specific, does not cover host runs.
+- **Object storage only**: an extra dependency for every installation; an adapter later (#492).
