@@ -107,6 +107,25 @@ def test_run_vars_are_redacted(secret_env):
     assert out["vars"]["label"] == "ready to develop"
 
 
+def test_queued_vars_are_redacted(secret_env):
+    """Queued trigger variables (record['queued_vars']) carry untrusted payloads
+    (issue_body, pr_body, Slack alert_text) and persist before the run starts —
+    a registered secret inside them must be masked like in `vars`."""
+    rec = {
+        "id": "t",
+        "queued_vars": {
+            "issue_number": "42",
+            "issue_body": f"body with {SECRET} inside",
+            "alert_text": f"hilfe {SECRET}",
+        },
+    }
+    out = secrets._redact_record(rec)
+    assert SECRET not in str(out)
+    assert "[REDACTED]" in out["queued_vars"]["issue_body"]
+    assert "[REDACTED]" in out["queued_vars"]["alert_text"]
+    assert out["queued_vars"]["issue_number"] == "42"
+
+
 def test_secrets_does_not_iterate_environ(monkeypatch):
     """Hotpath darf os.environ nicht iterieren (Issue #13: Segfault-Hazard)."""
 

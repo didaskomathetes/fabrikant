@@ -252,3 +252,43 @@ def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     _, body = _req(f"{sched_url}/api/schedule")
     est = {e["loop"]: e["est"] for e in body["queue"]["queued"]}
     assert est == {"cronloop": "now", "manualloop": "worker"}
+
+
+def test_queue_trigger_snapshot_refines_persisted_queued_est(sched_url, monkeypatch):
+    """Persistierter queued Trigger-Record + Pool-Snapshot (gleicher Key): der
+    Snapshot überschreibt die `slot`-Schätzung des Records mit der FIFO-Schätzung
+    (kein Duplikat, kein `slot` für einen im Pool wartenden Trigger-Run)."""
+    from helpers import put_run
+
+    from fabrikant import server
+
+    put_run(
+        "sched",
+        {
+            "id": "r-queued-cron",
+            "project": "sched",
+            "loop": "cronloop",
+            "trigger": "cron",
+            "note": "",
+            "status": "queued",
+            "queued_vars": {},
+            "started": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    monkeypatch.setattr(server, "pool_status", lambda: {"workers": 2, "busy": 1, "queue": 2})
+    monkeypatch.setattr(
+        server,
+        "queued_trigger_snapshot",
+        lambda: [
+            {"project": "sched", "loop": "cronloop", "trigger": "cron", "enqueued_at": 100.0},
+            {"project": "sched", "loop": "manualloop", "trigger": "file", "enqueued_at": 200.0},
+        ],
+    )
+    _, body = _req(f"{sched_url}/api/schedule")
+    queued = body["queue"]["queued"]
+    cron_entries = [e for e in queued if e["loop"] == "cronloop"]
+    assert len(cron_entries) == 1
+    assert cron_entries[0]["id"] == "r-queued-cron"
+    assert cron_entries[0]["est"] == "now"  # Snapshot (busy 1 + FIFO 0 < 2 workers), nicht "slot"
+    est = {e["loop"]: e["est"] for e in queued}
+    assert est == {"cronloop": "now", "manualloop": "worker"}

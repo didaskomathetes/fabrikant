@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
 from .decisions import spec_change, staleness
-from .engine import _safe_run, start_priority_run
+from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
 from .hosting import (
     Issue,
@@ -606,9 +606,31 @@ class Scheduler(threading.Thread):
         if not on_start:
             _safe_run(name, lname, "cron")
             return
-        done = threading.Event()
+        # Restart: a cron run requeued at server start from its persisted `queued`
+        # record covers this start fire — gate on its completion instead of firing
+        # a second on_start run (or releasing the gate via the in-memory dedup).
+        done = restart_cron_gate(name, lname)
+        if done is None and self._active_cron_run(name, lname):
+            done = inflight_trigger_event(name, lname, "cron") or threading.Event()
+        fire_start = done is None
+        if fire_start:
+            done = threading.Event()
         self._start_gates.setdefault(name, []).append((done, time.monotonic() + START_GATE_MAX_S))
-        _safe_run(name, lname, "cron", done=done)
+        if fire_start:
+            _safe_run(name, lname, "cron", done=done)
+
+    def _active_cron_run(self, name: str, lname: str) -> bool:
+        """A queued/running cron run of the loop exists (e.g. requeued at server start,
+        before its gate was registered — still queued in the pool). Store unreadable → False
+        (the regular fire path; `record_cron_fire` above already touched the store)."""
+        try:
+            records = STORE.load_records(name)
+        except (OSError, RunStoreError):
+            return False
+        return any(
+            rec.get("loop") == lname and rec.get("trigger") == "cron" and rec.get("status") in ("queued", "running")
+            for rec in records
+        )
 
     def _start_gate_open(self, name: str) -> bool:
         """True if no `on_start` fires of the project are running any more (or their wait time is over)."""
