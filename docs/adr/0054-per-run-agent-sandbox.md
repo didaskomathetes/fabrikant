@@ -284,6 +284,12 @@ operator-configured names (`FABRIKANT_SANDBOX_IMAGE_<NAME>`) as `sandbox.image`.
   | project `sandbox.image` | spec (name only) | every isolated step of the project without its own `image:` |
   | `FABRIKANT_SANDBOX_IMAGE` | operator | everything else |
 
+- **Interim mapping (decided 2026-12-13).** The name-to-reference mapping through one
+  `FABRIKANT_SANDBOX_IMAGE_<NAME>` per name is interim. An explicit stack table in the installation config,
+  mapping names directly to digest-pinned references with exact lookups, replaces it (#479). The
+  environment variables are removed with 1.0.0. The spec syntax (`image: <name>`, `sandbox.image`) stays
+  compatible. How the installation default fits into the table is decided there.
+
 - **Only where the step runs isolated.** A shell step needs `sandboxed: true`; an agent step a backend
   (its legacy `cmd` runs on the host). With the sandbox on, an unconfigured name or `image:` on a shell
   step that runs on the host is a validation error; with the sandbox off, or for an agent step that may

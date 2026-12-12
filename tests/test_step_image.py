@@ -192,3 +192,19 @@ def test_shell_step_on_the_host_notes_the_ignored_image(sandbox_off, tmp_path):
     result = _step_shell({"worktree": str(tmp_path)}, {"type": "shell", "cmd": "true", "image": "godot"}, lines.append)
     assert result["ok"]
     assert any(_t("steps.shell.step_image_ignored_on_host", name="godot") in line for line in lines)
+
+
+def test_image_on_an_agent_step_with_a_backend_is_a_warning_with_the_sandbox_off(sandbox_off, monkeypatch, tmp_path):
+    monkeypatch.setenv(_GODOT_VAR, _GODOT_REF)
+    step = {"type": "agent", "prompt": "x", "backend": "codex", "image": "godot"}
+    assert specs._validate_step_common(step, "s") == []
+    assert specs.identity_warnings(_spec(step, tmp_path)) == [
+        _t("specs.step_image_agent_sandbox_off_warning", where=_LOCATION)
+    ]
+
+
+def test_image_on_an_agent_step_with_a_backend_is_silent_with_the_sandbox_on(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(_GODOT_VAR, _GODOT_REF)
+    step = {"type": "agent", "prompt": "x", "backend": "codex", "image": "godot"}
+    assert specs.identity_warnings(_spec(step, tmp_path)) == []

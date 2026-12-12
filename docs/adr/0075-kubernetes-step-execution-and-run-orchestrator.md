@@ -96,8 +96,8 @@ execution with an empty workspace (today `sandboxed:` is rejected there).
 **Optional per-step image.** Steps need different tools (#65). A step may set `image: <name>`, a name
 the operator configured (an allowlist mapping names to references pinned by digest), never a reference:
 specs can come from a target repository (ADR 0047), and an image reference from there would be code
-execution with the cluster's pull credentials. Without `image:` the installation's default image
-applies.
+execution with the cluster's pull credentials. Without `image:` the project's `sandbox.image` applies,
+and without that the installation default (`FABRIKANT_SANDBOX_IMAGE`); see ADR 0054, addition 2026-12-11.
 
 **Services.** Checks that need a database, a cache or the project's own server (#80) get them as
 sidecar containers of the execution's pod (locally: containers on the run's network), under the same
@@ -339,7 +339,8 @@ ADR 0035/0036 (cancelled outcome), ADR 0054 (runtime port, image allowlist, isol
    `image:` applies to agent steps as well as shell steps.~~ Answered 2026-12-11: the mapping lives in the
    deployment's environment, one `FABRIKANT_SANDBOX_IMAGE_<NAME>` per name; `image:` applies to agent steps
    as well (backend-specific images), with precedence step > project > installation default — see ADR 0054,
-   amendment 2026-12-09 and its 2026-12-11 addition.
+   amendment 2026-12-09 and its 2026-12-11 addition. The environment mapping is interim: an explicit stack
+   table in the installation config replaces it (#479).
 2. Declaration format of services (#80).
 3. Name and schema of the orchestrator step type for relay.
 4. Size limits of the run log in the database, and when object storage is needed.

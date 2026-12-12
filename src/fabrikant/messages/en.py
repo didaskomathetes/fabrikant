@@ -616,6 +616,7 @@ MESSAGES: dict[str, str] = {
     "specs.step_image_on_host": "{where}: image applies only to isolated executions, but this shell step runs on the host — add sandboxed: true or remove image",
     "specs.step_image_on_host_warning": "{where}: image is ignored: this shell step runs on the host (no sandboxed: true) — a spec error once the sandbox is on",
     "specs.step_image_legacy_agent_warning": "{where}: image is ignored if this agent step runs its legacy cmd on the host — name a backend (or set {env_var}) so it runs in the sandbox",
+    "specs.step_image_agent_sandbox_off_warning": "{where}: image is ignored: the sandbox is off (FABRIKANT_SANDBOX), so this agent step runs its backend on the host",
     "specs.loops_at_least_one_loop": "loops: at least one loop required",
     "specs.poll_must_be_a_finite": "{where}: poll must be a finite number >= 0 (seconds) (is {value!r})",
     "specs.must_be_an_integer_1": "{where}: {key} must be an integer >= 1 (is {value!r})",

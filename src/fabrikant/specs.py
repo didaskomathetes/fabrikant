@@ -607,6 +607,18 @@ def _image_may_be_ignored_by_legacy_agent(st: dict) -> bool:
     )
 
 
+def _image_ignored_by_unsandboxed_agent(st: dict) -> bool:
+    """An agent step with a backend names an ``image`` while the sandbox is off: it then runs its backend CLI on
+    the host, where no image applies (#163). The legacy-``cmd`` case has its own warning
+    (:func:`_image_may_be_ignored_by_legacy_agent`)."""
+    return (
+        st.get("type") == "agent"
+        and bool(sandbox.step_image_name(st))
+        and not sandbox.sandbox_enabled()
+        and not _image_may_be_ignored_by_legacy_agent(st)
+    )
+
+
 def identity_warnings(spec: dict) -> list[str]:
     """Deprecated step-level ``protected`` key (protected branches are a project setting now:
     ``protected_branches``); push branch templates with variables a trigger does not provide
@@ -640,6 +652,8 @@ def _host_image_warnings(spec: dict) -> list[str]:
             found.append(_t("specs.step_image_on_host_warning", where=where))
         if _image_may_be_ignored_by_legacy_agent(st):
             found.append(_t("specs.step_image_legacy_agent_warning", where=where, env_var=BACKEND_ENV_VAR))
+        if _image_ignored_by_unsandboxed_agent(st):
+            found.append(_t("specs.step_image_agent_sandbox_off_warning", where=where))
     return found
 
 
