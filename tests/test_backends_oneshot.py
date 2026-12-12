@@ -191,6 +191,11 @@ class _RecordingExecution:
     def __init__(self, error: str | Exception = "") -> None:
         self.error = error
         self.calls: list[str] = []
+        self.diag: dict = {}
+
+    def diagnostics(self) -> dict:
+        self.calls.append("diagnostics")
+        return self.diag
 
     def finish(self) -> bool:
         from fabrikant import sandbox
@@ -247,7 +252,8 @@ def test_cancel_discards_sandbox_exchange(tmp_path):
     execution = _RecordingExecution()
     be._sessions[sid]["execution"] = execution
     be.cancel(sid, str(tmp_path))
-    assert execution.calls == ["discard"] and "execution" not in be._sessions[sid]
+    # Diagnostics are captured before the discard (#427), then the execution is dropped, not finished.
+    assert execution.calls == ["diagnostics", "discard"] and "execution" not in be._sessions[sid]
 
 
 def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
@@ -472,3 +478,163 @@ def test_cap_tool_arg_leaves_non_strings_untouched(value):
     from fabrikant.backends._oneshot import cap_tool_arg
 
     assert cap_tool_arg(value) is value
+
+
+# ── partial-buffer flush + byte-level liveness (#427) ──
+
+
+class _HangBackend(OneShotCliBackend):
+    """Prints a marker (stdout + stderr), then hangs silently."""
+
+    name = "hang"
+
+    def _cli(self) -> str:
+        return sys.executable
+
+    def _build_cmd(self) -> list[str]:
+        script = (
+            "import sys, time; sys.stdin.read();"
+            "sys.stdout.write('partial-stdout-marker\\n'); sys.stdout.flush();"
+            "sys.stderr.write('partial-stderr-marker\\n'); sys.stderr.flush();"
+            "time.sleep(30)"
+        )
+        return [sys.executable, "-c", script]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+
+class _ChattyBackend(OneShotCliBackend):
+    """Prints a line every 0.2 s for ~4 s: total age passes `stale_after`, idle never does."""
+
+    name = "chatty"
+
+    def _cli(self) -> str:
+        return sys.executable
+
+    def _build_cmd(self) -> list[str]:
+        script = (
+            "import sys, time; sys.stdin.read();"
+            "[(sys.stdout.write(f'tick {i}\\n'), sys.stdout.flush(), time.sleep(0.2)) for i in range(20)]"
+        )
+        return [sys.executable, "-c", script]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+
+def _wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+def test_silent_session_fails_stale_retryable_with_partial_output(tmp_path):
+    """#427: a CLI that printed then went silent fails after `stale_after` idle seconds —
+    retryable, and the partial stdout/stderr tails ride along instead of being discarded."""
+    be = _HangBackend(stale_after=1)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+        result = {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = be.poll(sid, str(tmp_path))
+            if result["status"] == "failed":
+                break
+            time.sleep(0.1)
+        assert result["status"] == "failed" and result.get("retryable") is True
+        assert "inaktiv" in result["text"] or "inactive" in result["text"]
+        assert "partial-stdout-marker" in result["stdout_tail"]
+        assert "partial-stderr-marker" in result["stderr_tail"]
+        assert result["output_bytes"] > 0 and result["idle_s"] >= 1
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_printing_session_is_not_stale_despite_total_age(tmp_path):
+    """Byte-level liveness: steady output keeps the session alive past `stale_after` total age."""
+    be = _ChattyBackend(stale_after=1)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        started = time.monotonic()
+        result = {"status": "running"}
+        while time.monotonic() - started < 2.5 and result["status"] == "running":
+            result = be.poll(sid, str(tmp_path))
+            time.sleep(0.1)
+        assert time.monotonic() - started >= 2.5  # well past stale_after=1 of total age
+        assert result["status"] == "running"
+        assert be.partial_output(sid)["output_bytes"] > 0
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_cancel_flushes_partial_output(tmp_path):
+    """cancel() (the step-timeout path) snapshots the drain before the kill and keeps it
+    retrievable via `partial_output()` — including pod diagnostics captured pre-discard."""
+    be = _HangBackend(stale_after=900)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    execution.diag = {"pod": "p1", "phase": "Running", "containers": [], "log_tail": "pod-line"}
+    be._sessions[sid]["execution"] = execution
+    assert _wait_for(lambda: "partial-stderr-marker" in be.partial_output(sid).get("stderr_tail", ""))
+    be.cancel(sid, str(tmp_path))
+    partial = be.partial_output(sid)
+    assert "partial-stdout-marker" in partial["stdout_tail"]
+    assert "partial-stderr-marker" in partial["stderr_tail"]
+    assert partial["pod_diagnostics"]["log_tail"] == "pod-line"
+    assert execution.calls == ["diagnostics", "discard"]  # captured before the pod is deleted
+
+
+def test_failed_terminal_result_carries_stdout_tail_and_diagnostics(tmp_path):
+    """Exit ≠ 0: the failed result carries the stdout tail (not only stderr) and the pod
+    diagnostics captured before `finish()` deleted the pod."""
+
+    class _BoomBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); print('boom-stdout'); sys.exit(3)"]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done" if returncode == 0 else "failed", "text": "boom"}
+
+    be = _BoomBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    execution.diag = {"pod": "p2", "phase": "Failed", "containers": [], "log_tail": ""}
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 3
+    assert "boom-stdout" in r["stdout_tail"]
+    assert r["pod_diagnostics"]["pod"] == "p2"
+    assert execution.calls == ["diagnostics", "finish"]  # read before finish() stops the execution
+
+
+def test_diagnostics_failure_and_unknown_session_are_empty(tmp_path):
+    """Best-effort contract: a raising/non-dict `diagnostics()` yields `{}`, and an unknown
+    session has no partial output."""
+    be = _EnvBackend()
+    be.create_task(str(tmp_path), "t")
+    assert be.partial_output("no-such-session") == {}
+    assert be._diagnostics_of(None) == {}
+
+    class _Raising:
+        def diagnostics(self):
+            raise RuntimeError("pod gone")
+
+    class _Odd:
+        def diagnostics(self):
+            return "not-a-dict"  # type: ignore[return-value]
+
+    assert be._diagnostics_of(_Raising()) == {}
+    assert be._diagnostics_of(_Odd()) == {}

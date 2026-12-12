@@ -412,8 +412,9 @@ class OpenCodeCliBackend(OneShotCliBackend):
         ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
         return self._resolved_target().billing()
 
-    def _stale_after(self) -> int | None:
-        return None  # local models are slow; the limit is the step timeout
+    # No `_stale_after` override: the base class's byte-level liveness applies (#427) —
+    # a session that has printed nothing for `stale_after` seconds is stalled and
+    # retryable, however long producing output takes in total (local models stay safe).
 
     def _egress_host(self) -> str:
         # The refused connection's host, for the egress refusal hint: the http connection's endpoint host, or

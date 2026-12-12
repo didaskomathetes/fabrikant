@@ -114,6 +114,21 @@ class KubernetesRuntime:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
 
+    def diagnostics(self, session_id: str) -> dict:
+        """Failure evidence of the session's pod (log tail + container statuses), best effort.
+
+        Read *before* :meth:`stop` deletes the pod — afterwards `kubectl logs` shows
+        nothing (issue #427). Any cluster error yields an empty dict: diagnostics must
+        never mask (or add) a failure of the step itself."""
+        name = manifests.pod_name(session_id)
+        try:
+            return cluster.pod_diagnostics(
+                runtime_api(self.settings), self.settings.namespace, name, manifests.CONTAINER
+            )
+        except Exception as e:  # noqa: BLE001 — config, API and transport errors alike
+            log.warning(t("k8s.runtime.diagnostics_failed", session_id=session_id, error=e))
+            return {}
+
     def stop(self, session_id: str) -> None:
         selector = manifests.selector(self.settings, session_id)
         self._delete(selector)

@@ -115,6 +115,71 @@ def test_agent_timeout_without_text_or_tools_is_plain(monkeypatch):
     assert "Tools:" not in res["summary"]
 
 
+def test_agent_timeout_flushes_partial_output_and_classifies_transient(monkeypatch):
+    """#427: on timeout the partial buffer (stdout tail, idle/byte counts, pod diagnostics)
+    is flushed into the run log/record instead of discarded; a silent-for-`stale_after`
+    one-shot session classifies `transient` (evidence), not `unknown`."""
+    emits: list[str] = []
+
+    class _TimeoutCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {
+                "stdout_tail": "event before the hang",
+                "stderr_tail": "",
+                "idle_s": 1000.0,
+                "output_bytes": 1234,
+                "pod_diagnostics": {
+                    "pod": "fab-exec-x",
+                    "phase": "Running",
+                    "containers": [{"name": "sandbox", "restart_count": 0, "ready": True, "running": True}],
+                    "log_tail": "still running in the pod",
+                },
+            }
+
+    fake = _TimeoutCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    joined = "\n".join(emits)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "partial output 1234 bytes (idle 1000s)" in res["summary"]
+    assert res["output"] == "event before the hang"
+    assert res["pod_diagnostics"]["pod"] == "fab-exec-x"
+    assert "agent stdout (end):" in joined and "event before the hang" in joined
+    assert "agent partial output: 1234 bytes, idle 1000s at timeout" in joined
+    assert "still running in the pod" in joined
+
+
 def test_agent_done_returns_output_and_usage(monkeypatch):
     done = {
         "status": "done",
@@ -866,6 +931,68 @@ def test_session_failed_without_exit_info_keeps_old_shape():
     assert res["summary"] == "agent session failed: boom (session s1)"
     assert "exit_code" not in res and "output" not in res
     assert lines == []
+
+
+def test_session_failed_emits_stdout_tail_and_pod_diagnostics():
+    """#427: a stale/failed one-shot session's partial stdout and pod evidence (OOMKilled,
+    restarts, log tail) reach the run log; stderr stays the preferred `output`."""
+    lines: list[str] = []
+    last = {
+        "status": "failed",
+        "retryable": True,
+        "text": "hang inactive",
+        "stdout_tail": "last JSONL event before the hang",
+        "stderr_tail": "panic at the end",
+        "pod_diagnostics": {
+            "pod": "fab-exec-abc",
+            "phase": "Failed",
+            "containers": [
+                {
+                    "name": "sandbox",
+                    "restart_count": 2,
+                    "ready": False,
+                    "terminated": {"reason": "OOMKilled", "exit_code": 137, "message": "killed"},
+                },
+                {"name": "sidecar", "restart_count": 0, "ready": True, "running": True},
+                "junk-entry",
+            ],
+            "init_containers": [
+                {
+                    "name": "gate",
+                    "restart_count": 0,
+                    "ready": False,
+                    "waiting": {"reason": "ErrImagePull", "message": ""},
+                }
+            ],
+            "log_tail": "pod log line",
+        },
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {"model": "m"}, lines.append)
+    joined = "\n".join(lines)
+    assert "agent stdout (end):" in joined and "last JSONL event before the hang" in joined
+    assert "agent stderr (end):" in joined and "panic at the end" in joined
+    assert "agent pod: fab-exec-abc phase=Failed" in joined
+    assert "sandbox: restarts=2 terminated=OOMKilled exit=137" in joined
+    assert "sidecar: no failure state" in joined
+    assert "gate: waiting=ErrImagePull" in joined
+    assert "pod log (end):" in joined and "pod log line" in joined
+    assert res["output"] == "panic at the end"  # stderr preferred for `output`
+    assert res["failure_kind"] == "transient"  # retryable stale session
+
+
+def test_session_failed_stdout_only_becomes_output_without_stderr():
+    """No stderr: the flushed stdout tail is the evidence that lands in `output`."""
+    lines: list[str] = []
+    last = {"status": "failed", "text": "boom", "stdout_tail": "only-stdout-evidence"}
+    res = agent_step._session_failed(last, "s1", {}, lines.append)
+    assert res["output"] == "only-stdout-evidence"
+    assert any("only-stdout-evidence" in line for line in lines)
+
+
+def test_pod_diagnostics_lines_log_error_and_empty():
+    assert agent_step._pod_diagnostics_lines({}) == []
+    lines = agent_step._pod_diagnostics_lines({"pod": "p", "phase": "", "log_error": "404 Not Found", "log_tail": ""})
+    assert lines == ["  agent pod: p phase=?", "    pod log unreadable: 404 Not Found"]
 
 
 def test_session_failed_truncated_text_is_marked_and_starts_at_a_word():

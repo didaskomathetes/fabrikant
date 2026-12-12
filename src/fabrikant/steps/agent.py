@@ -196,6 +196,61 @@ def _context_exhausted(sid: str, emit) -> Failure:
     return Failure(FailureKind.OUTCOME)
 
 
+def _pod_diagnostics_lines(diag: dict) -> list[str]:
+    """Pod failure evidence (`pod_diagnostics`, captured before the pod was deleted) → run-log lines:
+    phase, per-container restart count / terminated reason (e.g. `OOMKilled`), then the log tail."""
+    lines: list[str] = []
+    phase = str(diag.get("phase") or "")
+    pod = str(diag.get("pod") or "")
+    if pod or phase:
+        lines.append(f"  agent pod: {pod} phase={phase or '?'}".rstrip())
+    for group in ("containers", "init_containers"):
+        for st in diag.get(group) or []:
+            if not isinstance(st, dict):
+                continue
+            notes = []
+            if st.get("restart_count"):
+                notes.append(f"restarts={st['restart_count']}")
+            term_raw = st.get("terminated")
+            term = term_raw if isinstance(term_raw, dict) else {}
+            if term.get("reason"):
+                notes.append(f"terminated={term['reason']} exit={term.get('exit_code')}")
+            wait_raw = st.get("waiting")
+            wait = wait_raw if isinstance(wait_raw, dict) else {}
+            if wait.get("reason"):
+                notes.append(f"waiting={wait['reason']}")
+            lines.append(f"    {st.get('name', '?')}: {' '.join(notes) if notes else 'no failure state'}")
+    if err := str(diag.get("log_error") or ""):
+        lines.append(f"    pod log unreadable: {err}")
+    if tail := _redact(str(diag.get("log_tail") or "")):
+        lines.append("    pod log (end):")
+        lines.extend(f"    {line}" for line in tail.splitlines())
+    return lines
+
+
+def _emit_failure_evidence(emit, evidence: dict) -> str:
+    """Partial CLI output + pod diagnostics into the run log (#427); returns the combined tail for `output`.
+
+    Emits stdout/stderr tails (redacted) and pod diagnostics when present. The returned
+    text prefers stderr (the crash cause usually sits there), then stdout — at most one
+    of them becomes the step's `output`, both always reach the log."""
+    stdout_tail = _redact(str(evidence.get("stdout_tail") or ""))
+    stderr_tail = _redact(str(evidence.get("stderr_tail") or ""))
+    if stdout_tail:
+        emit("  agent stdout (end):")
+        for line in stdout_tail.splitlines():
+            emit(f"    {line}")
+    if stderr_tail:
+        emit("  agent stderr (end):")
+        for line in stderr_tail.splitlines():
+            emit(f"    {line}")
+    diag = evidence.get("pod_diagnostics")
+    if isinstance(diag, dict) and diag:
+        for line in _pod_diagnostics_lines(diag):
+            emit(line)
+    return stderr_tail or stdout_tail
+
+
 def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record —
@@ -210,10 +265,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
-    if tail := _redact(str(last.get("stderr_tail") or "")):
-        emit("  agent stderr (end):")
-        for line in tail.splitlines():
-            emit(f"    {line}")
+    if tail := _emit_failure_evidence(emit, last):
         extra["output"] = _cap(tail)
     elif model_output := str(last.get("model_output") or ""):
         extra["output"] = _cap(model_output)
@@ -532,6 +584,15 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                         FailureKind.TRANSIENT,
                         usage=usage,
                     )
+                # Flush the partial buffer (#427): what the CLI printed before the kill
+                # (stdout/stderr tails, idle time, pod diagnostics) goes into the log
+                # and the record instead of being discarded with the drain buffer.
+                partial_fn = getattr(be, "partial_output", None)
+                partial = partial_fn(sid) if callable(partial_fn) else {}
+                if not isinstance(partial, dict):
+                    partial = {}
+                evidence = {**last, **{k: v for k, v in partial.items() if v}}
+                tail = _emit_failure_evidence(emit, evidence)
                 last_txt = (last.get("text") or "").strip()
                 tools = last.get("tools") or []
                 extra = ""
@@ -539,10 +600,25 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     extra += f" · last text: {last_txt[:160]}"
                 if tools:
                     extra += f" · Tools: {', '.join(tools[:8])}"
+                idle_s = float(evidence.get("idle_s") or 0)
+                nbytes = int(evidence.get("output_bytes") or 0)
+                if nbytes or evidence.get("stdout_tail") or evidence.get("stderr_tail"):
+                    emit(f"  agent partial output: {nbytes} bytes, idle {idle_s:.0f}s at timeout")
+                    extra += f" · partial output {nbytes} bytes (idle {idle_s:.0f}s)"
+                kind = progress.timeout_kind(time.time(), stale_after, observable=not isinstance(be, OneShotCliBackend))
+                if kind is FailureKind.UNKNOWN and idle_s >= stale_after:
+                    # Byte-level evidence: the CLI was silent for the full staleness
+                    # window — a stalled session, not slow work (retryable/transient).
+                    kind = FailureKind.TRANSIENT
+                result_extra: dict = {"usage": usage}
+                if tail:
+                    result_extra["output"] = _cap(tail)
+                if isinstance(evidence.get("pod_diagnostics"), dict) and evidence["pod_diagnostics"]:
+                    result_extra["pod_diagnostics"] = evidence["pod_diagnostics"]
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
-                    progress.timeout_kind(time.time(), stale_after, observable=not isinstance(be, OneShotCliBackend)),
-                    usage=usage,
+                    kind,
+                    **result_extra,
                 )
             if last["status"] != "done":
                 continue  # Retry path (transient error) → next for iteration
