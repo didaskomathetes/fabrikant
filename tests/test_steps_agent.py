@@ -1225,6 +1225,34 @@ def test_session_failed_stdout_only_becomes_output_without_stderr():
     assert any("only-stdout-evidence" in line for line in lines)
 
 
+def test_session_failed_prose_failure_prefers_model_output_over_stdout_tail():
+    """A real opencode_cli prose failure carries `stdout_tail` (raw JSONL events,
+    attached by `poll`). The record `output` must still start with the extracted
+    model prose — pr_review's verdict salvage parses it from there and cannot parse
+    concatenated JSONL — while the JSONL tail still reaches the run log."""
+    from fabrikant.steps.review import _parse_verdict
+
+    lines: list[str] = []
+    prose = '{"verdict": "approved", "findings": [], "summary": "looks good"}'
+    jsonl_tail = json.dumps({"type": "text", "part": {"type": "text", "text": prose}})
+    last = {
+        "status": "failed",
+        "text": prose,
+        "exit_code": 1,
+        "stderr_tail": "",
+        "stdout_tail": jsonl_tail,
+        "idle_s": 1.0,
+        "output_bytes": 123,
+        "model_output": prose,
+        "prose_failure": True,
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {}, lines.append)
+    assert res["prose_failure"] is True
+    assert res["output"].startswith(prose)
+    assert _parse_verdict(res["output"]) is not None  # verdict salvage survives the stdout tail
+    assert any(jsonl_tail in line for line in lines)  # … but the JSONL still reaches the run log
+
+
 def test_session_failed_truncated_text_is_marked_and_starts_at_a_word():
     """A text longer than the failure budget is cut with a leading ellipsis that
     starts at a word boundary — the summary must not begin mid-word (observed:

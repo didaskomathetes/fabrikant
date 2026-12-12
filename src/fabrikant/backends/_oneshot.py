@@ -428,11 +428,16 @@ class OneShotCliBackend:
         # the status summary survives even when the bounded `stderr_tail` cuts it off; only
         # when the client wrote none do we ask the still-live execution (a second read of a
         # deleted pod would only add misleading `… unavailable` lines).
+        stderr_diagnostics = _pod_diagnostics_from_stderr(err)
         if rc != 0 and (
-            diagnostics := _pod_diagnostics_from_stderr(err)
+            diagnostics := stderr_diagnostics
             or (self._execution_diagnostics(execution) if execution is not None else "")
         ):
             partial = {**partial, "execution_diagnostics": diagnostics}
+        # The diagnostics are fabrikant-added, not CLI stderr: parse without them (a
+        # prose-only exit is only recognized on empty stderr — `opencode_cli._parse`),
+        # while `_with_exit` below keeps the full stderr for `stderr_tail`.
+        parse_err = err.split(POD_DIAGNOSTICS_MARKER, 1)[0] if stderr_diagnostics else err
         if execution is not None:
             # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
             # host whose changes remain after an error). As before the port, a missing result is not an
@@ -456,7 +461,7 @@ class OneShotCliBackend:
                 **partial,
             }
             return self._with_exit(failure, rc, err)
-        parsed = self._annotate_refusal(self._parse(out, err, rc))
+        parsed = self._annotate_refusal(self._parse(out, parse_err, rc))
         if parsed.get("status") == "failed":
             parsed = {**parsed, **{k: v for k, v in partial.items() if v}}
         return self._with_exit(parsed, rc, err)

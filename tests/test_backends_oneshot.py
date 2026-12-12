@@ -742,6 +742,60 @@ def test_poll_extracts_pod_diagnostics_from_untruncated_stderr(tmp_path):
     assert execution.calls == ["finish"]  # never re-queried after the client deleted the pod
 
 
+def test_poll_pod_diagnostics_do_not_mask_prose_failure(tmp_path):
+    """Regression: the k8s client appends `fabrikant pod diagnostics:` to stderr on a
+    non-zero exit. `poll` must strip that block before `_parse` — `opencode_cli._parse`
+    only marks a prose-only exit (`prose_failure`/`model_output`) on empty stderr, so
+    the diagnostics would otherwise silently disable the prose retry/verdict salvage
+    in exactly the sandboxed runs. The full stderr still lands in `stderr_tail`."""
+    import json
+
+    from fabrikant.backends.opencode_cli import OpenCodeCliBackend
+
+    prose = '{"verdict": "approved", "findings": [], "summary": "looks good"}'
+    event = json.dumps({"type": "text", "part": {"type": "text", "text": prose}})
+
+    class _ProsePodBackend(OpenCodeCliBackend):
+        """Real opencode_cli `_parse`, but the subprocess plays CLI + k8s client."""
+
+        def _cli(self) -> str:
+            return sys.executable
+
+        def _env(self) -> dict:
+            return {}
+
+        def create_task(self, workdir, title, permissions=None):
+            return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read();"
+                f"sys.stdout.write({event!r} + chr(10)); sys.stdout.flush();"
+                "sys.stderr.write('fabrikant pod diagnostics:\\nfab-exec:\\nphase=Failed\\n"
+                "sandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\\n');"
+                "sys.exit(1)"
+            )
+            return [sys.executable, "-c", script]
+
+    be = _ProsePodBackend(model="lan/qwen")
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 1
+    assert r["prose_failure"] is True
+    assert prose in r["model_output"]
+    assert prose in r["text"] and "OOMKilled" not in r["text"]  # reason is the prose, not the diagnostics
+    assert "OOMKilled" in r["execution_diagnostics"] and "restartCount=1" in r["execution_diagnostics"]
+    assert "fabrikant pod diagnostics:" in r["stderr_tail"]  # full stderr kept for the tail
+    assert execution.calls == ["finish"]
+
+
 def test_unknown_session_partial_output_is_empty(tmp_path):
     """An unknown session has no partial output (best-effort snapshot contract)."""
     be = _EnvBackend()

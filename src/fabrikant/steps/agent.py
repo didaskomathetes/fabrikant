@@ -277,16 +277,20 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
 
     The failure text is cut ONCE, at the end: the backends already trim their `text`
     (last ``_FAILURE_TEXT_CHARS``, see `_FAILURE_TEXT_MAX` in the opencode CLI) — a second
-    cut at the front showed a fragment starting mid-word. Without stderr, model prose
-    (`model_output`) goes into `output` — the caller (pr_review) can still try to parse a
-    verdict from it."""
+    cut at the front showed a fragment starting mid-word. For a prose failure, the extracted
+    model prose (`model_output`) goes into `output` ahead of the raw tails — the caller
+    (pr_review) can still try to parse a verdict from it."""
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
     # Record `output`: preferred tail (or model prose) *plus* the triage evidence
     # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
     tail = _emit_failure_evidence(emit, last)
-    base = tail or str(last.get("model_output") or "")
+    model_output = str(last.get("model_output") or "")
+    # A prose failure's extracted prose wins over the raw stdout tail (JSONL events):
+    # the caller (pr_review) parses its verdict from `output`, which concatenated
+    # JSONL events would defeat — the tail still reaches the run log above.
+    base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
     if record := _record_evidence(last, base):
         extra["output"] = _cap(record)
     liveness = _emit_liveness(emit, last)
