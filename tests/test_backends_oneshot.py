@@ -191,11 +191,6 @@ class _RecordingExecution:
     def __init__(self, error: str | Exception = "") -> None:
         self.error = error
         self.calls: list[str] = []
-        self.diag: dict = {}
-
-    def diagnostics(self) -> dict:
-        self.calls.append("diagnostics")
-        return self.diag
 
     def finish(self) -> bool:
         from fabrikant import sandbox
@@ -252,8 +247,7 @@ def test_cancel_discards_sandbox_exchange(tmp_path):
     execution = _RecordingExecution()
     be._sessions[sid]["execution"] = execution
     be.cancel(sid, str(tmp_path))
-    # Diagnostics are captured before the discard (#427), then the execution is dropped, not finished.
-    assert execution.calls == ["diagnostics", "discard"] and "execution" not in be._sessions[sid]
+    assert execution.calls == ["discard"] and "execution" not in be._sessions[sid]
 
 
 def test_cancel_stops_sandbox_container(monkeypatch, tmp_path):
@@ -532,6 +526,49 @@ def _wait_for(predicate, timeout=10.0):
     return predicate()
 
 
+def test_pipe_drain_snapshot_bounds_tail_and_closes_pipes():
+    """ADR 0081 nits: snapshot slices the bounded tail (not the whole buffer) and the
+    reader threads close the pipes after EOF (like communicate() did) — streams
+    without close() are tolerated. Covers the fallback-free incremental path."""
+    import subprocess
+
+    from fabrikant.backends._oneshot import STDOUT_TAIL_CHARS, _PipeDrain
+
+    class _Stream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+            self.closed = False
+
+        def read1(self, _size):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        read = read1
+
+        def close(self):
+            self.closed = True
+
+    class _NoCloseStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        def read(self, _size=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    out_stream = _Stream([b"x" * 20000, b"\nEND-MARKER\n"])
+    err_stream = _NoCloseStream([b"err-line\n"])
+    proc = types.SimpleNamespace(stdout=out_stream, stderr=err_stream, wait=lambda: 0)
+    drain = _PipeDrain(cast("subprocess.Popen", proc))  # duck-typed process double
+    assert drain.join(timeout=5)
+    snap = drain.snapshot()
+    assert snap["output_bytes"] == 20000 + len(b"\nEND-MARKER\n") + 9
+    assert snap["stdout_tail"].endswith("END-MARKER")
+    assert len(snap["stdout_tail"]) <= STDOUT_TAIL_CHARS
+    assert snap["stderr_tail"] == "err-line"
+    assert out_stream.closed  # pipe closed after EOF
+    out_b, err_b = drain.result()  # still functional after EOF close
+    assert out_b.endswith(b"END-MARKER\n") and err_b == b"err-line\n"
+
+
 def test_silent_session_fails_stale_retryable_with_partial_output(tmp_path):
     """#427: a CLI that printed then went silent fails after `stale_after` idle seconds —
     retryable, and the partial stdout/stderr tails ride along instead of being discarded."""
@@ -576,25 +613,23 @@ def test_printing_session_is_not_stale_despite_total_age(tmp_path):
 
 def test_cancel_flushes_partial_output(tmp_path):
     """cancel() (the step-timeout path) snapshots the drain before the kill and keeps it
-    retrievable via `partial_output()` — including pod diagnostics captured pre-discard."""
+    retrievable via `partial_output()` (ADR 0081: run-log evidence only, no pod capture)."""
     be = _HangBackend(stale_after=900)
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     execution = _RecordingExecution()
-    execution.diag = {"pod": "p1", "phase": "Running", "containers": [], "log_tail": "pod-line"}
     be._sessions[sid]["execution"] = execution
     assert _wait_for(lambda: "partial-stderr-marker" in be.partial_output(sid).get("stderr_tail", ""))
     be.cancel(sid, str(tmp_path))
     partial = be.partial_output(sid)
     assert "partial-stdout-marker" in partial["stdout_tail"]
     assert "partial-stderr-marker" in partial["stderr_tail"]
-    assert partial["pod_diagnostics"]["log_tail"] == "pod-line"
-    assert execution.calls == ["diagnostics", "discard"]  # captured before the pod is deleted
+    assert "pod_diagnostics" not in partial
+    assert execution.calls == ["discard"]
 
 
-def test_failed_terminal_result_carries_stdout_tail_and_diagnostics(tmp_path):
-    """Exit ≠ 0: the failed result carries the stdout tail (not only stderr) and the pod
-    diagnostics captured before `finish()` deleted the pod."""
+def test_failed_terminal_result_carries_stdout_tail(tmp_path):
+    """Exit ≠ 0: the failed result carries the stdout tail (not only stderr)."""
 
     class _BoomBackend(_EchoBackend):
         def _build_cmd(self) -> list[str]:
@@ -607,7 +642,6 @@ def test_failed_terminal_result_carries_stdout_tail_and_diagnostics(tmp_path):
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
     execution = _RecordingExecution()
-    execution.diag = {"pod": "p2", "phase": "Failed", "containers": [], "log_tail": ""}
     be._sessions[sid]["execution"] = execution
     deadline = time.monotonic() + 10
     r = be.poll(sid, str(tmp_path))
@@ -616,25 +650,12 @@ def test_failed_terminal_result_carries_stdout_tail_and_diagnostics(tmp_path):
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and r["exit_code"] == 3
     assert "boom-stdout" in r["stdout_tail"]
-    assert r["pod_diagnostics"]["pod"] == "p2"
-    assert execution.calls == ["diagnostics", "finish"]  # read before finish() stops the execution
+    assert "pod_diagnostics" not in r
+    assert execution.calls == ["finish"]
 
 
-def test_diagnostics_failure_and_unknown_session_are_empty(tmp_path):
-    """Best-effort contract: a raising/non-dict `diagnostics()` yields `{}`, and an unknown
-    session has no partial output."""
+def test_unknown_session_partial_output_is_empty(tmp_path):
+    """An unknown session has no partial output (best-effort snapshot contract)."""
     be = _EnvBackend()
     be.create_task(str(tmp_path), "t")
     assert be.partial_output("no-such-session") == {}
-    assert be._diagnostics_of(None) == {}
-
-    class _Raising:
-        def diagnostics(self):
-            raise RuntimeError("pod gone")
-
-    class _Odd:
-        def diagnostics(self):
-            return "not-a-dict"  # type: ignore[return-value]
-
-    assert be._diagnostics_of(_Raising()) == {}
-    assert be._diagnostics_of(_Odd()) == {}

@@ -127,8 +127,15 @@ class _PipeDrain:
 
     def _read_stream(self, stream, err: bool) -> None:
         read1 = getattr(stream, "read1", stream.read)
-        while chunk := read1(65536):
-            self._append(err, chunk)
+        try:
+            while chunk := read1(65536):
+                self._append(err, chunk)
+        finally:
+            # communicate() closed the pipes after EOF; do the same so the
+            # process's pipe ends are released promptly.
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
     def _run(self, proc: subprocess.Popen) -> None:
         try:
@@ -160,10 +167,13 @@ class _PipeDrain:
         Safe to call while the process runs; the tails are bounded to
         :data:`STDOUT_TAIL_CHARS`/`:data:`STDERR_TAIL_CHARS`."""
         with self._lock:
-            out, err = bytes(self._out), bytes(self._err)
+            # Slice the bounded tail inside the lock: copying the whole buffer on
+            # every poll would grow with the session's total output.
+            out = bytes(self._out[-STDOUT_TAIL_CHARS * 4 :])
+            err = bytes(self._err[-STDERR_TAIL_CHARS * 4 :])
             idle_s = time.monotonic() - self._last_activity
             total = self._output_bytes
-        decode = lambda data, limit: _tail(data[-limit * 4 :].decode(errors="replace"), limit)  # noqa: E731
+        decode = lambda data, limit: _tail(data.decode(errors="replace"), limit)  # noqa: E731
         return {
             "stdout_tail": decode(out, STDOUT_TAIL_CHARS),
             "stderr_tail": decode(err, STDERR_TAIL_CHARS),
@@ -335,7 +345,6 @@ class OneShotCliBackend:
                 idle = (time.monotonic() - drain.last_activity) if drain else time.time() - s["started"]
                 if idle > stale:
                     partial = drain.snapshot() if drain else self._empty_partial(idle)
-                    diag = self._diagnostics_of(s.get("execution"))  # before the pod is discarded
                     if s.get("isolated"):  # stop the container or pod, discard the exchange
                         self.cancel(session_id, directory)
                     # `retryable`: a hanging CLI is transient — a fresh
@@ -347,7 +356,7 @@ class OneShotCliBackend:
                         "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(idle)),
                         **partial,
                     }
-                    return self._with_diagnostics(res, diag)
+                    return res
             return {**base, "status": "running", "text": ""}
         procs.untrack(proc)
         drain = s.get("drain") or _PipeDrain(proc)
@@ -355,9 +364,6 @@ class OneShotCliBackend:
         out = out_b.decode(errors="replace") if isinstance(out_b, bytes) else (out_b or "")
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
         execution: Execution | None = s.pop("execution", None)
-        # Diagnostics (pod log/status) must be captured *before* `finish()` stops the
-        # execution and deletes the pod — afterwards there is nothing left to read.
-        diag = self._diagnostics_of(execution) if execution is not None and rc != 0 else {}
         partial = drain.snapshot()
         if execution is not None:
             # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
@@ -370,7 +376,7 @@ class OneShotCliBackend:
                 if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
                     # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
                     res["retryable"] = True
-                return self._with_exit(self._with_diagnostics(res, diag), rc, err)
+                return self._with_exit(res, rc, err)
         if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
             # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
             text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
@@ -381,8 +387,8 @@ class OneShotCliBackend:
                 "failure_kind": FailureKind.ENVIRONMENT.value,
                 **partial,
             }
-            return self._with_exit(self._with_diagnostics(failure, diag), rc, err)
-        parsed = self._with_diagnostics(self._annotate_refusal(self._parse(out, err, rc)), diag)
+            return self._with_exit(failure, rc, err)
+        parsed = self._annotate_refusal(self._parse(out, err, rc))
         if parsed.get("status") == "failed":
             parsed = {**parsed, **{k: v for k, v in partial.items() if v}}
         return self._with_exit(parsed, rc, err)
@@ -391,29 +397,6 @@ class OneShotCliBackend:
     def _empty_partial(idle: float) -> dict:
         """An empty snapshot for a session without a drain (injected fake proc)."""
         return {"stdout_tail": "", "stderr_tail": "", "idle_s": round(float(idle), 1), "output_bytes": 0}
-
-    @staticmethod
-    def _diagnostics_of(execution: object) -> dict:
-        """Best-effort failure diagnostics of an execution (pod log/status, issue #427).
-
-        Duck-typed so the `Execution` port stays unchanged (ADR 0075): only runtimes
-        that can look inside their execution (Kubernetes) expose `diagnostics()`. A
-        failure here must never mask the original one — empty dict then."""
-        fn = getattr(execution, "diagnostics", None)
-        if not callable(fn):
-            return {}
-        try:
-            diag = fn()
-        except Exception:  # noqa: BLE001 — diagnostics are best effort by contract
-            return {}
-        return diag if isinstance(diag, dict) else {}
-
-    @staticmethod
-    def _with_diagnostics(res: dict, diag: dict) -> dict:
-        """Attach captured pod diagnostics to a `failed` result (no-op when there are none)."""
-        if res.get("status") != "failed" or not diag:
-            return res
-        return {**res, "pod_diagnostics": diag}
 
     @staticmethod
     def _with_exit(res: dict, returncode: int, err: str) -> dict:
@@ -451,8 +434,8 @@ class OneShotCliBackend:
         """What the session printed before it ended/was cancelled (issue #427).
 
         The drain's live snapshot when available, otherwise the snapshot `cancel()`
-        stashed, plus any captured pod diagnostics. Empty dicts/strings mean the CLI
-        printed nothing — that absence is itself the evidence (a silent hang)."""
+        stashed. Empty dicts/strings mean the CLI printed nothing — that absence is
+        itself the evidence (a silent hang)."""
         s = self._sessions.get(session_id)
         if not s:
             return {}
@@ -461,8 +444,6 @@ class OneShotCliBackend:
         if not snap.get("output_bytes") and s.get("partial"):
             stored = s["partial"]
             snap = {**stored, **{k: v for k, v in snap.items() if v}}
-        if diag := s.get("pod_diagnostics"):
-            snap["pod_diagnostics"] = diag
         return snap
 
     def cancel(self, session_id: str, directory: str) -> None:
@@ -471,13 +452,11 @@ class OneShotCliBackend:
             return
         # First: poll() must no longer take over the result of a cancelled run.
         execution: Execution | None = s.pop("execution", None)
-        # Flush before the kill (#427): snapshot what the CLI printed so far and
-        # capture pod log/status — after the discard the pod is gone for good.
+        # Flush before the kill (#427): snapshot what the CLI printed so far —
+        # after the kill/discarding the buffer is gone for good.
         drain = s.get("drain")
         if drain is not None:
             s["partial"] = drain.snapshot()
-        if execution is not None and (diag := self._diagnostics_of(execution)):
-            s["pod_diagnostics"] = diag
         proc = s["proc"]
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)

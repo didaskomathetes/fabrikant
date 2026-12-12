@@ -332,7 +332,7 @@ class _Run:
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
 # blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
-STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict", "pod_diagnostics", "idle_s", "output_bytes")
+STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
 
 # record["status"] on gate abort, per step outcome
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}

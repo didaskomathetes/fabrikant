@@ -198,48 +198,6 @@ def test_acceptance_is_stored_and_typed(step_type, sql, projects_dir, tmp_path, 
     ]
 
 
-def test_pod_diagnostics_and_liveness_survive_round_trip(sql, monkeypatch):
-    """ADR 0081: pod diagnostics + idle/byte counts of a failed sandboxed step are kept in
-    the step record (not silently dropped) and typed on the model; secrets are masked."""
-    from fabrikant import secrets
-
-    monkeypatch.setattr(secrets, "_runtime_secrets", ["topsecretvalue"])
-    diag = {
-        "pod": "fab-exec-1",
-        "phase": "Failed",
-        "containers": [
-            {
-                "name": "sandbox",
-                "restart_count": 2,
-                "ready": False,
-                "terminated": {"reason": "OOMKilled", "exit_code": 137, "message": "x"},
-            }
-        ],
-        "log_tail": "saw topsecretvalue in the pod",
-    }
-    step = {
-        "name": "a",
-        "type": "agent",
-        "status": "fail",
-        "pod_diagnostics": diag,
-        "idle_s": 901.0,
-        "output_bytes": 0,
-    }
-    sql.create("p", "r1", {"loop": "l", "status": "fail", "steps": [step]})
-
-    stored = sql.get_record("r1", "p")
-    assert stored is not None
-    got = stored["steps"][0]
-    assert got["pod_diagnostics"]["pod"] == "fab-exec-1"
-    assert got["pod_diagnostics"]["containers"][0]["terminated"]["reason"] == "OOMKilled"
-    assert "topsecretvalue" not in json.dumps(got["pod_diagnostics"])
-    assert got["idle_s"] == 901.0 and got["output_bytes"] == 0
-
-    run = sql.get("r1", "p")
-    assert run is not None and run.steps[0].pod_diagnostics["pod"] == "fab-exec-1"
-    assert run.steps[0].idle_s == 901.0 and run.steps[0].output_bytes == 0
-
-
 def test_json_records_with_acceptance_migrate_to_sql(tmp_path):
     runs_dir = tmp_path / "old-runs"
     (runs_dir / "p").mkdir(parents=True)

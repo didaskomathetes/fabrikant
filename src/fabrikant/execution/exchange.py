@@ -67,22 +67,6 @@ class ExchangeExecution:
         self.transport.stop(self.exchange.session_id)
         sandbox.discard_exchange(self.exchange, self.top)
 
-    def diagnostics(self) -> dict:
-        """Best-effort failure diagnostics of the still-running execution (pod log/status, #427).
-
-        Delegated to the transport when it can look inside its execution (Kubernetes);
-        other transports (Docker) have nothing beyond the client process's own output,
-        which the caller already drains. Empty on any failure — must be read *before*
-        `finish()`/`discard()` stops the execution."""
-        fn = getattr(self.transport, "diagnostics", None)
-        if not callable(fn):
-            return {}
-        try:
-            diag = fn(self.exchange.session_id)
-        except Exception:  # noqa: BLE001 — diagnostics are best effort
-            return {}
-        return diag if isinstance(diag, dict) else {}
-
 
 def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     """Prepare the exchange for ``request`` and render the transport's client command.

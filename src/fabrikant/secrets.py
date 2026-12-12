@@ -126,17 +126,6 @@ def _redact_fields(entry: object, keys: tuple[str, ...]) -> None:
                 entry[k] = _redact(entry[k])
 
 
-def _redact_any(value: Any) -> Any:
-    """Mask every string in an opaque payload (recursively; pod diagnostics, ADR 0081)."""
-    if isinstance(value, str):
-        return _redact(value)
-    if isinstance(value, dict):
-        return {k: _redact_any(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_any(v) for v in value]
-    return value
-
-
 def _redact_review(review: object) -> None:
     """Mask the free texts of a step's ``review``: reviewers quote the diff they judge."""
     if not isinstance(review, dict):
@@ -162,10 +151,6 @@ def _redact_record(record: dict) -> dict:
                 if v.get(k):
                     v[k] = _redact(v[k])
         _redact_review(s.get("review"))
-        # Pod diagnostics (ADR 0081): untrusted pod log/status captured before discard —
-        # its free texts (log tail, messages) are masked like any agent output.
-        if isinstance(s.get("pod_diagnostics"), dict):
-            s["pod_diagnostics"] = _redact_any(s["pod_diagnostics"])
     for k in ("error", "note"):
         if record.get(k):
             record[k] = _redact(record[k])

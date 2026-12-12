@@ -20,9 +20,6 @@ are additionally checked by the DB (``CHECK``/``NOT NULL``/``FOREIGN KEY``). Dev
   foreign payloads (LLM).
 - ``review.pr`` as a numeric string becomes a number; empty lists (``verify``, ``acceptance``, ``permissions``) and
   empty variable dicts are dropped.
-- ``pod_diagnostics`` (ADR 0081) is an opaque foreign payload (shape owned by the k8s runtime):
-  stored as JSON text in ``steps.pod_diagnostics``, dropped when empty; ``idle_s``/``output_bytes``
-  are plain scalar columns of the step.
 
 SQLite: WAL, ``busy_timeout`` and foreign keys are set per connection; ``lower()`` is
 replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`fabrikant.runquery`).
@@ -31,7 +28,6 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
-import json
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -160,10 +156,8 @@ _STEP_FIELDS: Mapping[str, str] = {
     "failure_kind": _TEXT,
     "retry_after": _TEXT,
     "verdict": _TEXT,
-    "idle_s": _NUM,
-    "output_bytes": _INT,
 }
-_STEP_NESTED = ("usage", "review", "verify", "pod_diagnostics")
+_STEP_NESTED = ("usage", "review", "verify")
 
 _USAGE_FIELDS: Mapping[str, str] = {
     "model": _TEXT,
@@ -299,16 +293,7 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
         raise InvalidRecordError(_t("runstore_sql.object_expected_is_none", where=where))
     _reject_unknown(data, (*_STEP_FIELDS, *_STEP_NESTED), where)
     key = {"run_id": run_id, "step_idx": idx}
-    diag = _as_mapping(data.get("pod_diagnostics"), f"{where}.pod_diagnostics")
-    diag_text: str | None = None
-    if diag:
-        try:
-            diag_text = json.dumps(diag)
-        except TypeError as e:
-            raise InvalidRecordError(f"{where}.pod_diagnostics: not JSON-serializable ({e})") from e
-    rows.children[steps].append(
-        {"run_id": run_id, "idx": idx, **_scalar_columns(data, _STEP_FIELDS, where), "pod_diagnostics": diag_text}
-    )
+    rows.children[steps].append({"run_id": run_id, "idx": idx, **_scalar_columns(data, _STEP_FIELDS, where)})
     usage = _as_mapping(data.get("usage"), f"{where}.usage")
     if usage is not None:
         _reject_unknown(usage, tuple(_USAGE_FIELDS), f"{where}.usage")
@@ -418,16 +403,7 @@ class _Children:
     def step(self, row: Mapping) -> dict[str, Any]:
         key = (row["run_id"], row["idx"])
         out = {"name": row["name"], "type": row["type"], "status": row["status"]}
-        out |= _present(
-            row, ("duration_s", "summary", "output", "failure_kind", "retry_after", "verdict", "idle_s", "output_bytes")
-        )
-        if row.get("pod_diagnostics") is not None:
-            try:
-                diag = json.loads(row["pod_diagnostics"])
-            except ValueError:
-                diag = None
-            if isinstance(diag, dict) and diag:
-                out["pod_diagnostics"] = diag
+        out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "retry_after", "verdict"))
         if (usage := self.usage.get(key)) is not None:
             out["usage"] = _present(usage, tuple(_USAGE_FIELDS))
         if (review := self.reviews.get(key)) is not None:

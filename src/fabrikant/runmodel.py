@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from .i18n import t
 
@@ -257,12 +257,6 @@ class Step:
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status
-    # Sandbox failure evidence (ADR 0081): pod diagnostics captured before the pod was
-    # deleted — an opaque foreign payload (phase, container statuses, bounded log tail;
-    # shape owned by the k8s runtime), kept as a plain mapping like `run_events.data`.
-    pod_diagnostics: Mapping[str, Any] | None = None
-    idle_s: float | None = None  # seconds since the session's last output byte (byte-level liveness)
-    output_bytes: int | None = None  # total bytes the session printed on stdout/stderr
 
 
 # Domain result of a step (verdict), separate from the technical status: a step can

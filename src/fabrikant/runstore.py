@@ -37,8 +37,6 @@ Defaults for missing or wrongly typed fields:
 - ``failure_kind`` (ADR 0035): for failed runs (``fail``/``error``) or steps (``fail``/``timeout``/
   ``error``) missing or unknown → ``unknown`` (legacy data, no backfill); otherwise ``None``.
   ``retry_after``: ``""``.
-- ``pod_diagnostics`` (ADR 0081): the opaque pod-diagnostics mapping of a failed sandboxed
-  step, ``None`` when missing/empty; ``idle_s``/``output_bytes``: ``None`` when missing.
 - ``attempt`` (ADR 0036): ``0``; only non-negative integers remain, otherwise ``0``.
 - ``steps_output`` and unknown fields are ignored.
 """
@@ -130,10 +128,6 @@ def _num(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def _opt_int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _dicts(value: Any) -> list[Mapping[str, Any]]:
     return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
@@ -211,11 +205,6 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         retry_after=_text(d.get("retry_after")),
         verdict=_text(d.get("verdict")),
-        pod_diagnostics=dict(d["pod_diagnostics"])
-        if isinstance(d.get("pod_diagnostics"), dict) and d["pod_diagnostics"]
-        else None,
-        idle_s=_num(d.get("idle_s")),
-        output_bytes=_opt_int(d.get("output_bytes")),
     )
 
 
