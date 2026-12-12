@@ -1460,6 +1460,20 @@ def _get_launcher() -> RunLauncher:
 _queued_triggers: dict[tuple[str, str, str], float] = {}
 _queued_guard = threading.Lock()
 
+# Completion events of trigger work submitted in this process (queued or running),
+# by (project, loop, trigger) → event set when the work ran or was discarded.
+# A duplicate caller's `done` waits on this event instead of being set at once —
+# otherwise the scheduler's on_start gate would open while the (requeued) start
+# run is still in flight. `_restart_cron_gates` additionally retains the event of
+# a cron run requeued at server start that actually claimed (registered from its
+# `on_claimed`, kept set after it finishes): the new Scheduler finds it even when
+# the run already started or finished before its first tick, and gates on it
+# instead of firing a second on_start run. A requeued run discarded before its
+# claim (paused/busy) never registers — the on_start fire stays due.
+_inflight_triggers: dict[tuple[str, str, str], threading.Event] = {}
+_inflight_waiters: dict[tuple[str, str, str], list[threading.Event]] = {}
+_restart_cron_gates: dict[tuple[str, str], threading.Event] = {}
+
 # Triggers whose string identifies a one-off event (issue, Slack message):
 # if a run record with exactly this trigger already exists, a waiting copy is discarded.
 _ONCE_TRIGGER_PREFIXES = ("on_issue:", "on_slack:")
@@ -1475,11 +1489,44 @@ def _is_once_trigger(trigger: str) -> bool:
     return trigger.startswith(_ONCE_TRIGGER_PREFIXES) or (trigger.startswith("on_pr:#") and "@" in trigger)
 
 
+def inflight_trigger_event(project: str, loop: str, trigger: str) -> threading.Event | None:
+    """Completion event of queued/running trigger work in this process, else None.
+
+    Set when the work ran or was discarded (paused/busy/duplicate/submit failure)."""
+    with _queued_guard:
+        return _inflight_triggers.get((project, loop, trigger))
+
+
+def restart_cron_gate(project: str, loop: str) -> threading.Event | None:
+    """Completion event of a cron run requeued at server start that claimed its start.
+
+    Retained (already set) after the run finishes, so the scheduler's first tick
+    skips its `on_start` fire — and gates on the event — even if the requeued run
+    finished before that tick. None if no claimed requeued cron run for the loop."""
+    with _queued_guard:
+        return _restart_cron_gates.get((project, loop))
+
+
+def _finish_inflight_trigger(qkey: tuple[str, str, str], finished: threading.Event) -> None:
+    """Release the in-flight entry of a trigger submission and set its completion event
+    plus the `done` events of duplicate callers linked to it."""
+    with _queued_guard:
+        waiters = []
+        if _inflight_triggers.get(qkey) is finished:
+            _inflight_triggers.pop(qkey, None)
+            # Only our own waiters: a newer same-key submission may already own the
+            # entry (and its waiters) — those are released by its finish, not ours.
+            waiters = _inflight_waiters.pop(qkey, [])
+    finished.set()
+    for waiter in waiters:
+        waiter.set()
+
+
 def queued_trigger_snapshot() -> list[dict]:
     """Pool queue: queued trigger runs (cron/file/issue/PR), sorted by submission.
 
-    `enqueued_at` = timestamp (epoch) of submission — no record exists
-    yet, so this is the only persistence-free source for the wait time."""
+    `enqueued_at` = timestamp (epoch) of submission (also the persisted queued
+    record's start time — the snapshot only refines the queue estimate)."""
     with _queued_guard:
         return [
             {"project": p, "loop": ln, "trigger": tg, "enqueued_at": ts}
@@ -1516,6 +1563,15 @@ def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
         print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
     with _queued_guard:  # queued, never started: dropped above (a started run removed its own key)
         _queued_triggers.clear()
+        dropped = list(_inflight_triggers.values())
+        for waiters in _inflight_waiters.values():
+            dropped.extend(waiters)
+        _inflight_triggers.clear()
+        _inflight_waiters.clear()
+        dropped.extend(_restart_cron_gates.values())
+        _restart_cron_gates.clear()
+    for event in dropped:  # dropped work never runs: release waiters/gates instead of stranding them
+        event.set()
 
 
 def _system_lane(project: str, loop_name: str) -> bool:
@@ -1562,9 +1618,11 @@ def _safe_run(
 ):
     """Start a trigger run in the worker pool; discard instead of waiting if no slot is free.
 
-    `done` is set as soon as the trigger is handled — ran, discarded or (already
-    queued) not queued at all. The scheduler thereby waits for `on_start` fires.
-    Per queued call exactly one of the optional callbacks runs:
+    `done` is set as soon as the trigger is handled — ran or discarded. For an
+    identical trigger that is already queued, `done` is linked to the in-flight
+    run and set only when that run finishes (the scheduler thereby waits for
+    `on_start` fires without releasing its gate early). Per queued call exactly
+    one of the optional callbacks runs:
     `on_claimed` after a successful claim (before the run), otherwise `on_rejected`
     (pause, already ran, limit/lock, error before the claim). An identical trigger
     that is already queued is ignored (no callback)."""
@@ -1623,12 +1681,21 @@ def start_run(
     launcher = _get_launcher()
 
     qkey = (name, lname, trigger)
+    finished = threading.Event()
     with _queued_guard:
         if qkey in _queued_triggers:
+            inflight = _inflight_triggers.get(qkey)
             if done is not None:
-                done.set()
+                if inflight is not None and not inflight.is_set():
+                    # Same in-flight run: release the caller's `done` only when it
+                    # finishes — setting it now would open the scheduler's start
+                    # gate while the (e.g. requeued) on_start run is still queued.
+                    _inflight_waiters.setdefault(qkey, []).append(done)
+                else:
+                    done.set()
             return False
         _queued_triggers[qkey] = time.time()
+        _inflight_triggers[qkey] = finished
 
     run_id = run_id or f"{config.now_id()}-{lname}"
     if persist:
@@ -1637,12 +1704,16 @@ def start_run(
         except Exception:
             with _queued_guard:
                 _queued_triggers.pop(qkey, None)
+            _finish_inflight_trigger(qkey, finished)
+            if done is not None:
+                done.set()
             raise
 
     def work():
         try:
             _work()
         finally:
+            _finish_inflight_trigger(qkey, finished)
             if done is not None:
                 done.set()
 
@@ -1695,6 +1766,9 @@ def start_run(
         # do not suppress the trigger permanently — remove the entry and fail the placeholder.
         with _queued_guard:
             _queued_triggers.pop(qkey, None)
+        _finish_inflight_trigger(qkey, finished)
+        if done is not None:
+            done.set()
         with contextlib.suppress(Exception):
             _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen", clear_trigger=True)
         raise
@@ -1774,7 +1848,9 @@ def _write_queued_record(
         "note": note,
         "started": config.utcnow().isoformat(),
         "status": "queued",
-        "queued_vars": initial_vars or {},
+        # Copy: the store redacts string values in place (secrets._redact_record);
+        # the caller's dict must keep the real trigger payload for the run itself.
+        "queued_vars": dict(initial_vars or {}),
         "steps": [],
         "started_by": actor,
         "approved_by": None,
@@ -1962,6 +2038,16 @@ def _slack_claimed_callback(
     return claimed
 
 
+def _restart_cron_claimed(project: str, loop: str, gate: threading.Event) -> Callable[[], None]:
+    """Register the start gate of a requeued cron run once it claims (see `_restart_cron_gates`)."""
+
+    def claimed() -> None:
+        with _queued_guard:
+            _restart_cron_gates[(project, loop)] = gate
+
+    return claimed
+
+
 def requeue_queued_runs() -> list[str]:
     """Server start: requeue persisted `queued` runs (manual and trigger, ADR 0075 stage 2).
 
@@ -1976,6 +2062,11 @@ def requeue_queued_runs() -> list[str]:
         variables = run.get("queued_vars") or None
         try:
             if _is_trigger_origin(str(trigger)):
+                # A requeued cron run covers the new Scheduler's on_start fire of its
+                # loop: hand it a gate event (set when the run finishes) and register
+                # it on claim, so the scheduler gates on the requeued run instead of
+                # firing a duplicate — or releasing early via the in-memory dedup.
+                gate = threading.Event() if str(trigger) == "cron" else None
                 submitted = start_run(
                     run["project"],
                     run["loop"],
@@ -1985,7 +2076,12 @@ def requeue_queued_runs() -> list[str]:
                     initial_vars=variables,
                     actor=run.get("started_by"),
                     persist=False,
-                    on_claimed=_slack_claimed_callback(run["project"], run["loop"], str(trigger), variables),
+                    done=gate,
+                    on_claimed=(
+                        _restart_cron_claimed(run["project"], run["loop"], gate)
+                        if gate is not None
+                        else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
+                    ),
                 )
                 if not submitted:
                     continue

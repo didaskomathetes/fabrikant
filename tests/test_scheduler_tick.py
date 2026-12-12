@@ -391,6 +391,60 @@ def test_tick_start_gate_is_per_project(projects_dir, tmp_path, monkeypatch):
     assert polled == ["poll"]
 
 
+def test_tick_on_start_covered_by_requeued_cron_run_gates_until_it_finishes(projects_dir, tmp_path, monkeypatch):
+    """Restart: ein requeued on_start-Cron läuft noch → kein zweites Fire, und das
+    Start-Gate hält die übrigen Trigger bis zu seiner Fertigstellung (kein
+    vorzeitiges Öffnen über die In-Memory-Dedup)."""
+    _start_gate_spec(projects_dir, tmp_path)
+    s, fired, polled, _ = _gated_sched(monkeypatch)
+    gate = threading.Event()
+    monkeypatch.setattr(scheduler, "restart_cron_gate", lambda n, ln: gate if (n, ln) == ("p", "refresh") else None)
+    _tick_at(monkeypatch, s, 26)
+    assert (fired, polled) == ([], [])  # kein zweiter on_start-Run, Rest wartet
+    _tick_at(monkeypatch, s, 26)
+    assert (fired, polled) == ([], [])
+    gate.set()
+    _tick_at(monkeypatch, s, 26)
+    assert (fired, polled) == (["dispatch"], ["review"])  # refresh nie gefeuert
+
+
+def test_tick_on_start_covered_by_finished_requeued_cron_run(projects_dir, tmp_path, monkeypatch):
+    """Restart: der requeued on_start-Cron war vor dem ersten Tick schon fertig →
+    kein zweites Fire, und das Gate ist sofort offen."""
+    _start_gate_spec(projects_dir, tmp_path)
+    s, fired, polled, _ = _gated_sched(monkeypatch)
+    gate = threading.Event()
+    gate.set()
+    monkeypatch.setattr(scheduler, "restart_cron_gate", lambda n, ln: gate if (n, ln) == ("p", "refresh") else None)
+    _tick_at(monkeypatch, s, 26)
+    assert (fired, polled) == (["dispatch"], ["review"])
+
+
+def test_tick_on_start_covered_by_queued_cron_record(projects_dir, tmp_path, monkeypatch):
+    """Restart-Fallback ohne Gate: ein persistierter queued Cron-Record des Loops
+    deckt das on_start-Fire ab (kein Duplikat); das Gate hält, bis es ein
+    Completion-Event gibt (hier: Gate-Timeout-Pfad, Rest wartet im Tick)."""
+    _start_gate_spec(projects_dir, tmp_path)
+    s, fired, polled, _ = _gated_sched(monkeypatch)
+    monkeypatch.setattr(scheduler, "restart_cron_gate", lambda *_a: None)
+    monkeypatch.setattr(scheduler, "inflight_trigger_event", lambda *_a: None)
+    put_run(
+        "p",
+        {
+            "id": "r-queued",
+            "project": "p",
+            "loop": "refresh",
+            "trigger": "cron",
+            "note": "",
+            "status": "queued",
+            "queued_vars": {},
+            "started": "2026-11-03T10:00:00+00:00",
+        },
+    )
+    _tick_at(monkeypatch, s, 26)
+    assert (fired, polled) == ([], [])
+
+
 def test_tick_cron_skipped_when_retry_chain_pending_starts_exactly_one_run(projects_dir, tmp_path, monkeypatch):
     """Regression (#290, ADR 0036 Entscheidung 2): fällige pending-Kette → der Cron-Tick
     wird übersprungen und die Kette startet den Versuch — genau ein Run, nie zwei."""

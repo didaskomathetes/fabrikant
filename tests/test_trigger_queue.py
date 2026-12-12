@@ -38,6 +38,9 @@ def rec_launcher(monkeypatch):
     rec = _RecordingLauncher()
     monkeypatch.setattr(engine, "_get_launcher", lambda: rec)
     monkeypatch.setattr(engine, "_queued_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_triggers", {})
+    monkeypatch.setattr(engine, "_inflight_waiters", {})
+    monkeypatch.setattr(engine, "_restart_cron_gates", {})
     monkeypatch.setattr(engine, "_system_lane", lambda _p, _l: False)
     return rec
 
@@ -73,15 +76,37 @@ def test_safe_run_persists_queued_record_before_start(runs_dir, rec_launcher):
     assert rec["queued_vars"] == {"issue_number": "3"}
 
 
-def test_safe_run_duplicate_while_queued_is_ignored(runs_dir, rec_launcher):
+def test_safe_run_duplicate_while_queued_is_ignored(runs_dir, rec_launcher, monkeypatch):
     import threading
 
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: None)
     engine._safe_run("p", "l", "cron")
     done = threading.Event()
     engine._safe_run("p", "l", "cron", done=done)
-    assert done.is_set()  # handled (not queued again)
+    # Not queued again — but `done` is linked to the in-flight run: setting it now
+    # would open the scheduler's on_start gate while that run is still queued.
+    assert not done.is_set()
     assert len(rec_launcher.pool) == 1
     assert len(runs.list_runs("p", limit=None)) == 1
+    rec_launcher.pool[0]()
+    assert done.is_set()
+
+
+def test_safe_run_queued_vars_redacted_in_record(runs_dir, rec_launcher):
+    from fabrikant import secrets
+
+    secret = "sk-SECRET-XYZ999"
+    secrets.register_secret(secret)
+    variables = {"issue_body": f"token {secret} leak", "issue_number": "3"}
+    try:
+        engine._safe_run("p", "l", "on_issue:#3", initial_vars=variables)
+    finally:
+        secrets.unregister_secret(secret)
+    rec = _only_record("p")
+    assert secret not in str(rec["queued_vars"])  # persisted record carries no secret
+    assert "[REDACTED]" in rec["queued_vars"]["issue_body"]
+    assert rec["queued_vars"]["issue_number"] == "3"
+    assert variables["issue_body"] == f"token {secret} leak"  # caller's payload untouched
 
 
 def test_safe_run_write_failure_cleans_up(runs_dir, rec_launcher, monkeypatch):
@@ -253,6 +278,7 @@ def test_requeue_trigger_record_resumes_with_same_id(runs_dir, monkeypatch):
 
 
 def test_requeue_paused_trigger_record_discards(runs_dir, monkeypatch):
+    monkeypatch.setattr(engine, "_restart_cron_gates", {})
     put_run("prio", _queued_record("r1", "cron"))
     monkeypatch.setattr(engine.pause, "effective_state", lambda _p, _l: "paused")
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("paused requeue must not run"))
@@ -260,6 +286,22 @@ def test_requeue_paused_trigger_record_discards(runs_dir, monkeypatch):
     rec = _wait_record("prio", "r1", "error")
     assert rec["trigger"] == ""
     assert rec["error"] == "paused"
+    # Discarded before its claim: no restart gate — the Scheduler's on_start fire
+    # stays due and fires on the first active tick after the resume.
+    assert engine.restart_cron_gate("prio", "l") is None
+
+
+def test_requeue_cron_registers_restart_gate_on_claim(runs_dir, rec_launcher, monkeypatch):
+    put_run("prio", _queued_record("r1", "cron"))
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: None)
+    assert engine.requeue_queued_runs() == ["r1"]
+    assert engine.restart_cron_gate("prio", "l") is None  # still queued, not claimed
+    inflight = engine.inflight_trigger_event("prio", "l", "cron")
+    assert inflight is not None and not inflight.is_set()
+    rec_launcher.pool[0]()  # claims and runs
+    gate = engine.restart_cron_gate("prio", "l")
+    assert gate is not None and gate.is_set()  # retained after the run finished
+    assert engine.inflight_trigger_event("prio", "l", "cron") is None
 
 
 def test_requeue_trigger_record_already_queued_in_memory_skips(runs_dir, monkeypatch):
