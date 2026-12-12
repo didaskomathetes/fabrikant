@@ -20,7 +20,7 @@ from ..execution import exchange
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
-from .request import PodRequest
+from .request import PodRequest, pod_name
 from .settings import (
     CHAT_MCP_URL_VAR,
     CHAT_PROXY_URL_VAR,
@@ -113,6 +113,19 @@ class KubernetesRuntime:
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
+
+    def diagnostics(self, session_id: str) -> str:
+        """Pod status (OOMKilled/restarts) + log tail of the session's pod (ADR 0081).
+
+        Captured by callers before `stop`/`finish` deletes the pod; best effort — a cluster
+        error degrades to an unavailable line inside :func:`cluster.pod_diagnostics` and a
+        client error to an empty string here."""
+        try:
+            api = runtime_api(self.settings)
+        except Exception as e:  # noqa: BLE001 - diagnostics are best effort
+            log.warning(t("k8s.runtime.cleanup_failed", selector=session_id, error=e))
+            return ""
+        return cluster.pod_diagnostics(api, self.settings.namespace, pod_name(session_id), manifests.CONTAINER)
 
     def stop(self, session_id: str) -> None:
         selector = manifests.selector(self.settings, session_id)

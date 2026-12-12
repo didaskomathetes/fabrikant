@@ -117,8 +117,8 @@ def test_agent_timeout_without_text_or_tools_is_plain(monkeypatch):
 
 def test_agent_timeout_flushes_partial_output_to_run_log(monkeypatch):
     """#427/ADR 0081: on timeout the partial buffer (stdout tail, idle/byte counts)
-    is flushed into the run log instead of discarded; classification stays
-    `unknown` for one-shot backends (structured evidence is #472)."""
+    is flushed into the run log instead of discarded; with 1000s idle past the
+    900s window and no recent byte the timeout classifies `transient` (ADR 0035)."""
     emits: list[str] = []
 
     class _TimeoutCli(agent_step.OneShotCliBackend):
@@ -165,7 +165,7 @@ def test_agent_timeout_flushes_partial_output_to_run_log(monkeypatch):
     }
     res = agent_step._step_agent(ctx, step, emits.append)
     joined = "\n".join(emits)
-    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "partial output 1234 bytes (idle 1000s)" in res["summary"]
     assert res["output"] == "event before the hang"
     # ADR 0081 slim scope: liveness evidence is run-log only, never a step-record field.
@@ -223,23 +223,125 @@ def _timeout_cli(monkeypatch, *, stale_opt_out=False):
 
 def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
     """A completely silent (0-byte) hang still leaves liveness evidence in log and summary
-    — the absence of output is itself the evidence (#427); no record fields (ADR 0081)."""
+    — the absence of output is itself the evidence (#427) — and classifies `transient`
+    (ADR 0035: no progress until the end); no liveness record fields (ADR 0081)."""
     res, emits = _timeout_cli(monkeypatch)
     joined = "\n".join(emits)
-    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "agent partial output: 0 bytes, idle 1000s at timeout" in joined
     assert "partial output 0 bytes (idle 1000s)" in res["summary"]
     assert "idle_s" not in res and "output_bytes" not in res
 
 
 def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
-    """Backends that opt out of staleness (`_stale_after() is None`, claude_code/opencode)
-    keep the `unknown` timeout class despite a long idle snapshot — but still flush the
-    liveness to the run log (ADR 0081: no classification flip, no record fields)."""
+    """A backend that opts out of staleness in `poll` (`_stale_after() is None`, step
+    `stale_after: 0`) is not restarted early, but at the step timeout its byte evidence
+    still classifies per ADR 0035 — silent the whole run is `transient`, and the
+    liveness is flushed to the run log (ADR 0081)."""
     res, emits = _timeout_cli(monkeypatch, stale_opt_out=True)
-    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "agent partial output: 0 bytes, idle 1000s at timeout" in "\n".join(emits)
     assert "partial output 0 bytes (idle 1000s)" in res["summary"]
+
+
+def test_agent_timeout_still_printing_is_outcome(monkeypatch):
+    """ADR 0035/0081: bytes still flowing at the timeout means the agent was working —
+    `outcome` (does not fit the time budget), not `transient`/`unknown`."""
+    emits: list[str] = []
+
+    class _WorkingCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {"stdout_tail": "tick", "stderr_tail": "", "idle_s": 1.0, "output_bytes": 9999}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _WorkingCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
+def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
+    """Pod diagnostics captured before the discard (OOMKilled/restart/log, ADR 0081)
+    reach the run log on timeout; they are not a step-record field."""
+    emits: list[str] = []
+
+    class _DiagCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {
+                "stdout_tail": "",
+                "stderr_tail": "",
+                "idle_s": 1000.0,
+                "output_bytes": 0,
+                "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\npod log (sandbox):\nlast line before the kill",
+            }
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _DiagCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    joined = "\n".join(emits)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "agent execution diagnostics:" in joined
+    assert "OOMKilled" in joined and "restartCount=1" in joined and "last line before the kill" in joined
+    assert "execution_diagnostics" not in res
 
 
 def test_agent_done_returns_output_and_usage(monkeypatch):
@@ -1034,16 +1136,19 @@ def test_session_failed_emits_stdout_tail():
         "stderr_tail": "panic at the end",
         "idle_s": 901.0,
         "output_bytes": 42,
+        "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=0; state.terminated reason=OOMKilled exitCode=137",
     }
     res = agent_step._session_failed(last, "opencode-abc", {"model": "m"}, lines.append)
     joined = "\n".join(lines)
     assert "agent stdout (end):" in joined and "last JSONL event before the hang" in joined
     assert "agent stderr (end):" in joined and "panic at the end" in joined
     assert "agent partial output: 42 bytes, idle 901s" in joined
+    assert "agent execution diagnostics:" in joined and "OOMKilled" in joined and "restartCount=0" in joined
     assert res["output"] == "panic at the end"  # stderr preferred for `output`
     assert res["failure_kind"] == "transient"  # retryable stale session
-    # Slim scope (ADR 0081): no structured evidence fields on the step result.
-    assert "pod_diagnostics" not in res and "idle_s" not in res and "output_bytes" not in res
+    # Run-log only (ADR 0081): no structured evidence fields on the step result.
+    assert "pod_diagnostics" not in res and "execution_diagnostics" not in res
+    assert "idle_s" not in res and "output_bytes" not in res
 
 
 def test_session_failed_stdout_only_becomes_output_without_stderr():

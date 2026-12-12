@@ -84,11 +84,19 @@ def test_proxy_and_check_pods_meet_the_restricted_standard(needs_helm):
     assert pods[1]["containers"][0]["command"] == ["python", "-I", "-m", "fabrikant.k8s.netcheck"]
 
 
-def test_executor_role_is_limited_to_pods_exec_and_the_allowlist(needs_helm):
+def test_executor_role_is_limited_to_pods_exec_log_and_the_allowlist(needs_helm):
     assert not _by_name(_render(), "Role")  # no account named: no Role
     objects = _render(*EXECUTOR)
     [role] = _by_name(objects, "Role").values()
-    assert {tuple(r["resources"]) for r in role["rules"]} == {("pods",), ("pods/exec",), ("configmaps",)}
+    # pods/log get: the log tail captured as diagnostics before a failed pod is deleted (ADR 0081).
+    assert {tuple(r["resources"]) for r in role["rules"]} == {
+        ("pods",),
+        ("pods/exec",),
+        ("pods/log",),
+        ("configmaps",),
+    }
+    [log_rule] = [r for r in role["rules"] if r["resources"] == ["pods/log"]]
+    assert log_rule["verbs"] == ["get"]
     # The server's pre-flight reads the one allowlist value (ADR 0051 amendment 2026-12-10): `get` on that
     # ConfigMap only, never other ConfigMaps or `list`.
     [cm_rule] = [r for r in role["rules"] if r["resources"] == ["configmaps"]]

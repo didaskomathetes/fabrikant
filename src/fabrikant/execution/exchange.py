@@ -67,6 +67,19 @@ class ExchangeExecution:
         self.transport.stop(self.exchange.session_id)
         sandbox.discard_exchange(self.exchange, self.top)
 
+    def diagnostics(self) -> str:
+        """Best-effort diagnostics of the running execution (ADR 0081), captured before discard.
+
+        Delegates to the transport's optional `diagnostics(session_id)` (Kubernetes: pod
+        status/log); transports without one (Docker) report nothing. Never raises."""
+        fn = getattr(self.transport, "diagnostics", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn(self.exchange.session_id) or "")
+        except Exception:  # noqa: BLE001 - diagnostics are best effort
+            return ""
+
 
 def start(transport: Transport, request: ExecutionRequest) -> ExchangeExecution:
     """Prepare the exchange for ``request`` and render the transport's client command.

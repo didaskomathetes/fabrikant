@@ -15,7 +15,7 @@ A `failed` result additionally carries `exit_code` and `stderr_tail` (the last
 a crash (CLI crash banner, Python traceback) the cause is at the end.
 
 Optional hooks: `_env()` (additional process env), `_sid_prefix()`,
-`_stale_after()` (None = staleness check disabled, e.g. claude_code).
+`_stale_after()` (the step's `stale_after`; ≤ 0 disables the staleness check).
 `extra_env` (set by the agent step, e.g. the GitHub identity) overlays
 the process env of all adapters.
 
@@ -235,7 +235,28 @@ class OneShotCliBackend:
         return f"{self.name}-"
 
     def _stale_after(self) -> int | None:
-        return self.stale_after
+        """Byte-level staleness bound (s without output = stalled, ADR 0081); None disables it.
+
+        Every one-shot backend uses it — including opencode/claude_code (#466): a model that
+        is merely slow but keeps printing is never stale, only a silent session is, and that
+        fails `retryable` so the agent step restarts it. An operator who wants no staleness
+        check at all sets the step's `stale_after` to 0 (explicit opt-out, not a backend default)."""
+        return self.stale_after if self.stale_after > 0 else None
+
+    @staticmethod
+    def _execution_diagnostics(execution: Execution | None) -> str:
+        """Best-effort execution diagnostics (pod status/log) captured before the execution ends.
+
+        Optional port extension (ADR 0081): runtimes that can report why their sandbox ended
+        implement `diagnostics()` on the execution; others (host, Docker) simply have none.
+        Never raises — diagnostics must not fail the step they diagnose."""
+        fn = getattr(execution, "diagnostics", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn() or "")
+        except Exception:  # noqa: BLE001 - best effort, see docstring
+            return ""
 
     def _egress_host(self) -> str:
         """The host the session's model calls go to, for the egress refusal hint (``403 Filtered``): "" when
@@ -347,6 +368,8 @@ class OneShotCliBackend:
                     partial = drain.snapshot() if drain else self._empty_partial(idle)
                     if s.get("isolated"):  # stop the container or pod, discard the exchange
                         self.cancel(session_id, directory)
+                        # cancel() captured the refreshed snapshot (incl. pod diagnostics) before discarding.
+                        partial = self.partial_output(session_id) or partial
                     # `retryable`: a hanging CLI is transient — a fresh
                     # session heals it (agent step retry, ADR 0035).
                     res = {
@@ -365,6 +388,17 @@ class OneShotCliBackend:
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
         execution: Execution | None = s.pop("execution", None)
         partial = drain.snapshot()
+        # Capture pod/execution diagnostics before finish() discards the sandbox (ADR 0081):
+        # after the discard the pod (OOMKilled, restarts, log) no longer exists to ask. The
+        # Kubernetes client usually already wrote them to stderr before deleting its pod —
+        # then they ride `stderr_tail` and a second, now-empty read would only add noise.
+        if (
+            rc != 0
+            and execution is not None
+            and "fabrikant pod diagnostics:" not in partial["stderr_tail"]
+            and (diagnostics := self._execution_diagnostics(execution))
+        ):
+            partial = {**partial, "execution_diagnostics": diagnostics}
         if execution is not None:
             # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
             # host whose changes remain after an error). As before the port, a missing result is not an
@@ -444,6 +478,10 @@ class OneShotCliBackend:
         if not snap.get("output_bytes") and s.get("partial"):
             stored = s["partial"]
             snap = {**stored, **{k: v for k, v in snap.items() if v}}
+        # Pod/execution diagnostics captured by cancel() before the discard (ADR 0081) are
+        # not part of the drain snapshot — always carry them along.
+        if stored_diag := (s.get("partial") or {}).get("execution_diagnostics"):
+            snap = {**snap, "execution_diagnostics": stored_diag}
         return snap
 
     def cancel(self, session_id: str, directory: str) -> None:
@@ -461,6 +499,11 @@ class OneShotCliBackend:
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)
             procs.untrack(proc)
+        # Capture pod/execution diagnostics before discard deletes the pod (ADR 0081, #466):
+        # OOMKilled/restart status and the pod log are gone with it. Skipped when the client
+        # already wrote them to stderr (cancel after a failed poll — the pod is gone by now).
+        already = "fabrikant pod diagnostics:" in (s.get("partial") or {}).get("stderr_tail", "")
+        diagnostics = "" if already else self._execution_diagnostics(execution)
         if execution is not None:
             # killpg only terminates the runtime's client process — the container or pod keeps running
             # until the execution is discarded through its own runtime.
@@ -468,3 +511,5 @@ class OneShotCliBackend:
         if drain is not None and drain.join(timeout=_CANCEL_DRAIN_JOIN_S):
             # EOF after the kill: refresh so bytes printed during shutdown are kept too.
             s["partial"] = drain.snapshot()
+        if diagnostics:
+            s["partial"] = {**(s.get("partial") or {}), "execution_diagnostics": diagnostics}

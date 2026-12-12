@@ -613,7 +613,7 @@ def test_printing_session_is_not_stale_despite_total_age(tmp_path):
 
 def test_cancel_flushes_partial_output(tmp_path):
     """cancel() (the step-timeout path) snapshots the drain before the kill and keeps it
-    retrievable via `partial_output()` (ADR 0081: run-log evidence only, no pod capture)."""
+    retrievable via `partial_output()` (ADR 0081: run-log evidence only)."""
     be = _HangBackend(stale_after=900)
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
@@ -626,6 +626,28 @@ def test_cancel_flushes_partial_output(tmp_path):
     assert "partial-stderr-marker" in partial["stderr_tail"]
     assert "pod_diagnostics" not in partial
     assert execution.calls == ["discard"]
+
+
+def test_cancel_captures_execution_diagnostics_before_discard(tmp_path):
+    """cancel() reads the execution's pod diagnostics before discard deletes the pod
+    (ADR 0081, #466) and keeps them in `partial_output()` alongside the drain snapshot."""
+    be = _HangBackend(stale_after=900)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+
+    class _DiagExecution(_RecordingExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\npod log (sandbox):\nbye"
+
+    execution = _DiagExecution()
+    be._sessions[sid]["execution"] = execution
+    assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+    be.cancel(sid, str(tmp_path))
+    partial = be.partial_output(sid)
+    assert execution.calls == ["diagnostics", "discard"]  # captured before the pod is deleted
+    assert "OOMKilled" in partial["execution_diagnostics"] and "restartCount=1" in partial["execution_diagnostics"]
+    assert "partial-stdout-marker" in partial["stdout_tail"]
 
 
 def test_failed_terminal_result_carries_stdout_tail(tmp_path):

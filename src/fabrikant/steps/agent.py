@@ -235,6 +235,12 @@ def _emit_failure_evidence(emit, evidence: dict) -> str:
         emit("  agent stderr (end):")
         for line in stderr_tail.splitlines():
             emit(f"    {line}")
+    # Pod/execution diagnostics captured before the discard (ADR 0081): whether the sandbox
+    # was OOMKilled/restarted and its log tail — gone once the pod is deleted.
+    if diagnostics := _redact(str(evidence.get("execution_diagnostics") or "")):
+        emit("  agent execution diagnostics:")
+        for line in diagnostics.splitlines():
+            emit(f"    {line}")
     return stderr_tail or stdout_tail
 
 
@@ -599,10 +605,19 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 if tools:
                     extra += f" · Tools: {', '.join(tools[:8])}"
                 extra += _emit_liveness(emit, evidence, at_timeout=True)
-                # Timeout classification unchanged (ADR 0035 as amended by ADR 0081):
-                # one-shot hang evidence goes to the run log only and does not
-                # reclassify `unknown` — structured evidence/retry policy is #472.
-                kind = progress.timeout_kind(time.time(), stale_after, observable=not isinstance(be, OneShotCliBackend))
+                # Classification per ADR 0035 decision 2, now with byte-level evidence for
+                # one-shot backends (ADR 0081, #466): a session that printed nothing or
+                # nothing within the staleness window hung (`transient`), one still
+                # printing at the timeout was working (`outcome`); without evidence the
+                # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
+                now = time.time()
+                kind = progress.timeout_kind(now, stale_after, observable=not isinstance(be, OneShotCliBackend))
+                if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
+                    idle_s, nbytes = live
+                    elapsed = max(0.0, now - t0)
+                    # `stale_after: 0` (staleness opt-out) has no window — fall back to the whole run.
+                    window = min(stale_after, elapsed) if stale_after > 0 else elapsed
+                    kind = FailureKind.TRANSIENT if nbytes == 0 or idle_s >= window else FailureKind.OUTCOME
                 result_extra: dict = {"usage": usage}
                 if tail:
                     result_extra["output"] = _cap(tail)

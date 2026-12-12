@@ -21,8 +21,9 @@ ends, then done/failed. The result is a final JSON on stdout
   no project/local settings (hooks, env, `.mcp.json`), no MCP servers, no project/user hooks
   (administrator-managed hooks still run). Claude Code refuses `--strict-mcp-config` at startup
   while an enterprise `managed-mcp.json` is deployed — reported as an `environment` failure.
-- **Staleness:** disabled (`_stale_after() → None`) — no inactive
-  server state as with opencode; the step timeout is the backstop.
+- **Staleness:** byte-level via the base class (ADR 0081, #466): no output byte for the
+  step's `stale_after` seconds fails the session `retryable` (the agent step restarts it);
+  a step that wants no staleness check sets `stale_after: 0`. The step timeout is the backstop.
 """
 
 from __future__ import annotations
@@ -147,9 +148,6 @@ class ClaudeCodeBackend(OneShotCliBackend):
 
     def _cli(self) -> str:
         return "claude"
-
-    def _stale_after(self) -> int | None:
-        return None  # no staleness check — the step timeout is the backstop
 
     def _restricted(self) -> bool:
         return self.tools is not None or self.allowed_tools is not None

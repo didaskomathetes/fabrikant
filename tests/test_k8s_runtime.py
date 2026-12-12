@@ -781,6 +781,71 @@ def test_wait_pod_returns_on_a_watch_event_and_reports_deletion(monkeypatch):
     assert list(real_watch(NS(list_namespaced_pod=None), "ns", "p", "1", 5)) == []  # re-read by the caller
 
 
+def test_pod_status_summary_names_oom_restart_and_last_state():
+    """ADR 0081: the summary carries phase, restartCount, terminated OOMKilled and a
+    restarted container's lastState — the triage evidence for a deleted pod."""
+    last_term = NS(reason="OOMKilled", exit_code=137, message="previous incarnation")
+    pod = NS(
+        status=NS(
+            phase="Running",
+            reason=None,
+            init_container_statuses=[],
+            container_statuses=[
+                NS(
+                    name="sandbox",
+                    restart_count=2,
+                    state=NS(running=NS(), waiting=None, terminated=None),
+                    last_state=NS(terminated=last_term, waiting=None),
+                )
+            ],
+        )
+    )
+    text = cluster.pod_status_summary(pod)
+    assert "phase=Running" in text and "sandbox: restartCount=2" in text
+    assert "lastState.terminated reason=OOMKilled exitCode=137" in text
+    assert "state.running" in text
+
+
+def test_pod_diagnostics_is_best_effort_and_caps_the_log(monkeypatch):
+    """A refused log read (403 without pods/log) degrades to an unavailable line, never
+    raises; a returned log is capped to POD_LOG_MAX_CHARS."""
+
+    class _Api:
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Failed", containers=[_st("sandbox", terminated=137)])
+
+        def read_namespaced_pod_log(self, name, namespace, **kw):
+            raise ApiException(status=403, reason="Forbidden")
+
+    text = cluster.pod_diagnostics(_Api(), "ns", "p", "sandbox")  # type: ignore[arg-type]
+    assert "pod log unavailable" in text and "403" in text and "phase=Failed" in text
+
+    class _ApiLong:
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Running", containers=[_st("sandbox", running=True)])
+
+        def read_namespaced_pod_log(self, name, namespace, **kw):
+            return "x" * (cluster.POD_LOG_MAX_CHARS + 500)
+
+    text = cluster.pod_diagnostics(_ApiLong(), "ns", "p", "sandbox")  # type: ignore[arg-type]
+    assert len(text.rsplit("\n", 1)[-1]) == cluster.POD_LOG_MAX_CHARS
+
+
+def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
+    """Server-side cancel path: diagnostics() reads the deterministic session pod
+    (status + log) before stop() deletes it; a dead client yields an empty string."""
+    fake = _FakeCluster(None)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: fake)
+    text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
+    assert "OOMKilled" in text and "hold loop line" in text and "fab-exec" in text
+
+    def boom(settings):
+        raise RuntimeError("cluster down")
+
+    monkeypatch.setattr(runtime, "runtime_api", boom)
+    assert runtime.KubernetesRuntime(SETTINGS).diagnostics("s") == ""
+
+
 def test_waiting_failure_names_the_container():
     pod = _pod(init=[_st("init", waiting="ContainerCreating")], containers=[_st("sandbox", waiting="ErrImagePull")])
     assert cluster.waiting_failure(pod).startswith("sandbox: ErrImagePull")  # type: ignore[union-attr]
@@ -834,6 +899,30 @@ class _FakeCluster:
         assert kw.get("_request_timeout")  # no API call without a client-side deadline
         self.calls.append(("create", body["metadata"]["name"]))
 
+    def read_namespaced_pod(self, name, namespace, **kw):
+        self.calls.append(("read-pod", name))
+        term = NS(reason="OOMKilled", exit_code=137, message="oom")
+        return NS(
+            status=NS(
+                phase="Failed",
+                reason=None,
+                init_container_statuses=[],
+                container_statuses=[
+                    NS(
+                        name=manifests.CONTAINER,
+                        restart_count=1,
+                        state=NS(terminated=term, waiting=None, running=None),
+                        last_state=NS(terminated=None, waiting=None),
+                    )
+                ],
+            )
+        )
+
+    def read_namespaced_pod_log(self, name, namespace, **kw):
+        self.calls.append(("read-log", name))
+        assert kw.get("tail_lines") == cluster.POD_LOG_TAIL_LINES and kw.get("_request_timeout")
+        return "hold loop line\n"
+
     def read_file(self, api, ns, name, container, path, dest, limit):
         if self.result is None:
             return False
@@ -877,6 +966,32 @@ def test_execute_streams_input_runs_and_brings_the_result_back(tmp_path, monkeyp
     assert env == b"TOKEN=s3cret\n"
     assert [c[0] for c in fake.calls] == ["create", "upload", "upload", "run", "delete"]
     assert manifests.ENV_FILE in fake.calls[2][1] and "umask 077" in fake.calls[2][1]
+
+
+def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monkeypatch):
+    """ADR 0081/#466: a non-zero end captures pod status (OOMKilled, restartCount) and the
+    log tail onto stderr before the pod is deleted; a clean end captures nothing."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(b"RESULT", exit_code=3)
+    fake.install(monkeypatch)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    code = client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err})
+    assert code == 3
+    text = err.getvalue().decode()
+    assert "fabrikant pod diagnostics:" in text and "OOMKilled" in text and "restartCount=1" in text
+    assert "hold loop line" in text
+    kinds = [c[0] for c in fake.calls]
+    assert kinds.index("read-pod") < kinds.index("delete") and kinds[-1] == "delete"
+
+    fake2 = _FakeCluster(b"RESULT", exit_code=0)
+    fake2.install(monkeypatch)
+    err2 = io.BytesIO()
+    assert client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err2}) == 0
+    assert err2.getvalue() == b"" and "read-pod" not in [c[0] for c in fake2.calls]
 
 
 def test_execute_without_result_writes_none_and_deletes_the_pod_on_failure(tmp_path, monkeypatch):
