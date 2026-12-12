@@ -444,6 +444,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- opencode sandbox backend: `cost_usd` is no longer always unknown for custom-configured models (#289). opencode
+  reports `cost: 0` for a model it has no price for (every model fabrikant configures from a connection) and for
+  opencode Go requests within the plan limits; fabrikant now prices such a run from the connection's `models`
+  entry (`input`, `output`, optional `cache_read`/`cache_write`, USD per 1M tokens) as the API list-price
+  equivalent. A cost the CLI reports still wins; without prices the cost stays unknown (NULL), never a fake `0`.
+  The connections API rejects a malformed price with 400. Billing already follows the connection (#403).
+
 - Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
   key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
   so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
