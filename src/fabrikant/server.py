@@ -1406,7 +1406,8 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 
         running.sort(key=lambda e: e["started"], reverse=True)
 
-        # Pool queue: trigger runs without a record (cron/file/issue/PR waiting for a worker).
+        # Pool queue: trigger runs waiting for a worker (already persisted as `queued`
+        # records above — the snapshot only refines the estimate and is deduped by key).
         # FIFO: position + busy workers < pool size → starts immediately, otherwise queue.
         seen = {(e["project"], e["loop"], e["trigger"]) for e in queued}
         pos = 0
