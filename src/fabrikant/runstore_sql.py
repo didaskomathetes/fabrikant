@@ -28,6 +28,7 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -80,6 +81,7 @@ from .runschema import (
     run_artifacts,
     run_checkpoints,
     run_events,
+    run_leases,
     run_vars,
     runs,
     step_usage,
@@ -632,6 +634,73 @@ class SqlRunStore(BaseRunStore):
             ]
             records = decode_records(conn, runs.c.id.in_(ids), order) if ids else []
         return [parse_run(r, r["project"]) for r in records]
+
+    # ------------------------------------------------------------ Run leases (ADR 0075 stage 2)
+    @staticmethod
+    def _lease_fresh(heartbeat: float, now: float) -> bool:
+        """Fresh like the file lease (`LeaseInfo.is_fresh`): at most the timeout away from
+        ``now``, symmetric so a clock slightly ahead/behind on another host still counts."""
+        return (
+            math.isfinite(heartbeat) and math.isfinite(now) and abs(now - heartbeat) <= config.WORKTREE_LEASE_TIMEOUT_S
+        )
+
+    def run_lease_claim(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool | None:
+        _check_ids(project, run_id)
+        try:
+            with self.write_tx() as conn:
+                row = (
+                    conn.execute(select(run_leases).where(run_leases.c.run_id == run_id).with_for_update())
+                    .mappings()
+                    .first()
+                )
+                if row is not None and row["owner"] != owner and self._lease_fresh(row["heartbeat"], heartbeat):
+                    return False  # a live foreign orchestrator holds it (maybe on another host)
+                if row is None:
+                    conn.execute(
+                        insert(run_leases).values(run_id=run_id, project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                else:
+                    conn.execute(
+                        update(run_leases)
+                        .where(run_leases.c.run_id == run_id)
+                        .values(project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                return True
+        except InvalidRecordError:
+            return False  # lost an insert race against a concurrent claim (PK conflict)
+
+    def run_lease_renew(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool:
+        _check_ids(project, run_id)
+        with self.write_tx() as conn:
+            result = conn.execute(
+                update(run_leases)
+                .where(run_leases.c.run_id == run_id, run_leases.c.project == project, run_leases.c.owner == owner)
+                .values(heartbeat=heartbeat)
+            )
+            return result.rowcount == 1
+
+    def run_lease_release(self, project: str, run_id: str, owner: str | None = None) -> None:
+        _check_ids(project, run_id)
+        where = and_(run_leases.c.run_id == run_id, run_leases.c.project == project)
+        if owner is not None:
+            where = and_(where, run_leases.c.owner == owner)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_leases).where(where))
+
+    def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
+        if not valid_run_id(run_id) or not valid_project(project):
+            return None
+        with self.read_tx() as conn:
+            row = (
+                conn.execute(
+                    select(run_leases.c.owner, run_leases.c.heartbeat).where(
+                        run_leases.c.run_id == run_id, run_leases.c.project == project
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return (row["owner"], float(row["heartbeat"])) if row is not None else None
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:

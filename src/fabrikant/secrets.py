@@ -164,14 +164,17 @@ def _redact_record(record: dict) -> dict:
                 appr[k] = _redact(v)
             elif isinstance(v, list):
                 appr[k] = [_redact(x) if isinstance(x, str) else x for x in v]
-    # Run variables (record['vars']): mask string values — variables can
-    # carry secrets (e.g. spec env values), the record is readable in the UI via
-    # /api/run/{id}.
-    vars_ = record.get("vars")
-    if isinstance(vars_, dict):
-        for k, v in vars_.items():
-            if isinstance(v, str):
-                vars_[k] = _redact(v)
+    # Run variables (record['vars']) and queued trigger variables
+    # (record['queued_vars']): mask string values — variables can carry secrets
+    # (e.g. spec env values, or a registered secret inside an untrusted trigger
+    # payload such as issue_body), and the record is readable in the UI via
+    # /api/run/{id} already while the run is still queued.
+    for key in ("vars", "queued_vars"):
+        vars_ = record.get(key)
+        if isinstance(vars_, dict):
+            for k, v in vars_.items():
+                if isinstance(v, str):
+                    vars_[k] = _redact(v)
     return record
 
 

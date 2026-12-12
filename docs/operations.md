@@ -97,7 +97,7 @@ allowlist for `lane: system` only describes which loops belong there (specs are 
 not prove a loop is light. Shell steps in a system-lane loop default to a 120 s timeout instead of 600 s. The
 schedule view and MCP `queue_status` report the lane's cap and its running and queued runs (`system_workers`,
 `system_busy`, `system_queue`). At server end, fabrikant refuses new system-lane work, drops the queued (not yet
-started) system-lane runs, whose triggers fire again after the restart, and waits up to 20 s for the running ones;
+started) system-lane run closures — their persisted `queued` records are resumed after the restart — and waits up to 20 s for the running ones;
 then it terminates all step process groups. A second SIGTERM/SIGHUP/Ctrl+C cuts the wait short, and the step
 processes are terminated anyway. The 20 s stay clearly below the Helm `terminationGracePeriodSeconds` (30 s); keep
 that margin if you lower the grace period.
@@ -111,7 +111,10 @@ server start); a run in `needs_approval` keeps it for the resume. `max_parallel`
 concurrent runs per project; specs without `repo:` run without isolation in `root` and are therefore fixed at
 `max_parallel: 1`. Trigger runs over the limit are dropped, manual/chat runs and approved resumes are queued
 (ADR 0015) and wait for a free slot. `worktree: false` loops (ADR 0020) don't occupy a slot. At most one active
-run runs per loop + issue/PR. `state/replied-comments.json` and `state/reviewed-prs.json` are merged under lock
+run runs per loop + issue/PR. Trigger runs are persisted as `queued` records before they enter the pool, so a
+trigger waiting for a worker survives a server restart (requeued at start, with the pause/disable check applied
+then); a trigger discarded because no slot was free leaves an `error` record without its trigger, so reconcile
+polls fire it again. `state/replied-comments.json` and `state/reviewed-prs.json` are merged under lock
 into `state/agent/<project>/`. Operation: exactly **one** fabrikant process per project (see ADR 0028). True
 parallelism needs `FABRIKANT_WORKERS` > 1.
 
