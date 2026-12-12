@@ -730,7 +730,7 @@ def cmd_state(args):
     """pause|resume|disable <project> [loop] [--until ISO]."""
     state = {"pause": pause.PAUSED, "resume": pause.ACTIVE, "disable": pause.DISABLED}[args.cmd]
     try:
-        pause.set_state(args.project, args.loop, state, until=args.until, actor=f"cli:{getpass.getuser()}")
+        pause.set_state(args.project, args.loop, state, until=args.until, actor=_cli_actor())
     except ValueError as e:
         print(t("cli.error", error=e))
         sys.exit(1)

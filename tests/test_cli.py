@@ -391,6 +391,26 @@ def test_cli_actor_falls_back_without_a_resolvable_username(monkeypatch, error):
     assert cli._cli_actor() == expected
 
 
+@pytest.mark.parametrize("error", [OSError("No username set in the environment"), KeyError(10001)])
+def test_cmd_state_records_fallback_actor_without_a_username(monkeypatch, capsys, error):
+    """The pause/resume/disable path builds its audit actor through ``_cli_actor()`` too —
+    a containerized caller without a resolvable username must not crash it (issue #469)."""
+
+    def _getuser():
+        raise error
+
+    seen = {}
+    monkeypatch.setattr(getpass, "getuser", _getuser)
+    monkeypatch.setattr(
+        cli.pause, "set_state", lambda project, loop, state, *, until=None, actor="unknown": seen.update(actor=actor)
+    )
+    monkeypatch.setattr(cli, "runs_waiting_on_decided", lambda *a: [])
+    cli.main(["pause", "proj"])
+    expected = f"cli:uid{os.getuid()}" if hasattr(os, "getuid") else "cli:unknown"
+    assert seen["actor"] == expected
+    assert "proj: pause" in capsys.readouterr().out
+
+
 def test_main_chat_passes_cli_actor(monkeypatch, capsys):
     """Chat-Befehle aus der CLI tragen den Aufrufer (cli:<os-user>) ins Audit (ADR 0030)."""
     seen = {}
