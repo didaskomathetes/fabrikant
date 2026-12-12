@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -246,8 +247,18 @@ def cmd_template(args):
 
 
 def _cli_actor() -> str:
-    """Audit name of the local CLI caller (``started_by``/``approved_by``)."""
-    return f"cli:{getpass.getuser()}"
+    """Audit name of the local CLI caller (``started_by``/``approved_by``).
+
+    Containerized/sandboxed callers can have no resolvable username (no
+    ``USER``/``LOGNAME`` env and no passwd entry for the uid — then
+    ``getpass.getuser()`` raises ``OSError``); fall back to the numeric uid so
+    the audit name stays usable instead of crashing every CLI command.
+    """
+    try:
+        return f"cli:{getpass.getuser()}"
+    except (OSError, KeyError):
+        uid = f"uid{os.getuid()}" if hasattr(os, "getuid") else "unknown"
+        return f"cli:{uid}"
 
 
 def cmd_run(args):
