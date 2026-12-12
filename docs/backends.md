@@ -129,7 +129,9 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
-- **Staleness:** doesn't apply as with opencode (no idle server state); the step timeout is the backstop.
+- **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
+  session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
+  is the backstop.
 
 ## codex (OpenAI Codex CLI)
 

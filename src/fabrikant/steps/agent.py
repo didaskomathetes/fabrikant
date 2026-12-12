@@ -410,7 +410,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       transient errors restart the session (`step.retries`, default 2 → max. 3
       attempts, backoff 5s, 15s, …).
     """
-    stale_after = int(str(step.get("stale_after") or os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900)))
+    # `stale_after: 0` is the explicit staleness opt-out (ADR 0081), not "unset" —
+    # only a missing step value falls back to the environment/default.
+    raw = step.get("stale_after")
+    raw = os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900) if raw is None else raw
+    stale_after = int(str(raw))
     if backend_name not in known_backends():
         raise ConfigError(
             _t(

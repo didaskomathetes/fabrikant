@@ -244,6 +244,32 @@ def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
     assert "partial output 0 bytes (idle 1000s)" in res["summary"]
 
 
+def test_agent_step_stale_after_zero_reaches_backend(monkeypatch):
+    """ADR 0081: a step's `stale_after: 0` is the explicit staleness opt-out and must
+    reach the backend as 0 — not fall back to the env/default (900) as falsy."""
+    seen: dict = {}
+    fake = _FakeBackend([{"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}])
+
+    def _create(backend_name, step, endpoint, model, stale_after):
+        seen["stale_after"] = stale_after
+        return fake
+
+    monkeypatch.setattr(agent_step, "create_backend", _create)
+    monkeypatch.delenv("FABRIKANT_AGENT_STALE_AFTER", raising=False)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 0,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert seen["stale_after"] == 0
+    assert res["ok"] is True
+
+
 def test_agent_timeout_still_printing_is_outcome(monkeypatch):
     """ADR 0035/0081: bytes still flowing at the timeout means the agent was working —
     `outcome` (does not fit the time budget), not `transient`/`unknown`."""
