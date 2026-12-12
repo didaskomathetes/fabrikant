@@ -613,7 +613,7 @@ def test_printing_session_is_not_stale_despite_total_age(tmp_path):
 
 def test_cancel_flushes_partial_output(tmp_path):
     """cancel() (the step-timeout path) snapshots the drain before the kill and keeps it
-    retrievable via `partial_output()` (ADR 0081: run-log evidence only)."""
+    retrievable via `partial_output()` for the run log and the step record (ADR 0081)."""
     be = _HangBackend(stale_after=900)
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
@@ -674,6 +674,72 @@ def test_failed_terminal_result_carries_stdout_tail(tmp_path):
     assert "boom-stdout" in r["stdout_tail"]
     assert "pod_diagnostics" not in r
     assert execution.calls == ["finish"]
+
+
+def test_long_silent_tool_is_not_stale_below_the_floor(tmp_path):
+    """A subprocess that printed, then runs silently (a long tool execution): past
+    `stale_after` idle seconds it must not be killed while the backend's silent-tool
+    floor (`_stale_after_min`, claude_code/opencode_cli) has not passed — a restart
+    would only repeat the same silent step from scratch."""
+    floor_s = 3
+
+    class _SilentToolBackend(_HangBackend):
+        _stale_after_min = floor_s
+
+    be = _SilentToolBackend(stale_after=1)
+    assert be._stale_after() == floor_s
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+        time.sleep(1.8)  # idle > stale_after=1, still below the floor
+        assert be.partial_output(sid)["idle_s"] > 1
+        assert be.poll(sid, str(tmp_path))["status"] == "running"
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_poll_extracts_pod_diagnostics_from_untruncated_stderr(tmp_path):
+    """The client wrote `fabrikant pod diagnostics:` + a long pod log to stderr and
+    deleted the pod: the marker/summary fall out of the 4000-char `stderr_tail`, so
+    poll must read the untruncated stderr into `execution_diagnostics` instead of
+    re-querying the deleted pod (`… unavailable` lines)."""
+
+    class _PodDiagBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read();"
+                "sys.stderr.write('x' * 6000);"
+                "sys.stderr.write('\\nfabrikant pod diagnostics:\\nfab-exec:\\nphase=Failed\\n"
+                "sandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\\n"
+                "pod log (sandbox):\\n');"
+                "sys.stderr.write('y' * 5000); sys.exit(3)"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done" if returncode == 0 else "failed", "text": "boom"}
+
+    class _GoneExecution(_RecordingExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "pod status unavailable: deleted"
+
+    be = _PodDiagBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _GoneExecution()
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 3
+    assert "fabrikant pod diagnostics:" not in r["stderr_tail"]  # truncated away …
+    assert "OOMKilled" in r["execution_diagnostics"] and "restartCount=1" in r["execution_diagnostics"]  # … kept here
+    assert "unavailable" not in r["execution_diagnostics"]
+    assert execution.calls == ["finish"]  # never re-queried after the client deleted the pod
 
 
 def test_unknown_session_partial_output_is_empty(tmp_path):

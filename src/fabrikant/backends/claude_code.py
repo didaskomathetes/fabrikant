@@ -24,6 +24,9 @@ ends, then done/failed. The result is a final JSON on stdout
 - **Staleness:** byte-level via the base class (ADR 0081, #466): no output byte for the
   step's `stale_after` seconds fails the session `retryable` (the agent step restarts it);
   a step that wants no staleness check sets `stale_after: 0`. The step timeout is the backstop.
+  Because a legacy silent tool execution (or a slow first token) produces no byte while
+  working, the effective window is floored at `SILENT_TOOL_STALE_FLOOR_S` (1800 s) — set
+  `stale_after` above the longest expected silent tool to extend it further.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from ..billing import Billing, from_auth
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend, cap_tool_arg, csv_arg
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend, cap_tool_arg, csv_arg
 
 
 def _opt_csv(value: object) -> str | None:
@@ -110,6 +113,8 @@ class ClaudeCodeBackend(OneShotCliBackend):
     """Agent-Adapter: Claude Code CLI (`claude -p`, headless Print-Mode)."""
 
     name = "claude_code"
+    # Silent while a tool runs (and until the first token): never stale below this floor.
+    _stale_after_min = SILENT_TOOL_STALE_FLOOR_S
 
     def __init__(
         self,

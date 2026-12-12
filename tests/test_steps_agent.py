@@ -167,8 +167,10 @@ def test_agent_timeout_flushes_partial_output_to_run_log(monkeypatch):
     joined = "\n".join(emits)
     assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "partial output 1234 bytes (idle 1000s)" in res["summary"]
-    assert res["output"] == "event before the hang"
-    # ADR 0081 slim scope: liveness evidence is run-log only, never a step-record field.
+    # The record (`output`) carries the partial tail *and* the liveness counts (#466);
+    # no typed evidence fields (those stay with #472).
+    assert res["output"].startswith("event before the hang")
+    assert "partial output: 1234 bytes, idle 1000s" in res["output"]
     assert "pod_diagnostics" not in res and "idle_s" not in res and "output_bytes" not in res
     assert "agent stdout (end):" in joined and "event before the hang" in joined
     assert "agent partial output: 1234 bytes, idle 1000s at timeout" in joined
@@ -222,14 +224,16 @@ def _timeout_cli(monkeypatch, *, stale_opt_out=False):
 
 
 def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
-    """A completely silent (0-byte) hang still leaves liveness evidence in log and summary
-    — the absence of output is itself the evidence (#427) — and classifies `transient`
-    (ADR 0035: no progress until the end); no liveness record fields (ADR 0081)."""
+    """A completely silent (0-byte) hang still leaves liveness evidence in log, summary
+    and the record `output` — the absence of output is itself the evidence (#427) —
+    and classifies `transient` (ADR 0035: no progress until the end); typed liveness
+    fields stay with #472."""
     res, emits = _timeout_cli(monkeypatch)
     joined = "\n".join(emits)
     assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "agent partial output: 0 bytes, idle 1000s at timeout" in joined
     assert "partial output 0 bytes (idle 1000s)" in res["summary"]
+    assert "partial output: 0 bytes, idle 1000s" in res["output"]
     assert "idle_s" not in res and "output_bytes" not in res
 
 
@@ -315,9 +319,39 @@ def test_agent_timeout_still_printing_is_outcome(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "outcome"
 
 
+def test_agent_timeout_stale_after_zero_observable_still_working_is_outcome(monkeypatch):
+    """ADR 0035 no. 2: `stale_after: 0` (staleness opt-out) must not reach
+    `_Progress.timeout_kind` verbatim for an observable backend — `min(0, elapsed) == 0`
+    would classify every timeout `transient`, even one that progressed right up to it.
+    The window falls back to the whole run instead."""
+    running = {"status": "running", "text": "ich arbeite", "tokens": {}, "cost": 0.0, "tools": ["shell"]}
+    fake = _FakeBackend([running])  # observable: NOT a OneShotCliBackend
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 900,
+        "stale_after": 0,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
 def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
     """Pod diagnostics captured before the discard (OOMKilled/restart/log, ADR 0081)
-    reach the run log on timeout; they are not a step-record field."""
+    reach the run log *and* the record `output` on timeout (#466); no typed field (#472)."""
     emits: list[str] = []
 
     class _DiagCli(agent_step.OneShotCliBackend):
@@ -367,7 +401,9 @@ def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "agent execution diagnostics:" in joined
     assert "OOMKilled" in joined and "restartCount=1" in joined and "last line before the kill" in joined
-    assert "execution_diagnostics" not in res
+    # … and the record itself can say the pod was OOMKilled/restarted, without the log.
+    assert "execution_diagnostics" not in res and "OOMKilled" in res["output"] and "restartCount=1" in res["output"]
+    assert "partial output: 0 bytes, idle 1000s" in res["output"]
 
 
 def test_agent_done_returns_output_and_usage(monkeypatch):
@@ -1151,8 +1187,9 @@ def test_session_failed_without_exit_info_keeps_old_shape():
 
 
 def test_session_failed_emits_stdout_tail():
-    """#427/ADR 0081: a stale/failed one-shot session's partial stdout/stderr and
-    liveness reach the run log only; stderr stays the preferred `output`."""
+    """#427/ADR 0081/#466: a stale/failed one-shot session's partial stdout/stderr and
+    liveness reach the run log; stderr stays the preferred base of the record `output`,
+    with the liveness counts and pod diagnostics appended (no typed fields, #472)."""
     lines: list[str] = []
     last = {
         "status": "failed",
@@ -1170,9 +1207,11 @@ def test_session_failed_emits_stdout_tail():
     assert "agent stderr (end):" in joined and "panic at the end" in joined
     assert "agent partial output: 42 bytes, idle 901s" in joined
     assert "agent execution diagnostics:" in joined and "OOMKilled" in joined and "restartCount=0" in joined
-    assert res["output"] == "panic at the end"  # stderr preferred for `output`
+    assert res["output"].startswith("panic at the end")  # stderr preferred base of `output`
+    assert "partial output: 42 bytes, idle 901s" in res["output"]
+    assert "execution_diagnostics:" in res["output"] and "OOMKilled" in res["output"]
     assert res["failure_kind"] == "transient"  # retryable stale session
-    # Run-log only (ADR 0081): no structured evidence fields on the step result.
+    # Evidence rides the record `output` text; no typed evidence fields (#472).
     assert "pod_diagnostics" not in res and "execution_diagnostics" not in res
     assert "idle_s" not in res and "output_bytes" not in res
 

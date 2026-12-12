@@ -9,7 +9,7 @@ import time
 
 from .. import config, pushpolicy, sandbox
 from ..backends import AgentBackend, create_backend, known_backends
-from ..backends._oneshot import OneShotCliBackend
+from ..backends._oneshot import POD_DIAGNOSTICS_MARKER, OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
 from ..context import _cap, _substitute, step_workdir
@@ -220,13 +220,20 @@ def _emit_liveness(emit, evidence: dict, *, at_timeout: bool = False) -> str:
 
 
 def _emit_failure_evidence(emit, evidence: dict) -> str:
-    """Partial CLI output into the run log (#427); returns the combined tail for `output`.
+    """Partial CLI output into the run log (#427); returns the preferred tail for `output`.
 
     Emits stdout/stderr tails (redacted, ADR 0026 pattern-based). The returned
     text prefers stderr (the crash cause usually sits there), then stdout — at most one
-    of them becomes the step's `output`, both always reach the log."""
+    of them becomes the step's `output`, both always reach the log. When the pod
+    diagnostics were captured separately into `execution_diagnostics`, the (possibly
+    truncated) copy embedded at the end of stderr is dropped from the stderr section —
+    the diagnostics section below carries the full text, so nothing is lost and the
+    OOM/restart summary is not cut off by the stderr tail bound."""
     stdout_tail = _redact(str(evidence.get("stdout_tail") or ""))
     stderr_tail = _redact(str(evidence.get("stderr_tail") or ""))
+    diagnostics = _redact(str(evidence.get("execution_diagnostics") or ""))
+    if diagnostics and POD_DIAGNOSTICS_MARKER in stderr_tail:
+        stderr_tail = stderr_tail.split(POD_DIAGNOSTICS_MARKER, 1)[0].rstrip()
     if stdout_tail:
         emit("  agent stdout (end):")
         for line in stdout_tail.splitlines():
@@ -237,16 +244,34 @@ def _emit_failure_evidence(emit, evidence: dict) -> str:
             emit(f"    {line}")
     # Pod/execution diagnostics captured before the discard (ADR 0081): whether the sandbox
     # was OOMKilled/restarted and its log tail — gone once the pod is deleted.
-    if diagnostics := _redact(str(evidence.get("execution_diagnostics") or "")):
+    if diagnostics:
         emit("  agent execution diagnostics:")
         for line in diagnostics.splitlines():
             emit(f"    {line}")
     return stderr_tail or stdout_tail
 
 
+def _record_evidence(evidence: dict, base: str = "") -> str:
+    """Triage evidence for the step *record* (#466): `base` tail plus liveness counts
+    and the capped pod/execution diagnostics, redacted.
+
+    The run record must answer "partial CLI output? pod OOMKilled/restarted? session
+    alive or stalled?" without consulting the run log, so failure/timeout results carry
+    this text in `output` (the typed `execution_diagnostics` field stays with #472).
+    Empty when there is no evidence at all — the old result shape is preserved then."""
+    blocks = [base] if base else []
+    if live := _liveness(evidence):
+        idle_s, nbytes = live
+        blocks.append(f"partial output: {nbytes} bytes, idle {idle_s:.0f}s")
+    if diagnostics := _redact(str(evidence.get("execution_diagnostics") or "")).strip():
+        blocks.append(f"execution_diagnostics:\n{diagnostics}")
+    return "\n".join(blocks)
+
+
 def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
-    of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record —
+    of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
+    (with the liveness/pod-diagnostics evidence appended, see :func:`_record_evidence`) —
     on a crash the cause is there, not in the truncated `text`. Exhausted context window (judged from
     `text`, the backend's error): a warning and class ``outcome`` (:func:`_context_exhausted`).
 
@@ -258,10 +283,12 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
-    if tail := _emit_failure_evidence(emit, last):
-        extra["output"] = _cap(tail)
-    elif model_output := str(last.get("model_output") or ""):
-        extra["output"] = _cap(model_output)
+    # Record `output`: preferred tail (or model prose) *plus* the triage evidence
+    # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
+    tail = _emit_failure_evidence(emit, last)
+    base = tail or str(last.get("model_output") or "")
+    if record := _record_evidence(last, base):
+        extra["output"] = _cap(record)
     liveness = _emit_liveness(emit, last)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
@@ -299,7 +326,7 @@ class _Progress:
             self.last_change = time.time()
             self.seen_any = True
 
-    def timeout_kind(self, now: float, window: int, observable: bool) -> FailureKind:
+    def timeout_kind(self, now: float, window: float, observable: bool) -> FailureKind:
         """Timeout without progress in the last `window` (s) or without any progress → transient (hanging
         session); agent was still working → outcome. Without observable progress (one-shot CLI without
         transcript) → unknown. `window` is at most the runtime since start — otherwise a session that
@@ -581,16 +608,10 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
 
                 usage = _agent_usage(last, backend_name, model, carry, billing)
                 _record_cost(lg, sname, usage, last)
-                if last_err:
-                    return failed(
-                        _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
-                        FailureKind.TRANSIENT,
-                        usage=usage,
-                    )
                 # Flush the partial buffer (#427): what the CLI printed before the kill
-                # (stdout/stderr tails, idle time) goes into the run log instead of
-                # being discarded with the drain buffer. Declared interface: only
-                # one-shot CLI backends carry a drain snapshot.
+                # (stdout/stderr tails, idle time) goes into the run log *and* the record
+                # (_record_evidence below) instead of being discarded with the drain
+                # buffer. Declared interface: only one-shot CLI backends carry a snapshot.
                 partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
                 if not isinstance(partial, dict):
                     partial = {}
@@ -601,6 +622,15 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}},
                 }
                 tail = _emit_failure_evidence(emit, evidence)
+                if last_err:
+                    err_extra: dict = {"usage": usage}
+                    if record := _record_evidence(evidence, tail):
+                        err_extra["output"] = _cap(record)
+                    return failed(
+                        _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
+                        FailureKind.TRANSIENT,
+                        **err_extra,
+                    )
                 last_txt = (last.get("text") or "").strip()
                 tools = last.get("tools") or []
                 extra = ""
@@ -615,16 +645,23 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 # printing at the timeout was working (`outcome`); without evidence the
                 # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
                 now = time.time()
-                kind = progress.timeout_kind(now, stale_after, observable=not isinstance(be, OneShotCliBackend))
+                elapsed = max(0.0, now - t0)
+                # One window for both classifications: `stale_after: 0` (staleness opt-out)
+                # has no window — fall back to the whole run. Passing 0 verbatim would make
+                # `min(0, elapsed) == 0` and classify *every* timeout of an observable
+                # backend `transient`, even one that was actively working (ADR 0035 no. 2).
+                window = stale_after if stale_after > 0 else elapsed
+                kind = progress.timeout_kind(now, window, observable=not isinstance(be, OneShotCliBackend))
                 if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
                     idle_s, nbytes = live
-                    elapsed = max(0.0, now - t0)
-                    # `stale_after: 0` (staleness opt-out) has no window — fall back to the whole run.
-                    window = min(stale_after, elapsed) if stale_after > 0 else elapsed
-                    kind = FailureKind.TRANSIENT if nbytes == 0 or idle_s >= window else FailureKind.OUTCOME
+                    kind = (
+                        FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
+                    )
                 result_extra: dict = {"usage": usage}
-                if tail:
-                    result_extra["output"] = _cap(tail)
+                # The record carries the triage evidence too (#466): partial tail plus
+                # liveness counts and pod diagnostics, not only the run log.
+                if record := _record_evidence(evidence, tail):
+                    result_extra["output"] = _cap(record)
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,

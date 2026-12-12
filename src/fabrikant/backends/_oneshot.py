@@ -56,6 +56,23 @@ STDOUT_TAIL_CHARS = 4000
 # snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
 _CANCEL_DRAIN_JOIN_S = 2.0
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
+# Marker the Kubernetes client writes before its pod diagnostics on stderr
+# (`k8s/client.py` — keep the literals in sync; the client cannot import this module).
+POD_DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
+# Minimum effective staleness window for backends that can be silent while working
+# (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
+SILENT_TOOL_STALE_FLOOR_S = 1800
+
+
+def _pod_diagnostics_from_stderr(err: str) -> str:
+    """The pod-diagnostics block the Kubernetes client appended to stderr, or "".
+
+    Read from the *untruncated* stderr: in the bounded `stderr_tail` the marker and
+    the status summary (OOMKilled/restartCount) can fall outside the tail when the
+    pod-log part is long, and re-querying the pod after the client deleted it would
+    only add misleading `… unavailable` lines (ADR 0081)."""
+    idx = err.find(POD_DIAGNOSTICS_MARKER)
+    return err[idx + len(POD_DIAGNOSTICS_MARKER) :].strip("\n") if idx >= 0 else ""
 
 
 def cap_tool_arg(value: object) -> object:
@@ -181,6 +198,11 @@ class _PipeDrain:
             "output_bytes": total,
         }
 
+    def stderr_text(self) -> str:
+        """The full stderr read so far (untruncated — for the pod-diagnostics marker check)."""
+        with self._lock:
+            return bytes(self._err).decode(errors="replace")
+
     def join(self, timeout: float | None = None) -> bool:
         """Wait `timeout` s for the drain thread; True when it finished."""
         self._thread.join(timeout)
@@ -234,14 +256,25 @@ class OneShotCliBackend:
     def _sid_prefix(self) -> str:
         return f"{self.name}-"
 
+    # Minimum effective staleness window (s); 0 = the step's `stale_after` verbatim.
+    # Backends that can be silent while working (long tool executions, slow first
+    # token — claude_code/opencode_cli, which previously opted out entirely) raise it
+    # to :data:`SILENT_TOOL_STALE_FLOOR_S` so a merely silent-but-working session is
+    # not killed and restarted into the same long silent step.
+    _stale_after_min = 0
+
     def _stale_after(self) -> int | None:
         """Byte-level staleness bound (s without output = stalled, ADR 0081); None disables it.
 
         Every one-shot backend uses it — including opencode/claude_code (#466): a model that
         is merely slow but keeps printing is never stale, only a silent session is, and that
         fails `retryable` so the agent step restarts it. An operator who wants no staleness
-        check at all sets the step's `stale_after` to 0 (explicit opt-out, not a backend default)."""
-        return self.stale_after if self.stale_after > 0 else None
+        check at all sets the step's `stale_after` to 0 (explicit opt-out, not a backend default);
+        a larger `stale_after` (above the longest expected silent tool/first token) extends the
+        window, and backends with `_stale_after_min` never go below that floor."""
+        if self.stale_after <= 0:
+            return None
+        return max(self.stale_after, self._stale_after_min)
 
     @staticmethod
     def _execution_diagnostics(execution: Execution | None) -> str:
@@ -391,12 +424,13 @@ class OneShotCliBackend:
         # Capture pod/execution diagnostics before finish() discards the sandbox (ADR 0081):
         # after the discard the pod (OOMKilled, restarts, log) no longer exists to ask. The
         # Kubernetes client usually already wrote them to stderr before deleting its pod —
-        # then they ride `stderr_tail` and a second, now-empty read would only add noise.
-        if (
-            rc != 0
-            and execution is not None
-            and "fabrikant pod diagnostics:" not in partial["stderr_tail"]
-            and (diagnostics := self._execution_diagnostics(execution))
+        # extract them from the *untruncated* stderr into the separate diagnostics key, so
+        # the status summary survives even when the bounded `stderr_tail` cuts it off; only
+        # when the client wrote none do we ask the still-live execution (a second read of a
+        # deleted pod would only add misleading `… unavailable` lines).
+        if rc != 0 and (
+            diagnostics := _pod_diagnostics_from_stderr(err)
+            or (self._execution_diagnostics(execution) if execution is not None else "")
         ):
             partial = {**partial, "execution_diagnostics": diagnostics}
         if execution is not None:
@@ -499,17 +533,19 @@ class OneShotCliBackend:
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)
             procs.untrack(proc)
+        if drain is not None and drain.join(timeout=_CANCEL_DRAIN_JOIN_S):
+            # EOF after the kill: refresh so bytes printed during shutdown are kept too.
+            s["partial"] = drain.snapshot()
         # Capture pod/execution diagnostics before discard deletes the pod (ADR 0081, #466):
-        # OOMKilled/restart status and the pod log are gone with it. Skipped when the client
-        # already wrote them to stderr (cancel after a failed poll — the pod is gone by now).
-        already = "fabrikant pod diagnostics:" in (s.get("partial") or {}).get("stderr_tail", "")
-        diagnostics = "" if already else self._execution_diagnostics(execution)
+        # OOMKilled/restart status and the pod log are gone with it. The client may already
+        # have written them to stderr (cancel after a failed poll — the pod is gone by now):
+        # read them from the untruncated stderr (the tail can cut the marker/summary off)
+        # and only ask the still-live execution when the client wrote none.
+        full_err = drain.stderr_text() if drain is not None and callable(getattr(drain, "stderr_text", None)) else ""
+        diagnostics = _pod_diagnostics_from_stderr(full_err) or self._execution_diagnostics(execution)
         if execution is not None:
             # killpg only terminates the runtime's client process — the container or pod keeps running
             # until the execution is discarded through its own runtime.
             execution.discard()
-        if drain is not None and drain.join(timeout=_CANCEL_DRAIN_JOIN_S):
-            # EOF after the kill: refresh so bytes printed during shutdown are kept too.
-            s["partial"] = drain.snapshot()
         if diagnostics:
             s["partial"] = {**(s.get("partial") or {}), "execution_diagnostics": diagnostics}

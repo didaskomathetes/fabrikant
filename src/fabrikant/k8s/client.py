@@ -159,6 +159,8 @@ def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[b
     if not text:
         return
     try:
+        # Marker literal must match `backends._oneshot.POD_DIAGNOSTICS_MARKER` (no import:
+        # this client process must not pull the backend registry in).
         sink.write(f"fabrikant pod diagnostics:\n{text}\n".encode(errors="replace"))
         sink.flush()
     except OSError:

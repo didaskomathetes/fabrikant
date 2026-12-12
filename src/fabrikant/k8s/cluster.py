@@ -32,7 +32,10 @@ from .settings import K8sSettings
 
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
 POD_LOG_TAIL_LINES = 50  # pod log lines captured as diagnostics before the pod is deleted (ADR 0081)
-POD_LOG_MAX_CHARS = 4000  # bound for the captured pod log tail, like the CLI stderr tail
+# Bound for the captured pod log tail. Deliberately well below the 4000-char stderr
+# tail the diagnostics ride in (`backends._oneshot.STDERR_TAIL_CHARS`): marker + status
+# summary + log must fit the tail, or the OOM/restart summary is cut off with it (ADR 0081).
+POD_LOG_MAX_CHARS = 1000
 _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
