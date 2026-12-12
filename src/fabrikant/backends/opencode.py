@@ -424,8 +424,9 @@ class OpenCodeBackend:
                 if created:
                     age = time.time() - created / 1000
                     # CPU boxes: the first token can take >5 min (prompt processing) —
-                    # threshold is configurable (step.stale_after / FABRIKANT_AGENT_STALE_AFTER)
-                    if age > self.stale_after:
+                    # threshold is configurable (step.stale_after / FABRIKANT_AGENT_STALE_AFTER);
+                    # `stale_after: 0` is the explicit opt-out (ADR 0081), the step timeout is the backstop.
+                    if self.stale_after > 0 and age > self.stale_after:
                         # `retryable`: a hanging model/server is transient —
                         # a fresh session heals it (agent step retry, ADR 0035).
                         return {

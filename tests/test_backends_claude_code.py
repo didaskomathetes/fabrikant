@@ -476,3 +476,16 @@ def test_parse_restricted_stream_still_detects_managed_mcp_conflict():
 
 def test_parse_stream_single_non_result_event_is_not_a_result():
     assert claude_code.parse_stream(_stream({"type": "system", "subtype": "init"}))[0] is None
+
+
+def test_staleness_is_enabled_byte_level_with_opt_out_via_zero():
+    """ADR 0081/#466: claude_code no longer opts out of staleness — a silent session
+    fails retryable after `stale_after`; only an explicit `stale_after: 0` disables it.
+    A legacy silent tool execution / slow first token produces no byte while working,
+    so the effective window is floored at `SILENT_TOOL_STALE_FLOOR_S`."""
+    from fabrikant.backends._oneshot import SILENT_TOOL_STALE_FLOOR_S
+
+    assert _backend()._stale_after() == SILENT_TOOL_STALE_FLOOR_S
+    assert ClaudeCodeBackend(stale_after=5)._stale_after() == SILENT_TOOL_STALE_FLOOR_S
+    assert ClaudeCodeBackend(stale_after=9999)._stale_after() == 9999
+    assert ClaudeCodeBackend(stale_after=0)._stale_after() is None

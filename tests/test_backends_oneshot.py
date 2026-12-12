@@ -472,3 +472,332 @@ def test_cap_tool_arg_leaves_non_strings_untouched(value):
     from fabrikant.backends._oneshot import cap_tool_arg
 
     assert cap_tool_arg(value) is value
+
+
+# ── partial-buffer flush + byte-level liveness (#427) ──
+
+
+class _HangBackend(OneShotCliBackend):
+    """Prints a marker (stdout + stderr), then hangs silently."""
+
+    name = "hang"
+
+    def _cli(self) -> str:
+        return sys.executable
+
+    def _build_cmd(self) -> list[str]:
+        script = (
+            "import sys, time; sys.stdin.read();"
+            "sys.stdout.write('partial-stdout-marker\\n'); sys.stdout.flush();"
+            "sys.stderr.write('partial-stderr-marker\\n'); sys.stderr.flush();"
+            "time.sleep(30)"
+        )
+        return [sys.executable, "-c", script]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+
+class _ChattyBackend(OneShotCliBackend):
+    """Prints a line every 0.2 s for ~4 s: total age passes `stale_after`, idle never does."""
+
+    name = "chatty"
+
+    def _cli(self) -> str:
+        return sys.executable
+
+    def _build_cmd(self) -> list[str]:
+        script = (
+            "import sys, time; sys.stdin.read();"
+            "[(sys.stdout.write(f'tick {i}\\n'), sys.stdout.flush(), time.sleep(0.2)) for i in range(20)]"
+        )
+        return [sys.executable, "-c", script]
+
+    def _parse(self, out: str, err: str, returncode: int) -> dict:
+        return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+
+def _wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+def test_pipe_drain_snapshot_bounds_tail_and_closes_pipes():
+    """ADR 0081 nits: snapshot slices the bounded tail (not the whole buffer) and the
+    reader threads close the pipes after EOF (like communicate() did) — streams
+    without close() are tolerated. Covers the fallback-free incremental path."""
+    import subprocess
+
+    from fabrikant.backends._oneshot import STDOUT_TAIL_CHARS, _PipeDrain
+
+    class _Stream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+            self.closed = False
+
+        def read1(self, _size):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        read = read1
+
+        def close(self):
+            self.closed = True
+
+    class _NoCloseStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        def read(self, _size=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    out_stream = _Stream([b"x" * 20000, b"\nEND-MARKER\n"])
+    err_stream = _NoCloseStream([b"err-line\n"])
+    proc = types.SimpleNamespace(stdout=out_stream, stderr=err_stream, wait=lambda: 0)
+    drain = _PipeDrain(cast("subprocess.Popen", proc))  # duck-typed process double
+    assert drain.join(timeout=5)
+    snap = drain.snapshot()
+    assert snap["output_bytes"] == 20000 + len(b"\nEND-MARKER\n") + 9
+    assert snap["stdout_tail"].endswith("END-MARKER")
+    assert len(snap["stdout_tail"]) <= STDOUT_TAIL_CHARS
+    assert snap["stderr_tail"] == "err-line"
+    assert out_stream.closed  # pipe closed after EOF
+    out_b, err_b = drain.result()  # still functional after EOF close
+    assert out_b.endswith(b"END-MARKER\n") and err_b == b"err-line\n"
+
+
+def test_silent_session_fails_stale_retryable_with_partial_output(tmp_path):
+    """#427: a CLI that printed then went silent fails after `stale_after` idle seconds —
+    retryable, and the partial stdout/stderr tails ride along instead of being discarded."""
+    be = _HangBackend(stale_after=1)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+        result = {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = be.poll(sid, str(tmp_path))
+            if result["status"] == "failed":
+                break
+            time.sleep(0.1)
+        assert result["status"] == "failed" and result.get("retryable") is True
+        assert "inaktiv" in result["text"] or "inactive" in result["text"]
+        assert "partial-stdout-marker" in result["stdout_tail"]
+        assert "partial-stderr-marker" in result["stderr_tail"]
+        assert result["output_bytes"] > 0 and result["idle_s"] >= 1
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_printing_session_is_not_stale_despite_total_age(tmp_path):
+    """Byte-level liveness: steady output keeps the session alive past `stale_after` total age."""
+    be = _ChattyBackend(stale_after=1)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        started = time.monotonic()
+        result = {"status": "running"}
+        while time.monotonic() - started < 2.5 and result["status"] == "running":
+            result = be.poll(sid, str(tmp_path))
+            time.sleep(0.1)
+        assert time.monotonic() - started >= 2.5  # well past stale_after=1 of total age
+        assert result["status"] == "running"
+        assert be.partial_output(sid)["output_bytes"] > 0
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_cancel_flushes_partial_output(tmp_path):
+    """cancel() (the step-timeout path) snapshots the drain before the kill and keeps it
+    retrievable via `partial_output()` for the run log and the step record (ADR 0081)."""
+    be = _HangBackend(stale_after=900)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
+    assert _wait_for(lambda: "partial-stderr-marker" in be.partial_output(sid).get("stderr_tail", ""))
+    be.cancel(sid, str(tmp_path))
+    partial = be.partial_output(sid)
+    assert "partial-stdout-marker" in partial["stdout_tail"]
+    assert "partial-stderr-marker" in partial["stderr_tail"]
+    assert "pod_diagnostics" not in partial
+    assert execution.calls == ["discard"]
+
+
+def test_cancel_captures_execution_diagnostics_before_discard(tmp_path):
+    """cancel() reads the execution's pod diagnostics before discard deletes the pod
+    (ADR 0081, #466) and keeps them in `partial_output()` alongside the drain snapshot."""
+    be = _HangBackend(stale_after=900)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+
+    class _DiagExecution(_RecordingExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\npod log (sandbox):\nbye"
+
+    execution = _DiagExecution()
+    be._sessions[sid]["execution"] = execution
+    assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+    be.cancel(sid, str(tmp_path))
+    partial = be.partial_output(sid)
+    assert execution.calls == ["diagnostics", "discard"]  # captured before the pod is deleted
+    assert "OOMKilled" in partial["execution_diagnostics"] and "restartCount=1" in partial["execution_diagnostics"]
+    assert "partial-stdout-marker" in partial["stdout_tail"]
+
+
+def test_failed_terminal_result_carries_stdout_tail(tmp_path):
+    """Exit ≠ 0: the failed result carries the stdout tail (not only stderr)."""
+
+    class _BoomBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); print('boom-stdout'); sys.exit(3)"]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done" if returncode == 0 else "failed", "text": "boom"}
+
+    be = _BoomBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 3
+    assert "boom-stdout" in r["stdout_tail"]
+    assert "pod_diagnostics" not in r
+    assert execution.calls == ["finish"]
+
+
+def test_long_silent_tool_is_not_stale_below_the_floor(tmp_path):
+    """A subprocess that printed, then runs silently (a long tool execution): past
+    `stale_after` idle seconds it must not be killed while the backend's silent-tool
+    floor (`_stale_after_min`, claude_code/opencode_cli) has not passed — a restart
+    would only repeat the same silent step from scratch."""
+    floor_s = 3
+
+    class _SilentToolBackend(_HangBackend):
+        _stale_after_min = floor_s
+
+    be = _SilentToolBackend(stale_after=1)
+    assert be._stale_after() == floor_s
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+        time.sleep(1.8)  # idle > stale_after=1, still below the floor
+        assert be.partial_output(sid)["idle_s"] > 1
+        assert be.poll(sid, str(tmp_path))["status"] == "running"
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
+def test_poll_extracts_pod_diagnostics_from_untruncated_stderr(tmp_path):
+    """The client wrote `fabrikant pod diagnostics:` + a long pod log to stderr and
+    deleted the pod: the marker/summary fall out of the 4000-char `stderr_tail`, so
+    poll must read the untruncated stderr into `execution_diagnostics` instead of
+    re-querying the deleted pod (`… unavailable` lines)."""
+
+    class _PodDiagBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read();"
+                "sys.stderr.write('x' * 6000);"
+                "sys.stderr.write('\\nfabrikant pod diagnostics:\\nfab-exec:\\nphase=Failed\\n"
+                "sandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\\n"
+                "pod log (sandbox):\\n');"
+                "sys.stderr.write('y' * 5000); sys.exit(3)"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done" if returncode == 0 else "failed", "text": "boom"}
+
+    class _GoneExecution(_RecordingExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "pod status unavailable: deleted"
+
+    be = _PodDiagBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _GoneExecution()
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 3
+    assert "fabrikant pod diagnostics:" not in r["stderr_tail"]  # truncated away …
+    assert "OOMKilled" in r["execution_diagnostics"] and "restartCount=1" in r["execution_diagnostics"]  # … kept here
+    assert "unavailable" not in r["execution_diagnostics"]
+    assert execution.calls == ["finish"]  # never re-queried after the client deleted the pod
+
+
+def test_poll_pod_diagnostics_do_not_mask_prose_failure(tmp_path):
+    """Regression: the k8s client appends `fabrikant pod diagnostics:` to stderr on a
+    non-zero exit. `poll` must strip that block before `_parse` — `opencode_cli._parse`
+    only marks a prose-only exit (`prose_failure`/`model_output`) on empty stderr, so
+    the diagnostics would otherwise silently disable the prose retry/verdict salvage
+    in exactly the sandboxed runs. The full stderr still lands in `stderr_tail`."""
+    import json
+
+    from fabrikant.backends.opencode_cli import OpenCodeCliBackend
+
+    prose = '{"verdict": "approved", "findings": [], "summary": "looks good"}'
+    event = json.dumps({"type": "text", "part": {"type": "text", "text": prose}})
+
+    class _ProsePodBackend(OpenCodeCliBackend):
+        """Real opencode_cli `_parse`, but the subprocess plays CLI + k8s client."""
+
+        def _cli(self) -> str:
+            return sys.executable
+
+        def _env(self) -> dict:
+            return {}
+
+        def create_task(self, workdir, title, permissions=None):
+            return OneShotCliBackend.create_task(self, workdir, title, permissions)
+
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys; sys.stdin.read();"
+                f"sys.stdout.write({event!r} + chr(10)); sys.stdout.flush();"
+                "sys.stderr.write('fabrikant pod diagnostics:\\nfab-exec:\\nphase=Failed\\n"
+                "sandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\\n');"
+                "sys.exit(1)"
+            )
+            return [sys.executable, "-c", script]
+
+    be = _ProsePodBackend(model="lan/qwen")
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + 10
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 1
+    assert r["prose_failure"] is True
+    assert prose in r["model_output"]
+    assert prose in r["text"] and "OOMKilled" not in r["text"]  # reason is the prose, not the diagnostics
+    assert "OOMKilled" in r["execution_diagnostics"] and "restartCount=1" in r["execution_diagnostics"]
+    assert "fabrikant pod diagnostics:" in r["stderr_tail"]  # full stderr kept for the tail
+    assert execution.calls == ["finish"]
+
+
+def test_unknown_session_partial_output_is_empty(tmp_path):
+    """An unknown session has no partial output (best-effort snapshot contract)."""
+    be = _EnvBackend()
+    be.create_task(str(tmp_path), "t")
+    assert be.partial_output("no-such-session") == {}

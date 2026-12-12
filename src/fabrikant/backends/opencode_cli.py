@@ -40,7 +40,7 @@ from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_
 from ..i18n import t as _t
 from ..sandbox import SandboxError
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend
 from .opencode import opencode_tokens, tool_calls_from_parts
 
 log = logging.getLogger("fabrikant.backends.opencode_cli")
@@ -380,6 +380,9 @@ class OpenCodeCliBackend(OneShotCliBackend):
     """Agent adapter: `opencode run --standalone` as a one-shot in the sandbox container."""
 
     name = "opencode"
+    # Silent while a tool runs (and until the first token of a slow local model):
+    # never stale below this floor.
+    _stale_after_min = SILENT_TOOL_STALE_FLOOR_S
 
     def __init__(self, endpoint: str = "", model: str = "", stale_after: int = 900, variant: str | None = None):
         super().__init__(endpoint, model.strip(), stale_after)
@@ -412,8 +415,12 @@ class OpenCodeCliBackend(OneShotCliBackend):
         ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
         return self._resolved_target().billing()
 
-    def _stale_after(self) -> int | None:
-        return None  # local models are slow; the limit is the step timeout
+    # Staleness: byte-level via the base class (ADR 0081, #466) — a slow local model that
+    # keeps printing is never stale; a silent session fails retryable. A step that wants
+    # no staleness check sets `stale_after: 0`. The effective window is floored
+    # (`_stale_after_min`): a long silent tool execution or slow first token must not be
+    # killed/restarted into the same silent step — set `stale_after` above the longest
+    # expected silent tool to extend it further.
 
     def _egress_host(self) -> str:
         # The refused connection's host, for the egress refusal hint: the http connection's endpoint host, or

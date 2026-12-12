@@ -31,6 +31,12 @@ from ..i18n import t
 from .settings import K8sSettings
 
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
+POD_LOG_TAIL_LINES = 50  # pod log lines captured as diagnostics before the pod is deleted (ADR 0081)
+# Bound for the captured pod log tail. Deliberately well below the 4000-char stderr
+# tail the diagnostics ride in (`backends._oneshot.STDERR_TAIL_CHARS`): marker + status
+# summary + log must fit the tail, or the OOM/restart summary is cut off with it (ADR 0081).
+POD_LOG_MAX_CHARS = 1000
+_STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
@@ -428,6 +434,79 @@ def read_configmap(api: Any, namespace: str, name: str) -> dict[str, str]:
     except ApiException as e:
         raise _api_error("read configmap", e) from e
     return dict(cm.data or {})
+
+
+def _state_text(part: Any) -> str:
+    """One container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
+    fields = []
+    if reason := getattr(part, "reason", None):
+        fields.append(f"reason={reason}")
+    if (exit_code := getattr(part, "exit_code", None)) is not None:
+        fields.append(f"exitCode={exit_code}")
+    if message := getattr(part, "message", None):
+        fields.append(f"message={str(message)[:_STATE_MESSAGE_MAX_CHARS]}")
+    return " ".join(fields)
+
+
+def pod_status_summary(pod: Any) -> str:
+    """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
+    restart count and state/lastState — the terminated reason names an `OOMKilled` container,
+    `lastState` a restarted one. Duck-typed like :func:`waiting_failure`."""
+    status = getattr(pod, "status", None)
+    lines = [f"phase={getattr(status, 'phase', '?')}"]
+    if reason := getattr(status, "reason", None):
+        lines[0] += f" reason={reason}"
+    for st in (getattr(status, "init_container_statuses", None) or []) + (
+        getattr(status, "container_statuses", None) or []
+    ):
+        parts = [f"restartCount={getattr(st, 'restart_count', 0) or 0}"]
+        state = getattr(st, "state", None)
+        for kind in ("terminated", "waiting", "running"):
+            if part := getattr(state, kind, None):
+                parts.append(f"state.{kind} {_state_text(part)}".strip())
+        last = getattr(st, "last_state", None)
+        for kind in ("terminated", "waiting"):
+            if part := getattr(last, kind, None):
+                parts.append(f"lastState.{kind} {_state_text(part)}".strip())
+        lines.append(f"{getattr(st, 'name', '?')}: " + "; ".join(parts))
+    return "\n".join(lines)
+
+
+def pod_log_tail(api: Any, namespace: str, name: str, container: str) -> str:
+    """The last :data:`POD_LOG_TAIL_LINES` lines of a pod's container log, capped to
+    :data:`POD_LOG_MAX_CHARS` characters (ADR 0081).
+
+    Raises:
+        ClusterError: the API refused or failed the read (also: no `pods/log` permission)."""
+    try:
+        log = api.read_namespaced_pod_log(
+            name,
+            namespace,
+            container=container,
+            tail_lines=POD_LOG_TAIL_LINES,
+            _request_timeout=API_TIMEOUT_S,
+        )
+    except ApiException as e:
+        raise _api_error("read pod log", e) from e
+    text = log.decode(errors="replace") if isinstance(log, bytes) else str(log or "")
+    return text[-POD_LOG_MAX_CHARS:]
+
+
+def pod_diagnostics(api: Any, namespace: str, name: str, container: str) -> str:
+    """Status summary + log tail of a pod, captured before it is deleted (ADR 0081).
+
+    Best effort by design: every part degrades to an `… unavailable: …` line instead of
+    raising, so diagnostics never fail or mask the step/failure they diagnose."""
+    try:
+        summary = pod_status_summary(_read(api, namespace, name))
+    except Exception as e:  # noqa: BLE001 - best effort, see docstring
+        summary = f"pod status unavailable: {e}"
+    try:
+        log = pod_log_tail(api, namespace, name, container)
+        log_text = f"pod log ({container}):\n{log}" if log else f"pod log ({container}): (empty)"
+    except Exception as e:  # noqa: BLE001 - best effort, see docstring
+        log_text = f"pod log unavailable: {e}"
+    return f"{name}:\n{summary}\n{log_text}"
 
 
 def can_list_pods(api: Any, namespace: str) -> None:

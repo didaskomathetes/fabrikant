@@ -128,6 +128,7 @@ def execute(
         archive = Path(tmp) / "input.tar"
         build_input(req, stdin, archive)
         cluster.create_pod(api, ns, cast(Any, manifests.execution_pod(settings, req)))
+        failed = True  # until the command finished successfully: capture diagnostics before deleting the pod
         try:
             cluster.wait_pod(api, ns, name, _started, settings.startup_timeout)
             with archive.open("rb") as f:
@@ -138,9 +139,32 @@ def execute(
             bundle_path = f"{sandbox.OUT_DIR}/{sandbox.RESULT_BUNDLE_NAME}"
             dest = Path(req.out_dir) / sandbox.RESULT_BUNDLE_NAME
             cluster.read_file(api, ns, name, manifests.CONTAINER, bundle_path, dest, sandbox.MAX_BUNDLE_BYTES)
+            failed = code != 0
             return code
         finally:
+            if failed:
+                _emit_diagnostics(api, ns, name, sinks)
             cluster.delete_pod(api, ns, name)
+
+
+def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[bytes]]) -> None:
+    """Pod status/log onto the stderr sink before the pod is deleted (ADR 0081, #466).
+
+    The sink is the caller's pipe: the lines land in the drain snapshot/`stderr_tail` and
+    thus the run log on failure. Best effort — never masks the original outcome."""
+    sink = sinks.get(STDERR_CHANNEL)
+    if sink is None:
+        return
+    text = cluster.pod_diagnostics(api, namespace, name, manifests.CONTAINER)
+    if not text:
+        return
+    try:
+        # Marker literal must match `backends._oneshot.POD_DIAGNOSTICS_MARKER` (no import:
+        # this client process must not pull the backend registry in).
+        sink.write(f"fabrikant pod diagnostics:\n{text}\n".encode(errors="replace"))
+        sink.flush()
+    except OSError:
+        pass
 
 
 def _read_stdin() -> bytes:

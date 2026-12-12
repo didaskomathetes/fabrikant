@@ -9,7 +9,7 @@ import time
 
 from .. import config, pushpolicy, sandbox
 from ..backends import AgentBackend, create_backend, known_backends
-from ..backends._oneshot import OneShotCliBackend
+from ..backends._oneshot import POD_DIAGNOSTICS_MARKER, OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
 from ..context import _cap, _substitute, step_workdir
@@ -196,27 +196,104 @@ def _context_exhausted(sid: str, emit) -> Failure:
     return Failure(FailureKind.OUTCOME)
 
 
+def _liveness(evidence: dict) -> tuple[float, int] | None:
+    """Byte-level liveness of a snapshot `(idle_s, output_bytes)`, or None without one.
+
+    A snapshot exists when the evidence carries either key — even at `0` bytes: for a
+    CLI that was silent the whole time that absence is itself the evidence (#427)."""
+    if "idle_s" not in evidence and "output_bytes" not in evidence:
+        return None
+    try:
+        return float(evidence.get("idle_s") or 0), int(evidence.get("output_bytes") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _emit_liveness(emit, evidence: dict, *, at_timeout: bool = False) -> str:
+    """Emit the partial-output liveness line when a snapshot exists; return its summary suffix."""
+    live = _liveness(evidence)
+    if live is None:
+        return ""
+    idle_s, nbytes = live
+    emit(f"  agent partial output: {nbytes} bytes, idle {idle_s:.0f}s" + (" at timeout" if at_timeout else ""))
+    return f" · partial output {nbytes} bytes (idle {idle_s:.0f}s)"
+
+
+def _emit_failure_evidence(emit, evidence: dict) -> str:
+    """Partial CLI output into the run log (#427); returns the preferred tail for `output`.
+
+    Emits stdout/stderr tails (redacted, ADR 0026 pattern-based). The returned
+    text prefers stderr (the crash cause usually sits there), then stdout — at most one
+    of them becomes the step's `output`, both always reach the log. When the pod
+    diagnostics were captured separately into `execution_diagnostics`, the (possibly
+    truncated) copy embedded at the end of stderr is dropped from the stderr section —
+    the diagnostics section below carries the full text, so nothing is lost and the
+    OOM/restart summary is not cut off by the stderr tail bound."""
+    stdout_tail = _redact(str(evidence.get("stdout_tail") or ""))
+    stderr_tail = _redact(str(evidence.get("stderr_tail") or ""))
+    diagnostics = _redact(str(evidence.get("execution_diagnostics") or ""))
+    if diagnostics and POD_DIAGNOSTICS_MARKER in stderr_tail:
+        stderr_tail = stderr_tail.split(POD_DIAGNOSTICS_MARKER, 1)[0].rstrip()
+    if stdout_tail:
+        emit("  agent stdout (end):")
+        for line in stdout_tail.splitlines():
+            emit(f"    {line}")
+    if stderr_tail:
+        emit("  agent stderr (end):")
+        for line in stderr_tail.splitlines():
+            emit(f"    {line}")
+    # Pod/execution diagnostics captured before the discard (ADR 0081): whether the sandbox
+    # was OOMKilled/restarted and its log tail — gone once the pod is deleted.
+    if diagnostics:
+        emit("  agent execution diagnostics:")
+        for line in diagnostics.splitlines():
+            emit(f"    {line}")
+    return stderr_tail or stdout_tail
+
+
+def _record_evidence(evidence: dict, base: str = "") -> str:
+    """Triage evidence for the step *record* (#466): `base` tail plus liveness counts
+    and the capped pod/execution diagnostics, redacted.
+
+    The run record must answer "partial CLI output? pod OOMKilled/restarted? session
+    alive or stalled?" without consulting the run log, so failure/timeout results carry
+    this text in `output` (the typed `execution_diagnostics` field stays with #472).
+    Empty when there is no evidence at all — the old result shape is preserved then."""
+    blocks = [base] if base else []
+    if live := _liveness(evidence):
+        idle_s, nbytes = live
+        blocks.append(f"partial output: {nbytes} bytes, idle {idle_s:.0f}s")
+    if diagnostics := _redact(str(evidence.get("execution_diagnostics") or "")).strip():
+        blocks.append(f"execution_diagnostics:\n{diagnostics}")
+    return "\n".join(blocks)
+
+
 def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
-    of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record —
+    of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
+    (with the liveness/pod-diagnostics evidence appended, see :func:`_record_evidence`) —
     on a crash the cause is there, not in the truncated `text`. Exhausted context window (judged from
     `text`, the backend's error): a warning and class ``outcome`` (:func:`_context_exhausted`).
 
     The failure text is cut ONCE, at the end: the backends already trim their `text`
     (last ``_FAILURE_TEXT_CHARS``, see `_FAILURE_TEXT_MAX` in the opencode CLI) — a second
-    cut at the front showed a fragment starting mid-word. Without stderr, model prose
-    (`model_output`) goes into `output` — the caller (pr_review) can still try to parse a
-    verdict from it."""
+    cut at the front showed a fragment starting mid-word. For a prose failure, the extracted
+    model prose (`model_output`) goes into `output` ahead of the raw tails — the caller
+    (pr_review) can still try to parse a verdict from it."""
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
-    if tail := _redact(str(last.get("stderr_tail") or "")):
-        emit("  agent stderr (end):")
-        for line in tail.splitlines():
-            emit(f"    {line}")
-        extra["output"] = _cap(tail)
-    elif model_output := str(last.get("model_output") or ""):
-        extra["output"] = _cap(model_output)
+    # Record `output`: preferred tail (or model prose) *plus* the triage evidence
+    # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
+    tail = _emit_failure_evidence(emit, last)
+    model_output = str(last.get("model_output") or "")
+    # A prose failure's extracted prose wins over the raw stdout tail (JSONL events):
+    # the caller (pr_review) parses its verdict from `output`, which concatenated
+    # JSONL events would defeat — the tail still reaches the run log above.
+    base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
+    if record := _record_evidence(last, base):
+        extra["output"] = _cap(record)
+    liveness = _emit_liveness(emit, last)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
@@ -225,7 +302,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(
-        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid})",
+        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}",
         failure,
         usage=usage,
         **extra,
@@ -253,7 +330,7 @@ class _Progress:
             self.last_change = time.time()
             self.seen_any = True
 
-    def timeout_kind(self, now: float, window: int, observable: bool) -> FailureKind:
+    def timeout_kind(self, now: float, window: float, observable: bool) -> FailureKind:
         """Timeout without progress in the last `window` (s) or without any progress → transient (hanging
         session); agent was still working → outcome. Without observable progress (one-shot CLI without
         transcript) → unknown. `window` is at most the runtime since start — otherwise a session that
@@ -364,7 +441,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       transient errors restart the session (`step.retries`, default 2 → max. 3
       attempts, backoff 5s, 15s, …).
     """
-    stale_after = int(str(step.get("stale_after") or os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900)))
+    # `stale_after: 0` is the explicit staleness opt-out (ADR 0081), not "unset" —
+    # only a missing step value falls back to the environment/default.
+    raw = step.get("stale_after")
+    raw = os.environ.get("FABRIKANT_AGENT_STALE_AFTER", 900) if raw is None else raw
+    stale_after = int(str(raw))
     if backend_name not in known_backends():
         raise ConfigError(
             _t(
@@ -484,6 +565,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     failure = _session_failure(last)
                     reason = _restart_reason(last, failure)
                     if reason and not exhausted and attempt < max_retries:
+                        # Flush the evidence before restarting (#427): a stale session the
+                        # retry heals must still leave its partial output in the
+                        # run log — `_session_failed` (below) never runs on this path.
+                        _emit_failure_evidence(emit, last)
+                        _emit_liveness(emit, last)
                         wait = 5 * (attempt + 1)
                         # Note: the message key must be a literal inside `_t(...)` — the
                         # i18n guard test (tests/test_backend_i18n.py) statically extracts
@@ -526,11 +612,28 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
 
                 usage = _agent_usage(last, backend_name, model, carry, billing)
                 _record_cost(lg, sname, usage, last)
+                # Flush the partial buffer (#427): what the CLI printed before the kill
+                # (stdout/stderr tails, idle time) goes into the run log *and* the record
+                # (_record_evidence below) instead of being discarded with the drain
+                # buffer. Declared interface: only one-shot CLI backends carry a snapshot.
+                partial = be.partial_output(sid) if isinstance(be, OneShotCliBackend) else {}
+                if not isinstance(partial, dict):
+                    partial = {}
+                # Keep falsy-but-present snapshot values: `0` bytes / `0.0`s idle is the
+                # silent-hang evidence, not absence of evidence.
+                evidence = {
+                    **last,
+                    **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}},
+                }
+                tail = _emit_failure_evidence(emit, evidence)
                 if last_err:
+                    err_extra: dict = {"usage": usage}
+                    if record := _record_evidence(evidence, tail):
+                        err_extra["output"] = _cap(record)
                     return failed(
                         _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
                         FailureKind.TRANSIENT,
-                        usage=usage,
+                        **err_extra,
                     )
                 last_txt = (last.get("text") or "").strip()
                 tools = last.get("tools") or []
@@ -539,10 +642,34 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     extra += f" · last text: {last_txt[:160]}"
                 if tools:
                     extra += f" · Tools: {', '.join(tools[:8])}"
+                extra += _emit_liveness(emit, evidence, at_timeout=True)
+                # Classification per ADR 0035 decision 2, now with byte-level evidence for
+                # one-shot backends (ADR 0081, #466): a session that printed nothing or
+                # nothing within the staleness window hung (`transient`), one still
+                # printing at the timeout was working (`outcome`); without evidence the
+                # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
+                now = time.time()
+                elapsed = max(0.0, now - t0)
+                # One window for both classifications: `stale_after: 0` (staleness opt-out)
+                # has no window — fall back to the whole run. Passing 0 verbatim would make
+                # `min(0, elapsed) == 0` and classify *every* timeout of an observable
+                # backend `transient`, even one that was actively working (ADR 0035 no. 2).
+                window = stale_after if stale_after > 0 else elapsed
+                kind = progress.timeout_kind(now, window, observable=not isinstance(be, OneShotCliBackend))
+                if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
+                    idle_s, nbytes = live
+                    kind = (
+                        FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
+                    )
+                result_extra: dict = {"usage": usage}
+                # The record carries the triage evidence too (#466): partial tail plus
+                # liveness counts and pod diagnostics, not only the run log.
+                if record := _record_evidence(evidence, tail):
+                    result_extra["output"] = _cap(record)
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
-                    progress.timeout_kind(time.time(), stale_after, observable=not isinstance(be, OneShotCliBackend)),
-                    usage=usage,
+                    kind,
+                    **result_extra,
                 )
             if last["status"] != "done":
                 continue  # Retry path (transient error) → next for iteration

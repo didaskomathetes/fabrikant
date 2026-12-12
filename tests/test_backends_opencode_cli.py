@@ -446,7 +446,14 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
         perm: {"*": "deny"} for perm in opencode_cli.BUILTIN_PERMISSIONS
     }
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
-    assert be._stale_after() is None and be.health() and be.diagnose() is None
+    # Staleness enabled (ADR 0081, #466): byte-level, so slow-but-printing local models
+    # are never stale; floored for long silent tool executions / slow first tokens;
+    # `stale_after: 0` is the explicit opt-out (base class).
+    assert be._stale_after() == opencode_cli.SILENT_TOOL_STALE_FLOOR_S
+    assert OpenCodeCliBackend(stale_after=0)._stale_after() is None
+    assert OpenCodeCliBackend(stale_after=42)._stale_after() == opencode_cli.SILENT_TOOL_STALE_FLOOR_S
+    assert OpenCodeCliBackend(stale_after=9999)._stale_after() == 9999
+    assert be.health() and be.diagnose() is None
     done = be._parse(_event("text", type="text", text="ok"), "", 0)
     assert done["status"] == "done" and done["text"] == "ok"
     failed = be._parse("", "boom\n", 1)
