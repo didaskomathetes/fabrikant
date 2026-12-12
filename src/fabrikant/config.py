@@ -187,8 +187,9 @@ WORKTREE_LEASE_SUFFIX = ".lease"
 WORKTREE_LEASE_HEARTBEAT_S = 30.0
 WORKTREE_LEASE_TIMEOUT_S = 300.0
 # Run liveness lease: every running run holds `<STATE_DIR>/run-leases/<project>/<run_id>.lease`
-# with the worktree lease's heartbeat cadence and timeout, so a starting server reaps only runs
-# whose owner process is gone (not a CLI run beside it).
+# and a heartbeat row in the store (`run_leases` table) with the worktree lease's heartbeat
+# cadence and timeout, so a starting server/MCP process reaps only runs whose owner process
+# is gone — also when owner and reaper share only the database, not this host (ADR 0075 stage 2).
 RUN_LEASES_DIRNAME = "run-leases"
 
 DEFAULT_PORT = 8321

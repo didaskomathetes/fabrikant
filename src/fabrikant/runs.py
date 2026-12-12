@@ -741,8 +741,10 @@ def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
     A 'running' record is orphaned unless another live process still holds its liveness
-    lease (:mod:`fabrikant.run_lease`, e.g. a CLI ``fabrikant run`` started before the
-    server); such runs are left alone. `needs_approval` stays (paused, resumable).
+    lease (:mod:`fabrikant.run_lease` — host-local file lease or heartbeat row in the
+    shared store, ADR 0075 stage 2 — e.g. a CLI ``fabrikant run`` started before the
+    server, or a run whose orchestrator lives on another host sharing only the database);
+    such runs are left alone. `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).
     Returns the cleaned-up run ids."""
@@ -767,6 +769,7 @@ def reap_orphaned_runs() -> list[str]:
             r = STORE.reap(project, run_id, error=t("runs.restart_error"))
         except (RunStoreError, OSError):
             continue
+        run_lease.forget(project, run_id)  # the dead owner's store lease row goes with the run
         if projects is None:
             projects = load_projects()
         retry_chains.record_run_end(project, r, projects)

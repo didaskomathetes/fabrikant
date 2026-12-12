@@ -1,26 +1,41 @@
 """Run liveness lease: lets a starting server tell a dead run from one another process still runs.
 
-How it works: while a run executes, its process holds a heartbeat lease file
-``<STATE_DIR>/run-leases/<project>/<run_id>.lease`` (same file format, cadence and timeout as the
-worktree lease, ADR 0028). :func:`is_held_elsewhere` is true while another live process renews it.
-The reaper (:func:`fabrikant.runs.reap_orphaned_runs`) skips such runs instead of ending them as
-``interrupted`` — e.g. a ``fabrikant run`` started on the CLI before ``fabrikant serve``.
+Two leases, one heartbeat cadence and timeout (the worktree lease's, ADR 0028):
 
-Host-local like the worktree lease: the owner check is a PID check on this host (multi-host: #280).
-Runs started by an older version hold no lease and are reaped as before.
+- a host-local lease file ``<STATE_DIR>/run-leases/<project>/<run_id>.lease``, and
+- a heartbeat row in the shared run store (``run_leases`` table, ADR 0075 stage 2, #51).
 
-Used by: ``engine.run_loop`` (holds), ``runs.reap_orphaned_runs`` (checks).
-Uses: ``gitops.HeartbeatLease``/``gitops.lease_held_by_other``.
+The file lease covers processes on this host; the store lease covers processes that share
+only the database (a second server or ``fabrikant mcp`` on another host/container must not
+fail a live run). The reaper (:func:`fabrikant.runs.reap_orphaned_runs`) skips a run while
+either lease is held by another live foreign owner.
+
+Used by: ``engine.run_loop`` (holds both), ``runs.reap_orphaned_runs`` (checks both).
+Uses: ``gitops.HeartbeatLease``/``gitops.lease_held_by_other`` for the file lease and the
+run store's ``run_lease_*`` operations for the store lease. If the store lease is
+unavailable, the run continues with the file lease alone (degraded, as before); the reaper
+instead fails closed on a store error and skips the run.
 """
 
 from __future__ import annotations
 
+import contextlib
+import math
+import os
+import socket
+import threading
+import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
-from .gitops import HeartbeatLease, lease_held_by_other
+from .gitops import HeartbeatLease, LeaseHeldError, lease_held_by_other
+from .runstore import RunStoreError
+
+# Opaque per-process owner token of the store lease (the PID analogue for other hosts).
+_OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
 
 
 def run_lease_anchor(project: str, run_id: str) -> Path:
@@ -28,21 +43,101 @@ def run_lease_anchor(project: str, run_id: str) -> Path:
     return config.STATE_DIR / config.RUN_LEASES_DIRNAME / project / run_id
 
 
+def _store():
+    """The shared run store, resolved per call (the lazy SQL store; tests may swap it)."""
+    from . import runstore
+
+    return runstore.STORE
+
+
+def _lease_fresh(heartbeat: float, now: float) -> bool:
+    """Store heartbeat fresh: at most the lease timeout from ``now`` (symmetric, like the
+    file lease — a clock slightly off on another host still counts; far future is corrupt)."""
+    return math.isfinite(heartbeat) and math.isfinite(now) and abs(now - heartbeat) <= config.WORKTREE_LEASE_TIMEOUT_S
+
+
+class _StoreHeartbeat:
+    """Renews the store lease in the background until stopped (mirror of the file heartbeat)."""
+
+    def __init__(self, project: str, run_id: str):
+        self._project, self._run_id = project, run_id
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, daemon=True, name=f"fabrikant-run-lease-{run_id}")
+
+    def start(self) -> None:
+        """Start the renewal thread."""
+        self._thread.start()
+
+    def _beat(self) -> None:
+        while not self._stop.wait(config.WORKTREE_LEASE_HEARTBEAT_S):
+            try:
+                renewed = _store().run_lease_renew(self._project, self._run_id, _OWNER, time.time())
+            except (RunStoreError, OSError):
+                continue  # store hiccup: the next tick retries, expiry after the timeout is the fallback
+            if not renewed:
+                print(f"[fabrikant] run lease for {self._run_id} lost (store) — heartbeat stopped")
+                return
+
+    def stop(self) -> None:
+        """Stop the renewal thread and release the store lease (best effort)."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        with contextlib.suppress(RunStoreError, OSError):
+            _store().run_lease_release(self._project, self._run_id, _OWNER)
+
+
 @contextmanager
 def held(project: str, run_id: str) -> Iterator[None]:
-    """Holds the run's liveness lease (heartbeat) for the duration of the block.
+    """Holds the run's liveness leases (file + store heartbeat) for the duration of the block.
 
     Raises :class:`~fabrikant.gitops.LeaseHeldError` if another live process already runs
     ``run_id`` (e.g. a concurrent resume of the same approved run): the duplicate start fails
-    before touching the record, and the owner keeps its lease."""
+    before touching the record, and the owner keeps its leases. If the store lease cannot be
+    claimed because the store is unavailable, the run continues with the file lease alone.
+    """
     lease = HeartbeatLease(run_lease_anchor(project, run_id))
     lease.start(exclusive=True)
+    heartbeat: _StoreHeartbeat | None = None
     try:
+        try:
+            claimed = _store().run_lease_claim(project, run_id, _OWNER, time.time())
+        except (RunStoreError, OSError) as e:  # degraded: file lease only (as before)
+            print(f"[fabrikant] run lease in store unavailable for {run_id} ({e}) — file lease only")
+            claimed = None
+        if claimed is False:  # a fresh foreign store lease stands (another host/process)
+            lease.release()
+            raise LeaseHeldError(f"run {run_id} is already running in another process (store lease)")
+        if claimed:
+            heartbeat = _StoreHeartbeat(project, run_id)
+            heartbeat.start()
         yield
     finally:
+        if heartbeat is not None:
+            heartbeat.stop()
         lease.release()
 
 
 def is_held_elsewhere(project: str, run_id: str, now: float | None = None) -> bool:
-    """True while another live process on this host renews the run's lease."""
-    return lease_held_by_other(run_lease_anchor(project, run_id), now)
+    """True while another live foreign process renews the run's lease (file or store).
+
+    A store error fails closed (True): with the heartbeat unreadable a live run elsewhere
+    cannot be ruled out, and skipping a corpse until the next start is cheaper than failing
+    a live run (and consuming its retry attempt)."""
+    if lease_held_by_other(run_lease_anchor(project, run_id), now):
+        return True
+    try:
+        row = _store().run_lease(project, run_id)
+    except (RunStoreError, OSError) as e:
+        print(f"[fabrikant] run lease unreadable for {run_id} ({e}) — not reaped")
+        return True
+    if row is None:
+        return False
+    owner, heartbeat = row
+    return owner != _OWNER and _lease_fresh(heartbeat, time.time() if now is None else now)
+
+
+def forget(project: str, run_id: str) -> None:
+    """Delete the run's store lease row whoever holds it (reaper cleanup; best effort)."""
+    with contextlib.suppress(RunStoreError, OSError):
+        _store().run_lease_release(project, run_id)

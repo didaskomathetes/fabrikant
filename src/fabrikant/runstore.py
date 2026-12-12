@@ -429,6 +429,29 @@ class BaseRunStore(ABC):
         Records with an unknown status cannot be represented in the model and are therefore not
         in the hits (visible only via :meth:`load_report`, ADR 0034)."""
 
+    # ------------------------------------------------------------ Run leases (ADR 0075 stage 2)
+    # The defaults mean "no store lease" (degraded to the host-local file lease): only the SQL
+    # store keeps heartbeat rows (``run_leases`` table, migration 0014). ``owner`` is an opaque
+    # per-process token; ``heartbeat`` is epoch seconds of the last renewal.
+    def run_lease_claim(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool | None:
+        """Take over the run's store lease if free, stale or already ours.
+
+        True = claimed (renew while running), False = a fresh foreign lease stands,
+        None = this store keeps no leases (caller continues without one)."""
+        return None
+
+    def run_lease_renew(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool:
+        """Renew our store lease; False if it is gone or was taken over (lost)."""
+        return False
+
+    def run_lease_release(self, project: str, run_id: str, owner: str | None = None) -> None:
+        """Delete the store lease if it is ours (``owner=None``: whoever holds it — reaper cleanup)."""
+        return None
+
+    def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
+        """``(owner, heartbeat)`` of the run's store lease; None if there is none."""
+        return None
+
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
         self,
