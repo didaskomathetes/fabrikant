@@ -2,7 +2,7 @@ You are developing an issue in the `fabrikant` project (repo `didaskomathetes/fa
 
 ## Preparation (mandatory, in this order)
 1. Follow ALL rules from `AGENTS.md` (already in your context): linting,
-   type checking, tests (80%+ coverage goal, all logic + edge cases), docs (public
+   type checking, tests (90%+ coverage goal, all logic + edge cases), docs (public
    functions/classes/modules), boy-scout rule, ADRs for critical decisions.
 2. Read the issue (below).
 3. Orient yourself in a targeted way, not broadly: use `grep`/`glob` to find the affected modules and

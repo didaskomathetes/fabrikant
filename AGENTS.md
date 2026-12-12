@@ -2,7 +2,7 @@
 ## Follow best practices:
 - linting
 - type checking
-- testing: aim for 80%+ coverage. testing getters and setters is unnecessary, but test all logic and edge cases.
+- testing: aim for 90%+ coverage (the CI gates enforce 90% total and 90% diff-cover). testing getters and setters is unnecessary, but test all logic and edge cases.
 - documentation; document all public functions, classes, and modules; document any non-obvious behavior. try to keep it up to date with code changes and try to keep it short.
 - don't change/remove tests just because they fail; fix the code or the test, but don't remove tests (unless they are truly obsolete)
 - never change specs/ADRs without explicit confirmation from the user

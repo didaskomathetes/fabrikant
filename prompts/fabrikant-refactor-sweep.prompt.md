@@ -30,7 +30,7 @@ You are searching for refactoring candidates in the `fabrikant` project (repo `d
    - Loose dicts with fixed keys passed through several functions (`d.get("x")` chains) →
      candidate for a dataclass/small class (see `AGENTS.md`)
    - Missing/outdated docs on public functions/classes
-   - Coverage weak spots: modules/functions below the 80 % goal from `AGENTS.md`
+   - Coverage weak spots: modules/functions below the 90 % goal from `AGENTS.md`
 5. Pick the top candidates: **max. 3** per run. Each candidate needs: concrete file(s) +
    function(s), the problem, an actionable proposal.
    Priority: SonarQube issues (especially code smells) > coverage gaps > manual findings.
