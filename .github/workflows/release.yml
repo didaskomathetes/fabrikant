@@ -67,6 +67,8 @@ jobs:
         shell: bash
         run: |
           tags="$(git ls-remote --tags --refs origin 'v*')" # a failure stops the job: no tags would mean `true`
+          # The released tag is always on the remote; an empty or partial list must not be read as "highest".
+          grep -q "refs/tags/${GITHUB_REF_NAME}$" <<< "$tags" || { echo "::error::$GITHUB_REF_NAME not in the remote tags"; exit 1; }
           latest="$(python3 scripts/release-latest.py "$GITHUB_REF_NAME" <<< "$tags")"
           echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
       - id: meta

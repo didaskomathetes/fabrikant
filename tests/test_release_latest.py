@@ -1,15 +1,9 @@
 """``scripts/release-latest.py``: which release tag gets the Docker ``latest`` tag (issue #145)."""
 
-import importlib.util
-from pathlib import Path
-
 import pytest
+from helpers import load_script
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "release-latest.py"
-_spec = importlib.util.spec_from_file_location("release_latest", SCRIPT)
-assert _spec and _spec.loader
-release_latest = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(release_latest)
+release_latest = load_script("release-latest.py", "release_latest")
 
 TAGS = ["v0.1.0", "v0.2.4", "v0.2.10", "v0.3.0", "v0.4.0rc1", "v1.0.0-beta.1", "nightly"]
 
