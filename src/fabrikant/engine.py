@@ -24,8 +24,22 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease
+from . import (
+    agent_state,
+    checkpoint,
+    config,
+    connections,
+    hosting,
+    pause,
+    pushtarget,
+    retry_chains,
+    run_lease,
+    runartifacts,
+    sandbox,
+    slack,
+)
 from .approval import ApprovalRequest
+from .backends import agent_backend_name
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
@@ -52,7 +66,8 @@ from .gitops import (
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
 from .launcher import LauncherStatus, RunLauncher, create_launcher
-from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
+from .pushpolicy import PushPolicy
+from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     RunClaim,
     claim_run,
@@ -165,7 +180,7 @@ def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
     elif t == "agent":
         with contextlib.suppress(connections.InvalidConnection):
             step = connections.apply_to_step(step, with_secret=False)  # display only: no decrypting
-        backend = (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND", "")).strip()
+        backend = agent_backend_name(step)
         model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
         bits = [f"Agent-Backend: {backend or '(unset)'}"]
         if model:
@@ -303,7 +318,9 @@ def _persist_vars(record: dict, ctx: dict) -> None:
     record["vars"] = {
         k: (_cap(str(v)) if k == "last_agent_output" else v)
         for k, v in ctx.items()
-        if isinstance(v, (str, int, float, bool))
+        # `checkpoint*` are engine-only (a recovered checkpoint): a stale value in the record
+        # must not override a later git step's start point on resume.
+        if isinstance(v, (str, int, float, bool)) and k not in checkpoint.ENGINE_ONLY_VARS
     }
     if claim_key is not None:
         record["vars"][CLAIM_KEY_VAR] = claim_key
@@ -328,6 +345,8 @@ class _Run:
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
+    checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
+    checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -467,6 +486,7 @@ def _init_record(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    initial_vars: dict | None = None,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
 
@@ -519,6 +539,17 @@ def _init_record(
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
         }
+        if initial_vars:
+            # The start variables are part of the record from the start (not only at the first
+            # persist): a run that dies before it ends — a pod death — still carries its issue
+            # number, which is what the durable checkpoint (:mod:`fabrikant.checkpoint`) matches
+            # a retried run against.
+            # Engine-only keys (`decision_*`, `checkpoint*`) never come from a caller (see _build_ctx).
+            record["vars"] = {
+                k: str(v)
+                for k, v in initial_vars.items()
+                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+            }
     # New: the file may be missing or a queued placeholder (which the start overwrites);
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
     # wins, a concurrent reject rules it out).
@@ -532,6 +563,7 @@ def _init_record(
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
     """Variablen-Kontext aufbauen (Worktree, Resume-Vars, Env, Trigger-Vars)."""
     spec = rn.spec
+    recovered: checkpoint.Recovery | None = None
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
@@ -540,6 +572,14 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base
         if spec.get("repo"):
+            rn.checkpoints = _produces_changes(spec, loop_name)
+            # Durable checkpoint: a fresh run for an issue a failed run already worked on
+            # starts from that run's archived worktree state, not from scratch. Never on
+            # resume: the existing worktree (pre-approval work) stays untouched.
+            if not resume:
+                recovered = _recover_checkpoint(rn, loop_name, initial_vars)
+                if recovered is not None:
+                    _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
             rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
@@ -554,7 +594,13 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     # Resume: run variables from the record as base (stateless — the
     # in-memory ctx from before the pause is gone). Freshly derived values
     # (base keys, env, workdir, branch, head) deliberately win over it.
-    ctx: dict = {k: str(v) for k, v in (rn.record.get("vars") or {}).items()} if resume else {}
+    # `checkpoint*` are engine-only (a recovered checkpoint): never from the record — a stale
+    # value must not override a later git step's start point.
+    ctx: dict = (
+        {k: str(v) for k, v in (rn.record.get("vars") or {}).items() if k not in checkpoint.ENGINE_ONLY_VARS}
+        if resume
+        else {}
+    )
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(
         {
@@ -582,10 +628,21 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     ctx["root"] = str(spec["root"])
     if initial_vars:
         # `decision_*` are set by the engine only, from the store (_grant_decision, _grant_human_answer): a caller's
-        # start variables (manual, API, MCP, a queued run) cannot forge them.
-        ctx.update({k: str(v) for k, v in initial_vars.items() if not k.startswith(DECISION_VAR_PREFIX)})
+        # start variables (manual, API, MCP, a queued run) cannot forge them. `checkpoint*` are engine-only too (a
+        # recovered checkpoint): a caller must not pick the start commit.
+        ctx.update(
+            {
+                k: str(v)
+                for k, v in initial_vars.items()
+                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+            }
+        )
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
+    if recovered is not None:
+        # Set by the engine only (the recovered checkpoint): never from start variables. The first git step that
+        # starts a work branch consumes them (checkpoint.consume).
+        ctx.update(recovered.ctx_vars())
     if spec.get("repo") and rn.worktree:
         info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]
@@ -595,6 +652,115 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
     return ctx
+
+
+def _produces_changes(spec: dict, loop_name: str) -> bool:
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
+    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
+    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+
+
+def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
+    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
+
+    Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
+    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
+    the run starts from scratch.
+
+    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned inputs re-execute from
+    the original base, and a recovered checkpoint would break the replay's input determinism and the golden
+    baselines."""
+    if not rn.checkpoints or rn.record.get("replay_of"):
+        return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
+    issue = str((initial_vars or {}).get("issue_number") or "")
+    if not issue or rn.base is None:
+        return None
+    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    source = restore.source
+    if restore.recovery is not None and source is not None:
+        rn.checkpoint_source = source
+        rn.emit(_t("engine.checkpoint_recovered", run_id=source.run_id, sha=restore.recovery.sha[:10]))
+    elif restore.discarded is not None and source is not None:
+        rn.emit(_t("engine.checkpoint_discarded", run_id=source.run_id, reason=restore.discarded))
+    return restore.recovery
+
+
+def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
+    """The run's worktree state as its checkpoint in the run-artifact store (ADR 0082); ``None``: not applicable.
+
+    After every step (and at a failed run's end, before the cleanup): a pod death bypasses the end of the run, so this
+    is what a killed run leaves behind — at most the in-flight step is lost. A stored checkpoint is recorded on the
+    run record at once (store + sha: what a retry reads and accepts); the first one after a recovery deletes the
+    source run's checkpoint — the work is in a store at every moment. A checkpoint that cannot be stored is logged as
+    a warning; best effort: it never fails the run."""
+    if not rn.checkpoints or rn.base is None:
+        return None
+    previous = str(rn.record.get(checkpoint.STORE_FIELD) or "")
+    try:
+        store = runartifacts.configured_store()
+        result = checkpoint.save(rn.base, rn.project, rn.run_id, store, str(rn.record.get(checkpoint.SHA_FIELD) or ""))
+        if result.saved:
+            fields = {checkpoint.STORE_FIELD: store.name.value, checkpoint.SHA_FIELD: result.sha}
+            STORE.update_fields(rn.project, rn.run_id, fields)
+            rn.record.update(fields)
+    except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
+        rn.emit(_t("engine.checkpoint_failed", e=e))
+        return None
+    if result.saved:
+        rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
+        if previous and previous != store.name.value:  # the operator switched the store mid-run: no orphan behind
+            checkpoint.drop(rn.project, rn.run_id, previous)
+        _drop_source_checkpoint(rn)
+    elif result.outcome.notable:
+        rn.emit(_t("engine.checkpoint_not_saved", outcome=result.outcome, detail=result.detail))
+    return result
+
+
+#: The run-record fields of a deleted checkpoint.
+_CHECKPOINT_CLEARED = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+
+
+def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[str], None]) -> bool:
+    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record; whether it did (best effort;
+    logged)."""
+    if not store or not checkpoint.drop(project, run_id, store):
+        return False
+    try:
+        STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
+    except RunStoreError as e:
+        emit(_t("engine.checkpoint_failed", e=e))
+        return False
+    emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+    return True
+
+
+def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
+    """:func:`_drop_run_checkpoint` from a running run (its own record copy follows)."""
+    if _drop_run_checkpoint(rn.project, run_id, store, rn.emit) and run_id == rn.run_id:
+        rn.record.update(_CHECKPOINT_CLEARED)
+
+
+def _drop_source_checkpoint(rn: _Run) -> None:
+    """Delete the checkpoint this run recovered from (once): this run carries the work on."""
+    source, rn.checkpoint_source = rn.checkpoint_source, None
+    if source is not None:
+        _drop_checkpoint(rn, source.run_id, source.store)
+
+
+def _end_checkpoint(rn: _Run, status: str) -> None:
+    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
+
+    Failed: the final checkpoint — a retried run for the same issue resumes from it. Finished otherwise (``pass``,
+    ``rejected``): the run's own checkpoint and the one it recovered from are deleted — the work is on its branch, or
+    a human turned it down (minimal retention; the full policy is #493)."""
+    if not rn.checkpoints or rn.base is None:
+        return
+    if status in FAILED_RUN_STATUSES:
+        _save_checkpoint(rn)
+    elif status in TERMINAL_RUN_STATUSES:
+        _drop_source_checkpoint(rn)
+        _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
 
 
 def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
@@ -660,8 +826,8 @@ def reject_run(
     decision: DecisionRequest | None = None,
     note: str = "",
 ) -> dict:
-    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir, add cleanup errors and
-    book the retry chain (rejected attempt → dismissed, ADR 0036).
+    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir and delete its checkpoint
+    (ADR 0082), add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
 
     ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
     run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
@@ -679,6 +845,10 @@ def reject_run(
     elif note or decision is not None:
         reason = decision.note if decision is not None else note
         emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
+    # A run rejected while paused at a gate ends outside the run loop (no _end_checkpoint): its checkpoint goes too —
+    # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
+    if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
+        run = {**run, **_CHECKPOINT_CLEARED}
     errors = cleanup_rejected_run(project, run_id, emit)
     if errors:
         run = STORE.update_fields(project, run_id, errors)
@@ -1053,6 +1223,10 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
             rn.ctx.pop(DECISION_CTX, None)
+        if outcome in ("pass", "done", "waiting"):
+            # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
+            # after every step — a pod death loses at most the in-flight step.
+            _save_checkpoint(rn)
         if outcome == "waiting":
             return record
         if outcome == "done":
@@ -1218,6 +1392,7 @@ def _run_loop(
         retry_of,
         chain_key,
         replay_of,
+        initial_vars,
     )
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
@@ -1259,6 +1434,8 @@ def _run_loop(
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
+    # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
+    _end_checkpoint(rn, str(record["status"]))
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)
@@ -1323,7 +1500,8 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
         return failed(str(e), FailureKind.ENVIRONMENT)
     builtin = _builtin_handlers().get(t)
     if builtin is not None:
-        return builtin(ctx, step, emit)
+        with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#163)
+            return builtin(ctx, step, emit)
     if t == "report":
         text = _substitute(step.get("text", ""), ctx)
         w = step.get("write")
@@ -1454,11 +1632,25 @@ def _get_launcher() -> RunLauncher:
 
 
 # Queued, not yet started triggers (project, loop, trigger) → submission time
-# (schedule view: queue with real submission times). The run record is only created
-# in work(); reconcile polls would otherwise queue the same trigger again
-# while the pool is busy.
+# (schedule view: queue with real submission times). The persisted `queued`
+# record mirrors this entry (written before pool submit, restart-safe); the
+# in-memory map only deduplicates within this process while the pool is busy.
 _queued_triggers: dict[tuple[str, str, str], float] = {}
 _queued_guard = threading.Lock()
+
+# Completion events of trigger work submitted in this process (queued or running),
+# by (project, loop, trigger) → event set when the work ran or was discarded.
+# A duplicate caller's `done` waits on this event instead of being set at once —
+# otherwise the scheduler's on_start gate would open while the (requeued) start
+# run is still in flight. `_restart_cron_gates` additionally retains the event of
+# a cron run requeued at server start that actually claimed (registered from its
+# `on_claimed`, kept set after it finishes): the new Scheduler finds it even when
+# the run already started or finished before its first tick, and gates on it
+# instead of firing a second on_start run. A requeued run discarded before its
+# claim (paused/busy) never registers — the on_start fire stays due.
+_inflight_triggers: dict[tuple[str, str, str], threading.Event] = {}
+_inflight_waiters: dict[tuple[str, str, str], list[threading.Event]] = {}
+_restart_cron_gates: dict[tuple[str, str], threading.Event] = {}
 
 # Triggers whose string identifies a one-off event (issue, Slack message):
 # if a run record with exactly this trigger already exists, a waiting copy is discarded.
@@ -1475,11 +1667,44 @@ def _is_once_trigger(trigger: str) -> bool:
     return trigger.startswith(_ONCE_TRIGGER_PREFIXES) or (trigger.startswith("on_pr:#") and "@" in trigger)
 
 
+def inflight_trigger_event(project: str, loop: str, trigger: str) -> threading.Event | None:
+    """Completion event of queued/running trigger work in this process, else None.
+
+    Set when the work ran or was discarded (paused/busy/duplicate/submit failure)."""
+    with _queued_guard:
+        return _inflight_triggers.get((project, loop, trigger))
+
+
+def restart_cron_gate(project: str, loop: str) -> threading.Event | None:
+    """Completion event of a cron run requeued at server start that claimed its start.
+
+    Retained (already set) after the run finishes, so the scheduler's first tick
+    skips its `on_start` fire — and gates on the event — even if the requeued run
+    finished before that tick. None if no claimed requeued cron run for the loop."""
+    with _queued_guard:
+        return _restart_cron_gates.get((project, loop))
+
+
+def _finish_inflight_trigger(qkey: tuple[str, str, str], finished: threading.Event) -> None:
+    """Release the in-flight entry of a trigger submission and set its completion event
+    plus the `done` events of duplicate callers linked to it."""
+    with _queued_guard:
+        waiters = []
+        if _inflight_triggers.get(qkey) is finished:
+            _inflight_triggers.pop(qkey, None)
+            # Only our own waiters: a newer same-key submission may already own the
+            # entry (and its waiters) — those are released by its finish, not ours.
+            waiters = _inflight_waiters.pop(qkey, [])
+    finished.set()
+    for waiter in waiters:
+        waiter.set()
+
+
 def queued_trigger_snapshot() -> list[dict]:
     """Pool queue: queued trigger runs (cron/file/issue/PR), sorted by submission.
 
-    `enqueued_at` = timestamp (epoch) of submission — no record exists
-    yet, so this is the only persistence-free source for the wait time."""
+    `enqueued_at` = timestamp (epoch) of submission (also the persisted queued
+    record's start time — the snapshot only refines the queue estimate)."""
     with _queued_guard:
         return [
             {"project": p, "loop": ln, "trigger": tg, "enqueued_at": ts}
@@ -1503,7 +1728,8 @@ def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
 
     The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
     instead of submitting to a drained pool. The dropped triggers leave the queue snapshot too: their key would
-    otherwise keep the same trigger from being queued again in this process."""
+    otherwise keep the same trigger from being queued again in this process. Their persisted `queued`
+    records stay in the store and are resumed by the next server start (`requeue_queued_runs`)."""
     global _launcher, _run_pool
     with _launcher_guard:
         launcher, _launcher = _launcher, None
@@ -1515,6 +1741,15 @@ def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
         print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
     with _queued_guard:  # queued, never started: dropped above (a started run removed its own key)
         _queued_triggers.clear()
+        dropped = list(_inflight_triggers.values())
+        for waiters in _inflight_waiters.values():
+            dropped.extend(waiters)
+        _inflight_triggers.clear()
+        _inflight_waiters.clear()
+        dropped.extend(_restart_cron_gates.values())
+        _restart_cron_gates.clear()
+    for event in dropped:  # dropped work never runs: release waiters/gates instead of stranding them
+        event.set()
 
 
 def _system_lane(project: str, loop_name: str) -> bool:
@@ -1524,6 +1759,29 @@ def _system_lane(project: str, loop_name: str) -> bool:
     except Exception:  # noqa: BLE001 - an unreadable spec must not stop the trigger; the run reports it
         return False
     return uses_system_lane(loop if isinstance(loop, dict) else None)
+
+
+# Trigger strings that originate from the scheduler (ADR 0075 stage 2): a persisted
+# `queued` record with one of these triggers is requeued through the trigger path on
+# restart (pool/system lane, pause blocks), not through the manual priority path.
+_TRIGGER_ORIGIN_PREFIXES = ("on_file:", "on_issue:", "on_pr:", "on_slack:")
+
+
+def _is_trigger_origin(trigger: str) -> bool:
+    """Does this trigger string come from a scheduler trigger (cron/file/issue/PR/Slack)?"""
+    return trigger == "cron" or trigger.startswith(_TRIGGER_ORIGIN_PREFIXES)
+
+
+def _start_block_reason(name: str, lname: str, *, trigger_origin: bool) -> str | None:
+    """Pause/disable rule of the one start use case, by origin (ADR 0019).
+
+    Trigger runs are blocked by any non-active state (paused or disabled);
+    manual/chat/API runs are blocked only when disabled (paused allows them).
+    Returns the block reason, or None if the run may start."""
+    if not trigger_origin:
+        return pause.manual_block_reason(name, lname)
+    state = pause.effective_state(name, lname)
+    return None if state == pause.ACTIVE else state
 
 
 def _safe_run(
@@ -1538,28 +1796,102 @@ def _safe_run(
 ):
     """Start a trigger run in the worker pool; discard instead of waiting if no slot is free.
 
-    `done` is set as soon as the trigger is handled — ran, discarded or (already
-    queued) not queued at all. The scheduler thereby waits for `on_start` fires.
-    Per queued call exactly one of the optional callbacks runs:
+    `done` is set as soon as the trigger is handled — ran or discarded. For an
+    identical trigger that is already queued, `done` is linked to the in-flight
+    run and set only when that run finishes (the scheduler thereby waits for
+    `on_start` fires without releasing its gate early). Per queued call exactly
+    one of the optional callbacks runs:
     `on_claimed` after a successful claim (before the run), otherwise `on_rejected`
     (pause, already ran, limit/lock, error before the claim). An identical trigger
     that is already queued is ignored (no callback)."""
+    start_run(
+        name,
+        lname,
+        trigger,
+        initial_vars=initial_vars,
+        done=done,
+        on_claimed=on_claimed,
+        on_rejected=on_rejected,
+    )
+
+
+def start_run(
+    name: str,
+    lname: str,
+    trigger: str,
+    *,
+    run_id: str | None = None,
+    note: str = "",
+    initial_vars: dict | None = None,
+    actor: str | None = None,
+    priority: bool = False,
+    persist: bool = True,
+    done: threading.Event | None = None,
+    on_claimed: Callable[[], None] | None = None,
+    on_rejected: Callable[[], None] | None = None,
+) -> bool:
+    """The one start use case for every run (manual and trigger, ADR 0015/0019/0075).
+
+    `priority=True` (manual/chat/API): never discard — if no slot is free, the run
+    is persisted as `queued` and a daemon thread waits blockingly for the slot;
+    only `disabled` blocks it (see :func:`_start_block_reason`).
+    `priority=False` (scheduler triggers): discard instead of waiting if no slot
+    is free, but persist a `queued` record *before* submitting to the pool/system
+    lane — the closure in the pool queue is lost on restart, the record is not
+    (`requeue_queued_runs` resumes it). A discarded placeholder is marked `error`
+    with its trigger cleared, so reconcile dedup does not count a run that never
+    started as done. `persist=False` skips the record write (restart requeue: the
+    record already exists). Returns True if the run is queued (waiting for a slot,
+    or — trigger path — submitted with a persisted queued record)."""
+    if priority:
+        return _start_priority_run(
+            name,
+            lname,
+            trigger,
+            run_id=run_id or f"{config.now_id()}-{lname}",
+            note=note,
+            initial_vars=initial_vars,
+            actor=actor,
+        )
+
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
     # substrate (FABRIKANT_LAUNCHER) raises without permanently suppressing the trigger.
     launcher = _get_launcher()
 
     qkey = (name, lname, trigger)
+    finished = threading.Event()
     with _queued_guard:
         if qkey in _queued_triggers:
+            inflight = _inflight_triggers.get(qkey)
+            if done is not None:
+                if inflight is not None and not inflight.is_set():
+                    # Same in-flight run: release the caller's `done` only when it
+                    # finishes — setting it now would open the scheduler's start
+                    # gate while the (e.g. requeued) on_start run is still queued.
+                    _inflight_waiters.setdefault(qkey, []).append(done)
+                else:
+                    done.set()
+            return False
+        _queued_triggers[qkey] = time.time()
+        _inflight_triggers[qkey] = finished
+
+    run_id = run_id or f"{config.now_id()}-{lname}"
+    if persist:
+        try:
+            _write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        except Exception:
+            with _queued_guard:
+                _queued_triggers.pop(qkey, None)
+            _finish_inflight_trigger(qkey, finished)
             if done is not None:
                 done.set()
-            return
-        _queued_triggers[qkey] = time.time()
+            raise
 
     def work():
         try:
             _work()
         finally:
+            _finish_inflight_trigger(qkey, finished)
             if done is not None:
                 done.set()
 
@@ -1567,17 +1899,38 @@ def _safe_run(
         # From here on the claim (active run) or the record protects against duplicates.
         with _queued_guard:
             _queued_triggers.pop(qkey, None)
-        claim = None
+        claim: RunClaim | None = None
+        reason: str | None = None
         try:
-            claim = _claim_trigger_run(name, lname, trigger, initial_vars)
-        finally:
-            _run_callback(on_claimed if claim is not None else on_rejected, name, lname)
+            claim, reason = _claim_trigger_run_checked(name, lname, trigger, initial_vars)
+        except BaseException:
+            # The claim check itself failed (e.g. store unreadable): fail the placeholder
+            # (trigger cleared — it never started) instead of stranding it as `queued`.
+            with contextlib.suppress(Exception):
+                _fail_queued_record(name, run_id, "Trigger-Prüfung fehlgeschlagen", clear_trigger=True)
+            _run_callback(on_rejected, name, lname)
+            raise
         if claim is None:
+            # Fail the placeholder before the callback: when observers are told
+            # "rejected", the record already no longer counts as queued/done.
+            _fail_queued_record(name, run_id, reason or "Trigger verworfen", clear_trigger=True)
+            _run_callback(on_rejected, name, lname)
             return
+        _run_callback(on_claimed, name, lname)
         try:
-            run_loop(name, lname, trigger=trigger, initial_vars=initial_vars, held_scope=claim.scope)
+            run_loop(
+                name,
+                lname,
+                trigger=trigger,
+                note=note,
+                initial_vars=initial_vars,
+                run_id=run_id,
+                held_scope=claim.scope,
+                actor=actor,
+            )
         except Exception as e:
             print(f"[fabrikant] Trigger-Run {name}/{lname} fehlgeschlagen: {e}")
+            _fail_queued_record(name, run_id, str(e), classify_exception(e))
         finally:
             claim.release()
 
@@ -1588,21 +1941,34 @@ def _safe_run(
             launcher.submit(work)
     except Exception:
         # Submit failed (e.g. invalid FABRIKANT_WORKERS when building the pool):
-        # do not suppress the trigger permanently — remove the entry again.
+        # do not suppress the trigger permanently — remove the entry and fail the placeholder.
         with _queued_guard:
             _queued_triggers.pop(qkey, None)
+        _finish_inflight_trigger(qkey, finished)
+        if done is not None:
+            done.set()
+        with contextlib.suppress(Exception):
+            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen", clear_trigger=True)
         raise
+    return True
 
 
 def _claim_trigger_run(name: str, lname: str, trigger: str, initial_vars: dict | None) -> RunClaim | None:
     """Execution-time checks of a trigger run; claim or None (= discarded)."""
+    claim, _reason = _claim_trigger_run_checked(name, lname, trigger, initial_vars)
+    return claim
+
+
+def _claim_trigger_run_checked(
+    name: str, lname: str, trigger: str, initial_vars: dict | None
+) -> tuple[RunClaim | None, str | None]:
+    """Claim plus discard reason (the reason fails the persisted placeholder)."""
     # Check pause/disable at execution time (ADR 0019): the work item may have
     # sat in the pool queue for a long time; the scheduler only checks when
     # queueing — otherwise all waiting triggers would still run after a pause.
-    state = pause.effective_state(name, lname)
-    if state != pause.ACTIVE:
-        print(f"[fabrikant] Trigger-Run {name}/{lname} ({trigger}) verworfen: {state}")
-        return None
+    if blocked := _start_block_reason(name, lname, trigger_origin=True):
+        print(f"[fabrikant] Trigger-Run {name}/{lname} ({trigger}) verworfen: {blocked}")
+        return None, blocked
     # Persistent dedup at execution time (one-off events: on_issue,
     # on_slack, on_pr reconcile keys `@<sha>`/`@u<stamp>`): the work item may have sat in the
     # pool queue for a long time while an earlier run for the same event had already finished
@@ -1616,17 +1982,24 @@ def _claim_trigger_run(name: str, lname: str, trigger: str, initial_vars: dict |
     # a waiting priority claim, the trigger is discarded; the next
     # poll/cron tick tries again.
     claim = claim_run(name, lname, initial_vars)
-    if claim is None or not _is_once_trigger(trigger):
-        return claim
+    if claim is None:
+        return None, "kein freier Slot (Limit/Lock)"
+    if not _is_once_trigger(trigger):
+        return claim, None
     try:
-        seen = trigger in loop_run_triggers(name, lname)
+        # `queued` placeholders do not count: our own persisted record carries this
+        # trigger, and a still-queued copy has claimed nothing (the claim above and
+        # the in-memory queue dedup serialize the copies). A started/finished record
+        # counts as before.
+        seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
+        seen = trigger in loop_run_triggers(name, lname, statuses=seen_statuses)
     except BaseException:
         claim.release()
         raise
     if seen:
         claim.release()
-        return None
-    return claim
+        return None, "Trigger bereits gelaufen"
+    return claim, None
 
 
 def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) -> None:
@@ -1653,7 +2026,9 @@ def _write_queued_record(
         "note": note,
         "started": config.utcnow().isoformat(),
         "status": "queued",
-        "queued_vars": initial_vars or {},
+        # Copy: the store redacts string values in place (secrets._redact_record);
+        # the caller's dict must keep the real trigger payload for the run itself.
+        "queued_vars": dict(initial_vars or {}),
         "steps": [],
         "started_by": actor,
         "approved_by": None,
@@ -1679,13 +2054,29 @@ def start_priority_run(
     loop + issue/PR active) it is persisted as `queued` and waits with
     priority over trigger runs (ADR 0015). Returns True if queued.
     RuntimeError if the thread does not start (claim/wait counter are then
-    free again)."""
+    free again). Delegates to the one start use case (`start_run`, priority path)."""
+    return start_run(
+        name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor, priority=True
+    )
+
+
+def _start_priority_run(
+    name: str,
+    lname: str,
+    trigger: str,
+    *,
+    run_id: str,
+    note: str = "",
+    initial_vars: dict | None = None,
+    actor: str | None = None,
+) -> bool:
+    """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
     queued = False
 
     def work(held: RunClaim) -> None:
         try:
             # Disabled while waiting (ADR 0019) → do not start any more.
-            if blocked := pause.manual_block_reason(name, lname):
+            if blocked := _start_block_reason(name, lname, trigger_origin=False):
                 print(f"[fabrikant] Run {name}/{lname} verworfen: {blocked}")
                 _fail_queued_record(name, run_id, blocked)
                 return
@@ -1780,35 +2171,108 @@ def spawn_priority_worker(
     return queued
 
 
-def _fail_queued_record(name: str, run_id: str, error: str, failure: Failure | None = None) -> None:
+def _fail_queued_record(
+    name: str, run_id: str, error: str, failure: Failure | None = None, *, clear_trigger: bool = False
+) -> None:
     """A still `queued` record (run_loop failed before writing, e.g.
-    loop unknown) becomes `error` — otherwise it would hang in the UI forever."""
+    loop unknown) becomes `error` — otherwise it would hang in the UI forever.
+
+    `clear_trigger` (discarded before its claim — busy/paused/duplicate/submit
+    failure): the run never started, so its trigger must not count as done for
+    reconcile dedup (`loop_run_triggers`); the next poll/cron tick fires again."""
     rec = get_run(run_id, name)
     if rec and rec.get("status") == "queued":
         rec["status"] = "error"
         rec["error"] = error
+        if clear_trigger:
+            rec["trigger"] = ""
         rec.update((failure or Failure()).fields())
         # Compare-and-set: if run_loop has meanwhile taken over the record (running), it stays.
         with contextlib.suppress(PreconditionError):
             STORE.write(name, run_id, rec, expect=RunStatus.QUEUED)
 
 
+def _slack_claimed_callback(
+    project: str, loop: str, trigger: str, initial_vars: dict | None
+) -> Callable[[], None] | None:
+    """Rebuild the `on_claimed` callback of a persisted on_slack run after a restart.
+
+    The scheduler's closure (mark the alert started in its state file) died with
+    the process; the queued record's variables carry channel/ts/text, so the
+    callback can be rebuilt here. Without it the alert would stay `pending` in
+    the state file and be discarded as a duplicate on every poll."""
+    if not initial_vars or not trigger.startswith(slack.TRIGGER_PREFIX):
+        return None
+    channel = str(initial_vars.get(slack.VAR_CHANNEL) or "")
+    ts = str(initial_vars.get(slack.VAR_TS) or "")
+    if not channel or not ts:
+        return None
+    alert = slack.Alert(text=str(initial_vars.get(slack.VAR_TEXT) or ""), channel=channel, ts=ts)
+    path = slack.state_path(project, loop)
+
+    def claimed() -> None:
+        slack.mark_started(path, alert)
+
+    return claimed
+
+
+def _restart_cron_claimed(project: str, loop: str, gate: threading.Event) -> Callable[[], None]:
+    """Register the start gate of a requeued cron run once it claims (see `_restart_cron_gates`)."""
+
+    def claimed() -> None:
+        with _queued_guard:
+            _restart_cron_gates[(project, loop)] = gate
+
+    return claimed
+
+
 def requeue_queued_runs() -> list[str]:
-    """Server-Start: eingereihte manuelle Runs (status `queued`) erneut einreihen."""
+    """Server start: requeue persisted `queued` runs (manual and trigger, ADR 0075 stage 2).
+
+    Manual records go through the priority path (paused allowed, disabled blocks);
+    scheduler-trigger records through the trigger path (pool/system lane, paused
+    or disabled discards) — the record keeps its id and queued variables."""
     started = []
     for run in list_runs(limit=None):
         if run.get("status") != "queued":
             continue
+        trigger = run.get("trigger", "manual")
+        variables = run.get("queued_vars") or None
         try:
-            start_priority_run(
-                run["project"],
-                run["loop"],
-                run.get("trigger", "manual"),
-                run_id=run["id"],
-                note=run.get("note", ""),
-                initial_vars=run.get("queued_vars") or None,
-                actor=run.get("started_by"),
-            )
+            if _is_trigger_origin(str(trigger)):
+                # A requeued cron run covers the new Scheduler's on_start fire of its
+                # loop: hand it a gate event (set when the run finishes) and register
+                # it on claim, so the scheduler gates on the requeued run instead of
+                # firing a duplicate — or releasing early via the in-memory dedup.
+                gate = threading.Event() if str(trigger) == "cron" else None
+                submitted = start_run(
+                    run["project"],
+                    run["loop"],
+                    trigger,
+                    run_id=run["id"],
+                    note=run.get("note", ""),
+                    initial_vars=variables,
+                    actor=run.get("started_by"),
+                    persist=False,
+                    done=gate,
+                    on_claimed=(
+                        _restart_cron_claimed(run["project"], run["loop"], gate)
+                        if gate is not None
+                        else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
+                    ),
+                )
+                if not submitted:
+                    continue
+            else:
+                start_priority_run(
+                    run["project"],
+                    run["loop"],
+                    trigger,
+                    run_id=run["id"],
+                    note=run.get("note", ""),
+                    initial_vars=variables,
+                    actor=run.get("started_by"),
+                )
         except RuntimeError as e:
             print(f"[fabrikant] Requeue {run['id']} fehlgeschlagen: {e}")
             continue

@@ -1,0 +1,211 @@
+"""Engine ↔ durable-checkpoint glue (ADR 0082): the run lifecycle calls the checkpoint machinery at the right points —
+a checkpoint in the run-artifact store after every step (recorded on the run record), a retry of the same issue
+resumes from it, and a finished run deletes it. Runs against both adapters (``directory``, ``database``). The
+checkpoint module itself is tested in test_checkpoint.py; here only the glue (engine.py ``_save_checkpoint``/
+``_recover_checkpoint``/``_end_checkpoint``) is covered.
+"""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+from test_engine_worktree import _setup
+
+from fabrikant import runartifacts
+from fabrikant.engine import run_loop
+from fabrikant.runs import get_run
+
+#: The ship step: what makes a loop one that produces changes (a pushing step) — only those checkpoint.
+_SHIP = "- {name: ship, type: git, branch: 'fix/{issue_number}', commit: {message: ship}, push: true}"
+#: Step 1 leaves uncommitted state behind, step 2 fails the run at the outcome gate (the ship step is never reached).
+_STEPS = f"""\
+- {{name: w, type: shell, cmd: 'echo dirty > dirty.txt'}}
+- {{name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}}
+{_SHIP}"""
+#: The same loop without its ship step: read-only (a review, a scan) — nothing of its own to lose.
+_READ_ONLY_STEPS = """\
+- {name: w, type: shell, cmd: 'echo dirty > dirty.txt'}
+- {name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}"""
+#: A run that ships: its work ends on its branch.
+_PASSING_STEPS = f"""\
+- {{name: w, type: shell, cmd: 'echo dirty > dirty.txt'}}
+{_SHIP}"""
+#: A retry that ships the recovered work (the first step must not depend on recovered state).
+_RESUMING_STEPS = f"""\
+- {{name: w, type: shell, cmd: 'true'}}
+{_SHIP}"""
+_KIND = runartifacts.ArtifactKind.CHECKPOINT
+
+
+@pytest.fixture(params=[runartifacts.StoreName.DIRECTORY, runartifacts.StoreName.DATABASE])
+def store(request, monkeypatch) -> runartifacts.ArtifactStore:
+    monkeypatch.setenv(runartifacts.STORE_ENV, request.param.value)
+    return runartifacts.configured_store()
+
+
+def _run(name: str, issue: str) -> dict:
+    """A manual run of loop `s` for `issue` (the recovery key)."""
+    return run_loop(name, "s", initial_vars={"issue_number": issue})
+
+
+def _log(runs_dir, name: str, rec: dict) -> str:
+    return (runs_dir / name / f"{rec['id']}.log").read_text()
+
+
+def _bundle_file(store: runartifacts.ArtifactStore, name: str, run_id: str, tmp_path):
+    data = store.get(name, run_id, _KIND)
+    assert data is not None
+    path = tmp_path / f"{run_id}.bundle"
+    path.write_bytes(data)
+    return path
+
+
+def test_failed_run_leaves_a_recorded_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    name = _setup(projects_dir, tmp_path, monkeypatch, _STEPS, name="ckpt")
+    rec = _run(name, "42")
+    assert rec["status"] == "fail"
+
+    stored = get_run(rec["id"], name) or {}
+    assert stored["checkpoint_store"] == store.name.value  # the record names the store…
+    sha = stored["checkpoint_sha"]
+    bundle = _bundle_file(store, name, rec["id"], tmp_path)
+    heads = subprocess.run(
+        ["git", "-C", str(tmp_path / "repo"), "bundle", "list-heads", str(bundle)], capture_output=True, text=True
+    ).stdout
+    assert heads.split()[0] == sha  # …and the sha the stored bundle carries
+    assert "checkpoint:" in _log(runs_dir, name, rec)
+    # Nothing went to origin: the checkpoint stays in the installation's store.
+    refs = subprocess.run(
+        ["git", "-C", str(tmp_path / "origin.git"), "for-each-ref", "refs/fabrikant/"], capture_output=True, text=True
+    )
+    assert refs.stdout == ""
+
+
+def test_retry_of_the_same_issue_resumes_and_another_issue_does_not(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    name = _setup(projects_dir, tmp_path, monkeypatch, _STEPS, name="ckpt2")
+    first = _run(name, "42")
+    assert first["status"] == "fail"
+
+    second = _run(name, "42")  # same project/loop/issue → resumes from the first run's state
+    assert "wiederhergestellt" in _log(runs_dir, name, second)  # the engine reports the recovery
+    # The recovering run carries the work on: the source's checkpoint is gone, its own is recorded.
+    assert store.get(name, first["id"], _KIND) is None
+    assert not (get_run(first["id"], name) or {}).get("checkpoint_sha")
+    assert store.get(name, second["id"], _KIND) is not None
+
+    third = _run(name, "43")  # another issue: a foreign checkpoint must NOT resume into it
+    assert "wiederhergestellt" not in _log(runs_dir, name, third)
+    assert not (tmp_path / "wt" / name / third["id"]).exists()  # the worktree was cleaned up as usual
+
+
+def test_switching_the_store_keeps_old_checkpoints_findable(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """The run record names the store: a retry after the operator switched the mode still recovers."""
+    name = _setup(projects_dir, tmp_path, monkeypatch, _STEPS, name="ckpt3")
+    first = _run(name, "42")
+    other = next(n for n in runartifacts.StoreName if n is not store.name)
+    monkeypatch.setenv(runartifacts.STORE_ENV, other.value)
+
+    second = _run(name, "42")
+
+    assert "wiederhergestellt" in _log(runs_dir, name, second)
+    assert (get_run(second["id"], name) or {})["checkpoint_store"] == other.value  # new checkpoints: the new store
+    assert store.get(name, first["id"], _KIND) is None  # the old one is consumed
+
+
+def test_shipped_retry_carries_no_snapshot_commit_and_cleans_up(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """The recovered snapshot becomes uncommitted changes again: the shipped branch carries no "run checkpoint"
+    commit (fixed 1970 dates), and a run that ships deletes its own checkpoint and the one it recovered."""
+    name = _setup(projects_dir, tmp_path, monkeypatch, _STEPS, name="ckpt4")
+    first = _run(name, "42")
+    spec = projects_dir / f"{name}.fabrikant.yaml"
+    body = "\n".join("      " + ln for ln in _RESUMING_STEPS.strip().splitlines())
+    spec.write_text(spec.read_text().split("    steps:\n")[0] + f"    steps:\n{body}\n")
+
+    second = _run(name, "42")
+
+    assert second["status"] == "pass", _log(runs_dir, name, second)
+    log = subprocess.run(
+        ["git", "-C", str(tmp_path / "origin.git"), "log", "--format=%s|%at", "main..fix/42"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert [ln.split("|")[0] for ln in log] == ["ship"]  # the dirty file is committed by ship, no snapshot commit
+    assert all(int(ln.split("|")[1]) > 0 for ln in log)
+    shipped = subprocess.run(
+        ["git", "-C", str(tmp_path / "origin.git"), "show", "fix/42:dirty.txt"], capture_output=True, text=True
+    )
+    assert shipped.stdout == "dirty\n"  # the recovered work shipped
+    assert store.get(name, first["id"], _KIND) is None
+    assert store.get(name, second["id"], _KIND) is None
+    assert not (get_run(second["id"], name) or {}).get("checkpoint_sha")
+
+
+def test_successful_run_deletes_its_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    name = _setup(projects_dir, tmp_path, monkeypatch, _PASSING_STEPS, name="ckpt5")
+
+    rec = _run(name, "42")
+
+    assert rec["status"] == "pass"
+    log = _log(runs_dir, name, rec)
+    assert f"({store.name.value})" in log  # a checkpoint was stored after step w…
+    assert store.get(name, rec["id"], _KIND) is None  # …and deleted at the successful end: the work is on its branch
+    assert not (get_run(rec["id"], name) or {}).get("checkpoint_sha")
+
+
+def test_read_only_loop_writes_no_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """A loop without a pushing step (review, scan) has no work of its own to lose: no checkpoint."""
+    name = _setup(projects_dir, tmp_path, monkeypatch, _READ_ONLY_STEPS, name="ckpt6")
+
+    rec = _run(name, "42")
+
+    assert rec["status"] == "fail"
+    assert store.get(name, rec["id"], _KIND) is None
+    assert not (get_run(rec["id"], name) or {}).get("checkpoint_sha")
+
+
+def test_protected_path_discards_the_recovery_with_a_warning(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """A checkpoint that touches a protected path (push policy) is not recovered: the run log says why, the run
+    starts from scratch."""
+    name = _setup(projects_dir, tmp_path, monkeypatch, _STEPS, name="ckpt7")
+    spec = projects_dir / f"{name}.fabrikant.yaml"
+    spec.write_text(spec.read_text() + "protected_paths:\n  - {paths: [dirty.txt], action: block}\n")
+    first = _run(name, "42")
+    assert store.get(name, first["id"], _KIND) is not None  # stored: the store is fabrikant's own, not origin
+
+    second = _run(name, "42")
+
+    log = _log(runs_dir, name, second)
+    assert "verworfen" in log and "protected_paths" in log and "dirty.txt" in log
+    assert "wiederhergestellt" not in log
+
+
+#: A run that pauses at an approval gate after step w stored its checkpoint.
+_GATED_STEPS = f"""\
+- {{name: w, type: shell, cmd: 'echo dirty > dirty.txt'}}
+- {{name: g, type: shell, cmd: 'true', approval: true}}
+{_SHIP}"""
+
+
+def test_rejecting_a_paused_run_deletes_its_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """A run rejected while paused at a gate ends outside the run loop (reject_run): its checkpoint is deleted from
+    the store and cleared on the record — find_checkpoint never recovers past a rejected run, so it would be an
+    orphan."""
+    from fabrikant.engine import reject_run
+
+    name = _setup(projects_dir, tmp_path, monkeypatch, _GATED_STEPS, name="ckpt8")
+    paused = _run(name, "42")
+    assert paused["status"] == "needs_approval", _log(runs_dir, name, paused)
+    assert store.get(name, paused["id"], _KIND) is not None  # stored after step w
+
+    lines: list[str] = []
+    rejected = reject_run(name, get_run(paused["id"], name) or {}, "tester", lines.append, note="no")
+
+    assert rejected["status"] == "rejected"
+    assert store.get(name, paused["id"], _KIND) is None
+    assert not (get_run(paused["id"], name) or {}).get("checkpoint_sha")
+    assert not rejected.get("checkpoint_sha")
+    assert any(paused["id"] in ln for ln in lines)  # the deletion is logged

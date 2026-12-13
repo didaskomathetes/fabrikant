@@ -36,6 +36,7 @@ from . import (
     pause,
     procs,
     retry_chains,
+    runartifacts,
     runsearch,
     sandbox,
     schedule,
@@ -1406,30 +1407,30 @@ class FabrikantHandler(BaseHTTPRequestHandler):
 
         running.sort(key=lambda e: e["started"], reverse=True)
 
-        # Pool queue: trigger runs without a record (cron/file/issue/PR waiting for a worker).
-        # FIFO: position + busy workers < pool size → starts immediately, otherwise queue.
-        seen = {(e["project"], e["loop"], e["trigger"]) for e in queued}
+        # Pool queue: trigger runs waiting for a worker. They are already persisted as
+        # `queued` records above (est "slot" from the record alone); the snapshot
+        # refines the estimate of the matching entry by its FIFO position instead of
+        # being skipped as a duplicate. FIFO: position + busy workers < pool size →
+        # starts immediately, otherwise queue.
+        by_key = {(e["project"], e["loop"], e["trigger"]): e for e in queued}
         pos = 0
         for entry in queued_trigger_snapshot():
             key = (entry["project"], entry["loop"], entry["trigger"])
-            if key in seen:
-                continue
-            seen.add(key)
             est = "now" if pool["busy"] + pos < pool["workers"] else "worker"
             pos += 1
-            queued.append(
-                {
-                    "id": "",
-                    "project": entry["project"],
-                    "loop": entry["loop"],
-                    "trigger": entry["trigger"],
-                    "queued_at": datetime.fromtimestamp(entry["enqueued_at"])
-                    .astimezone()
-                    .isoformat(timespec="seconds"),
-                    "est": est,
-                    "note": "",
-                }
-            )
+            if key in by_key:
+                by_key[key]["est"] = est
+                continue
+            by_key[key] = {
+                "id": "",
+                "project": entry["project"],
+                "loop": entry["loop"],
+                "trigger": entry["trigger"],
+                "queued_at": datetime.fromtimestamp(entry["enqueued_at"]).astimezone().isoformat(timespec="seconds"),
+                "est": est,
+                "note": "",
+            }
+            queued.append(by_key[key])
         queued.sort(key=lambda e: (e["queued_at"], e["project"], e["loop"]))
 
         resumes = queued_resumes(records, specs, snap)
@@ -1919,7 +1920,8 @@ def _migrate_spec_proposals() -> None:
 
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
-    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
+    ``runartifacts.ArtifactStoreError``."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -1932,6 +1934,8 @@ def serve(port: int | None = None, host: str | None = None):
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
+    for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
+        print(warning)
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]
