@@ -136,7 +136,7 @@ def _checkpoint_on_base(ctx: dict, base: Path, sha: str, recovered: dict[str, st
         return sha, CHECKPOINT_SUMMARY  # no recovery base known: the checkpoint as recovered
     try:
         rebased = checkpoint.rebase_onto(base, sha, upstream=onto, onto=fetched)
-    except GitError:
+    except checkpoint.GIT_ERRORS:  # best effort (ADR 0082): a git failure or timeout discards the checkpoint
         rebased = None
     if rebased is None:
         return fetched, CHECKPOINT_DISCARDED_SUMMARY

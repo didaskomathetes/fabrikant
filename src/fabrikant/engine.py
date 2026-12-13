@@ -544,7 +544,12 @@ def _init_record(
             # persist): a run that dies before it ends — a pod death — still carries its issue
             # number, which is what the durable checkpoint (:mod:`fabrikant.checkpoint`) matches
             # a retried run against.
-            record["vars"] = {k: str(v) for k, v in initial_vars.items() if not k.startswith(DECISION_VAR_PREFIX)}
+            # Engine-only keys (`decision_*`, `checkpoint*`) never come from a caller (see _build_ctx).
+            record["vars"] = {
+                k: str(v)
+                for k, v in initial_vars.items()
+                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+            }
     # New: the file may be missing or a queued placeholder (which the start overwrites);
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
     # wins, a concurrent reject rules it out).
@@ -712,19 +717,28 @@ def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
     return result
 
 
-def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
-    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record (best effort; logged)."""
-    if not store or not checkpoint.drop(rn.project, run_id, store):
-        return
-    cleared = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+#: The run-record fields of a deleted checkpoint.
+_CHECKPOINT_CLEARED = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+
+
+def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[str], None]) -> bool:
+    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record; whether it did (best effort;
+    logged)."""
+    if not store or not checkpoint.drop(project, run_id, store):
+        return False
     try:
-        STORE.update_fields(rn.project, run_id, cleared)
+        STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
     except RunStoreError as e:
-        rn.emit(_t("engine.checkpoint_failed", e=e))
-        return
-    if run_id == rn.run_id:
-        rn.record.update(cleared)
-    rn.emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+        emit(_t("engine.checkpoint_failed", e=e))
+        return False
+    emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+    return True
+
+
+def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
+    """:func:`_drop_run_checkpoint` from a running run (its own record copy follows)."""
+    if _drop_run_checkpoint(rn.project, run_id, store, rn.emit) and run_id == rn.run_id:
+        rn.record.update(_CHECKPOINT_CLEARED)
 
 
 def _drop_source_checkpoint(rn: _Run) -> None:
@@ -812,8 +826,8 @@ def reject_run(
     decision: DecisionRequest | None = None,
     note: str = "",
 ) -> dict:
-    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir, add cleanup errors and
-    book the retry chain (rejected attempt → dismissed, ADR 0036).
+    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir and delete its checkpoint
+    (ADR 0082), add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
 
     ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
     run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
@@ -831,6 +845,10 @@ def reject_run(
     elif note or decision is not None:
         reason = decision.note if decision is not None else note
         emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
+    # A run rejected while paused at a gate ends outside the run loop (no _end_checkpoint): its checkpoint goes too —
+    # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
+    if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
+        run = {**run, **_CHECKPOINT_CLEARED}
     errors = cleanup_rejected_run(project, run_id, emit)
     if errors:
         run = STORE.update_fields(project, run_id, errors)

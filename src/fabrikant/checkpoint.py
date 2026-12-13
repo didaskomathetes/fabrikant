@@ -65,8 +65,9 @@ CHECKPOINT_VAR = "checkpoint"  # the recovered commit
 CHECKPOINT_SOURCE_VAR = "checkpoint_source"  # the checkpoint's tip before the recovery rebase
 CHECKPOINT_ONTO_VAR = "checkpoint_onto"  # the commit the recovery rebased it onto
 ENGINE_ONLY_VARS = frozenset({CHECKPOINT_VAR, CHECKPOINT_SOURCE_VAR, CHECKPOINT_ONTO_VAR})
-# What a failing git call raises (best effort everywhere: a checkpoint error never becomes a run error).
-_GIT_ERRORS = (GitError, OSError, subprocess.SubprocessError)
+#: What a failing git call raises — a non-zero exit, a timeout, a missing binary (best effort everywhere: a checkpoint
+#: error never becomes a run error).
+GIT_ERRORS = (GitError, OSError, subprocess.SubprocessError)
 
 
 def run_ref(run_id: str) -> str:
@@ -83,7 +84,7 @@ def _local_tip(workdir: Path, ref: str) -> str | None:
     """The commit ``ref`` names locally, ``None`` if it is missing."""
     try:
         return _rev(workdir, ref)
-    except _GIT_ERRORS:
+    except GIT_ERRORS:
         return None
 
 
@@ -155,7 +156,7 @@ def _bundle(worktree: Path, ref: str, commit: str) -> bytes:
             return path.read_bytes()
     finally:
         # The temporary ref only keeps the commit reachable until the bundle is written.
-        with contextlib.suppress(*_GIT_ERRORS):
+        with contextlib.suppress(*GIT_ERRORS):
             git(worktree, "update-ref", "-d", ref)
 
 
@@ -176,7 +177,7 @@ def save(worktree: Path, project: str, run_id: str, store: ArtifactStore, last_s
         store.put(project, run_id, ArtifactKind.CHECKPOINT, _bundle(worktree, run_ref(run_id), commit))
     except ArtifactTooLarge as e:
         return SaveResult(SaveOutcome.TOO_LARGE, detail=str(e))
-    except (*_GIT_ERRORS, ArtifactStoreError) as e:
+    except (*GIT_ERRORS, ArtifactStoreError) as e:
         return SaveResult(SaveOutcome.FAILED, detail=str(e))
     return SaveResult(SaveOutcome.SAVED, commit)
 
@@ -272,7 +273,9 @@ def find_checkpoint(project: str, loop: str, issue_number: str) -> Checkpoint | 
 
     if not issue_number:
         return None
-    for rec in list_runs(project):  # newest first
+    # Every run of the project (limit=None): a failed run behind list_runs' default page of the newest runs must
+    # still be found.
+    for rec in list_runs(project, limit=None):  # newest first
         if rec.get("loop") != loop or str((rec.get("vars") or {}).get("issue_number") or "") != issue_number:
             continue
         status = str(rec.get("status") or "")
@@ -316,7 +319,7 @@ def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy 
         path.write_bytes(data)
         try:
             heads = _bundle_heads(worktree, path)
-        except _GIT_ERRORS as e:
+        except GIT_ERRORS as e:
             raise Discarded(Discard.ERROR, str(e)) from e
         if heads.get(ref) != found.sha:
             raise Discarded(Discard.SHA_MISMATCH, heads.get(ref, ""))
@@ -325,10 +328,10 @@ def recover(worktree: Path, project: str, found: Checkpoint, policy: PushPolicy 
         if _rev(worktree, ref) != found.sha:
             raise Discarded(Discard.SHA_MISMATCH)
         return _recover_fetched(worktree, ref, found.run_id, policy or PushPolicy())
-    except _GIT_ERRORS as e:
+    except GIT_ERRORS as e:
         raise Discarded(Discard.ERROR, str(e)) from e
     finally:
-        with contextlib.suppress(*_GIT_ERRORS):
+        with contextlib.suppress(*GIT_ERRORS):
             git(worktree, "update-ref", "-d", ref)
 
 
@@ -345,12 +348,12 @@ def _fetch_bundle(worktree: Path, path: Path, ref: str) -> None:
     """Fetch ``ref`` from the bundle at ``path``; its prerequisites (origin's commits) are fetched first if missing."""
     try:
         git(worktree, "bundle", "verify", "-q", str(path))
-    except _GIT_ERRORS:
-        with contextlib.suppress(*_GIT_ERRORS):
+    except GIT_ERRORS:
+        with contextlib.suppress(*GIT_ERRORS):
             gitops._git_remote(worktree, "fetch", "-q", gitops.ORIGIN)
     try:
         git(worktree, "fetch", "-q", str(path), f"+{ref}:{ref}")
-    except _GIT_ERRORS as e:
+    except GIT_ERRORS as e:
         raise Discarded(Discard.UNRELATED, str(e)) from e
 
 
@@ -366,7 +369,7 @@ def _recover_fetched(worktree: Path, ref: str, src_run_id: str, policy: PushPoli
         raise Discarded(Discard.ALREADY_IN_BASE)
     try:
         base = git(worktree, "merge-base", head, tip).strip()
-    except _GIT_ERRORS as e:
+    except GIT_ERRORS as e:
         raise Discarded(Discard.UNRELATED) from e
     if base == tip:
         raise Discarded(Discard.ALREADY_IN_BASE)
@@ -407,10 +410,10 @@ def rebase_onto(worktree: Path, tip: str, *, upstream: str, onto: str) -> str | 
         return tip  # nothing to move: the commits already stand on `onto`
     try:
         git(worktree, "rebase", "--onto", onto, upstream, env=LOCAL_IDENTITY)
-    except _GIT_ERRORS:
-        with contextlib.suppress(*_GIT_ERRORS):
+    except GIT_ERRORS:
+        with contextlib.suppress(*GIT_ERRORS):
             git(worktree, "rebase", "--abort")
-        with contextlib.suppress(*_GIT_ERRORS):
+        with contextlib.suppress(*GIT_ERRORS):
             git(worktree, "checkout", "-q", "--detach", previous)
         return None
     return _rev(worktree, "HEAD")
@@ -428,7 +431,7 @@ def unsnapshot(worktree: Path) -> bool:
         if subject != SNAPSHOT_MESSAGE or email != LOCAL_IDENTITY["GIT_AUTHOR_EMAIL"] or len(parents.split()) != 1:
             return False
         git(worktree, "reset", "-q", "--mixed", "HEAD^")
-    except (*_GIT_ERRORS, ValueError):
+    except (*GIT_ERRORS, ValueError):
         return False
     return True
 
@@ -444,9 +447,9 @@ class ScanFinding(StrEnum):
 def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFinding | None:
     """The push path's secret scan over everything a checkpoint carries; ``None``: nothing found.
 
-    Reads the net diff ``base..tip`` (merge results included) and the patch and message of EVERY one of ``commits`` —
-    a secret added in one commit and removed in a later one stays in the history and is replayed on recovery, so it
-    counts too (the net diff alone would miss it). The patches are parsed like the push path
+    Reads the net diff ``base..tip`` (merge results included) and the patch and message of EVERY one of ``commits``
+    (of a merge commit: its resolution, ``--remerge-diff``) — a secret added in one commit and removed in a later one
+    stays in the history and is replayed on recovery, so it counts too (the net diff alone would miss it). The patches are parsed like the push path
     (:func:`~fabrikant.decisions.git_push.split_patch` over the same diff options): a content line starting with
     ``++`` is an added line, a binary addition is refused. Oversized scans are withheld: the scan must see every added
     line."""
@@ -455,7 +458,11 @@ def _scan(worktree: Path, base: str, tip: str, commits: Sequence[str]) -> ScanFi
     scanned = 0
     added: list[str] = []
     net = git(worktree, "diff", *DIFF_OPTS, base, tip, "--", ":/")
-    per_commit = (git(worktree, "show", "--format=", *DIFF_OPTS, sha, "--", ":/") for sha in commits)
+    # --remerge-diff: a merge commit's patch is what its resolution changed against git's automatic merge, as a
+    # plain `diff --git` patch (the default combined `diff --cc` is not one split_patch reads) — a secret added only
+    # in a merge resolution and removed later is caught, too. Needs git >= 2.36; a git without it fails the scan,
+    # which discards the checkpoint (fail closed).
+    per_commit = (git(worktree, "show", "--format=", "--remerge-diff", *DIFF_OPTS, sha, "--", ":/") for sha in commits)
     for patch in (net, *per_commit):
         scanned += len(patch)
         if scanned > SCAN_MAX_DIFF_BYTES:

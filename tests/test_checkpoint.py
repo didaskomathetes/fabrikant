@@ -383,6 +383,31 @@ def test_recover_discards_a_secret_added_and_removed_between_commits(tmp_path, s
     assert exc.value.reason is checkpoint.Discard.SECRET_SCAN
 
 
+def test_recover_discards_a_secret_added_only_in_a_merge_resolution(tmp_path, store):
+    """A merge commit's resolution can add a line neither parent has; a later commit removes it again. The net diff
+    and every non-merge commit are clean, and the default `git show` of a merge is a combined `diff --cc` the patch
+    parser does not read — the scan reads the resolution (``--remerge-diff``) and withholds the checkpoint."""
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _sh(old_wt, "checkout", "-q", "-b", "side")
+    _write(old_wt, "file.txt", "side\n")
+    _commit(old_wt, "side")
+    _sh(old_wt, "checkout", "-q", "main")
+    _write(old_wt, "file.txt", "main\n")
+    _commit(old_wt, "main")
+    subprocess.run(["git", "-C", str(old_wt), "merge", "-q", "side"], capture_output=True, text=True, timeout=60)
+    _write(old_wt, "file.txt", f"resolved\ntoken = {AWS_KEY}\n")  # only in the resolution
+    _commit(old_wt, "merge side")
+    _write(old_wt, "file.txt", "resolved\n")
+    _commit(old_wt, "drop the token")
+    _save(old_wt, store)
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    with pytest.raises(checkpoint.Discarded) as exc:
+        checkpoint.recover(fresh, PROJECT, _found(store))
+    assert exc.value.reason is checkpoint.Discard.SECRET_SCAN
+
+
 def test_recover_discards_a_binary_addition(tmp_path, store):
     origin = _repo(tmp_path / "origin")
     old_wt = _clone(origin, tmp_path / "old-wt")
@@ -445,6 +470,32 @@ def test_find_checkpoint_picks_the_newest_failed_run_with_a_checkpoint(runs_dir)
     found = checkpoint.find_checkpoint(PROJECT, LOOP, "42")
 
     assert found == checkpoint.Checkpoint(RUN_NEW, "database", "b" * 40)  # newest first, as the record names it
+
+
+def test_find_checkpoint_looks_past_the_newest_runs_page(runs_dir):
+    """The lookup reads every run of the project, not only list_runs' default page of the newest 50: a failed run
+    behind many newer runs of other issues is still found (real store, list_runs not patched)."""
+    from fabrikant.runs import list_runs
+
+    _record(RUN_OLD, checkpoint_store="directory", checkpoint_sha="a" * 40)
+    for i in range(60):  # more newer runs than list_runs' default page (50)
+        run_id = f"20261203T12{i:04d}Z-other"
+        STORE.create(
+            PROJECT,
+            run_id,
+            {
+                "id": run_id,
+                "loop": LOOP,
+                "status": "pass",
+                "started": f"2026-12-03T12:00:{i:02d}+00:00",
+                "vars": {"issue_number": "99"},
+            },
+        )
+    assert RUN_OLD not in {r["id"] for r in list_runs(PROJECT)}  # outside the default page
+
+    found = checkpoint.find_checkpoint(PROJECT, LOOP, "42")
+
+    assert found is not None and found.run_id == RUN_OLD
 
 
 def test_find_checkpoint_skips_runs_without_a_checkpoint(runs_dir):
@@ -604,6 +655,33 @@ def test_git_step_discards_a_checkpoint_that_conflicts_with_the_loop_base(tmp_pa
     assert res["ok"] and git_step.CHECKPOINT_DISCARDED_SUMMARY in res["summary"]
     assert _sh(repo, "rev-parse", "HEAD") == develop  # the branch starts at the base
     assert _sh(repo, "status", "--porcelain") == ""  # no rebase left behind
+
+
+@pytest.mark.parametrize(
+    "error", [subprocess.TimeoutExpired(["git", "rebase"], 1), OSError("git not found")], ids=["timeout", "oserror"]
+)
+def test_git_step_discards_the_checkpoint_when_the_rebase_onto_the_loop_base_fails(tmp_path, monkeypatch, error):
+    """Best effort (ADR 0082): not only a git error — a timeout or a missing binary discards the checkpoint too; the
+    branch starts at the base instead of the step failing."""
+    origin = _repo(tmp_path / "origin")
+    _sh(origin, "checkout", "-q", "-b", "develop")
+    _write(origin, "develop.txt", "develop only\n")
+    develop = _commit(origin, "develop")
+    _sh(origin, "checkout", "-q", "main")
+    repo = _clone(origin, tmp_path / "wt")
+    main = _sh(repo, "rev-parse", "HEAD")
+    _write(repo, "work.txt", "recovered work\n")
+    recovered = _commit(repo, "recovered")
+    ctx = _git_ctx(repo, checkpoint=recovered, checkpoint_source=recovered, checkpoint_onto=main)
+
+    def failing_rebase(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(checkpoint, "rebase_onto", failing_rebase)
+    res = git_step._step_git(ctx, {"type": "git", "branch": "work", "base": "develop"})
+
+    assert res["ok"] and git_step.CHECKPOINT_DISCARDED_SUMMARY in res["summary"]
+    assert _sh(repo, "rev-parse", "HEAD") == develop
 
 
 def test_git_step_without_checkpoint_starts_at_head(tmp_path):
@@ -841,8 +919,11 @@ def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
         None,
         "r1",
         runs_dir,
-        initial_vars={"issue_number": "42", "decision_token": "forge"},
+        initial_vars={
+            "issue_number": "42",
+            "decision_token": "forge",
+            **dict.fromkeys(checkpoint.ENGINE_ONLY_VARS, "forged"),
+        },
     )
 
-    assert rec["vars"]["issue_number"] == "42"
-    assert "decision_token" not in rec["vars"]  # decision_* stay engine-only
+    assert rec["vars"] == {"issue_number": "42"}  # decision_* and checkpoint* stay engine-only

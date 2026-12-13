@@ -181,3 +181,31 @@ def test_protected_path_discards_the_recovery_with_a_warning(runs_dir, projects_
     log = _log(runs_dir, name, second)
     assert "verworfen" in log and "protected_paths" in log and "dirty.txt" in log
     assert "wiederhergestellt" not in log
+
+
+#: A run that pauses at an approval gate after step w stored its checkpoint.
+_GATED_STEPS = f"""\
+- {{name: w, type: shell, cmd: 'echo dirty > dirty.txt'}}
+- {{name: g, type: shell, cmd: 'true', approval: true}}
+{_SHIP}"""
+
+
+def test_rejecting_a_paused_run_deletes_its_checkpoint(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    """A run rejected while paused at a gate ends outside the run loop (reject_run): its checkpoint is deleted from
+    the store and cleared on the record — find_checkpoint never recovers past a rejected run, so it would be an
+    orphan."""
+    from fabrikant.engine import reject_run
+
+    name = _setup(projects_dir, tmp_path, monkeypatch, _GATED_STEPS, name="ckpt8")
+    paused = _run(name, "42")
+    assert paused["status"] == "needs_approval", _log(runs_dir, name, paused)
+    assert store.get(name, paused["id"], _KIND) is not None  # stored after step w
+
+    lines: list[str] = []
+    rejected = reject_run(name, get_run(paused["id"], name) or {}, "tester", lines.append, note="no")
+
+    assert rejected["status"] == "rejected"
+    assert store.get(name, paused["id"], _KIND) is None
+    assert not (get_run(paused["id"], name) or {}).get("checkpoint_sha")
+    assert not rejected.get("checkpoint_sha")
+    assert any(paused["id"] in ln for ln in lines)  # the deletion is logged
