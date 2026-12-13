@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -29,6 +30,7 @@ from sqlalchemy import RowMapping, delete, insert, select, update
 from . import config, secrets
 from .i18n import t as _t
 from .runschema import connections as connections_table
+from .tokens import MILLION, TokenCounts
 
 log = logging.getLogger("fabrikant.connections")
 
@@ -72,9 +74,10 @@ class ModelSpec:
     """One model of a multi-model connection (ADR 0052 amendment 2026-12-09).
 
     ``id`` is the model id sent to the provider. ``pricing`` carries the optional per-model pricing
-    fields (USD) — stored only, never computed here (that is the proposed run-cost pricing ADR,
-    issue #289). The pricing shape is not decided yet, so the extra fields are kept as an open
-    mapping and round-tripped unchanged rather than typed.
+    fields, kept as an open mapping and round-tripped unchanged. The price keys
+    (:data:`PRICE_KEYS`: ``input``, ``output`` and optional ``cache_read``/``cache_write``, USD per
+    1M tokens, the shape of opencode's model ``cost``) feed :meth:`list_price` (issue #289); other
+    fields are stored only.
     """
 
     id: str
@@ -84,6 +87,27 @@ class ModelSpec:
     def to_payload(self) -> dict[str, Any]:
         """API/DB form: ``id`` plus the pricing fields (the inverse of :meth:`from_payload`)."""
         return {"id": self.id, **self.pricing}
+
+    def list_price(self, tokens: TokenCounts) -> float | None:
+        """API list-price equivalent (USD) of ``tokens`` from the price keys, or None when the entry
+        carries no usable ``input`` and ``output`` price (cost unknown, never a fake ``0``).
+
+        ``tokens.input`` includes the cache tokens (:mod:`fabrikant.tokens`): fresh input
+        (:attr:`TokenCounts.billable_fresh`) is billed at ``input``, cache reads/writes at
+        ``cache_read``/``cache_write`` (missing → ``input``)."""
+        prices = {k: _price(self.pricing.get(k)) for k in PRICE_KEYS}
+        p_in, p_out = prices["input"], prices["output"]
+        if p_in is None or p_out is None:
+            return None
+        p_read = p_in if prices["cache_read"] is None else prices["cache_read"]
+        p_write = p_in if prices["cache_write"] is None else prices["cache_write"]
+        total = (
+            tokens.billable_fresh * p_in
+            + tokens.cache_read * p_read
+            + tokens.cache_write * p_write
+            + tokens.output * p_out
+        )
+        return total / MILLION
 
     @classmethod
     def from_payload(cls, data: Any) -> ModelSpec:
@@ -102,6 +126,28 @@ class ModelSpec:
         return cls(id=model_id, pricing={k: v for k, v in data.items() if k != "id"})
 
 
+#: Price keys of a :class:`ModelSpec` entry (USD per 1M tokens, opencode's model ``cost`` shape).
+PRICE_KEYS: tuple[str, ...] = ("input", "output", "cache_read", "cache_write")
+
+
+def _price(value: Any) -> float | None:
+    """A price field → non-negative finite float; anything else (absent, bool, text, NaN, inf) → None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _check_prices(spec: ModelSpec) -> None:
+    """Strict check of the price keys on the API path (a stored row is read leniently).
+
+    Raises:
+        InvalidConnection: a present price key is not a non-negative number."""
+    for key in PRICE_KEYS:
+        if key in spec.pricing and _price(spec.pricing[key]) is None:
+            raise InvalidConnection(_t("connections.model_price_invalid", v1=spec.id, v2=key))
+
+
 def parse_models(data: Mapping[str, Any]) -> tuple[ModelSpec, ...]:
     """The ``models`` payload field → tuple of :class:`ModelSpec` (absent/empty → empty tuple).
 
@@ -112,7 +158,10 @@ def parse_models(data: Mapping[str, Any]) -> tuple[ModelSpec, ...]:
         return ()
     if not isinstance(raw, (list, tuple)):
         raise InvalidConnection(_t("connections.models_must_be_a_list"))
-    return tuple(ModelSpec.from_payload(entry) for entry in raw)
+    specs = tuple(ModelSpec.from_payload(entry) for entry in raw)
+    for spec in specs:
+        _check_prices(spec)
+    return specs
 
 
 def _load_models(raw: Any) -> tuple[ModelSpec, ...]:
@@ -181,6 +230,12 @@ class Connection:
             raise InvalidConnection(
                 _t("connections.llm_driver_unknown_http", v1=self.driver, v2=", ".join(llm_cli.CLIS))
             )
+
+    def model_spec(self, model_id: str = "") -> ModelSpec | None:
+        """The ``models`` entry of ``model_id`` (empty → the default model), or None when the list does not
+        carry it (a model outside the list passes through unpriced)."""
+        wanted = (model_id or self.model).strip()
+        return next((m for m in self.models if m.id == wanted), None)
 
     def public(self) -> dict[str, Any]:
         """API form without secret (``secret_set`` only shows WHETHER one is set)."""
