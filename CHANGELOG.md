@@ -6,6 +6,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Added
 
 - Durable run checkpoints (ADR 0082, #298) for loops with a pushing step: after every step a run with
@@ -928,7 +930,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
 [0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3
 [0.2.2]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.2
