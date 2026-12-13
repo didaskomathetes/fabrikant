@@ -357,6 +357,8 @@ STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
 _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
 # Step status for steps behind a `done` step (run ended successfully early).
 STEP_SKIPPED = StepStatus.SKIPPED.value
+# Step results that make a run `fail` when the step had `gate: false` (skipped steps behind `done` do not).
+_FAILED_STEP_STATUSES = frozenset({StepStatus.FAIL, StepStatus.TIMEOUT, StepStatus.ERROR})
 
 
 def _persist(project: str, run_id: str, record: dict) -> None:
@@ -510,10 +512,7 @@ def _init_record(
         record.setdefault("rejected_by", None)
         record["status"] = "running"
         record["resumed"] = True
-        for i, s in enumerate(record["steps"]):
-            if s["status"] != "pass":
-                start_i = i
-                break
+        start_i = _resume_point(record["steps"])
         if record.get("waiting_step") == step_run.TIER_STEP:
             start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
     else:
@@ -558,6 +557,18 @@ def _init_record(
     else:
         STORE.write(project_name, run_id, record, allow_missing=True)
     return record, run_id, start_i
+
+
+def _resume_point(steps: list[dict]) -> int:
+    """Index of the step a ``needs_approval`` run paused at: the one recorded ``waiting``.
+
+    The steps before it ran (passed, or failed with ``gate: false``) and are not executed again. A record
+    without a ``waiting`` step (written before the pause recorded one) resumes at its first step that did not
+    pass, as before."""
+    for i, s in enumerate(steps):
+        if s.get("status") == StepStatus.WAITING:
+            return i
+    return next((i for i, s in enumerate(steps) if s.get("status") != StepStatus.PASS), 0)
 
 
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
@@ -1068,11 +1079,14 @@ class _Grant(Enum):
 def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
     """Hand the resumed step the decision request its run waited on (ADR proposal 0078, decision 6).
 
-    Only the engine sets it, from the run record, and only for the step the run waited at: the step gets the
-    decided request under ``DECISION_CTX`` (an object: run variables cannot forge it), and the run variables
+    Only the engine sets it, from the run record, and only for the step the run waited at: the step gets its own
+    decided request (``git_push``, ``human_input``) under ``DECISION_CTX`` (an object: run variables cannot forge
+    it), and the run variables
     ``decision_*`` carry the response and the human's note to later steps and prompts. A ``step_run`` gate that was
     approved records the decider as ``approved_by`` and hands its note to the prompts (``GATE_DECISIONS_CTX``); one
-    that was not ends the run (:data:`_Grant.END`)."""
+    that was not ends the run (:data:`_Grant.END`). A ``step_run`` request is the engine's gate, not the step's
+    request: an approved one opens the gate and the step runs as if it had never paused, without ``DECISION_CTX``
+    (a ``git`` step that found one would take it as its own ``git_push`` outcome and skip its work)."""
     rn.ctx.pop(DECISION_CTX, None)
     if not resumed or rn.record.get("waiting_step") != sname:
         return _Grant.GO
@@ -1087,16 +1101,18 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         return _Grant.WAIT
     if req.is_open:
         return _Grant.WAIT
-    rn.ctx[DECISION_CTX] = req
     rn.ctx.update(run_vars(req))
     rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
     if step_run.ends_run(req):
+        rn.ctx[DECISION_CTX] = req  # _not_granted reports who decided
         return _Grant.END
     if req.kind == step_run.KIND:
         rn.record["approved_by"] = req.decided_by
         if req.note:
             nonce = _gate_nonce(rn)
             rn.ctx[GATE_DECISIONS_CTX] = (*rn.ctx.get(GATE_DECISIONS_CTX, ()), HumanAnswer(req, nonce))
+        return _Grant.GO
+    rn.ctx[DECISION_CTX] = req
     return _Grant.GO
 
 
@@ -1196,7 +1212,8 @@ def _grant_earlier_rejection(rn: _Run) -> None:
 def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
-    any_failed = False
+    # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
+    any_failed = resuming and any(s.get("status") in _FAILED_STEP_STATUSES for s in record["steps"][:start_i])
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue

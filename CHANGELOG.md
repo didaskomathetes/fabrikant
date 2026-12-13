@@ -678,6 +678,13 @@ All notable changes to fabrikant are documented here. The format follows
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
 
+- An approved `approval: true` gate runs its step again (a regression from the decision requests, #337). The engine
+  handed the resumed step its own `step_run` gate request, and a `git` step with `push` took that for the outcome
+  of a `git_push` request: it skipped branch, commit and push and still passed. Now only a step's own request
+  (`git_push`, `human_input`) reaches it. A run that paused after a failed `gate: false` step also resumed at that
+  step instead of at the gate, so the gate opened a second request every time it was approved. It now resumes at the
+  step it waited at, and the earlier failure still ends the run `fail`.
+
 ### Deprecated
 
 - Hosting providers that do not subclass `fabrikant.hosting.BaseProvider`. They still work, through a
