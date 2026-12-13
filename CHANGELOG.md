@@ -444,6 +444,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Release workflow: the Docker `latest` tag moved to every `v*` release, so a patch of an older line (0.2.5
+  after 0.3.0) would have pointed `ghcr.io/didaskomathetes/fabrikant:latest` back at the old line. `latest` is
+  now set only for the highest `vX.Y.Z` release among the repository's tags (`scripts/release-latest.py`);
+  pre-releases never get it (#145).
 - Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
   key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
   so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
