@@ -142,12 +142,20 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
 
 
+#: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
+TEST_SCRYPT_N = 2**8
+#: The production cost, captured before the fixture lowers it: keeps a silent downgrade in ``auth`` visible.
+PRODUCTION_SCRYPT_N = auth.SCRYPT_N
+
+
 @pytest.fixture(autouse=True)
 def _fast_scrypt(monkeypatch):
     """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
-    the parameters travel inside every hash string and ``verify_password`` reads them back — but with 2**8
-    instead of 2**14 rounds. The auth tests spent ~100 ms per hash/verify on the KDF alone."""
-    monkeypatch.setattr(auth, "SCRYPT_N", 2**8)
+    the parameters travel inside every hash string and ``verify_password`` reads them back — but with
+    ``TEST_SCRYPT_N`` instead of the production cost. The auth tests spent ~100 ms per hash/verify on the KDF
+    alone. The dummy hash for unknown users is built at import time, so it is rebuilt here at the cheap cost."""
+    monkeypatch.setattr(auth, "SCRYPT_N", TEST_SCRYPT_N)
+    monkeypatch.setattr(auth, "_DUMMY_HASH", auth.hash_password("dummy"))
 
 
 @pytest.fixture(autouse=True)
