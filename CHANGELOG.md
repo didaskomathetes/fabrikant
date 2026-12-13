@@ -444,6 +444,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- opencode sandbox backend: `cost_usd` is no longer always unknown for custom-configured models (#289). opencode
+  reports `cost: 0` for a model it has no price for (every model fabrikant configures from a connection) and for
+  opencode Go requests within the plan limits; fabrikant now prices such a run from the connection's `models`
+  entry (`input`, `output`, optional `cache_read`/`cache_write`, USD per 1M tokens) as the API list-price
+  equivalent. A cost the CLI reports still wins; without prices the cost stays unknown (NULL), never a fake `0`.
+  The connections API rejects a malformed price with 400. Billing already follows the connection (#403).
+
 - Release workflow: the Docker `latest` tag moved to every `v*` release, so a patch of an older line (0.2.5
   after 0.3.0) would have pointed `ghcr.io/didaskomathetes/fabrikant:latest` back at the old line. `latest` is
   now set only for the highest `vX.Y.Z` release among the repository's tags (`scripts/release-latest.py`);
