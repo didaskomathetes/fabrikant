@@ -6,6 +6,7 @@ import threading
 import uuid
 
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 
 from fabrikant import llm
 
@@ -293,7 +294,7 @@ def chat_endpoint():
                 pass
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
         servers.append(srv)
         return f"http://127.0.0.1:{srv.server_port}/v1/chat/completions"
 

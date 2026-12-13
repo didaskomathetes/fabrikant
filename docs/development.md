@@ -6,7 +6,7 @@
 ```bash
 uv sync                 # venv + dependencies (runtime + dev)
 uv run pytest           # unit/integration tests
-uv run pytest -m "not browser and not perf" -n auto   # parallel (pytest-xdist), much faster
+uv run pytest -m "not browser and not perf" -n auto --dist worksteal   # parallel (pytest-xdist), much faster
 uv run ruff format .    # format
 bash scripts/lint.sh    # gate: ruff check + format --check, pyright (types), bandit (SAST, medium and up), generated docs up to date
 ```

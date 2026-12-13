@@ -1,5 +1,6 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
+import functools
 import os
 import shutil
 import sys
@@ -15,7 +16,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sandbox, schedule
+from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -140,6 +141,29 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
+
+
+#: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
+TEST_SCRYPT_N = 2**8
+#: The production cost, captured before the fixture lowers it: keeps a silent downgrade in ``auth`` visible.
+PRODUCTION_SCRYPT_N = auth.SCRYPT_N
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt(monkeypatch):
+    """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
+    the parameters travel inside every hash string and ``verify_password`` reads them back — but with
+    ``TEST_SCRYPT_N`` instead of the production cost. The auth tests spent ~100 ms per hash/verify on the KDF
+    alone. The dummy hash for unknown users is built at import time, so it is replaced here by one at the cheap
+    cost (built once per session: a KDF in every test's setup would give part of the saving back)."""
+    monkeypatch.setattr(auth, "SCRYPT_N", TEST_SCRYPT_N)
+    monkeypatch.setattr(auth, "_DUMMY_HASH", _test_dummy_hash())
+
+
+@functools.cache
+def _test_dummy_hash() -> str:
+    """The unknown-user dummy hash at ``TEST_SCRYPT_N`` (``_fast_scrypt`` lowers the cost before the first call)."""
+    return auth.hash_password("dummy")
 
 
 @pytest.fixture(autouse=True)
