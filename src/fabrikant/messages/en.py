@@ -253,6 +253,7 @@ MESSAGES: dict[str, str] = {
     "connections.model_entry_must_be_an_object": "each 'models' entry must be an object with an 'id'",
     "connections.model_entry_needs_id": "each 'models' entry needs a non-empty 'id'",
     "connections.model_entry_id_invalid": "each 'models' id must be printable (no control characters): {v1!r}",
+    "connections.model_price_invalid": "model '{v1}': price '{v2}' must be a non-negative number (USD per 1M tokens)",
     "connection_check.cli_missing": "CLI {cli} not found in PATH",
     "connection_check.cli_found": "CLI {cli} found",
     "connection_check.cli_in_sandbox": "CLI {cli} runs in the sandbox image; not verifiable from the server",
