@@ -1,7 +1,8 @@
 # ADR 0082: Durable Run Checkpoints — a Run-Artifact Store with Interchangeable Adapters
 
-**Status:** Proposed (2026-12-10; revised 2026-12-11: renumbered from 0081; revised 2026-12-13: reduced scope for
-0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host)
+**Status:** Accepted (2026-12-13: hybrid run-artifact store, `directory` + `database` in 0.3.0; `codehost` in 0.4.0
+(#495), `s3` later (#492)); proposed 2026-12-10; revised 2026-12-11: renumbered from 0081; revised 2026-12-13:
+reduced scope for 0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host
 **Affects:** ADR 0028 (worktree per run), ADR 0035 (failure classes), ADR 0036 (run retry), ADR 0072 (configuration
 registry), ADR 0075 (k8s execution, the run-artifacts port of #141), ADR 0078 (the push policy's protected paths).
 
