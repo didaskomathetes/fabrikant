@@ -15,7 +15,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sandbox, schedule
+from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -140,6 +140,14 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt(monkeypatch):
+    """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
+    the parameters travel inside every hash string and ``verify_password`` reads them back — but with 2**8
+    instead of 2**14 rounds. The auth tests spent ~100 ms per hash/verify on the KDF alone."""
+    monkeypatch.setattr(auth, "SCRYPT_N", 2**8)
 
 
 @pytest.fixture(autouse=True)
