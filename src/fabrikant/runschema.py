@@ -22,6 +22,10 @@ Run liveness (ADR 0075 stage 2): ``run_leases`` holds one heartbeat row per live
 orchestrator's lease in the shared store, so a reaper on another host/process sees it (the
 host-local file lease of :mod:`fabrikant.run_lease` cannot). No foreign key to ``runs``: the
 lease is claimed before the run record exists.
+
+Run artifacts (ADR 0082, the ``database`` adapter of :mod:`fabrikant.runartifacts`): ``run_artifact_chunks`` holds a run's
+durable bytes (its checkpoint bundle) as ordered ``BLOB``/``bytea`` chunks; the run record names the store and the
+commit (``runs.checkpoint_store``/``checkpoint_sha``).
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Table,
     Text,
@@ -126,6 +131,9 @@ runs = Table(
     Column("retry_of", Text),
     Column("replay_of", Text),
     Column("push_branch", Text),
+    # Durable run checkpoint (ADR 0082): the store that holds it and the commit it must carry; ''/NULL = none.
+    Column("checkpoint_store", Text),
+    Column("checkpoint_sha", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),
@@ -494,4 +502,15 @@ run_leases = Table(
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint("owner <> ''", name="owner_not_empty"),
     CheckConstraint("heartbeat > 0", name="heartbeat_positive"),
+)
+
+run_artifact_chunks = Table(
+    "run_artifact_chunks",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("kind", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
 )

@@ -69,6 +69,20 @@ IDENTITY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 RESERVED_IDENTITIES = frozenset({"builder", "reviewer"})
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree: base of a history without a parent
 GIT_TIMEOUT_S = 300
+#: Diff options of every patch a push decision or secret scan reads: no colour, no external diff or textconv driver,
+#: no rename detection (the header paths must be the paths that change), full blob ids.
+DIFF_OPTS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index")
+#: Identity of fabrikant's own local commits (a worktree or project repository need not carry one).
+LOCAL_IDENTITY = {
+    "GIT_AUTHOR_NAME": "fabrikant",
+    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
+    "GIT_COMMITTER_NAME": "fabrikant",
+    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
+}
+#: :data:`LOCAL_IDENTITY` with fixed dates, for content-addressed local commits: the same tree and parents give the
+#: same commit id every time (an intermediate own base, a run checkpoint). Only for commits fabrikant creates itself
+#: (``commit-tree``) — never for a rebase, whose replayed commits would get the fixed committer date.
+DETERMINISTIC_IDENTITY = {**LOCAL_IDENTITY, "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
 
 
 class PolicyAction(StrEnum):
@@ -377,21 +391,10 @@ def own_base_tree(root: Path, base: str, merged: Iterable[str] = ()) -> str:
         tree = out.split()[0]
         if i < len(merged) - 1:  # chain: merge-tree merges commits, so the intermediate result becomes one
             current = git(
-                root, "commit-tree", tree, "-p", current, "-p", other, stdin="own base\n", env=_LOCAL_IDENTITY
+                root, "commit-tree", tree, "-p", current, "-p", other, stdin="own base\n", env=DETERMINISTIC_IDENTITY
             )
             current = current.strip()
     return tree
-
-
-# Identity of throwaway local commits (an intermediate own base): never pushed.
-_LOCAL_IDENTITY = {
-    "GIT_AUTHOR_NAME": "fabrikant",
-    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
-    "GIT_COMMITTER_NAME": "fabrikant",
-    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
-    "GIT_AUTHOR_DATE": "@0 +0000",
-    "GIT_COMMITTER_DATE": "@0 +0000",
-}
 
 
 def plan_push(root: Path, branch: str, *, tracked: bool) -> PushPlan:
