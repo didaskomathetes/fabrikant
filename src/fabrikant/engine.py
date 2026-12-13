@@ -1,16 +1,16 @@
-"""Run engine: run_loop (gate/approval/resume), step dispatch, worker pool.
+"""Run engine: run_loop (gate/approval/resume), step dispatch.
 
 Stateless per run: all runtime data in the run record (run store, ADR 0034),
 no in-memory session state. This is the P2 prerequisite (stateless workers).
+Intent/approval formatting lives in :mod:`fabrikant.engine_intent`, checkpoint
+lifecycle glue in :mod:`fabrikant.engine_checkpoint` and the worker pool /
+run starting in :mod:`fabrikant.engine_worker`; this module re-exports them.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
-import queue
-import re
 import secrets
 import shutil
 import subprocess
@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -34,13 +34,11 @@ from . import (
     pushtarget,
     retry_chains,
     run_lease,
-    runartifacts,
     sandbox,
     slack,
 )
 from .approval import ApprovalRequest
-from .backends import agent_backend_name
-from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
+from .context import _cap, _substitute, tier_policy
 from .decisions import service as decisions
 from .decisions import step_run
 from .decisions.model import Actor, DecisionError, DecisionRequest
@@ -52,6 +50,78 @@ from .decisions.runlink import (
     HumanAnswer,
     run_vars,
     waiting_on,
+)
+
+# Extracted slices (see the module docstrings there); re-exported so every existing
+# `fabrikant.engine` import site (server/scheduler/chat/cli/mcp/runmeta/__init__ and
+# the tests' monkeypatch targets) keeps resolving unchanged.
+from .engine_checkpoint import (
+    _CHECKPOINT_CLEARED,
+    _cleanup_scratch,
+    _cleanup_worktree,
+    _drop_checkpoint,
+    _drop_run_checkpoint,
+    _drop_source_checkpoint,
+    _end_checkpoint,
+    _finish_workdir,
+    _merge_agent_state,
+    _produces_changes,
+    _recover_checkpoint,
+    _save_checkpoint,
+    _stale_line,
+    cleanup_rejected_run,
+    end_rejected_gate,
+    reject_run,
+)
+from .engine_intent import (
+    _approval_condition,
+    _approval_context,
+    _approval_reason,
+    _as_list,
+    _emit_approval,
+    _format_permissions,
+    _issue_intent,
+    _issue_link,
+    _pr_link,
+    _step_intent,
+    _trigger_link,
+)
+from .engine_worker import (
+    _claim_trigger_run,
+    _claim_trigger_run_checked,
+    _fail_queued_record,
+    _finish_inflight_trigger,
+    _get_launcher,
+    _get_run_pool,
+    _inflight_triggers,
+    _inflight_waiters,
+    _is_once_trigger,
+    _is_trigger_origin,
+    _launcher,
+    _launcher_guard,
+    _queued_guard,
+    _queued_triggers,
+    _restart_cron_claimed,
+    _restart_cron_gates,
+    _run_callback,
+    _run_pool,
+    _run_pool_guard,
+    _safe_run,
+    _slack_claimed_callback,
+    _start_block_reason,
+    _start_priority_run,
+    _system_lane,
+    _WorkerPool,
+    _write_queued_record,
+    inflight_trigger_event,
+    pool_status,
+    queued_trigger_snapshot,
+    requeue_queued_runs,
+    restart_cron_gate,
+    shutdown_launcher,
+    spawn_priority_worker,
+    start_priority_run,
+    start_run,
 )
 from .excerpt import failure_excerpt
 from .failures import Failure, FailureKind, SetupError, classify_exception, failed, from_result, run_failure
@@ -65,21 +135,15 @@ from .gitops import (
 )
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
-from .launcher import LauncherStatus, RunLauncher, create_launcher
-from .pushpolicy import PushPolicy
-from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
+from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
-    RunClaim,
     claim_run,
     get_run,
     lane_step_defaults,
-    list_runs,
-    lock_key,
     loop_lock_key,
     loop_run_triggers,
     mark_priority_waiter,
     runs_dir_for,
-    uses_system_lane,
     uses_worktree,
 )
 from .runstore import STORE, PreconditionError, RunStoreError
@@ -109,199 +173,101 @@ from .steps import registry as step_registry
 from .steps.extra_context import effective_step
 from .steps.notify import alert_summary
 
-
-def _trigger_link(spec: dict, trigger: str, kind: str, path: str) -> str:
-    """GitHub link to the trigger object (``on_<kind>:#N``, optional ``@sha``) if the repo is known."""
-    m = re.match(rf"on_{kind}:#(\d+)", trigger or "")
-    repo = spec.get("github")
-    if not m or not repo:
-        return ""
-    return f"https://github.com/{repo}/{path}/{m.group(1)}"
-
-
-def _issue_link(spec: dict, trigger: str) -> str:
-    """GitHub link to the trigger issue (on_issue:#N), if the repo is known.
-
-    Only for on_issue triggers; otherwise empty (no issue context). The link gives
-    the approver/debugging a direct path to the origin of the run."""
-    return _trigger_link(spec, trigger, "issue", "issues")
-
-
-def _pr_link(spec: dict, trigger: str, run_ctx: dict | None) -> str:
-    """Link to the run's PR: `pr_url` from the run variables (on_pr scheduler,
-    pr step), otherwise from the on_pr trigger + spec repo (older runs without `pr_url`)."""
-    url = str((run_ctx or {}).get("pr_url") or "")
-    return url or _trigger_link(spec, trigger, "pr", "pull")
-
-
-def _format_permissions(perms: list[dict | str] | None) -> list[str]:
-    """Permission rules (step.permissions) as a readable list, e.g. 'edit * → allow'.
-
-    Shows the approver WHICH permissions the agent step gets (containment)."""
-    out = []
-    for p in perms or []:
-        if isinstance(p, dict):
-            out.append(f"{p.get('permission', '?')} {p.get('pattern', '*')} → {p.get('action', '?')}")
-        else:
-            out.append(str(p))
-    return out
-
-
-def _as_list(v: str | list[str] | tuple[str, ...] | None) -> list[str]:
-    """Spec value as a list (``labels: x`` and ``labels: [x, y]`` are both allowed)."""
-    if v in (None, ""):
-        return []
-    return list(v) if isinstance(v, (list, tuple)) else [v]
-
-
-def _issue_intent(step: dict) -> str:
-    """Issue step concretely: number + label diff, so the approver sees what changes
-    (e.g. ``Issue #42: +ready for development −needs approval``)."""
-    head = f"Issue #{step['number']}" if step.get("number") else f"Issue {step.get('repo', '')}"
-    action = step.get("action", "")
-    if action != "label":
-        return f"{head}: {action}"
-    diff = [f"+{lbl}" for lbl in _as_list(step.get("labels"))]
-    diff += [f"−{lbl}" for lbl in _as_list(step.get("remove_labels"))]
-    return f"{head}: {' '.join(diff) or 'labels unchanged'}"
-
-
-def _step_intent(step: dict, run_ctx: dict | None = None) -> str:
-    """Short description of what the step will do (approval context: 'what').
-
-    Derived deterministically from the spec — no LLM, no untrusted content.
-    With run_ctx, {variables} (e.g. {issue_number}, {label}) are resolved to the
-    runtime values so the approver sees the actual command.
-    Unknown placeholders stay unchanged (safe: no crash, no wrong value)."""
-    t = step.get("type")
-    if t == "shell":
-        cmd = " ".join(str(step.get("cmd", "")).split())
-        intent = f"Shell-Befehl: {cmd}"
-    elif t == "agent":
-        with contextlib.suppress(connections.InvalidConnection):
-            step = connections.apply_to_step(step, with_secret=False)  # display only: no decrypting
-        backend = agent_backend_name(step)
-        model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
-        bits = [f"Agent-Backend: {backend or '(unset)'}"]
-        if model:
-            bits.append(f"model: {model}")
-        intent = " · ".join(bits)
-    elif t == "git":
-        parts = []
-        if step.get("fetch"):
-            parts.append("fetch")
-        if step.get("branch"):
-            parts.append(f"branch {step['branch']}")
-        if step.get("commit"):
-            parts.append("commit")
-        if step.get("push"):
-            parts.append("push")
-        intent = f"Git: {', '.join(parts) or 'no-op'}"
-    elif t == "pr":
-        intent = f"PR anlegen: {step.get('repo', '')} (base {step.get('base', 'main')})"
-    elif t == "http":
-        intent = f"HTTP {step.get('method', 'GET')} {step.get('url', '')}"
-    elif t == "llm":
-        intent = "LLM-Call"
-    elif t == "review":
-        intent = "Cross-Model-Review"
-    elif t == "pr_review":
-        intent = f"PR-Review (Reviewer-Identity): {step.get('repo', '')}"
-    elif t == "pr_merge":
-        intent = f"PR mergen ({step.get('method', 'squash')}): {step.get('repo', '')}"
-    elif t == "issue":
-        intent = _issue_intent(step)
-    elif t == "human_gate":
-        intent = _t("engine.criticality_check_human_approval_if")
-    elif t == "escalation":
-        intent = "Escalation to a human (ADR 0059): wait, then resume"
-    elif t == "report":
-        intent = f"Report: {step.get('write', '(log only)')}"
-    elif t == "notify":
-        intent = "Benachrichtigung"
-    elif t == "state":
-        intent = f"State {step.get('action', '')} {step.get('key', '')}"
-    elif t == "verify":
-        intent = "Verify-Checks"
-    else:
-        intent = f"Step-Typ: {t}"
-    if run_ctx:
-        intent = _substitute(intent, run_ctx)
-    return intent
-
-
-def _approval_context(
-    spec: dict,
-    trigger: str,
-    *,
-    reason: str,
-    step: dict | None = None,
-    tier: int | None = None,
-    run_ctx: dict | None = None,
-    condition: str = "",
-) -> ApprovalRequest:
-    """Approval request: what happens, why, which permissions, which issue/PR.
-
-    Written into the run record (record['approval']) and shown in log/UI/chat
-    so the approver knows WHAT is approved and WHY
-    (which step, which agent permissions, which triggering issue, which PR, which tier).
-    run_ctx resolves {variables} in the 'what' text (e.g. {issue_number} → 42).
-    The optional step field `approval_reason` (template, e.g. "{reasoning}" from
-    a previous llm step) provides the domain rationale ('why')."""
-    pr = _pr_link(spec, trigger, run_ctx)
-    req = ApprovalRequest(
-        reason=reason,
-        condition=condition,
-        issue=_issue_link(spec, trigger),
-        pr=pr,
-        pr_title=str((run_ctx or {}).get("pr_title") or "") if pr else "",
-    )
-    if step is not None:
-        req = replace(
-            req,
-            step=step.get("name", ""),
-            why=_approval_reason(step, run_ctx),
-            what=_step_intent(step, run_ctx),
-            permissions=_format_permissions(step.get("permissions")),
-        )
-    if tier is not None:
-        req = replace(req, tier=tier, what=_t("approval.tier_what", tier=tier))
-    return req
-
-
-def _approval_condition(step: dict, ctx: dict) -> str | None:
-    """Whether the step pauses BEFORE its execution — and why.
-
-    None → no gate. "" → static `approval: true`. Otherwise the satisfied
-    condition from `approval_when` (ADR 0017), e.g. "label = close":
-    `approval_when: {var: value | [values]}` pauses only if EVERY variable
-    (AND) has one of the values (OR). Missing variable → no match."""
-    if step.get("approval"):
-        return ""
-    cond = step.get("approval_when")
-    if not cond:
-        return None
-    if not _cond_matches(cond, ctx):
-        return None
-    return ", ".join(f"{var} = {ctx[var]}" for var in cond)
-
-
-def _approval_reason(step: dict, run_ctx: dict | None) -> str:
-    """The step's `approval_reason` with resolved {variables}; "" if not set.
-
-    If a referenced variable is missing in the run, the result is "" instead of a raw
-    "{reasoning}" in the approval context."""
-    tmpl = step.get("approval_reason")
-    run_ctx = run_ctx or {}
-    if not isinstance(tmpl, str) or any(v not in run_ctx for v in _PLACEHOLDER_RE.findall(tmpl)):
-        return ""
-    return _cap(_substitute(tmpl, run_ctx).strip())
-
-
-def _emit_approval(emit, approval: ApprovalRequest) -> None:
-    """Write the approval context to the run log (more context than just the step name)."""
-    for line in approval.lines():
-        emit(f"  {line}")
+__all__ = [
+    "STEP_RESULT_FIELDS",
+    "STEP_SKIPPED",
+    "_CHECKPOINT_CLEARED",
+    "_WorkerPool",
+    "_abort_unwritten",
+    "_approval_condition",
+    "_approval_context",
+    "_approval_reason",
+    "_as_list",
+    "_build_ctx",
+    "_claim_trigger_run",
+    "_claim_trigger_run_checked",
+    "_cleanup_scratch",
+    "_cleanup_worktree",
+    "_dispatch_step",
+    "_drop_checkpoint",
+    "_drop_run_checkpoint",
+    "_drop_source_checkpoint",
+    "_emit_approval",
+    "_end_checkpoint",
+    "_execute_step",
+    "_fail_queued_record",
+    "_finish_inflight_trigger",
+    "_finish_workdir",
+    "_format_permissions",
+    "_gate_request",
+    "_get_launcher",
+    "_get_run_pool",
+    "_grant_decision",
+    "_grant_earlier_rejection",
+    "_grant_human_answer",
+    "_inflight_triggers",
+    "_inflight_waiters",
+    "_init_record",
+    "_is_once_trigger",
+    "_is_trigger_origin",
+    "_issue_intent",
+    "_issue_link",
+    "_launcher",
+    "_launcher_guard",
+    "_merge_agent_state",
+    "_pause_for_approval",
+    "_persist",
+    "_persist_vars",
+    "_pr_link",
+    "_produces_changes",
+    "_queued_guard",
+    "_queued_triggers",
+    "_recover_checkpoint",
+    "_restart_cron_claimed",
+    "_restart_cron_gates",
+    "_run_callback",
+    "_run_loop",
+    "_run_pool",
+    "_run_pool_guard",
+    "_run_steps",
+    "_safe_run",
+    "_save_checkpoint",
+    "_slack_claimed_callback",
+    "_stale_line",
+    "_start_block_reason",
+    "_start_priority_run",
+    "_step_intent",
+    "_system_lane",
+    "_trigger_link",
+    "_write_queued_record",
+    "cleanup_rejected_run",
+    "end_rejected_gate",
+    "inflight_trigger_event",
+    "pool_status",
+    "queued_trigger_snapshot",
+    "reject_run",
+    "requeue_queued_runs",
+    "restart_cron_gate",
+    "run_loop",
+    "set_decision_waker",
+    "shutdown_launcher",
+    "spawn_priority_worker",
+    "start_priority_run",
+    "start_run",
+    # Names other modules/tests patch or read on this module (monkeypatch targets).
+    "claim_run",
+    "cleanup_run_worktree",
+    "ensure_worktree",
+    "get_run",
+    "load_projects",
+    "loop_run_triggers",
+    "mark_priority_waiter",
+    # Submodule handles tests patch through this module (`engine.pause.…`, `engine.threading.Thread`, …).
+    "pause",
+    "shutil",
+    "slack",
+    "threading",
+]
 
 
 def _persist_vars(record: dict, ctx: dict) -> None:
@@ -663,255 +629,6 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
     return ctx
-
-
-def _produces_changes(spec: dict, loop_name: str) -> bool:
-    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
-    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
-    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
-
-
-def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
-    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
-
-    Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
-    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
-    one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
-    the run starts from scratch.
-
-    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned inputs re-execute from
-    the original base, and a recovered checkpoint would break the replay's input determinism and the golden
-    baselines."""
-    if not rn.checkpoints or rn.record.get("replay_of"):
-        return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
-    issue = str((initial_vars or {}).get("issue_number") or "")
-    if not issue or rn.base is None:
-        return None
-    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
-    source = restore.source
-    if restore.recovery is not None and source is not None:
-        rn.checkpoint_source = source
-        rn.emit(_t("engine.checkpoint_recovered", run_id=source.run_id, sha=restore.recovery.sha[:10]))
-    elif restore.discarded is not None and source is not None:
-        rn.emit(_t("engine.checkpoint_discarded", run_id=source.run_id, reason=restore.discarded))
-    return restore.recovery
-
-
-def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
-    """The run's worktree state as its checkpoint in the run-artifact store (ADR 0082); ``None``: not applicable.
-
-    After every step (and at a failed run's end, before the cleanup): a pod death bypasses the end of the run, so this
-    is what a killed run leaves behind — at most the in-flight step is lost. A stored checkpoint is recorded on the
-    run record at once (store + sha: what a retry reads and accepts); the first one after a recovery deletes the
-    source run's checkpoint — the work is in a store at every moment. A checkpoint that cannot be stored is logged as
-    a warning; best effort: it never fails the run."""
-    if not rn.checkpoints or rn.base is None:
-        return None
-    previous = str(rn.record.get(checkpoint.STORE_FIELD) or "")
-    try:
-        store = runartifacts.configured_store()
-        result = checkpoint.save(rn.base, rn.project, rn.run_id, store, str(rn.record.get(checkpoint.SHA_FIELD) or ""))
-        if result.saved:
-            fields = {checkpoint.STORE_FIELD: store.name.value, checkpoint.SHA_FIELD: result.sha}
-            STORE.update_fields(rn.project, rn.run_id, fields)
-            rn.record.update(fields)
-    except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
-        rn.emit(_t("engine.checkpoint_failed", e=e))
-        return None
-    if result.saved:
-        rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
-        if previous and previous != store.name.value:  # the operator switched the store mid-run: no orphan behind
-            checkpoint.drop(rn.project, rn.run_id, previous)
-        _drop_source_checkpoint(rn)
-    elif result.outcome.notable:
-        rn.emit(_t("engine.checkpoint_not_saved", outcome=result.outcome, detail=result.detail))
-    return result
-
-
-#: The run-record fields of a deleted checkpoint.
-_CHECKPOINT_CLEARED = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
-
-
-def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[str], None]) -> bool:
-    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record; whether it did (best effort;
-    logged)."""
-    if not store or not checkpoint.drop(project, run_id, store):
-        return False
-    try:
-        STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
-    except RunStoreError as e:
-        emit(_t("engine.checkpoint_failed", e=e))
-        return False
-    emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
-    return True
-
-
-def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
-    """:func:`_drop_run_checkpoint` from a running run (its own record copy follows)."""
-    if _drop_run_checkpoint(rn.project, run_id, store, rn.emit) and run_id == rn.run_id:
-        rn.record.update(_CHECKPOINT_CLEARED)
-
-
-def _drop_source_checkpoint(rn: _Run) -> None:
-    """Delete the checkpoint this run recovered from (once): this run carries the work on."""
-    source, rn.checkpoint_source = rn.checkpoint_source, None
-    if source is not None:
-        _drop_checkpoint(rn, source.run_id, source.store)
-
-
-def _end_checkpoint(rn: _Run, status: str) -> None:
-    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
-
-    Failed: the final checkpoint — a retried run for the same issue resumes from it. Finished otherwise (``pass``,
-    ``rejected``): the run's own checkpoint and the one it recovered from are deleted — the work is on its branch, or
-    a human turned it down (minimal retention; the full policy is #493)."""
-    if not rn.checkpoints or rn.base is None:
-        return
-    if status in FAILED_RUN_STATUSES:
-        _save_checkpoint(rn)
-    elif status in TERMINAL_RUN_STATUSES:
-        _drop_source_checkpoint(rn)
-        _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
-
-
-def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
-    """Remove the scratch workdir and report a cleanup error as run log."""
-
-    path = config.SCRATCH_DIR / run_id
-    try:
-        shutil.rmtree(path)
-    except FileNotFoundError:
-        return None
-    except OSError as e:
-        message = f"⚠ Scratch-Cleanup fehlgeschlagen: {path}: {e}"
-        emit(message)
-        return message
-    return None
-
-
-def _merge_agent_state(rn: _Run) -> str | None:
-    """Merge the run's agent state into the shared state; error as message (ADR 0028)."""
-    if not rn.spec.get("repo") or rn.base is None:
-        return None
-    try:
-        agent_state.merge_back(rn.project, rn.base, rn.state_snapshot)
-    except (OSError, ValueError) as e:
-        message = f"⚠ Agent-State-Merge fehlgeschlagen: {e}"
-        rn.emit(message)
-        return message
-    return None
-
-
-def _cleanup_worktree(project: str, run_id: str, emit: Callable[[str], None]) -> str | None:
-    """Remove the run worktree, check success; error/remainder as message (ADR 0028)."""
-    try:
-        removed = cleanup_run_worktree(project, run_id)
-    except (OSError, subprocess.SubprocessError) as e:
-        message = f"⚠ Worktree-Cleanup fehlgeschlagen: {e}"
-    else:
-        if removed:
-            return None
-        message = _t("engine.worktree_cleanup_incomplete_still_exists", v1=run_worktree_path(project, run_id))
-    emit(message)
-    return message
-
-
-def cleanup_rejected_run(project: str, run_id: str, emit: Callable[[str], None]) -> dict[str, str]:
-    """Clean up after reject and return the cleanup error for the run record."""
-    errors: dict[str, str] = {}
-    scratch_error = _cleanup_scratch(run_id, emit)
-    if scratch_error:
-        errors["scratch_cleanup_error"] = scratch_error
-    worktree_error = _cleanup_worktree(project, run_id, emit)
-    if worktree_error:
-        errors["worktree_cleanup_error"] = worktree_error
-    return errors
-
-
-def reject_run(
-    project: str,
-    run: dict,
-    actor: str | None,
-    emit: Callable[[str], None],
-    *,
-    decision: DecisionRequest | None = None,
-    note: str = "",
-) -> dict:
-    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir and delete its checkpoint
-    (ADR 0082), add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
-
-    ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
-    run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
-    ``decision_note`` says why. :class:`PreconditionError` if the run is no longer ``needs_approval`` (e.g. already
-    resumed or ended by a concurrent wake). Returns the rejected record."""
-    run_id = run["id"]
-    if decision is not None:
-        run["vars"] = {**(run.get("vars") or {}), **run_vars(decision)}
-    elif note:
-        rejected = {"decision_status": RunStatus.REJECTED.value, "decision_response": "reject", "decision_note": note}
-        run["vars"] = {**(run.get("vars") or {}), **rejected}
-    run = STORE.reject(project, run_id, run, actor)
-    if decision is not None and decision.status is DecisionStatus.STALE:
-        emit(_stale_line(decision))
-    elif note or decision is not None:
-        reason = decision.note if decision is not None else note
-        emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
-    # A run rejected while paused at a gate ends outside the run loop (no _end_checkpoint): its checkpoint goes too —
-    # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
-    if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
-        run = {**run, **_CHECKPOINT_CLEARED}
-    errors = cleanup_rejected_run(project, run_id, emit)
-    if errors:
-        run = STORE.update_fields(project, run_id, errors)
-    retry_chains.record_run_end(project, run)
-    return run
-
-
-def _stale_line(req: DecisionRequest) -> str:
-    """The run-log line of a run that ends because the request it waited on went stale (#378)."""
-    return _t("engine.run_ended_stale", id=req.id, kind=req.kind, reason=req.result or "-")
-
-
-def end_rejected_gate(project: str, run: dict, req: DecisionRequest, emit: Callable[[str], None]) -> dict:
-    """Wake a run whose ``step_run`` request ended without an approval (:func:`step_run.ends_run`): the run ends
-    ``rejected`` at once — no run slot needed — with the decider as ``rejected_by`` and the decision as its
-    ``decision_*`` variables. :class:`PreconditionError` if it no longer waits (woken already)."""
-    return reject_run(project, run, req.decided_by, emit, decision=req)
-
-
-def _finish_workdir(rn: _Run, *, paused: bool) -> None:
-    """Run end or pause: clean up the workdir (ADR 0020/0028).
-
-    Scratch workdir: always remove. Run worktree: merge agent state (also on
-    pause), remove except on `needs_approval` (resume keeps using it).
-    Merge and cleanup are handled separately; errors land in the record and
-    log, the run status stays untouched. On a merge error the worktree
-    is kept — it contains the unmerged state. The worktree lease is always
-    released last (ADR 0028)."""
-    record = rn.record
-    errors: dict[str, str] = {}
-    try:
-        if not rn.worktree:
-            errors["scratch_cleanup_error"] = _cleanup_scratch(rn.run_id, rn.emit) or ""
-        else:
-            errors["state_merge_error"] = _merge_agent_state(rn) or ""
-            if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
-                errors["worktree_cleanup_error"] = _cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
-    finally:
-        # Release the lease only after merge and cleanup: until then the run still works in the worktree.
-        # Also on pause (protected via `needs_approval`) and on exceptions — otherwise the
-        # heartbeat would keep running and the worktree would be protected until process end.
-        if rn.lease is not None:
-            rn.lease.release()
-            rn.lease = None
-    failed = {k: v for k, v in errors.items() if v}
-    for key, message in failed.items():
-        record[key] = message
-        rn.log.event("warning", data={"message": message})
-    if failed and paused:
-        # Read-modify-write: apply only the cleanup fields to the current on-disk state —
-        # a concurrent approve (``approved_by``/``approval_queued``) is not overwritten.
-        STORE.update_fields(rn.project, rn.run_id, failed)
 
 
 def _set_step_record(record: dict, i: int, new: dict) -> dict:
@@ -1546,752 +1263,3 @@ def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
 
 
 # ---------------------------------------------------------------- Worker-Pool
-class _WorkerPool:
-    """Bounded pool of daemon worker threads (size = FABRIKANT_WORKERS).
-
-    Daemon threads (not ThreadPoolExecutor): a Ctrl+C ends the process
-    immediately without waiting for running runs. Locally: FABRIKANT_WORKERS=1 → all
-    runs serially on a single worker.
-    """
-
-    def __init__(self, size: int):
-        self._size = max(1, int(size))
-        self._queue: queue.Queue = queue.Queue()
-        self._busy = 0  # Workers currently executing a work item (schedule view)
-        self._busy_guard = threading.Lock()
-        self._threads = [
-            threading.Thread(target=self._run, daemon=True, name=f"fabrikant-worker-{i}") for i in range(self._size)
-        ]
-        for t in self._threads:
-            t.start()
-
-    def _run(self):
-        while True:
-            work = self._queue.get()
-            if work is None:
-                break
-            with self._busy_guard:
-                self._busy += 1
-            try:
-                work()
-            except Exception:
-                traceback.print_exc()
-            finally:
-                with self._busy_guard:
-                    self._busy -= 1
-
-    def submit(self, work) -> None:
-        self._queue.put(work)
-
-    def shutdown(self) -> None:
-        """Stop the workers after their running item; queued, not yet started items are dropped (server end:
-        no new runs once the step processes are about to be killed; a queued trigger has claimed nothing yet
-        and fires again after the restart)."""
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        for _ in range(self._size):
-            self._queue.put(None)
-
-    @property
-    def size(self) -> int:
-        return self._size
-
-    @property
-    def busy(self) -> int:
-        """Workers that are currently busy."""
-        return self._busy
-
-    @property
-    def waiting(self) -> int:
-        """Queued, not yet started work items (approximately, like `Queue.qsize`)."""
-        return self._queue.qsize()
-
-
-_run_pool: _WorkerPool | None = None
-_run_pool_guard = threading.Lock()
-
-
-def _get_run_pool() -> _WorkerPool:
-    global _run_pool
-    with _run_pool_guard:
-        if _run_pool is None:
-            _run_pool = _WorkerPool(config.configured_workers())
-        return _run_pool
-
-
-_launcher: RunLauncher | None = None
-_launcher_guard = threading.Lock()
-
-
-def _get_launcher() -> RunLauncher:
-    """Run launcher (port) for the configured substrate (FABRIKANT_LAUNCHER).
-
-    Singleton. In-process (default) delegates to the existing worker pool
-    (:func:`_get_run_pool`) and daemon threads; the scheduling policy stays in the
-    core. New substrates (k8s, ecs) attach via :mod:`fabrikant.launcher.registry`
-    without changing this code."""
-    global _launcher
-    with _launcher_guard:
-        if _launcher is None:
-            # Late binding (lambda, no function reference): `pool_factory()`/
-            # `pool_or_none()` resolve the pool at call time from the
-            # module global — so tests that monkeypatch `engine._get_run_pool`
-            # or `engine._run_pool` respect the injected pool.
-            _launcher = create_launcher(
-                config.configured_launcher(),
-                pool_factory=lambda: _get_run_pool(),
-                pool_or_none=lambda: _run_pool,
-            )
-        return _launcher
-
-
-# Queued, not yet started triggers (project, loop, trigger) → submission time
-# (schedule view: queue with real submission times). The persisted `queued`
-# record mirrors this entry (written before pool submit, restart-safe); the
-# in-memory map only deduplicates within this process while the pool is busy.
-_queued_triggers: dict[tuple[str, str, str], float] = {}
-_queued_guard = threading.Lock()
-
-# Completion events of trigger work submitted in this process (queued or running),
-# by (project, loop, trigger) → event set when the work ran or was discarded.
-# A duplicate caller's `done` waits on this event instead of being set at once —
-# otherwise the scheduler's on_start gate would open while the (requeued) start
-# run is still in flight. `_restart_cron_gates` additionally retains the event of
-# a cron run requeued at server start that actually claimed (registered from its
-# `on_claimed`, kept set after it finishes): the new Scheduler finds it even when
-# the run already started or finished before its first tick, and gates on it
-# instead of firing a second on_start run. A requeued run discarded before its
-# claim (paused/busy) never registers — the on_start fire stays due.
-_inflight_triggers: dict[tuple[str, str, str], threading.Event] = {}
-_inflight_waiters: dict[tuple[str, str, str], list[threading.Event]] = {}
-_restart_cron_gates: dict[tuple[str, str], threading.Event] = {}
-
-# Triggers whose string identifies a one-off event (issue, Slack message):
-# if a run record with exactly this trigger already exists, a waiting copy is discarded.
-_ONCE_TRIGGER_PREFIXES = ("on_issue:", "on_slack:")
-
-
-def _is_once_trigger(trigger: str) -> bool:
-    """Does the trigger string identify a one-off event (execution-time dedup)?
-
-    Besides on_issue/on_slack also the on_pr reconcile keys ``on_pr:#N@<sha>``
-    (`reconcile: head`, ADR 0023) and ``on_pr:#N@u<stamp>`` (`reconcile: updated`): the
-    scheduler only produces an ``@`` key in these modes and checks it against all run
-    records. The plain ``on_pr:#N`` stays repeatable — event mode fires again on updates."""
-    return trigger.startswith(_ONCE_TRIGGER_PREFIXES) or (trigger.startswith("on_pr:#") and "@" in trigger)
-
-
-def inflight_trigger_event(project: str, loop: str, trigger: str) -> threading.Event | None:
-    """Completion event of queued/running trigger work in this process, else None.
-
-    Set when the work ran or was discarded (paused/busy/duplicate/submit failure)."""
-    with _queued_guard:
-        return _inflight_triggers.get((project, loop, trigger))
-
-
-def restart_cron_gate(project: str, loop: str) -> threading.Event | None:
-    """Completion event of a cron run requeued at server start that claimed its start.
-
-    Retained (already set) after the run finishes, so the scheduler's first tick
-    skips its `on_start` fire — and gates on the event — even if the requeued run
-    finished before that tick. None if no claimed requeued cron run for the loop."""
-    with _queued_guard:
-        return _restart_cron_gates.get((project, loop))
-
-
-def _finish_inflight_trigger(qkey: tuple[str, str, str], finished: threading.Event) -> None:
-    """Release the in-flight entry of a trigger submission and set its completion event
-    plus the `done` events of duplicate callers linked to it."""
-    with _queued_guard:
-        waiters = []
-        if _inflight_triggers.get(qkey) is finished:
-            _inflight_triggers.pop(qkey, None)
-            # Only our own waiters: a newer same-key submission may already own the
-            # entry (and its waiters) — those are released by its finish, not ours.
-            waiters = _inflight_waiters.pop(qkey, [])
-    finished.set()
-    for waiter in waiters:
-        waiter.set()
-
-
-def queued_trigger_snapshot() -> list[dict]:
-    """Pool queue: queued trigger runs (cron/file/issue/PR), sorted by submission.
-
-    `enqueued_at` = timestamp (epoch) of submission (also the persisted queued
-    record's start time — the snapshot only refines the queue estimate)."""
-    with _queued_guard:
-        return [
-            {"project": p, "loop": ln, "trigger": tg, "enqueued_at": ts}
-            for (p, ln, tg), ts in sorted(_queued_triggers.items(), key=lambda kv: kv[1])
-        ]
-
-
-def pool_status() -> LauncherStatus:
-    """Substrate status of the configured run launcher (ADR 0057): size,
-    busy workers (`busy`) + queue length.
-
-    Delegates to the launcher — the in-process variant reports the
-    configured size (FABRIKANT_WORKERS) as long as the pool is not yet
-    created (not 0 — misleading)."""
-    return _get_launcher().status()
-
-
-def shutdown_launcher(timeout: float = config.SYSTEM_LANE_DRAIN_S) -> None:
-    """Server end: drain the launcher if one was built (drops queued work, waits up to ``timeout`` s for running
-    system-lane work).
-
-    The singletons are dropped first, so a later use (several servers in one process, tests) builds fresh ones
-    instead of submitting to a drained pool. The dropped triggers leave the queue snapshot too: their key would
-    otherwise keep the same trigger from being queued again in this process. Their persisted `queued`
-    records stay in the store and are resumed by the next server start (`requeue_queued_runs`)."""
-    global _launcher, _run_pool
-    with _launcher_guard:
-        launcher, _launcher = _launcher, None
-        with _run_pool_guard:
-            pool, _run_pool = _run_pool, None
-    if pool is not None:
-        pool.shutdown()  # workers stop after the queued work (the launcher no longer sees this pool)
-    if launcher is not None and not launcher.shutdown(timeout):
-        print(f"[fabrikant] system lane still busy after {timeout:.0f} s; stopping anyway")
-    with _queued_guard:  # queued, never started: dropped above (a started run removed its own key)
-        _queued_triggers.clear()
-        dropped = list(_inflight_triggers.values())
-        for waiters in _inflight_waiters.values():
-            dropped.extend(waiters)
-        _inflight_triggers.clear()
-        _inflight_waiters.clear()
-        dropped.extend(_restart_cron_gates.values())
-        _restart_cron_gates.clear()
-    for event in dropped:  # dropped work never runs: release waiters/gates instead of stranding them
-        event.set()
-
-
-def _system_lane(project: str, loop_name: str) -> bool:
-    """Whether trigger runs of the loop use the system lane (``lane: system``); False if the spec is unreadable."""
-    try:
-        loop = (load_projects().get(project) or {}).get("loops", {}).get(loop_name)
-    except Exception:  # noqa: BLE001 - an unreadable spec must not stop the trigger; the run reports it
-        return False
-    return uses_system_lane(loop if isinstance(loop, dict) else None)
-
-
-# Trigger strings that originate from the scheduler (ADR 0075 stage 2): a persisted
-# `queued` record with one of these triggers is requeued through the trigger path on
-# restart (pool/system lane, pause blocks), not through the manual priority path.
-_TRIGGER_ORIGIN_PREFIXES = ("on_file:", "on_issue:", "on_pr:", "on_slack:")
-
-
-def _is_trigger_origin(trigger: str) -> bool:
-    """Does this trigger string come from a scheduler trigger (cron/file/issue/PR/Slack)?"""
-    return trigger == "cron" or trigger.startswith(_TRIGGER_ORIGIN_PREFIXES)
-
-
-def _start_block_reason(name: str, lname: str, *, trigger_origin: bool) -> str | None:
-    """Pause/disable rule of the one start use case, by origin (ADR 0019).
-
-    Trigger runs are blocked by any non-active state (paused or disabled);
-    manual/chat/API runs are blocked only when disabled (paused allows them).
-    Returns the block reason, or None if the run may start."""
-    if not trigger_origin:
-        return pause.manual_block_reason(name, lname)
-    state = pause.effective_state(name, lname)
-    return None if state == pause.ACTIVE else state
-
-
-def _safe_run(
-    name: str,
-    lname: str,
-    trigger: str,
-    initial_vars: dict | None = None,
-    done: threading.Event | None = None,
-    *,
-    on_claimed: Callable[[], None] | None = None,
-    on_rejected: Callable[[], None] | None = None,
-):
-    """Start a trigger run in the worker pool; discard instead of waiting if no slot is free.
-
-    `done` is set as soon as the trigger is handled — ran or discarded. For an
-    identical trigger that is already queued, `done` is linked to the in-flight
-    run and set only when that run finishes (the scheduler thereby waits for
-    `on_start` fires without releasing its gate early). Per queued call exactly
-    one of the optional callbacks runs:
-    `on_claimed` after a successful claim (before the run), otherwise `on_rejected`
-    (pause, already ran, limit/lock, error before the claim). An identical trigger
-    that is already queued is ignored (no callback)."""
-    start_run(
-        name,
-        lname,
-        trigger,
-        initial_vars=initial_vars,
-        done=done,
-        on_claimed=on_claimed,
-        on_rejected=on_rejected,
-    )
-
-
-def start_run(
-    name: str,
-    lname: str,
-    trigger: str,
-    *,
-    run_id: str | None = None,
-    note: str = "",
-    initial_vars: dict | None = None,
-    actor: str | None = None,
-    priority: bool = False,
-    persist: bool = True,
-    done: threading.Event | None = None,
-    on_claimed: Callable[[], None] | None = None,
-    on_rejected: Callable[[], None] | None = None,
-) -> bool:
-    """The one start use case for every run (manual and trigger, ADR 0015/0019/0075).
-
-    `priority=True` (manual/chat/API): never discard — if no slot is free, the run
-    is persisted as `queued` and a daemon thread waits blockingly for the slot;
-    only `disabled` blocks it (see :func:`_start_block_reason`).
-    `priority=False` (scheduler triggers): discard instead of waiting if no slot
-    is free, but persist a `queued` record *before* submitting to the pool/system
-    lane — the closure in the pool queue is lost on restart, the record is not
-    (`requeue_queued_runs` resumes it). A discarded placeholder is marked `error`
-    with its trigger cleared, so reconcile dedup does not count a run that never
-    started as done. `persist=False` skips the record write (restart requeue: the
-    record already exists). Returns True if the run is queued (waiting for a slot,
-    or — trigger path — submitted with a persisted queued record)."""
-    if priority:
-        return _start_priority_run(
-            name,
-            lname,
-            trigger,
-            run_id=run_id or f"{config.now_id()}-{lname}",
-            note=note,
-            initial_vars=initial_vars,
-            actor=actor,
-        )
-
-    # Resolve the launcher before mutating `_queued_triggers`: an unknown
-    # substrate (FABRIKANT_LAUNCHER) raises without permanently suppressing the trigger.
-    launcher = _get_launcher()
-
-    qkey = (name, lname, trigger)
-    finished = threading.Event()
-    with _queued_guard:
-        if qkey in _queued_triggers:
-            inflight = _inflight_triggers.get(qkey)
-            if done is not None:
-                if inflight is not None and not inflight.is_set():
-                    # Same in-flight run: release the caller's `done` only when it
-                    # finishes — setting it now would open the scheduler's start
-                    # gate while the (e.g. requeued) on_start run is still queued.
-                    _inflight_waiters.setdefault(qkey, []).append(done)
-                else:
-                    done.set()
-            return False
-        _queued_triggers[qkey] = time.time()
-        _inflight_triggers[qkey] = finished
-
-    run_id = run_id or f"{config.now_id()}-{lname}"
-    if persist:
-        try:
-            _write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
-        except Exception:
-            with _queued_guard:
-                _queued_triggers.pop(qkey, None)
-            _finish_inflight_trigger(qkey, finished)
-            if done is not None:
-                done.set()
-            raise
-
-    def work():
-        try:
-            _work()
-        finally:
-            _finish_inflight_trigger(qkey, finished)
-            if done is not None:
-                done.set()
-
-    def _work():
-        # From here on the claim (active run) or the record protects against duplicates.
-        with _queued_guard:
-            _queued_triggers.pop(qkey, None)
-        claim: RunClaim | None = None
-        reason: str | None = None
-        try:
-            claim, reason = _claim_trigger_run_checked(name, lname, trigger, initial_vars)
-        except BaseException:
-            # The claim check itself failed (e.g. store unreadable): fail the placeholder
-            # (trigger cleared — it never started) instead of stranding it as `queued`.
-            with contextlib.suppress(Exception):
-                _fail_queued_record(name, run_id, "Trigger-Prüfung fehlgeschlagen", clear_trigger=True)
-            _run_callback(on_rejected, name, lname)
-            raise
-        if claim is None:
-            # Fail the placeholder before the callback: when observers are told
-            # "rejected", the record already no longer counts as queued/done.
-            _fail_queued_record(name, run_id, reason or "Trigger verworfen", clear_trigger=True)
-            _run_callback(on_rejected, name, lname)
-            return
-        _run_callback(on_claimed, name, lname)
-        try:
-            run_loop(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=claim.scope,
-                actor=actor,
-            )
-        except Exception as e:
-            print(f"[fabrikant] Trigger-Run {name}/{lname} fehlgeschlagen: {e}")
-            _fail_queued_record(name, run_id, str(e), classify_exception(e))
-        finally:
-            claim.release()
-
-    try:
-        if _system_lane(name, lname):
-            launcher.submit_system(work)  # bounded system lane: never queued behind long runs in the pool
-        else:
-            launcher.submit(work)
-    except Exception:
-        # Submit failed (e.g. invalid FABRIKANT_WORKERS when building the pool):
-        # do not suppress the trigger permanently — remove the entry and fail the placeholder.
-        with _queued_guard:
-            _queued_triggers.pop(qkey, None)
-        _finish_inflight_trigger(qkey, finished)
-        if done is not None:
-            done.set()
-        with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen", clear_trigger=True)
-        raise
-    return True
-
-
-def _claim_trigger_run(name: str, lname: str, trigger: str, initial_vars: dict | None) -> RunClaim | None:
-    """Execution-time checks of a trigger run; claim or None (= discarded)."""
-    claim, _reason = _claim_trigger_run_checked(name, lname, trigger, initial_vars)
-    return claim
-
-
-def _claim_trigger_run_checked(
-    name: str, lname: str, trigger: str, initial_vars: dict | None
-) -> tuple[RunClaim | None, str | None]:
-    """Claim plus discard reason (the reason fails the persisted placeholder)."""
-    # Check pause/disable at execution time (ADR 0019): the work item may have
-    # sat in the pool queue for a long time; the scheduler only checks when
-    # queueing — otherwise all waiting triggers would still run after a pause.
-    if blocked := _start_block_reason(name, lname, trigger_origin=True):
-        print(f"[fabrikant] Trigger-Run {name}/{lname} ({trigger}) verworfen: {blocked}")
-        return None, blocked
-    # Persistent dedup at execution time (one-off events: on_issue,
-    # on_slack, on_pr reconcile keys `@<sha>`/`@u<stamp>`): the work item may have sat in the
-    # pool queue for a long time while an earlier run for the same event had already finished
-    # and its record been written. The poll-time dedup is then not enough — otherwise
-    # all queued copies run one after another (double runs, issue #226, Oct 2026).
-    # Plain `on_pr:#N` stays excluded: event mode intentionally fires again on PR updates.
-    # Checked while holding the claim: a copy of the same trigger has the same claim key, so an
-    # earlier run is either finished (record visible) or still active (claim refused). Checking
-    # before the claim would leave a gap — check, earlier run finishes and releases, claim.
-    # Over the limit (max_parallel), with an active run for loop + issue/PR or
-    # a waiting priority claim, the trigger is discarded; the next
-    # poll/cron tick tries again.
-    claim = claim_run(name, lname, initial_vars)
-    if claim is None:
-        return None, "kein freier Slot (Limit/Lock)"
-    if not _is_once_trigger(trigger):
-        return claim, None
-    try:
-        # `queued` placeholders do not count: our own persisted record carries this
-        # trigger, and a still-queued copy has claimed nothing (the claim above and
-        # the in-memory queue dedup serialize the copies). A started/finished record
-        # counts as before.
-        seen_statuses = tuple(s.value for s in RunStatus if s is not RunStatus.QUEUED)
-        seen = trigger in loop_run_triggers(name, lname, statuses=seen_statuses)
-    except BaseException:
-        claim.release()
-        raise
-    if seen:
-        claim.release()
-        return None, "Trigger bereits gelaufen"
-    return claim, None
-
-
-def _run_callback(callback: Callable[[], None] | None, name: str, lname: str) -> None:
-    """Run a trigger callback; log errors with exception type only (no abort)."""
-    if callback is None:
-        return
-    try:
-        callback()
-    except Exception as e:
-        print(f"[fabrikant] Trigger-Status {name}/{lname} fehlgeschlagen: {type(e).__name__}")
-
-
-def _write_queued_record(
-    name: str, lname: str, run_id: str, trigger: str, note: str, initial_vars: dict | None, actor: str | None = None
-):
-    """Placeholder record (status `queued`): the UI shows the waiting state, and a
-    server restart resumes the run (requeue_queued_runs). run_loop
-    overwrites it at start."""
-    record: dict[str, Any] = {
-        "id": run_id,
-        "project": name,
-        "loop": lname,
-        "trigger": trigger,
-        "note": note,
-        "started": config.utcnow().isoformat(),
-        "status": "queued",
-        # Copy: the store redacts string values in place (secrets._redact_record);
-        # the caller's dict must keep the real trigger payload for the run itself.
-        "queued_vars": dict(initial_vars or {}),
-        "steps": [],
-        "started_by": actor,
-        "approved_by": None,
-        "rejected_by": None,
-    }
-    # New: file missing; requeue after restart: an existing queued placeholder is overwritten.
-    STORE.write(name, run_id, record, allow_missing=True)
-
-
-def start_priority_run(
-    name: str,
-    lname: str,
-    trigger: str,
-    *,
-    run_id: str,
-    note: str = "",
-    initial_vars: dict | None = None,
-    actor: str | None = None,
-) -> bool:
-    """Start a manual run (UI/API/chat) in a daemon thread — never discard.
-
-    If a slot is free, it runs immediately. Otherwise (limit reached or run for
-    loop + issue/PR active) it is persisted as `queued` and waits with
-    priority over trigger runs (ADR 0015). Returns True if queued.
-    RuntimeError if the thread does not start (claim/wait counter are then
-    free again). Delegates to the one start use case (`start_run`, priority path)."""
-    return start_run(
-        name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor, priority=True
-    )
-
-
-def _start_priority_run(
-    name: str,
-    lname: str,
-    trigger: str,
-    *,
-    run_id: str,
-    note: str = "",
-    initial_vars: dict | None = None,
-    actor: str | None = None,
-) -> bool:
-    """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
-    queued = False
-
-    def work(held: RunClaim) -> None:
-        try:
-            # Disabled while waiting (ADR 0019) → do not start any more.
-            if blocked := _start_block_reason(name, lname, trigger_origin=False):
-                print(f"[fabrikant] Run {name}/{lname} verworfen: {blocked}")
-                _fail_queued_record(name, run_id, blocked)
-                return
-            run_loop(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=held.scope,
-                actor=actor,
-            )
-        except Exception as e:
-            print(f"[fabrikant] Run {name}/{lname} fehlgeschlagen: {e}")
-            _fail_queued_record(name, run_id, str(e), classify_exception(e))
-
-    def on_start_error() -> None:
-        if queued:
-            _fail_queued_record(name, run_id, "Worker-Start fehlgeschlagen")
-
-    def on_queued() -> None:
-        nonlocal queued
-        queued = True
-        _write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
-
-    spawn_priority_worker(name, lname, initial_vars, work=work, on_queued=on_queued, on_start_error=on_start_error)
-    return queued
-
-
-def spawn_priority_worker(
-    project: str,
-    loop: str,
-    variables: dict | None,
-    *,
-    claim: RunClaim | None = None,
-    work: Callable[[RunClaim], None],
-    on_queued: Callable[[], None] | None = None,
-    on_start_error: Callable[[], None] | None = None,
-    exclude_run_id: str | None = None,
-) -> bool:
-    """Daemon thread for a run with priority over trigger runs (ADR 0015).
-
-    The helper first claims non-blockingly. If no slot is free,
-    it synchronously registers a priority waiter and the thread waits
-    blockingly for the slot. `work(held)` catches its own errors; the
-    claim is released afterwards in any case. If the thread does not start,
-    the claim is released or the wait counter taken back,
-    `on_start_error()` is called and the RuntimeError is passed on.
-    `exclude_run_id` (resume): the resumed run does not block its own
-    claim (ADR 0043). Returns whether the run was queued."""
-    scope = lock_key(project, loop)
-    held = claim if claim is not None else claim_run(project, loop, variables, exclude_run_id=exclude_run_id)
-    queued = held is None
-    if queued:
-        mark_priority_waiter(scope, +1)
-        if on_queued:
-            try:
-                on_queued()
-            except Exception:
-                mark_priority_waiter(scope, -1)
-                if on_start_error:
-                    on_start_error()
-                raise
-
-    def target() -> None:
-        try:
-            acquired = held or claim_run(
-                project, loop, variables, blocking=True, registered=True, exclude_run_id=exclude_run_id
-            )
-        except Exception:
-            # The claim gave up (e.g. run store unreadable): fail the queued record instead of stranding it.
-            if on_start_error:
-                on_start_error()
-            raise
-        assert acquired is not None  # blocking=True always returns a claim
-        try:
-            work(acquired)
-        finally:
-            acquired.release()
-
-    try:
-        _get_launcher().submit_priority(target)
-    except RuntimeError:
-        if held is not None:
-            held.release()
-        else:
-            mark_priority_waiter(scope, -1)
-        if on_start_error:
-            on_start_error()
-        raise
-    return queued
-
-
-def _fail_queued_record(
-    name: str, run_id: str, error: str, failure: Failure | None = None, *, clear_trigger: bool = False
-) -> None:
-    """A still `queued` record (run_loop failed before writing, e.g.
-    loop unknown) becomes `error` — otherwise it would hang in the UI forever.
-
-    `clear_trigger` (discarded before its claim — busy/paused/duplicate/submit
-    failure): the run never started, so its trigger must not count as done for
-    reconcile dedup (`loop_run_triggers`); the next poll/cron tick fires again."""
-    rec = get_run(run_id, name)
-    if rec and rec.get("status") == "queued":
-        rec["status"] = "error"
-        rec["error"] = error
-        if clear_trigger:
-            rec["trigger"] = ""
-        rec.update((failure or Failure()).fields())
-        # Compare-and-set: if run_loop has meanwhile taken over the record (running), it stays.
-        with contextlib.suppress(PreconditionError):
-            STORE.write(name, run_id, rec, expect=RunStatus.QUEUED)
-
-
-def _slack_claimed_callback(
-    project: str, loop: str, trigger: str, initial_vars: dict | None
-) -> Callable[[], None] | None:
-    """Rebuild the `on_claimed` callback of a persisted on_slack run after a restart.
-
-    The scheduler's closure (mark the alert started in its state file) died with
-    the process; the queued record's variables carry channel/ts/text, so the
-    callback can be rebuilt here. Without it the alert would stay `pending` in
-    the state file and be discarded as a duplicate on every poll."""
-    if not initial_vars or not trigger.startswith(slack.TRIGGER_PREFIX):
-        return None
-    channel = str(initial_vars.get(slack.VAR_CHANNEL) or "")
-    ts = str(initial_vars.get(slack.VAR_TS) or "")
-    if not channel or not ts:
-        return None
-    alert = slack.Alert(text=str(initial_vars.get(slack.VAR_TEXT) or ""), channel=channel, ts=ts)
-    path = slack.state_path(project, loop)
-
-    def claimed() -> None:
-        slack.mark_started(path, alert)
-
-    return claimed
-
-
-def _restart_cron_claimed(project: str, loop: str, gate: threading.Event) -> Callable[[], None]:
-    """Register the start gate of a requeued cron run once it claims (see `_restart_cron_gates`)."""
-
-    def claimed() -> None:
-        with _queued_guard:
-            _restart_cron_gates[(project, loop)] = gate
-
-    return claimed
-
-
-def requeue_queued_runs() -> list[str]:
-    """Server start: requeue persisted `queued` runs (manual and trigger, ADR 0075 stage 2).
-
-    Manual records go through the priority path (paused allowed, disabled blocks);
-    scheduler-trigger records through the trigger path (pool/system lane, paused
-    or disabled discards) — the record keeps its id and queued variables."""
-    started = []
-    for run in list_runs(limit=None):
-        if run.get("status") != "queued":
-            continue
-        trigger = run.get("trigger", "manual")
-        variables = run.get("queued_vars") or None
-        try:
-            if _is_trigger_origin(str(trigger)):
-                # A requeued cron run covers the new Scheduler's on_start fire of its
-                # loop: hand it a gate event (set when the run finishes) and register
-                # it on claim, so the scheduler gates on the requeued run instead of
-                # firing a duplicate — or releasing early via the in-memory dedup.
-                gate = threading.Event() if str(trigger) == "cron" else None
-                submitted = start_run(
-                    run["project"],
-                    run["loop"],
-                    trigger,
-                    run_id=run["id"],
-                    note=run.get("note", ""),
-                    initial_vars=variables,
-                    actor=run.get("started_by"),
-                    persist=False,
-                    done=gate,
-                    on_claimed=(
-                        _restart_cron_claimed(run["project"], run["loop"], gate)
-                        if gate is not None
-                        else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
-                    ),
-                )
-                if not submitted:
-                    continue
-            else:
-                start_priority_run(
-                    run["project"],
-                    run["loop"],
-                    trigger,
-                    run_id=run["id"],
-                    note=run.get("note", ""),
-                    initial_vars=variables,
-                    actor=run.get("started_by"),
-                )
-        except RuntimeError as e:
-            print(f"[fabrikant] Requeue {run['id']} fehlgeschlagen: {e}")
-            continue
-        started.append(run["id"])
-    return started
