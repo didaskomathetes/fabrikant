@@ -12,8 +12,19 @@ container image goes to GHCR. The maintainers configure both once; contributors 
 1. Bump `version` in `pyproject.toml`, merge to `main`.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow checks tag == version, builds, runs
    `twine check` and the wheel smoke test (`scripts/smoke-wheel.sh`), publishes to PyPI and pushes
-   `ghcr.io/didaskomathetes/fabrikant:{X.Y.Z,latest}`.
+   `ghcr.io/didaskomathetes/fabrikant:X.Y.Z`, plus `latest` if this is the highest release (see below).
 3. Verify in a clean venv: `pip install fabrikant==X.Y.Z && fabrikant init demo`.
+
+## The Docker `latest` tag
+
+`latest` points at the highest released version, not the most recently tagged one: the image job runs
+`scripts/release-latest.py` over the repository's `v*` tags (`git ls-remote`) and sets `latest` only when the
+tag is a `vX.Y.Z` release (no pre-release suffix) at least as high as every other `vX.Y.Z` tag, compared
+numerically. A patch of an older line (`v0.2.5` after `v0.3.0`) or a pre-release (`v0.4.0rc1`) publishes only
+its own version tag. PyPI needs no such rule: it shows the highest version itself.
+
+A release runs the workflow file of the tagged commit, so a release branch (ADR 0074) only gets this behaviour
+once the change is on that branch.
 
 ## PyPI project page
 
