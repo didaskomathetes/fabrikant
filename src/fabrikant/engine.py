@@ -24,7 +24,20 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import agent_state, config, connections, hosting, pause, pushtarget, retry_chains, run_lease, sandbox, slack
+from . import (
+    agent_state,
+    checkpoint,
+    config,
+    connections,
+    hosting,
+    pause,
+    pushtarget,
+    retry_chains,
+    run_lease,
+    runartifacts,
+    sandbox,
+    slack,
+)
 from .approval import ApprovalRequest
 from .backends import agent_backend_name
 from .context import _PLACEHOLDER_RE, _cap, _cond_matches, _substitute, tier_policy
@@ -53,7 +66,8 @@ from .gitops import (
 from .i18n import t as _t
 from .issue_context import fill_manual_issue_vars
 from .launcher import LauncherStatus, RunLauncher, create_launcher
-from .runmodel import FAILED_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
+from .pushpolicy import PushPolicy
+from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus, StepStatus
 from .runs import (
     RunClaim,
     claim_run,
@@ -304,7 +318,9 @@ def _persist_vars(record: dict, ctx: dict) -> None:
     record["vars"] = {
         k: (_cap(str(v)) if k == "last_agent_output" else v)
         for k, v in ctx.items()
-        if isinstance(v, (str, int, float, bool))
+        # `checkpoint*` are engine-only (a recovered checkpoint): a stale value in the record
+        # must not override a later git step's start point on resume.
+        if isinstance(v, (str, int, float, bool)) and k not in checkpoint.ENGINE_ONLY_VARS
     }
     if claim_key is not None:
         record["vars"][CLAIM_KEY_VAR] = claim_key
@@ -329,6 +345,8 @@ class _Run:
     aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
     abort_failure: Failure | None = None  # Class of a run abort outside the steps
     lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
+    checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
+    checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
 
 
 # Fields of a step result that are copied into the step's run-record entry (tracing building
@@ -468,6 +486,7 @@ def _init_record(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    initial_vars: dict | None = None,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
 
@@ -520,6 +539,17 @@ def _init_record(
             "replay_of": replay_of,
             "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
         }
+        if initial_vars:
+            # The start variables are part of the record from the start (not only at the first
+            # persist): a run that dies before it ends — a pod death — still carries its issue
+            # number, which is what the durable checkpoint (:mod:`fabrikant.checkpoint`) matches
+            # a retried run against.
+            # Engine-only keys (`decision_*`, `checkpoint*`) never come from a caller (see _build_ctx).
+            record["vars"] = {
+                k: str(v)
+                for k, v in initial_vars.items()
+                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+            }
     # New: the file may be missing or a queued placeholder (which the start overwrites);
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
     # wins, a concurrent reject rules it out).
@@ -533,6 +563,7 @@ def _init_record(
 def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
     """Variablen-Kontext aufbauen (Worktree, Resume-Vars, Env, Trigger-Vars)."""
     spec = rn.spec
+    recovered: checkpoint.Recovery | None = None
     if rn.worktree:
         if spec.get("repo"):
             # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
@@ -541,6 +572,14 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         base = ensure_worktree(spec, rn.run_id)
         rn.base = base
         if spec.get("repo"):
+            rn.checkpoints = _produces_changes(spec, loop_name)
+            # Durable checkpoint: a fresh run for an issue a failed run already worked on
+            # starts from that run's archived worktree state, not from scratch. Never on
+            # resume: the existing worktree (pre-approval work) stays untouched.
+            if not resume:
+                recovered = _recover_checkpoint(rn, loop_name, initial_vars)
+                if recovered is not None:
+                    _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
             rn.state_snapshot = agent_state.seed(rn.project, base)
     else:
         # ADR 0020: no worktree → empty run workdir, no project lock.
@@ -555,7 +594,13 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     # Resume: run variables from the record as base (stateless — the
     # in-memory ctx from before the pause is gone). Freshly derived values
     # (base keys, env, workdir, branch, head) deliberately win over it.
-    ctx: dict = {k: str(v) for k, v in (rn.record.get("vars") or {}).items()} if resume else {}
+    # `checkpoint*` are engine-only (a recovered checkpoint): never from the record — a stale
+    # value must not override a later git step's start point.
+    ctx: dict = (
+        {k: str(v) for k, v in (rn.record.get("vars") or {}).items() if k not in checkpoint.ENGINE_ONLY_VARS}
+        if resume
+        else {}
+    )
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(
         {
@@ -583,10 +628,21 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     ctx["root"] = str(spec["root"])
     if initial_vars:
         # `decision_*` are set by the engine only, from the store (_grant_decision, _grant_human_answer): a caller's
-        # start variables (manual, API, MCP, a queued run) cannot forge them.
-        ctx.update({k: str(v) for k, v in initial_vars.items() if not k.startswith(DECISION_VAR_PREFIX)})
+        # start variables (manual, API, MCP, a queued run) cannot forge them. `checkpoint*` are engine-only too (a
+        # recovered checkpoint): a caller must not pick the start commit.
+        ctx.update(
+            {
+                k: str(v)
+                for k, v in initial_vars.items()
+                if not k.startswith(DECISION_VAR_PREFIX) and k not in checkpoint.ENGINE_ONLY_VARS
+            }
+        )
     if not resume:
         fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
+    if recovered is not None:
+        # Set by the engine only (the recovered checkpoint): never from start variables. The first git step that
+        # starts a work branch consumes them (checkpoint.consume).
+        ctx.update(recovered.ctx_vars())
     if spec.get("repo") and rn.worktree:
         info = _worktree_sync_check(base, spec["repo"]["branch"])
         ctx["branch"] = info["branch"]
@@ -596,6 +652,115 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
         ctx["branch"] = "-"
         rn.emit(f"workdir: {base}")
     return ctx
+
+
+def _produces_changes(spec: dict, loop_name: str) -> bool:
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
+    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
+    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+
+
+def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
+    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
+
+    Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
+    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
+    the run starts from scratch.
+
+    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned inputs re-execute from
+    the original base, and a recovered checkpoint would break the replay's input determinism and the golden
+    baselines."""
+    if not rn.checkpoints or rn.record.get("replay_of"):
+        return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
+    issue = str((initial_vars or {}).get("issue_number") or "")
+    if not issue or rn.base is None:
+        return None
+    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    source = restore.source
+    if restore.recovery is not None and source is not None:
+        rn.checkpoint_source = source
+        rn.emit(_t("engine.checkpoint_recovered", run_id=source.run_id, sha=restore.recovery.sha[:10]))
+    elif restore.discarded is not None and source is not None:
+        rn.emit(_t("engine.checkpoint_discarded", run_id=source.run_id, reason=restore.discarded))
+    return restore.recovery
+
+
+def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
+    """The run's worktree state as its checkpoint in the run-artifact store (ADR 0082); ``None``: not applicable.
+
+    After every step (and at a failed run's end, before the cleanup): a pod death bypasses the end of the run, so this
+    is what a killed run leaves behind — at most the in-flight step is lost. A stored checkpoint is recorded on the
+    run record at once (store + sha: what a retry reads and accepts); the first one after a recovery deletes the
+    source run's checkpoint — the work is in a store at every moment. A checkpoint that cannot be stored is logged as
+    a warning; best effort: it never fails the run."""
+    if not rn.checkpoints or rn.base is None:
+        return None
+    previous = str(rn.record.get(checkpoint.STORE_FIELD) or "")
+    try:
+        store = runartifacts.configured_store()
+        result = checkpoint.save(rn.base, rn.project, rn.run_id, store, str(rn.record.get(checkpoint.SHA_FIELD) or ""))
+        if result.saved:
+            fields = {checkpoint.STORE_FIELD: store.name.value, checkpoint.SHA_FIELD: result.sha}
+            STORE.update_fields(rn.project, rn.run_id, fields)
+            rn.record.update(fields)
+    except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
+        rn.emit(_t("engine.checkpoint_failed", e=e))
+        return None
+    if result.saved:
+        rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
+        if previous and previous != store.name.value:  # the operator switched the store mid-run: no orphan behind
+            checkpoint.drop(rn.project, rn.run_id, previous)
+        _drop_source_checkpoint(rn)
+    elif result.outcome.notable:
+        rn.emit(_t("engine.checkpoint_not_saved", outcome=result.outcome, detail=result.detail))
+    return result
+
+
+#: The run-record fields of a deleted checkpoint.
+_CHECKPOINT_CLEARED = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+
+
+def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[str], None]) -> bool:
+    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record; whether it did (best effort;
+    logged)."""
+    if not store or not checkpoint.drop(project, run_id, store):
+        return False
+    try:
+        STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
+    except RunStoreError as e:
+        emit(_t("engine.checkpoint_failed", e=e))
+        return False
+    emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+    return True
+
+
+def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
+    """:func:`_drop_run_checkpoint` from a running run (its own record copy follows)."""
+    if _drop_run_checkpoint(rn.project, run_id, store, rn.emit) and run_id == rn.run_id:
+        rn.record.update(_CHECKPOINT_CLEARED)
+
+
+def _drop_source_checkpoint(rn: _Run) -> None:
+    """Delete the checkpoint this run recovered from (once): this run carries the work on."""
+    source, rn.checkpoint_source = rn.checkpoint_source, None
+    if source is not None:
+        _drop_checkpoint(rn, source.run_id, source.store)
+
+
+def _end_checkpoint(rn: _Run, status: str) -> None:
+    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
+
+    Failed: the final checkpoint — a retried run for the same issue resumes from it. Finished otherwise (``pass``,
+    ``rejected``): the run's own checkpoint and the one it recovered from are deleted — the work is on its branch, or
+    a human turned it down (minimal retention; the full policy is #493)."""
+    if not rn.checkpoints or rn.base is None:
+        return
+    if status in FAILED_RUN_STATUSES:
+        _save_checkpoint(rn)
+    elif status in TERMINAL_RUN_STATUSES:
+        _drop_source_checkpoint(rn)
+        _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
 
 
 def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
@@ -661,8 +826,8 @@ def reject_run(
     decision: DecisionRequest | None = None,
     note: str = "",
 ) -> dict:
-    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir, add cleanup errors and
-    book the retry chain (rejected attempt → dismissed, ADR 0036).
+    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir and delete its checkpoint
+    (ADR 0082), add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
 
     ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
     run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
@@ -680,6 +845,10 @@ def reject_run(
     elif note or decision is not None:
         reason = decision.note if decision is not None else note
         emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
+    # A run rejected while paused at a gate ends outside the run loop (no _end_checkpoint): its checkpoint goes too —
+    # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
+    if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
+        run = {**run, **_CHECKPOINT_CLEARED}
     errors = cleanup_rejected_run(project, run_id, emit)
     if errors:
         run = STORE.update_fields(project, run_id, errors)
@@ -1054,6 +1223,10 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
         finally:
             rn.ctx.pop(DECISION_CTX, None)
+        if outcome in ("pass", "done", "waiting"):
+            # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
+            # after every step — a pod death loses at most the in-flight step.
+            _save_checkpoint(rn)
         if outcome == "waiting":
             return record
         if outcome == "done":
@@ -1219,6 +1392,7 @@ def _run_loop(
         retry_of,
         chain_key,
         replay_of,
+        initial_vars,
     )
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
@@ -1260,6 +1434,8 @@ def _run_loop(
     # Always persist variables (not only at approval gates): the record
     # is the only source for {variables} on stateless resume and for
     # forensics — also on pass/error.
+    # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
+    _end_checkpoint(rn, str(record["status"]))
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)

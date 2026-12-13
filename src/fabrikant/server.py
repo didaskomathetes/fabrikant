@@ -36,6 +36,7 @@ from . import (
     pause,
     procs,
     retry_chains,
+    runartifacts,
     runsearch,
     sandbox,
     schedule,
@@ -1919,7 +1920,8 @@ def _migrate_spec_proposals() -> None:
 
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
-    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``."""
+    runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; a checkpoint store run jobs cannot reach raises
+    ``runartifacts.ArtifactStoreError``."""
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
     # (auth check, worktree cleanup, requeue) should trigger an orderly end.
     _exit_on_signals()
@@ -1932,6 +1934,8 @@ def serve(port: int | None = None, host: str | None = None):
     if auth.mode() == auth.MODE_OIDC:
         oidc.check_ready()  # report a missing extra/config early instead of at the first login
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
+    for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
+        print(warning)
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
         host_port = listener.server_address[:2]

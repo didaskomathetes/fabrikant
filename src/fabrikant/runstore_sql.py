@@ -78,6 +78,7 @@ from .runschema import (
     review_acceptance,
     review_findings,
     review_results,
+    run_artifact_chunks,
     run_artifacts,
     run_checkpoints,
     run_events,
@@ -137,6 +138,8 @@ _RUN_FIELDS: Mapping[str, str] = {
     "retry_of": _TEXT,
     "replay_of": _TEXT,
     "push_branch": _TEXT,
+    "checkpoint_store": _TEXT,
+    "checkpoint_sha": _TEXT,
     "golden": _TEXT,
     "attempt": _INT,
     "trigger_key": _TEXT,
@@ -701,6 +704,32 @@ class SqlRunStore(BaseRunStore):
                 .first()
             )
         return (row["owner"], float(row["heartbeat"])) if row is not None else None
+
+    # ------------------------------------------------------------ Run artifacts (ADR 0082)
+    # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
+        """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
+            rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
+            conn.execute(insert(run_artifact_chunks), rows)
+
+    def artifact_get(self, run_id: str, kind: str) -> bytes | None:
+        """The run's artifact ``kind`` (its chunks joined in order); None if there is none."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.read_tx() as conn:
+            chunks = conn.execute(
+                select(run_artifact_chunks.c.data).where(where).order_by(run_artifact_chunks.c.seq)
+            ).scalars()
+            data = [bytes(c) for c in chunks]
+        return b"".join(data) if data else None
+
+    def artifact_delete(self, run_id: str, kind: str) -> None:
+        """Delete the run's artifact ``kind`` (a missing one is no error)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:

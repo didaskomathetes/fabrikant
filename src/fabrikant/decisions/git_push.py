@@ -43,7 +43,7 @@ from .. import gitops, pushpolicy, pushtarget
 from ..failures import GitError
 from ..gitauth import origin_url
 from ..i18n import t
-from ..pushpolicy import PolicyAction, PushNeedsDecision, PushPolicy, git
+from ..pushpolicy import DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushNeedsDecision, PushPolicy, git
 from ..secrets import secret_shapes
 from ..validation import validate_branch_name
 from .kinds import EffectClass, Kind, SubjectStale, register_kind
@@ -57,14 +57,6 @@ MESSAGE_MAX_CHARS = 10_000
 FILE_VIEW_MAX_BYTES = 2_000_000  # the expanded file view (not part of the request, so not under its cap)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SPECIAL_MODES = frozenset({"120000", "160000"})  # symlink, submodule (gitlink)
-_DIFF_OPTS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index")
-# Author of the local intermediate commit; the host recreates it as the push identity, so it never reaches the remote.
-_LOCAL_AUTHOR = {
-    "GIT_AUTHOR_NAME": "fabrikant",
-    "GIT_AUTHOR_EMAIL": "fabrikant@localhost",
-    "GIT_COMMITTER_NAME": "fabrikant",
-    "GIT_COMMITTER_EMAIL": "fabrikant@localhost",
-}
 # Headers of a rename or copy: the git step diffs with --no-renames, so they are never legitimate here, and the
 # header paths would differ from what `git apply` changes.
 _RENAME_HEADERS = ("rename from ", "rename to ", "copy from ", "copy to ")
@@ -298,7 +290,7 @@ class Project:
         with self.temp_index() as env:
             self.apply_on_base(subject, env)
             tree = git(self.top, "write-tree", env=env).strip()
-            raw = git(self.top, "diff-index", "--cached", "--raw", "-z", *_DIFF_OPTS, self.patch_base(subject), env=env)
+            raw = git(self.top, "diff-index", "--cached", "--raw", "-z", *DIFF_OPTS, self.patch_base(subject), env=env)
         return Applied(tree, _raw_changes(raw))
 
     def touched(self, subject: Mapping[str, Any]) -> set[str]:
@@ -381,7 +373,7 @@ def subject_from_plan(needs: PushNeedsDecision) -> tuple[dict[str, Any], dict[st
     except GitError as e:
         raise RequestInvalid(t("git_push.not_fast_forward", branch=plan.branch)) from e
     # The run's own change: from what the remote has (the base merged with the published commits the run merged in).
-    patch = git(top, "diff", *_DIFF_OPTS, plan.own_base or plan.base, plan.head, "--", ":/")
+    patch = git(top, "diff", *DIFF_OPTS, plan.own_base or plan.base, plan.head, "--", ":/")
     subject: dict[str, Any] = {
         "branch": plan.branch,
         "base_sha": plan.base,
@@ -634,7 +626,8 @@ class GitPush(Kind):
             f"{DECISION_TRAILER}: {request_id}",
             stdin=str(subject["message"]).rstrip("\n") + "\n",
         )
-        return git(proj.top, "commit-tree", tree, *parents, stdin=message, env=_LOCAL_AUTHOR).strip()
+        # A local intermediate commit: the host recreates it as the push identity, so this author never reaches it.
+        return git(proj.top, "commit-tree", tree, *parents, stdin=message, env=LOCAL_IDENTITY).strip()
 
     @staticmethod
     def _align_local(proj: Project, branch: str, sha: str, tree: str) -> None:
