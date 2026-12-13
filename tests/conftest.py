@@ -1,5 +1,6 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
+import functools
 import os
 import shutil
 import sys
@@ -153,9 +154,16 @@ def _fast_scrypt(monkeypatch):
     """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
     the parameters travel inside every hash string and ``verify_password`` reads them back — but with
     ``TEST_SCRYPT_N`` instead of the production cost. The auth tests spent ~100 ms per hash/verify on the KDF
-    alone. The dummy hash for unknown users is built at import time, so it is rebuilt here at the cheap cost."""
+    alone. The dummy hash for unknown users is built at import time, so it is replaced here by one at the cheap
+    cost (built once per session: a KDF in every test's setup would give part of the saving back)."""
     monkeypatch.setattr(auth, "SCRYPT_N", TEST_SCRYPT_N)
-    monkeypatch.setattr(auth, "_DUMMY_HASH", auth.hash_password("dummy"))
+    monkeypatch.setattr(auth, "_DUMMY_HASH", _test_dummy_hash())
+
+
+@functools.cache
+def _test_dummy_hash() -> str:
+    """The unknown-user dummy hash at ``TEST_SCRYPT_N`` (``_fast_scrypt`` lowers the cost before the first call)."""
+    return auth.hash_password("dummy")
 
 
 @pytest.fixture(autouse=True)

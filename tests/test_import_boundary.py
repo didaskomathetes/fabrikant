@@ -75,7 +75,7 @@ def _violations(module: str, names: set[str]) -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def _core_imports():
+def _core_imports() -> dict[str, set[str]]:
     """Every core module's absolute imports, parsed once per module: the static checks below share the result."""
     return {m: _imported(m, p, ast.parse(p.read_text(), str(p))) for m, p in _core_files()}
 

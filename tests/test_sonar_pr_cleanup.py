@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sonar-pr-cleanup.py"
 BASE = "fabrikant:fabrikant"
@@ -100,7 +101,7 @@ def _sonar_handler(projects: list[str], *, delete_status: int = 200, search_stat
 @contextmanager
 def _serve(handler) -> Iterator[tuple[str, dict]]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}", handler.state
     finally:
