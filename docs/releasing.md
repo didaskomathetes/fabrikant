@@ -23,7 +23,7 @@ tag is a `vX.Y.Z` release (no pre-release suffix) at least as high as every othe
 numerically. A patch of an older line (`v0.2.5` after `v0.3.0`) or a pre-release (`v0.4.0rc1`) publishes only
 its own version tag. PyPI needs no such rule: it shows the highest version itself.
 
-A release runs the workflow file of the tagged commit, so a release branch (ADR 0074) only gets this behaviour
+A release runs the workflow file of the tagged commit, so a release branch (`release/X.Y`) only gets this behaviour
 once the change is on that branch.
 
 ## PyPI project page
