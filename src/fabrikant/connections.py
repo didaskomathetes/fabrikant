@@ -30,7 +30,7 @@ from sqlalchemy import RowMapping, delete, insert, select, update
 from . import config, secrets
 from .i18n import t as _t
 from .runschema import connections as connections_table
-from .tokens import TokenCounts
+from .tokens import MILLION, TokenCounts
 
 log = logging.getLogger("fabrikant.connections")
 
@@ -92,17 +92,22 @@ class ModelSpec:
         """API list-price equivalent (USD) of ``tokens`` from the price keys, or None when the entry
         carries no usable ``input`` and ``output`` price (cost unknown, never a fake ``0``).
 
-        ``tokens.input`` includes the cache tokens (:mod:`fabrikant.tokens`): fresh input is billed at
-        ``input``, cache reads/writes at ``cache_read``/``cache_write`` (missing → ``input``)."""
+        ``tokens.input`` includes the cache tokens (:mod:`fabrikant.tokens`): fresh input
+        (:attr:`TokenCounts.billable_fresh`) is billed at ``input``, cache reads/writes at
+        ``cache_read``/``cache_write`` (missing → ``input``)."""
         prices = {k: _price(self.pricing.get(k)) for k in PRICE_KEYS}
         p_in, p_out = prices["input"], prices["output"]
         if p_in is None or p_out is None:
             return None
         p_read = p_in if prices["cache_read"] is None else prices["cache_read"]
         p_write = p_in if prices["cache_write"] is None else prices["cache_write"]
-        fresh = max(tokens.input - tokens.cache_read - tokens.cache_write, 0)
-        total = fresh * p_in + tokens.cache_read * p_read + tokens.cache_write * p_write + tokens.output * p_out
-        return total / _PRICE_UNIT
+        total = (
+            tokens.billable_fresh * p_in
+            + tokens.cache_read * p_read
+            + tokens.cache_write * p_write
+            + tokens.output * p_out
+        )
+        return total / MILLION
 
     @classmethod
     def from_payload(cls, data: Any) -> ModelSpec:
@@ -123,11 +128,10 @@ class ModelSpec:
 
 #: Price keys of a :class:`ModelSpec` entry (USD per 1M tokens, opencode's model ``cost`` shape).
 PRICE_KEYS: tuple[str, ...] = ("input", "output", "cache_read", "cache_write")
-_PRICE_UNIT = 1_000_000
 
 
 def _price(value: Any) -> float | None:
-    """A price field → non-negative finite float; anything else (absent, bool, text, NaN) → None."""
+    """A price field → non-negative finite float; anything else (absent, bool, text, NaN, inf) → None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     value = float(value)

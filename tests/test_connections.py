@@ -275,11 +275,30 @@ def test_connection_model_spec_finds_the_entry_or_the_default():
     assert conn.model_spec("other") is None  # outside the list: passes through unpriced
 
 
-@pytest.mark.parametrize("bad", ["3$", None, -0.5, True])
-def test_from_payload_rejects_a_malformed_price(bad):
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("cache_read", "3$"),
+        ("cache_read", None),
+        ("cache_read", -0.5),
+        ("cache_read", True),
+        ("cache_read", float("inf")),
+        ("input", "x"),
+        ("output", float("nan")),
+    ],
+)
+def test_from_payload_rejects_a_malformed_price(key, bad):
     """API path: a malformed price is a 400, not a silently unpriced run."""
-    with pytest.raises(InvalidConnection, match="cache_read"):
-        Connection.from_payload("c", "llm", {"models": [{"id": "a", "input": 1, "output": 2, "cache_read": bad}]})
+    entry = {"id": "a", "input": 1, "output": 2} | {key: bad}
+    with pytest.raises(InvalidConnection, match=key):
+        Connection.from_payload("c", "llm", {"models": [entry]})
+
+
+def test_model_spec_list_price_clamps_fresh_input_on_inconsistent_counts():
+    """``input < cache_read + cache_write`` (inconsistent backend numbers): fresh input is 0, not negative."""
+    spec = ModelSpec(id="m", pricing={"input": 2, "output": 10, "cache_read": 1})
+    got = spec.list_price(TokenCounts(input=100, output=0, cache_read=300))
+    assert got == pytest.approx(300 * 1 / 1_000_000)
 
 
 def test_load_models_keeps_entries_with_a_malformed_price():
