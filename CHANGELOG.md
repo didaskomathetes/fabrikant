@@ -462,6 +462,18 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Trigger runs no longer get lost on a server restart (#70). A trigger run is stored as a `queued` record before
+  it enters the worker pool, and the next server start requeues it through the trigger path, applying the
+  pause/disable check at that point. A trigger dropped for lack of a free slot leaves an `error` record without
+  its trigger, so a reconcile poll fires it again. The start checks (pause/disable, duplicates) are now one rule
+  shared by manual and trigger starts. A cron `on_start` run that was requeued at start is not fired a second
+  time (docs/operations.md).
+- Starting `fabrikant mcp` or a second server no longer marks live runs as `interrupted` (#51). Besides the
+  host-local lease file, a running run now holds a heartbeat row in the run store (`run_leases` table, new
+  migration 0014). The reaper at server/MCP start skips a run while another live process holds either lease,
+  including a process on another host that shares only the database (ADR 0075 stage 2). If the store lease
+  can't be claimed, the run continues with the file lease alone. If the reaper can't read the store lease, it
+  doesn't reap the run.
 - opencode sandbox backend: `cost_usd` is no longer always unknown for custom-configured models (#289). opencode
   reports `cost: 0` for a model it has no price for (every model fabrikant configures from a connection) and for
   opencode Go requests within the plan limits; fabrikant now prices such a run from the connection's `models`
