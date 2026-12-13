@@ -93,3 +93,14 @@ def test_quality_gates_present():
     assert any("biome" in r and "lint" in r for r in runs)
     assert any("pip-audit" in r for r in runs)
     assert "fail_under" in (ROOT / "pyproject.toml").read_text()
+
+
+def test_release_sets_docker_latest_only_for_the_highest_release():
+    """Issue #145: `latest` comes from scripts/release-latest.py, never from every tag (`raw` or `auto`)."""
+    release = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
+    steps = release["jobs"]["image"]["steps"]
+    latest = next(s for s in steps if s.get("id") == "latest")
+    meta = next(s for s in steps if s.get("id") == "meta")
+    assert "scripts/release-latest.py" in latest["run"]
+    assert meta["with"]["flavor"] == "latest=${{ steps.latest.outputs.latest }}"
+    assert "latest" not in meta["with"]["tags"]

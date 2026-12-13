@@ -6,6 +6,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Release workflow: the Docker `latest` tag moved to every `v*` release, so a patch of an older line (0.2.5
+  after 0.3.0) would have pointed `ghcr.io/didaskomathetes/fabrikant:latest` back at the old line. `latest` is
+  now set only for the highest `vX.Y.Z` release among the repository's tags (`scripts/release-latest.py`);
+  pre-releases never get it (#145).
+
 ## [0.2.4] - 2026-12-02
 
 ### Security
