@@ -31,6 +31,9 @@ Without the key the line is ordinary output (not removed, no effect): output of 
 echoed PR text must not be able to skip later gates.
 Lines `::fabrikant-warning::<text>` (stdout or stderr, also on exit ≠ 0) appear as ⚠ in the
 run log and as `WARNING: <text>` at the end of the output — for problems that don't fail the step.
+Issue lines `::fabrikant-issue::<url or #N>` (stdout) are metadata like the verdict line: out of
+output/summary; the references join the run's `created_issues` variable, which the run's approval
+gates list (a tier-gate sign-off shows what the run produced).
 
 Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report their class
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
@@ -61,7 +64,14 @@ from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
 from ..gitops import GH_CLI_TOKEN_VAR, GH_TOKEN_ENV, cleared_tokens, github_env, process_env
 from ..i18n import t
-from ..runmodel import FailureKind, split_done, split_verdict, split_warnings
+from ..runmodel import (
+    FailureKind,
+    register_created_issues,
+    split_done,
+    split_issues,
+    split_verdict,
+    split_warnings,
+)
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_script_paths, resolve_script_references
 
@@ -186,6 +196,12 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # the engine additionally masks at record write (secrets._redact_record).
     # Verdict line (`::fabrikant-verdict::<word>`) is metadata, not output: out of output/summary.
     stdout, verdict = split_verdict(p.stdout or "")
+    # Issue lines (`::fabrikant-issue::<url or #N>`) are metadata too: out of output/summary; the
+    # references join the run's `created_issues` variable (listed at the run's approval gates),
+    # also when the step fails later — the issues were created before the failure.
+    stdout, created = split_issues(stdout)
+    if created:
+        register_created_issues(ctx, created)
     # `::fabrikant-done::` ends the run successfully — honoured only with the explicit opt-in
     # `done_marker: true`: otherwise any output (test/lint output, echoed PR text) could skip later gates.
     stdout, done = split_done(stdout) if step.get("done_marker") is True else (stdout, False)

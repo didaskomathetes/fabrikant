@@ -133,3 +133,29 @@ def test_split_done_only_whole_lines():
     assert split_done(f"a\n{DONE_MARKER}  \nb\n") == ("a\nb\n", True)
     assert split_done(f"say {DONE_MARKER}\n") == (f"say {DONE_MARKER}\n", False)  # inline: not a marker
     assert split_done("x") == ("x", False)
+
+
+# ---------------------------------------------------------------- created issues (gate sign-off)
+def test_split_issues_strips_lines_and_normalizes_refs():
+    from fabrikant.runmodel import ISSUE_MARKER, split_issues
+
+    text = (
+        f"created: a\n{ISSUE_MARKER}https://gh/o/r/issues/506\n{ISSUE_MARKER}#7\n"
+        f"{ISSUE_MARKER}not-a-ref\nsay {ISSUE_MARKER}#8\n{ISSUE_MARKER}\n{ISSUE_MARKER} https://gl/o/r/-/issues/9 "
+    )
+    rest, refs = split_issues(text)
+    assert refs == ["#506", "#7", "#9"]  # whole lines only; `#N` and issue URLs normalize; junk dropped
+    assert rest == "created: a\nsay ::fabrikant-issue::#8\n"  # inline marker stays; empty line stripped
+
+
+def test_register_created_issues_appends_dedupes_and_caps():
+    from fabrikant.runmodel import CREATED_ISSUES_VAR, MAX_CREATED_ISSUES, register_created_issues
+
+    ctx: dict = {}
+    register_created_issues(ctx, ["#1", "#2", "#1", ""])
+    assert ctx[CREATED_ISSUES_VAR] == "#1\n#2"
+    register_created_issues(ctx, [f"#{i}" for i in range(MAX_CREATED_ISSUES + 5)])
+    lines = ctx[CREATED_ISSUES_VAR].splitlines()
+    assert lines[:2] == ["#1", "#2"] and len(lines) == MAX_CREATED_ISSUES  # first-seen order, capped
+    register_created_issues(ctx, [])
+    assert ctx[CREATED_ISSUES_VAR].splitlines() == lines  # nothing to add: the variable stays

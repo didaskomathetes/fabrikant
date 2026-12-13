@@ -42,7 +42,8 @@ Step def:
     # block (ADR 0031): set native "blocked by" dependencies on issue `number`
     blocked_by: "#12, #14"   # references (#N or N, comma/space); foreign text is ignored
 All string fields are {vars}-substituted. `create` sets `issue_number`
-(+ `issue_url`; with `emit` only the number in `emit`) in the variable store, `list` the `emit` variable, `block` `blockers`
+(+ `issue_url`; with `emit` only the number in `emit`) in the variable store and registers the issue
+in `created_issues` (the run's approval gates list it), `list` the `emit` variable, `block` `blockers`
 (actually linked blockers, e.g. "#12, #14").
 """
 
@@ -59,7 +60,7 @@ from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
 from ..hosting.base import HostingRefused
 from ..i18n import t
-from ..runmodel import FailureKind
+from ..runmodel import FailureKind, register_created_issues
 from .pr import _normalize_labels
 
 ACTIONS = ("create", "edit", "label", "close", "list", "block")
@@ -198,6 +199,7 @@ def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -
     body = _text(step, "body", ctx) or ""
     labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
     issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)
+    register_created_issues(ctx, [f"#{issue.number}"])  # listed at the run's approval gates
     emit = str(step.get("emit") or "issue_number")
     ctx[emit] = str(issue.number)
     if emit == "issue_number" and issue.url:

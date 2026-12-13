@@ -205,6 +205,19 @@ def test_approval_context_tier():
     assert "issue" not in ctx.to_dict()
 
 
+def test_approval_context_tier_lists_created_issues():
+    """The sign-off shows what the run produced: the issues it created (gate `what`)."""
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx={"created_issues": "#506\n#507\n"})
+    assert "Von diesem Run erstellte Issues: #506, #507" in ctx.what  # test suite runs with FABRIKANT_LANG=de
+
+
+def test_approval_context_step_gate_does_not_list_created_issues():
+    """A step gate describes what the step will do — the produced-issues list belongs to the tier sign-off."""
+    step = {"name": "apply-label", "type": "shell", "cmd": "gh issue edit 1", "approval": True}
+    ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"created_issues": "#506"})
+    assert "created" not in ctx.what.lower()
+
+
 def test_approval_context_no_issue_when_not_triggered_by_issue():
     ctx = _approval_context({"github": "o/r"}, "manual", reason="step", step={"name": "s", "type": "shell", "cmd": "x"})
     assert "issue" not in ctx.to_dict()

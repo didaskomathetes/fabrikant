@@ -263,6 +263,12 @@ tests, linters or echoed PR text cannot skip later gates — set it only on trus
 appear as ⚠ in the run log and as `WARNING: <text>` at the end of the step output. Honoured marker lines are
 removed from output and summary.
 
+A shell step that creates issues reports each with a line `::fabrikant-issue::<url or #N>` (stdout): the
+reference (normalized to `#N`) joins the run's `created_issues` variable — one per line, deduplicated, at most
+20 — which the run's approval gates list, so a tier-gate sign-off shows what the run produced. The builtin
+`issue` step registers its created issues the same way; like the warning marker, the line is always honoured
+and also counted when the step fails afterwards (the issue exists before the failure).
+
 ## Run retry (ADR 0036)
 
 Failed runs are optionally repeated automatically — one **retry chain** with backoff per
