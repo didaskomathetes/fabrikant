@@ -909,6 +909,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.squash_not_fast_forward": "push of {branch}: the remote branch is not an ancestor of the local one, so the pending commits cannot be squashed — nothing pushed",
     "pushpolicy.needs_squash": "push of {branch} refused: its history touches protected paths its net patch does not ({paths}); squash the commits — nothing pushed",
     "runartifacts.invalid_ids": "run artifacts: invalid project or run id ({project!r}, {run_id!r})",
+    "runartifacts.path_escape": "run artifacts: the path of ({project!r}, {run_id!r}) leaves the store root {root}",
     "runartifacts.too_large": "run artifact of {size} bytes exceeds the limit of {limit} bytes",
     "runartifacts.unknown_store": "{var}={value!r} is not a checkpoint store (known: {known})",
     "runartifacts.directory_refused": "{var}=directory on Kubernetes with the launcher {launcher!r}: run jobs do not share the server's volume — set {dir_var} to a ReadWriteMany volume mounted into every run job, or use {var}=database",

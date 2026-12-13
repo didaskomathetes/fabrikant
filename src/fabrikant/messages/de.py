@@ -909,6 +909,7 @@ MESSAGES: dict[str, str] = {
     "pushpolicy.squash_not_fast_forward": "Push von {branch}: der Remote-Branch ist kein Vorfahr des lokalen, die ausstehenden Commits lassen sich nicht zusammenfassen — nichts gepusht",
     "pushpolicy.needs_squash": "Push von {branch} abgelehnt: die History berührt geschützte Pfade, die der Netto-Patch nicht berührt ({paths}); Commits zusammenfassen — nichts gepusht",
     "runartifacts.invalid_ids": "Run-Artefakte: ungültiges Projekt oder ungültige Run-ID ({project!r}, {run_id!r})",
+    "runartifacts.path_escape": "Run-Artefakte: der Pfad von ({project!r}, {run_id!r}) verlässt das Store-Verzeichnis {root}",
     "runartifacts.too_large": "Run-Artefakt mit {size} Bytes überschreitet das Limit von {limit} Bytes",
     "runartifacts.unknown_store": "{var}={value!r} ist kein Checkpoint-Store (bekannt: {known})",
     "runartifacts.directory_refused": "{var}=directory auf Kubernetes mit dem Launcher {launcher!r}: Run-Jobs teilen das Volume des Servers nicht — {dir_var} auf ein ReadWriteMany-Volume setzen, das in jeden Run-Job gemountet ist, oder {var}=database verwenden",

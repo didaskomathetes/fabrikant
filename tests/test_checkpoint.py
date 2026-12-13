@@ -777,6 +777,69 @@ def test_directory_store_lives_next_to_the_run_log_or_under_its_root(runs_dir, t
 
 
 @pytest.mark.parametrize(
+    ("project", "run_id"),
+    [
+        ("..", RUN_OLD),
+        (".", RUN_OLD),
+        ("", RUN_OLD),
+        ("/etc", RUN_OLD),
+        ("a/b", RUN_OLD),
+        ("a\\b", RUN_OLD),
+        (PROJECT, ".."),
+        (PROJECT, "../../escape"),
+        (PROJECT, "/etc/passwd"),
+        (PROJECT, "a/b"),
+        (PROJECT, "a\\b"),
+        (PROJECT, ""),
+    ],
+)
+def test_directory_store_refuses_traversal(tmp_path, project, run_id):
+    kind = runartifacts.ArtifactKind.CHECKPOINT
+    store = runartifacts.DirectoryStore(tmp_path / "root")
+    for call in (
+        lambda: store.path(project, run_id, kind),
+        lambda: store.put(project, run_id, kind, b"x"),
+        lambda: store.get(project, run_id, kind),
+        lambda: store.delete(project, run_id, kind),
+    ):
+        with pytest.raises(runartifacts.ArtifactStoreError):
+            call()
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
+def test_directory_store_refuses_a_symlink_that_leaves_the_root(tmp_path):
+    kind = runartifacts.ArtifactKind.CHECKPOINT
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / f"{RUN_OLD}.checkpoint").write_bytes(b"secret")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / PROJECT).symlink_to(outside, target_is_directory=True)
+    store = runartifacts.DirectoryStore(root)
+    with pytest.raises(runartifacts.ArtifactStoreError):
+        store.get(PROJECT, RUN_OLD, kind)
+    with pytest.raises(runartifacts.ArtifactStoreError):
+        store.put(PROJECT, RUN_OLD, kind, b"x")
+    with pytest.raises(runartifacts.ArtifactStoreError):
+        store.delete(PROJECT, RUN_OLD, kind)
+    assert (outside / f"{RUN_OLD}.checkpoint").read_bytes() == b"secret"
+    (root / "other").mkdir()  # a symlinked artifact file is refused as well
+    (root / "other" / f"{RUN_OLD}.checkpoint").symlink_to(outside / f"{RUN_OLD}.checkpoint")
+    with pytest.raises(runartifacts.ArtifactStoreError):
+        store.get("other", RUN_OLD, kind)
+
+
+def test_directory_store_accepts_a_symlinked_root(tmp_path):
+    kind = runartifacts.ArtifactKind.CHECKPOINT
+    (tmp_path / "volume").mkdir()
+    (tmp_path / "mount").symlink_to(tmp_path / "volume", target_is_directory=True)
+    store = runartifacts.DirectoryStore(tmp_path / "mount")
+    store.put(PROJECT, RUN_OLD, kind, b"x")
+    assert store.get(PROJECT, RUN_OLD, kind) == b"x"
+    assert (tmp_path / "volume" / PROJECT / f"{RUN_OLD}.checkpoint").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize(
     ("env", "expected"),
     [
         ({}, runartifacts.StoreName.DIRECTORY),

@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import config
 from .i18n import t
+from .safepath import real_path_below
 
 STORE_ENV = "FABRIKANT_CHECKPOINT_STORE"
 DIR_ENV = "FABRIKANT_CHECKPOINT_DIR"
@@ -97,10 +98,15 @@ class DirectoryStore(ArtifactStore):
         self.root = root
 
     def path(self, project: str, run_id: str, kind: ArtifactKind) -> Path:
-        """Where the artifact lives: ``<root>/<project>/<run_id>.<kind>``."""
+        """Where the artifact lives: ``<root>/<project>/<run_id>.<kind>``.
+
+        :class:`ArtifactStoreError` for an invalid id or a path that leaves the root (also through a symlink)."""
         _check(project, run_id)
         root = self.root if self.root is not None else config.RUNS_DIR
-        return root / project / f"{run_id}.{kind}"
+        try:
+            return real_path_below(root, project, f"{run_id}.{kind}")
+        except ValueError:
+            raise ArtifactStoreError(t("runartifacts.path_escape", project=project, run_id=run_id, root=root)) from None
 
     def put(self, project: str, run_id: str, kind: ArtifactKind, data: bytes) -> None:
         _check(project, run_id, data)
