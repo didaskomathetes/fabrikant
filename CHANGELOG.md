@@ -485,6 +485,11 @@ All notable changes to fabrikant are documented here. The format follows
   after 0.3.0) would have pointed `ghcr.io/didaskomathetes/fabrikant:latest` back at the old line. `latest` is
   now set only for the highest `vX.Y.Z` release among the repository's tags (`scripts/release-latest.py`);
   pre-releases never get it (#145).
+- CLI commands no longer crash in environments without a resolvable username: `_cli_actor()` (the audit
+  name for `started_by`/`approved_by`) called `getpass.getuser()`, which raises `OSError` when neither
+  `USER`/`LOGNAME` env nor a passwd entry for the uid exists — exactly the k8s agent-sandbox case, where
+  it turned 14 CLI/decision tests red in sandboxed runs (e.g. the `sonar-main` scan). The audit name now
+  falls back to `cli:uid<uid>` (non-POSIX: `cli:unknown`) (#469).
 - Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
   key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
   so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
