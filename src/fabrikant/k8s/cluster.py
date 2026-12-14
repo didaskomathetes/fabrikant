@@ -35,6 +35,7 @@ _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the statu
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
+DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown, which it must not delay
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
 TRANSFER_TIMEOUT_S = 15 * 60  # an upload or a copy-out as a whole (up to sandbox.MAX_BUNDLE_BYTES)
 STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stderr
@@ -121,9 +122,9 @@ def wait_pod(
                 return result
 
 
-def _read(api: Any, namespace: str, name: str) -> Any:
+def _read(api: Any, namespace: str, name: str, timeout: float = API_TIMEOUT_S) -> Any:
     try:
-        return api.read_namespaced_pod(name, namespace, _request_timeout=API_TIMEOUT_S)
+        return api.read_namespaced_pod(name, namespace, _request_timeout=timeout)
     except ApiException as e:
         raise _api_error("read pod", e) from e
 
@@ -475,7 +476,7 @@ def pod_diagnostics(api: Any, namespace: str, name: str) -> str:
     `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
     step/failure they diagnose."""
     try:
-        summary = pod_status_summary(_read(api, namespace, name))
+        summary = pod_status_summary(_read(api, namespace, name, DIAGNOSTICS_TIMEOUT_S))
     except Exception as e:  # noqa: BLE001 - best effort, see docstring
         summary = f"pod status unavailable: {e}"
     return f"{name}:\n{summary}"

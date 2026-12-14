@@ -46,11 +46,11 @@ stdout/stderr unflushed. Every hang produced the same undiagnosable
    The flushed partial output and liveness counts go to the run log and, capped, the
    step record's `output`. At a one-shot step timeout that evidence now decides the
    class the way ADR 0035 prescribes for observable sessions: no bytes at all, or
-   none within the staleness window → `transient` (hanging session); bytes still
+   none within the effective staleness window (Decision 2, floor included) → `transient` (hanging session); bytes still
    flowing → `outcome` (still working). Without any snapshot the timeout stays
    `unknown` (ADR 0035 decision 4: no guess). The classification window is computed
-   once — `stale_after`, or the whole run when `stale_after: 0` opts out — and shared
-   by the observable and one-shot paths, so an opted-out but actively working
+   once per path — `stale_after` for observable sessions, the floored window of
+   Decision 2 for one-shot backends, the whole run when `stale_after: 0` opts out — so an opted-out but actively working
    observable session is not misclassified `transient` by a zero window.
 
 4. **Pod/execution diagnostics captured before the discard.** On a non-zero end the
@@ -81,6 +81,9 @@ the idle/byte evidence here is the in-run triage minimum, not a metrics system.
 
 ## Consequences
 
+- Known limitation: a step whose timeout is shorter than the staleness window (1800 s for
+  claude_code/opencode_cli, so the 900 s review steps of #427) gets evidence and a class,
+  but no restart: a step timeout is not retried inside the step.
 - A hang now leaves evidence in the run log *and* the run record: last CLI output,
   idle/byte counts, and the pod's status captured before its deletion — enough
   to triage (including "was the pod OOMKilled/restarted?") from the record alone,

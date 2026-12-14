@@ -35,11 +35,12 @@ import subprocess
 import threading
 import time
 import uuid
+from typing import TypedDict, cast
 
 from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
-from ..execution.port import Execution, ExecutionRequest
+from ..execution.port import DIAGNOSTICS_MARKER, Execution, ExecutionRequest
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
 from ..failures import ENVIRONMENT_EXIT_CODES
 from ..i18n import t
@@ -56,12 +57,19 @@ STDOUT_TAIL_CHARS = 4000
 # snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
 _CANCEL_DRAIN_JOIN_S = 2.0
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
-# Marker the Kubernetes client writes before its pod diagnostics on stderr
-# (`k8s/client.py` — keep the literals in sync; the client cannot import this module).
-POD_DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
 # Minimum effective staleness window for backends that can be silent while working
 # (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
 SILENT_TOOL_STALE_FLOOR_S = 1800
+
+
+class PartialOutput(TypedDict, total=False):
+    """What a one-shot session has printed so far, plus liveness and execution diagnostics."""
+
+    stdout_tail: str
+    stderr_tail: str
+    idle_s: float
+    output_bytes: int
+    execution_diagnostics: str
 
 
 def _pod_diagnostics_from_stderr(err: str) -> str:
@@ -71,8 +79,9 @@ def _pod_diagnostics_from_stderr(err: str) -> str:
     the status summary (OOMKilled/restartCount) can fall outside the tail when the
     pod-log part is long, and re-querying the pod after the client deleted it would
     only add misleading `… unavailable` lines (ADR 0081)."""
-    idx = err.find(POD_DIAGNOSTICS_MARKER)
-    return err[idx + len(POD_DIAGNOSTICS_MARKER) :].strip("\n") if idx >= 0 else ""
+    # The last occurrence: the client appends after the CLI's own output, which may quote the marker.
+    idx = err.rfind(DIAGNOSTICS_MARKER)
+    return err[idx + len(DIAGNOSTICS_MARKER) :].strip("\n") if idx >= 0 else ""
 
 
 def cap_tool_arg(value: object) -> object:
@@ -110,7 +119,11 @@ class _PipeDrain:
     tails, last-activity time, byte count — is available while it still runs: on a
     hang or timeout that partial output is the only evidence (issue #427), and the
     time since the last byte is the liveness signal for staleness. Processes without
-    readable `stdout`/`stderr` attributes (test fakes) fall back to `communicate()`."""
+    readable `stdout`/`stderr` attributes (test fakes) fall back to `communicate()`.
+
+    Only the snapshot tails are bounded. Both streams are retained in full until the
+    session ends, deliberately: `_parse` needs the whole stdout, and the error and
+    diagnostics detection read the whole stderr (as `communicate()` did)."""
 
     def __init__(self, proc: subprocess.Popen):
         self._lock = threading.Lock()
@@ -147,6 +160,9 @@ class _PipeDrain:
         try:
             while chunk := read1(65536):
                 self._append(err, chunk)
+        except BaseException as e:  # noqa: BLE001 — re-raised by `result()`
+            # Without this the thread would die alone and truncated output would pass as complete.
+            self._error = e
         finally:
             # communicate() closed the pipes after EOF; do the same so the
             # process's pipe ends are released promptly.
@@ -178,7 +194,7 @@ class _PipeDrain:
         except BaseException as e:  # noqa: BLE001 — re-raise in the caller thread
             self._error = e
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> PartialOutput:
         """Partial output so far: tails of both streams plus liveness (`idle_s`, `output_bytes`).
 
         Safe to call while the process runs; the tails are bounded to
@@ -190,10 +206,9 @@ class _PipeDrain:
             err = bytes(self._err[-STDERR_TAIL_CHARS * 4 :])
             idle_s = time.monotonic() - self._last_activity
             total = self._output_bytes
-        decode = lambda data, limit: _tail(data.decode(errors="replace"), limit)  # noqa: E731
         return {
-            "stdout_tail": decode(out, STDOUT_TAIL_CHARS),
-            "stderr_tail": decode(err, STDERR_TAIL_CHARS),
+            "stdout_tail": _tail(out.decode(errors="replace"), STDOUT_TAIL_CHARS),
+            "stderr_tail": _tail(err.decode(errors="replace"), STDERR_TAIL_CHARS),
             "idle_s": round(idle_s, 1),
             "output_bytes": total,
         }
@@ -275,6 +290,10 @@ class OneShotCliBackend:
         if self.stale_after <= 0:
             return None
         return max(self.stale_after, self._stale_after_min)
+
+    def stale_window(self) -> int | None:
+        """The effective staleness window (s) `poll` applies, floor included; None when disabled."""
+        return self._stale_after()
 
     @staticmethod
     def _execution_diagnostics(execution: Execution | None) -> str:
@@ -437,7 +456,7 @@ class OneShotCliBackend:
         # The diagnostics are fabrikant-added, not CLI stderr: parse without them (a
         # prose-only exit is only recognized on empty stderr — `opencode_cli._parse`),
         # while `_with_exit` below keeps the full stderr for `stderr_tail`.
-        parse_err = err.split(POD_DIAGNOSTICS_MARKER, 1)[0] if stderr_diagnostics else err
+        parse_err = err.rsplit(DIAGNOSTICS_MARKER, 1)[0] if stderr_diagnostics else err
         if execution is not None:
             # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
             # host whose changes remain after an error). As before the port, a missing result is not an
@@ -467,7 +486,7 @@ class OneShotCliBackend:
         return self._with_exit(parsed, rc, err)
 
     @staticmethod
-    def _empty_partial(idle: float) -> dict:
+    def _empty_partial(idle: float) -> PartialOutput:
         """An empty snapshot for a session without a drain (injected fake proc)."""
         return {"stdout_tail": "", "stderr_tail": "", "idle_s": round(float(idle), 1), "output_bytes": 0}
 
@@ -503,7 +522,7 @@ class OneShotCliBackend:
         DB (message event)."""
         return []
 
-    def partial_output(self, session_id: str) -> dict:
+    def partial_output(self, session_id: str) -> PartialOutput:
         """What the session printed before it ended/was cancelled (issue #427).
 
         The drain's live snapshot when available, otherwise the snapshot `cancel()`
@@ -513,14 +532,16 @@ class OneShotCliBackend:
         if not s:
             return {}
         drain = s.get("drain")
-        snap = drain.snapshot() if drain is not None else dict(s.get("partial") or {})
+        snap: PartialOutput = (
+            drain.snapshot() if drain is not None else cast(PartialOutput, dict(s.get("partial") or {}))
+        )
         if not snap.get("output_bytes") and s.get("partial"):
             stored = s["partial"]
-            snap = {**stored, **{k: v for k, v in snap.items() if v}}
+            snap = cast(PartialOutput, {**stored, **{k: v for k, v in snap.items() if v}})
         # Pod/execution diagnostics captured by cancel() before the discard (ADR 0081) are
         # not part of the drain snapshot — always carry them along.
         if stored_diag := (s.get("partial") or {}).get("execution_diagnostics"):
-            snap = {**snap, "execution_diagnostics": stored_diag}
+            snap["execution_diagnostics"] = stored_diag
         return snap
 
     def cancel(self, session_id: str, directory: str) -> None:

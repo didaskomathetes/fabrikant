@@ -9,10 +9,11 @@ import time
 
 from .. import config, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
-from ..backends._oneshot import POD_DIAGNOSTICS_MARKER, OneShotCliBackend
+from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
 from ..context import _cap, _substitute, step_workdir
+from ..execution.port import DIAGNOSTICS_MARKER
 from ..failures import (
     ConfigError,
     Failure,
@@ -232,8 +233,8 @@ def _emit_failure_evidence(emit, evidence: dict) -> str:
     stdout_tail = _redact(str(evidence.get("stdout_tail") or ""))
     stderr_tail = _redact(str(evidence.get("stderr_tail") or ""))
     diagnostics = _redact(str(evidence.get("execution_diagnostics") or ""))
-    if diagnostics and POD_DIAGNOSTICS_MARKER in stderr_tail:
-        stderr_tail = stderr_tail.split(POD_DIAGNOSTICS_MARKER, 1)[0].rstrip()
+    if diagnostics and DIAGNOSTICS_MARKER in stderr_tail:
+        stderr_tail = stderr_tail.rsplit(DIAGNOSTICS_MARKER, 1)[0].rstrip()
     if stdout_tail:
         emit("  agent stdout (end):")
         for line in stdout_tail.splitlines():
@@ -286,7 +287,7 @@ def _session_failed(last: dict, sid: str, usage: dict, emit) -> dict:
     # Record `output`: preferred tail (or model prose) *plus* the triage evidence
     # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
     tail = _emit_failure_evidence(emit, last)
-    model_output = str(last.get("model_output") or "")
+    model_output = _redact(str(last.get("model_output") or ""))
     # A prose failure's extracted prose wins over the raw stdout tail (JSONL events):
     # the caller (pr_review) parses its verdict from `output`, which concatenated
     # JSONL events would defeat — the tail still reaches the run log above.
@@ -658,6 +659,9 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 kind = progress.timeout_kind(now, window, observable=not isinstance(be, OneShotCliBackend))
                 if isinstance(be, OneShotCliBackend) and (live := _liveness(evidence)) is not None:
                     idle_s, nbytes = live
+                    # The window `poll` applies (silent-tool floor included): a session still
+                    # allowed to be silent there is not a hang here either.
+                    window = be.stale_window() or elapsed
                     kind = (
                         FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
                     )

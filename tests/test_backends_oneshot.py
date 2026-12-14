@@ -1,16 +1,23 @@
 """OneShotCliBackend: Pipe-Mechanik gegen einen ECHTEN Subprozess (kein Fake)."""
 
+import io
 import shutil
+import subprocess
 import sys
 import time
 import types
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from kubernetes.stream.ws_client import STDERR_CHANNEL
 
 from fabrikant import egress, sandbox
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, OneShotCliBackend
+from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr
 from fabrikant.execution import registry as runtime_registry
+from fabrikant.execution.exchange import ExchangeExecution
+from fabrikant.execution.port import DIAGNOSTICS_MARKER
 from fabrikant.runmodel import FailureKind
 
 # Deutlich größer als der Linux-Pipe-Puffer (64 KiB).
@@ -530,7 +537,6 @@ def test_pipe_drain_snapshot_bounds_tail_and_closes_pipes():
     """ADR 0081 nits: snapshot slices the bounded tail (not the whole buffer) and the
     reader threads close the pipes after EOF (like communicate() did) — streams
     without close() are tolerated. Covers the fallback-free incremental path."""
-    import subprocess
 
     from fabrikant.backends._oneshot import STDOUT_TAIL_CHARS, _PipeDrain
 
@@ -560,10 +566,10 @@ def test_pipe_drain_snapshot_bounds_tail_and_closes_pipes():
     drain = _PipeDrain(cast("subprocess.Popen", proc))  # duck-typed process double
     assert drain.join(timeout=5)
     snap = drain.snapshot()
-    assert snap["output_bytes"] == 20000 + len(b"\nEND-MARKER\n") + 9
-    assert snap["stdout_tail"].endswith("END-MARKER")
-    assert len(snap["stdout_tail"]) <= STDOUT_TAIL_CHARS
-    assert snap["stderr_tail"] == "err-line"
+    assert snap.get("output_bytes", 0) == 20000 + len(b"\nEND-MARKER\n") + 9
+    assert snap.get("stdout_tail", "").endswith("END-MARKER")
+    assert len(snap.get("stdout_tail", "")) <= STDOUT_TAIL_CHARS
+    assert snap.get("stderr_tail", "") == "err-line"
     assert out_stream.closed  # pipe closed after EOF
     out_b, err_b = drain.result()  # still functional after EOF close
     assert out_b.endswith(b"END-MARKER\n") and err_b == b"err-line\n"
@@ -606,7 +612,7 @@ def test_printing_session_is_not_stale_despite_total_age(tmp_path):
             time.sleep(0.1)
         assert time.monotonic() - started >= 2.5  # well past stale_after=1 of total age
         assert result["status"] == "running"
-        assert be.partial_output(sid)["output_bytes"] > 0
+        assert be.partial_output(sid).get("output_bytes", 0) > 0
     finally:
         be.cancel(sid, str(tmp_path))
 
@@ -622,8 +628,8 @@ def test_cancel_flushes_partial_output(tmp_path):
     assert _wait_for(lambda: "partial-stderr-marker" in be.partial_output(sid).get("stderr_tail", ""))
     be.cancel(sid, str(tmp_path))
     partial = be.partial_output(sid)
-    assert "partial-stdout-marker" in partial["stdout_tail"]
-    assert "partial-stderr-marker" in partial["stderr_tail"]
+    assert "partial-stdout-marker" in partial.get("stdout_tail", "")
+    assert "partial-stderr-marker" in partial.get("stderr_tail", "")
     assert "pod_diagnostics" not in partial
     assert execution.calls == ["discard"]
 
@@ -646,8 +652,10 @@ def test_cancel_captures_execution_diagnostics_before_discard(tmp_path):
     be.cancel(sid, str(tmp_path))
     partial = be.partial_output(sid)
     assert execution.calls == ["diagnostics", "discard"]  # captured before the pod is deleted
-    assert "OOMKilled" in partial["execution_diagnostics"] and "restartCount=1" in partial["execution_diagnostics"]
-    assert "partial-stdout-marker" in partial["stdout_tail"]
+    assert "OOMKilled" in partial.get("execution_diagnostics", "") and "restartCount=1" in partial.get(
+        "execution_diagnostics", ""
+    )
+    assert "partial-stdout-marker" in partial.get("stdout_tail", "")
 
 
 def test_failed_terminal_result_carries_stdout_tail(tmp_path):
@@ -681,7 +689,7 @@ def test_long_silent_tool_is_not_stale_below_the_floor(tmp_path):
     `stale_after` idle seconds it must not be killed while the backend's silent-tool
     floor (`_stale_after_min`, claude_code/opencode_cli) has not passed — a restart
     would only repeat the same silent step from scratch."""
-    floor_s = 3
+    floor_s = 600
 
     class _SilentToolBackend(_HangBackend):
         _stale_after_min = floor_s
@@ -692,8 +700,9 @@ def test_long_silent_tool_is_not_stale_below_the_floor(tmp_path):
     be.send_prompt(sid, "prompt", str(tmp_path))
     try:
         assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
-        time.sleep(1.8)  # idle > stale_after=1, still below the floor
-        assert be.partial_output(sid)["idle_s"] > 1
+        # Age the drain's clock instead of sleeping: idle > stale_after=1, far below the floor.
+        be._sessions[sid]["drain"]._last_activity = time.monotonic() - floor_s / 2
+        assert be.partial_output(sid).get("idle_s", 0) > 1
         assert be.poll(sid, str(tmp_path))["status"] == "running"
     finally:
         be.cancel(sid, str(tmp_path))
@@ -801,3 +810,38 @@ def test_unknown_session_partial_output_is_empty(tmp_path):
     be = _EnvBackend()
     be.create_task(str(tmp_path), "t")
     assert be.partial_output("no-such-session") == {}
+
+
+def test_client_diagnostics_are_recognised_by_the_backend(monkeypatch):
+    """Contract between the Kubernetes client and the one-shot backend: what the client writes on
+    stderr is what the backend splits off, also when the CLI itself quoted the marker before."""
+    from fabrikant.k8s import client, cluster
+
+    monkeypatch.setattr(cluster, "pod_diagnostics", lambda api, ns, name: "fab-exec:\nphase=Failed")
+    err = io.BytesIO()
+    err.write(f"the CLI quoted {DIAGNOSTICS_MARKER} itself\n".encode())
+    client._emit_diagnostics(None, "ns", "fab-exec", {STDERR_CHANNEL: err})
+    assert _pod_diagnostics_from_stderr(err.getvalue().decode()) == "fab-exec:\nphase=Failed"
+
+
+def test_reader_failure_is_raised_instead_of_returning_truncated_output():
+    class _Broken:
+        def read1(self, size):
+            raise OSError("read failed")
+
+        read = read1
+
+    proc = SimpleNamespace(stdout=_Broken(), stderr=io.BytesIO(b"x"), wait=lambda: 0)
+    with pytest.raises(OSError, match="read failed"):
+        _PipeDrain(cast(subprocess.Popen, proc)).result()
+
+
+def test_exchange_execution_delegates_diagnostics_to_the_transport():
+    def boom(session_id):
+        raise RuntimeError("down")
+
+    for fn, expected in ((lambda sid: f"status of {sid}", "status of s1"), (boom, ""), (None, "")):
+        transport = SimpleNamespace(**({"diagnostics": fn} if fn else {}))
+        execution = ExchangeExecution.__new__(ExchangeExecution)
+        vars(execution).update(transport=transport, exchange=SimpleNamespace(session_id="s1"))
+        assert execution.diagnostics() == expected

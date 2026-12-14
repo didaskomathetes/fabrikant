@@ -33,7 +33,7 @@ from kubernetes.stream.ws_client import STDERR_CHANNEL, STDOUT_CHANNEL
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .. import sandbox
-from ..execution.port import EX_UNAVAILABLE
+from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE
 from ..i18n import t
 from . import cluster, manifests
 from .request import PodRequest, pod_name
@@ -159,9 +159,7 @@ def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[b
     if not text:
         return
     try:
-        # Marker literal must match `backends._oneshot.POD_DIAGNOSTICS_MARKER` (no import:
-        # this client process must not pull the backend registry in).
-        sink.write(f"fabrikant pod diagnostics:\n{text}\n".encode(errors="replace"))
+        sink.write(f"{DIAGNOSTICS_MARKER}\n{text}\n".encode(errors="replace"))
         sink.flush()
     except OSError:
         pass

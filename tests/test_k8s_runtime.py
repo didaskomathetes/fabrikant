@@ -974,6 +974,25 @@ def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monk
     assert err2.getvalue() == b"" and "read-pod" not in [c[0] for c in fake2.calls]
 
 
+def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def broken(*args):
+        raise cluster.ClusterError("stream lost")
+
+    monkeypatch.setattr(cluster, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterError, match="stream lost"):
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert "OOMKilled" in err.getvalue().decode() and fake.calls[-1][0] == "delete"
+
+
 def test_execute_without_result_writes_none_and_deletes_the_pod_on_failure(tmp_path, monkeypatch):
     bundle = tmp_path / "base.bundle"
     bundle.write_bytes(b"B")

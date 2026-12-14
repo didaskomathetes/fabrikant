@@ -274,6 +274,45 @@ def test_agent_step_stale_after_zero_reaches_backend(monkeypatch):
     assert res["ok"] is True
 
 
+@pytest.mark.parametrize(("floor", "expected"), [(0, "transient"), (1800, "outcome")])
+def test_agent_timeout_classification_uses_the_floored_window(monkeypatch, floor, expected):
+    """A session that printed and then was silent for 1000 s hung by the step's 900 s window, but not
+    for a backend whose silent-tool floor still allows that silence."""
+
+    class _SilentCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+        _stale_after_min = floor
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {"stdout_tail": "tick", "stderr_tail": "", "idle_s": 1000.0, "output_bytes": 4}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _SilentCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1200.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {"name": "agent", "backend": "claude_code", "prompt": "hallo", "model": "m", "timeout": 1100}
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["failure_kind"] == expected
+
+
 def test_agent_timeout_still_printing_is_outcome(monkeypatch):
     """ADR 0035/0081: bytes still flowing at the timeout means the agent was working —
     `outcome` (does not fit the time budget), not `transient`/`unknown`."""

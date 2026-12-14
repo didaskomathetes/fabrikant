@@ -52,6 +52,11 @@ from ..failures import EX_TEMPFAIL
 EX_UNAVAILABLE = EX_TEMPFAIL
 
 
+# Written on stderr before execution diagnostics by a runtime whose client process can only report them
+# there (Kubernetes, ADR 0081); the backend splits them off again.
+DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
+
+
 @dataclass(frozen=True)
 class ExecutionRequest:
     """What to run where: the command, the workspace directory and the command's environment.
