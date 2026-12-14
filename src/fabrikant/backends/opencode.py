@@ -487,7 +487,7 @@ class OpenCodeBackend:
         """Complete assistant dialog `[{info, parts}]` (oldest first).
 
         Serves the run log: the agent step emits new messages live, so
-        prompt answers + tool calls end up in `runs/<project>/<id>.log`.
+        prompt answers + tool calls end up in the run log (via `emit`, ADR 0083).
         """
         return self._require_api().fetch_messages(session_id, directory)
 
