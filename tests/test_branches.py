@@ -107,6 +107,30 @@ def test_legacy_rename_failure_is_suppressed(state_dir, monkeypatch):
     assert branches.load_overrides() == {"a": "main"}
 
 
+def test_legacy_import_skips_empty_project_entry(state_dir):
+    # A malformed "" project must not abort the import (DB CHECK) — the rest still lands.
+    (state_dir / LEGACY).write_text(json.dumps({"": "main", "a": "dev"}))
+    assert branches.load_overrides() == {"a": "dev"}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
+def test_legacy_import_store_error_is_retried_not_skipped(state_dir, monkeypatch):
+    # A transient store error: not marked imported, file not renamed — the next call retries.
+    (state_dir / LEGACY).write_text(json.dumps({"a": "main"}))
+
+    def _boom(path):
+        raise RunStoreError("transient DB failure")
+
+    original = branches._import_legacy
+    monkeypatch.setattr(branches, "_import_legacy", _boom)
+    assert branches.load_overrides() == {}
+    assert (state_dir / LEGACY).is_file()
+    assert not (state_dir / "branch-overrides.json.migrated").exists()
+    monkeypatch.setattr(branches, "_import_legacy", original)
+    assert branches.load_overrides() == {"a": "main"}
+    assert (state_dir / "branch-overrides.json.migrated").is_file()
+
+
 def test_save_override_empty_branch_or_project_raises(state_dir):
     # Store CHECK constraints (project/branch <> '') surface as RunStoreError; the API rejects empties earlier.
     with pytest.raises(RunStoreError):

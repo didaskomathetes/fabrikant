@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import config
 from .i18n import t
-from .runstore import STORE
+from .runstore import STORE, RunStoreError
 from .specs import load_projects
 
 ACTIVE, PAUSED, DISABLED = "active", "paused", "disabled"
@@ -57,23 +57,28 @@ def _ensure_imported() -> None:
     """One-off import of the legacy JSON state/audit files into the store (then rename aside).
 
     Runs on first use per process (guarded; cross-process races are harmless: state rows are
-    ``if_absent``, the audit import is keyed-idempotent in the store, and the rename is
-    best-effort). A broken legacy file imports as empty — the
-    pre-store behaviour — and is still renamed aside so it cannot shadow the store."""
+    written with an atomic ``if_absent`` upsert, the audit import is serialised in the store
+    (advisory lock) and keyed-idempotent, and the rename is best-effort). A broken/unreadable
+    legacy file imports as empty — the pre-store behaviour — and is still renamed aside so it
+    cannot shadow the store. A store error (e.g. a transient DB failure) is different: the path
+    is **not** recorded as imported and the file is **not** renamed, so the next call retries
+    the import instead of silently skipping it for this process's lifetime."""
     for path in (_states_path(), _audit_path()):
         if path in _imported or not path.is_file():
             continue
         with _lock:
             if path in _imported or not path.is_file():
                 continue
-            _imported.add(path)
             try:
                 if path == _states_path():
                     _import_legacy_states(path)
                 else:
                     _import_legacy_audit(path)
+            except RunStoreError:
+                continue  # transient store failure: retry on the next call (not marked, not renamed)
             except OSError:
-                pass  # unreadable legacy file: store stays authoritative (next process retries)
+                pass  # unreadable legacy file: imports as empty, renamed aside below
+            _imported.add(path)
             with contextlib.suppress(OSError):
                 path.rename(path.with_suffix(path.suffix + ".migrated"))
 
@@ -89,6 +94,8 @@ def _import_legacy_states(path: Path) -> None:
         if not isinstance(entry, dict) or entry.get("state") not in (PAUSED, DISABLED):
             continue
         project, _, loop = str(key).partition("/")
+        if not project:
+            continue  # malformed key ("" or "/loop"): skip instead of aborting the whole import
         until = entry.get("until")
         STORE.loop_state_put(
             project,

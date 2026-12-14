@@ -363,6 +363,35 @@ def test_legacy_files_imported_once_into_store(proj):
     assert pause.get_state("p", "l")["state"] == "disabled"
 
 
+def test_legacy_import_skips_empty_project_keys(proj):
+    """Malformed keys ("", "/l") must not abort the import (DB CHECK) — valid entries still land."""
+    pause._states_path().parent.mkdir(parents=True)
+    pause._states_path().write_text(
+        json.dumps({"": {"state": "paused"}, "/l": {"state": "disabled"}, "p/l": {"state": "paused"}})
+    )
+    assert pause.get_state("p", "l")["state"] == "paused"
+    assert pause._states_path().with_suffix(".json.migrated").is_file()
+
+
+def test_legacy_import_store_error_is_retried_not_skipped(proj, monkeypatch):
+    """A transient store error: not marked imported, file not renamed — the next call retries."""
+    from fabrikant.runstore import RunStoreError
+
+    pause._states_path().parent.mkdir(parents=True)
+    pause._states_path().write_text(json.dumps({"p/l": {"state": "paused"}}))
+
+    def _boom(path):
+        raise RunStoreError("transient DB failure")
+
+    original = pause._import_legacy_states
+    monkeypatch.setattr(pause, "_import_legacy_states", _boom)
+    assert pause.get_state("p", "l")["state"] == "active"  # store (empty) stays authoritative, no raise
+    assert pause._states_path().is_file() and not pause._states_path().with_suffix(".json.migrated").exists()
+    monkeypatch.setattr(pause, "_import_legacy_states", original)
+    assert pause.get_state("p", "l")["state"] == "paused"
+    assert pause._states_path().with_suffix(".json.migrated").is_file()
+
+
 def test_state_lives_in_shared_store(proj):
     """Another instance's write (direct store change) is visible — the file is no longer read."""
     from fabrikant.runstore import STORE

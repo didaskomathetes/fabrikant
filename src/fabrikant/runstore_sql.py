@@ -57,6 +57,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    text,
     true,
     tuple_,
     update,
@@ -815,25 +816,16 @@ class SqlRunStore(BaseRunStore):
     ) -> bool:
         loop_col = loop or ""
         with self.write_tx() as conn:
-            exists = (
-                conn.execute(
-                    select(loop_states.c.project).where(
-                        loop_states.c.project == project, loop_states.c.loop == loop_col
-                    )
-                ).first()
-                is not None
-            )
-            if exists and if_absent:
-                return False
-            if exists:
-                conn.execute(
-                    update(loop_states)
-                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
-                    .values(state=state, until=until)
-                )
+            # Atomic upsert: two concurrent importers cannot both insert (check-then-insert could
+            # raise on the PK); ``if_absent`` keeps the existing row (the legacy import's rule).
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(loop_states).values(project=project, loop=loop_col, state=state, until=until)
+            index = [loop_states.c.project, loop_states.c.loop]
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=index)
             else:
-                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
-        return True
+                stmt = stmt.on_conflict_do_update(index_elements=index, set_={"state": state, "until": until})
+            return conn.execute(stmt).rowcount > 0
 
     def loop_state_changes(self) -> list[dict[str, Any]]:
         with self.read_tx() as conn:
@@ -857,7 +849,9 @@ class SqlRunStore(BaseRunStore):
         inserted again — a second instance (or a restart after a failed rename
         of the legacy file) re-importing the same file adds no duplicates,
         while legitimately identical records inside one import keep their
-        multiplicity (counted against the stored rows)."""
+        multiplicity (counted against the stored rows). Concurrent imports are
+        serialised (PostgreSQL advisory xact lock; SQLite BEGIN IMMEDIATE), so
+        two instances starting together cannot both pass the check."""
         if not records:
             return
         rows = [
@@ -865,12 +859,12 @@ class SqlRunStore(BaseRunStore):
                 "ts": str(rec.get("ts") or ""),
                 "actor": str(rec.get("actor") or ""),
                 "project": str(rec.get("project") or ""),
-                "loop": rec.get("loop") or None,
+                "loop": str(rec.get("loop")) if rec.get("loop") else None,
                 "from_state": str(rec.get("from"))
                 if str(rec.get("from")) in ("active", "paused", "disabled")
                 else "active",
                 "to_state": str(rec.get("to")) if str(rec.get("to")) in ("active", "paused", "disabled") else "active",
-                "until": rec.get("until") or None,
+                "until": str(rec.get("until")) if rec.get("until") else None,
             }
             for rec in records
             if isinstance(rec, dict) and rec.get("project")
@@ -890,6 +884,12 @@ class SqlRunStore(BaseRunStore):
             )
 
         with self.write_tx() as conn:
+            if conn.dialect.name == "postgresql":
+                # Serialise concurrent importers across instances: on READ COMMITTED two instances
+                # could both read "nothing stored" and both insert. The xact advisory lock is held
+                # until commit, so the second importer reads the first one's rows. (SQLite writers
+                # are already serialised by BEGIN IMMEDIATE; ``hashtext`` is stable per database.)
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('fabrikant.loop_state_changes_import'))"))
             stored: Counter[tuple[Any, ...]] = Counter(
                 _key(r)
                 for r in conn.execute(
@@ -922,19 +922,14 @@ class SqlRunStore(BaseRunStore):
 
     def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
         with self.write_tx() as conn:
-            exists = (
-                conn.execute(select(branch_overrides.c.project).where(branch_overrides.c.project == project)).first()
-                is not None
-            )
-            if exists and if_absent:
-                return False
-            if exists:
-                conn.execute(
-                    update(branch_overrides).where(branch_overrides.c.project == project).values(branch=branch)
-                )
+            # Atomic upsert (as in :meth:`loop_state_put`): concurrent importers cannot race the PK.
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(branch_overrides).values(project=project, branch=branch)
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=[branch_overrides.c.project])
             else:
-                conn.execute(insert(branch_overrides).values(project=project, branch=branch))
-        return True
+                stmt = stmt.on_conflict_do_update(index_elements=[branch_overrides.c.project], set_={"branch": branch})
+            return conn.execute(stmt).rowcount > 0
 
     def branch_override_delete(self, project: str) -> bool:
         with self.write_tx() as conn:

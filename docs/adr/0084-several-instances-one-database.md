@@ -80,10 +80,13 @@ worktree, and "running at start means dead" stays replaced by the lease (#51).
 
 This ADR accompanies the step that moves **pause states (migration 0017) and
 branch overrides (migration 0018)** into the store (ADR 0019/0004 amendments
-2026-12-14). Those two kinds are shared by every instance on the database from
-that step. The remaining kinds are deliberately **not** moved by it; #86 stays
-open and each kind below is a follow-up issue with its own migration and PR
-("one kind at a time"), in this order:
+2026-12-14). **This step is part of #86 — it does not resolve #86.** Those two
+kinds are shared by every instance on the database from that step. The remaining
+kinds are deliberately **not** moved by it; #86's acceptance ("move the remaining
+state, one kind at a time") stays unmet until every kind below has moved, so #86
+stays open. Each kind below needs its own follow-up issue (still to be filed —
+none exists yet) with its own migration and PR ("one kind at a time"), in this
+order:
 
 | Kind | Lives today | Follow-up |
 |---|---|---|

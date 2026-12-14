@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import config
 from .gitenv import hardened_git_env
-from .runstore import STORE
+from .runstore import STORE, RunStoreError
 
 _imported: set[Path] = set()  # legacy files already imported by this process
 
@@ -32,16 +32,22 @@ def _ensure_imported() -> None:
     """One-off import of the legacy JSON file into the store (then rename aside).
 
     Runs on first use per process; cross-process races are harmless (rows are
-    ``if_absent`` and the rename is best-effort). A broken legacy file imports
-    as empty — the pre-store behaviour — and is still renamed aside so it
-    cannot shadow the store."""
+    written with an atomic ``if_absent`` upsert and the rename is best-effort).
+    A broken/unreadable legacy file imports as empty — the pre-store behaviour
+    — and is still renamed aside so it cannot shadow the store. A store error
+    (e.g. a transient DB failure) is different: the path is **not** recorded
+    as imported and the file is **not** renamed, so the next call retries the
+    import instead of silently skipping it for this process's lifetime."""
     path = _overrides_path()
     if path in _imported or not path.is_file():
         return
-    _imported.add(path)
-    # Unreadable legacy file: store stays authoritative (next process retries).
-    with contextlib.suppress(OSError):
+    try:
         _import_legacy(path)
+    except RunStoreError:
+        return  # transient store failure: retry on the next call (not marked, not renamed)
+    except OSError:
+        pass  # unreadable legacy file: imports as empty (pre-store behaviour), renamed aside below
+    _imported.add(path)
     with contextlib.suppress(OSError):
         path.rename(path.with_suffix(path.suffix + ".migrated"))
 
@@ -54,7 +60,9 @@ def _import_legacy(path: Path) -> None:
     if not isinstance(data, dict):
         return
     for project, branch in data.items():
-        if isinstance(project, str) and isinstance(branch, str) and branch:
+        # Skip malformed entries (empty project/branch): one bad row must not abort the import
+        # (the DB CHECK would raise otherwise — the pre-store code simply ignored such entries).
+        if isinstance(project, str) and project and isinstance(branch, str) and branch:
             STORE.branch_override_put(project, branch, if_absent=True)
 
 
