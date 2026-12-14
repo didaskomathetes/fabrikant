@@ -547,6 +547,19 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_STORE",
+        _R,
+        "Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run "
+        "store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `file`",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_DIR",
+        _R,
+        "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar(

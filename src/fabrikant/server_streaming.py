@@ -18,7 +18,7 @@ from typing import Any
 from . import config, sessionlog, stream
 from .i18n import t
 from .i18n import t as _t
-from .runs import get_run, get_run_log_path
+from .runs import get_run, run_log_exists
 
 
 def serve_static(handler: Any, rel: str, web_dir: Path | None = None) -> None:
@@ -55,8 +55,8 @@ def serve_run_stream(handler: Any, rid: str) -> None:
 
     Reconnect via ``Last-Event-ID`` (header, otherwise ``?offset=``) = byte offset."""
     project = handler._query_param("project")
-    # Only check existence (path), do not read the whole log file.
-    if get_run(rid, project) is None and get_run_log_path(rid, project) is None:
+    # Only check existence (through the run log port, ADR 0083), do not read the whole log.
+    if get_run(rid, project) is None and not run_log_exists(rid, project):
         handler._json({"error": t("api.run_not_found")}, 404)
         return
     offset = stream.parse_offset(handler.headers.get("Last-Event-ID") or handler._query_param("offset"))

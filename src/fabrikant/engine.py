@@ -1137,8 +1137,11 @@ def _run_loop(
 
     def emit(msg: str):
         line = _redact(f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {msg}")
-        with config._log_lock, open(run_dir / f"{run_id}.log", "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        # Through the run log port (ADR 0083): file next to the store by default, the database when an
+        # orchestrator elsewhere writes it (Kubernetes) — the bytes (and the cap aside) are identical.
+        from .runlog import configured_store
+
+        configured_store().append_text(project_name, run_id, line + "\n")
 
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.

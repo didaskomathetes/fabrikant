@@ -76,6 +76,8 @@ erDiagram
    switched via a DB URL.
 7. **One source of truth:** The DB replaces run JSON and `sessionlog.db`. Run logs, secrets,
    specs and the agent state files in the worktree remain files.
+   *(Amended 2026-12-14 by ADR 0083, proposed: run logs go through a run-log port — file by default,
+   database on Kubernetes (ADR 0075 stage 2); secrets, specs and agent state files remain files.)*
 8. **Migration:** one-off import of the existing runs with a dry-run report; JSON is archived,
    no dual write.
 

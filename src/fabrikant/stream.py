@@ -1,6 +1,6 @@
 """Live stream of a run via server-sent events (``GET /api/run/<id>/stream``).
 
-The run log (``runs/<project>/<id>.log``) is read tail-like and pushed in
+The run log is read through the run log port (ADR 0083; file or database store) tail-like and pushed in
 complete lines; status changes come from the run record. Every
 ``log`` event carries as ``id`` the byte offset *after* the line — a reconnect
 with ``Last-Event-ID`` resumes exactly there (no duplicates). Every payload
@@ -16,7 +16,8 @@ from pathlib import Path
 
 from . import secrets
 from .i18n import t
-from .runs import get_run, get_run_log_path
+from .runlog import RunLogStore, configured_store
+from .runs import get_run
 from .secrets import _redact
 
 POLL_INTERVAL_S = 0.5  # Log-/Status-Polling serverseitig (Ziel: < 2 s Latenz)
@@ -131,6 +132,40 @@ def read_chunk(path: Path | None, offset: int, final: bool = False) -> tuple[str
     return text, new_offset
 
 
+def _read_port_lines(store: RunLogStore, project: str | None, run_id: str, offset: int, final: bool) -> bytes:
+    """Bytes from ``offset`` to the last line boundary, read through the run log port (ADR 0083).
+
+    Same window contract as :func:`_read_lines`: at most ``READ_BYTES`` per window (``+1`` byte probes for
+    end-of-log), only a single longer line enlarges it."""
+    buf = bytearray()
+    pos = offset
+    while True:
+        block = store.read_from(project, run_id, pos, limit=READ_BYTES + 1)
+        eof = len(block) <= READ_BYTES
+        scan_from = len(buf)
+        buf += block
+        pos += len(block)
+        cut = buf.rfind(b"\n", scan_from) + 1
+        if cut:
+            return bytes(buf) if final and eof else bytes(buf[:cut])
+        if eof:
+            return bytes(buf) if final else b""
+
+
+def _read_port_chunk_with_offsets(
+    store: RunLogStore, project: str | None, run_id: str, offset: int, final: bool = False
+) -> tuple[str, int, list[int]]:
+    """Port form of :func:`_read_chunk_with_offsets`: (redacted text, new offset, boundaries)."""
+    try:
+        raw = _read_port_lines(store, project, run_id, offset, final)
+    except Exception:  # a store hiccup must not kill the stream; the next poll retries
+        return "", offset, []
+    if not raw:
+        return "", offset, []
+    text, boundaries = _redact_with_offsets(raw.decode("utf-8", errors="replace"), offset)
+    return text, offset + len(raw), boundaries
+
+
 def _status(run_id: str, project: str | None) -> str | None:
     try:
         rec = get_run(run_id, project)
@@ -163,9 +198,10 @@ def iter_run_events(
             last_status = status
             yield sse("status", {"status": status})
             last_sent = clock()
-        while True:  # Log leerlesen (in Chunks)
-            path = get_run_log_path(run_id, project)
-            text, new_offset, boundaries = _read_chunk_with_offsets(path, offset, final=done)
+        while True:  # Log leerlesen (in Chunks), durch den Run-Log-Port (ADR 0083)
+            text, new_offset, boundaries = _read_port_chunk_with_offsets(
+                configured_store(), project, run_id, offset, final=done
+            )
             if new_offset == offset:
                 break
             offset = new_offset

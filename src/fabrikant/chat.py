@@ -142,10 +142,11 @@ _rewake: dict[str, DecisionRequest] = {}
 
 
 def _append_run_log(project: str, run_id: str, message: str) -> None:
-    """Append a message to a run's file log."""
+    """Append a message to a run's log (through the run log port, ADR 0083)."""
+    from .runlog import configured_store
+
     line = f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {message}"
-    with config._log_lock, open(config.RUNS_DIR / project / f"{run_id}.log", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    configured_store().append_text(project, run_id, line + "\n")
 
 
 def _revoke_approval(project: str, run_id: str) -> None:
@@ -741,15 +742,12 @@ def _chat(
         if len(parts) < 2:
             return t("chat.log_format")
         rid = parts[1]
-        f = None
-        if config.RUNS_DIR.is_dir():
-            for d in config.RUNS_DIR.iterdir():
-                if (d / f"{rid}.log").is_file():
-                    f = d / f"{rid}.log"
-                    break
-        if not f:
+        from .runs import get_run_log
+
+        log_text = get_run_log(rid)
+        if log_text is None:
             return t("chat.log_not_found", run_id=rid)
-        return "```\n" + "\n".join(f.read_text(encoding="utf-8").splitlines()[-40:]) + "\n```"
+        return "```\n" + "\n".join(log_text.splitlines()[-40:]) + "\n```"
     if low.startswith(("approve ", "freigeben ", "reject ", "ablehnen ")):
         # Nothing is decided by a chat message (ADR proposal 0078, decision 5): the chat links where it is decided.
         rid = _arg(parts)

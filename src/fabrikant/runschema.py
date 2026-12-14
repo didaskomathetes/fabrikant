@@ -514,3 +514,31 @@ run_artifact_chunks = Table(
     CheckConstraint("kind <> ''", name="kind_not_empty"),
     CheckConstraint("seq >= 0", name="seq_non_negative"),
 )
+
+# Run log in the store (ADR 0083, amending ADR 0034 decision 7; the ``database`` adapter of
+# :mod:`fabrikant.runlog`): a run's raw log as ordered ``BLOB``/``bytea`` chunks. ``run_log_heads`` is the
+# append serialisation point (next chunk sequence + total byte size, locked in the append transaction) so
+# concurrent appends from the orchestrator and the server cannot interleave or reuse a sequence. No foreign
+# key to ``runs``: a log line can be appended before the run record exists (queued placeholder, rejection).
+run_log_heads = Table(
+    "run_log_heads",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("project", Text, nullable=False),
+    Column("next_seq", Integer, nullable=False),
+    Column("size", Integer, nullable=False),
+    CheckConstraint("run_id <> ''", name="id_not_empty"),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("next_seq >= 0", name="next_seq_non_negative"),
+    CheckConstraint("size >= 0", name="size_non_negative"),
+)
+
+run_log_chunks = Table(
+    "run_log_chunks",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+Index("ix_run_log_heads_project", run_log_heads.c.project)

@@ -135,10 +135,13 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[Ch
     # pattern-based redaction of secrets and PII (ADR 0026) — single call point for all
     # channels. A trigger outage has no run log.
     tail = ""
-    logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log" if record.get("id") else None
-    if logf is not None and logf.is_file():
-        tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-15:])
-        tail = redact_alert_text(tail)
+    if record.get("id"):
+        from ..runs import get_run_log
+
+        log_text = get_run_log(record["id"], record.get("project"))
+        if log_text is not None:
+            tail = "\n".join(log_text.splitlines()[-15:])
+            tail = redact_alert_text(tail)
     payload = {
         "event": ev,
         "projekt": record["project"],
