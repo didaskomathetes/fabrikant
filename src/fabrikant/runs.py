@@ -1,7 +1,8 @@
 """Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
 Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
-only). Run logs (``runs/<project>/<id>.log``) remain files."""
+only). Run logs go through the run log port (:mod:`fabrikant.runlog`, ADR 0083): files
+(``runs/<project>/<id>.log``) by default, the database (``run_log_*`` tables) on Kubernetes."""
 
 from __future__ import annotations
 
@@ -836,13 +837,15 @@ def show_run(run_id: str, project: str | None = None) -> str | None:
 
 
 def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
-    """Path of the log file (`runs/<project>/<id>.log`); None on invalid id/project or missing file.
+    """Path of the log file (`<runs>/<project>/<id>.log`, or under `FABRIKANT_RUN_LOG_DIR`); None on
+    invalid id/project or missing file.
 
-    File adapter only (ADR 0083): with the ``database`` store there is no path — use :func:`get_run_log`
-    or :func:`run_log_exists`."""
-    from .runlog import FileRunLogStore
+    Resolved through the configured store (ADR 0083): only the ``file`` adapter has a path — with the
+    ``database`` store there is none, use :func:`get_run_log` or :func:`run_log_exists`."""
+    from .runlog import FileRunLogStore, configured_store
 
-    return FileRunLogStore().find_path(project, run_id)
+    store = configured_store()
+    return store.find_path(project, run_id) if isinstance(store, FileRunLogStore) else None
 
 
 def run_log_exists(run_id: str, project: str | None = None) -> bool:

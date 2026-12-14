@@ -516,7 +516,8 @@ run_artifact_chunks = Table(
 )
 
 # Run log in the store (ADR 0083, amending ADR 0034 decision 7; the ``database`` adapter of
-# :mod:`fabrikant.runlog`): a run's raw log as ordered ``BLOB``/``bytea`` chunks. ``run_log_heads`` is the
+# :mod:`fabrikant.runlog`): a run's raw log as ordered, coalesced ``BLOB``/``bytea`` chunks, each with its
+# byte ``start_offset`` so a read from an offset starts at the containing chunk. ``run_log_heads`` is the
 # append serialisation point (next chunk sequence + total byte size, locked in the append transaction) so
 # concurrent appends from the orchestrator and the server cannot interleave or reuse a sequence. No foreign
 # key to ``runs``: a log line can be appended before the run record exists (queued placeholder, rejection).
@@ -538,7 +539,9 @@ run_log_chunks = Table(
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("seq", Integer, primary_key=True),
+    Column("start_offset", Integer, nullable=False),
     Column("data", LargeBinary, nullable=False),
     CheckConstraint("seq >= 0", name="seq_non_negative"),
+    CheckConstraint("start_offset >= 0", name="start_offset_non_negative"),
 )
 Index("ix_run_log_heads_project", run_log_heads.c.project)

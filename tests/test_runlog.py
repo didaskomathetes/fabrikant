@@ -12,7 +12,7 @@ import pytest
 from helpers import put_run
 
 from fabrikant import runartifacts, runlog, stream
-from fabrikant.runs import get_run_log, run_log_exists
+from fabrikant.runs import get_run, get_run_log, get_run_log_path, run_log_exists
 
 PROJECT = "demo"
 RID = "20261214T000000Z-log"
@@ -82,6 +82,60 @@ def test_large_append_spans_chunks(log, monkeypatch):
     assert log.append(PROJECT, RID, data) == len(data)
     assert log.read_from(PROJECT, RID) == data
     assert log.read_from(PROJECT, RID, offset=7, limit=9) == data[7:16]
+
+
+def test_database_small_appends_coalesce_into_chunks(monkeypatch):
+    """Per-line appends must not become one row each (ADR 0083): they fill the tail chunk, and a
+    read from an offset starts at the chunk containing it."""
+    import math
+
+    from sqlalchemy import func, select
+
+    from fabrikant.runschema import run_log_chunks
+    from fabrikant.runstore import STORE
+
+    monkeypatch.setattr(runlog, "CHUNK_BYTES", 16)
+    store = runlog.DatabaseRunLogStore()
+    expected = b"".join(f"line {i}\n".encode() for i in range(20))
+    for i in range(20):
+        store.append(PROJECT, RID, f"line {i}\n".encode())
+    assert store.read_from(PROJECT, RID) == expected
+    assert store.read_from(PROJECT, RID, offset=17, limit=9) == expected[17:26]
+    with STORE.backend().engine.connect() as conn:
+        rows = conn.execute(
+            select(run_log_chunks.c.start_offset, func.length(run_log_chunks.c.data))
+            .where(run_log_chunks.c.run_id == RID)
+            .order_by(run_log_chunks.c.seq)
+        ).all()
+    assert len(rows) == math.ceil(len(expected) / 16)  # coalesced, not 20 rows
+    assert [int(r[0]) for r in rows] == [16 * i for i in range(len(rows))]
+    assert all(int(r[1]) == 16 for r in rows[:-1])  # only the last chunk may be short
+
+
+def test_get_run_log_path_resolves_the_configured_store(tmp_path, monkeypatch):
+    monkeypatch.setenv(runlog.DIR_ENV, str(tmp_path / "logs"))
+    monkeypatch.setenv(runlog.STORE_ENV, "file")
+    runlog.configured_store().append_text(PROJECT, RID, "x\n")
+    assert get_run_log_path(RID, PROJECT) == tmp_path / "logs" / PROJECT / f"{RID}.log"
+    monkeypatch.setenv(runlog.STORE_ENV, "database")
+    assert get_run_log_path(RID, PROJECT) is None  # the database adapter has no path
+
+
+def test_engine_persists_the_run_when_the_log_is_at_the_cap(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """RunLogTooLarge in emit must stop appending, not abort the run (ADR 0083): the record is
+    still written with its final status instead of staying ``running``."""
+    from fabrikant.engine import run_loop
+
+    monkeypatch.setattr(runlog, "MAX_BYTES", 10)
+    root = tmp_path / "root-cap"
+    root.mkdir()
+    (projects_dir / "caprun.fabrikant.yaml").write_text(
+        f"name: caprun\nroot: {root}\nloops:\n  s:\n    steps:\n      - name: hi\n        type: shell\n        cmd: echo hi\n"
+    )
+    rec = run_loop("caprun", "s")
+    assert rec["status"] == "pass"
+    persisted = get_run(rec["id"], "caprun")
+    assert persisted is not None and persisted["status"] == "pass"
 
 
 def test_close_and_context_manager(log):

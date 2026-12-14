@@ -1135,13 +1135,23 @@ def _run_loop(
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""))
     log.start()  # INSERT OR IGNORE — on resume the session already exists
 
+    log_full = False  # the run log hit its size cap: stop appending, never fail the run over the log
+
     def emit(msg: str):
+        nonlocal log_full
+        if log_full:
+            return
         line = _redact(f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {msg}")
         # Through the run log port (ADR 0083): file next to the store by default, the database when an
         # orchestrator elsewhere writes it (Kubernetes) — the bytes (and the cap aside) are identical.
-        from .runlog import configured_store
+        from .runlog import RunLogTooLarge, configured_store
 
-        configured_store().append_text(project_name, run_id, line + "\n")
+        try:
+            configured_store().append_text(project_name, run_id, line + "\n")
+        except RunLogTooLarge:
+            # At the cap nothing more lands (and this emit, also from the abort handler below, must
+            # not escape): the run record is still persisted, only the trailing log lines are lost.
+            log_full = True
 
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.

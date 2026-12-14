@@ -37,8 +37,10 @@ def upgrade() -> None:
         "run_log_chunks",
         sa.Column("run_id", sa.Text(), nullable=False),
         sa.Column("seq", sa.Integer(), nullable=False),
+        sa.Column("start_offset", sa.Integer(), nullable=False),
         sa.Column("data", sa.LargeBinary(), nullable=False),
         sa.CheckConstraint("seq >= 0", name=op.f("ck_run_log_chunks_seq_non_negative")),
+        sa.CheckConstraint("start_offset >= 0", name=op.f("ck_run_log_chunks_start_offset_non_negative")),
         sa.PrimaryKeyConstraint("run_id", "seq", name=op.f("pk_run_log_chunks")),
     )
 

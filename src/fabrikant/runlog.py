@@ -32,7 +32,8 @@ STORE_ENV = "FABRIKANT_RUN_LOG_STORE"
 DIR_ENV = "FABRIKANT_RUN_LOG_DIR"
 #: Per-run size cap of the raw log (ADR 0083): appends beyond it fail instead of growing a store unbounded.
 MAX_BYTES = 64 * 1024 * 1024
-#: Size of one ``database`` chunk (one row of ``run_log_chunks``).
+#: Maximum size of one ``database`` chunk (one row of ``run_log_chunks``); appends coalesce into the
+#: tail chunk while it is below this, so small (per-line) appends do not become one row each.
 CHUNK_BYTES = 64 * 1024
 
 
@@ -174,11 +175,14 @@ class DatabaseRunLogStore(RunLogStore):
 
     def append(self, project: str, run_id: str, data: bytes) -> int:
         _check_writable(project, run_id)
-        chunks = [data[i : i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)]
-        current = self._sql().runlog_size(project, run_id)
-        if current + len(data) > MAX_BYTES:
-            raise RunLogTooLarge(t("runlog.too_large", run_id=run_id, size=current + len(data), limit=MAX_BYTES))
-        return self._sql().runlog_append(project, run_id, chunks)
+        from .runstore_sql import RunLogTooLargeError
+
+        # The cap and the chunk coalescing happen inside the append transaction, under the head lock
+        # (ADR 0083): a separate size read here would race concurrent appends past the cap.
+        try:
+            return self._sql().runlog_append(project, run_id, data, chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES)
+        except RunLogTooLargeError as e:
+            raise RunLogTooLarge(t("runlog.too_large", run_id=run_id, size=e.size, limit=e.limit)) from e
 
     def read_from(self, project: str | None, run_id: str, offset: int = 0, *, limit: int | None = None) -> bytes:
         if not _valid(project, run_id):

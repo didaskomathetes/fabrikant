@@ -315,7 +315,10 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   usage, review results (with findings and acceptance criteria), verify checks, approvals, run variables and the session log (`run_events`,
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
-  `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
+  `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
+  `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
+  Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
+  `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
 - durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
   (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
   the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default

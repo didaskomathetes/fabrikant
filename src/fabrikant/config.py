@@ -226,7 +226,7 @@ HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
-# Agent conversation in the run log (runs/<project>/<id>.log): caps so that large
+# Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
 AGENT_LOG_PROMPT_CAP = 2000  # characters of the agent prompt (input)
 AGENT_LOG_TEXT_CAP = 400  # characters per assistant message (text part)
