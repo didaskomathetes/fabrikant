@@ -1,4 +1,4 @@
-# ADR 0081: Agent-ready project setup — create or adopt the target repository, stack presets, bootstrap loop
+# ADR 0083: Agent-ready project setup — create or adopt the target repository, stack presets, bootstrap loop
 
 **Status:** Proposed (2026-12-10; revised 2026-12-11: owner decisions on sandbox, egress scope, create-local, MCP
 setup)
