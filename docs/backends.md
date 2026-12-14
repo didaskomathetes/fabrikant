@@ -231,7 +231,7 @@ Can be enabled individually; see the ADRs.
   shared `opencode serve` process: `fabrikant agent-env` prints the scrubbed env (systemd `EnvironmentFile` /
   Docker `--env-file`).
 - **Egress default-deny (ADR 0051):** agent containers attach to `fabrikant-sandbox` (no direct internet access);
-  all egress goes through the builtin egress proxy with a domain allowlist (`fabrikant egress start`; allowlist: builtins +
+  all egress goes through a Tinyproxy with a domain allowlist (`fabrikant egress start`; allowlist: builtins +
   optional `FABRIKANT_EGRESS_ALLOWLIST_FILE`/`FABRIKANT_EGRESS_ALLOWLIST`, validated; see
   `deploy/egress-allowlist.txt`). Denied requests in the proxy log are an injection signal. Known limit: the
   shared `opencode serve` process runs unsandboxed on the host with full network access and isn't covered by the

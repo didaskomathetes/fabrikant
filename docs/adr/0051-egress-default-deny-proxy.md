@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation; amended 2026-12-14: builtin byte-counting proxy replaces tinyproxy (#284, ADR 0083)
+**Status:** Accepted (2026-11-19) — implemented (`egress.py`, `fabrikant egress`, denied-log parser); references fixed 2026-12-02; amended 2026-12-10: one allowlist value per installation
 **Affects:** security (prompt injection data exfiltration, OWASP ASI01/ASI05), agent containers, deployment.
 
 ## Context
@@ -125,30 +125,3 @@ chart's proxy values.
 3. **The one value is the installation's baseline.** It does not rule out future scoped, additive grants on top
    of it (a host allowed for one run, for one spec or loop, or ad hoc through a decision request). They are not
    implemented; #431 tracks them.
-
-## Amendment 2026-12-14: builtin byte-counting proxy replaces tinyproxy (#284, ADR 0083)
-
-Issue #284 requires egress **bytes** per host exported (proxy side). Tinyproxy logs requests and
-refusals but no transfer sizes, and neither its aggregate stats endpoint nor a flow tap attributes
-bytes per host, so the data plane changed — the allowlist control itself did not:
-
-- **Proxy:** `fabrikant.egress_proxy`, a stdlib-only forward proxy in this repository (reviewed and
-  tested with every release, like the rest of fabrikant). It reads the same rendered
-  `tinyproxy.conf`/`filter.txt` pair (Port, ConnectPorts 80/443, `Allow` client subnets,
-  `FilterDefaultDeny Yes`; each anchored filter ERE names one allowed domain = exact host plus
-  subdomains, derived by `domain_from_filter_pattern`), refuses to start without the default-deny
-  filter, answers refusals with `403 Filtered`, and accepts only the rendered destination ports
-  for otherwise allowed hosts.
-- **Log:** unchanged format (`Connect`/`Request`/`Established connection`/`Proxying refused`
-  lines), so `parse_denied`/`collect_denied` work as before; on close it additionally logs
-  `Closed connection to host "…": N bytes received, M bytes sent`, the relayed payload counted in
-  the proxy's relay loop (handshake replies excluded) — the source of
-  `fabrikant_egress_bytes_total` (ADR 0083).
-- **Deployment:** the container is a bare `python:3.12-slim` (`FABRIKANT_EGRESS_IMAGE` /
-  chart `egressProxy.image`; pin by digest there if your policy requires it — no digest is
-  fabricated in the default) running the mounted/copied single-file script with the same
-  hardening as before (`--cap-drop ALL`, `no-new-privileges`, `--read-only`, memory/PID limits;
-  Kubernetes pod security unchanged). The script is standalone (no package imports), so the
-  Docker mount needs no installed package in the proxy image.
-- **Unchanged:** networks/subnets and their pinning, the allowlist semantics and validation,
-  the denied-as-injection-signal logging, and the health check in `fabrikant egress start`.

@@ -93,7 +93,7 @@ class RunEndpointsMixin(HandlerBase):
 
     def _run_log(self, rid: str) -> None:
         """GET /api/run/<id>/log"""
-        # Raw run log (from runs/<project>/<id>.log) as plain text.
+        # Raw run log (through the run log port, ADR 0083) as plain text.
         # Optional ?lines=N → only the last N lines (tail).
         log = get_run_log(rid, self._query_param("project"))
         if log is None:

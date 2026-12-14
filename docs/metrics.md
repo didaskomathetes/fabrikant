@@ -53,15 +53,10 @@ failure share and tokens per `backend`/`model`.
 |---|---|---|---|
 | `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total` |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051) |
-| `fabrikant_egress_bytes_total` | counter | `host`, `direction` (`in`/`out`) | payload bytes the proxy relayed per host: `in` = received from the host (downloads), `out` = sent to the host (requests/uploads) |
 
-**Bytes:** the builtin egress proxy (`fabrikant.egress_proxy`) counts the bytes it relays in both
-directions and logs them per established connection (`Closed connection to host "…": N bytes received,
-M bytes sent`); refused hosts never establish a connection and carry no byte counts. The proxy's own
-handshake replies (the `CONNECT` 200) are not counted — only payload. Constant re-downloads (uv/pip)
-show up as high `direction="in"` bytes against package-index hosts. (The Docker sandbox proxies write
-these lines to the log file this export reads; on Kubernetes the proxy pods log to stdout, which is
-not scraped into `/api/metrics`.)
+**No bytes per host yet:** the proxy log has no transfer sizes (ADR 0088, #284). The counts are
+parsed from the log files of the Docker sandbox proxies; on Kubernetes the proxy pods log to
+stdout, which is not scraped into `/api/metrics`, so these families are empty there.
 
 ## Suggested Grafana/PromQL queries
 
@@ -102,7 +97,6 @@ Egress hot spots:
 ```promql
 topk(10, sum by (host) (rate(fabrikant_egress_requests_total[1h])))
 fabrikant_egress_denied_total
-topk(10, sum by (host) (rate(fabrikant_egress_bytes_total{direction="in"}[1h])))  # download hot spots
 ```
 
 ## Golden runs

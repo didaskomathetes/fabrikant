@@ -6,13 +6,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- Egress bytes per host are exported at `/api/metrics` (`fabrikant_egress_bytes_total{host,direction}`,
-  #284): the tinyproxy data plane is replaced by the builtin stdlib proxy (`fabrikant.egress_proxy`),
-  which keeps the default-deny allowlist and log format and counts the relayed bytes per host (ADR 0051
-  amendment, ADR 0083). `FABRIKANT_EGRESS_IMAGE` / chart `egressProxy.image` now default to a bare
-  python image running that script.
+- `/api/metrics` exports per-step durations, agent-backend sessions, attempts, tokens, tool calls and time to
+  first token, and egress requests and denials per host (#284, [docs/metrics.md](docs/metrics.md)). Egress bytes
+  per host are not exported yet.
+
+### Changed
 
 - An agent step polls its session after 0.5 s and then doubles the pause up to 15 s, instead of always
   waiting 15 s: a short session ends its step sooner.
@@ -24,6 +24,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The `scripts/pr-status.py` shim runs again with any `python3`, as it promises: started with a Python older than
+  the package's 3.11 (e.g. macOS's system Python 3.9, which specs calling `python3 {fabrikant_home}/scripts/…` get
+  on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a
+  clear message when there is none. In 0.3.0 the packaged script's `datetime.UTC` import crashed every such step
+  (`review-pr`'s context, `pr-reply-gate`, `pr-merge`'s merge-check) with an `ImportError`.
+- A failed GitLab API call names what GitLab rejected: the error message carries the start of the response
+  body, not only the status line.
 - A Docker or Kubernetes sandbox without network no longer stalls about 10 s per execution: git in the
   entrypoint has an identity, so it does not look up the container's host name.
 - A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of

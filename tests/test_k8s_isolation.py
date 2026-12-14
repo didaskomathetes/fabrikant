@@ -177,8 +177,6 @@ def test_proxy_config_logs_to_stdout_and_leaves_clients_to_the_policies(tmp_path
     assert "LogFile" not in conf and "\nAllow " not in conf and "FilterDefaultDeny Yes" in conf
     assert f"Port {egress.PROXY_PORT_IN_CONTAINER}" in conf
     assert "example" in (tmp_path / "conf" / "filter.txt").read_text()
-    # The builtin proxy script is copied alongside for the bare-python proxy container.
-    assert (tmp_path / "conf" / egress.PROXY_SCRIPT_NAME).read_bytes() == egress.proxy_script_path().read_bytes()
     assert proxyconfig.main([]) == 2
 
 

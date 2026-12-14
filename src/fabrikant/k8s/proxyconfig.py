@@ -19,17 +19,13 @@ from .. import egress
 
 
 def write(directory: Path, profile: egress.ProxyProfile = egress.AGENT_PROFILE) -> None:
-    """``tinyproxy.conf`` and ``filter.txt`` in ``directory``: log to stdout, clients limited by NetworkPolicy.
-
-    Also copies the builtin proxy script (`egress_proxy.py`) alongside: the proxy container is a bare
-    python image that runs the mounted script file directly, like the Docker sandbox's proxy."""
+    """``tinyproxy.conf`` and ``filter.txt`` in ``directory``: log to stdout, clients limited by NetworkPolicy."""
     cfg = egress.EgressConfig(allowlist=tuple(egress.load_allowlist(profile=profile)), conf_dir=directory)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / Path(egress.CONF_PATH).name).write_text(
         egress.render_proxy_config(cfg, log_file=None, client_subnets=())
     )
     (directory / Path(egress.FILTER_PATH).name).write_text(egress.render_filter_file(cfg))
-    (directory / egress.PROXY_SCRIPT_NAME).write_bytes(egress.proxy_script_path().read_bytes())
 
 
 def main(argv: list[str] | None = None) -> int:

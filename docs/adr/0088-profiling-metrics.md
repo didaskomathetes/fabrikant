@@ -1,6 +1,6 @@
-# ADR 0083: Profiling metrics — store-derived step/backend families, live tool/TTFT counters, egress bytes/requests per host
+# ADR 0088: Profiling metrics — store-derived step/backend families, live tool/TTFT counters, egress requests per host
 
-Status: Accepted (2026-12-14); amended 2026-12-14: egress bytes implemented by the builtin byte-counting proxy (see point 3)
+Status: Proposed (2026-12-14)
 
 ## Context
 
@@ -29,19 +29,13 @@ explicit follow-ups, not part of this decision.
    (`fabrikant_agent_time_to_first_token_seconds{backend,model}`) at the points where it
    already records tool-call events and polls. Metrics recording never raises into the
    step. These restart at zero per process, like the existing reaper counter.
-3. **Egress: requests and bytes per host, counted by the proxy.** The first version of this
-   decision exported only request counts because the then-used tinyproxy logs no transfer
-   sizes — that left the issue's "egress bytes per host (proxy side)" criterion unmet, and the
-   review correctly refused to read request counts as bytes. Amended 2026-12-14: the egress
-   data plane is now the builtin stdlib proxy (`fabrikant.egress_proxy`, ADR 0051 amendment),
-   which keeps the tinyproxy log format (so denied-log parsing is unchanged), counts the bytes
-   it relays per established connection in both directions and logs them on close.
-   `fabrikant.egress` exports `fabrikant_egress_requests_total{host}`,
-   `fabrikant_egress_denied_total{host}` and
-   `fabrikant_egress_bytes_total{host,direction}` (`in` = received from the host,
-   `out` = sent to it; handshake replies are not payload) parsed from both proxies' logs
-   (TTL-cached like the KPI export). Exporting a fabricated "bytes" number from request
-   counts remains rejected — the counts are the proxy's relayed byte totals.
+3. **Egress: requests and denials per host, from the proxy log.** `fabrikant.egress` parses the
+   logs of both proxies (TTL-cached like the KPI export) and exports
+   `fabrikant_egress_requests_total{host}` and `fabrikant_egress_denied_total{host}`.
+   **Bytes per host are not exported:** the Tinyproxy log has no transfer sizes, and request
+   counts are not read as bytes. That criterion of #284 stays open until the egress proxy of
+   #484 (currently Squid, which logs transferred bytes) is in place. On Kubernetes the proxy
+   pods log to stdout, which is not scraped, so the egress families are empty there.
 4. **No new endpoint, no new dependency.** Everything stays behind `GET /api/metrics`
    and the stdlib-only `fabrikant.metrics` registry (extended with a `Histogram` type);
    no `prometheus_client`, no schema migration.
