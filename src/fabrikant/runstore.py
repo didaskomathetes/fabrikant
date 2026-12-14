@@ -496,7 +496,9 @@ class BaseRunStore(ABC):
         return []  # pragma: no cover - _no_loop_states always raises
 
     def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
-        """Append legacy audit records (same shape as :meth:`loop_state_changes` returns) verbatim."""
+        """Append legacy audit records (same shape as :meth:`loop_state_changes` returns) verbatim,
+        idempotently: a record whose full key (ts/actor/project/loop/from/to/until) is already
+        stored is skipped, so a second instance re-importing the same legacy file adds no duplicates."""
         self._no_loop_states()
 
     # ------------------------------------------------------------ Branch overrides (ADR 0004)

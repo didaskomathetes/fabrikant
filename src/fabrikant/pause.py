@@ -57,7 +57,8 @@ def _ensure_imported() -> None:
     """One-off import of the legacy JSON state/audit files into the store (then rename aside).
 
     Runs on first use per process (guarded; cross-process races are harmless: state rows are
-    ``if_absent`` and the rename is best-effort). A broken legacy file imports as empty — the
+    ``if_absent``, the audit import is keyed-idempotent in the store, and the rename is
+    best-effort). A broken legacy file imports as empty — the
     pre-store behaviour — and is still renamed aside so it cannot shadow the store."""
     for path in (_states_path(), _audit_path()):
         if path in _imported or not path.is_file():

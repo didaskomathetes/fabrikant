@@ -353,8 +353,14 @@ def test_legacy_files_imported_once_into_store(proj):
     assert not pause._states_path().exists() and pause._states_path().with_suffix(".json.migrated").is_file()
     recs = pause.audit_entries()
     assert [(r["actor"], r["from"], r["to"]) for r in recs] == [("alice", "active", "paused"), ("", "active", "paused")]
-    assert pause._load() == pause._load()  # idempotent: no duplicate audit rows on re-read
     assert len(pause.audit_entries()) == 2
+    # Second process / failed rename: the same legacy files reappear and the
+    # process-local guard is gone — the store import must not duplicate rows.
+    pause._audit_path().write_bytes(pause._audit_path().with_suffix(".jsonl.migrated").read_bytes())
+    pause._states_path().write_bytes(pause._states_path().with_suffix(".json.migrated").read_bytes())
+    pause._imported.clear()
+    assert len(pause.audit_entries()) == 2
+    assert pause.get_state("p", "l")["state"] == "disabled"
 
 
 def test_state_lives_in_shared_store(proj):

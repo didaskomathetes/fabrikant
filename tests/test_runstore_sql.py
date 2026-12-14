@@ -108,6 +108,27 @@ def test_branch_overrides_migration_downgrade_and_reupgrade(tmp_path):
     engine.dispose()
 
 
+def test_loop_state_changes_import_is_idempotent(sql):
+    """Legacy audit import: re-importing the same records (second instance / failed rename) adds no
+    duplicates, keyed on ts/actor/project/loop/from/to/until; identical records within one import
+    keep their multiplicity."""
+    rec = {
+        "ts": "2026-01-01T00:00:00+00:00",
+        "actor": "alice",
+        "project": "p",
+        "loop": "l",
+        "from": "active",
+        "to": "paused",
+        "until": None,
+    }
+    sql.loop_state_changes_import([rec, dict(rec)])
+    assert len(sql.loop_state_changes()) == 2  # both copies of the batch kept
+    sql.loop_state_changes_import([rec, dict(rec)])  # second instance imports the same file again
+    assert len(sql.loop_state_changes()) == 2  # no duplicates
+    sql.loop_state_changes_import([{**rec, "actor": "bob"}])  # a different record still lands
+    assert [r["actor"] for r in sql.loop_state_changes()] == ["alice", "alice", "bob"]
+
+
 def test_migrate_is_idempotent(tmp_path):
     engine = make_engine(f"sqlite:///{tmp_path / 'm.db'}")
     migrate(engine)

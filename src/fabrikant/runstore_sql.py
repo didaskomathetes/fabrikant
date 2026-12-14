@@ -31,6 +31,7 @@ import contextlib
 import math
 import sqlite3
 import threading
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -851,6 +852,12 @@ class SqlRunStore(BaseRunStore):
         ]
 
     def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
+        """Append legacy audit records idempotently: a record whose full key
+        (ts, actor, project, loop, from, to, until) is already stored is not
+        inserted again — a second instance (or a restart after a failed rename
+        of the legacy file) re-importing the same file adds no duplicates,
+        while legitimately identical records inside one import keep their
+        multiplicity (counted against the stored rows)."""
         if not records:
             return
         rows = [
@@ -868,9 +875,44 @@ class SqlRunStore(BaseRunStore):
             for rec in records
             if isinstance(rec, dict) and rec.get("project")
         ]
-        if rows:
-            with self.write_tx() as conn:
-                conn.execute(insert(loop_state_changes), rows)
+        if not rows:
+            return
+
+        def _key(row: Mapping[Any, Any]) -> tuple[Any, ...]:
+            return (
+                row["ts"],
+                row["actor"],
+                row["project"],
+                row["loop"],
+                row["from_state"],
+                row["to_state"],
+                row["until"],
+            )
+
+        with self.write_tx() as conn:
+            stored: Counter[tuple[Any, ...]] = Counter(
+                _key(r)
+                for r in conn.execute(
+                    select(
+                        loop_state_changes.c.ts,
+                        loop_state_changes.c.actor,
+                        loop_state_changes.c.project,
+                        loop_state_changes.c.loop,
+                        loop_state_changes.c.from_state,
+                        loop_state_changes.c.to_state,
+                        loop_state_changes.c.until,
+                    )
+                ).mappings()
+            )
+            fresh = []
+            for row in rows:
+                key = _key(row)
+                if stored[key] > 0:  # already imported (e.g. by a second instance)
+                    stored[key] -= 1
+                    continue
+                fresh.append(row)
+            if fresh:
+                conn.execute(insert(loop_state_changes), fresh)
 
     # ------------------------------------------------------------ Branch overrides (ADR 0004)
     def branch_overrides(self) -> dict[str, str]:
