@@ -128,7 +128,7 @@ Not decided. Each has a recommendation.
 8. **Is the spec of a one-off run stored?** Recommendation: yes, as a version with origin `one-off` and a parent,
    never activated, so the run can be replayed.
 9. **Where is a project's repository cloned**, now that specs no longer come from it? **Decided (2026-12-14):** into
-   a configured directory keyed by project id (ADR 0090).
+   a configured directory keyed by project id (PR #443).
 10. **The import path's "spec directory"** once the path layout is reworked. Recommendation: the directory or
     repository named on the command line.
 11. **GitOps lock and conflicts** depend on the team model (#476).
