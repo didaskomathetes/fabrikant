@@ -13,7 +13,8 @@ file ``sessionlog.db`` (read only). Target: the SQL store under the DB URL.
 - Archiving: after a real import the imported run JSON is moved to ``archive_dir``
   (layout like ``runs/``) — never deleted; broken/deviating records stay.
 
-Run logs remain files.
+Run logs are not imported: they stay where the configured run log store (ADR 0083) holds them
+(files by default; this one-off import predates the database adapter).
 """
 
 from __future__ import annotations

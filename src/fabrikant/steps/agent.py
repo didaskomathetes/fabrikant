@@ -38,6 +38,10 @@ _FAILURE_TEXT_CHARS = 300
 # Snapping a cut failure text to the next word may drop at most this much of the budget.
 _FAILURE_TEXT_MIN_KEPT = 260
 _ELLIPSIS = "…"
+# Pause between two polls of a running agent session: short at first, so a quick session ends the step at
+# once, then doubled up to the maximum, so a long one is not polled more often than needed.
+_POLL_INTERVAL_MIN_S = 0.5
+_POLL_INTERVAL_MAX_S = 15.0
 
 
 def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
@@ -512,6 +516,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
             last_err = ""  # last backend/transport error (empty = healthy)
             err_streak = 0  # consecutive poll errors (for backoff)
             progress = _Progress(started=t0)
+            poll_interval = _POLL_INTERVAL_MIN_S
             while time.time() < t0 + timeout:
                 try:
                     last = be.poll(sid, workdir)
@@ -592,7 +597,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     usage = _agent_usage(last, backend_name, model, carry, billing)
                     _record_cost(lg, sname, usage, last)
                     return _session_failed(last, sid, usage, emit)
-                time.sleep(15)
+                time.sleep(poll_interval)
+                poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
             else:
                 # Timeout (while condition false) — no retry: restarting a hanging
                 # session would only double the wait time.
