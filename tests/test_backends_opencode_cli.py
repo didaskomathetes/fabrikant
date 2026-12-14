@@ -462,6 +462,50 @@ def test_backend_cmd_env_and_parse(conn, monkeypatch):
     assert be._parse(err, "", 0) == {**be._parse(err, "", 0), "status": "failed", "text": "rate limited"}
 
 
+_GO_STEP = _event(
+    "step_finish",
+    type="step-finish",
+    cost=0,
+    tokens={"input": 109, "output": 4, "reasoning": 11, "cache": {"read": 5440}},
+)
+_GO_PRICES = {"input": 1, "output": 3, "cache_read": 0.2}
+
+
+def test_parse_prices_a_reported_zero_from_the_model_entry(conn):
+    """Issue #289: opencode reports `cost: 0` for a custom-configured model (or Go within the plan limits);
+    the connection's model entry prices the tokens — the list-price equivalent."""
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    res = OpenCodeCliBackend(model="lan/qwen")._parse(_GO_STEP, "", 0)
+    assert res["cost"] == pytest.approx((109 * 1 + 5440 * 0.2 + 15 * 3) / 1_000_000)
+
+
+def test_parse_prices_the_default_model_for_a_bare_connection_ref(conn):
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    assert OpenCodeCliBackend(model="lan")._parse(_GO_STEP, "", 0)["cost"] > 0
+
+
+def test_parse_keeps_a_reported_cost(conn):
+    """A cost the CLI reports (endpoint-charged or catalog-priced) wins over the entry's list price."""
+    conn["conn"] = _conn(models=(connections.ModelSpec(id="qwen", pricing=_GO_PRICES),))
+    out = _event("step_finish", type="step-finish", cost=0.5, tokens={"input": 10, "output": 1})
+    assert OpenCodeCliBackend(model="lan/qwen")._parse(out, "", 0)["cost"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "models",
+    [(), (connections.ModelSpec(id="qwen"),), (connections.ModelSpec(id="other", pricing=_GO_PRICES),)],
+)
+def test_parse_without_a_price_leaves_the_cost_unknown(conn, models):
+    """No entry, an entry without prices, or an entry for another model: cost stays 0 (→ NULL, unknown)."""
+    conn["conn"] = _conn(models=models)
+    assert OpenCodeCliBackend(model="lan/qwen")._parse(_GO_STEP, "", 0)["cost"] == 0.0
+
+
+def test_parse_unknown_connection_leaves_the_cost_unknown(conn, monkeypatch):
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: None)
+    assert OpenCodeCliBackend(model="nope/qwen")._parse(_GO_STEP, "", 0)["cost"] == 0.0
+
+
 def test_parse_exit_1_with_prose_marks_prose_failure(conn):
     """Exit ≠ 0, aber das Modell hat Prose geliefert und die CLI meldet kein Error-Event: kein
     Backend-Fehler — `prose_failure` markiert den Fall für den Session-Retry (Agent-Step, pr_review)."""

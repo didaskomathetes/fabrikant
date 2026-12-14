@@ -638,7 +638,7 @@ def test_cancel_captures_execution_diagnostics_before_discard(tmp_path):
     class _DiagExecution(_RecordingExecution):
         def diagnostics(self) -> str:
             self.calls.append("diagnostics")
-            return "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\npod log (sandbox):\nbye"
+            return "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137"
 
     execution = _DiagExecution()
     be._sessions[sid]["execution"] = execution
@@ -700,7 +700,7 @@ def test_long_silent_tool_is_not_stale_below_the_floor(tmp_path):
 
 
 def test_poll_extracts_pod_diagnostics_from_untruncated_stderr(tmp_path):
-    """The client wrote `fabrikant pod diagnostics:` + a long pod log to stderr and
+    """The client wrote `fabrikant pod diagnostics:` + long output to stderr and
     deleted the pod: the marker/summary fall out of the 4000-char `stderr_tail`, so
     poll must read the untruncated stderr into `execution_diagnostics` instead of
     re-querying the deleted pod (`… unavailable` lines)."""
@@ -712,7 +712,7 @@ def test_poll_extracts_pod_diagnostics_from_untruncated_stderr(tmp_path):
                 "sys.stderr.write('x' * 6000);"
                 "sys.stderr.write('\\nfabrikant pod diagnostics:\\nfab-exec:\\nphase=Failed\\n"
                 "sandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\\n"
-                "pod log (sandbox):\\n');"
+                "lastState.terminated message:\\n');"
                 "sys.stderr.write('y' * 5000); sys.exit(3)"
             )
             return [sys.executable, "-c", script]

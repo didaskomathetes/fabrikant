@@ -71,7 +71,7 @@ class ExchangeExecution:
         """Best-effort diagnostics of the running execution (ADR 0081), captured before discard.
 
         Delegates to the transport's optional `diagnostics(session_id)` (Kubernetes: pod
-        status/log); transports without one (Docker) report nothing. Never raises."""
+        status); transports without one (Docker) report nothing. Never raises."""
         fn = getattr(self.transport, "diagnostics", None)
         if not callable(fn):
             return ""

@@ -56,8 +56,12 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
   subscription | unknown`; for `llm` steps that is the only source. `cost_usd`
   is recorded only as far as the agent reports a real cost. opencode reports
   `cost: 0` for a model it has no price for (every custom-configured model) and
-  when the endpoint charged nothing (opencode Go within the plan limits); such
-  runs keep `cost_usd` unknown, never a fake `0` (issue #289). The UI shows
+  when the endpoint charged nothing (opencode Go within the plan limits). For
+  the sandbox CLI, fabrikant then prices the tokens itself when the connection's
+  `models` entry for the model carries prices (`input`, `output`, optional
+  `cache_read`/`cache_write`, USD per 1M tokens; missing cache prices bill at
+  `input`) — the API list-price equivalent. Without such prices the run keeps
+  `cost_usd` unknown, never a fake `0` (issue #289). The UI shows
   subscription cost as `≈ $x API-equiv. (subscription limit)`. Fabrikant cannot see how much of a plan limit is left. Codex reports a
   reached workspace/member limit or depleted credits as an error, which is
   classified as `environment` (no announced reset).
@@ -273,8 +277,7 @@ Can be enabled individually; see the ADRs.
   namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
-  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec`, `get` on
-  `pods/log` (the log tail captured as diagnostics before a failed pod is deleted, ADR 0081) and
+  server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and
   `get` on the steps chart's egress allowlist ConfigMap there.
   Limits: no per-pod process limit (the node's `podPidsLimit` applies); stdout and stderr together are capped at
   64 MiB. **Network isolation** is required by default (`FABRIKANT_K8S_NETWORK_ISOLATION=required`): install the
@@ -291,8 +294,8 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
 set), whose host must be on the egress allowlist. Token usage is always recorded; `cost_usd` only
-when the CLI reports a cost (`cost: 0` for a custom model or a request the endpoint did not charge
-→ unknown, see [design notes](#design-notes)).
+when the CLI reports a cost; a reported `cost: 0` (custom model, or a request the endpoint did not charge) is
+priced from the connection's model entry, else unknown (see [design notes](#design-notes)).
 Billing follows the connection (opencode Go endpoint `/inference/go` → `subscription`, secret → `api`);
 a step's `billing:` wins. A connection with the built-in `opencode` driver (free models)
 uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the

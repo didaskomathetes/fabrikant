@@ -138,6 +138,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     sandboxed = bool(step.get(SANDBOXED_KEY)) and sandbox.sandbox_enabled()
     if step.get(SANDBOXED_KEY) and not sandboxed:
         emit(f"  ⚠ {t('steps.shell.sandbox_disabled_host_fallback')}")
+    if (image := sandbox.step_image_name(step)) and not sandboxed:  # spec validation flags it too (#163)
+        emit(f"  ⚠ {t('steps.shell.step_image_ignored_on_host', name=image)}")
     role = str(step.get("github_identity") or "").strip()
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).

@@ -17,3 +17,14 @@ def path_below(root: Path, *parts: str) -> Path:
     if not full.startswith(os.path.join(base, "")):
         raise ValueError(f"path leaves {base}: {full}")
     return Path(full)
+
+
+def real_path_below(root: Path, *parts: str) -> Path:
+    """:func:`path_below`, and the path with symlinks resolved stays below the resolved ``root`` too.
+
+    For paths that are written or read where a symlink inside ``root`` (a directory or the file itself) must not
+    lead outside it; :class:`ValueError` otherwise. ``root`` itself may be a symlink (e.g. a mounted volume)."""
+    full = path_below(root, *parts)
+    if not full.resolve().is_relative_to(Path(root).resolve()):
+        raise ValueError(f"path leaves {root} through a symlink: {full}")
+    return full

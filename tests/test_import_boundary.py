@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import fabrikant
 from fabrikant.execution import registry
 
@@ -72,18 +74,23 @@ def _violations(module: str, names: set[str]) -> list[str]:
     return bad
 
 
-def test_core_does_not_import_adapters_or_their_libraries():
+@pytest.fixture(scope="module")
+def _core_imports() -> dict[str, set[str]]:
+    """Every core module's absolute imports, parsed once per module: the static checks below share the result."""
+    return {m: _imported(m, p, ast.parse(p.read_text(), str(p))) for m, p in _core_files()}
+
+
+def test_core_does_not_import_adapters_or_their_libraries(_core_imports):
     offenders = []
-    for module, path in _core_files():
+    for module, names in _core_imports.items():
         if module == REGISTRY:
             continue
-        offenders += _violations(module, _imported(module, path, ast.parse(path.read_text(), str(path))))
+        offenders += _violations(module, names)
     assert offenders == []
 
 
-def test_the_registry_names_adapters_only_as_strings():
-    path = SRC / "execution" / "registry.py"
-    assert _violations(REGISTRY, _imported(REGISTRY, path, ast.parse(path.read_text()))) == []
+def test_the_registry_names_adapters_only_as_strings(_core_imports):
+    assert _violations(REGISTRY, _core_imports[REGISTRY]) == []
 
 
 def test_no_core_module_reads_the_runtime_variable():

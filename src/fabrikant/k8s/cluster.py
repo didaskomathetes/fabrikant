@@ -31,11 +31,6 @@ from ..i18n import t
 from .settings import K8sSettings
 
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
-POD_LOG_TAIL_LINES = 50  # pod log lines captured as diagnostics before the pod is deleted (ADR 0081)
-# Bound for the captured pod log tail. Deliberately well below the 4000-char stderr
-# tail the diagnostics ride in (`backends._oneshot.STDERR_TAIL_CHARS`): marker + status
-# summary + log must fit the tail, or the OOM/restart summary is cut off with it (ADR 0081).
-POD_LOG_MAX_CHARS = 1000
 _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
@@ -472,41 +467,18 @@ def pod_status_summary(pod: Any) -> str:
     return "\n".join(lines)
 
 
-def pod_log_tail(api: Any, namespace: str, name: str, container: str) -> str:
-    """The last :data:`POD_LOG_TAIL_LINES` lines of a pod's container log, capped to
-    :data:`POD_LOG_MAX_CHARS` characters (ADR 0081).
+def pod_diagnostics(api: Any, namespace: str, name: str) -> str:
+    """Status summary of a pod, captured before it is deleted (ADR 0081).
 
-    Raises:
-        ClusterError: the API refused or failed the read (also: no `pods/log` permission)."""
-    try:
-        log = api.read_namespaced_pod_log(
-            name,
-            namespace,
-            container=container,
-            tail_lines=POD_LOG_TAIL_LINES,
-            _request_timeout=API_TIMEOUT_S,
-        )
-    except ApiException as e:
-        raise _api_error("read pod log", e) from e
-    text = log.decode(errors="replace") if isinstance(log, bytes) else str(log or "")
-    return text[-POD_LOG_MAX_CHARS:]
-
-
-def pod_diagnostics(api: Any, namespace: str, name: str, container: str) -> str:
-    """Status summary + log tail of a pod, captured before it is deleted (ADR 0081).
-
-    Best effort by design: every part degrades to an `… unavailable: …` line instead of
-    raising, so diagnostics never fail or mask the step/failure they diagnose."""
+    Not the container log: the container's main process is the hold loop, the CLI output
+    arrives over the exec stream. Best effort by design: a failed read degrades to an
+    `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
+    step/failure they diagnose."""
     try:
         summary = pod_status_summary(_read(api, namespace, name))
     except Exception as e:  # noqa: BLE001 - best effort, see docstring
         summary = f"pod status unavailable: {e}"
-    try:
-        log = pod_log_tail(api, namespace, name, container)
-        log_text = f"pod log ({container}):\n{log}" if log else f"pod log ({container}): (empty)"
-    except Exception as e:  # noqa: BLE001 - best effort, see docstring
-        log_text = f"pod log unavailable: {e}"
-    return f"{name}:\n{summary}\n{log_text}"
+    return f"{name}:\n{summary}"
 
 
 def can_list_pods(api: Any, namespace: str) -> None:

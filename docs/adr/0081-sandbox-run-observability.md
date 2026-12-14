@@ -1,6 +1,6 @@
 # ADR 0081: Sandbox-run observability — partial flush and byte-level liveness in run log and record
 
-Status: Proposed (2026-12-12; root-cause half of #427)
+Status: Accepted (2026-12-14; root-cause half of #427)
 
 Implements ADR 0035 decision 2 for one-shot backends with byte-level evidence (Decision 3);
 it does not amend ADR 0035.
@@ -55,13 +55,16 @@ stdout/stderr unflushed. Every hang produced the same undiagnosable
 
 4. **Pod/execution diagnostics captured before the discard.** On a non-zero end the
    Kubernetes client captures the pod's status summary (phase, per-container
-   restart count, state/lastState terminated reason — `OOMKilled` included) and a
-   capped log tail (`read_namespaced_pod_log`, `pods/log` added to the executor
-   Role) onto its stderr sink before deleting the pod. The poll extracts that block
+   restart count, state/lastState terminated reason — `OOMKilled` included) onto its
+   stderr sink before deleting the pod. The container log is not captured: its main
+   process is the hold loop, the CLI output arrives over the exec stream and is
+   already in the snapshot (no `pods/log` permission). An OOM kill that takes only
+   the CLI and leaves the container running is not visible in the pod status; reading
+   the cgroup's `memory.events` is left to #284. The poll extracts that block
    from the *untruncated* stderr into the separate `execution_diagnostics` key — the
-   bounded `stderr_tail` alone could cut the marker/status summary off behind a long
-   pod log (the log cap is therefore 1000 chars, leaving the summary room in the
-   tail) — and the agent step emits the full block in log and record (the truncated
+   bounded `stderr_tail` alone could cut
+   the marker/status summary off behind later output — and the agent step emits
+   the full block in log and record (the truncated
    copy inside the stderr section is dropped). Only when the client wrote none does
    poll ask the still-live execution; re-querying a pod the client already deleted
    would only add misleading `… unavailable` lines. On cancel/timeout the client is
@@ -79,7 +82,7 @@ the idle/byte evidence here is the in-run triage minimum, not a metrics system.
 ## Consequences
 
 - A hang now leaves evidence in the run log *and* the run record: last CLI output,
-  idle/byte counts, and the pod's status/log captured before its deletion — enough
+  idle/byte counts, and the pod's status captured before its deletion — enough
   to triage (including "was the pod OOMKilled/restarted?") from the record alone,
   without the pod still existing or the log at hand.
 - A stalled one-shot session (opencode/claude_code included) fails `retryable` after

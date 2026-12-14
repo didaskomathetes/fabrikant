@@ -21,7 +21,7 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
 - Optional (not part of the protocol, so existing adapters/fakes stay valid): an execution may offer
   `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
-  status/log, ADR 0081). Callers capture it *before* `finish()`/`discard()` delete the sandbox;
+  status, ADR 0081). Callers capture it *before* `finish()`/`discard()` delete the sandbox;
   it never raises and may be empty.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.

@@ -806,38 +806,24 @@ def test_pod_status_summary_names_oom_restart_and_last_state():
     assert "state.running" in text
 
 
-def test_pod_diagnostics_is_best_effort_and_caps_the_log(monkeypatch):
-    """A refused log read (403 without pods/log) degrades to an unavailable line, never
-    raises; a returned log is capped to POD_LOG_MAX_CHARS."""
+def test_pod_diagnostics_is_best_effort():
+    """A refused pod read degrades to an unavailable line, never raises."""
 
     class _Api:
         def read_namespaced_pod(self, name, namespace, **kw):
-            return _pod("Failed", containers=[_st("sandbox", terminated=137)])
-
-        def read_namespaced_pod_log(self, name, namespace, **kw):
             raise ApiException(status=403, reason="Forbidden")
 
-    text = cluster.pod_diagnostics(_Api(), "ns", "p", "sandbox")  # type: ignore[arg-type]
-    assert "pod log unavailable" in text and "403" in text and "phase=Failed" in text
-
-    class _ApiLong:
-        def read_namespaced_pod(self, name, namespace, **kw):
-            return _pod("Running", containers=[_st("sandbox", running=True)])
-
-        def read_namespaced_pod_log(self, name, namespace, **kw):
-            return "x" * (cluster.POD_LOG_MAX_CHARS + 500)
-
-    text = cluster.pod_diagnostics(_ApiLong(), "ns", "p", "sandbox")  # type: ignore[arg-type]
-    assert len(text.rsplit("\n", 1)[-1]) == cluster.POD_LOG_MAX_CHARS
+    text = cluster.pod_diagnostics(_Api(), "ns", "p")  # type: ignore[arg-type]
+    assert text.startswith("p:") and "pod status unavailable" in text and "403" in text
 
 
 def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
     """Server-side cancel path: diagnostics() reads the deterministic session pod
-    (status + log) before stop() deletes it; a dead client yields an empty string."""
+    (status) before stop() deletes it; a dead client yields an empty string."""
     fake = _FakeCluster(None)
     monkeypatch.setattr(runtime, "runtime_api", lambda s: fake)
     text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
-    assert "OOMKilled" in text and "hold loop line" in text and "fab-exec" in text
+    assert "OOMKilled" in text and "fab-exec" in text
 
     def boom(settings):
         raise RuntimeError("cluster down")
@@ -918,11 +904,6 @@ class _FakeCluster:
             )
         )
 
-    def read_namespaced_pod_log(self, name, namespace, **kw):
-        self.calls.append(("read-log", name))
-        assert kw.get("tail_lines") == cluster.POD_LOG_TAIL_LINES and kw.get("_request_timeout")
-        return "hold loop line\n"
-
     def read_file(self, api, ns, name, container, path, dest, limit):
         if self.result is None:
             return False
@@ -969,8 +950,8 @@ def test_execute_streams_input_runs_and_brings_the_result_back(tmp_path, monkeyp
 
 
 def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monkeypatch):
-    """ADR 0081/#466: a non-zero end captures pod status (OOMKilled, restartCount) and the
-    log tail onto stderr before the pod is deleted; a clean end captures nothing."""
+    """ADR 0081/#466: a non-zero end captures pod status (OOMKilled, restartCount)
+    onto stderr before the pod is deleted; a clean end captures nothing."""
     bundle = tmp_path / "base.bundle"
     bundle.write_bytes(b"B")
     out_dir = tmp_path / "out"
@@ -983,7 +964,6 @@ def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monk
     assert code == 3
     text = err.getvalue().decode()
     assert "fabrikant pod diagnostics:" in text and "OOMKilled" in text and "restartCount=1" in text
-    assert "hold loop line" in text
     kinds = [c[0] for c in fake.calls]
     assert kinds.index("read-pod") < kinds.index("delete") and kinds[-1] == "delete"
 

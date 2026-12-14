@@ -375,7 +375,7 @@ def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
                 "stderr_tail": "",
                 "idle_s": 1000.0,
                 "output_bytes": 0,
-                "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137\npod log (sandbox):\nlast line before the kill",
+                "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137",
             }
 
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _DiagCli())
@@ -400,7 +400,7 @@ def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
     joined = "\n".join(emits)
     assert res["ok"] is False and res["failure_kind"] == "transient"
     assert "agent execution diagnostics:" in joined
-    assert "OOMKilled" in joined and "restartCount=1" in joined and "last line before the kill" in joined
+    assert "OOMKilled" in joined and "restartCount=1" in joined
     # … and the record itself can say the pod was OOMKilled/restarted, without the log.
     assert "execution_diagnostics" not in res and "OOMKilled" in res["output"] and "restartCount=1" in res["output"]
     assert "partial output: 0 bytes, idle 1000s" in res["output"]

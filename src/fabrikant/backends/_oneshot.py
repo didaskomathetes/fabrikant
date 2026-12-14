@@ -278,7 +278,7 @@ class OneShotCliBackend:
 
     @staticmethod
     def _execution_diagnostics(execution: Execution | None) -> str:
-        """Best-effort execution diagnostics (pod status/log) captured before the execution ends.
+        """Best-effort execution diagnostics (pod status) captured before the execution ends.
 
         Optional port extension (ADR 0081): runtimes that can report why their sandbox ended
         implement `diagnostics()` on the execution; others (host, Docker) simply have none.
@@ -542,7 +542,7 @@ class OneShotCliBackend:
             # EOF after the kill: refresh so bytes printed during shutdown are kept too.
             s["partial"] = drain.snapshot()
         # Capture pod/execution diagnostics before discard deletes the pod (ADR 0081, #466):
-        # OOMKilled/restart status and the pod log are gone with it. The client may already
+        # OOMKilled/restart status is gone with it. The client may already
         # have written them to stderr (cancel after a failed poll — the pod is gone by now):
         # read them from the untruncated stderr (the tail can cut the marker/summary off)
         # and only ask the still-live execution when the client wrote none.

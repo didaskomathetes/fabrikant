@@ -115,7 +115,7 @@ class KubernetesRuntime:
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
 
     def diagnostics(self, session_id: str) -> str:
-        """Pod status (OOMKilled/restarts) + log tail of the session's pod (ADR 0081).
+        """Pod status (OOMKilled/restarts) of the session's pod (ADR 0081).
 
         Captured by callers before `stop`/`finish` deletes the pod; best effort — a cluster
         error degrades to an unavailable line inside :func:`cluster.pod_diagnostics` and a
@@ -125,7 +125,7 @@ class KubernetesRuntime:
         except Exception as e:  # noqa: BLE001 - diagnostics are best effort
             log.warning(t("k8s.runtime.cleanup_failed", selector=session_id, error=e))
             return ""
-        return cluster.pod_diagnostics(api, self.settings.namespace, pod_name(session_id), manifests.CONTAINER)
+        return cluster.pod_diagnostics(api, self.settings.namespace, pod_name(session_id))
 
     def stop(self, session_id: str) -> None:
         selector = manifests.selector(self.settings, session_id)

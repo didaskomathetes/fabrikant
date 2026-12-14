@@ -16,8 +16,12 @@ Usage, cost and billing: token counts (input, output, cache read/write) are reco
 run, whatever the billing. A `cost` is taken over only as far as the CLI reports one: opencode
 prefers the cost the endpoint reports and otherwise prices from its model catalog; for a model it
 has no price for (every custom-configured model) or a request the endpoint charged nothing for (Go
-within the plan limits) it reports `cost: 0`, which the agent step records as unknown (`cost_usd`
-NULL), never as a fake `0`. fabrikant injects no prices into the config. The billing kind
+within the plan limits) it reports `cost: 0`. For that case fabrikant prices the tokens itself
+from the connection's model entry (:meth:`connections.ModelSpec.list_price`: `input`/`output`/
+`cache_read`/`cache_write`, USD per 1M tokens) — the API list-price equivalent, which is what
+`cost_usd` means for `subscription` billing (issue #289). Without a price on the entry the agent
+step records the cost as unknown (`cost_usd` NULL), never as a fake `0`. fabrikant injects no
+prices into the opencode config (a reported `0` from the endpoint would override them). The billing kind
 (:func:`connection_billing`) follows the connection: opencode Go endpoint (`/inference/go`) →
 `subscription`, a secret → `api`; a built-in `opencode` connection whose env declares the opencode
 account subscription → `subscription`, else `unknown`.
@@ -222,6 +226,12 @@ class ModelTarget:
     def billing(self) -> Billing:
         """Billing kind of the connection (:func:`connection_billing`); unknown connection → ``unknown``."""
         return connection_billing(self.connection) if self.connection is not None else Billing.UNKNOWN
+
+    def list_price(self, tokens: TokenCounts) -> float | None:
+        """List-price equivalent of ``tokens`` from the connection's entry for the model
+        (:meth:`connections.ModelSpec.list_price`); no connection, entry or price → None."""
+        spec = self.connection.model_spec(self.model) if self.connection is not None else None
+        return spec.list_price(tokens) if spec is not None else None
 
 
 @dataclass(frozen=True)
@@ -442,8 +452,16 @@ class OpenCodeCliBackend(OneShotCliBackend):
             model = f"{model}#{self.variant}"
         return ["opencode", "run", "--standalone", "--format", "json", "--model", model]
 
+    def _cost(self, reported: float, tokens: dict[str, int]) -> float:
+        """The run's cost: the CLI's when it reports one, else the list price from the connection's model
+        entry (:meth:`ModelTarget.list_price`), else ``0`` (recorded as unknown by the agent step)."""
+        if reported > 0:
+            return reported
+        return self._resolved_target().list_price(TokenCounts.from_poll(tokens)) or 0.0
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        text, tokens, cost, tools, error, step_finishes = parse_events(out)
+        text, tokens, reported, tools, error, step_finishes = parse_events(out)
+        cost = self._cost(reported, tokens)
         base = {
             "tokens": tokens,
             "cost": cost,

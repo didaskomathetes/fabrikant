@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 
 PROBE = Path(__file__).resolve().parent.parent / "scripts" / "sonar_probe.py"
 
@@ -72,7 +73,7 @@ def _serve(classes: list[type[_Handler]] | None = None, **attrs: object) -> Iter
     if classes is not None:
         classes.append(handler)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally:

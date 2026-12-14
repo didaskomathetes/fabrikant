@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 from helpers import not_none
 
 from fabrikant import auth, chat, config, llm, spec_proposals, specs
@@ -683,7 +684,7 @@ class StubLLM:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions"
 
 

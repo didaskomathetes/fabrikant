@@ -148,14 +148,14 @@ def execute(
 
 
 def _emit_diagnostics(api: Any, namespace: str, name: str, sinks: dict[int, IO[bytes]]) -> None:
-    """Pod status/log onto the stderr sink before the pod is deleted (ADR 0081, #466).
+    """Pod status onto the stderr sink before the pod is deleted (ADR 0081, #466).
 
     The sink is the caller's pipe: the lines land in the drain snapshot/`stderr_tail` and
     thus the run log on failure. Best effort — never masks the original outcome."""
     sink = sinks.get(STDERR_CHANNEL)
     if sink is None:
         return
-    text = cluster.pod_diagnostics(api, namespace, name, manifests.CONTAINER)
+    text = cluster.pod_diagnostics(api, namespace, name)
     if not text:
         return
     try:
