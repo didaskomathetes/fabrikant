@@ -30,6 +30,7 @@ from . import (
     config,
     connections,
     hosting,
+    metrics,
     pause,
     pushtarget,
     retry_chains,
@@ -640,8 +641,15 @@ def _set_step_record(record: dict, i: int, new: dict) -> dict:
     return new
 
 
+def _observe_step_duration(step_type: str, status: str, dur: float) -> None:
+    """Per-step duration histogram (ADR 0088); never breaks the run."""
+    with contextlib.suppress(Exception):  # metrics must never fail a step
+        metrics.FABRIKANT_STEP_DURATION_SECONDS.observe(dur, type=str(step_type or ""), status=status)
+
+
 def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
     """Erfolgreichen Step im Record/Log festhalten."""
+    _observe_step_duration(step.get("type", ""), "pass", dur)
     sname = step_record["name"]
     step_record.update(status="pass", duration_s=dur, summary=res.get("summary", ""))
     # Builder tracking for review steps (cross-model check, pr_review fix rounds):
@@ -662,6 +670,7 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
 
 def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
     """Fehlgeschlagenen Step (ok=False) im Record/Log festhalten."""
+    _observe_step_duration(step_record.get("type", ""), "fail", dur)
     sname = step_record["name"]
     step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
     step_record.update(from_result(res).fields())
@@ -702,6 +711,7 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
         # Dynamic gate (ADR 0010): the step decides at runtime
         # that human approval is required (human_gate → critical).
         if res.get("needs_approval"):
+            _observe_step_duration(step["type"], "waiting", dur)
             step_record.update(status="waiting")
             approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
             approval = approval.merged(res.get("approval"))
@@ -723,11 +733,13 @@ def _execute_step(rn: _Run, step: dict, i: int) -> str:
             return "fail"
         return "done" if res.get("done") else "pass"
     except subprocess.TimeoutExpired:
+        _observe_step_duration(step["type"], "timeout", round(time.time() - t0, 2))
         step_record.update(status="timeout", duration_s=round(time.time() - t0, 2), **Failure().fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout")
         rn.emit(f"✖ {sname} timed out after {step.get('timeout', '?')}s")
         return "timeout"
     except Exception as e:
+        _observe_step_duration(step["type"], "error", round(time.time() - t0, 2))
         step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
         step_record.update(classify_exception(e).fields())
         rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")

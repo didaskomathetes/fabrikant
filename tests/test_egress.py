@@ -569,3 +569,82 @@ def test_annotate_proxy_refusal_appends_the_hint_only_on_a_refusal():
     annotated = egress.annotate_proxy_refusal("ERR_PROXY_TUNNEL: 403 Filtered", "llm.example")
     assert annotated.startswith("ERR_PROXY_TUNNEL: 403 Filtered\n")
     assert "llm.example" in annotated and egress.ALLOWLIST_VAR in annotated
+
+
+def test_parse_egress_allowed_and_denied_per_host():
+    ev = egress.parse_egress(_LOG)
+    assert [(e.host, e.denied) for e in ev] == [
+        ("example.org", True),
+        ("github.com", False),
+        ("169.254.169.254", True),
+    ]
+
+
+def test_parse_egress_cleans_host_label():
+    lines = [
+        'INFO      Nov 07 22:51:04.045 [1]: Established connection to host "GitHub.COM:443"',
+        'NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "EXAMPLE.org"',
+        "unrelated line",
+    ]
+    assert [(e.host, e.denied) for e in egress.parse_egress(lines)] == [
+        ("github.com", False),
+        ("example.org", True),
+    ]
+
+
+def test_record_egress_metrics_counts_per_profile_host_outcome():
+    from fabrikant import metrics
+
+    before = metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(
+        profile="agent", host="metrics-test.example.org", outcome="denied"
+    )
+    n = egress.record_egress_metrics(
+        ['NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "metrics-test.example.org"'],
+        "agent",
+    )
+    assert n == 1
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(
+            profile="agent", host="metrics-test.example.org", outcome="denied"
+        )
+        == before + 1
+    )
+    assert egress.record_egress_metrics([], "agent") == 0
+
+
+def test_collect_egress_metrics_tracks_offset_without_double_counting(tmp_path):
+    log = tmp_path / "tinyproxy.log"
+    state = tmp_path / "metrics.offset"
+    log.write_text("\n".join(_LOG) + "\n")
+    assert egress.collect_egress_metrics(log, state, "chat") == 3
+    assert egress.collect_egress_metrics(log, state, "chat") == 0  # nichts Neues
+    with log.open("a") as f:
+        f.write("\n".join(_LOG[:6]) + "\n")
+    assert egress.collect_egress_metrics(log, state, "chat") == 2  # denied + allowed
+
+
+def test_collect_egress_metrics_without_log_is_empty_and_offset_untouched(tmp_path):
+    assert egress.collect_egress_metrics(tmp_path / "fehlt.log", tmp_path / "offset") == 0
+
+
+def test_refresh_egress_metrics_reads_local_profile_logs(tmp_path, monkeypatch):
+    from fabrikant import config, metrics
+
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path)
+    log_dir = tmp_path / "egress" / "log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "tinyproxy.log").write_text("\n".join(_LOG) + "\n")
+    before = metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(profile="agent", host="github.com", outcome="allowed")
+    assert egress.refresh_egress_metrics() == 3
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(profile="agent", host="github.com", outcome="allowed")
+        == before + 1
+    )
+    assert egress.refresh_egress_metrics() == 0  # offset stands, no double counting
+
+
+def test_refresh_egress_metrics_without_logs_is_empty(tmp_path, monkeypatch):
+    from fabrikant import config
+
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path)
+    assert egress.refresh_egress_metrics() == 0

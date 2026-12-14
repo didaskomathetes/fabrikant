@@ -1384,3 +1384,75 @@ def test_agent_poll_interval_backs_off_to_the_maximum(monkeypatch, running_polls
     low, high = agent_step._POLL_INTERVAL_MIN_S, agent_step._POLL_INTERVAL_MAX_S
     assert sleeps == [min(high, low * 2**n) for n in range(running_polls)]
     assert running_polls == 1 or sleeps[-1] == high
+
+
+def test_agent_live_metrics_tokens_tools_ttft_and_session_gauge(monkeypatch):
+    """ADR 0088: cumulative poll values become token deltas; tools/TTFT counted live."""
+    from fabrikant import metrics
+    from fabrikant.tokens import TokenCounts
+
+    state = {"tokens": TokenCounts(), "tools_n": 0, "ttft": False}
+    backend = "metricstestbackend"
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="input") == 0.0
+    agent_step._observe_live_backend_metrics(
+        backend,
+        {"tokens": {"input": 10, "output": 0}, "tools": [], "text": ""},
+        state,
+        100.0,
+    )
+    assert state["ttft"] is False
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="input") == 10.0
+    agent_step._observe_live_backend_metrics(
+        backend,
+        {"tokens": {"input": 25, "output": 4}, "tools": ["Read File!", {"name": "shell"}], "text": "hi"},
+        state,
+        100.0,
+    )
+    # Cumulative values: only the delta (15 in / 4 out) counts, not the totals again.
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="input") == 25.0
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="output") == 4.0
+    assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend=backend, tool="read_file_") == 1.0
+    assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend=backend, tool="shell") == 1.0
+    assert metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend) == 1.0
+    # A later poll with a shorter tools list and repeated totals counts nothing new.
+    agent_step._observe_live_backend_metrics(
+        backend,
+        {"tokens": {"input": 25, "output": 4}, "tools": ["Read File!"], "text": "more"},
+        state,
+        100.0,
+    )
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="input") == 25.0
+    assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend=backend, tool="read_file_") == 1.0
+    assert metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend) == 1.0
+    # Non-list tools are ignored rather than crashing the poll loop.
+    agent_step._observe_live_backend_metrics(backend, {"tokens": {}, "tools": "shell", "text": ""}, state, 100.0)
+
+
+def test_tool_label_sanitizes_and_bounds():
+    assert agent_step._tool_label("Read") == "read"
+    assert agent_step._tool_label("a b/c") == "a_b_c"
+    assert agent_step._tool_label({"tool": "Shell"}) == "shell"
+    assert agent_step._tool_label({"name": ""}) == "unknown"
+    assert agent_step._tool_label(None) == "unknown"
+    assert agent_step._tool_label(42) == "unknown"
+    assert len(agent_step._tool_label("x" * 100)) == 64
+
+
+def test_agent_timeout_path_updates_session_metrics(monkeypatch):
+    from fabrikant import metrics
+
+    before_active = metrics.FABRIKANT_AGENT_SESSIONS_ACTIVE.value(backend="opencode")
+    before_attempts = metrics.FABRIKANT_AGENT_ATTEMPTS_TOTAL.value(backend="opencode", outcome="timeout")
+    running = {
+        "status": "running",
+        "text": "working",
+        "tokens": {"input": 10, "output": 2},
+        "cost": 0.0,
+        "tools": ["shell"],
+    }
+    res, _fake = _run(monkeypatch, [running])
+    assert res["ok"] is False
+    # Gauge returned to its previous value, the attempt was counted exactly once.
+    assert metrics.FABRIKANT_AGENT_SESSIONS_ACTIVE.value(backend="opencode") == before_active
+    assert metrics.FABRIKANT_AGENT_ATTEMPTS_TOTAL.value(backend="opencode", outcome="timeout") == before_attempts + 1
+    assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend="opencode", tool="shell") >= 1.0

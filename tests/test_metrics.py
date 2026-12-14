@@ -11,16 +11,18 @@ import threading
 import pytest
 
 from fabrikant import metrics
-from fabrikant.metrics import Counter, _escape_label_value
+from fabrikant.metrics import Counter, Gauge, Histogram, _escape_label_value
 
 
 @pytest.fixture
 def clean_registry():
-    """Isoliert die globale Counter-Registry (Snapshot + Restore)."""
-    saved = list(metrics._counters)
+    """Isoliert die globale Registry (Snapshot + Restore aller drei Serientypen)."""
+    saved = (list(metrics._counters), list(metrics._gauges), list(metrics._histograms))
     metrics._counters.clear()
+    metrics._gauges.clear()
+    metrics._histograms.clear()
     yield metrics
-    metrics._counters[:] = saved
+    metrics._counters[:], metrics._gauges[:], metrics._histograms[:] = saved
 
 
 def test_escape_label_value_backslash_quote_newline():
@@ -192,3 +194,105 @@ def test_render_escapes_help_backslash():
     assert "# HELP m_total help with \\\\ backslash" in out
     # Kein roher Backslash im HELP.
     assert "# HELP m_total help with \\ backslash" not in out
+
+
+def test_gauge_set_inc_dec_and_render():
+    g = Gauge("g_active", "active sessions", ["backend"])
+    assert g.value(backend="opencode") == 0.0
+    g.inc(backend="opencode")
+    g.inc(2, backend="opencode")
+    g.dec(backend="opencode")
+    assert g.value(backend="opencode") == 2.0
+    g.set(7, backend="opencode")
+    assert g.value(backend="opencode") == 7.0
+    g.dec(-3, backend="opencode")  # negative amount is allowed for gauges
+    assert g.value(backend="opencode") == 10.0
+    out = g.render()
+    assert "# TYPE g_active gauge" in out
+    assert 'g_active{backend="opencode"} 10' in out
+
+
+def test_gauge_rejects_nonfinite():
+    g = Gauge("g_active", "help", ["backend"])
+    for bad in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError):
+            g.set(bad, backend="x")
+        with pytest.raises(ValueError):
+            g.inc(bad, backend="x")
+        with pytest.raises(ValueError):
+            g.dec(bad, backend="x")
+    assert g.value(backend="x") == 0.0
+
+
+def test_histogram_observe_buckets_sum_count_render():
+    h = Histogram("h_seconds", "durations", ["type"], [0.5, 1.0, 5.0])
+    h.observe(0.25, type="shell")
+    h.observe(1.0, type="shell")
+    h.observe(99.0, type="shell")
+    assert h.count(type="shell") == 3.0
+    assert h.sum(type="shell") == pytest.approx(100.25)
+    assert h.bucket_count(0.5, type="shell") == 1.0
+    assert h.bucket_count(1.0, type="shell") == 2.0
+    assert h.bucket_count(5.0, type="shell") == 2.0
+    assert h.bucket_count(42.0, type="shell") == 0.0  # unknown bound
+    assert h.count(type="other") == 0.0
+    assert h.sum(type="other") == 0.0
+    out = h.render()
+    assert "# TYPE h_seconds histogram" in out
+    assert 'h_seconds_bucket{type="shell",le="0.5"} 1.0' in out
+    assert 'h_seconds_bucket{type="shell",le="1.0"} 2.0' in out
+    assert 'h_seconds_bucket{type="shell",le="+Inf"} 3.0' in out
+    assert 'h_seconds_sum{type="shell"} 100.25' in out
+    assert 'h_seconds_count{type="shell"} 3.0' in out
+
+
+def test_histogram_validation():
+    for bad_buckets in ([], [0.0], [-1.0], [1.0, 1.0], [2.0, 1.0], [math.inf], [math.nan]):
+        with pytest.raises(ValueError):
+            Histogram("h_seconds", "help", ["type"], bad_buckets)
+    h = Histogram("h_seconds", "help", ["type"], [1.0])
+    for bad in (-0.1, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            h.observe(bad, type="shell")
+    assert h.count(type="shell") == 0.0
+    with pytest.raises(ValueError):  # `le` is reserved for the bucket bound label
+        Histogram("h_bad", "help", ["le"], [1.0])
+
+
+def test_register_gauge_histogram_and_cross_type_duplicate(clean_registry):
+    g = Gauge("shared_name", "help", ["backend"])
+    assert clean_registry.register_gauge(g) is g
+    h = Histogram("h_registered", "help", ["backend"], [1.0])
+    assert clean_registry.register_histogram(h) is h
+    with pytest.raises(ValueError):
+        clean_registry.register(Counter("shared_name", "help", ["backend"]))
+    with pytest.raises(ValueError):
+        clean_registry.register_histogram(Histogram("shared_name", "help", ["backend"], [1.0]))
+    g.inc(backend="b")
+    h.observe(0.5, backend="b")
+    out = clean_registry.render()
+    assert 'shared_name{backend="b"} 1.0' in out
+    assert 'h_registered_count{backend="b"} 1.0' in out
+
+
+def test_global_metric_families_render():
+    out = metrics.render()
+    for name in (
+        "fabrikant_step_duration_seconds",
+        "fabrikant_agent_sessions_active",
+        "fabrikant_agent_attempts_total",
+        "fabrikant_agent_tokens_total",
+        "fabrikant_agent_tool_calls_total",
+        "fabrikant_agent_time_to_first_token_seconds",
+        "fabrikant_egress_requests_total",
+    ):
+        assert f"# HELP {name} " in out
+
+
+def test_engine_step_duration_observe_helper():
+    from fabrikant.engine import _observe_step_duration
+
+    before = metrics.FABRIKANT_STEP_DURATION_SECONDS.count(type="testtype", status="pass")
+    _observe_step_duration("testtype", "pass", 0.25)
+    _observe_step_duration("testtype", "pass", -1.0)  # invalid durations are swallowed
+    assert metrics.FABRIKANT_STEP_DURATION_SECONDS.count(type="testtype", status="pass") == before + 1

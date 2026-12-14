@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config
+from . import config, metrics
 from .i18n import t
 
 # ------------------------------------------------------------- Konstanten
@@ -109,6 +109,7 @@ READY_POLL_INTERVAL = 0.25  # s
 _CONNECT_RE = re.compile(r"^CONNECT\s+(.+?) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
 _REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d+)\):")
 _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
+_ESTABLISHED_RE = re.compile(r'Established connection to host "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -191,6 +192,14 @@ class DeniedEvent:
     ts: str
     source: str  # Source IP, "" if not attributable
     target: str
+
+
+@dataclass(frozen=True)
+class EgressEvent:
+    """One egress request in the proxy log: host plus allowed/denied outcome."""
+
+    host: str
+    denied: bool
 
 
 @dataclass
@@ -691,15 +700,15 @@ def _read_offset(state_file: Path) -> int:
         return 0
 
 
-def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> list[DeniedEvent]:
-    """New denied events since the last reconciliation (byte offset in `state_file`), deduplicated
-    per (source IP, target) within the reconciliation. Without a log file: empty.
+def _consume_new_lines(log_path: Path, state_file: Path) -> list[str]:
+    """New complete log lines since the last consumption (byte offset in `state_file`).
 
-    Only complete lines are consumed (a half-written line stays for the
-    next reconciliation). An unreadable log is an error (OSError), not a silent
-    "nothing happened"."""
+    Only complete lines are consumed (a half-written line stays for the next
+    call). Rotation (file shrank below the offset) restarts at 0. The offset
+    file is always rewritten. An unreadable log raises ``OSError``.
+    """
     offset = _read_offset(state_file)
-    events: list[DeniedEvent] = []
+    lines: list[str] = []
     if log_path.is_file():
         if log_path.stat().st_size < offset:  # Log rotiert/geschnitten
             offset = 0
@@ -708,11 +717,22 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
             data = f.read()
         complete = data[: data.rfind(b"\n") + 1]
         offset += len(complete)
-        events = parse_denied(complete.decode(errors="replace").splitlines())
+        lines = complete.decode(errors="replace").splitlines()
     state_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = state_file.with_name(state_file.name + ".tmp")
     tmp.write_text(str(offset))
     tmp.replace(state_file)
+    return lines
+
+
+def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> list[DeniedEvent]:
+    """New denied events since the last reconciliation (byte offset in `state_file`), deduplicated
+    per (source IP, target) within the reconciliation. Without a log file: empty.
+
+    Only complete lines are consumed (a half-written line stays for the
+    next reconciliation). An unreadable log is an error (OSError), not a silent
+    "nothing happened"."""
+    events = parse_denied(_consume_new_lines(log_path, state_file))
     seen: set[tuple[str, str]] = set()
     deduped: list[DeniedEvent] = []
     for e in events:
@@ -721,3 +741,58 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
             seen.add(key)
             deduped.append(e)
     return deduped[-max_events:]
+
+
+def _host_label(raw: str) -> str:
+    """Host as a metric label: cleaned, port-less, lower-case ("" if unusable)."""
+    host = _clean_target(raw).split(":", 1)[0].strip().lower()
+    return host[:_MAX_TARGET_LEN]
+
+
+def parse_egress(lines: list[str]) -> list[EgressEvent]:
+    """Tinyproxy log lines → egress events (allowed + denied); other lines ignored."""
+    out: list[EgressEvent] = []
+    for line in lines:
+        if m := _ESTABLISHED_RE.search(line):
+            if host := _host_label(m.group(1)):
+                out.append(EgressEvent(host=host, denied=False))
+        elif (m := _REFUSED_RE.match(line)) and (host := _host_label(m.group(2))):
+            out.append(EgressEvent(host=host, denied=True))
+    return out
+
+
+def record_egress_metrics(lines: list[str], profile_name: str = "agent") -> int:
+    """Count egress requests/denials in `lines` into the metrics registry; returns the count."""
+    events = parse_egress(lines)
+    for event in events:
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.inc(
+            profile=profile_name, host=event.host, outcome="denied" if event.denied else "allowed"
+        )
+    return len(events)
+
+
+def collect_egress_metrics(log_path: Path, state_file: Path, profile_name: str = "agent") -> int:
+    """Record metrics for new log lines since `state_file`; returns events recorded.
+
+    Uses its own offset file, independent of :func:`collect_denied`, so the
+    denied-event reconciliation and the metrics never disturb each other.
+    """
+    return record_egress_metrics(_consume_new_lines(log_path, state_file), profile_name)
+
+
+def refresh_egress_metrics() -> int:
+    """Record metrics from any local (Docker) proxy logs; returns total events recorded.
+
+    Best effort per profile: a missing log (e.g. Kubernetes, where the proxy
+    pods log to stdout) or an unreadable/invalid config simply contributes
+    nothing — the egress metric families then stay empty.
+    """
+    total = 0
+    for profile in (AGENT_PROFILE, CHAT_PROFILE):
+        try:
+            cfg = EgressConfig.from_env(profile=profile)
+            if cfg.log_path.is_file():
+                total += collect_egress_metrics(cfg.log_path, cfg.conf_dir / "egress-metrics.offset", profile.name)
+        except Exception:  # noqa: BLE001 - a scrape must never fail on the egress refresh
+            continue
+    return total

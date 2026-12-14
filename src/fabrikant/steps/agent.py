@@ -7,7 +7,7 @@ import json
 import os
 import time
 
-from .. import config, pushpolicy, sandbox
+from .. import config, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, agent_backend_name, create_backend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -403,6 +403,42 @@ def _agent_usage(
     return usage
 
 
+def _tool_label(tool: object) -> str:
+    """Tool name as a metric label: bounded, sanitized (backend names are a small set)."""
+    raw = tool if isinstance(tool, str) else ""
+    if isinstance(tool, dict):
+        raw = str(tool.get("name") or tool.get("tool") or "")
+    label = "".join(c if c.isalnum() or c in "_.-" else "_" for c in raw.strip().lower())[:64]
+    return label or "unknown"
+
+
+def _observe_live_backend_metrics(backend_name: str, last: dict, state: dict, t0: float) -> None:
+    """Live per-poll metrics (ADR 0088): token deltas, new tool calls, TTFT.
+
+    `state` is per-attempt mutable: previous cumulative ``TokenCounts``,
+    number of tool entries already counted, and whether TTFT was observed.
+    Poll token/tool values are cumulative, so only positive deltas count.
+    """
+    tokens = TokenCounts.from_poll(last.get("tokens"))
+    prev: TokenCounts = state["tokens"]
+    if tokens.input > prev.input:
+        metrics.FABRIKANT_AGENT_TOKENS_TOTAL.inc(tokens.input - prev.input, backend=backend_name, direction="input")
+    if tokens.output > prev.output:
+        metrics.FABRIKANT_AGENT_TOKENS_TOTAL.inc(tokens.output - prev.output, backend=backend_name, direction="output")
+    state["tokens"] = tokens
+    detailed = last.get("tool_calls") or last.get("tools") or []
+    if not isinstance(detailed, list):
+        detailed = []
+    seen_n: int = state["tools_n"]
+    if len(detailed) > seen_n:
+        for tool in detailed[seen_n:]:
+            metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.inc(backend=backend_name, tool=_tool_label(tool))
+    state["tools_n"] = max(seen_n, len(detailed))
+    if not state["ttft"] and (str(last.get("text") or "").strip() or detailed or tokens.output > 0):
+        metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.observe(max(0.0, time.time() - t0), backend=backend_name)
+        state["ttft"] = True
+
+
 def _record_cost(lg, step_name: str, usage: dict, last: dict | None = None) -> None:
     """``cost`` event into the session log (telemetry, not a summand — see sessionlog).
 
@@ -496,10 +532,24 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     sname = step.get("name", "agent")
     sid = None
     carry: dict = {}  # consumption of discarded attempts
+    session_active = False
+
+    def _end_session(outcome: str) -> None:
+        """Close the live session metrics exactly once (gauge down + attempt counted)."""
+        nonlocal session_active
+        if not session_active:
+            return
+        session_active = False
+        metrics.FABRIKANT_AGENT_SESSIONS_ACTIVE.dec(backend=backend_name)
+        metrics.FABRIKANT_AGENT_ATTEMPTS_TOTAL.inc(backend=backend_name, outcome=outcome)
+
     try:
         for attempt in range(max_retries + 1):
             t0 = time.time()
             sid = be.create_task(workdir, f"fabrikant-{ctx['run_id']}-{sname}", step.get("permissions"))
+            metrics.FABRIKANT_AGENT_SESSIONS_ACTIVE.inc(backend=backend_name)
+            session_active = True
+            live_state: dict = {"tokens": TokenCounts(), "tools_n": 0, "ttft": False}
             emit(
                 f"  agent({backend_name}): session {sid} model={model or '-'} cwd={workdir}"
                 + (f" [attempt {attempt + 1}/{max_retries + 1}]" if max_retries else "")
@@ -523,6 +573,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     # Stream the conversation to the run log (newly completed messages).
                     messages = be.transcript(sid, workdir)
                     progress.observe(messages, last)
+                    _observe_live_backend_metrics(backend_name, last, live_state, t0)
                     emitted_n = _emit_new_agent_messages(emit, messages, emitted_n)
                     if lg is not None:
                         recorded_n = _record_agent_messages(lg, messages, recorded_n, sname)
@@ -592,10 +643,12 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                         else:
                             emit(_t("steps.agent.agent_transient_error_retry_in", **kw))
                         carry = _agent_usage(last, backend_name, model, carry, billing)
+                        _end_session("failed")
                         time.sleep(wait)
                         break  # → next for iteration (new session)
                     usage = _agent_usage(last, backend_name, model, carry, billing)
                     _record_cost(lg, sname, usage, last)
+                    _end_session("failed")
                     return _session_failed(last, sid, usage, emit)
                 time.sleep(poll_interval)
                 poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
@@ -637,6 +690,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     err_extra: dict = {"usage": usage}
                     if record := _record_evidence(evidence, tail):
                         err_extra["output"] = _cap(record)
+                    _end_session("timeout")
                     return failed(
                         _t("steps.agent.agent_timeout_after_s_session", timeout=timeout, sid=sid, v3=last_err[:120]),
                         FailureKind.TRANSIENT,
@@ -676,6 +730,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 # liveness counts and pod diagnostics, not only the run log.
                 if record := _record_evidence(evidence, tail):
                     result_extra["output"] = _cap(record)
+                _end_session("timeout")
                 return failed(
                     f"agent timeout after {timeout}s (session {sid}){extra}",
                     kind,
@@ -711,6 +766,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                 + (f" · tools: {', '.join(tools[:5])}" if tools else "")
             )
             _record_cost(lg, sname, usage, last)
+            _end_session("done")
             return {
                 "ok": True,
                 "summary": summary,
@@ -721,6 +777,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # for loop ended without return = unreachable (every path breaks off).
         raise RuntimeError(_t("steps.agent.agent_retry_loop_without_result", backend_name=backend_name, sid=sid))
     except Exception:
+        _end_session("error")
         if sid:  # orphan guard: an exception mid-run aborts the session (H3)
             try:
                 be.cancel(sid, workdir)
