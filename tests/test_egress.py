@@ -374,6 +374,70 @@ def test_collect_denied_resets_offset_on_log_rotation(tmp_path):
     assert state.read_text().strip() == str(log.stat().st_size)
 
 
+def test_parse_egress_counts_per_host():
+    counts = egress.parse_egress_counts(_LOG)
+    assert counts.requests == {"example.org": 1, "github.com": 1, "169.254.169.254": 1}
+    assert counts.denied == {"example.org": 1, "169.254.169.254": 1}
+
+
+def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
+    lines = [
+        "garbage",
+        # Ziel kommt vom Agenten (untrusted): Steuerzeichen raus, Kleinschreibung.
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT EVIL\x1b.ORG:443 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http://EXAMPLE.com:8080/a?b=1 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT host-no-port HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): GET http:///path HTTP/1.1",  # kein Host
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.requests == {"evil.org": 1, "example.com": 1, "host-no-port": 1}
+    assert counts.denied == {}
+
+
+def test_render_prometheus_egress_counts_hosts(tmp_path):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("\n".join(_LOG) + "\n")
+    text = egress.render_prometheus([tmp_path / "fehlt.log", log])  # fehlendes Log wird übersprungen
+    assert "# TYPE fabrikant_egress_requests_total counter" in text
+    assert 'fabrikant_egress_requests_total{host="github.com"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="169.254.169.254"} 1' in text
+    assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
+    # Leere Exportlage: HELP/TYPE ohne Samples.
+    assert egress.render_prometheus([]).count("# HELP") == 2
+    assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
+
+
+def test_render_prometheus_egress_skips_unreadable_log(tmp_path):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("x\n")
+    log.chmod(0)
+    if os.access(log, os.R_OK):  # root liest trotzdem
+        pytest.skip("läuft als root")
+    assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([log])
+
+
+def test_egress_prometheus_text_cached_within_ttl(tmp_path, monkeypatch):
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("\n".join(_LOG) + "\n")
+    monkeypatch.setattr(egress, "_default_log_paths", lambda: [log])
+    egress.reset_prometheus_cache()
+    first = egress.prometheus_text()
+    log.write_text("\n".join(_LOG + _LOG) + "\n")
+    assert egress.prometheus_text() == first  # TTL-Cache
+    egress.reset_prometheus_cache()
+    assert 'fabrikant_egress_requests_total{host="github.com"} 2' in egress.prometheus_text()
+    monkeypatch.setattr(egress, "PROMETHEUS_CACHE_TTL_S", 0.0)  # abgelaufener Cache → neu gelesen
+    log.write_text("\n".join(_LOG * 3) + "\n")
+    assert 'fabrikant_egress_requests_total{host="github.com"} 3' in egress.prometheus_text()
+    egress.reset_prometheus_cache()
+
+
+def test_default_log_paths_cover_both_profiles(runs_dir):
+    paths = egress._default_log_paths()
+    assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
+    assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"
+
+
 def test_proxy_user_is_container_root_under_rootless_docker(monkeypatch):
     # rootless: Container-root = Host-User (User-Namespace); Host-uid im Container wäre eine subuid
     # ohne Zugriff auf die 0600-Config.

@@ -11,16 +11,19 @@ import threading
 import pytest
 
 from fabrikant import metrics
-from fabrikant.metrics import Counter, _escape_label_value
+from fabrikant.metrics import Counter, Histogram, _escape_label_value
 
 
 @pytest.fixture
 def clean_registry():
     """Isoliert die globale Counter-Registry (Snapshot + Restore)."""
     saved = list(metrics._counters)
+    saved_h = list(metrics._histograms)
     metrics._counters.clear()
+    metrics._histograms.clear()
     yield metrics
     metrics._counters[:] = saved
+    metrics._histograms[:] = saved_h
 
 
 def test_escape_label_value_backslash_quote_newline():
@@ -192,3 +195,106 @@ def test_render_escapes_help_backslash():
     assert "# HELP m_total help with \\\\ backslash" in out
     # Kein roher Backslash im HELP.
     assert "# HELP m_total help with \\ backslash" not in out
+
+
+# ---------------------------------------------------------------- Histogram
+def test_histogram_render_buckets_sum_count():
+    h = Histogram("h_seconds", "help with \\ backslash", ["step"], buckets=(1.0, 5.0))
+    h.observe(0.5, step="a")
+    h.observe(3, step="a")
+    h.observe(99, step="a")
+    out = h.render()
+    assert "# HELP h_seconds help with \\\\ backslash" in out
+    assert "# TYPE h_seconds histogram" in out
+    assert 'h_seconds_bucket{step="a",le="1.0"} 1' in out
+    assert 'h_seconds_bucket{step="a",le="5.0"} 2' in out
+    assert 'h_seconds_bucket{step="a",le="+Inf"} 3' in out
+    assert 'h_seconds_sum{step="a"} 102.5' in out
+    assert 'h_seconds_count{step="a"} 3' in out
+    # Label-Kombinationen sind getrennte Zeitreihen.
+    h.observe(0.25, step="b")
+    assert 'h_seconds_count{step="b"} 1' in h.render()
+
+
+def test_histogram_without_labels():
+    h = Histogram("h_seconds", "help", [], buckets=(1.0,))
+    h.observe(2.0)
+    out = h.render()
+    assert 'h_seconds_bucket{le="1.0"} 0' in out
+    assert 'h_seconds_bucket{le="+Inf"} 1' in out
+    assert "h_seconds_sum{} 2.0" in out
+    assert "h_seconds_count{} 1" in out
+
+
+def test_histogram_rejects_bad_buckets():
+    for bad in ((), (0.0,), (-1.0,), (5.0, 1.0), (1.0, 1.0), (math.inf,), (math.nan,)):
+        with pytest.raises(ValueError):
+            Histogram("h_seconds", "help", [], buckets=bad)
+
+
+def test_histogram_rejects_bad_values():
+    h = Histogram("h_seconds", "help", ["step"], buckets=(1.0,))
+    for bad in (-1.0, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError):
+            h.observe(bad, step="a")
+    assert "h_seconds_count" not in h.render()  # abgelehnter Wert hinterlässt keine Reihe
+
+
+def test_histogram_validates_like_counter():
+    with pytest.raises(ValueError):
+        Histogram("1bad", "help", [])
+    with pytest.raises(ValueError):
+        Histogram("h_seconds", "help\nnewline", [])
+    with pytest.raises(ValueError):
+        Histogram("h_seconds", "help", ["a", "a"])
+
+
+def test_register_histogram_renders_and_rejects_duplicates(clean_registry):
+    h = Histogram("h_seconds", "help", ["step"], buckets=(1.0,))
+    assert clean_registry.register_histogram(h) is h
+    h.observe(0.5, step="a")
+    out = clean_registry.render()
+    assert 'h_seconds_count{step="a"} 1' in out
+    with pytest.raises(ValueError):
+        clean_registry.register_histogram(Histogram("h_seconds", "help", []))
+    # Ein Counter gleichen Namens ist ebenfalls ein Duplikat — in beide Richtungen.
+    with pytest.raises(ValueError):
+        clean_registry.register(Counter("h_seconds", "help", []))
+    clean_registry.register(Counter("dup_total", "help", []))
+    with pytest.raises(ValueError):
+        clean_registry.register_histogram(Histogram("dup_total", "help", []))
+
+
+def test_agent_metric_helpers():
+    kw = dict(backend="metrics-test-backend", model="metrics-test-model")
+    before = metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="ä-test-tool", **kw)
+    metrics.record_agent_tool_call(kw["backend"], kw["model"], "ä-test-tool")
+    metrics.record_agent_tool_call(kw["backend"], kw["model"], "")  # leer → "tool"
+    assert metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="ä-test-tool", **kw) == before + 1
+    assert metrics.AGENT_TOOL_CALLS_TOTAL.value(tool="tool", **kw) >= 1
+
+    def count() -> int:
+        return metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render().count("metrics-test-model")
+
+    rendered_before = metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render()
+    metrics.observe_agent_time_to_first_token(kw["backend"], kw["model"], 1.5)
+    assert count() > rendered_before.count("metrics-test-model")
+    after_valid = metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render()
+    for bad in (-1.0, math.nan, math.inf):
+        metrics.observe_agent_time_to_first_token(kw["backend"], kw["model"], bad)  # wird verworfen, nie geworfen
+    assert metrics.AGENT_TIME_TO_FIRST_TOKEN_SECONDS.render() == after_valid
+
+
+def test_tool_name_extraction():
+    from fabrikant.steps.agent import _tool_name
+
+    assert _tool_name("bash") == "bash"
+    assert _tool_name("") == "tool"
+    assert _tool_name({"tool": "read"}) == "read"
+    assert _tool_name({"name": "edit"}) == "edit"
+    assert _tool_name({"call": {"name": "grep"}, "tool": "x"}) == "grep"
+    assert _tool_name({"call": {"tool": "ls"}}) == "ls"
+    assert _tool_name({"call": "kein-dict"}) == "tool"
+    assert _tool_name({"other": 1}) == "tool"
+    assert _tool_name(None) == "tool"
+    assert _tool_name(42) == "tool"

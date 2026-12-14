@@ -22,13 +22,14 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config
+from . import config, metrics
 from .i18n import t
 
 # ------------------------------------------------------------- Konstanten
@@ -108,6 +109,9 @@ READY_POLL_INTERVAL = 0.25  # s
 # "refused" line; both are linked via the file descriptor of the "Request" line.
 _CONNECT_RE = re.compile(r"^CONNECT\s+(.+?) \[\d+\]: Connect \(file descriptor (\d+)\): (\S+)")
 _REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d+)\):")
+# A proxied request line: `... Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1`
+# or `... GET http://169.254.169.254/ HTTP/1.1` — the per-host egress volume source.
+_REQUEST_TARGET_RE = re.compile(r": Request \(file descriptor \d+\): [A-Z]+ (\S+)")
 _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -721,3 +725,105 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
             seen.add(key)
             deduped.append(e)
     return deduped[-max_events:]
+
+
+# ------------------------------------------------------------- Metrics
+# Per-host egress volume for `/api/metrics`: the proxy log records every
+# request (allowed `CONNECT`/`GET` lines) and every refusal, but NOT transfer
+# sizes — Tinyproxy does not log byte counts. So the exported families count
+# requests per host (a proxy for volume: constant re-downloads show up as
+# request counts against package-index hosts); true byte accounting would
+# need a proxy that logs/flow-counts bytes.
+@dataclass
+class EgressCounts:
+    """Per-host egress counts parsed from tinyproxy log lines."""
+
+    requests: dict[str, int] = field(default_factory=dict)
+    denied: dict[str, int] = field(default_factory=dict)
+
+
+def _request_host(target: str) -> str:
+    """Host of a proxied request target (`example.org:443` or `http://host/path`); ``""`` if none.
+
+    The target comes from the agent (untrusted): cleaned like denied targets."""
+    if "://" in target:
+        host = urlsplit(target).hostname or ""
+    else:
+        host = target.split("/", 1)[0]
+        if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
+            host = host.rsplit(":", 1)[0]
+    return _clean_target(host.lower())
+
+
+def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
+    """Tinyproxy log lines → per-host request and denied counts (other lines ignored)."""
+    counts = EgressCounts()
+    for line in lines:
+        if m := _REQUEST_TARGET_RE.search(line):
+            if host := _request_host(m.group(1)):
+                counts.requests[host] = counts.requests.get(host, 0) + 1
+        elif m := _REFUSED_RE.match(line):
+            host = _clean_target(m.group(2))
+            counts.denied[host] = counts.denied.get(host, 0) + 1
+    return counts
+
+
+def render_prometheus(log_paths: Iterable[Path]) -> str:
+    """Egress request/denied counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
+    total = EgressCounts()
+    for path in log_paths:
+        try:
+            lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
+        except OSError:
+            continue
+        found = parse_egress_counts(lines)
+        for host, n in found.requests.items():
+            total.requests[host] = total.requests.get(host, 0) + n
+        for host, n in found.denied.items():
+            total.denied[host] = total.denied.get(host, 0) + n
+    return "\n".join(
+        [
+            metrics.render_samples(
+                "fabrikant_egress_requests_total",
+                "Egress proxy requests per host (tinyproxy log; requests, not bytes — the log has no byte counts)",
+                "counter",
+                ["host"],
+                [((h,), n) for h, n in sorted(total.requests.items())],
+            ),
+            metrics.render_samples(
+                "fabrikant_egress_denied_total",
+                "Egress proxy requests refused by the allowlist per host",
+                "counter",
+                ["host"],
+                [((h,), n) for h, n in sorted(total.denied.items())],
+            ),
+        ]
+    )
+
+
+def _default_log_paths() -> list[Path]:
+    """The proxy log paths of both profiles (agent + chat) in the current deployment."""
+    return [EgressConfig.from_env(profile=p).log_path for p in (AGENT_PROFILE, CHAT_PROFILE)]
+
+
+# Scrapes would re-read the whole proxy log every time; a short TTL cache caps the load (like the KPI export).
+PROMETHEUS_CACHE_TTL_S = 15.0
+_prom_cache: tuple[float, str] | None = None
+_prom_lock = threading.Lock()
+
+
+def reset_prometheus_cache() -> None:
+    """Discard the cached egress Prometheus text (tests, admin hooks)."""
+    global _prom_cache
+    with _prom_lock:
+        _prom_cache = None
+
+
+def prometheus_text() -> str:
+    """Per-host egress counters of both proxies for ``GET /api/metrics`` (cached like the KPI export)."""
+    global _prom_cache
+    with _prom_lock:
+        now = time.monotonic()
+        if _prom_cache is None or now - _prom_cache[0] >= PROMETHEUS_CACHE_TTL_S:
+            _prom_cache = (now, render_prometheus(_default_log_paths()))
+        return _prom_cache[1]

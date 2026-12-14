@@ -577,7 +577,8 @@ ROUTES: tuple[Route, ...] = (
         "GET",
         "/api/metrics",
         _H._get_metrics,
-        "Prometheus text format: server metrics and the KPIs as `fabrikant_kpi_*{project,loop}` gauges",
+        "Prometheus text format: server metrics, KPIs, per-step durations, agent-backend and egress-request "
+        "metrics (see [metrics](metrics.md))",
     ),
     # Intake from other servers
     Route(

@@ -14,7 +14,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, NamedTuple
 
-from . import auth, config, costs, dashboard, kpis, metrics, pause, retry_chains, schedule, server_payloads
+from . import auth, config, costs, dashboard, egress, kpis, metrics, pause, retry_chains, schedule, server_payloads
 from . import llm as llm_registry
 from .chat import _cancel_chat, _chat, _finish_chat, _register_chat, decide_run_gate
 from .decisions import api as decision_api
@@ -157,7 +157,7 @@ class RunEndpointsMixin(HandlerBase):
 
     def _get_metrics(self) -> None:
         """GET /api/metrics: KPI export (Prometheus text format) for scrape tools."""
-        body = (metrics.render() + kpis.prometheus_text() + "\n").encode("utf-8")
+        body = (metrics.render() + kpis.prometheus_text() + egress.prometheus_text() + "\n").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
