@@ -1,6 +1,6 @@
 # ADR 0086: Decision requests declare role, quorum and sources per operation (amends ADR 0078)
 
-**Status:** Proposed (2026-12-14)
+**Status:** Accepted (2026-12-15; merge of #538; the open questions below are still undecided)
 **Relates to:** issue #483; ADR 0030 (roles), ADR 0078 (decision requests), ADR 0079 (project memory); issues #341,
 #343, #394, #478 (specs as versions), #484 (egress), #486, #494, #516
 **Would amend (on acceptance):** ADR 0078 decisions 2, 5 and 7
