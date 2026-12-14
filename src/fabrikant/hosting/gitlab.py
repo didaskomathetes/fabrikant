@@ -24,6 +24,8 @@ Differences from GitHub that are documented gaps (see ADR 0062):
 - merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
   :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
   directly as before.
+- ``required_checks`` (pipeline state of the head) is not implemented yet → :class:`HostingNotSupported`; ``pr_merge``
+  does not run update-branch on GitLab, so nothing waits for it.
 """
 
 from __future__ import annotations

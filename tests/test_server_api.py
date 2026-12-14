@@ -625,7 +625,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
@@ -650,7 +650,7 @@ def test_post_chat_cancel_missing(fabrikant_url):
 
 
 def test_post_approve(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
@@ -662,7 +662,7 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(
         srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
@@ -678,7 +678,7 @@ def test_post_reject_missing(fabrikant_url):
 
 
 def test_post_reject(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     seen = {}
 

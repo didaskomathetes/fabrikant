@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 
 import pytest
 from helpers import put_run, stored_run
@@ -372,6 +374,45 @@ def test_main_chat(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_chat", lambda msg, who=None: "chat-ans")
     cli.main(["chat", "hi"])
     assert "chat-ans" in capsys.readouterr().out
+
+
+@pytest.fixture(params=[OSError("No username set in the environment"), KeyError(10001)], ids=["oserror", "keyerror"])
+def no_username(request, monkeypatch):
+    """No resolvable username: ``getpass.getuser`` raises as it does without ``USER``/``LOGNAME`` env and without a
+    passwd entry for the uid (e.g. in the k8s agent sandbox, issue #469)."""
+
+    def _getuser():
+        raise request.param
+
+    monkeypatch.setattr(getpass, "getuser", _getuser)
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX uid fallback")
+def test_cli_actor_falls_back_to_the_uid_without_a_username(no_username, monkeypatch):
+    """The audit name falls back to the uid instead of crashing every CLI command (issue #469)."""
+    monkeypatch.setattr(os, "getuid", lambda: 10001)
+    assert cli._cli_actor() == "cli:uid10001"
+
+
+def test_cli_actor_is_unknown_without_a_username_and_a_uid(no_username, monkeypatch):
+    """Non-POSIX (no ``os.getuid``): the audit name is ``cli:unknown``."""
+    monkeypatch.delattr(os, "getuid", raising=False)
+    assert cli._cli_actor() == "cli:unknown"
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX uid fallback")
+def test_cmd_state_records_fallback_actor_without_a_username(no_username, monkeypatch, capsys):
+    """The pause/resume/disable path builds its audit actor through ``_cli_actor()`` too —
+    a containerized caller without a resolvable username must not crash it (issue #469)."""
+    seen = {}
+    monkeypatch.setattr(os, "getuid", lambda: 10001)
+    monkeypatch.setattr(
+        cli.pause, "set_state", lambda project, loop, state, *, until=None, actor="unknown": seen.update(actor=actor)
+    )
+    monkeypatch.setattr(cli, "runs_waiting_on_decided", lambda *a: [])
+    cli.main(["pause", "proj"])
+    assert seen["actor"] == "cli:uid10001"
+    assert "proj: pause" in capsys.readouterr().out
 
 
 def test_main_chat_passes_cli_actor(monkeypatch, capsys):

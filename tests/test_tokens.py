@@ -29,6 +29,11 @@ def test_fresh_input_excludes_cache_reads_and_never_goes_negative():
     assert TokenCounts(input=5, cache_read=9).fresh_input == 0  # inkonsistente Backend-Zahlen
 
 
+def test_billable_fresh_excludes_cache_reads_and_writes_and_never_goes_negative():
+    assert TokenCounts(input=100, cache_read=80, cache_write=15).billable_fresh == 5
+    assert TokenCounts(input=5, cache_read=4, cache_write=3).billable_fresh == 0
+
+
 def test_poll_form_round_trips_and_tolerates_garbage():
     t = TokenCounts(100, 5, 60, 10)
     assert TokenCounts.from_poll(t.as_poll()) == t

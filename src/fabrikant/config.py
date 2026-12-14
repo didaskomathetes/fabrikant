@@ -187,8 +187,9 @@ WORKTREE_LEASE_SUFFIX = ".lease"
 WORKTREE_LEASE_HEARTBEAT_S = 30.0
 WORKTREE_LEASE_TIMEOUT_S = 300.0
 # Run liveness lease: every running run holds `<STATE_DIR>/run-leases/<project>/<run_id>.lease`
-# with the worktree lease's heartbeat cadence and timeout, so a starting server reaps only runs
-# whose owner process is gone (not a CLI run beside it).
+# and a heartbeat row in the store (`run_leases` table) with the worktree lease's heartbeat
+# cadence and timeout, so a starting server/MCP process reaps only runs whose owner process
+# is gone — also when owner and reaper share only the database, not this host (ADR 0075 stage 2).
 RUN_LEASES_DIRNAME = "run-leases"
 
 DEFAULT_PORT = 8321
@@ -533,6 +534,19 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`2`",
     ),
     EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_STORE",
+        _R,
+        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
+        "(chunks in the run store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `directory`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_DIR",
+        _R,
+        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
     EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
     EnvVar(
@@ -658,7 +672,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_SANDBOX_IMAGE_<NAME>",
         _X,
-        "Reference for a project spec's `sandbox.image` name (`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
+        "Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; "
+        "`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
         "images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09)",
     ),
     EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),

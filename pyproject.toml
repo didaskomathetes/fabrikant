@@ -124,7 +124,7 @@ executionEnvironments = [
 skips = ["B404", "B603", "B607"]
 
 [tool.coverage.report]
-# Coverage-Gate der CI (AGENTS.md: >= 80 %; Ist-Stand ~96 %, Schwelle bewusst darüber gegen Erosion).
+# Coverage-Gate der CI (AGENTS.md: >= 90 %).
 fail_under = 90
 
 [tool.ruff]
