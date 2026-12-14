@@ -5,11 +5,11 @@ requests; revised 2026-12-06: the net patch decides, one bound push branch per r
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
 and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420); amendment **proposed** 2026-12-11 (#443): operations
-create/change/delete for `spec_change` and the new kind `project_change`, for ADR 0081)
+create/change/delete for `spec_change` and the new kind `project_change`, for ADR 0083)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
-(project memory), ADR 0080 (typed step results), ADR 0081 (agent-ready project setup)
+(project memory), ADR 0080 (typed step results), ADR 0083 (agent-ready project setup)
 **Amends:** ADR 0010, 0017, 0059, 0064, 0066 (see "Amendments"); under evaluation: ADR 0010's merge identity (amendment 2026-12-10)
 
 ## Context
@@ -778,10 +778,10 @@ push its branches. So the builder's token can merge whatever it can push, and th
 
 ## Operations create, change, delete: `spec_change` and `project_change` (amendment 2026-12-11, proposed)
 
-**Status: proposed** together with ADR 0081 (#443); binding once that ADR is accepted. Until then `spec_change`
+**Status: proposed** together with ADR 0083 (#443); binding once that ADR is accepted. Until then `spec_change`
 only changes an existing spec, and `project_change` does not exist.
 
-**Context.** ADR 0081 lets an agent set a project up only through decision requests: one to create the project, then
+**Context.** ADR 0083 lets an agent set a project up only through decision requests: one to create the project, then
 one per spec. Creating, changing and deleting a spec are the same decision on the same thing, and so are creating,
 changing and deleting a project. Each thing therefore gets one kind with an `operation` (`create`, `change`,
 `delete`) rather than a kind per operation: one subject shape, one review, one place that decides (decision 11).
@@ -821,18 +821,18 @@ changing and deleting a project. Each thing therefore gets one kind with an `ope
 1. **Subject.** `{operation, project, target, spec_source, base_hash, base, reason}`.
    - **`create`:** the project name and its target — adopt an existing repository (code host and `owner/name`, or a
      path on a single host), or create a new one (code host, `owner/name`, visibility; created private by default,
-     with an initial commit, ADR 0081 decision 2). No base. The specs are not part of it: each is a
+     with an initial commit, ADR 0083 decision 2). No base. The specs are not part of it: each is a
      `spec_change` create of its own.
    - **`change`:** the project's registration outside its specs — the target repository binding (e.g. a local
-     project published to a code host, ADR 0081 decision 2) and the spec source (projects directory or in the
+     project published to a code host, ADR 0083 decision 2) and the spec source (projects directory or in the
      repository, ADR 0047). Renaming is not offered: run history, memories and locks are keyed by the name.
    - **`delete`:** the project to remove; `base` is its registration.
-   - Egress entries are never part of the subject: the allowlist lives only in operator-managed sources (ADR 0081,
+   - Egress entries are never part of the subject: the allowlist lives only in operator-managed sources (ADR 0083,
      "Changes to ADR 0051"). A request may list proposed scoped entries in its `context`, as a manual operator step.
 2. **Base and staleness.** `base_hash` is the hash of the project's registration. A create is stale once the
    project name is taken or, for a new repository, the repository exists; a change or delete once the registration's
    hash differs from `base_hash`.
-3. **Apply.** An external effect (decision 13), performed by the server with the setup credential (ADR 0081
+3. **Apply.** An external effect (decision 13), performed by the server with the setup credential (ADR 0083
    decision 2); the creator — an agent — never receives that credential.
    - **Create:** creates the repository (if asked) through `CodeHost.create_repository` (ADR 0076), configures what
      the plan names (labels, protection, identity access) and registers the project. The idempotency key is the
@@ -847,7 +847,7 @@ changing and deleting a project. Each thing therefore gets one kind with an `ope
 4. **Renderer.** A create shows the name, the target and what will be created or changed on the code host
    (repository, visibility, labels, protection, access), plus the manual steps; a change shows the registration
    before and after; a delete shows the registration, the specs that go and what stays (runs, memories, repository).
-   Each request that affects security carries the security summary of ADR 0081 decision 4.
+   Each request that affects security carries the security summary of ADR 0083 decision 4.
 5. **Creators.** MCP (`create_decision_request`, behind `--allow-spec-write`) and the chat copilot's write tool may
    create both kinds; a human decides, with the `admin` role for `project_change` (ADR 0030). Agents never approve
    (decision 5).

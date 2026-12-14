@@ -1,0 +1,285 @@
+"""Checkpoint lifecycle glue for the run engine (extracted from ``engine``).
+
+Durable checkpoints (ADR 0082), workdir cleanup at run end/pause and the reject path:
+saving/recovering/dropping checkpoints via :mod:`fabrikant.checkpoint`, merging agent
+state, cleaning scratch/worktree dirs and ending a rejected gate. Best-effort as
+before: a checkpoint that cannot be stored is logged, never fails the run.
+
+Functions take the engine's ``_Run`` bundle (only under ``TYPE_CHECKING`` here, to
+avoid a circular import) and otherwise only explicit parameters.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from . import agent_state, checkpoint, config, pushtarget, retry_chains, runartifacts
+from .decisions.model import DecisionRequest
+from .decisions.runlink import run_vars
+from .gitops import run_worktree_path
+from .i18n import t as _t
+from .pushpolicy import PushPolicy
+from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES, DecisionStatus, RunStatus
+from .runstore import STORE, RunStoreError
+
+if TYPE_CHECKING:
+    from .engine import _Run
+
+
+def _eng() -> Any:
+    """The engine module, resolved lazily (it imports this module; tests patch ``engine.*``)."""
+    from . import engine
+
+    return engine
+
+
+def _produces_changes(spec: dict, loop_name: str) -> bool:
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
+    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
+    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+
+
+def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
+    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
+
+    Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
+    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
+    the run starts from scratch.
+
+    A replay / golden eval (``replay_of`` set, ADR 0061/0065/0068) never recovers: its pinned inputs re-execute from
+    the original base, and a recovered checkpoint would break the replay's input determinism and the golden
+    baselines."""
+    if not rn.checkpoints or rn.record.get("replay_of"):
+        return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
+    issue = str((initial_vars or {}).get("issue_number") or "")
+    if not issue or rn.base is None:
+        return None
+    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    source = restore.source
+    if restore.recovery is not None and source is not None:
+        rn.checkpoint_source = source
+        rn.emit(_t("engine.checkpoint_recovered", run_id=source.run_id, sha=restore.recovery.sha[:10]))
+    elif restore.discarded is not None and source is not None:
+        rn.emit(_t("engine.checkpoint_discarded", run_id=source.run_id, reason=restore.discarded))
+    return restore.recovery
+
+
+def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
+    """The run's worktree state as its checkpoint in the run-artifact store (ADR 0082); ``None``: not applicable.
+
+    After every step (and at a failed run's end, before the cleanup): a pod death bypasses the end of the run, so this
+    is what a killed run leaves behind — at most the in-flight step is lost. A stored checkpoint is recorded on the
+    run record at once (store + sha: what a retry reads and accepts); the first one after a recovery deletes the
+    source run's checkpoint — the work is in a store at every moment. A checkpoint that cannot be stored is logged as
+    a warning; best effort: it never fails the run."""
+    if not rn.checkpoints or rn.base is None:
+        return None
+    previous = str(rn.record.get(checkpoint.STORE_FIELD) or "")
+    try:
+        store = runartifacts.configured_store()
+        result = checkpoint.save(rn.base, rn.project, rn.run_id, store, str(rn.record.get(checkpoint.SHA_FIELD) or ""))
+        if result.saved:
+            fields = {checkpoint.STORE_FIELD: store.name.value, checkpoint.SHA_FIELD: result.sha}
+            STORE.update_fields(rn.project, rn.run_id, fields)
+            rn.record.update(fields)
+    except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
+        rn.emit(_t("engine.checkpoint_failed", e=e))
+        return None
+    if result.saved:
+        rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
+        if previous and previous != store.name.value:  # the operator switched the store mid-run: no orphan behind
+            checkpoint.drop(rn.project, rn.run_id, previous)
+        _drop_source_checkpoint(rn)
+    elif result.outcome.notable:
+        rn.emit(_t("engine.checkpoint_not_saved", outcome=result.outcome, detail=result.detail))
+    return result
+
+
+#: The run-record fields of a deleted checkpoint.
+_CHECKPOINT_CLEARED = {checkpoint.STORE_FIELD: "", checkpoint.SHA_FIELD: ""}
+
+
+def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[str], None]) -> bool:
+    """Delete run ``run_id``'s checkpoint from ``store`` and clear it on its record; whether it did (best effort;
+    logged)."""
+    if not store or not checkpoint.drop(project, run_id, store):
+        return False
+    try:
+        STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
+    except RunStoreError as e:
+        emit(_t("engine.checkpoint_failed", e=e))
+        return False
+    emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
+    return True
+
+
+def _drop_checkpoint(rn: _Run, run_id: str, store: str) -> None:
+    """:func:`_drop_run_checkpoint` from a running run (its own record copy follows)."""
+    if _drop_run_checkpoint(rn.project, run_id, store, rn.emit) and run_id == rn.run_id:
+        rn.record.update(_CHECKPOINT_CLEARED)
+
+
+def _drop_source_checkpoint(rn: _Run) -> None:
+    """Delete the checkpoint this run recovered from (once): this run carries the work on."""
+    source, rn.checkpoint_source = rn.checkpoint_source, None
+    if source is not None:
+        _drop_checkpoint(rn, source.run_id, source.store)
+
+
+def _end_checkpoint(rn: _Run, status: str) -> None:
+    """The checkpoint side of a run's end, before the workdir cleanup (ADR 0082).
+
+    Failed: the final checkpoint — a retried run for the same issue resumes from it. Finished otherwise (``pass``,
+    ``rejected``): the run's own checkpoint and the one it recovered from are deleted — the work is on its branch, or
+    a human turned it down (minimal retention; the full policy is #493)."""
+    if not rn.checkpoints or rn.base is None:
+        return
+    if status in FAILED_RUN_STATUSES:
+        _save_checkpoint(rn)
+    elif status in TERMINAL_RUN_STATUSES:
+        _drop_source_checkpoint(rn)
+        _drop_checkpoint(rn, rn.run_id, str(rn.record.get(checkpoint.STORE_FIELD) or ""))
+
+
+def _cleanup_scratch(run_id: str, emit: Callable[[str], None]) -> str | None:
+    """Remove the scratch workdir and report a cleanup error as run log."""
+
+    path = config.SCRATCH_DIR / run_id
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        message = f"⚠ Scratch-Cleanup fehlgeschlagen: {path}: {e}"
+        emit(message)
+        return message
+    return None
+
+
+def _merge_agent_state(rn: _Run) -> str | None:
+    """Merge the run's agent state into the shared state; error as message (ADR 0028)."""
+    if not rn.spec.get("repo") or rn.base is None:
+        return None
+    try:
+        agent_state.merge_back(rn.project, rn.base, rn.state_snapshot)
+    except (OSError, ValueError) as e:
+        message = f"⚠ Agent-State-Merge fehlgeschlagen: {e}"
+        rn.emit(message)
+        return message
+    return None
+
+
+def _cleanup_worktree(project: str, run_id: str, emit: Callable[[str], None]) -> str | None:
+    """Remove the run worktree, check success; error/remainder as message (ADR 0028)."""
+    try:
+        removed = _eng().cleanup_run_worktree(project, run_id)
+    except (OSError, subprocess.SubprocessError) as e:
+        message = f"⚠ Worktree-Cleanup fehlgeschlagen: {e}"
+    else:
+        if removed:
+            return None
+        message = _t("engine.worktree_cleanup_incomplete_still_exists", v1=run_worktree_path(project, run_id))
+    emit(message)
+    return message
+
+
+def cleanup_rejected_run(project: str, run_id: str, emit: Callable[[str], None]) -> dict[str, str]:
+    """Clean up after reject and return the cleanup error for the run record."""
+    errors: dict[str, str] = {}
+    scratch_error = _eng()._cleanup_scratch(run_id, emit)
+    if scratch_error:
+        errors["scratch_cleanup_error"] = scratch_error
+    worktree_error = _eng()._cleanup_worktree(project, run_id, emit)
+    if worktree_error:
+        errors["worktree_cleanup_error"] = worktree_error
+    return errors
+
+
+def reject_run(
+    project: str,
+    run: dict,
+    actor: str | None,
+    emit: Callable[[str], None],
+    *,
+    decision: DecisionRequest | None = None,
+    note: str = "",
+) -> dict:
+    """Reject a run at the approval gate: atomically set ``rejected``, clean up the workdir and delete its checkpoint
+    (ADR 0082), add cleanup errors and book the retry chain (rejected attempt → dismissed, ADR 0036).
+
+    ``decision``: the rejected ``step_run`` request the run waited on (ADR 0078); ``note``: the human's reason of a
+    run gate that has no request (a pre-stage-2 record). Either is stored with the run as the ``decision_*`` variables, so
+    ``decision_note`` says why. :class:`PreconditionError` if the run is no longer ``needs_approval`` (e.g. already
+    resumed or ended by a concurrent wake). Returns the rejected record."""
+    run_id = run["id"]
+    if decision is not None:
+        run["vars"] = {**(run.get("vars") or {}), **run_vars(decision)}
+    elif note:
+        rejected = {"decision_status": RunStatus.REJECTED.value, "decision_response": "reject", "decision_note": note}
+        run["vars"] = {**(run.get("vars") or {}), **rejected}
+    run = STORE.reject(project, run_id, run, actor)
+    if decision is not None and decision.status is DecisionStatus.STALE:
+        emit(_stale_line(decision))
+    elif note or decision is not None:
+        reason = decision.note if decision is not None else note
+        emit(_t("engine.run_rejected_note", by=actor or "-", note=reason or "-"))
+    # A run rejected while paused at a gate ends outside the run loop (no _end_checkpoint): its checkpoint goes too —
+    # a human turned the work down, and find_checkpoint never recovers past a rejected run (no orphan in the store).
+    if _drop_run_checkpoint(project, run_id, str(run.get(checkpoint.STORE_FIELD) or ""), emit):
+        run = {**run, **_CHECKPOINT_CLEARED}
+    errors = _eng().cleanup_rejected_run(project, run_id, emit)
+    if errors:
+        run = STORE.update_fields(project, run_id, errors)
+    retry_chains.record_run_end(project, run)
+    return run
+
+
+def _stale_line(req: DecisionRequest) -> str:
+    """The run-log line of a run that ends because the request it waited on went stale (#378)."""
+    return _t("engine.run_ended_stale", id=req.id, kind=req.kind, reason=req.result or "-")
+
+
+def end_rejected_gate(project: str, run: dict, req: DecisionRequest, emit: Callable[[str], None]) -> dict:
+    """Wake a run whose ``step_run`` request ended without an approval (:func:`step_run.ends_run`): the run ends
+    ``rejected`` at once — no run slot needed — with the decider as ``rejected_by`` and the decision as its
+    ``decision_*`` variables. :class:`PreconditionError` if it no longer waits (woken already)."""
+    return reject_run(project, run, req.decided_by, emit, decision=req)
+
+
+def _finish_workdir(rn: _Run, *, paused: bool) -> None:
+    """Run end or pause: clean up the workdir (ADR 0020/0028).
+
+    Scratch workdir: always remove. Run worktree: merge agent state (also on
+    pause), remove except on `needs_approval` (resume keeps using it).
+    Merge and cleanup are handled separately; errors land in the record and
+    log, the run status stays untouched. On a merge error the worktree
+    is kept — it contains the unmerged state. The worktree lease is always
+    released last (ADR 0028)."""
+    record = rn.record
+    errors: dict[str, str] = {}
+    try:
+        if not rn.worktree:
+            errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
+        else:
+            errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
+            if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
+                errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+    finally:
+        # Release the lease only after merge and cleanup: until then the run still works in the worktree.
+        # Also on pause (protected via `needs_approval`) and on exceptions — otherwise the
+        # heartbeat would keep running and the worktree would be protected until process end.
+        if rn.lease is not None:
+            rn.lease.release()
+            rn.lease = None
+    failed = {k: v for k, v in errors.items() if v}
+    for key, message in failed.items():
+        record[key] = message
+        rn.log.event("warning", data={"message": message})
+    if failed and paused:
+        # Read-modify-write: apply only the cleanup fields to the current on-disk state —
+        # a concurrent approve (``approved_by``/``approval_queued``) is not overwritten.
+        STORE.update_fields(rn.project, rn.run_id, failed)

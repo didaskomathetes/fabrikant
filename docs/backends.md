@@ -56,8 +56,12 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
   subscription | unknown`; for `llm` steps that is the only source. `cost_usd`
   is recorded only as far as the agent reports a real cost. opencode reports
   `cost: 0` for a model it has no price for (every custom-configured model) and
-  when the endpoint charged nothing (opencode Go within the plan limits); such
-  runs keep `cost_usd` unknown, never a fake `0` (issue #289). The UI shows
+  when the endpoint charged nothing (opencode Go within the plan limits). For
+  the sandbox CLI, fabrikant then prices the tokens itself when the connection's
+  `models` entry for the model carries prices (`input`, `output`, optional
+  `cache_read`/`cache_write`, USD per 1M tokens; missing cache prices bill at
+  `input`) — the API list-price equivalent. Without such prices the run keeps
+  `cost_usd` unknown, never a fake `0` (issue #289). The UI shows
   subscription cost as `≈ $x API-equiv. (subscription limit)`. Fabrikant cannot see how much of a plan limit is left. Codex reports a
   reached workspace/member limit or depleted credits as an error, which is
   classified as `environment` (no announced reset).
@@ -129,7 +133,12 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
-- **Staleness:** doesn't apply as with opencode (no idle server state); the step timeout is the backstop.
+- **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
+  session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
+  is the backstop. A long tool execution (or a slow first token) is silent while working, so the effective
+  window for `claude_code` (and `opencode_cli`) is floored at 1800 s — set `stale_after` above the longest
+  silent tool you expect (or `0` to disable) rather than below it, or the retry would repeat the same
+  silent step from scratch.
 
 ## codex (OpenAI Codex CLI)
 
@@ -285,8 +294,8 @@ Host: `opencode serve --port 8945` + `fabrikant.env`: `FABRIKANT_AGENT_ENDPOINT`
 `opencode run --standalone` per session inside the sandbox container, model as `<LLM connection>/<model>` (e.g.
 `llama-cpp/Qwen3.8-27B-GGUF`); the provider config is derived from the connection (http endpoint, secret only if
 set), whose host must be on the egress allowlist. Token usage is always recorded; `cost_usd` only
-when the CLI reports a cost (`cost: 0` for a custom model or a request the endpoint did not charge
-→ unknown, see [design notes](#design-notes)).
+when the CLI reports a cost; a reported `cost: 0` (custom model, or a request the endpoint did not charge) is
+priced from the connection's model entry, else unknown (see [design notes](#design-notes)).
 Billing follows the connection (opencode Go endpoint `/inference/go` → `subscription`, secret → `api`);
 a step's `billing:` wins. A connection with the built-in `opencode` driver (free models)
 uses opencode's own provider instead (a bare model is `opencode/<model>`, `provider/model` stays as it is, as in the

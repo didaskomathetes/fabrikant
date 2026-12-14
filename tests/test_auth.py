@@ -8,6 +8,7 @@ import json
 import time
 
 import pytest
+from conftest import PRODUCTION_SCRYPT_N, TEST_SCRYPT_N
 from helpers import not_none, put_run
 from test_server_api import RUN_ID, _req, fabrikant_home, fabrikant_url  # noqa: F401
 
@@ -55,6 +56,15 @@ def test_password_hash_roundtrip():
 @pytest.mark.parametrize("stored", ["", "garbage", "bcrypt$1$2$3$aa$bb", "scrypt$x$8$1$zz$zz"])
 def test_verify_password_rejects_malformed(stored):
     assert auth.verify_password(PASSWORD, stored) is False
+
+
+def test_the_suite_hashes_at_the_test_cost_and_the_dummy_hash_too():
+    """Pins the autouse ``_fast_scrypt`` fixture: a refactor that stops reading ``auth.SCRYPT_N`` would
+    otherwise silently restore the slow production cost. The production default itself must stay high."""
+    assert auth.SCRYPT_N == TEST_SCRYPT_N
+    assert auth.hash_password(PASSWORD).split("$")[1] == str(TEST_SCRYPT_N)
+    assert auth._DUMMY_HASH.split("$")[1] == str(TEST_SCRYPT_N)  # rebuilt by the fixture, not the import-time one
+    assert PRODUCTION_SCRYPT_N >= 2**14
 
 
 def test_user_store_validation(auth_state):

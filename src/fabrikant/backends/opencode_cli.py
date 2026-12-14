@@ -16,8 +16,12 @@ Usage, cost and billing: token counts (input, output, cache read/write) are reco
 run, whatever the billing. A `cost` is taken over only as far as the CLI reports one: opencode
 prefers the cost the endpoint reports and otherwise prices from its model catalog; for a model it
 has no price for (every custom-configured model) or a request the endpoint charged nothing for (Go
-within the plan limits) it reports `cost: 0`, which the agent step records as unknown (`cost_usd`
-NULL), never as a fake `0`. fabrikant injects no prices into the config. The billing kind
+within the plan limits) it reports `cost: 0`. For that case fabrikant prices the tokens itself
+from the connection's model entry (:meth:`connections.ModelSpec.list_price`: `input`/`output`/
+`cache_read`/`cache_write`, USD per 1M tokens) — the API list-price equivalent, which is what
+`cost_usd` means for `subscription` billing (issue #289). Without a price on the entry the agent
+step records the cost as unknown (`cost_usd` NULL), never as a fake `0`. fabrikant injects no
+prices into the opencode config (a reported `0` from the endpoint would override them). The billing kind
 (:func:`connection_billing`) follows the connection: opencode Go endpoint (`/inference/go`) →
 `subscription`, a secret → `api`; a built-in `opencode` connection whose env declares the opencode
 account subscription → `subscription`, else `unknown`.
@@ -40,7 +44,7 @@ from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_
 from ..i18n import t as _t
 from ..sandbox import SandboxError
 from ..tokens import TokenCounts
-from ._oneshot import OneShotCliBackend
+from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend
 from .opencode import opencode_tokens, tool_calls_from_parts
 
 log = logging.getLogger("fabrikant.backends.opencode_cli")
@@ -223,6 +227,12 @@ class ModelTarget:
         """Billing kind of the connection (:func:`connection_billing`); unknown connection → ``unknown``."""
         return connection_billing(self.connection) if self.connection is not None else Billing.UNKNOWN
 
+    def list_price(self, tokens: TokenCounts) -> float | None:
+        """List-price equivalent of ``tokens`` from the connection's entry for the model
+        (:meth:`connections.ModelSpec.list_price`); no connection, entry or price → None."""
+        spec = self.connection.model_spec(self.model) if self.connection is not None else None
+        return spec.list_price(tokens) if spec is not None else None
+
 
 @dataclass(frozen=True)
 class OpenCodeConfig:
@@ -380,6 +390,9 @@ class OpenCodeCliBackend(OneShotCliBackend):
     """Agent adapter: `opencode run --standalone` as a one-shot in the sandbox container."""
 
     name = "opencode"
+    # Silent while a tool runs (and until the first token of a slow local model):
+    # never stale below this floor.
+    _stale_after_min = SILENT_TOOL_STALE_FLOOR_S
 
     def __init__(self, endpoint: str = "", model: str = "", stale_after: int = 900, variant: str | None = None):
         super().__init__(endpoint, model.strip(), stale_after)
@@ -412,8 +425,12 @@ class OpenCodeCliBackend(OneShotCliBackend):
         ``billing:`` takes precedence (``steps.agent``). Unknown connection → ``unknown``."""
         return self._resolved_target().billing()
 
-    def _stale_after(self) -> int | None:
-        return None  # local models are slow; the limit is the step timeout
+    # Staleness: byte-level via the base class (ADR 0081, #466) — a slow local model that
+    # keeps printing is never stale; a silent session fails retryable. A step that wants
+    # no staleness check sets `stale_after: 0`. The effective window is floored
+    # (`_stale_after_min`): a long silent tool execution or slow first token must not be
+    # killed/restarted into the same silent step — set `stale_after` above the longest
+    # expected silent tool to extend it further.
 
     def _egress_host(self) -> str:
         # The refused connection's host, for the egress refusal hint: the http connection's endpoint host, or
@@ -435,8 +452,16 @@ class OpenCodeCliBackend(OneShotCliBackend):
             model = f"{model}#{self.variant}"
         return ["opencode", "run", "--standalone", "--format", "json", "--model", model]
 
+    def _cost(self, reported: float, tokens: dict[str, int]) -> float:
+        """The run's cost: the CLI's when it reports one, else the list price from the connection's model
+        entry (:meth:`ModelTarget.list_price`), else ``0`` (recorded as unknown by the agent step)."""
+        if reported > 0:
+            return reported
+        return self._resolved_target().list_price(TokenCounts.from_poll(tokens)) or 0.0
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
-        text, tokens, cost, tools, error, step_finishes = parse_events(out)
+        text, tokens, reported, tools, error, step_finishes = parse_events(out)
+        cost = self._cost(reported, tokens)
         base = {
             "tokens": tokens,
             "cost": cost,

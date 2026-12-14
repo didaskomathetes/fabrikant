@@ -316,6 +316,10 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `run_artifacts`, `run_checkpoints`); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs (`runs/<project>/<id>.log`) stay files.
+- durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
+  (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
+  the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default
+  elsewhere) next to the run log as `runs/<project>/<id>.checkpoint`.
 
 The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
 0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup

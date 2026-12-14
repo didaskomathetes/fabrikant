@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from fabrikant import config, gitops
-from fabrikant.safepath import path_below
+from fabrikant.safepath import path_below, real_path_below
 
 
 def test_path_below_returns_the_joined_path(tmp_path):
@@ -33,3 +33,17 @@ def test_run_worktree_path_stays_below_the_worktrees_directory(tmp_path, monkeyp
     assert gitops.run_worktree_path("p", "r") == tmp_path / "worktrees" / "p" / "r"
     with pytest.raises(ValueError):
         gitops.run_worktree_path("..", "r")
+
+
+def test_real_path_below_follows_symlinks(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "outside").mkdir()
+    (root / "inner").mkdir()
+    (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    (root / "inside").symlink_to(root / "inner", target_is_directory=True)
+    assert real_path_below(root, "inside", "f") == root / "inside" / "f"
+    with pytest.raises(ValueError):
+        real_path_below(root, "link", "f")
+    with pytest.raises(ValueError):
+        real_path_below(root, "..", "outside")

@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sonar-scan.sh"
 PROBE = SCRIPT.parent / "sonar_probe.py"
@@ -75,7 +76,7 @@ def _sonar_stub(health_status: int = 200, token_body: bytes = b'{"token": "neu"}
 @contextmanager
 def _serve(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally:
