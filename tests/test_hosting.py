@@ -755,6 +755,32 @@ class TestGitHubCompare:
         assert (res.ahead_by, res.behind_by) == (3, 1)
 
 
+# --------------------------------------------------------------------------- GitLab errors say what was rejected
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b'{"message":["Source branch does not exist"]}', 'Bad Request: {"message":["Source branch does not exist"]}'),
+        (b"", "Bad Request"),
+    ],
+)
+def test_gitlab_http_error_carries_the_response_body(monkeypatch, body, message):
+    import http.client
+    import io
+    import urllib.error
+
+    def reject(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", http.client.HTTPMessage(), io.BytesIO(body))
+
+    monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "t")
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", reject)
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        GitLabProvider().create_pr("o/n", title="t", head="h", base="main")
+    assert (exc.value.code, exc.value.reason) == (400, message)
+    assert exc.value.read() == body  # still readable by callers
+
+
 # --------------------------------------------------------------------------- credential rejection is a port error
 
 
