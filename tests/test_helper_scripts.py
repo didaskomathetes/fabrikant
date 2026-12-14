@@ -27,6 +27,44 @@ def test_checkout_shim_behaves_like_the_packaged_script(args):
     assert (shim.returncode, shim.stdout, shim.stderr) == (packaged.returncode, packaged.stdout, packaged.stderr)
 
 
+def _shim_module():
+    return load_script("pr-status.py", "pr_status_shim")
+
+
+def test_shim_minimum_python_matches_the_package():
+    tomllib = pytest.importorskip("tomllib")
+    pyproject = tomllib.loads((SCRIPTS_DIR.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    need = ".".join(map(str, _shim_module().MIN_PYTHON))
+    assert pyproject["project"]["requires-python"] == f">={need}"
+
+
+def test_shim_source_parses_on_old_pythons():
+    ast = pytest.importorskip("ast")
+    ast.parse(SHIM.read_text(encoding="utf-8"), feature_version=(3, 8))
+
+
+def test_shim_reexecs_an_old_python_with_the_checkout_venv(tmp_path, monkeypatch):
+    shim = _shim_module()
+    venv_python = tmp_path / ".venv" / "bin" / "python3"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("", encoding="utf-8")
+    venv_python.chmod(0o755)
+    monkeypatch.setattr(shim, "CHECKOUT", tmp_path)
+    calls = []
+    monkeypatch.setattr(shim.os, "execv", lambda path, args: calls.append((path, args)))
+    shim.main(["threads", "7"], version_info=(3, 9, 6))
+    assert calls == [(str(venv_python), [str(venv_python), str(shim.PACKAGED_SCRIPT), "threads", "7"])]
+
+
+def test_shim_without_a_venv_explains_and_exits_ex_config(tmp_path, monkeypatch, capsys):
+    shim = _shim_module()
+    monkeypatch.setattr(shim, "CHECKOUT", tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        shim.main([], version_info=(3, 9, 6))
+    assert exc.value.code == shim.EX_CONFIG
+    assert "needs Python 3.11+ (this is 3.9)" in capsys.readouterr().err
+
+
 def test_bundled_templates_reference_only_packaged_scripts():
     referenced = CHECK.referenced_helpers(CHECK.bundled_templates())
     assert "pr-status.py" in referenced
