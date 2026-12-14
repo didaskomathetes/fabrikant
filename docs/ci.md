@@ -9,9 +9,9 @@ Jobs run in the repository root (no `working-directory`).
 ## Jobs
 
 - `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), `scripts/lint.sh`
-  (ruff check + format, pyright, bandit from severity medium), JS lint (Biome, `biome.json`, only
-  `src/fabrikant/web/app.js`; errors block, warnings don't), a dependency audit (`pip-audit` against the locked
-  environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
+  (ruff check + format, pyright, bandit from severity medium), JS lint (Biome, `biome.json`:
+  `src/fabrikant/web/**/*.js` except `vendor/`; errors block, warnings don't), a dependency audit
+  (`pip-audit` against the locked environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
   `pytest -m "not browser and not perf" -n auto --dist worksteal` (parallel via pytest-xdist, with `--cov=fabrikant`;
   coverage gate `fail_under = 90` in `pyproject.toml`; `worksteal` lets an idle worker take queued tests from a busy
@@ -20,7 +20,8 @@ Jobs run in the repository root (no `working-directory`).
 - `postgres`: `pytest -m "not browser and not perf" -n auto --dist worksteal` against a PostgreSQL service container
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
-  `pytest -m browser`. Blocking (no `continue-on-error`).
+  `pytest -m "browser and not perf" -n 4 --dist worksteal` (collection fails for a test that is
+  both `browser` and `perf`). Blocking (no `continue-on-error`).
 - `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
   (`pytest -m classifier`). torch comes from PyTorch's CPU index, the rest at the locked versions; the model (about
   0.7 GB) is cached. Elsewhere the tests are skipped unless `FABRIKANT_TEST_CLASSIFIER` is set.

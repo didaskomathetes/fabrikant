@@ -23,7 +23,8 @@ All notable changes to fabrikant are documented here. The format follows
   on a Mac host), it re-executes the packaged script with the checkout's `.venv` interpreter, or exits 78 with a
   clear message when there is none. In 0.3.0 the packaged script's `datetime.UTC` import crashed every such step
   (`review-pr`'s context, `pr-reply-gate`, `pr-merge`'s merge-check) with an `ImportError`.
-
+- A failed GitLab API call names what GitLab rejected: the error message carries the start of the response
+  body, not only the status line.
 - A Docker or Kubernetes sandbox without network no longer stalls about 10 s per execution: git in the
   entrypoint has an identity, so it does not look up the container's host name.
 - A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of

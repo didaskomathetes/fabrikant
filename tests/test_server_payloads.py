@@ -413,7 +413,7 @@ def test_serve_static_missing_is_404(tmp_path):
 
 def test_serve_run_stream_not_found(monkeypatch):
     monkeypatch.setattr(ss, "get_run", lambda rid, proj: None)
-    monkeypatch.setattr(ss, "get_run_log_path", lambda rid, proj: None)
+    monkeypatch.setattr(ss, "run_log_exists", lambda rid, proj: False)
     h = FakeHandler()
     ss.serve_run_stream(h, "nope")
     assert h.json_calls[0][1] == 404
@@ -421,7 +421,7 @@ def test_serve_run_stream_not_found(monkeypatch):
 
 def test_serve_run_stream_found_by_log_path_and_reconnect_offset(monkeypatch):
     monkeypatch.setattr(ss, "get_run", lambda rid, proj: None)
-    monkeypatch.setattr(ss, "get_run_log_path", lambda rid, proj: "/tmp/x.log")
+    monkeypatch.setattr(ss, "run_log_exists", lambda rid, proj: True)
     seen = {}
     monkeypatch.setattr(
         ss.stream,
