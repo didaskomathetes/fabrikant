@@ -1367,3 +1367,17 @@ def test_session_failed_prose_failure_is_outcome_with_end_of_output():
     assert "the review concludes the PR looks good" in res["summary"]
     body = res["summary"].split(": ", 1)[1].rsplit(" (session", 1)[0]
     assert len(body) <= 300 and body.endswith("the review concludes the PR looks good")
+
+
+def test_agent_poll_interval_backs_off_to_the_maximum(monkeypatch):
+    """A quick session ends the step soon after it is done; a long one settles at the maximum interval."""
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    done = {**running, "status": "done", "text": "ok"}
+    fake = _FakeBackend([running] * 7 + [done])
+    sleeps: list[float] = []
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", sleeps.append)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {"name": "agent", "backend": "claude_code", "prompt": "hallo", "model": "m"}
+    assert agent_step._step_agent(ctx, step, lambda m: None)["ok"] is True
+    assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0]

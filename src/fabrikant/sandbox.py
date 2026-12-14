@@ -164,6 +164,12 @@ _UNSTAGE_CARRY = ("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--")
 _FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
 
 
+# Identity of the entrypoint's own git commands. Without one, git looks up the container's host name to make
+# one up for the reflog; with no network that DNS query blocks about 5 s per `fetch` and `checkout`. Passed
+# per command (`-c`), so the agent's own git stays unconfigured.
+_ENTRYPOINT_GIT = "git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid"
+
+
 def entrypoint_script(
     work_dir: str = WORK_DIR, in_bundle: str = IN_BUNDLE, out_dir: str = OUT_DIR, carry: tuple[str, ...] = CARRY_DIRS
 ) -> str:
@@ -179,18 +185,18 @@ def entrypoint_script(
 set -u
 ref="$1"; shift
 mkdir -p {work_dir}/repo && cd {work_dir}/repo || exit {EX_EXCHANGE}
-{{ git init -q && git fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
-  && git checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
+{{ git init -q && {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+$ref:refs/heads/fabrikant-base" \\
+  && {_ENTRYPOINT_GIT} checkout -q -b work fabrikant-base; }} >&2 || exit {EX_EXCHANGE}
 refs=$(git bundle list-heads {in_bundle}) || exit {EX_EXCHANGE}
 if printf '%s\n' "$refs" | grep -q ' {_REMOTE_REFS}'; then
-  git fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
+  {_ENTRYPOINT_GIT} fetch -q --no-tags {in_bundle} "+{_REMOTE_REFS}*:{_REMOTE_REFS}*" >&2 || exit {EX_EXCHANGE}
 fi
 rc=0
 "$@" || rc=$?
 {{ git add -A && git {unstage} {dirs} \\
   && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
   && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
-  && git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid \\
+  && {_ENTRYPOINT_GIT} \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
   || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}

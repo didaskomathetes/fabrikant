@@ -78,6 +78,8 @@ class Target:
     leftovers: Callable[[str], list[str]] = field(default=_no_leftovers)
     # Seconds an execution may take to start (pull, schedule) before the command itself runs.
     startup_s: float = 5.0
+    # Step timeout of the test that waits it out: long enough for the command to start and print, no longer.
+    timeout_probe_s: float = 7.0
 
 
 def _configure_host(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,13 +121,25 @@ def _kubernetes_leftovers(session_id: str) -> list[str]:
 
 
 TARGETS: dict[str, Target] = {
-    "host": Target("host", isolated=False, configure=_configure_host, startup_s=1.0),
+    "host": Target("host", isolated=False, configure=_configure_host, startup_s=1.0, timeout_probe_s=3.0),
     HOST_EXCHANGE_RUNTIME: Target(
-        HOST_EXCHANGE_RUNTIME, isolated=True, configure=_configure_host_exchange, startup_s=2.0
+        HOST_EXCHANGE_RUNTIME, isolated=True, configure=_configure_host_exchange, startup_s=2.0, timeout_probe_s=4.0
     ),
-    "docker": Target("docker", isolated=True, configure=_configure_docker, leftovers=_docker_leftovers, startup_s=20.0),
+    "docker": Target(
+        "docker",
+        isolated=True,
+        configure=_configure_docker,
+        leftovers=_docker_leftovers,
+        startup_s=20.0,
+        timeout_probe_s=8.0,
+    ),
     "kubernetes": Target(
-        "kubernetes", isolated=True, configure=use_kubernetes_runtime, leftovers=_kubernetes_leftovers, startup_s=60.0
+        "kubernetes",
+        isolated=True,
+        configure=use_kubernetes_runtime,
+        leftovers=_kubernetes_leftovers,
+        startup_s=60.0,
+        timeout_probe_s=25.0,
     ),
 }
 # pytest marker of each target that needs real infrastructure.
