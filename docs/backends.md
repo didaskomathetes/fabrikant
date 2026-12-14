@@ -133,7 +133,12 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
-- **Staleness:** doesn't apply as with opencode (no idle server state); the step timeout is the backstop.
+- **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
+  session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
+  is the backstop. A long tool execution (or a slow first token) is silent while working, so the effective
+  window for `claude_code` (and `opencode_cli`) is floored at 1800 s — set `stale_after` above the longest
+  silent tool you expect (or `0` to disable) rather than below it, or the retry would repeat the same
+  silent step from scratch.
 
 ## codex (OpenAI Codex CLI)
 

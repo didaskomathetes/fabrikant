@@ -6,6 +6,22 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- One-shot agent backends judge staleness by the time since the last output byte, not the session's age,
+  and `opencode_cli` and `claude_code` no longer opt out (ADR 0081, #466): a silent session fails
+  retryable and `step.retries` restarts it. The window is the step's `stale_after` (default 900 s),
+  floored at 1800 s for those two backends, which can be silent while working; `stale_after: 0` disables
+  the check. A step whose timeout is shorter than the window still ends at the timeout.
+
+### Fixed
+
+- A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of
+  #427): the run log and the step record's `output` carry the end of the CLI's stdout/stderr, the idle
+  time and byte count, and on Kubernetes the pod's status (restart count, `OOMKilled`), read before the
+  pod is deleted. Up to 4000 characters of raw agent output per stream are kept, with pattern-based
+  redaction.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
