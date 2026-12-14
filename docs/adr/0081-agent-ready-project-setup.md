@@ -1,7 +1,7 @@
 # ADR 0081: Agent-ready project setup — create or adopt the target repository, stack presets, bootstrap loop
 
 **Status:** Proposed (2026-12-10; revised 2026-12-11: owner decisions on sandbox, egress scope, create-local, MCP
-setup)
+setup; revised 2026-12-14: review — what adopt configures, the plan/apply guard, presets against the stack table)
 **Affects:** ADR 0051 (egress: a project-aware proxy with scoped allowlist entries, see "Changes to ADR 0051"),
 ADR 0054 (sandbox: on by default for new installations, installation-level only), ADR 0078 (setup through
 `project_change` and `spec_change` requests, see its amendment 2026-12-11)
@@ -66,8 +66,22 @@ flowchart LR
      --pipeline develop,review-pr [--set key=value …] [--json] [--yes]`.
      Without `--yes` it changes nothing and prints the **setup plan**: target and whether it is created, preset,
      the expanded commands, sandbox image, proposed egress entries, pipelines and their parameters, the manual
-     steps it cannot do (decisions 2 and 3), and the security summary (decision 4). With `--yes` it applies exactly
-     that plan. This path stays: a human runs it.
+     steps it cannot do (decisions 2 and 3), the security summary (decision 4), and a **plan hash** over that
+     printed content. `--yes` requires `--plan-hash <plan-hash>` with the hash just printed: apply recomputes
+     the plan from the same inputs and refuses when the hash differs or the plan is older than the configured
+     validity (`FABRIKANT_SETUP_PLAN_VALIDITY`, default 24 h) — the human re-reads the new plan instead of
+     applying a changed one unseen. This path stays: a human runs it.
+     - **Apply is resumable, never blindly repeated.** Each step is checked against its expected end state
+       before it runs — the repository (for a created one: its initial commit carries the trailer
+       `Fabrikant-Setup: <plan-hash>`), the labels, the protection rule, the identity access, the spec file's
+       hash — the same end-state check as the decision-request reconciler (ADR 0078, decision 13). A step
+       already in its end state is skipped, so re-running `--yes --plan-hash …` after a failure resumes where
+       apply stopped; a repository the plan created is never deleted by setup, because creation is
+       irreversible. A half-applied run is reported per step (`done` / `skipped` / `failed` / `manual`),
+       including a step whose outcome stayed unknown (the host did not answer): apply stops there and prints
+       the resume command. A repository that exists without the trailer was not created by this plan and
+       fails its step instead of being adopted silently. Through MCP the same guard is the immutable
+       `project_change` subject a human approves (ADR 0078, amendment 2026-12-11); nothing applies beyond it.
    - New: `fabrikant validate --json` and `fabrikant doctor [--json]` report problems as a code, the field and a
      fix, so an agent can correct its input without guessing. (`validate` exists without `--json`; `doctor` does
      not exist yet.)
@@ -85,7 +99,22 @@ flowchart LR
      `--read-only`. A Helm deployment is set up this way through the UI, the chat or an MCP client.
 
 2. **The target repository is adopted or created.**
-   - **Adopt:** an existing local path or remote repository; `detect` runs first.
+   - **Adopt:** an existing local path or remote repository; `detect` runs first and the plan names every gap
+     between the repository as found and what the pipelines need. Adopting a **remote** repository then
+     configures the same items as create remote (below) — the labels the templates use, access for the builder
+     and reviewer identities (ADR 0010), and default-branch protection — but only within the limits of a live
+     repository: setup adds what is missing and never loosens or silently overwrites an existing protection
+     rule. A protection change is applied only exactly as the approved plan names it (no direct push; required
+     checks are added after bootstrap, decision 5); a rule the host already has in a conflicting form is
+     reported in the plan, not replaced. Everything adopt cannot do through the API — an invitation the
+     invitee must accept, an app installation limited to selected repositories, a protection or access change
+     the credential may not make — is a manual step in the plan with a link, never skipped silently, and
+     `doctor` keeps reporting it until it is done. Adopt uses the same setup credential as create remote
+     (credentials below): through MCP the server performs the adoption with it after the `project_change`
+     approval (decision 1), and on the CLI path the human running `init --yes` is the credential holder;
+     the agent never gets it. Adopting a **local** path configures nothing remote: labels, protection and
+     identity access do not exist there and are reported as such, until `project publish` creates the remote
+     (below).
    - **Create remote:** a new `CodeHost` operation `create_repository(owner, name, *, visibility, default_branch,
      initialize)` (ADR 0076), implemented for GitHub and GitLab; a provider without it declares the gap. The
      repository is created **private and with an initial commit**, so that API commits (`commit_via: api`) have a
@@ -116,9 +145,14 @@ flowchart LR
    `FABRIKANT_DATA/presets` overrides it, with the same resolution order as templates (ADR 0067). It declares:
    - **detection rules** (files and lockfiles, e.g. `pyproject.toml` + `uv.lock`),
    - **commands**: lint, test, autofix, build,
-   - **toolchain**: the name of its sandbox image — an operator-configured name (`FABRIKANT_SANDBOX_IMAGE_<NAME>`,
-     ADR 0054 amendment 2026-12-09) — and the recipe to build it. Building the image and configuring its name
-     appear in the plan as a manual operator step,
+   - **toolchain**: its **stack** — the stack name the installation's stack table (ADR 0054, addition
+     2026-12-13; #479) maps to digest-pinned image references, looked up exactly per namespaced key (`shell`,
+     `agent/<backend>`, …) — and the recipe to build those images. A preset names only the stack, never a
+     reference and never the interim `FABRIKANT_SANDBOX_IMAGE_<NAME>` env mapping: that mapping is replaced
+     by the stack table and its variables are removed with 1.0.0, so stage 1 must not bake it in. A stack
+     with no table entry is a `validate`/`doctor` error before any run, never a guessed fallback. Building
+     the images and adding the stack's digest-pinned entries to the table appear in the plan as a manual
+     operator step,
    - **egress entries**: the package registries the toolchain needs, proposed as project-scoped entries
      (decision 4),
    - **skeleton**: the files the bootstrap loop creates (project file, test layout, CI workflow per code host,
