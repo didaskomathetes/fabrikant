@@ -160,7 +160,7 @@ async function startRun(project, loop) {
     // OLD run, whose terminal status stopped the polling immediately.)
     if (r.run_id) {
       openRunPanel(`${project} / ${loop} · ${r.run_id}`, r.queued ? "queued" : "running");
-      pollRunById(project, r.run_id);
+      void pollRunById(project, r.run_id);
     } else {
       openRunPanel(`${project} / ${loop}`, "running");
     }
@@ -181,7 +181,7 @@ async function pollRunById(project, runId) {
   } catch (e) { /* ignore */ }
   const st = $("#runstatus").dataset.status;
   // queued: a manual run waits with priority for the project lock (ADR 0015).
-  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => pollRunById(project, runId), 1500);
+  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => void pollRunById(project, runId), 1500);
   void refresh();
 }
 

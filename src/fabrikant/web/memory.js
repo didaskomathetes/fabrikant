@@ -283,7 +283,7 @@ function selectProject(name) {
   state.selected = name;
   renderProjects();
   renderDetail(name);
-  prefetchLoopSpecs(name);
+  void prefetchLoopSpecs(name);
 }
 
 // Loads the complete spec and fills loopSpecCache so loop specs can be opened
@@ -353,10 +353,10 @@ function renderDetail(name) {
         <div class="loopspec hidden" id="loopspec-${esc(l.name)}"></div>
       </div>`).join("")}`;
   // Restore the kept-open loop spec after a re-render (auto-refresh).
-  if (state.openLoop) openLoopSpec(name, state.openLoop);
+  if (state.openLoop) void openLoopSpec(name, state.openLoop);
   // Restore the open graph after a (forced) re-render
   // (from graphDrafts — no own fetch, so parallel renders don't race).
-  if (state.graphOpen === name) loadGraph(name);
+  if (state.graphOpen === name) void loadGraph(name);
   // Graph card: delegated input handler (field change → draft update).
   // #graphnode is re-created on every renderDetail → exactly one listener.
   const gn = $("#graphnode");

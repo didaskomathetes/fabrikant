@@ -115,7 +115,7 @@ function renderGraphCard(name) {
   // Load the with: fields of the `use:` loop asynchronously (template params).
   if (graphSel.kind === "loop") {
     const ldef = graphCardLoop(name);
-    if (ldef && ldef.use) renderGraphWithFields(name);
+    if (ldef && ldef.use) void renderGraphWithFields(name);
   }
 }
 
@@ -547,7 +547,7 @@ function hideGraphCtx() {
 function graphCtxRun() {
   const t = graphCtxTarget;
   hideGraphCtx();
-  if (t && isLoopKind(t.kind)) startRun(state.selected, loopNameFromId(state.selected, t.id));
+  if (t && isLoopKind(t.kind)) void startRun(state.selected, loopNameFromId(state.selected, t.id));
 }
 
 // "✎ edit" → open the floating card for the node.

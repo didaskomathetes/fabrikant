@@ -230,7 +230,7 @@ function onProjectsClick(e) {
     case "toggle-shelved": toggleShelved(d.name); break;
     case "shelved-retry":
     case "shelved-dismiss":
-      shelvedAction(d.name, d.loop, d.key, d.act === "shelved-retry" ? "retry" : "dismiss");
+      void shelvedAction(d.name, d.loop, d.key, d.act === "shelved-retry" ? "retry" : "dismiss");
       break;
   }
 }
@@ -243,12 +243,12 @@ function onDetailClick(e) {
   if (!el || !el.closest("#detail-main")) return;
   const d = el.dataset;
   switch (d.act) {
-    case "toggle-spec": toggleSpec(d.name); break;
+    case "toggle-spec": void toggleSpec(d.name); break;
     case "toggle-graph": toggleGraph(d.name); break;
     case "toggle-loop-spec": toggleLoopSpec(d.name, d.loop); break;
-    case "start-run": startRun(d.name, d.loop); break;
-    case "set-state": setRunState(d.name, d.loop || null, d.to); break;
-    case "graph-save": graphDraftSave(); break;
+    case "start-run": void startRun(d.name, d.loop); break;
+    case "set-state": void setRunState(d.name, d.loop || null, d.to); break;
+    case "graph-save": void graphDraftSave(); break;
     case "graph-discard": graphDraftDiscard(); break;
     case "close-card": closeGraphCard(); break;
     case "card-add-step": graphCardAddStep(); break;
@@ -271,7 +271,7 @@ function onGraphCtxClick(e) {
   const d = el.dataset;
   if (d.act === "ctx-run") graphCtxRun();
   else if (d.act === "ctx-edit") graphCtxEdit();
-  else if (d.act === "set-state") { hideGraphCtx(); setRunState(d.name, d.loop || null, d.to); }
+  else if (d.act === "set-state") { hideGraphCtx(); void setRunState(d.name, d.loop || null, d.to); }
 }
 
 // Schedule panel: run now, one-time form (⏱ open, set, close)
@@ -281,10 +281,10 @@ function onSchedClick(e) {
   if (!el) return;
   const d = el.dataset;
   switch (d.act) {
-    case "sched-run-now": startRun(d.project, d.loop); break;
+    case "sched-run-now": void startRun(d.project, d.loop); break;
     case "sched-ot-open": schedOtOpen(d.project, d.loop); break;
-    case "sched-ot-cancel": schedOnetimeCancel(d.project, d.loop); break;
-    case "sched-ot-submit": schedOnetimeSubmit(); break;
+    case "sched-ot-cancel": void schedOnetimeCancel(d.project, d.loop); break;
+    case "sched-ot-submit": void schedOnetimeSubmit(); break;
     case "sched-ot-close": schedOtClose(); break;
   }
 }
@@ -292,7 +292,7 @@ function onSchedClick(e) {
 // Enter/Escape in the one-time field (#sched-when is re-created on every open).
 function onSchedKeydown(e) {
   if (e.target.id !== "sched-when") return;
-  if (e.key === "Enter") schedOnetimeSubmit();
+  if (e.key === "Enter") void schedOnetimeSubmit();
   else if (e.key === "Escape") schedOtClose();
 }
 

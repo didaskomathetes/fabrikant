@@ -265,7 +265,7 @@ async function deleteConnection(name) {
   void refreshLlm();
 }
 
-$("#settingstoggle").addEventListener("click", openSettings);
+$("#settingstoggle").addEventListener("click", () => void openSettings());
 $("#settingsclose").addEventListener("click", closeSettings);
 $("#settingsbackdrop").addEventListener("click", closeSettings);
 $("#settingsbody").addEventListener("click", (e) => {
@@ -289,7 +289,7 @@ $("#settingsbody").addEventListener("click", (e) => {
     if (wasDefault && rest.length && !rest.some((r) => r.checked)) rest[0].checked = true;
   }
 });
-$("#settingsbody").addEventListener("submit", saveConnection);
+$("#settingsbody").addEventListener("submit", (e) => void saveConnection(e));
 $("#settingsbody").addEventListener("change", (e) => { if (e.target.id === "cf-kind") syncConnDriver(""); });
 
 // ---- Chat ----
@@ -532,8 +532,8 @@ function setSchedule(open) {
   $("#schedpanel").classList.toggle("hidden", !open);
   $("#schattoggle").classList.toggle("active", open);
   if (open) {
-    refreshSchedule();
-    state.schedTimer = setInterval(refreshSchedule, 5000);
+    void refreshSchedule();
+    state.schedTimer = setInterval(() => void refreshSchedule(), 5000);
   } else if (state.schedTimer) {
     clearInterval(state.schedTimer);
     state.schedTimer = null;
@@ -652,13 +652,13 @@ $("#chattoggle").addEventListener("click", () => {
   setChat(open);
   if (open && sessionReady()) void refreshLlm(); // picks up connections changed elsewhere
 });
-$("#llmhint").addEventListener("click", openSettings);
+$("#llmhint").addEventListener("click", () => void openSettings());
 $("#chatclose").addEventListener("click", () => setChat(false));
 $("#schattoggle").addEventListener("click", () => setSchedule($("#schedpanel").classList.contains("hidden")));
 $("#schedclose").addEventListener("click", () => setSchedule(false));
-$("#chatform").addEventListener("submit", chatSend);
-$("#llmselect").addEventListener("change", (e) => setLlm(e.target.value));
-$("#llmmodelselect").addEventListener("change", (e) => setLlm($("#llmselect").value, e.target.value));
+$("#chatform").addEventListener("submit", (e) => void chatSend(e));
+$("#llmselect").addEventListener("change", (e) => void setLlm(e.target.value));
+$("#llmmodelselect").addEventListener("change", (e) => void setLlm($("#llmselect").value, e.target.value));
 $("#langtoggle").addEventListener("click", toggleLang);
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString(i18nLocale()); }, 1000);
@@ -671,8 +671,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#settingspanel").classList.contains("hidden")) closeSettings();
   else if (e.key === "Escape" && !$("#runpanel").classList.contains("hidden")) closeRun();
 });
-$("#loginform").addEventListener("submit", doLogin);
-$("#logout").addEventListener("click", doLogout);
+$("#loginform").addEventListener("submit", (e) => void doLogin(e));
+$("#logout").addEventListener("click", () => void doLogout());
 // Delegated handlers (issue #268): the containers are static in index.html,
 // so one listener each suffices for all dynamically rendered [data-act] elements.
 $("#projects").addEventListener("click", onProjectsClick);

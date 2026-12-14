@@ -6,7 +6,7 @@ function toggleLoopSpec(project, loop) {
   const el = $(`#loopspec-${CSS.escape(loop)}`);
   if (!el) return;
   if (el.classList.contains("hidden")) {
-    openLoopSpec(project, loop);
+    void openLoopSpec(project, loop);
   } else {
     state.openLoop = null;
     el.classList.add("hidden");
@@ -250,7 +250,7 @@ function showRunTab(tab) {
   if (tab === "overview") box.innerHTML = formatRun(runPanelRec);
   else if (tab === "log") startRunLog(box);
   else if (tab === "trace") void loadTrace(box);
-  else loadTranscript(box);
+  else void loadTranscript(box);
 }
 
 function runApiPath(suffix) {

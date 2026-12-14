@@ -92,7 +92,7 @@ function startRunLog(box) {
   const view = new RunLogView(box);
   const pre = { dataset: {}, view }; // marker object for ended/fallback state
   const project = encodeURIComponent(runPanelRec.project || "");
-  if (typeof EventSource === "undefined") return pollRunLog(pre, project);
+  if (typeof EventSource === "undefined") { void pollRunLog(pre, project); return; }
   const es = new EventSource(runApiPath(`stream?project=${project}`));
   runStream = es;
   let streamErrors = 0;
@@ -127,13 +127,13 @@ function startRunLog(box) {
         if (streamErrors && runStream === es && !pre.dataset.ended) {
           es.close();
           runStream = null;
-          pollRunLog(pre, project);
+          void pollRunLog(pre, project);
         }
       }, 5000);
     }
     if (es.readyState === EventSource.CLOSED && !pre.dataset.ended) {
       runStream = null;
-      pollRunLog(pre, project);
+      void pollRunLog(pre, project);
     }
   };
 }
@@ -152,7 +152,7 @@ async function pollRunLog(pre, project) {
   } catch (e) { /* next attempt */ }
   const st = $("#runstatus").dataset.status;
   if (st === "running" || st === "queued" || st === "needs_approval") {
-    runLogPoll = setTimeout(() => pollRunLog(pre, project), 2000);
+    runLogPoll = setTimeout(() => void pollRunLog(pre, project), 2000);
   }
 }
 
