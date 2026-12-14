@@ -280,16 +280,19 @@ WARNING_MARKER = "::fabrikant-warning::"
 _WARNING_LINE_RE = re.compile(r"^" + re.escape(WARNING_MARKER) + r"[ \t]*(.*?)[ \t]*(?:\r?\n|\Z)", re.M)
 
 
-# A shell step reports an issue it created: an output line `::fabrikant-issue::<url or #N>`. The reference
-# (normalized to `#N`) joins the run's `created_issues` variable (one per line, capped); the run's approval
-# gates list it — a tier-gate sign-off shows what the run produced. Like the warning marker, always honoured.
+# A shell step reports an issue it created: an output line `::fabrikant-issue::<url or #N>` (stdout only).
+# The reference (normalized to `#N`, or `owner/repo#N` when the marker carries the repository) joins the
+# run's `created_issues` variable (one per line, capped); the tier gate lists it — a tier-gate sign-off shows
+# what the run produced (step gates keep their step-intent text). Like the warning marker, always honoured:
+# only trusted output may carry it (see `docs/runs.md`).
 ISSUE_MARKER = "::fabrikant-issue::"
 CREATED_ISSUES_VAR = "created_issues"
 #: Cap of the `created_issues` variable (the gate text stays small; the full list is in the run log).
 MAX_CREATED_ISSUES = 20
 _ISSUE_LINE_RE = re.compile(r"^" + re.escape(ISSUE_MARKER) + r"[ \t]*(.*?)[ \t]*(?:\r?\n|\Z)", re.M)
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
-_ISSUE_URL_REF_RE = re.compile(r"/issues/(\d+)/?$")
+_ISSUE_REPO_REF_RE = re.compile(r"([\w.-]+)/([\w.-]+)#(\d+)")
+_ISSUE_URL_REF_RE = re.compile(r"/([\w.-]+)/([\w.-]+)(?:/-/issues/|/issues/)(\d+)(?:[/?#].*)?$")
 
 
 def split_warnings(text: str) -> tuple[str, list[str]]:
@@ -316,25 +319,32 @@ def split_verdict(text: str) -> tuple[str, str]:
 
 
 def issue_ref(value: str) -> str:
-    """The normalized `#N` of an issue reference (`#N` or a URL ending in `/issues/N`); ``""`` if none.
+    """The normalized reference of an issue (`#N`, `owner/repo#N`, or an issue URL — an optional query or
+    fragment suffix is allowed); ``""`` if none. A URL/`owner/repo#N` keeps its repository, so issues from
+    two repositories stay distinct; a bare `#N` has no repository to keep.
 
-    Only what a marker line carries reaches the run's issue list — foreign text (echoed issue bodies,
-    LLM output) never registers by itself."""
-    if m := _ISSUE_REF_RE.search(value):
-        return f"#{m.group(1)}"
+    One marker line carries one issue: only the first reference in the value counts (prose around it is
+    ignored). Only what a marker line carries reaches the run's issue list — foreign text (echoed issue
+    bodies, LLM output) never registers by itself."""
     if m := _ISSUE_URL_REF_RE.search(value):
+        return f"{m.group(1)}/{m.group(2)}#{m.group(3)}"
+    if m := _ISSUE_REPO_REF_RE.search(value):
+        return f"{m.group(1)}/{m.group(2)}#{m.group(3)}"
+    if m := _ISSUE_REF_RE.search(value):
         return f"#{m.group(1)}"
     return ""
 
 
 def split_issues(text: str) -> tuple[str, list[str]]:
-    """(Text without issue-marker lines, the `#N` references of those lines in order)."""
+    """(Text without issue-marker lines, the references of those lines in order)."""
     return _ISSUE_LINE_RE.sub("", text), [ref for ref in map(issue_ref, _ISSUE_LINE_RE.findall(text)) if ref]
 
 
 def register_created_issues(ctx: dict, refs: Iterable[str]) -> None:
-    """Append `refs` (normalized `#N`) to the run's `created_issues` variable: one per line, first-seen
-    order, deduplicated, at most :data:`MAX_CREATED_ISSUES`. The engine lists it at the run's gates."""
+    """Append `refs` (normalized `#N`/`owner/repo#N`) to the run's `created_issues` variable: one per line,
+    first-seen order, deduplicated, at most :data:`MAX_CREATED_ISSUES`. The engine lists it at the tier gate.
+    A later step emitting into `created_issues` itself overwrites the accumulated list (the same flat-namespace
+    collision class as `issue_number`)."""
     existing = [line for line in str(ctx.get(CREATED_ISSUES_VAR) or "").splitlines() if line]
     for ref in refs:
         if ref and ref not in existing:

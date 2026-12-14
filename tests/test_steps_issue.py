@@ -53,7 +53,7 @@ def test_create_emits_issue_number_and_url(api):
     res = issue._step_issue(ctx, step)
     assert res["ok"] is True and "#42" in res["summary"]
     assert ctx["issue_number"] == "42" and ctx["issue_url"] == "https://gh/o/r/issues/42"
-    assert ctx["created_issues"] == "#42"  # listed at the run's approval gates
+    assert ctx["created_issues"] == "o/r#42"  # listed at the tier gate, with its repository
     assert api.calls == [
         ("POST", "https://api.github.com/repos/o/r/issues", {"title": "x Smell", "body": "b", "labels": ["a", "Smell"]})
     ]
@@ -509,7 +509,7 @@ def test_create_emit_keeps_issue_number(routed):
     api = routed([("POST", "/issues", {"number": 50, "html_url": "u"})])
     ctx = {"issue_number": "7"}
     issue._step_issue(ctx, {"action": "create", "repo": "o/r", "title": "t", "emit": "prerequisite_number"})
-    assert ctx == {"issue_number": "7", "prerequisite_number": "50", "created_issues": "#50"}
+    assert ctx == {"issue_number": "7", "prerequisite_number": "50", "created_issues": "o/r#50"}
     assert [c[0] for c in api.calls] == ["POST"]
 
 

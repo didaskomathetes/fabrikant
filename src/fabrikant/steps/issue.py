@@ -43,7 +43,7 @@ Step def:
     blocked_by: "#12, #14"   # references (#N or N, comma/space); foreign text is ignored
 All string fields are {vars}-substituted. `create` sets `issue_number`
 (+ `issue_url`; with `emit` only the number in `emit`) in the variable store and registers the issue
-in `created_issues` (the run's approval gates list it), `list` the `emit` variable, `block` `blockers`
+in `created_issues` as `repo#N` (the tier gate lists it), `list` the `emit` variable, `block` `blockers`
 (actually linked blockers, e.g. "#12, #14").
 """
 
@@ -199,7 +199,7 @@ def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -
     body = _text(step, "body", ctx) or ""
     labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
     issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)
-    register_created_issues(ctx, [f"#{issue.number}"])  # listed at the run's approval gates
+    register_created_issues(ctx, [f"{repo}#{issue.number}" if repo else f"#{issue.number}"])  # tier gate
     emit = str(step.get("emit") or "issue_number")
     ctx[emit] = str(issue.number)
     if emit == "issue_number" and issue.url:

@@ -619,7 +619,7 @@ def test_shell_issue_marker_registers_and_leaves_output(tmp_path):
     ctx = _ctx(tmp_path)
     res = _step_shell(ctx, {"type": "shell", "cmd": cmd}, NOOP)
     assert res["ok"] is True
-    assert ctx["created_issues"] == "#506\n#7"  # normalized, first-seen order
+    assert ctx["created_issues"] == "o/r#506\n#7"  # normalized (URL keeps its repo), first-seen order
     assert "fabrikant-issue" not in res["output"] and res["summary"] == "done"
 
 

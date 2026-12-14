@@ -144,8 +144,19 @@ def test_split_issues_strips_lines_and_normalizes_refs():
         f"{ISSUE_MARKER}not-a-ref\nsay {ISSUE_MARKER}#8\n{ISSUE_MARKER}\n{ISSUE_MARKER} https://gl/o/r/-/issues/9 "
     )
     rest, refs = split_issues(text)
-    assert refs == ["#506", "#7", "#9"]  # whole lines only; `#N` and issue URLs normalize; junk dropped
+    # whole lines only; URLs/`owner/repo#N` keep their repository, bare `#N` stays bare; junk dropped
+    assert refs == ["o/r#506", "#7", "o/r#9"]
     assert rest == "created: a\nsay ::fabrikant-issue::#8\n"  # inline marker stays; empty line stripped
+
+
+def test_issue_ref_keeps_repo_allows_query_and_takes_first_ref():
+    from fabrikant.runmodel import issue_ref
+
+    assert issue_ref("https://gh/o/r/issues/506?foo=1") == "o/r#506"  # query suffix tolerated
+    assert issue_ref("o/r#12") == "o/r#12"  # explicit repository form, distinct from bare `#12`
+    assert issue_ref("#12") == "#12"
+    assert issue_ref("created `#5` and `#6`") == "#5"  # one marker line = one issue (first reference)
+    assert issue_ref("no ref") == ""
 
 
 def test_register_created_issues_appends_dedupes_and_caps():

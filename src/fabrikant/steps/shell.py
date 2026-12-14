@@ -31,9 +31,12 @@ Without the key the line is ordinary output (not removed, no effect): output of 
 echoed PR text must not be able to skip later gates.
 Lines `::fabrikant-warning::<text>` (stdout or stderr, also on exit ≠ 0) appear as ⚠ in the
 run log and as `WARNING: <text>` at the end of the output — for problems that don't fail the step.
-Issue lines `::fabrikant-issue::<url or #N>` (stdout) are metadata like the verdict line: out of
-output/summary; the references join the run's `created_issues` variable, which the run's approval
-gates list (a tier-gate sign-off shows what the run produced).
+Issue lines `::fabrikant-issue::<url or #N>` (stdout only — unlike warnings, stderr markers are not
+honoured) are metadata like the verdict line: out of output/summary; the references join the run's
+`created_issues` variable, which the tier gate lists (a tier-gate sign-off shows what the run produced;
+step gates keep their step-intent text). Always honoured like the warning marker — only trusted output
+may carry them, since a whole marker line in echoed foreign text would register a fake issue in the
+sign-off text (same caveat as `done_marker` above).
 
 Failure class (ADR 0035): exit 126/127 → `environment`. Scripts can report their class
 themselves (sysexits.h): exit 75 (EX_TEMPFAIL) → `transient`, 78 (EX_CONFIG) →
@@ -196,8 +199,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # the engine additionally masks at record write (secrets._redact_record).
     # Verdict line (`::fabrikant-verdict::<word>`) is metadata, not output: out of output/summary.
     stdout, verdict = split_verdict(p.stdout or "")
-    # Issue lines (`::fabrikant-issue::<url or #N>`) are metadata too: out of output/summary; the
-    # references join the run's `created_issues` variable (listed at the run's approval gates),
+    # Issue lines (`::fabrikant-issue::<url or #N>`, stdout only) are metadata too: out of output/summary;
+    # the references join the run's `created_issues` variable (listed at the tier gate),
     # also when the step fails later — the issues were created before the failure.
     stdout, created = split_issues(stdout)
     if created:

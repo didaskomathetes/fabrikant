@@ -30,7 +30,7 @@ from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import service, step_run, store
 from fabrikant.decisions.model import Actor, NoteRequired, RequestForbidden
-from fabrikant.engine import run_loop
+from fabrikant.engine import _approval_context, run_loop
 from fabrikant.inbox import open_items
 from fabrikant.runmodel import DecisionStatus
 from fabrikant.runs import get_run
@@ -83,6 +83,15 @@ loops:
     tier: 2
     steps:
       - {{name: work, type: shell, cmd: "echo work"}}
+  mint:
+    steps:
+      - name: create
+        type: shell
+        cmd: "echo '::fabrikant-issue::https://gh/o/r/issues/506'"
+      - name: signoff
+        type: shell
+        cmd: "echo created: {{created_issues}}"
+        approval: true
 """
     )
     # The server's waker, synchronous like the CLI's.
@@ -373,6 +382,24 @@ def test_e_the_tier_gate_becomes_a_request(project, response, status):
     final = get_run(rec["id"], PROJECT)
     assert final["status"] == status, final
     assert final["vars"]["decision_status"] == ("applied" if status == "pass" else "rejected")
+
+
+def test_e_created_issues_survive_the_approval_pause_and_reach_the_tier_gate(project):
+    """End to end: a shell step registers its issue, the step-gate pause persists it in the record's vars,
+    the resume restores it (the resumed step substitutes it), and a tier gate built from the restored vars
+    lists it in its sign-off text."""
+    rec = run_loop(PROJECT, "mint")
+    assert rec["status"] == "needs_approval" and rec["waiting_step"] == "signoff", rec
+    assert rec["vars"]["created_issues"] == "o/r#506"  # persisted at the pause
+
+    _respond(rec["approval"]["decision_request"], {"response": "approve", "note": "go"})
+
+    final = get_run(rec["id"], PROJECT)
+    assert final["status"] == "pass", final
+    assert final["vars"]["created_issues"] == "o/r#506"  # restored on resume, not rebuilt by hand
+    assert "created: o/r#506" in str(final["steps"])  # the resumed step actually saw the variable
+    ctx = _approval_context({}, "manual", reason="tier", tier=2, run_ctx=final["vars"])
+    assert "o/r#506" in ctx.what  # ... and the tier sign-off lists it
 
 
 def test_e_a_gate_whose_request_cannot_be_made_fails_the_run(project, monkeypatch):

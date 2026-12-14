@@ -213,9 +213,14 @@ def test_approval_context_tier_lists_created_issues():
 
 def test_approval_context_step_gate_does_not_list_created_issues():
     """A step gate describes what the step will do — the produced-issues list belongs to the tier sign-off."""
+    from fabrikant.i18n import t
+
     step = {"name": "apply-label", "type": "shell", "cmd": "gh issue edit 1", "approval": True}
     ctx = _approval_context({}, "manual", reason="step", step=step, run_ctx={"created_issues": "#506"})
-    assert "created" not in ctx.what.lower()
+    # Not the English word "created": the suite runs de, where the label reads "erstellte Issues" — assert
+    # on the rendered label of the active language and on the reference itself, so a listing step gate fails.
+    assert t("approval.created_issues", issues="#506") not in ctx.what
+    assert "#506" not in ctx.what
 
 
 def test_approval_context_no_issue_when_not_triggered_by_issue():

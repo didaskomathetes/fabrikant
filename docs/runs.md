@@ -263,11 +263,17 @@ tests, linters or echoed PR text cannot skip later gates — set it only on trus
 appear as ⚠ in the run log and as `WARNING: <text>` at the end of the step output. Honoured marker lines are
 removed from output and summary.
 
-A shell step that creates issues reports each with a line `::fabrikant-issue::<url or #N>` (stdout): the
-reference (normalized to `#N`) joins the run's `created_issues` variable — one per line, deduplicated, at most
-20 — which the run's approval gates list, so a tier-gate sign-off shows what the run produced. The builtin
-`issue` step registers its created issues the same way; like the warning marker, the line is always honoured
-and also counted when the step fails afterwards (the issue exists before the failure).
+A shell step that creates issues reports each with a line `::fabrikant-issue::<url or #N>` (stdout only —
+unlike warning markers, issue markers on stderr are not honoured): the reference (normalized to `#N`, or
+`owner/repo#N` when the marker carries the repository, so issues from different repositories stay distinct)
+joins the run's `created_issues` variable — one per line, deduplicated, at most 20 — which the **tier gate**
+lists, so a tier-gate sign-off shows what the run produced (step gates keep their step-intent text and do not
+list it). One marker line carries one issue (only its first reference counts). The builtin `issue` step
+registers its created issues the same way (`repo#N`); like the warning marker, the line is always honoured
+and also counted when the step fails afterwards (the issue exists before the failure). Because it is always
+honoured and its output feeds the tier-gate sign-off text, only trusted output may carry it: a whole marker
+line in echoed foreign text (an issue body, LLM output printed by a script) would register a fake issue
+there — the same trust caveat as `done_marker` above ("only set this on trusted output"), not an opt-in key.
 
 ## Run retry (ADR 0036)
 

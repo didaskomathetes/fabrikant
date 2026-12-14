@@ -177,7 +177,7 @@ def _approval_context(
         )
     if tier is not None:
         what = _t("approval.tier_what", tier=tier)
-        # What the run produced: the approval gates list the issues it created, so the sign-off
+        # What the run produced: the tier gate lists the issues it created, so the sign-off
         # decides on real output, not only on the tier's abstract rule.
         if created := str((run_ctx or {}).get(CREATED_ISSUES_VAR) or "").strip():
             what += "\n" + _t("approval.created_issues", issues=", ".join(created.split()))
