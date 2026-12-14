@@ -1,6 +1,8 @@
 {{- $proxy := .Values.egressProxy }}
 {{- $selector := dict "fabrikant.dev/installation" (toString .Values.installation) "fabrikant.dev/component" "egress-proxy" }}
-# The only way out of the step namespace: tinyproxy with the default-deny allowlist of ADR 0051.
+# The only way out of the step namespace: the builtin egress proxy (fabrikant.egress_proxy, stdlib-only,
+# byte-counting) with the default-deny allowlist of ADR 0051; the script is copied into the config
+# volume by the init container above, so the proxy image is a bare python.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -52,15 +54,15 @@ spec:
             - {name: config, mountPath: /etc/tinyproxy}
             - {name: tmp, mountPath: /tmp}
       containers:
-        - name: tinyproxy
+        - name: egress-proxy
           image: {{ $proxy.image | quote }}
-          command: ["tinyproxy", "-d", "-c", "/etc/tinyproxy/tinyproxy.conf"]
+          command: ["python3", "/etc/tinyproxy/egress_proxy.py", "--config", "/etc/tinyproxy/tinyproxy.conf", "--log-file", "-"]
           securityContext:
             {{- include "steps.containerSecurity" . | nindent 12 }}
           ports:
             # tinyproxy.conf listens on the port of the Docker sandbox's proxy.
             - {name: proxy, containerPort: 8888}
-          # tinyproxy logs every probe connection as an error: probe rarely.
+          # The proxy logs every probe connection: probe rarely.
           readinessProbe:
             tcpSocket: {port: proxy}
             periodSeconds: 30

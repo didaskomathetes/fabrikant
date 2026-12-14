@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Egress bytes per host are exported at `/api/metrics` (`fabrikant_egress_bytes_total{host,direction}`,
+  #284): the tinyproxy data plane is replaced by the builtin stdlib proxy (`fabrikant.egress_proxy`),
+  which keeps the default-deny allowlist and log format and counts the relayed bytes per host (ADR 0051
+  amendment, ADR 0083). `FABRIKANT_EGRESS_IMAGE` / chart `egressProxy.image` now default to a bare
+  python image running that script.
+
 - An agent step polls its session after 0.5 s and then doubles the pause up to 15 s, instead of always
   waiting 15 s: a short session ends its step sooner.
 - One-shot agent backends judge staleness by the time since the last output byte, not the session's age,

@@ -692,7 +692,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),
     EnvVar("FABRIKANT_SANDBOX_SUBNET", _X, "Subnet of the sandbox network", "`172.28.0.0/16`"),
     EnvVar("FABRIKANT_EGRESS_PORT", _X, "Host port of the egress proxy", "`8899`"),
-    EnvVar("FABRIKANT_EGRESS_IMAGE", _X, "Image of the egress proxy", "tinyproxy, pinned by digest"),
+    EnvVar(
+        "FABRIKANT_EGRESS_IMAGE",
+        _X,
+        "Image of the egress proxy",
+        "a bare python image running the builtin egress proxy (egress_proxy.py)",
+    ),
     EnvVar("FABRIKANT_EGRESS_SUBNET", _X, "Subnet of the egress network", "`172.27.0.0/16`"),
     EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
     EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),

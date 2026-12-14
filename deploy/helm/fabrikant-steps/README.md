@@ -6,7 +6,7 @@ namespace; this chart makes sure those pods can reach nothing but the egress pro
 
 It installs:
 
-- the **egress proxy** (tinyproxy with the default-deny allowlist of ADR 0051; its rules are rendered by
+- the **egress proxy** (builtin byte-counting proxy with the default-deny allowlist of ADR 0051; its rules are rendered by
   `fabrikant.egress`, as for the Docker sandbox),
 - **NetworkPolicies**: default deny for every pod of the namespace; execution pods may only reach the proxy (no
   DNS, no Kubernetes API, no cloud metadata, no LAN); the proxy reaches DNS and the internet on 80/443 except

@@ -7,7 +7,7 @@
    (TTL-cached 15 s), so they cover history, not only the current process. Values are gauges even
    when the name ends in `_total` (the recomputed total is the value; there is no monotonic
    in-process counter behind them).
-3. **Egress counters** (`fabrikant.egress`) — parsed from both tinyproxy logs (agent + chat),
+3. **Egress counters** (`fabrikant.egress`) — parsed from both proxy logs (agent + chat),
    TTL-cached 15 s.
 
 ## KPI gauges
@@ -51,18 +51,17 @@ failure share and tokens per `backend`/`model`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the tinyproxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total` |
+| `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total` |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051) |
+| `fabrikant_egress_bytes_total` | counter | `host`, `direction` (`in`/`out`) | payload bytes the proxy relayed per host: `in` = received from the host (downloads), `out` = sent to the host (requests/uploads) |
 
-**Bytes (acceptance criterion not met — deliberate scope reduction, ADR 0083):** the
-issue's "egress bytes per host exported (proxy side)" criterion is **not** implemented
-by this change and must not be read as done. The tinyproxy log records requests and
-refusals but no transfer sizes, so byte volumes cannot be obtained from the proxy side
-today; exporting a fabricated "bytes" number from request counts was rejected.
-Request counts per host are the available proxy-side signal (constant re-downloads show
-up as many requests against package-index hosts). True byte accounting stays a
-follow-up that needs a byte-logging/flow-counting proxy and an explicit amendment of
-the criterion with the issue author.
+**Bytes:** the builtin egress proxy (`fabrikant.egress_proxy`) counts the bytes it relays in both
+directions and logs them per established connection (`Closed connection to host "…": N bytes received,
+M bytes sent`); refused hosts never establish a connection and carry no byte counts. The proxy's own
+handshake replies (the `CONNECT` 200) are not counted — only payload. Constant re-downloads (uv/pip)
+show up as high `direction="in"` bytes against package-index hosts. (The Docker sandbox proxies write
+these lines to the log file this export reads; on Kubernetes the proxy pods log to stdout, which is
+not scraped into `/api/metrics`.)
 
 ## Suggested Grafana/PromQL queries
 
@@ -103,6 +102,7 @@ Egress hot spots:
 ```promql
 topk(10, sum by (host) (rate(fabrikant_egress_requests_total[1h])))
 fabrikant_egress_denied_total
+topk(10, sum by (host) (rate(fabrikant_egress_bytes_total{direction="in"}[1h])))  # download hot spots
 ```
 
 ## Golden runs

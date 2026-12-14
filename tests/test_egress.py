@@ -210,7 +210,16 @@ def test_start_pins_subnets_hardens_proxy_and_mounts(tmp_path, monkeypatch):
     assert f"{tmp_path}/tinyproxy.conf:{egress.CONF_PATH}:ro" in run
     assert f"{tmp_path}/filter.txt:{egress.FILTER_PATH}:ro" in run
     assert f"{tmp_path}/log:/log" in run
-    assert run[-1] == cfg.image
+    # Builtin proxy: single-file script mount + python image + config/log arguments (ADR 0083 byte counts).
+    assert f"{egress.proxy_script_path()}:{egress.PROXY_SCRIPT_PATH}:ro" in run
+    assert run[run.index(cfg.image) + 1 :] == [
+        "python3",
+        egress.PROXY_SCRIPT_PATH,
+        "--config",
+        egress.CONF_PATH,
+        "--log-file",
+        egress.LOG_PATH,
+    ]
 
 
 def test_start_fails_loud_and_removes_container_when_proxy_dead(tmp_path, monkeypatch):
@@ -239,8 +248,11 @@ def test_wait_ready_polls_until_port_opens(monkeypatch):
     egress._wait_ready(egress.EgressConfig())
 
 
-def test_default_image_is_pinned_by_digest():
-    assert "@sha256:" in egress.DEFAULT_IMAGE
+def test_default_image_is_the_bare_python_for_the_builtin_proxy():
+    # ADR 0051 amendment 2026-12-14: the proxy is fabrikant's own stdlib script in a bare python image;
+    # digest pinning stays available via FABRIKANT_EGRESS_IMAGE, no digest is fabricated here.
+    assert egress.DEFAULT_IMAGE.startswith("python:")
+    assert egress.proxy_script_path().is_file()
 
 
 def _fake_docker(monkeypatch, responses):
@@ -382,6 +394,50 @@ def test_parse_egress_counts_per_host():
     assert counts.denied == {"example.org": 1, "169.254.169.254": 1}
 
 
+_LOG_WITH_BYTES = _LOG + [
+    'INFO      Nov 07 22:51:05.100 [1]: Closed connection to host "github.com": 4096 bytes received, 512 bytes sent',
+    'INFO      Nov 07 22:51:06.200 [1]: Closed connection to host "GitHub.com": 4 bytes received, 6 bytes sent',
+    'INFO      Nov 07 22:51:07.300 [1]: Established connection to host "github.com"',
+]
+
+
+def test_parse_egress_counts_bytes_per_host_and_direction():
+    counts = egress.parse_egress_counts(_LOG_WITH_BYTES)
+    # Bytes are counted by the proxy's relay loop (received = from host, sent = to host);
+    # repeated closes for one host sum up, host case is normalized like the request counts.
+    assert counts.bytes_in == {"github.com": 4100}
+    assert counts.bytes_out == {"github.com": 518}
+    assert counts.requests == {"github.com": 1}
+    # A Closed line for a denied host would belong to no established connection — the parser sums
+    # what the log says; the proxy never logs one (covered in test_egress_proxy).
+
+
+def test_parse_egress_counts_ignores_garbage_byte_lines():
+    lines = [
+        'INFO      Nov 07 22:51:05.100 [1]: Closed connection to host "github.com": -5 bytes received, 7 bytes sent',
+        'INFO      Nov 07 22:51:05.100 [1]: Closed connection to host "github.com": 5 bytes received',
+        "Closed connection to host github.com: 5 bytes received, 7 bytes sent",  # unquoted host
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.bytes_in == {} and counts.bytes_out == {}
+
+
+def test_disallowed_port_refusal_counts_as_denied_not_request():
+    # Builtin proxy: allowed host, disallowed port → `Proxying refused on disallowed port`;
+    # like a filtered domain it must count as denied (injection signal), never as proxied.
+    lines = [
+        "CONNECT   Nov 07 22:51:04.029 [1]: Connect (file descriptor 5): 172.28.0.2",
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT github.com:22 HTTP/1.1",
+        'NOTICE    Nov 07 22:51:04.031 [1]: Proxying refused on disallowed port for host "github.com"',
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.requests == {}
+    assert counts.denied == {"github.com": 1}
+    assert counts.bytes_in == {} and counts.bytes_out == {}
+    events = egress.parse_denied(lines)
+    assert [(e.target, e.source) for e in events] == [("github.com", "172.28.0.2")]
+
+
 def test_parse_egress_counts_subtracts_denied_per_host():
     lines = [
         "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1",
@@ -411,7 +467,7 @@ def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
 
 def test_render_prometheus_egress_counts_hosts(tmp_path):
     log = tmp_path / "tinyproxy.log"
-    log.write_text("\n".join(_LOG) + "\n")
+    log.write_text("\n".join(_LOG_WITH_BYTES) + "\n")
     text = egress.render_prometheus([tmp_path / "fehlt.log", log])  # fehlendes Log wird übersprungen
     assert "# TYPE fabrikant_egress_requests_total counter" in text
     assert 'fabrikant_egress_requests_total{host="github.com"} 1' in text
@@ -420,9 +476,14 @@ def test_render_prometheus_egress_counts_hosts(tmp_path):
     assert 'fabrikant_egress_requests_total{host="example.org"}' not in text
     assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
     assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
+    # Egress bytes per host (proxy side), split by direction (issue #284).
+    assert "# TYPE fabrikant_egress_bytes_total counter" in text
+    assert 'fabrikant_egress_bytes_total{host="github.com",direction="in"} 4100' in text
+    assert 'fabrikant_egress_bytes_total{host="github.com",direction="out"} 518' in text
     # Leere Exportlage: HELP/TYPE ohne Samples.
-    assert egress.render_prometheus([]).count("# HELP") == 2
+    assert egress.render_prometheus([]).count("# HELP") == 3
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
+    assert "fabrikant_egress_bytes_total{" not in egress.render_prometheus([])
 
 
 def test_render_prometheus_egress_skips_unreadable_log(tmp_path):

@@ -3,9 +3,9 @@
 {{- $proxy := .Values.egressProxy }}
 {{- $mcpUrl := required "chat.mcpUrl is required when chat.enabled" $chat.mcpUrl }}
 {{- $selector := dict "fabrikant.dev/installation" (toString .Values.installation) "fabrikant.dev/component" "chat-egress-proxy" }}
-# The only way out of chat pods (ADR 0078 "Chat copilot"): a tinyproxy of its own whose allowlist is the chat CLIs'
+# The only way out of chat pods (ADR 0078 "Chat copilot"): an egress proxy of its own whose allowlist is the chat CLIs'
 # API hosts and the server's chat MCP listener. One proxy per profile rather than one proxy with per-client lists:
-# tinyproxy has one filter per instance, and two instances keep two NetworkPolicies that a reader can check apart.
+# a proxy instance has one filter, and two instances keep two NetworkPolicies that a reader can check apart.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,9 +51,9 @@ spec:
             - {name: config, mountPath: /etc/tinyproxy}
             - {name: tmp, mountPath: /tmp}
       containers:
-        - name: tinyproxy
+        - name: egress-proxy
           image: {{ $proxy.image | quote }}
-          command: ["tinyproxy", "-d", "-c", "/etc/tinyproxy/tinyproxy.conf"]
+          command: ["python3", "/etc/tinyproxy/egress_proxy.py", "--config", "/etc/tinyproxy/tinyproxy.conf", "--log-file", "-"]
           securityContext:
             {{- include "steps.containerSecurity" . | nindent 12 }}
           ports:

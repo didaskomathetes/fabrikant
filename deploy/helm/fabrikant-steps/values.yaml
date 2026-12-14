@@ -22,8 +22,9 @@ runAsUser: 10001
 runAsGroup: 10001
 
 egressProxy:
-  # tinyproxy, the same pinned image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE).
-  image: vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c
+  # Bare python for the builtin egress proxy (fabrikant.egress_proxy, copied in by the init container);
+  # the same image as the Docker sandbox (fabrikant.egress.DEFAULT_IMAGE). Pin by digest here if needed.
+  image: python:3.12-slim
   # Port the proxy listens on.
   port: 8888
   # Domains in addition to the built-in allowlist (subdomains included). The installation's one allowlist

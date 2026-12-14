@@ -4,9 +4,10 @@ A prompt injection (OWASP ASI01/ASI05) can make the agent process exfiltrate dat
 (HTTP/DNS tunneling), call arbitrary APIs or read cloud metadata
 (`169.254.169.254`). The control is not in the prompt but in the platform:
 the agent container is attached to `fabrikant-sandbox` (Docker `internal` — no direct
-internet access), and all egress goes through a Tinyproxy container with a
-default-deny domain filter. Every denied request is logged and is an
-injection signal → alert (see `collect_denied`).
+internet access), and all egress goes through the egress proxy container
+(:mod:`fabrikant.egress_proxy`, a stdlib-only default-deny proxy that also counts the
+relayed bytes per host for `/api/metrics`) with a default-deny domain filter. Every
+denied request is logged and is an injection signal → alert (see `collect_denied`).
 
 Deployment: `fabrikant egress start` creates the networks and starts the proxy.
 
@@ -51,6 +52,11 @@ CONF_PATH = "/etc/tinyproxy/tinyproxy.conf"
 FILTER_PATH = "/etc/tinyproxy/filter.txt"
 LOG_PATH = "/log/tinyproxy.log"
 LOG_NAME = "tinyproxy.log"
+# The builtin proxy (`egress_proxy.py`, stdlib-only) runs from this single-file mount inside a bare python
+# image — no package installation needed in the proxy container. The log keeps the tinyproxy
+# file/line format (see the metrics section below), so the denied-log parsing is unchanged.
+PROXY_SCRIPT_PATH = "/egress_proxy.py"
+PROXY_SCRIPT_NAME = "egress_proxy.py"
 
 # API hosts of the agent CLIs, named once: the built-in allowlists below and the backends' refusal hints use them.
 ANTHROPIC_API_HOST = "api.anthropic.com"  # claude-code / claude
@@ -98,9 +104,11 @@ CHAT_EGRESS_SUBNET_VAR = "FABRIKANT_CHAT_EGRESS_SUBNET"
 CHAT_PORT_VAR = "FABRIKANT_CHAT_EGRESS_PORT"
 CHAT_DEFAULT_PORT = 8898
 CHAT_ALLOWLIST_VAR = "FABRIKANT_CHAT_EGRESS_ALLOWLIST"
-# Pinned by digest (tinyproxy 1.11.0; config directives are version-dependent, and the
-# proxy is security-critical). New digest = deliberate update including a test with a real proxy.
-DEFAULT_IMAGE = "vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795ead72b73954414e339168c98ad8c"
+# Bare python image for the builtin egress proxy (`egress_proxy.py`, stdlib-only, mounted in by `start`).
+# A tag, not a digest: no digest is fabricated here — operators who need pinning set `FABRIKANT_EGRESS_IMAGE`
+# to a digest-pinned python image (ADR 0051 amendment 2026-12-14; the proxy *code* is fabrikant's own,
+# versioned and reviewed with every release, unlike the tinyproxy binary it replaced).
+DEFAULT_IMAGE = "python:3.12-slim"
 DOCKER_TIMEOUT = 60  # s, per docker call
 READY_TIMEOUT = 15.0  # s, how long `start` waits for the proxy port
 READY_POLL_INTERVAL = 0.25  # s
@@ -113,6 +121,9 @@ _REQUEST_RE = re.compile(r"^CONNECT\s+.+? \[\d+\]: Request \(file descriptor (\d
 # or `... GET http://169.254.169.254/ HTTP/1.1` — the per-host egress volume source.
 _REQUEST_TARGET_RE = re.compile(r": Request \(file descriptor \d+\): [A-Z]+ (\S+)")
 _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered domain "([^"]*)"')
+# The builtin proxy's port refusal (allowed host, disallowed port — `egress_proxy`): a denial like a
+# filtered domain, so the request must not be exported as proxied and carries no byte counts.
+_REFUSED_PORT_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on disallowed port for host "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -427,11 +438,11 @@ def render_filter_file(cfg: EgressConfig) -> str:
 def render_proxy_config(
     cfg: EgressConfig, *, log_file: str | None = LOG_PATH, client_subnets: tuple[str, ...] | None = None
 ) -> str:
-    """Tinyproxy config. Default deny = `FilterDefaultDeny Yes` + filter file
-    (without both, Tinyproxy would allow EVERYTHING). `FilterExtended Yes` is mandatory:
-    Tinyproxy's default is BRE, where `(`, `)` and `+` are literals — the patterns
-    from `_filter_pattern` would match no host, everything would be blocked. `Allow`
-    restricts the *clients* to the pinned bridge subnets.
+    """Proxy config (tinyproxy format, read by the builtin proxy in `egress_proxy`). Default deny =
+    `FilterDefaultDeny Yes` + filter file (without both, the proxy would allow EVERYTHING — it refuses
+    to start without them). The filter patterns are anchored EREs per `_filter_pattern`; the builtin
+    proxy derives each allowed domain from its pattern (`egress_proxy.domain_from_filter_pattern`).
+    `Allow` restricts the *clients* to the pinned bridge subnets.
 
     On Kubernetes (ADR 0075) there are no pinned subnets and the log goes to stdout:
     ``log_file=None``, ``client_subnets=()`` (a NetworkPolicy restricts the clients there)."""
@@ -552,10 +563,18 @@ def ensure_networks(cfg: EgressConfig) -> None:
     _ensure_network(cfg.profile.sandbox_net, cfg.sandbox_subnet, internal=True)
 
 
+def proxy_script_path() -> Path:
+    """Path of the builtin proxy script next to this module (single-file mount into the proxy container)."""
+    return Path(__file__).with_name(PROXY_SCRIPT_NAME)
+
+
 def start(cfg: EgressConfig) -> str:
     """Proxy-Container starten (bestehenden ersetzen) → Container-Name."""
     ensure_networks(cfg)
     conf, flt, log_dir = write_proxy_config(cfg)
+    script = proxy_script_path()
+    if not script.is_file():
+        raise RuntimeError(f"egress proxy script missing: {script}")
     name, sandbox_net = cfg.profile.container, cfg.profile.sandbox_net
     _docker("rm", "-f", name)  # idempotent
     hosts = ["--add-host", f"host.docker.internal:{cfg.host_gateway_ip}"] if cfg.profile.host_gateway else []
@@ -592,7 +611,15 @@ def start(cfg: EgressConfig) -> str:
         f"{flt}:{FILTER_PATH}:ro",
         "-v",
         f"{log_dir}:/log",
+        "-v",
+        f"{script}:{PROXY_SCRIPT_PATH}:ro",
         cfg.image,
+        "python3",
+        PROXY_SCRIPT_PATH,
+        "--config",
+        CONF_PATH,
+        "--log-file",
+        LOG_PATH,
     )
     if r.returncode != 0:
         raise RuntimeError(f"docker run {name} fehlgeschlagen: {r.stderr.strip()}")
@@ -683,7 +710,7 @@ def parse_denied(lines: list[str]) -> list[DeniedEvent]:
             fd_source[m.group(2)] = m.group(3)
         elif m := _REQUEST_RE.match(line):
             last_fd = m.group(1)
-        elif m := _REFUSED_RE.match(line):
+        elif m := _REFUSED_RE.match(line) or _REFUSED_PORT_RE.match(line):
             out.append(DeniedEvent(ts=m.group(1), source=fd_source.get(last_fd, ""), target=_clean_target(m.group(2))))
     return out
 
@@ -728,19 +755,22 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
 
 
 # ------------------------------------------------------------- Metrics
-# Per-host egress volume for `/api/metrics`: the proxy log records every
-# request (allowed `CONNECT`/`GET` lines) and every refusal, but NOT transfer
-# sizes — Tinyproxy does not log byte counts. So the exported families count
-# proxied (allowed) requests per host, refusals separately (a proxy for
-# volume: constant re-downloads show up as request counts against
-# package-index hosts); true byte accounting would need a proxy that
-# logs/flow-counts bytes.
+# Per-host egress volume for `/api/metrics`, parsed from the proxy log: proxied
+# (allowed) requests and refusals from the tinyproxy-format lines, plus the relayed
+# byte counts the builtin proxy logs on every established connection's close
+# (`Closed connection to host "…": N bytes received, M bytes sent`) — counted in the
+# proxy's relay loop, not estimated from request counts (ADR 0083).
+_CLOSED_BYTES_RE = re.compile(r': Closed connection to host "([^"]*)": (\d+) bytes received, (\d+) bytes sent')
+
+
 @dataclass
 class EgressCounts:
-    """Per-host egress counts parsed from tinyproxy log lines."""
+    """Per-host egress counts parsed from proxy log lines."""
 
     requests: dict[str, int] = field(default_factory=dict)
     denied: dict[str, int] = field(default_factory=dict)
+    bytes_in: dict[str, int] = field(default_factory=dict)  # received from the host (download direction)
+    bytes_out: dict[str, int] = field(default_factory=dict)  # sent to the host (upload/request direction)
 
 
 def _request_host(target: str) -> str:
@@ -757,18 +787,26 @@ def _request_host(target: str) -> str:
 
 
 def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
-    """Tinyproxy log lines → per-host proxied-request and denied counts (other lines ignored).
+    """Proxy log lines → per-host proxied-request, denied and relayed-byte counts (other lines ignored).
 
-    A refused CONNECT emits both a ``Request`` line and a ``Proxying refused``
-    line, so denied hosts are subtracted from the request counts: ``requests``
-    counts only proxied (allowed) requests, ``denied`` the refused attempts.
+    A refused CONNECT (filtered domain or disallowed port) emits both a ``Request``
+    line and a ``Proxying refused`` line, so denied hosts are subtracted from the
+    request counts: ``requests`` counts only proxied (allowed) requests, ``denied``
+    the refused attempts.
+    Byte counts come from the ``Closed connection`` lines the builtin proxy logs
+    per established connection; refused hosts never establish one, so they carry
+    no byte counts.
     """
     counts = EgressCounts()
     for line in lines:
         if m := _REQUEST_TARGET_RE.search(line):
             if host := _request_host(m.group(1)):
                 counts.requests[host] = counts.requests.get(host, 0) + 1
-        elif m := _REFUSED_RE.match(line):
+        elif m := _CLOSED_BYTES_RE.search(line):
+            host = _clean_target(m.group(1).lower())
+            counts.bytes_in[host] = counts.bytes_in.get(host, 0) + int(m.group(2))
+            counts.bytes_out[host] = counts.bytes_out.get(host, 0) + int(m.group(3))
+        elif m := _REFUSED_RE.match(line) or _REFUSED_PORT_RE.match(line):
             host = _clean_target(m.group(2).lower())
             counts.denied[host] = counts.denied.get(host, 0) + 1
     for host, n in counts.denied.items():
@@ -781,7 +819,7 @@ def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
 
 
 def render_prometheus(log_paths: Iterable[Path]) -> str:
-    """Egress request/denied counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
+    """Egress request/denied/byte counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
     total = EgressCounts()
     for path in log_paths:
         try:
@@ -793,12 +831,18 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
             total.requests[host] = total.requests.get(host, 0) + n
         for host, n in found.denied.items():
             total.denied[host] = total.denied.get(host, 0) + n
+        for host, n in found.bytes_in.items():
+            total.bytes_in[host] = total.bytes_in.get(host, 0) + n
+        for host, n in found.bytes_out.items():
+            total.bytes_out[host] = total.bytes_out.get(host, 0) + n
+    byte_samples = [((h, "in"), n) for h, n in total.bytes_in.items()] + [
+        ((h, "out"), n) for h, n in total.bytes_out.items()
+    ]
     return "\n".join(
         [
             metrics.render_samples(
                 "fabrikant_egress_requests_total",
-                "Egress proxy requests proxied per host (allowed only, refused counted separately; "
-                "tinyproxy log; requests, not bytes — the log has no byte counts)",
+                "Egress proxy requests proxied per host (allowed only, refused counted separately)",
                 "counter",
                 ["host"],
                 [((h,), n) for h, n in sorted(total.requests.items())],
@@ -809,6 +853,14 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
                 "counter",
                 ["host"],
                 [((h,), n) for h, n in sorted(total.denied.items())],
+            ),
+            metrics.render_samples(
+                "fabrikant_egress_bytes_total",
+                "Egress proxy bytes relayed per host and direction "
+                "(in = received from host, out = sent to host; counted by the proxy)",
+                "counter",
+                ["host", "direction"],
+                sorted(byte_samples),
             ),
         ]
     )
