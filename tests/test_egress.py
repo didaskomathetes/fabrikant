@@ -376,8 +376,23 @@ def test_collect_denied_resets_offset_on_log_rotation(tmp_path):
 
 def test_parse_egress_counts_per_host():
     counts = egress.parse_egress_counts(_LOG)
-    assert counts.requests == {"example.org": 1, "github.com": 1, "169.254.169.254": 1}
+    # Refused CONNECTs also emit a Request line: they count only as denied,
+    # never as proxied requests — only the established github.com request remains.
+    assert counts.requests == {"github.com": 1}
     assert counts.denied == {"example.org": 1, "169.254.169.254": 1}
+
+
+def test_parse_egress_counts_subtracts_denied_per_host():
+    lines = [
+        "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT example.org:443 HTTP/1.1",
+        "CONNECT   Nov 07 22:51:04.030 [1]: Request (file descriptor 6): CONNECT example.org:443 HTTP/1.1",
+        'NOTICE    Nov 07 22:51:04.031 [1]: Proxying refused on filtered domain "EXAMPLE.org"',
+        "CONNECT   Nov 07 22:51:04.032 [1]: Request (file descriptor 7): GET http://blocked.example/ HTTP/1.1",
+        'NOTICE    Nov 07 22:51:04.033 [1]: Proxying refused on filtered domain "blocked.example"',
+    ]
+    counts = egress.parse_egress_counts(lines)
+    assert counts.requests == {"example.org": 1}  # 2 attempts − 1 refused; blocked.example drops out entirely
+    assert counts.denied == {"example.org": 1, "blocked.example": 1}
 
 
 def test_parse_egress_counts_sanitizes_target_and_skips_garbage():
@@ -400,8 +415,11 @@ def test_render_prometheus_egress_counts_hosts(tmp_path):
     text = egress.render_prometheus([tmp_path / "fehlt.log", log])  # fehlendes Log wird übersprungen
     assert "# TYPE fabrikant_egress_requests_total counter" in text
     assert 'fabrikant_egress_requests_total{host="github.com"} 1' in text
-    assert 'fabrikant_egress_requests_total{host="169.254.169.254"} 1' in text
+    # Refused hosts are proxied requests never: only denied entries, no request series.
+    assert 'fabrikant_egress_requests_total{host="169.254.169.254"}' not in text
+    assert 'fabrikant_egress_requests_total{host="example.org"}' not in text
     assert 'fabrikant_egress_denied_total{host="example.org"} 1' in text
+    assert 'fabrikant_egress_denied_total{host="169.254.169.254"} 1' in text
     # Leere Exportlage: HELP/TYPE ohne Samples.
     assert egress.render_prometheus([]).count("# HELP") == 2
     assert "fabrikant_egress_requests_total{" not in egress.render_prometheus([])
@@ -433,6 +451,16 @@ def test_egress_prometheus_text_cached_within_ttl(tmp_path, monkeypatch):
 
 
 def test_default_log_paths_cover_both_profiles(runs_dir):
+    paths = egress._default_log_paths()
+    assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
+    assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"
+
+
+def test_default_log_paths_ignore_broken_egress_env(runs_dir, monkeypatch):
+    """A misconfigured egress env must not break the log-path derivation (and thus /api/metrics)."""
+    monkeypatch.setenv(egress.PORT_VAR, "kaputt")
+    monkeypatch.setenv(egress.CHAT_PORT_VAR, "kaputt")
+    monkeypatch.setenv(egress.ALLOWLIST_FILE_VAR, "/nonexistent/allowlist.txt")
     paths = egress._default_log_paths()
     assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
     assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"

@@ -731,9 +731,10 @@ def collect_denied(log_path: Path, state_file: Path, max_events: int = 50) -> li
 # Per-host egress volume for `/api/metrics`: the proxy log records every
 # request (allowed `CONNECT`/`GET` lines) and every refusal, but NOT transfer
 # sizes — Tinyproxy does not log byte counts. So the exported families count
-# requests per host (a proxy for volume: constant re-downloads show up as
-# request counts against package-index hosts); true byte accounting would
-# need a proxy that logs/flow-counts bytes.
+# proxied (allowed) requests per host, refusals separately (a proxy for
+# volume: constant re-downloads show up as request counts against
+# package-index hosts); true byte accounting would need a proxy that
+# logs/flow-counts bytes.
 @dataclass
 class EgressCounts:
     """Per-host egress counts parsed from tinyproxy log lines."""
@@ -756,15 +757,26 @@ def _request_host(target: str) -> str:
 
 
 def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
-    """Tinyproxy log lines → per-host request and denied counts (other lines ignored)."""
+    """Tinyproxy log lines → per-host proxied-request and denied counts (other lines ignored).
+
+    A refused CONNECT emits both a ``Request`` line and a ``Proxying refused``
+    line, so denied hosts are subtracted from the request counts: ``requests``
+    counts only proxied (allowed) requests, ``denied`` the refused attempts.
+    """
     counts = EgressCounts()
     for line in lines:
         if m := _REQUEST_TARGET_RE.search(line):
             if host := _request_host(m.group(1)):
                 counts.requests[host] = counts.requests.get(host, 0) + 1
         elif m := _REFUSED_RE.match(line):
-            host = _clean_target(m.group(2))
+            host = _clean_target(m.group(2).lower())
             counts.denied[host] = counts.denied.get(host, 0) + 1
+    for host, n in counts.denied.items():
+        remaining = counts.requests.get(host, 0) - n
+        if remaining > 0:
+            counts.requests[host] = remaining
+        else:
+            counts.requests.pop(host, None)
     return counts
 
 
@@ -785,7 +797,8 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
         [
             metrics.render_samples(
                 "fabrikant_egress_requests_total",
-                "Egress proxy requests per host (tinyproxy log; requests, not bytes — the log has no byte counts)",
+                "Egress proxy requests proxied per host (allowed only, refused counted separately; "
+                "tinyproxy log; requests, not bytes — the log has no byte counts)",
                 "counter",
                 ["host"],
                 [((h,), n) for h, n in sorted(total.requests.items())],
@@ -802,8 +815,12 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
 
 
 def _default_log_paths() -> list[Path]:
-    """The proxy log paths of both profiles (agent + chat) in the current deployment."""
-    return [EgressConfig.from_env(profile=p).log_path for p in (AGENT_PROFILE, CHAT_PROFILE)]
+    """The proxy log paths of both profiles (agent + chat) in the current deployment.
+
+    Built directly from ``config.STATE_DIR`` — deliberately not via
+    :meth:`EgressConfig.from_env`, whose env validation must not be able to
+    fail a ``/api/metrics`` scrape."""
+    return [config.STATE_DIR / p.conf_subdir / "log" / LOG_NAME for p in (AGENT_PROFILE, CHAT_PROFILE)]
 
 
 # Scrapes would re-read the whole proxy log every time; a short TTL cache caps the load (like the KPI export).

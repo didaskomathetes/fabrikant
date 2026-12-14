@@ -51,13 +51,18 @@ failure share and tokens per `backend`/`model`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `fabrikant_egress_requests_total` | counter | `host` | proxied requests per host, parsed from the tinyproxy log |
+| `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the tinyproxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total` |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051) |
 
-**Bytes:** the tinyproxy log records requests and refusals but no transfer sizes, so byte
-volumes cannot be exported from it. Request counts per host are the available proxy-side
-signal (constant re-downloads show up as many requests against package-index hosts); true
-byte accounting would need a proxy that logs or flow-counts bytes.
+**Bytes (acceptance criterion not met — deliberate scope reduction, ADR 0083):** the
+issue's "egress bytes per host exported (proxy side)" criterion is **not** implemented
+by this change and must not be read as done. The tinyproxy log records requests and
+refusals but no transfer sizes, so byte volumes cannot be obtained from the proxy side
+today; exporting a fabricated "bytes" number from request counts was rejected.
+Request counts per host are the available proxy-side signal (constant re-downloads show
+up as many requests against package-index hosts). True byte accounting stays a
+follow-up that needs a byte-logging/flow-counting proxy and an explicit amendment of
+the criterion with the issue author.
 
 ## Suggested Grafana/PromQL queries
 

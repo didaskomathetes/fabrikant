@@ -157,7 +157,9 @@ class RunEndpointsMixin(HandlerBase):
 
     def _get_metrics(self) -> None:
         """GET /api/metrics: KPI export (Prometheus text format) for scrape tools."""
-        body = (metrics.render() + kpis.prometheus_text() + egress.prometheus_text() + "\n").encode("utf-8")
+        # kpis/egress texts have no trailing newline: keep a separator between
+        # sections so the last sample and the next HELP line are not glued.
+        body = (metrics.render() + kpis.prometheus_text() + "\n" + egress.prometheus_text() + "\n").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
