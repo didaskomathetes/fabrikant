@@ -2,16 +2,16 @@
 file it references as canonical JSON text (shape owned by :mod:`fabrikant.spec_snapshot`), keyed by run and
 read by the orchestrator job / on resume, never as part of run listings.
 
-Revision ID: 0016
-Revises: 0015
+Revision ID: 0017
+Revises: 0016 (run_log_chunks, merged first via #523 — renumbered per ADR 0032 collision handling)
 Create Date: 2026-12-14
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0016"
-down_revision = "0015"
+revision = "0017"
+down_revision = "0016"
 branch_labels = None
 depends_on = None
 
