@@ -86,7 +86,26 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0016"
+    assert version == "0018"
+
+
+@sqlite_only
+def test_branch_overrides_migration_downgrade_and_reupgrade(tmp_path):
+    """0018 creates ``branch_overrides``; downgrading to 0017 drops it, upgrading recreates it."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'm.db'}")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0017")
+    with engine.connect() as conn:
+        assert "branch_overrides" not in inspect(conn).get_table_names()
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "branch_overrides" in inspect(conn).get_table_names()
+    engine.dispose()
 
 
 def test_migrate_is_idempotent(tmp_path):

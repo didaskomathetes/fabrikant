@@ -33,6 +33,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,9 @@ from .runschema import (
     VarType,
     approval_permissions,
     approvals,
+    branch_overrides,
+    loop_state_changes,
+    loop_states,
     review_acceptance,
     review_findings,
     review_results,
@@ -718,6 +722,182 @@ class SqlRunStore(BaseRunStore):
                 .first()
             )
         return (row["owner"], float(row["heartbeat"])) if row is not None else None
+
+    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
+    @staticmethod
+    def _until_expired(until: str | None, now: datetime) -> bool:
+        """Expired ``until`` (ISO text) at ``now`` — mirrors ``pause._expired``: no ``until`` or a
+        broken one (wrong type/format) never expires (safer than auto-resume); naive counts as UTC."""
+        if not until:
+            return False
+        try:
+            dt = datetime.fromisoformat(until)
+        except (TypeError, ValueError):
+            return False
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt <= now
+
+    @staticmethod
+    def _loop_key(project: str, loop: str) -> str:
+        return f"{project}/{loop}" if loop else project
+
+    @staticmethod
+    def _audit_row(
+        conn: Connection, *, ts: str, actor: str, project: str, loop: str | None, old: str, new: str, until: str | None
+    ) -> None:
+        conn.execute(
+            insert(loop_state_changes).values(
+                ts=ts, actor=actor, project=project, loop=loop, from_state=old, to_state=new, until=until
+            )
+        )
+
+    def loop_states(self) -> dict[str, dict[str, Any]]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_states)).mappings().all()
+        return {self._loop_key(r["project"], r["loop"]): {"state": r["state"], "until": r["until"]} for r in rows}
+
+    def loop_state_change(
+        self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
+    ) -> str:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            row = (
+                conn.execute(
+                    select(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .with_for_update()
+                )
+                .mappings()
+                .first()
+            )
+            old = row["state"] if row is not None and not self._until_expired(row["until"], now) else "active"
+            if state == "active":
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                )
+            elif row is None:
+                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
+            else:
+                conn.execute(
+                    update(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .values(state=state, until=until)
+                )
+            self._audit_row(
+                conn, ts=now.isoformat(), actor=actor, project=project, loop=loop, old=old, new=state, until=until
+            )
+        return old
+
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[str]:
+        with self.write_tx() as conn:
+            rows = conn.execute(select(loop_states)).mappings().all()
+            due = [r for r in rows if self._until_expired(r["until"], now)]
+            for r in due:
+                conn.execute(
+                    delete(loop_states).where(loop_states.c.project == r["project"], loop_states.c.loop == r["loop"])
+                )
+                self._audit_row(
+                    conn,
+                    ts=now.isoformat(),
+                    actor=actor,
+                    project=r["project"],
+                    loop=r["loop"] or None,
+                    old=r["state"],
+                    new="active",
+                    until=None,
+                )
+        return [self._loop_key(r["project"], r["loop"]) for r in due]
+
+    def loop_state_put(
+        self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
+    ) -> bool:
+        loop_col = loop or ""
+        with self.write_tx() as conn:
+            exists = (
+                conn.execute(
+                    select(loop_states.c.project).where(
+                        loop_states.c.project == project, loop_states.c.loop == loop_col
+                    )
+                ).first()
+                is not None
+            )
+            if exists and if_absent:
+                return False
+            if exists:
+                conn.execute(
+                    update(loop_states)
+                    .where(loop_states.c.project == project, loop_states.c.loop == loop_col)
+                    .values(state=state, until=until)
+                )
+            else:
+                conn.execute(insert(loop_states).values(project=project, loop=loop_col, state=state, until=until))
+        return True
+
+    def loop_state_changes(self) -> list[dict[str, Any]]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(loop_state_changes).order_by(loop_state_changes.c.id)).mappings().all()
+        return [
+            {
+                "ts": r["ts"],
+                "actor": r["actor"],
+                "project": r["project"],
+                "loop": r["loop"],
+                "from": r["from_state"],
+                "to": r["to_state"],
+                "until": r["until"],
+            }
+            for r in rows
+        ]
+
+    def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        rows = [
+            {
+                "ts": str(rec.get("ts") or ""),
+                "actor": str(rec.get("actor") or ""),
+                "project": str(rec.get("project") or ""),
+                "loop": rec.get("loop") or None,
+                "from_state": str(rec.get("from"))
+                if str(rec.get("from")) in ("active", "paused", "disabled")
+                else "active",
+                "to_state": str(rec.get("to")) if str(rec.get("to")) in ("active", "paused", "disabled") else "active",
+                "until": rec.get("until") or None,
+            }
+            for rec in records
+            if isinstance(rec, dict) and rec.get("project")
+        ]
+        if rows:
+            with self.write_tx() as conn:
+                conn.execute(insert(loop_state_changes), rows)
+
+    # ------------------------------------------------------------ Branch overrides (ADR 0004)
+    def branch_overrides(self) -> dict[str, str]:
+        with self.read_tx() as conn:
+            rows = conn.execute(select(branch_overrides)).mappings().all()
+        return {r["project"]: r["branch"] for r in rows}
+
+    def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
+        with self.write_tx() as conn:
+            exists = (
+                conn.execute(select(branch_overrides.c.project).where(branch_overrides.c.project == project)).first()
+                is not None
+            )
+            if exists and if_absent:
+                return False
+            if exists:
+                conn.execute(
+                    update(branch_overrides).where(branch_overrides.c.project == project).values(branch=branch)
+                )
+            else:
+                conn.execute(insert(branch_overrides).values(project=project, branch=branch))
+        return True
+
+    def branch_override_delete(self, project: str) -> bool:
+        with self.write_tx() as conn:
+            result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
+        return result.rowcount > 0
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.

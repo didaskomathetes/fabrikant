@@ -26,6 +26,15 @@ lease is claimed before the run record exists.
 Run artifacts (ADR 0082, the ``database`` adapter of :mod:`fabrikant.runartifacts`): ``run_artifact_chunks`` holds a run's
 durable bytes (its checkpoint bundle) as ordered ``BLOB``/``bytea`` chunks; the run record names the store and the
 commit (``runs.checkpoint_store``/``checkpoint_sha``).
+
+Loop pause/disable state (ADR 0019, in the store since #86 step: pause states): ``loop_states`` holds at most one
+row per (project, loop) — ``loop = ''`` is the project-level row — and ``loop_state_changes`` is the append-only
+audit trail of every change (who, when, from, to, until). Replaces ``state/run-states.json`` and
+``state/run-state-changes.jsonl``; legacy files are imported once by :mod:`fabrikant.pause`.
+
+Branch overrides (ADR 0004, in the store since the remaining-state migration): ``branch_overrides`` holds at most
+one row per project (the runtime target branch laid over the spec). Replaces ``state/branch-overrides.json``;
+the legacy file is imported once by :mod:`fabrikant.branches`.
 """
 
 from __future__ import annotations
@@ -502,6 +511,49 @@ run_leases = Table(
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint("owner <> ''", name="owner_not_empty"),
     CheckConstraint("heartbeat > 0", name="heartbeat_positive"),
+)
+
+# Loop pause/disable state (ADR 0019; moved from state/run-states.json into the store, ADR 0034
+# "remaining state follows"): one row per (project, loop); ``loop = ''`` = project-level row.
+# Only non-active states are stored (``active`` = no row); ``until`` is the auto-resume time (ISO text).
+loop_states = Table(
+    "loop_states",
+    metadata,
+    Column("project", Text, primary_key=True),
+    Column("loop", Text, primary_key=True),
+    Column("state", Text, nullable=False),
+    Column("until", Text, nullable=True),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("state IN ('paused', 'disabled')", name="state_valid"),
+)
+
+# Append-only audit trail of loop-state changes (was state/run-state-changes.jsonl): actor, timestamp,
+# from/to state and the ``until`` that was set. ``loop`` NULL = project-level change.
+loop_state_changes = Table(
+    "loop_state_changes",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("ts", Text, nullable=False),
+    Column("actor", Text, nullable=False),
+    Column("project", Text, nullable=False),
+    Column("loop", Text, nullable=True),
+    Column("from_state", Text, nullable=False),
+    Column("to_state", Text, nullable=False),
+    Column("until", Text, nullable=True),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("from_state IN ('active', 'paused', 'disabled')", name="from_state_valid"),
+    CheckConstraint("to_state IN ('active', 'paused', 'disabled')", name="to_state_valid"),
+)
+
+# Branch overrides (ADR 0004; moved from state/branch-overrides.json into the store): one row per project,
+# the runtime target branch laid over the spec default at load time. No row = spec default applies.
+branch_overrides = Table(
+    "branch_overrides",
+    metadata,
+    Column("project", Text, primary_key=True),
+    Column("branch", Text, nullable=False),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("branch <> ''", name="branch_not_empty"),
 )
 
 run_artifact_chunks = Table(

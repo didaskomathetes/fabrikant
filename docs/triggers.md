@@ -125,8 +125,10 @@ Every trigger type takes `type`.
 
 State per project and loop: `active` | `paused` (triggers don't fire, manual runs allowed) | `disabled`
 (additionally no manual runs). Project state beats loop state; running runs finish. Optional `until` (ISO 8601,
-without a time zone = UTC) → automatic resume. Persisted in `state/run-states.json` (not in the spec); every
-change is in the audit log `state/run-state-changes.jsonl` (who, when, from, to, until).
+without a time zone = UTC) → automatic resume. Persisted in the run store (`loop_states` table; not in the spec,
+so several instances on one database share it); every change is in its audit trail (`loop_state_changes`:
+who, when, from, to, until). Legacy `state/run-states.json` / `state/run-state-changes.jsonl` files are
+imported once into the store and then renamed aside (`.migrated`).
 `fabrikant list` marks paused/disabled projects and loops (`⏸`, with the resume time); when a project overrides
 a loop, the loop's own state and resume time are shown too. `list --json` carries the effective state per project
 and loop, plus the loop's own state.

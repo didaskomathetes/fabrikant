@@ -46,6 +46,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -451,6 +452,74 @@ class BaseRunStore(ABC):
     def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
         """``(owner, heartbeat)`` of the run's store lease; None if there is none."""
         return None
+
+    # ------------------------------------------------------------ Loop states (pause, ADR 0019)
+    # Current pause/disable state per (project, loop) plus the append-only audit trail — in the store
+    # since #86 (was state/run-states.json + run-state-changes.jsonl). ``loop=None`` = project level;
+    # stored rows carry ``loop = ''`` for that. Only ``paused``/``disabled`` are stored (``active`` = no row).
+    # The default backend keeps no loop states and says so loudly instead of losing them silently.
+    def _no_loop_states(self) -> None:
+        raise RunStoreError("this store backend keeps no loop states")
+
+    def loop_states(self) -> dict[str, dict[str, Any]]:
+        """Current non-active states: key ``project`` or ``project/loop`` → ``{"state", "until"}``
+        (``until`` = ISO string or None)."""
+        self._no_loop_states()
+        return {}  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_change(
+        self, project: str, loop: str | None, state: str, *, until: str | None, now: datetime, actor: str
+    ) -> str:
+        """Set the state of a project/loop atomically with its audit row; returns the previous
+        *effective* state (an expired ``until`` counts as ``active``). ``active`` deletes the row."""
+        self._no_loop_states()
+        return ""  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_resume_expired(self, *, now: datetime, actor: str = "auto-resume") -> list[str]:
+        """Delete every state whose ``until`` has passed (one transaction, audit row each);
+        returns the affected keys (``project`` / ``project/loop``)."""
+        self._no_loop_states()
+        return []  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_put(
+        self, project: str, loop: str | None, state: str, until: str | None, *, if_absent: bool = False
+    ) -> bool:
+        """Raw upsert of a loop-state row without an audit entry (legacy import / tests).
+        ``if_absent=True``: keep an existing row. Returns True if the row was written."""
+        self._no_loop_states()
+        return False  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_changes(self) -> list[dict[str, Any]]:
+        """Audit trail in insertion order: ``{"ts", "actor", "project", "loop", "from", "to", "until"}``
+        (``loop``/``until`` None when unset; ``loop`` None = project level)."""
+        self._no_loop_states()
+        return []  # pragma: no cover - _no_loop_states always raises
+
+    def loop_state_changes_import(self, records: list[dict[str, Any]]) -> None:
+        """Append legacy audit records (same shape as :meth:`loop_state_changes` returns) verbatim."""
+        self._no_loop_states()
+
+    # ------------------------------------------------------------ Branch overrides (ADR 0004)
+    # Runtime target branch per project, laid over the spec default at load time — in the store
+    # since the remaining-state migration (was state/branch-overrides.json). No row = spec default.
+    def _no_branch_overrides(self) -> None:
+        raise RunStoreError("this store backend keeps no branch overrides")
+
+    def branch_overrides(self) -> dict[str, str]:
+        """Current overrides: project → branch."""
+        self._no_branch_overrides()
+        return {}  # pragma: no cover - _no_branch_overrides always raises
+
+    def branch_override_put(self, project: str, branch: str, *, if_absent: bool = False) -> bool:
+        """Upsert a project's override branch. ``if_absent=True``: keep an existing row.
+        Returns True if the row was written."""
+        self._no_branch_overrides()
+        return False  # pragma: no cover - _no_branch_overrides always raises
+
+    def branch_override_delete(self, project: str) -> bool:
+        """Remove a project's override (falls back to the spec default). Returns True if one existed."""
+        self._no_branch_overrides()
+        return False  # pragma: no cover - _no_branch_overrides always raises
 
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
