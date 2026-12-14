@@ -87,15 +87,20 @@ unsealing removes the padding by the stored length (C).
   an operation name, because the GDPR "right to be forgotten" means erasure.
 - A sealed memory is hidden, no longer given to agents, kept and auditable.
 - **Role: `admin`.** Only a human admin decides. With auth `none` the CLI acts as the local admin (the convention of
-  #341). `FABRIKANT_TOKEN` stays a machine principal and never decides (ADR 0078 decision 5). Which sources may
-  *create* a `seal` or `unseal` request is open question 1; until it is settled this ADR allows the UI and the CLI
-  only.
+  #341). `FABRIKANT_TOKEN` stays a machine principal and never decides (ADR 0078 decision 5). A human admin
+  creates `seal` and `unseal` requests in the UI or CLI.
+- **Agents may request `seal`, never `unseal`, and only if the installation enables it**
+  (`memory: {agent_seal: true}`, off by default, never set by a spec). Such a request is always `pending` until a
+  human admin decides it; `direct` never applies to it. Its reason is a **fixed category** (`personal_data`,
+  `secret`, `other`) and it carries no free text in any field, so a request that is rejected cannot leave the data
+  behind in the request. Turning the setting off stops new requests (the remedy for a flooded inbox); pending ones
+  stay until decided.
 - **Applied directly by default** (`direct`, ADR 0078 decision 7): the admin who creates it applies it in the same
   action; the request is stored as `applied` and is the audit record. A seal reduces exposure and a wrong one can
   be reviewed through an unseal, so it does not wait for a second person. The server policy is per operation (H:
   `seal` direct by default, `erase` never direct by default); an operation set to not-direct is an ordinary pending
   request that a second admin approves.
-- **The reason is mandatory.** It is readable while the request is pending (the approver must read it), and applying
+- **The reason is mandatory** (free text from a human, the category from an agent). It is readable while the request is pending (the approver must read it), and applying
   the seal seals the `reason` of the `seal` and `unseal` requests with the text (E), because a human-typed reason may
   name the very personal data the sealing is about. Until application, the UI says the reason must not repeat the
   personal data, the secret check refuses secret-shaped values, and the personal-data check warns (L).
@@ -210,10 +215,17 @@ case below, and the checkpoint is retried at the next deletion or server start. 
 - **Scope of a reveal: the whole memory.** One DEK covers every location of a memory (every version and every
   request subject, C), so an unseal reveals all of them and lets the holder derive the hash key (D); a request
   cannot be narrowed to single locations. The approver approves exactly that, and the UI says so.
-- **Main path: the CLI decrypts with the offline private key.** The private key is never given to the server. After
+- **Main path: the CLI decrypts with the offline private key.** Outside local mode (below) the private key is never
+  given to the server. After
   approval the requester's CLI fetches the wrapped DEK and the sealed field sets
   (`GET /api/decision-requests/<id>/sealed`, `Cache-Control: no-store`, only for the approved requester, within the
   validity) and decrypts locally (`fabrikant memory unseal <request id> --key <file>`).
+- **Local mode: the server may hold the key and reveal.** In local mode (the run store is a local SQLite file, not
+  a Kubernetes deployment) the server reads the private key like its other secrets and can show the text in the UI.
+  The same rules apply: an approved `unseal` (second admin, or the single-admin opt-out), shown once to the
+  requester, recorded in `memory_reveals`. The key stays in its own owner-only file, never in the database and
+  never readable by agents or sandboxes. With PostgreSQL or on Kubernetes the server never holds it. An admin who
+  moves the key off the server uses the CLI path.
 - **Alternative on Kubernetes:** the private key in a Secret that only cluster admins can read. The server's service
   account **must not** be able to read it, otherwise whoever controls the server pod can unseal. Decryption then runs
   in a separate job that only cluster admins can start (or by the admin through `kubectl`), never in the server.
@@ -243,9 +255,10 @@ case below, and the checkpoint is retried at the next deletion or server start. 
 - **Storage.** Public key: `state/memory-seal.pub` locally, or the configured path (on Kubernetes the mounted
   Secret or ConfigMap). The server encrypts only to a public key whose id matches a registered, non-retired key, so a
   swapped file is refused rather than used. Private key: written once to `state/memory-seal.key`, mode 0600,
-  outside the database. **Recommended: export it to the admins and remove it from the server**
+  outside the database. In local mode it may stay there, so the server can reveal (F). **To require the CLI path, export it to the admins
+  and remove it from the server**
   (`fabrikant memory-key export --out <file>` writes it passphrase-encrypted and offers to delete the server
-  copy). While it stays on the server, every start logs a warning. It never goes into the database, an
+  copy). It never goes into the database, an
   environment file read by agents (ADR 0050), a run, a sandbox or a log. On Kubernetes it should never be in the
   cluster.
 - **Backups.** The private key is backed up **separately** from database backups (a password manager, an
@@ -271,6 +284,7 @@ case below, and the checkpoint is retried at the next deletion or server start. 
 |---|---|---|
 | `FABRIKANT_MEMORY_SEAL_PUBLIC_KEY_FILE` | `state/memory-seal.pub` | The deployment public key (PEM) |
 | `FABRIKANT_MEMORY_UNSEAL_VALIDITY` | `24h` | how long an approved `unseal` stays valid for its one reveal (F) |
+| installation setting `memory: {agent_seal: false}` | `false` | `true`: agents may request `seal` (B) |
 | server policy `memory_change: {direct: {seal: true}}` | see key | `false` makes `seal` an ordinary pending request a second admin approves (B) |
 | server policy `memory_change: {four_eyes: {unseal: true}}` | `true` | `false` (single-admin installations only): the requester may approve (F) |
 | installation setting `memory: {personal_data: warn}` | `warn` | personal-data check: `warn` \| `refuse` \| `off` (L) |
@@ -313,11 +327,14 @@ the wrapped DEK, and one taken before still holds the plaintext DEK and text. Ba
 
 **K. Threat model (summary for `docs/threat-model.md`, updated with the implementation).**
 - New assets: sealed memory texts and the seal private key.
-- New controls: sealing only on a human admin's decision (never an agent or `FABRIKANT_TOKEN`); text sealed with HPKE to a
+- New controls: sealing only on a human admin's decision (never an agent's or `FABRIKANT_TOKEN`'s; agents may only
+  request it, if enabled, with a category as the reason); text sealed with HPKE to a
   deployment key whose private half is recommended offline; unseal only through a four-eyes request, revealed
   once, never to agents; keyed per-memory hashes close the confirmation attack on stored hashes, references and
   subjects; derived index and embedding rows are deleted.
-- Residual risks: `seal` is pseudonymisation, not erasure (until mode 2, erasure is the manual procedure of M);
+- Residual risks: in local mode with the key on the server, a compromised server or a flaw in its API can reveal
+  sealed texts without an approval (the key lies beside the database on that host either way); with agent requests
+  enabled, careless approval of them removes memories from runs; `seal` is pseudonymisation, not erasure (until mode 2, erasure is the manual procedure of M);
   a seal/unseal reason is plaintext while its request is pending (the approver must read it) and is sealed
   at application (B, E) — pending requests are an operator-visible remainder until then; plain stage-1 hashes
   already copied outside the database tables (transcripts, logs, providers) still confirm a guessed text; backups
@@ -387,18 +404,9 @@ This is the manual form of what #428 automates.
 - **An amendment inside ADR 0079:** this is a cryptographic design with its own threat model, so it is its own ADR and
   ADR 0079 only points to it.
 - **Separate `memory_delete` / `memory_unseal` request kinds:** replaced by operations of `memory_change` (#483).
-- **The server decrypting with a mounted private key:** then whoever controls the server can unseal without a second
-  person.
+- **The server decrypting with a mounted private key, in every deployment:** then whoever controls the server can
+  unseal without a second person. Accepted for local mode only (F).
 
 ## Open questions
 
-Not decided. Each has a recommendation.
-
-1. **Who may create `seal` and `unseal` requests?** #483 says agents, MCP and the UI can create requests and a human
-   with the role decides; the earlier draft of this design let only a human admin create them, in UI or CLI.
-   Recommendation: UI and CLI only. A request from an agent would carry a reason that may name the personal data, and
-   an `unseal` proposed by an agent invites a routine approval.
-2. **The `unseal` role.** #483 names four eyes for `unseal`; it does not name the role. Recommendation: `admin`, for
-   both deciders.
-3. **May a local single-host installation let the server decrypt** with a key file, as the earlier draft offered?
-   Recommendation: no. Decryption stays in the CLI, so there is one path.
+None. The three questions of the draft were decided on 2026-12-14 (B, F).
