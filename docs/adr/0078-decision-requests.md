@@ -4,7 +4,7 @@
 requests; revised 2026-12-06: the net patch decides, one bound push branch per run, the protected-branch resolver,
 start variables are as trusted as whoever starts runs; amended 2026-12-07: stage 2 `human_input` and `step_run`;
 the chat copilot's read-only tools; stage 3, `spec_change`; amended 2026-12-08: staleness is stored, not only shown,
-and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420); amendment **proposed** 2026-12-14 (#443):
+and ends the waiting run; amendment 2026-12-10 **under evaluation**: merging through the push identity, #421; amended 2026-12-10: SQL-only run store (#420); amended 2026-12-15 (#443):
 the new kind `project_change`, for ADR 0090)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
@@ -776,10 +776,9 @@ push its branches. So the builder's token can merge whatever it can push, and th
 - whether the merge is a decision-request kind or an effect without a human decision. It follows an approved
   review, so no new human step is intended.
 
-## `project_change`: registering and archiving projects (amendment proposed 2026-12-14, ADR 0090)
+## `project_change`: registering and archiving projects (amendment 2026-12-15, ADR 0090)
 
-**Status: proposed** together with ADR 0090 (#443); binding once that ADR is accepted. Until then `project_change`
-does not exist.
+**Status: accepted** together with ADR 0090 (#443). Not yet implemented.
 
 It is one kind with operations (#483): `create | change | archive | unarchive`, later `purge` (#486). There is no
 `delete`. Required roles, quorum and sources per operation come from the table of #483; `create` and `archive` need
@@ -803,7 +802,9 @@ an admin.
 4. **Renderer.** The registration before and after, what will be created or changed on the code host (repository,
    visibility, labels, protection, access), the setup connection used, the manual steps and the security summary
    (ADR 0090, decision 4).
-5. **Creators.** UI, CLI and MCP (behind `--allow-spec-write`); a human decides (decision 5).
+5. **Creators.** UI, CLI, MCP (behind `--allow-spec-write`) and the chat copilot; a human decides (decision 5). The
+   copilot's write tool `create_spec_change` is renamed or a second one added, and the implementation states the
+   change of its permissions.
 
 ## Amendments
 

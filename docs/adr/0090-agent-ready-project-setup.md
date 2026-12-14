@@ -1,6 +1,6 @@
 # ADR 0090: Agent-ready project setup — create or adopt the target repository, stack presets, bootstrap loop
 
-**Status:** Proposed (2026-12-10; reworked 2026-12-14 onto the decisions of 2026-12-12: archive instead of delete,
+**Status:** Accepted (2026-12-15, merge of #443; proposed 2026-12-10; reworked 2026-12-14 onto the decisions of 2026-12-12: archive instead of delete,
 specs in the database, egress by project id, sandbox by default; renumbered from 0081 and 0083)
 **Affects:** ADR 0069 (`fabrikant init`), ADR 0076 (a `create_repository` operation), ADR 0078 (the new kind
 `project_change`, see its proposed amendment)
@@ -9,9 +9,9 @@ specs in the database, egress by project id, sandbox by default; renumbered from
 #476, #477 (credentials), #478 (specs as versions), #479 (stack table), #482 (sandbox by default), #483 (roles and
 operations), #484 (egress), #486 (erasure), #494 (archive), #516
 
-**Builds on** three proposals that are not accepted yet: specs as database versions (#478, PR #537), decision-request
-roles and operations (#483, PR #538) and egress (#484, PR #539). This ADR refers to them and does not restate them;
-if one of them changes before acceptance, this ADR follows. Detection and stack presets (stage 1) do not depend on
+**Builds on:** specs as database versions (#478, PR #537), decision-request
+roles and operations (#483, PR #538) and egress (#484, PR #539, not accepted yet). This ADR refers to them
+and does not restate them; if the egress proposal changes before acceptance, this ADR follows. Detection and stack presets (stage 1) do not depend on
 them.
 
 ## Context
