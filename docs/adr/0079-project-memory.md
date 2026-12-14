@@ -53,8 +53,8 @@ flowchart LR
    *Stage 1 builds no hard delete:* `expire` is the only way out of use; deleting is designed again in an amendment
    of its own.
 
-   *(Proposed, not accepted: that design is ADR 0089, memory sealing — `seal` first, complete erasure later. If it
-   is accepted, it replaces the hard delete above.)*
+   *(Replaced 2026-12-15 by ADR 0089, memory sealing: `seal` first, complete erasure later. It replaces the hard
+   delete above.)*
 
 2. **Scopes are configurable.** A scope is a named type built from a fixed, extensible set of match rules in the
    code (`project`, `loop`, `paths` (globs against the issue's or diff's files), `label`, `issue_parent` (epic),

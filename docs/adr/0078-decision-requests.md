@@ -69,7 +69,7 @@ flowchart LR
      `answered` status and `approved` for every kind.)*
    - **Immutable subject:** a request never changes after creation. A new state means a new request; the old one
      becomes `stale` and cannot be approved into an effect.
-     *(Exception proposed, not accepted: ADR 0089, memory sealing, lets an applied `memory_change` `seal` replace the
+     *(Exception, 2026-12-15: ADR 0089, memory sealing, lets an applied `memory_change` `seal` replace the
      text fields that a kind declares `sealable_fields` (only `memory_change`) with sealed references; every other
      field and every other kind stays immutable.)*
    - **Database only:** no request, subject or decision lives in a file. Requests live in the SQL run store

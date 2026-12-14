@@ -1,12 +1,12 @@
 # ADR 0089: Memory sealing — seal first, erasure later
 
-**Status:** Proposed (2026-12-14)
+**Status:** Accepted (2026-12-15; merge of #394)
 **Relates to:** ADR 0079 (project memory; this replaces the hard delete of its decision 1), ADR 0078 (decision
 requests; one exception to its immutable subject), ADR 0034 (run store), ADR 0061/0065 (replay, golden evals),
 ADR 0064 (MCP server); issues #380, #428, #477 (credentials), #483 (roles and operations), #486 (erasure and
 tombstones), #491 (personal-data check)
 
-*Proposed, not accepted. ADR 0079 stays in force until a maintainer accepts this ADR.*
+*Replaces the hard delete of ADR 0079 decision 1. Not yet implemented.*
 
 ## Context
 
