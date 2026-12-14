@@ -166,6 +166,8 @@ def fabrikant_home(tmp_path, monkeypatch):
     (home / "projects").mkdir(parents=True)
     (home / "runs" / "uitest").mkdir(parents=True)
     (home / "projects" / "uitest.fabrikant.yaml").write_text(SPEC_YAML.replace("__ROOT__", str(home)))
+    # The develop loop's prompt_file must exist next to the spec: load refuses a missing one (ADR 0075 stage 2).
+    (home / "projects" / "p.md").write_text("UI test prompt\n")
     # Rohes Log des Fake-Runs → Test für den Log-Toggle im Run-Panel.
     (home / "runs" / "uitest" / f"{RUN_ID}.log").write_text(
         "[00:00:00] run start\n[00:00:01] step check: ok\n[00:00:05] run done\n", encoding="utf-8"

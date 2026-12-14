@@ -18,9 +18,9 @@ references likewise point at installation files (mounted into step pods, stage 1
 
 Limits — a referenced file that cannot be part of a snapshot is refused, never silently dropped:
 
-- a ``prompt_file`` that does not exist (refused by :func:`snapshot_errors` in full, by ``fabrikant validate``
-  and when a run builds the snapshot for the loop it runs; :func:`fabrikant.specs.load_spec` keeps the historic
-  runtime failure for a missing prompt and only refuses files that exist but cannot be snapshotted);
+- a ``prompt_file`` that does not exist (refused by :func:`snapshot_errors`/:func:`load_snapshot_errors` —
+  :func:`fabrikant.specs.load_spec`, ``fabrikant validate`` and run start all agree, so a spec with a missing
+  prompt in any loop is invalid at load);
 - a ``prompt_file``/``scripts/...`` reference with ``..`` (escapes the spec directory),
 - an absolute ``prompt_file`` outside the spec directory, ``FABRIKANT_HOME``/``FABRIKANT_DATA`` and the package,
 - a symlink or a non-regular file, a file over :data:`MAX_FILE_BYTES`, more than :data:`MAX_FILES` files or
@@ -31,8 +31,9 @@ deployment provides it), ``scripts/...`` references that resolve nowhere (they a
 target repo's own scripts, which the worktree exchange carries) and anything a shell command reads at
 runtime beyond the named ``scripts/`` tree. The snapshot is taken at run start; a queued run snapshots when
 it starts, a resumed run always uses its stored snapshot, never the meanwhile-changed spec (issue #67).
-A run refuses only its own loop's snapshot problems (:func:`build_snapshot` with ``loop_name``): a broken
-reference in another loop does not block it, and that loop's files are included only where collectable.
+When a snapshot is built for one loop (:func:`build_snapshot` with ``loop_name``), only that loop's own
+snapshot problems raise — e.g. a file deleted between load and run start in another loop does not block
+this loop's run, and that loop's files are included only where collectable.
 """
 
 from __future__ import annotations
@@ -162,8 +163,9 @@ class _Collector:
     def _classify(self, raw: str, resolved: Path, *, kind: str) -> str | None:
         """Snapshot key for a resolved reference, or None (bundled/not snapshot content); errors when refused.
 
-        ``kind`` is ``"prompt"`` or ``"script"``. A missing prompt file is an error here (the full check);
-        a missing ``scripts/...`` reference is worktree-relative and silently skipped (documented limit)."""
+        ``kind`` is ``"prompt"`` or ``"script"``. A missing prompt file is an error here (refused at load,
+        in validate and at run start); a missing ``scripts/...`` reference is worktree-relative and silently
+        skipped (documented limit)."""
         if _under(resolved, config.PACKAGE_DIR) is not None and resolved.is_file():
             return None  # bundled with the code (relay prompts, packaged helpers) — ships with the job image
         if not resolved.is_file():
@@ -257,18 +259,6 @@ class _Collector:
         return dict(sorted(self.files.items())), self.rewrites, self.errors
 
 
-def _structural(errors: list[str], collector: _Collector) -> list[str]:
-    """The load-time subset: files that exist but cannot be snapshotted (a missing prompt keeps its
-    historic runtime failure in :func:`fabrikant.specs.load_spec`; ``fabrikant validate`` and a run of
-    the affected loop refuse it — see the module docstring)."""
-    missing = {
-        t("spec_snapshot.missing_prompt_file", raw=raw)
-        for raw in _walk_strings(collector.spec, _PROMPT_FILE_KEYS)
-        if raw and "{" not in raw
-    }
-    return [e for e in errors if e not in missing]
-
-
 def snapshot_errors(spec: dict) -> list[str]:
     """Every reason a file referenced by ``spec`` cannot be part of its snapshot (``[]`` = fine).
 
@@ -278,10 +268,9 @@ def snapshot_errors(spec: dict) -> list[str]:
 
 
 def load_snapshot_errors(spec: dict) -> list[str]:
-    """The :func:`fabrikant.specs.load_spec` subset of :func:`snapshot_errors` (existing-but-refused files)."""
-    collector = _Collector(spec)
-    collector.collect()
-    return _structural(collector.errors, collector) if collector.spec_dir is not None else []
+    """The :func:`fabrikant.specs.load_spec` errors: every :func:`snapshot_errors` error, missing
+    ``prompt_file`` included — load, ``fabrikant validate`` and run start agree (see the module docstring)."""
+    return snapshot_errors(spec)
 
 
 def build_snapshot(spec: dict, *, loop_name: str | None = None) -> dict:

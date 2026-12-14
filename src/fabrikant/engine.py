@@ -1084,8 +1084,9 @@ def run_loop(
             raise SetupError(f"Spec defekt: {spec['_error']}")
         if not resume_id:
             try:
-                # Only this loop's references must be snapshotable: a missing prompt in another loop
-                # must not block this loop's run (the rest is snapshotted best effort).
+                # Only this loop's references must be snapshotable here: load already refused a missing
+                # prompt in any loop (the _error check above), so the loop scoping covers a file that
+                # disappeared between load and snapshot (the rest is snapshotted best effort).
                 snapshot = build_snapshot(spec, loop_name=loop_name)
             except ValueError as e:
                 raise SetupError(str(e)) from e

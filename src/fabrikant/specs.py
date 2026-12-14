@@ -1004,9 +1004,9 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                     if validator is not None:
                         errs += validator(st, where, spec)
                     errs += _validate_plugin_step(st, where)
-    # Spec snapshot (ADR 0075 stage 2): a referenced file that exists but cannot be part of the run's
-    # snapshot (outside the spec directory, symlink, oversized…) refuses the spec at load time instead of
-    # failing as "No such file" in a pod that never had the server's spec directory.
+    # Spec snapshot (ADR 0075 stage 2): a referenced file that cannot be part of the run's snapshot
+    # (missing prompt, outside the spec directory, symlink, oversized…) refuses the spec at load time
+    # instead of failing as "No such file" in a pod that never had the server's spec directory.
     errs += spec_snapshot.load_snapshot_errors(spec)
     if errs:
         raise ValueError(_t("specs.spec_invalid") + "\n  ".join(errs))

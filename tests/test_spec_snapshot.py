@@ -105,13 +105,20 @@ def test_missing_worktree_script_reference_is_not_an_error(tmp_path):
 # ---------------------------------------------------------------- refusals
 
 
-def test_missing_prompt_file_refused_by_snapshot_and_validate_not_by_load(tmp_path):
+def test_missing_prompt_file_refused_by_snapshot_validate_and_load(tmp_path):
     spec = _spec(tmp_path, _agent("nope.md"))
     errors = spec_snapshot.snapshot_errors(spec)
     assert len(errors) == 1 and "nope.md" in errors[0]
-    assert spec_snapshot.load_snapshot_errors(spec) == []  # load keeps the historic runtime failure
+    # Load agrees with validate/snapshot (ADR 0075 stage 2): a missing prompt refuses the spec at load.
+    assert spec_snapshot.load_snapshot_errors(spec) == errors
     with pytest.raises(ValueError, match="nope"):
         spec_snapshot.build_snapshot(spec)
+    spec_path = tmp_path / "specs" / "snap.fabrikant.yaml"
+    spec_path.write_text(
+        f"name: snap\nroot: {tmp_path}\nloops:\n  s:\n    steps:\n      - {dict(type='agent', name='a', prompt_file='nope.md')}\n"
+    )
+    with pytest.raises(ValueError, match="nope"):
+        specs.load_spec(spec_path)
 
 
 def test_build_snapshot_for_one_loop_ignores_other_loops_broken_reference(tmp_path):
@@ -406,7 +413,10 @@ def test_fresh_run_with_missing_prompt_refused_before_record(projects_dir, tmp_p
     assert STORE.load_records("snap_missing") == []
 
 
-def test_fresh_run_of_good_loop_not_blocked_by_missing_prompt_in_other_loop(projects_dir, tmp_path):
+def test_fresh_run_refused_at_load_when_other_loop_has_missing_prompt(projects_dir, tmp_path):
+    """Load/validate/run start agree: a missing prompt in any loop makes the whole spec invalid at
+    load, so neither loop's run starts (per-loop scoping in build_snapshot only covers a file deleted
+    between load and run start, see test_build_snapshot_for_one_loop_ignores_other_loops_broken_reference)."""
     root = tmp_path / "root-two-loops"
     root.mkdir(parents=True, exist_ok=True)
     (projects_dir / "two.fabrikant.yaml").write_text(
@@ -425,8 +435,8 @@ def test_fresh_run_of_good_loop_not_blocked_by_missing_prompt_in_other_loop(proj
         )
         + "\n"
     )
-    rec = run_loop("two", "good")
-    assert rec["status"] == "pass"
-    assert STORE.get_spec_snapshot(rec["id"]) is not None
+    with pytest.raises(SetupError, match="missing.md"):
+        run_loop("two", "good")
     with pytest.raises(SetupError, match="missing.md"):
         run_loop("two", "bad")
+    assert STORE.load_records("two") == []
