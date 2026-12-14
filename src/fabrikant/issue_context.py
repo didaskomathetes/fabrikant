@@ -42,7 +42,7 @@ def fill_manual_issue_vars(ctx: dict, spec: dict, loop: dict, trigger: str, emit
     """Fill missing issue variables of a manual run from the hosting provider (what ``on_issue`` provides).
 
     Only fills what ``ctx`` lacks (explicit variables win). A failed lookup is logged via ``emit`` and
-    never stops the start; the unresolved-placeholder check in the prompt then names what is missing."""
+    never stops the start; an agent/llm step whose prompt uses a still-missing variable then fails and names it."""
     number = str(ctx.get("issue_number") or "").strip()
     if trigger not in MANUAL_TRIGGERS or not number.isdigit() or ctx.keys() >= ISSUE_VAR_NAMES:
         return

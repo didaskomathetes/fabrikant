@@ -30,6 +30,9 @@ from fabrikant.runschema import (
     steps,
     verify_checks,
 )
+from fabrikant.runschema import (
+    run_leases as run_leases_table,
+)
 from fabrikant.runschema import runs as runs_table
 from fabrikant.runstore import STORE, PreconditionError, RunStoreError
 from fabrikant.runstore_sql import InvalidRecordError, SqlRunStore, alembic_config, make_engine, migrate, store_for_url
@@ -83,7 +86,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0013"
+    assert version == "0015"
 
 
 def test_migrate_is_idempotent(tmp_path):
@@ -323,8 +326,11 @@ def test_stale_check_on_sql_backend(sql, monkeypatch):
     assert sql.get_record("old")["status"] == "error" and sql.get_record("new")["status"] == "running"
 
 
-# ---------------------------------------------------------------- Session-Log im Store (ADR 0002)
-def test_session_log_lives_in_the_store(sql):
+# ---------------------------------------------------------------- Session log in the store (ADR 0002)
+def test_session_log_lives_in_the_store(sql, tmp_path, monkeypatch):
+    # Hermetic: point FABRIKANT_HOME at tmp_path so a leftover legacy sessionlog.db
+    # in the real home (e.g. a scaffolded checkout) cannot affect the final assert.
+    monkeypatch.setattr(config, "FABRIKANT_HOME", tmp_path)
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l", "manual")
     log.start()
@@ -339,7 +345,7 @@ def test_session_log_lives_in_the_store(sql):
     log.event("message", step_name="a", text="hallo")
     log.artifact("a", "report", "/tmp/x")
     log.checkpoint(0, "a", "pass")
-    log.checkpoint(0, "a", "pass")  # Duplikat: append-only, still verschluckt (best-effort)
+    log.checkpoint(0, "a", "pass")  # Duplicate: append-only, silently swallowed (best-effort)
     log.finish("pass")
     step_usages = [
         json.loads(e["data"]).get("usage") or {}
@@ -357,7 +363,7 @@ def test_session_log_lives_in_the_store(sql):
         assert conn.execute(text("SELECT count(*) FROM run_checkpoints")).scalar() == 1
         assert conn.execute(text("SELECT count(*) FROM run_artifacts")).scalar() == 1
     assert kinds == ["run_start", "step_done", "tool_call", "message", "run_end"]
-    assert not sessionlog.db_path().exists()  # keine separate sessionlog.db
+    assert not sessionlog.db_path().exists()  # no separate sessionlog.db
 
 
 def test_session_log_resume_continues_sequence(sql):
@@ -374,7 +380,7 @@ def test_session_log_redacts_and_never_raises(sql, monkeypatch):
     sql.create("p", "r1", _rec())
     log = sessionlog.SessionLog("r1", "p", "l")
     log.event("message", text="geheim")
-    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK verletzt → warnen und verwerfen
+    sessionlog.SessionLog("unknown-run", "p", "l").event("message", text="x")  # FK violated -> warn and discard
     with sql.engine.connect() as conn:
         assert json.loads(conn.execute(text("SELECT data FROM run_events")).scalar())["text"] == "***"
 
@@ -692,5 +698,47 @@ def test_migration_0012_adds_the_memory_tables_and_downgrades(tmp_path):
         command.downgrade(cfg, "0011")
     with engine.connect() as conn:
         assert not memory_tables & set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def test_migration_0014_adds_run_leases_and_downgrades(tmp_path):
+    """ADR 0075 stage 2 (#51): 0013 → 0014 adds `run_leases`; the downgrade removes it again."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'leases.db'}")
+    migrate(engine, "0013")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="running")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "run_leases" in set(inspect(conn).get_table_names())
+        conn.execute(insert(run_leases_table).values(run_id="kept", project="p", owner="o", heartbeat=1.0))
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0013")
+    with engine.connect() as conn:
+        assert "run_leases" not in set(inspect(conn).get_table_names())
+        assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
+    engine.dispose()
+
+
+def test_migration_0015_adds_run_artifact_chunks_and_downgrades(tmp_path):
+    """ADR 0082: 0014 → 0015 adds `run_artifact_chunks` and the run record's checkpoint columns; the downgrade removes
+    them again and keeps the runs (no table rebuild, so nothing cascades)."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'artifacts.db'}")
+    migrate(engine, "0014")
+    with engine.begin() as conn:
+        _seed_run(conn, "kept", status="fail")
+    migrate(engine)
+    with engine.connect() as conn:
+        assert "run_artifact_chunks" in set(inspect(conn).get_table_names())
+        assert {"checkpoint_store", "checkpoint_sha"} <= {c["name"] for c in inspect(conn).get_columns("runs")}
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0014")
+    with engine.connect() as conn:
+        assert "run_artifact_chunks" not in set(inspect(conn).get_table_names())
+        assert "checkpoint_sha" not in {c["name"] for c in inspect(conn).get_columns("runs")}
         assert conn.exec_driver_sql("SELECT id FROM runs").scalars().all() == ["kept"]
     engine.dispose()

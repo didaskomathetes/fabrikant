@@ -279,6 +279,38 @@ def test_paused_run_does_not_block_resume(limit):
     held.release()
 
 
+def test_a_release_during_the_paused_lookup_repeats_the_lookup(limit, monkeypatch):
+    """The paused-run lookup runs outside the lock; a release in the meantime makes its answer stale, so the
+    claim looks again instead of trusting it (deterministic: the release happens inside the first lookup)."""
+    other = not_none(runs.claim_run("racep", "other"))
+    lookups = []
+    real = runs._ClaimRequest.paused_conflict
+
+    def lookup(self):
+        lookups.append(self.key)
+        if len(lookups) == 1:
+            other.release()
+        return real(self)
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    held = not_none(runs.claim_run("racep", "approval", {"pr_number": 5}, blocking=True))
+    assert len(lookups) == 2
+    held.release()
+
+
+def test_a_queued_claim_arriving_during_the_lookup_makes_a_trigger_claim_yield(limit, monkeypatch):
+    """A non-blocking claim checks again after the lookup outside the lock: a blocking claim of its scope that
+    queued up meanwhile goes first, and the trigger claim is not granted (deterministic: it queues inside the
+    lookup)."""
+
+    def lookup(self):
+        monkeypatch.setitem(runs._priority_waiters, self.scope, 1)
+        return False
+
+    monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", lookup)
+    assert runs.claim_run("yieldp", "approval", {"pr_number": 5}) is None
+
+
 def test_paused_run_does_not_block_own_resume_claim(limit):
     """Nicht-blockierender Claim mit `exclude_run_id` (CLI-/Chat-Resume): der
     eigene pausierte Record blockiert nicht, ein fremder tut es schon."""

@@ -31,9 +31,11 @@ from ..i18n import t
 from .settings import K8sSettings
 
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
+_STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
+DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown, which it must not delay
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
 TRANSFER_TIMEOUT_S = 15 * 60  # an upload or a copy-out as a whole (up to sandbox.MAX_BUNDLE_BYTES)
 STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stderr
@@ -120,9 +122,9 @@ def wait_pod(
                 return result
 
 
-def _read(api: Any, namespace: str, name: str) -> Any:
+def _read(api: Any, namespace: str, name: str, timeout: float = API_TIMEOUT_S) -> Any:
     try:
-        return api.read_namespaced_pod(name, namespace, _request_timeout=API_TIMEOUT_S)
+        return api.read_namespaced_pod(name, namespace, _request_timeout=timeout)
     except ApiException as e:
         raise _api_error("read pod", e) from e
 
@@ -428,6 +430,56 @@ def read_configmap(api: Any, namespace: str, name: str) -> dict[str, str]:
     except ApiException as e:
         raise _api_error("read configmap", e) from e
     return dict(cm.data or {})
+
+
+def _state_text(part: Any) -> str:
+    """One container state (`running`/`waiting`/`terminated`) as `reason=… exitCode=… message=…`."""
+    fields = []
+    if reason := getattr(part, "reason", None):
+        fields.append(f"reason={reason}")
+    if (exit_code := getattr(part, "exit_code", None)) is not None:
+        fields.append(f"exitCode={exit_code}")
+    if message := getattr(part, "message", None):
+        fields.append(f"message={str(message)[:_STATE_MESSAGE_MAX_CHARS]}")
+    return " ".join(fields)
+
+
+def pod_status_summary(pod: Any) -> str:
+    """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
+    restart count and state/lastState — the terminated reason names an `OOMKilled` container,
+    `lastState` a restarted one. Duck-typed like :func:`waiting_failure`."""
+    status = getattr(pod, "status", None)
+    lines = [f"phase={getattr(status, 'phase', '?')}"]
+    if reason := getattr(status, "reason", None):
+        lines[0] += f" reason={reason}"
+    for st in (getattr(status, "init_container_statuses", None) or []) + (
+        getattr(status, "container_statuses", None) or []
+    ):
+        parts = [f"restartCount={getattr(st, 'restart_count', 0) or 0}"]
+        state = getattr(st, "state", None)
+        for kind in ("terminated", "waiting", "running"):
+            if part := getattr(state, kind, None):
+                parts.append(f"state.{kind} {_state_text(part)}".strip())
+        last = getattr(st, "last_state", None)
+        for kind in ("terminated", "waiting"):
+            if part := getattr(last, kind, None):
+                parts.append(f"lastState.{kind} {_state_text(part)}".strip())
+        lines.append(f"{getattr(st, 'name', '?')}: " + "; ".join(parts))
+    return "\n".join(lines)
+
+
+def pod_diagnostics(api: Any, namespace: str, name: str) -> str:
+    """Status summary of a pod, captured before it is deleted (ADR 0081).
+
+    Not the container log: the container's main process is the hold loop, the CLI output
+    arrives over the exec stream. Best effort by design: a failed read degrades to an
+    `… unavailable: …` line instead of raising, so diagnostics never fail or mask the
+    step/failure they diagnose."""
+    try:
+        summary = pod_status_summary(_read(api, namespace, name, DIAGNOSTICS_TIMEOUT_S))
+    except Exception as e:  # noqa: BLE001 - best effort, see docstring
+        summary = f"pod status unavailable: {e}"
+    return f"{name}:\n{summary}"
 
 
 def can_list_pods(api: Any, namespace: str) -> None:

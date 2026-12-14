@@ -7,6 +7,7 @@ from helpers import not_none
 
 from fabrikant import config, connections, llm, secrets
 from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
+from fabrikant.tokens import TokenCounts
 
 AGENT = ConnectionKind.AGENT
 LLM = ConnectionKind.LLM
@@ -241,6 +242,69 @@ def test_model_spec_is_hashable_despite_its_pricing_dict():
     spec = ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})
     assert hash(spec) == hash(ModelSpec(id="a", pricing={"input_usd_per_mtok": 1}))
     assert len({spec, ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})}) == 1
+
+
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [
+        # 1000 fresh input at $2, 500 cache read at $0.5, 100 cache write at $4, 200 output at $10 (per 1M)
+        ({"input": 2, "output": 10, "cache_read": 0.5, "cache_write": 4}, (1000 * 2 + 500 * 0.5 + 100 * 4 + 200 * 10)),
+        # missing cache prices: cache tokens billed at the input price
+        ({"input": 2, "output": 10}, (1600 * 2 + 200 * 10)),
+        ({"input": 0, "output": 0}, 0.0),  # a free model is priced 0
+        ({}, None),  # no price: unknown, never a fake 0
+        ({"input": 2}, None),  # output price missing
+        ({"input": "2", "output": 10}, None),  # text is not a price
+        ({"input": True, "output": 10}, None),  # nor a bool
+        ({"input": -1, "output": 10}, None),
+        ({"input": float("nan"), "output": 10}, None),
+        ({"input_usd_per_mtok": 2}, None),  # other fields are stored only
+    ],
+)
+def test_model_spec_list_price(pricing, expected):
+    tokens = TokenCounts(input=1600, output=200, cache_read=500, cache_write=100)
+    got = ModelSpec(id="m", pricing=pricing).list_price(tokens)
+    assert got == (None if expected is None else pytest.approx(expected / 1_000_000))
+
+
+def test_connection_model_spec_finds_the_entry_or_the_default():
+    big, small = ModelSpec(id="big", pricing={"input": 1, "output": 2}), ModelSpec(id="small")
+    conn = Connection(name="c", kind=ConnectionKind.LLM, driver="http", model="big", models=(big, small))
+    assert conn.model_spec("small") is small
+    assert conn.model_spec() is big  # empty → the connection's default model
+    assert conn.model_spec("other") is None  # outside the list: passes through unpriced
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("cache_read", "3$"),
+        ("cache_read", None),
+        ("cache_read", -0.5),
+        ("cache_read", True),
+        ("cache_read", float("inf")),
+        ("input", "x"),
+        ("output", float("nan")),
+    ],
+)
+def test_from_payload_rejects_a_malformed_price(key, bad):
+    """API path: a malformed price is a 400, not a silently unpriced run."""
+    entry = {"id": "a", "input": 1, "output": 2} | {key: bad}
+    with pytest.raises(InvalidConnection, match=key):
+        Connection.from_payload("c", "llm", {"models": [entry]})
+
+
+def test_model_spec_list_price_clamps_fresh_input_on_inconsistent_counts():
+    """``input < cache_read + cache_write`` (inconsistent backend numbers): fresh input is 0, not negative."""
+    spec = ModelSpec(id="m", pricing={"input": 2, "output": 10, "cache_read": 1})
+    got = spec.list_price(TokenCounts(input=100, output=0, cache_read=300))
+    assert got == pytest.approx(300 * 1 / 1_000_000)
+
+
+def test_load_models_keeps_entries_with_a_malformed_price():
+    """Read path stays lenient: a stored entry with a bad price keeps its id and is just unpriced."""
+    (spec,) = connections._load_models('[{"id": "a", "input": "x", "output": 1}]')
+    assert spec.id == "a" and spec.list_price(TokenCounts(input=10)) is None
 
 
 def test_load_models_is_lenient_on_broken_rows():
