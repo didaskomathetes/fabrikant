@@ -153,13 +153,25 @@ def test_issue_ref_keeps_repo_allows_query_and_takes_first_ref():
     from fabrikant.runmodel import issue_ref
 
     assert issue_ref("https://gh/o/r/issues/506?foo=1") == "o/r#506"  # query suffix tolerated
+    assert issue_ref("https://gh/o/r/issues/506 created") == "o/r#506"  # prose after the URL is ignored too
     assert issue_ref("o/r#12") == "o/r#12"  # explicit repository form, distinct from bare `#12`
     assert issue_ref("#12") == "#12"
     assert issue_ref("created `#5` and `#6`") == "#5"  # one marker line = one issue (first reference)
     assert issue_ref("no ref") == ""
 
 
-def test_register_created_issues_appends_dedupes_and_caps():
+def test_issue_ref_keeps_a_gitlab_nested_group():
+    from fabrikant.runmodel import issue_ref
+
+    # The whole namespace survives, so same-named projects in different groups stay distinct.
+    assert issue_ref("https://gitlab.example/group/sub/project/-/issues/9") == "group/sub/project#9"
+    assert issue_ref("https://gitlab.example/group/sub/project/-/issues/9 created") == "group/sub/project#9"
+    assert issue_ref("group/sub/project/-/issues/9") == "group/sub/project#9"
+    assert issue_ref("group/sub/project#9") == "group/sub/project#9"
+    assert issue_ref("https://gh/my-org/my-repo/issues/506") == "my-org/my-repo#506"
+
+
+def test_register_created_issues_appends_and_dedupes_refs():
     from fabrikant.runmodel import CREATED_ISSUES_VAR, MAX_CREATED_ISSUES, register_created_issues
 
     ctx: dict = {}
@@ -167,6 +179,21 @@ def test_register_created_issues_appends_dedupes_and_caps():
     assert ctx[CREATED_ISSUES_VAR] == "#1\n#2"
     register_created_issues(ctx, [f"#{i}" for i in range(MAX_CREATED_ISSUES + 5)])
     lines = ctx[CREATED_ISSUES_VAR].splitlines()
-    assert lines[:2] == ["#1", "#2"] and len(lines) == MAX_CREATED_ISSUES  # first-seen order, capped
+    # First-seen order, uncapped in the variable: the tier gate caps its list and marks the overflow.
+    assert lines[:2] == ["#1", "#2"] and len(lines) == MAX_CREATED_ISSUES + 5
     register_created_issues(ctx, [])
     assert ctx[CREATED_ISSUES_VAR].splitlines() == lines  # nothing to add: the variable stays
+
+
+def test_register_created_issues_dedupes_bare_and_repo_forms_of_one_issue():
+    from fabrikant.runmodel import CREATED_ISSUES_VAR, register_created_issues
+
+    ctx: dict = {}
+    register_created_issues(ctx, ["o/r#506"])
+    register_created_issues(ctx, ["#506"])  # same issue, bare form from a shell marker: not listed twice
+    assert ctx[CREATED_ISSUES_VAR] == "o/r#506"
+    register_created_issues(ctx, ["#507"])
+    register_created_issues(ctx, ["o/r#507"])  # upgrades the bare entry in place, keeps its position
+    assert ctx[CREATED_ISSUES_VAR] == "o/r#506\no/r#507"
+    register_created_issues(ctx, ["other/repo#506"])  # same number, different repository: distinct
+    assert ctx[CREATED_ISSUES_VAR] == "o/r#506\no/r#507\nother/repo#506"

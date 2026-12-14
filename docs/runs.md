@@ -266,9 +266,10 @@ removed from output and summary.
 A shell step that creates issues reports each with a line `::fabrikant-issue::<url or #N>` (stdout only —
 unlike warning markers, issue markers on stderr are not honoured): the reference (normalized to `#N`, or
 `owner/repo#N` when the marker carries the repository, so issues from different repositories stay distinct)
-joins the run's `created_issues` variable — one per line, deduplicated, at most 20 — which the **tier gate**
-lists, so a tier-gate sign-off shows what the run produced (step gates keep their step-intent text and do not
-list it). One marker line carries one issue (only its first reference counts). The builtin `issue` step
+joins the run's `created_issues` variable — one per line, deduplicated (a bare `#N` and `owner/repo#N` for
+the same number are one issue) — which the **tier gate** lists (at most 20, any further ones marked
+"… (+N more)"), so a tier-gate sign-off shows what the run produced (step gates keep their step-intent text
+and do not list it). One marker line carries one issue (only its first reference counts). The builtin `issue` step
 registers its created issues the same way (`repo#N`); like the warning marker, the line is always honoured
 and also counted when the step fails afterwards (the issue exists before the failure). Because it is always
 honoured and its output feeds the tier-gate sign-off text, only trusted output may carry it: a whole marker

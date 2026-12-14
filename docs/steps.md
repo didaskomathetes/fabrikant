@@ -163,7 +163,7 @@ and go to the API as a JSON payload — never through a shell, so untrusted text
 | `blocked_by` | `block` | `"#12, #14"` → native GitHub "blocked by" dependencies (ADR 0031); missing/closed issues and PRs are skipped, max. 5; sets `blockers` |
 
 `create` sets `issue_number` and `issue_url` for follow-up steps and registers the issue in `created_issues`
-(the run's approval gates list them — see [runs.md](runs.md#verdict-business-result)).
+(the run's tier gate lists them — see [runs.md](runs.md#verdict-business-result)).
 
 ```yaml
 - {type: issue, action: create, repo: o/r, title: "refactor: {t}", body: "{b}", labels: [refactor]}

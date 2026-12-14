@@ -8,6 +8,7 @@ MESSAGES: dict[str, str] = {
     "approval.permissions": "permissions",
     "approval.tier_what": "Tier {tier} — loop only ends after approval (irreversible/accountability)",
     "approval.created_issues": "Issues created by this run: {issues}",
+    "approval.created_issues_more": "… (+{n} more)",
     "human_gate.adr_changed": "ADR/decision docs changed: {name}",
     "human_gate.diff_files": "Large diff: {n} files (limit {limit})",
     "human_gate.diff_lines": "Large diff: {n} lines +/- (limit {limit})",

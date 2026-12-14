@@ -282,17 +282,26 @@ _WARNING_LINE_RE = re.compile(r"^" + re.escape(WARNING_MARKER) + r"[ \t]*(.*?)[ 
 
 # A shell step reports an issue it created: an output line `::fabrikant-issue::<url or #N>` (stdout only).
 # The reference (normalized to `#N`, or `owner/repo#N` when the marker carries the repository) joins the
-# run's `created_issues` variable (one per line, capped); the tier gate lists it — a tier-gate sign-off shows
-# what the run produced (step gates keep their step-intent text). Like the warning marker, always honoured:
-# only trusted output may carry it (see `docs/runs.md`).
+# run's `created_issues` variable (one per line); the tier gate lists at most MAX_CREATED_ISSUES of them
+# and marks any overflow — a tier-gate sign-off shows what the run produced (step gates keep their
+# step-intent text). Like the warning marker, always honoured: only trusted output may carry it
+# (see `docs/runs.md`).
 ISSUE_MARKER = "::fabrikant-issue::"
 CREATED_ISSUES_VAR = "created_issues"
-#: Cap of the `created_issues` variable (the gate text stays small; the full list is in the run log).
+#: How many created issues the tier gate lists at most (any overflow is marked "+N more"; the full list
+#: stays in the variable and in the run log).
 MAX_CREATED_ISSUES = 20
 _ISSUE_LINE_RE = re.compile(r"^" + re.escape(ISSUE_MARKER) + r"[ \t]*(.*?)[ \t]*(?:\r?\n|\Z)", re.M)
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
-_ISSUE_REPO_REF_RE = re.compile(r"([\w.-]+)/([\w.-]+)#(\d+)")
-_ISSUE_URL_REF_RE = re.compile(r"/([\w.-]+)/([\w.-]+)(?:/-/issues/|/issues/)(\d+)(?:[/?#].*)?$")
+# A repository path: at least two segments (`owner/repo`, or a GitLab nested group
+# `group/sub/project`). The final segment cannot be a bare `-`, so a GitLab URL's `/-/issues/`
+# marker is never swallowed into the namespace.
+_ISSUE_NAMESPACE = r"(?:[\w.-]+/)+[\w.]+(?:-[\w.]+)*"
+_ISSUE_REPO_REF_RE = re.compile(r"(" + _ISSUE_NAMESPACE + r")#(\d+)")
+# Anchored after `://host/`, so the host is not part of the namespace; no end anchor, so prose
+# after the URL (or a query/fragment) does not lose the reference.
+_ISSUE_URL_REF_RE = re.compile(r"://[^/\s?#]+/(" + _ISSUE_NAMESPACE + r")(?:/-/issues/|/issues/)(\d+)")
+_ISSUE_URL_PATH_REF_RE = re.compile(r"(" + _ISSUE_NAMESPACE + r")(?:/-/issues/|/issues/)(\d+)")
 
 
 def split_warnings(text: str) -> tuple[str, list[str]]:
@@ -320,16 +329,19 @@ def split_verdict(text: str) -> tuple[str, str]:
 
 def issue_ref(value: str) -> str:
     """The normalized reference of an issue (`#N`, `owner/repo#N`, or an issue URL — an optional query or
-    fragment suffix is allowed); ``""`` if none. A URL/`owner/repo#N` keeps its repository, so issues from
-    two repositories stay distinct; a bare `#N` has no repository to keep.
+    fragment suffix is allowed); ``""`` if none. A URL/`owner/repo#N` keeps its repository (a GitLab
+    nested group keeps every path segment, so same-named projects stay distinct); a bare `#N` has no
+    repository to keep.
 
     One marker line carries one issue: only the first reference in the value counts (prose around it is
     ignored). Only what a marker line carries reaches the run's issue list — foreign text (echoed issue
     bodies, LLM output) never registers by itself."""
     if m := _ISSUE_URL_REF_RE.search(value):
-        return f"{m.group(1)}/{m.group(2)}#{m.group(3)}"
+        return f"{m.group(1)}#{m.group(2)}"
+    if "://" not in value and (m := _ISSUE_URL_PATH_REF_RE.search(value)):
+        return f"{m.group(1)}#{m.group(2)}"
     if m := _ISSUE_REPO_REF_RE.search(value):
-        return f"{m.group(1)}/{m.group(2)}#{m.group(3)}"
+        return f"{m.group(1)}#{m.group(2)}"
     if m := _ISSUE_REF_RE.search(value):
         return f"#{m.group(1)}"
     return ""
@@ -340,16 +352,37 @@ def split_issues(text: str) -> tuple[str, list[str]]:
     return _ISSUE_LINE_RE.sub("", text), [ref for ref in map(issue_ref, _ISSUE_LINE_RE.findall(text)) if ref]
 
 
+def _same_issue(existing: str, ref: str) -> bool:
+    """Whether `existing` and `ref` name the same issue: same number and same repository — where a bare
+    `#N` (no repository) matches any repository form of that number, since the shell marker and the
+    `issue` step can report the same issue in either form."""
+    existing_repo, _, existing_number = existing.partition("#")
+    ref_repo, _, ref_number = ref.partition("#")
+    if not ref_number or existing_number != ref_number:
+        return existing == ref
+    return not existing_repo or not ref_repo or existing_repo == ref_repo
+
+
 def register_created_issues(ctx: dict, refs: Iterable[str]) -> None:
     """Append `refs` (normalized `#N`/`owner/repo#N`) to the run's `created_issues` variable: one per line,
-    first-seen order, deduplicated, at most :data:`MAX_CREATED_ISSUES`. The engine lists it at the tier gate.
-    A later step emitting into `created_issues` itself overwrites the accumulated list (the same flat-namespace
-    collision class as `issue_number`)."""
+    first-seen order, deduplicated — a bare `#N` and `owner/repo#N` for the same number are one issue (the
+    repository-qualified form wins). The variable holds the full list; the tier gate lists at most
+    :data:`MAX_CREATED_ISSUES` and marks the overflow. A later step emitting into `created_issues`
+    itself overwrites the accumulated list (the same flat-namespace collision class as `issue_number`)."""
     existing = [line for line in str(ctx.get(CREATED_ISSUES_VAR) or "").splitlines() if line]
     for ref in refs:
-        if ref and ref not in existing:
+        if not ref:
+            continue
+        duplicate = False
+        for index, held in enumerate(existing):
+            if _same_issue(held, ref):
+                if held.startswith("#") and not ref.startswith("#"):
+                    existing[index] = ref  # upgrade a bare `#N` to its repository form, in place
+                duplicate = True
+                break
+        if not duplicate:
             existing.append(ref)
-    ctx[CREATED_ISSUES_VAR] = "\n".join(existing[:MAX_CREATED_ISSUES])
+    ctx[CREATED_ISSUES_VAR] = "\n".join(existing)
 
 
 @dataclass(frozen=True, slots=True)

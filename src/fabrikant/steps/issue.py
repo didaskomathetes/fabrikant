@@ -199,7 +199,7 @@ def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -
     body = _text(step, "body", ctx) or ""
     labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
     issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)
-    register_created_issues(ctx, [f"{repo}#{issue.number}" if repo else f"#{issue.number}"])  # tier gate
+    register_created_issues(ctx, [f"{repo}#{issue.number}"])  # tier gate
     emit = str(step.get("emit") or "issue_number")
     ctx[emit] = str(issue.number)
     if emit == "issue_number" and issue.url:
