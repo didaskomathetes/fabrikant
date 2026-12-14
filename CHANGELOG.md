@@ -18,6 +18,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A failed GitLab API call names what GitLab rejected: the error message carries the start of the response
+  body, not only the status line.
 - A Docker or Kubernetes sandbox without network no longer stalls about 10 s per execution: git in the
   entrypoint has an identity, so it does not look up the container's host name.
 - A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of
