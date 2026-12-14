@@ -113,8 +113,9 @@ Not decided. Each has a recommendation.
 2. **What is a "trusted step"?** Recommendation: define it in this ADR before acceptance, as the list of step
    settings that let a step act outside its sandbox or with host credentials.
 3. **Release plan.** The 1.0.0 rework, instance ids in branch names (#487) and the registration record overlap.
-   Recommendation: one list of all breaking changes with versions, and #443 is re-sequenced after the registration
-   record.
+   Partly decided (2026-12-14): the sandbox-by-default flip ships in 0.4.0; specs in the database, the registration
+   record and instance ids in branch names in 1.0.0. Recommendation for the rest: one list of all breaking changes
+   with versions, and #443 is re-sequenced after the registration record.
 4. **Where do installation and user templates live** (`FABRIKANT_DATA/templates`, `<spec-folder>/templates`)?
    Recommendation: spec-folder templates become parts of the bundle; installation templates are imported as versioned
    template objects that versions pin.
@@ -126,8 +127,8 @@ Not decided. Each has a recommendation.
 7. **Does approving a `spec_change` also move the active pointer?** Recommendation: yes, in the same transaction.
 8. **Is the spec of a one-off run stored?** Recommendation: yes, as a version with origin `one-off` and a parent,
    never activated, so the run can be replayed.
-9. **Where is a project's repository cloned**, now that specs no longer come from it? Recommendation: into a
-   configured directory keyed by project id, decided with the reworked project setup ADR (#443).
+9. **Where is a project's repository cloned**, now that specs no longer come from it? **Decided (2026-12-14):** into
+   a configured directory keyed by project id (ADR 0090).
 10. **The import path's "spec directory"** once the path layout is reworked. Recommendation: the directory or
     repository named on the command line.
 11. **GitOps lock and conflicts** depend on the team model (#476).
