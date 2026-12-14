@@ -8,6 +8,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- An agent step polls its session after 0.5 s and then doubles the pause up to 15 s, instead of always
+  waiting 15 s: a short session ends its step sooner.
 - One-shot agent backends judge staleness by the time since the last output byte, not the session's age,
   and `opencode_cli` and `claude_code` no longer opt out (ADR 0081, #466): a silent session fails
   retryable and `step.retries` restarts it. The window is the step's `stale_after` (default 900 s),
@@ -16,6 +18,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A Docker or Kubernetes sandbox without network no longer stalls about 10 s per execution: git in the
+  entrypoint has an identity, so it does not look up the container's host name.
 - A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of
   #427): the run log and the step record's `output` carry the end of the CLI's stdout/stderr, the idle
   time and byte count, and on Kubernetes the pod's status (restart count, `OOMKilled`), read before the

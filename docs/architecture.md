@@ -9,8 +9,8 @@ the [ADRs](adr/README.md); the plan is in the [roadmap](roadmap.md).
 
 - Local (127.0.0.1), no cloud backend, no frontend build step.
 - **Python 3.11+** (`requires-python` in `pyproject.toml`). Runtime dependencies: PyYAML, ruamel.yaml, jsonschema,
-  SQLAlchemy + Alembic (run store), cryptography (connection secrets). The UI is vanilla JS. One Python package
-  (`src/fabrikant/`).
+  SQLAlchemy + Alembic (run store), cryptography (connection secrets), mcp (MCP server). The UI is vanilla
+  JS. One Python package (`src/fabrikant/`).
 - The conductor is deterministic code, not an LLM; agents are replaceable workers ([backends](backends.md)).
 - Git projects run in **isolated worktrees**; the main checkout is never touched ([operations](operations.md#parallel-runs-and-worktrees-adr-0028)).
 - **Never push to protected branches** (`main`/`master`, the default branch, `protected_branches`); a run pushes to
