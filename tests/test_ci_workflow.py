@@ -54,7 +54,7 @@ def test_sonar_password_not_exposed_to_pr_code():
 def test_playwright_installed_with_deps_before_browser_tests():
     runs = [s.get("run", "") for s in _steps(_load())]
     install = next(i for i, r in enumerate(runs) if "playwright install" in r)
-    browser = next(i for i, r in enumerate(runs) if "-m browser" in r)
+    browser = next(i for i, r in enumerate(runs) if '-m "browser' in r)
     assert "--with-deps" in runs[install]
     assert install < browser
 

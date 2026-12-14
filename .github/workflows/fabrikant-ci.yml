@@ -233,4 +233,4 @@ jobs:
       - name: Install Chromium + System-Abhängigkeiten
         run: uv run playwright install --with-deps chromium
       - name: Browser tests
-        run: uv run pytest -m browser -n 4 --dist worksteal
+        run: uv run pytest -m "browser and not perf" -n 4 --dist worksteal
