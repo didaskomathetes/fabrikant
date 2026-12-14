@@ -55,7 +55,7 @@ jobs:
       - name: Validate specs (vars, templates, steps; without the host-dependent root check)
         run: uv run fabrikant validate --offline projects/*.fabrikant.yaml
       - name: Unit tests + coverage gate (no browser, parallel; fail_under in pyproject.toml)
-        run: uv run pytest -m "not browser and not perf" -n auto --cov=fabrikant --cov-report=term:skip-covered
+        run: uv run pytest -m "not browser and not perf" -n auto --dist worksteal --cov=fabrikant --cov-report=term:skip-covered
       - name: Perf-budget tests (serial, otherwise wall-clock noise)
         run: uv run pytest -m perf
 
@@ -81,7 +81,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
       - name: Unit tests on PostgreSQL
-        run: uv run pytest -m "not browser and not perf" -n auto
+        run: uv run pytest -m "not browser and not perf" -n auto --dist worksteal
         env:
           FABRIKANT_TEST_DB_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres
 
@@ -163,7 +163,7 @@ jobs:
           bash scripts/kind-cluster.sh isolate "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE"
           "$FABRIKANT_TEST_K8S_OPEN_NAMESPACE" "$FABRIKANT_TEST_K8S_GATE_IMAGE" test >> "$GITHUB_ENV"
       - name: Kubernetes tests
-        run: uv run pytest -m "k8s and not perf" -n 4
+        run: uv run pytest -m "k8s and not perf" -n 4 --dist worksteal
 
   classifier:
     # The `llm-guard` detector with its extra installed and the real model (tests/test_classifier_model.py). torch comes

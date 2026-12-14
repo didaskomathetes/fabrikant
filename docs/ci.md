@@ -13,10 +13,11 @@ Jobs run in the repository root (no `working-directory`).
   `src/fabrikant/web/app.js`; errors block, warnings don't), a dependency audit (`pip-audit` against the locked
   environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
-  `pytest -m "not browser and not perf" -n auto` (parallel via pytest-xdist, with `--cov=fabrikant`; coverage gate
-  `fail_under = 90` in `pyproject.toml`). Finally `pytest -m perf` runs serially, because wall-clock budgets don't
-  tolerate CPU contention from parallel workers.
-- `postgres`: `pytest -m "not browser and not perf" -n auto` against a PostgreSQL service container
+  `pytest -m "not browser and not perf" -n auto --dist worksteal` (parallel via pytest-xdist, with `--cov=fabrikant`;
+  coverage gate `fail_under = 90` in `pyproject.toml`; `worksteal` lets an idle worker take queued tests from a busy
+  one, so a few slow tests at the end do not stretch the run). Finally `pytest -m perf` runs serially, because
+  wall-clock budgets don't tolerate CPU contention from parallel workers.
+- `postgres`: `pytest -m "not browser and not perf" -n auto --dist worksteal` against a PostgreSQL service container
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
   `pytest -m browser`. Blocking (no `continue-on-error`).
