@@ -19,6 +19,10 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   code :data:`EX_UNAVAILABLE` says the runtime could not be reached (the step is ``transient``).
 - :meth:`Execution.discard` (timeout, cancel, start failure) stops the execution and drops its result;
   :meth:`SandboxRuntime.stop` is idempotent and leaves nothing of the execution running.
+- Optional (not part of the protocol, so existing adapters/fakes stay valid): an execution may offer
+  `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
+  status, ADR 0081). Callers capture it *before* `finish()`/`discard()` delete the sandbox;
+  it never raises and may be empty.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
@@ -46,6 +50,11 @@ from ..failures import EX_TEMPFAIL
 
 #: Exit code of a client process that could not reach its runtime (sysexits ``EX_TEMPFAIL``).
 EX_UNAVAILABLE = EX_TEMPFAIL
+
+
+# Written on stderr before execution diagnostics by a runtime whose client process can only report them
+# there (Kubernetes, ADR 0081); the backend splits them off again.
+DIAGNOSTICS_MARKER = "fabrikant pod diagnostics:"
 
 
 @dataclass(frozen=True)

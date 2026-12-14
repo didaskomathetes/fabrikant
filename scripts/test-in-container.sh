@@ -23,7 +23,7 @@ set -euo pipefail
 DEFAULT_BASE_IMAGE="ghcr.io/astral-sh/uv:python3.12-bookworm-slim"  # Python as in .github/workflows/fabrikant-ci.yml
 RUNNER_PREFIX="fabrikant-test-runner"
 UV_CACHE_VOLUME="fabrikant-test-uv-cache"
-CI_PYTEST_ARGS=(-m "not browser and not perf" -n auto)
+CI_PYTEST_ARGS=(-m "not browser and not perf" -n auto --dist worksteal)
 EX_CONFIG=78
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

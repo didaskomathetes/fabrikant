@@ -61,13 +61,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # `latest` only for the highest vX.Y.Z release (issue #145): a patch of an older line (0.2.5 after 0.3.0)
+      # or a pre-release must not move it back. Tags from the remote: the checkout fetches none.
+      - id: latest
+        shell: bash
+        run: |
+          tags="$(git ls-remote --tags --refs origin 'v*')" # a failure stops the job: no tags would mean `true`
+          # The released tag is always on the remote; an empty or partial list must not be read as "highest".
+          grep -q "refs/tags/${GITHUB_REF_NAME}$" <<< "$tags" || { echo "::error::$GITHUB_REF_NAME not in the remote tags"; exit 1; }
+          latest="$(python3 scripts/release-latest.py "$GITHUB_REF_NAME" <<< "$tags")"
+          echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository_owner }}/fabrikant
+          # Explicit, not `auto`: `auto` would add `latest` to every non-pre-release semver tag.
+          flavor: latest=${{ steps.latest.outputs.latest }}
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest
       - uses: docker/build-push-action@v7
         with:
           context: .

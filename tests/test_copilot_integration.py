@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx2
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 from helpers import not_none, put_run
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
@@ -80,7 +81,7 @@ class StubLLM:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions"
 
     def close(self) -> None:

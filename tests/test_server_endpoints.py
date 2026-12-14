@@ -1,0 +1,179 @@
+"""Endpoint-mixin split: ``FabrikantHandler`` composes the per-area mixins.
+
+The endpoint bodies moved verbatim from ``fabrikant.server`` into
+``server_endpoints_*`` modules (issue: split the god class); these tests pin
+the composition: every former handler method still resolves on the handler,
+from the mixin that now owns it, and ``ROUTES`` handlers are unchanged.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from fabrikant import server
+from fabrikant.decisions.model import DecisionError
+from fabrikant.server import ROUTES, FabrikantHandler
+from fabrikant.server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from fabrikant.server_endpoints_connections import ConnectionEndpointsMixin
+from fabrikant.server_endpoints_decisions import DecisionEndpointsMixin
+from fabrikant.server_endpoints_projects import ProjectEndpointsMixin
+from fabrikant.server_endpoints_runs import RunEndpointsMixin
+from fabrikant.server_handler_base import HandlerBase
+
+EXPECTED = {
+    AuthEndpointsMixin: [
+        "_auth_ok",
+        "_actor",
+        "_audit_actor",
+        "_gate",
+        "_session",
+        "_session_payload",
+        "_login",
+        "_redirect",
+        "_oidc_login",
+        "_oidc_callback",
+        "_logout",
+        "_get_session",
+        "_get_oidc_login",
+        "_get_oidc_callback",
+        "_get_health",
+    ],
+    DecisionEndpointsMixin: [
+        "_read_intake",
+        "_webhook",
+        "_alert",
+        "_decision_actor",
+        "_decision_response",
+        "_list_decisions",
+        "_create_decision",
+        "_get_decision",
+        "_get_decision_file",
+        "_respond_decision",
+        "_withdraw_decision",
+        "_list_memories",
+        "_get_memory",
+        "_get_approvals",
+    ],
+    ProjectEndpointsMixin: [
+        "_get_projects",
+        "_get_spec_file",
+        "_get_spec",
+        "_get_branches",
+        "_get_template_params",
+        "_put_spec",
+        "_post_state",
+        "_post_branch",
+    ],
+    RunEndpointsMixin: [
+        "_start_run",
+        "_run_log",
+        "_get_run",
+        "_report_response",
+        "_get_kpis",
+        "_get_costs",
+        "_get_dashboard",
+        "_get_metrics",
+        "_get_llm",
+        "_get_retry_chains",
+        "_post_run",
+        "_post_onetime",
+        "_post_chat",
+        "_post_chat_cancel",
+        "_decide_approval",
+        "_post_approve",
+        "_post_reject",
+        "_post_llm",
+        "_act_on_chain",
+        "_post_chain_dismiss",
+        "_post_chain_retry",
+        "_get_schedule",
+        "_delete_onetime",
+    ],
+    ConnectionEndpointsMixin: [
+        "_get_connections",
+        "_delete_connection",
+        "_post_connection_test",
+        "_connection_put",
+        "_connections_payload",
+    ],
+}
+
+
+def test_handler_composes_endpoint_mixins():
+    for mixin in EXPECTED:
+        assert issubclass(FabrikantHandler, mixin)
+    assert issubclass(FabrikantHandler, HandlerBase)
+
+
+def test_every_moved_method_resolves_from_its_mixin():
+    for mixin, names in EXPECTED.items():
+        for name in set(names):
+            func = getattr(FabrikantHandler, name)
+            if isinstance(func, property):  # _actor/_decision_actor are properties
+                func = func.fget
+            assert func.__qualname__.startswith(f"{mixin.__name__}."), (name, func.__qualname__)
+            own = getattr(mixin, name)
+            assert (own.fget if isinstance(own, property) else own) is func
+
+
+def test_routes_handlers_are_the_handler_methods():
+    for route in ROUTES:
+        assert callable(route.handler)
+        assert getattr(FabrikantHandler, route.handler.__name__) is route.handler
+
+
+def test_intake_prefixes_reexported_from_server():
+    assert server.INTAKE_PATH_PREFIXES is INTAKE_PATH_PREFIXES
+
+
+def test_handler_base_state_and_stubs():
+    base = object.__new__(HandlerBase)
+    assert base._who is None and base._via_token is False
+    # Stubs only declare the interface; the real (composing) handler overrides them.
+    assert base._json({}) is None
+    assert base._read_json() is None
+    assert base._query_param("x") is None
+    assert base._query_params() is None
+    assert base._origin_ok() is None
+    assert base._static("index.html") is None
+    assert base._start_run() is None
+    assert base._llm_payload() is None
+    assert base._projects_payload() is None
+    assert base._schedule_payload() is None
+    assert base._run_retry_info({}) is None
+    assert base._actor is None
+    assert base._audit_actor is None
+    assert base._decision_actor is None
+
+
+def test_runs_helpers_live_in_runs_module(monkeypatch):
+    from fabrikant import server_endpoints_runs as runs_mod
+
+    result = runs_mod.RunStartResult({"ok": True}, 201)
+    assert (result.payload, result.status) == ({"ok": True}, 201)
+
+    monkeypatch.setattr(runs_mod.server_payloads, "chains_or_empty", lambda: ["chain"])
+    assert runs_mod._chains_or_empty() == ["chain"]
+
+    monkeypatch.setattr(runs_mod, "waiting_on", lambda record: None)
+    assert runs_mod._waiting_decision({}) is None
+
+    monkeypatch.setattr(runs_mod, "waiting_on", lambda record: "req-1")
+    monkeypatch.setattr(runs_mod.decision_service, "get", lambda rid: SimpleNamespace(id=rid))
+    monkeypatch.setattr(runs_mod.decision_api, "list_item", lambda req: {"id": req.id})
+    assert runs_mod._waiting_decision({}) == {"id": "req-1"}
+
+    def boom(rid):
+        raise DecisionError("gone")
+
+    monkeypatch.setattr(runs_mod.decision_service, "get", boom)
+    assert runs_mod._waiting_decision({}) is None
+
+
+def test_handler_still_serves_via_mixin_delegates():
+    handler = object.__new__(FabrikantHandler)
+    sent: list[tuple[dict[str, object], int]] = []
+    handler._json = lambda obj, code=200: sent.append((obj, code))  # type: ignore[method-assign]
+    handler._get_health()
+    payload, code = sent[0]
+    assert code == 200 and payload["ok"] is True and payload["time"]
