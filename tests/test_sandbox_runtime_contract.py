@@ -191,7 +191,9 @@ def test_output_before_a_timeout_is_kept(target, repo):
     cmd = f"echo before; echo err-before >&2; touch started; {_SLEEP_LONG}"
     with pytest.raises(subprocess.TimeoutExpired) as exc:
         _run(target, "contract-timeout", cmd, repo, timeout=target.timeout_probe_s)
-    assert b"before" in (exc.value.output or b"") and b"err-before" in (exc.value.stderr or b"")
+    assert b"before" in (exc.value.output or b"") and b"err-before" in (exc.value.stderr or b""), (
+        f"no output within timeout_probe_s={target.timeout_probe_s}: output lost, or the start was slower than that"
+    )
     _assert_stopped(target, "contract-timeout")
     assert _no_exchange_left(repo)
     # An isolated execution's changes are discarded on timeout; on the host they are already there.

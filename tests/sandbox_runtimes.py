@@ -78,7 +78,9 @@ class Target:
     leftovers: Callable[[str], list[str]] = field(default=_no_leftovers)
     # Seconds an execution may take to start (pull, schedule) before the command itself runs.
     startup_s: float = 5.0
-    # Step timeout of the test that waits it out: long enough for the command to start and print, no longer.
+    # Step timeout of the test that waits it out, so it costs that long on every run. It covers the start and
+    # the command's first output. Deliberately below `startup_s`: that is the worst case of a cold start (image
+    # pull), this assumes the image is already there, as after the earlier tests of the suite and in CI.
     timeout_probe_s: float = 7.0
 
 

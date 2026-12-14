@@ -143,11 +143,13 @@ _REF_PREFIX = "refs/fabrikant/sandbox/"
 # merge-based diffs work in the container without the history below that point.
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
+_GIT_NAME = "fabrikant-sandbox"
+_GIT_EMAIL = "sandbox@fabrikant.invalid"
 _GIT_IDENTITY = {
-    "GIT_AUTHOR_NAME": "fabrikant-sandbox",
-    "GIT_AUTHOR_EMAIL": "sandbox@fabrikant.invalid",
-    "GIT_COMMITTER_NAME": "fabrikant-sandbox",
-    "GIT_COMMITTER_EMAIL": "sandbox@fabrikant.invalid",
+    "GIT_AUTHOR_NAME": _GIT_NAME,
+    "GIT_AUTHOR_EMAIL": _GIT_EMAIL,
+    "GIT_COMMITTER_NAME": _GIT_NAME,
+    "GIT_COMMITTER_EMAIL": _GIT_EMAIL,
 }
 # No auto maintenance (gc/maintenance) during the exchange in the host repo.
 _GIT_QUIET_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
@@ -166,8 +168,9 @@ _FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
 
 # Identity of the entrypoint's own git commands. Without one, git looks up the container's host name to make
 # one up for the reflog; with no network that DNS query blocks about 5 s per `fetch` and `checkout`. Passed
-# per command (`-c`), so the agent's own git stays unconfigured.
-_ENTRYPOINT_GIT = "git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid"
+# per command (`-c`), so the agent's own git stays unconfigured. Every entrypoint command that writes a ref
+# (`fetch`, `checkout`, `commit`) needs this prefix.
+_ENTRYPOINT_GIT = f"git -c user.name={_GIT_NAME} -c user.email={_GIT_EMAIL}"
 
 
 def entrypoint_script(
