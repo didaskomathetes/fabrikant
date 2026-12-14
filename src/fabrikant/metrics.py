@@ -311,8 +311,9 @@ FABRIKANT_REAPED_RUNS_TOTAL = register(
 )
 
 # Per-step, agent-backend and egress metrics (ADR 0088, docs/metrics.md).
-# Label values are bounded sets (step types, outcomes, backends, hosts seen in
-# the proxy log) — no run ids, prompts or other unbounded data.
+# Label values are bounded sets (step types, outcomes, backends; egress hosts
+# capped per profile in `egress.record_egress_metrics`) — no run ids, prompts
+# or other unbounded data.
 STEP_DURATION_BUCKETS: tuple[float, ...] = (
     0.1,
     0.5,

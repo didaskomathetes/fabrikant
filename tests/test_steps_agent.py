@@ -1456,3 +1456,37 @@ def test_agent_timeout_path_updates_session_metrics(monkeypatch):
     assert metrics.FABRIKANT_AGENT_SESSIONS_ACTIVE.value(backend="opencode") == before_active
     assert metrics.FABRIKANT_AGENT_ATTEMPTS_TOTAL.value(backend="opencode", outcome="timeout") == before_attempts + 1
     assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend="opencode", tool="shell") >= 1.0
+
+
+def test_ttft_not_recorded_from_terminal_poll_but_tokens_and_tools_are():
+    """First text/tool/output only on the terminal poll: `now - t0` would be the
+    whole session duration, not TTFT (ADR 0088) — tokens/tools still count."""
+    from fabrikant import metrics
+    from fabrikant.tokens import TokenCounts
+
+    backend = "metricstermbackend"
+    state = {"tokens": TokenCounts(), "tools_n": 0, "ttft": False}
+    before_ttft = metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend)
+    agent_step._observe_live_backend_metrics(
+        backend,
+        {
+            "status": "done",
+            "tokens": {"input": 7, "output": 2},
+            "tools": ["shell"],
+            "text": "final",
+        },
+        state,
+        100.0,
+    )
+    assert metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend) == before_ttft
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="input") == 7.0
+    assert metrics.FABRIKANT_AGENT_TOKENS_TOTAL.value(backend=backend, direction="output") == 2.0
+    assert metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.value(backend=backend, tool="shell") == 1.0
+    # The same first output on a running poll does record TTFT.
+    backend2 = "metricsrunbackend"
+    state2 = {"tokens": TokenCounts(), "tools_n": 0, "ttft": False}
+    before2 = metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend2)
+    agent_step._observe_live_backend_metrics(
+        backend2, {"status": "running", "tokens": {"input": 0, "output": 0}, "tools": [], "text": "hi"}, state2, 100.0
+    )
+    assert metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.count(backend=backend2) == before2 + 1.0

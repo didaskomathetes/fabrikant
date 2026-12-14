@@ -22,7 +22,9 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -112,6 +114,15 @@ _REFUSED_RE = re.compile(r'^NOTICE\s+(.+?) \[\d+\]: Proxying refused on filtered
 _ESTABLISHED_RE = re.compile(r'Established connection to host "([^"]*)"')
 _MAX_TARGET_LEN = 253  # DNS maximum; the target comes from the (untrusted) agent
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Host-label cardinality cap for `fabrikant_egress_requests_total` (per profile): the host comes
+# from untrusted agent traffic, so distinct hosts beyond the cap collapse into one fixed label
+# instead of growing the in-process registry without bound.
+EGRESS_HOST_LABEL_LIMIT = 100
+EGRESS_OTHER_HOST_LABEL = "other"
+# Serializes pull-on-scrape egress refreshes (the HTTP server is threaded): the offset
+# read+write and the metric recording of one scrape must not interleave with another.
+_EGRESS_METRICS_LOCK = threading.RLock()
+_EGRESS_HOST_LABELS: dict[str, set[str]] = {}
 
 
 @dataclass(frozen=True)
@@ -701,11 +712,18 @@ def _read_offset(state_file: Path) -> int:
 
 
 def _consume_new_lines(log_path: Path, state_file: Path) -> list[str]:
+    """New complete log lines since the last consumption — serialized, see `_consume_new_lines_unlocked`."""
+    with _EGRESS_METRICS_LOCK:
+        return _consume_new_lines_unlocked(log_path, state_file)
+
+
+def _consume_new_lines_unlocked(log_path: Path, state_file: Path) -> list[str]:
     """New complete log lines since the last consumption (byte offset in `state_file`).
 
     Only complete lines are consumed (a half-written line stays for the next
     call). Rotation (file shrank below the offset) restarts at 0. The offset
     file is always rewritten. An unreadable log raises ``OSError``.
+    Caller must hold :data:`_EGRESS_METRICS_LOCK` (the wrapper above does).
     """
     offset = _read_offset(state_file)
     lines: list[str] = []
@@ -719,7 +737,8 @@ def _consume_new_lines(log_path: Path, state_file: Path) -> list[str]:
         offset += len(complete)
         lines = complete.decode(errors="replace").splitlines()
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_file.with_name(state_file.name + ".tmp")
+    # Unique temp name: concurrent consumers of the same state file must not race on one tmp path.
+    tmp = state_file.with_name(f"{state_file.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(str(offset))
     tmp.replace(state_file)
     return lines
@@ -761,13 +780,30 @@ def parse_egress(lines: list[str]) -> list[EgressEvent]:
     return out
 
 
+def _bounded_host_label(profile_name: str, host: str) -> str:
+    """Host label for the metrics registry, cardinality-capped per profile.
+
+    The first :data:`EGRESS_HOST_LABEL_LIMIT` distinct hosts of a profile keep their
+    own label; every further host collapses into :data:`EGRESS_OTHER_HOST_LABEL`, so
+    untrusted agent traffic cannot grow the series without bound. Caller must hold
+    :data:`_EGRESS_METRICS_LOCK`."""
+    seen = _EGRESS_HOST_LABELS.setdefault(profile_name, set())
+    if host in seen or len(seen) < EGRESS_HOST_LABEL_LIMIT:
+        seen.add(host)
+        return host
+    return EGRESS_OTHER_HOST_LABEL
+
+
 def record_egress_metrics(lines: list[str], profile_name: str = "agent") -> int:
     """Count egress requests/denials in `lines` into the metrics registry; returns the count."""
     events = parse_egress(lines)
-    for event in events:
-        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.inc(
-            profile=profile_name, host=event.host, outcome="denied" if event.denied else "allowed"
-        )
+    with _EGRESS_METRICS_LOCK:
+        for event in events:
+            metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.inc(
+                profile=profile_name,
+                host=_bounded_host_label(profile_name, event.host),
+                outcome="denied" if event.denied else "allowed",
+            )
     return len(events)
 
 
@@ -776,8 +812,11 @@ def collect_egress_metrics(log_path: Path, state_file: Path, profile_name: str =
 
     Uses its own offset file, independent of :func:`collect_denied`, so the
     denied-event reconciliation and the metrics never disturb each other.
+    Serialized via :data:`_EGRESS_METRICS_LOCK`: concurrent scrapes must neither
+    read the same offset twice (double counting) nor interleave the recording.
     """
-    return record_egress_metrics(_consume_new_lines(log_path, state_file), profile_name)
+    with _EGRESS_METRICS_LOCK:
+        return record_egress_metrics(_consume_new_lines(log_path, state_file), profile_name)
 
 
 def refresh_egress_metrics() -> int:
@@ -785,14 +824,16 @@ def refresh_egress_metrics() -> int:
 
     Best effort per profile: a missing log (e.g. Kubernetes, where the proxy
     pods log to stdout) or an unreadable/invalid config simply contributes
-    nothing — the egress metric families then stay empty.
+    nothing — the egress metric families then stay empty. Serialized via
+    :data:`_EGRESS_METRICS_LOCK` so overlapping scrapes cannot double count.
     """
-    total = 0
-    for profile in (AGENT_PROFILE, CHAT_PROFILE):
-        try:
-            cfg = EgressConfig.from_env(profile=profile)
-            if cfg.log_path.is_file():
-                total += collect_egress_metrics(cfg.log_path, cfg.conf_dir / "egress-metrics.offset", profile.name)
-        except Exception:  # noqa: BLE001 - a scrape must never fail on the egress refresh
-            continue
-    return total
+    with _EGRESS_METRICS_LOCK:
+        total = 0
+        for profile in (AGENT_PROFILE, CHAT_PROFILE):
+            try:
+                cfg = EgressConfig.from_env(profile=profile)
+                if cfg.log_path.is_file():
+                    total += collect_egress_metrics(cfg.log_path, cfg.conf_dir / "egress-metrics.offset", profile.name)
+            except Exception:  # noqa: BLE001 - a scrape must never fail on the egress refresh
+                continue
+        return total

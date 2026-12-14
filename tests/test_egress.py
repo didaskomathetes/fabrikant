@@ -648,3 +648,75 @@ def test_refresh_egress_metrics_without_logs_is_empty(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "STATE_DIR", tmp_path)
     assert egress.refresh_egress_metrics() == 0
+
+
+def test_collect_egress_metrics_concurrent_scrapes_do_not_double_count(tmp_path):
+    """Pull-on-scrape is serialized (threaded server): overlapping scrapes over the
+    same log/offset record every line exactly once."""
+    import threading
+
+    from fabrikant import metrics
+
+    log = tmp_path / "tinyproxy.log"
+    state = tmp_path / "metrics.offset"
+    host = "race-test.example.org"
+    log.write_text(f'NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "{host}"\n')
+    before = metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(profile="agent", host=host, outcome="denied")
+    results: list[int] = []
+
+    def scrape() -> None:
+        results.append(egress.collect_egress_metrics(log, state, "agent"))
+
+    threads = [threading.Thread(target=scrape) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sum(results) == 1
+    assert metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(profile="agent", host=host, outcome="denied") == before + 1
+    assert not list(tmp_path.glob("*.tmp"))  # unique temp names are replaced, none left behind
+
+
+def test_record_egress_metrics_caps_distinct_hosts_per_profile():
+    """Untrusted agent traffic must not grow the host label without bound: hosts
+    beyond the per-profile cap collapse into `other`."""
+    from fabrikant import metrics
+
+    profile = "cap-test-profile"
+    limit = egress.EGRESS_HOST_LABEL_LIMIT
+    lines = [
+        f'NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "cap-host-{i}.example.org"'
+        for i in range(limit + 5)
+    ]
+    assert egress.record_egress_metrics(lines, profile) == limit + 5
+    # The first `limit` hosts keep their label …
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(
+            profile=profile, host=f"cap-host-{limit - 1}.example.org", outcome="denied"
+        )
+        == 1.0
+    )
+    # … every host beyond the cap counts under `other`, never under its own name.
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(
+            profile=profile, host=egress.EGRESS_OTHER_HOST_LABEL, outcome="denied"
+        )
+        == 5.0
+    )
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(
+            profile=profile, host=f"cap-host-{limit}.example.org", outcome="denied"
+        )
+        == 0.0
+    )
+    # A host seen before the cap stays its own series; a new overflow host stays `other`.
+    assert (
+        egress.record_egress_metrics(
+            ['NOTICE    Nov 07 22:51:04.030 [1]: Proxying refused on filtered domain "cap-host-0.example.org"'], profile
+        )
+        == 1
+    )
+    assert (
+        metrics.FABRIKANT_EGRESS_REQUESTS_TOTAL.value(profile=profile, host="cap-host-0.example.org", outcome="denied")
+        == 2.0
+    )

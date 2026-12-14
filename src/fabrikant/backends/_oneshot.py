@@ -218,6 +218,11 @@ class _PipeDrain:
         with self._lock:
             return bytes(self._err).decode(errors="replace")
 
+    def stdout_text(self) -> str:
+        """The full stdout read so far (untruncated — for the incremental parse in `poll`)."""
+        with self._lock:
+            return bytes(self._out).decode(errors="replace")
+
     def join(self, timeout: float | None = None) -> bool:
         """Wait `timeout` s for the drain thread; True when it finished."""
         self._thread.join(timeout)
@@ -257,6 +262,49 @@ class OneShotCliBackend:
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         raise NotImplementedError
+
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Cumulative-so-far view of a still-running session: `{text, tokens, cost, tools,
+        tool_calls, ...}` from the output printed so far, in the same cumulative shape
+        `_parse` returns at the end (so per-poll deltas stay monotonic).
+
+        `poll` exposes it while running, so live consumers (agent-step metrics: tool
+        calls, token deltas, time-to-first-token) see progress instead of only the
+        terminal result. The default (adapters without a streamable format) sees
+        nothing until the end."""
+        return {}
+
+    # Keys of a `_parse_partial` result that `poll` may expose while running.
+    _LIVE_PARTIAL_KEYS = (
+        "text",
+        "tokens",
+        "cost",
+        "tools",
+        "tool_calls",
+        "premium_requests",
+        "step_finishes",
+        "model_calls",
+    )
+
+    def _live_partial(self, s: dict) -> dict:
+        """The session's cumulative-so-far view (see `_parse_partial`), cached per output size.
+
+        Only re-parses when new output arrived since the last poll; a partial parse
+        must never fail the poll, so any error yields the empty view."""
+        drain = cast("_PipeDrain | None", s.get("drain"))
+        if drain is None:
+            return {}
+        try:
+            nbytes = drain.output_bytes
+            if s.get("_live_partial_bytes") == nbytes and isinstance(s.get("_live_partial"), dict):
+                return dict(s["_live_partial"])
+            parsed = self._parse_partial(drain.stdout_text(), drain.stderr_text())
+        except Exception:  # noqa: BLE001 - a partial view must never break the poll loop
+            return {}
+        filtered = {k: parsed[k] for k in self._LIVE_PARTIAL_KEYS if k in parsed} if isinstance(parsed, dict) else {}
+        s["_live_partial_bytes"] = nbytes
+        s["_live_partial"] = filtered
+        return dict(filtered)
 
     def billing(self) -> Billing:
         """Billing kind derived from the passed auth (``fabrikant.billing``); default: not derivable."""
@@ -424,15 +472,23 @@ class OneShotCliBackend:
                         partial = self.partial_output(session_id) or partial
                     # `retryable`: a hanging CLI is transient — a fresh
                     # session heals it (agent step retry, ADR 0035).
+                    # Keep the live tokens/tools counted so far (not the live text —
+                    # the failure text below names the cause).
+                    live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
                     res = {
                         **base,
+                        **live,
                         "status": "failed",
                         "retryable": True,
                         "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(idle)),
                         **partial,
                     }
                     return res
-            return {**base, "status": "running", "text": ""}
+            # Running: expose the cumulative-so-far text/tools/tokens (see
+            # `_parse_partial`) so live metrics and progress see the session
+            # work, not only its terminal result.
+            live = self._live_partial(s)
+            return {**base, **live, "status": "running", "text": str(live.get("text") or "")}
         procs.untrack(proc)
         drain = s.get("drain") or _PipeDrain(proc)
         out_b, err_b = drain.result()

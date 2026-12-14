@@ -951,6 +951,7 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
         condition = None if resuming and i == start_i + 1 else _approval_condition(step, rn.ctx)
         if condition is not None:
             # Gate: run pauses until someone approves (UI/chat/CLI)
+            _observe_step_duration(step["type"], "waiting", 0.0)
             _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
             approval = _approval_context(
                 rn.spec,

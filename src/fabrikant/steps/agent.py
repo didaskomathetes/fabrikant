@@ -435,7 +435,15 @@ def _observe_live_backend_metrics(backend_name: str, last: dict, state: dict, t0
             metrics.FABRIKANT_AGENT_TOOL_CALLS_TOTAL.inc(backend=backend_name, tool=_tool_label(tool))
     state["tools_n"] = max(seen_n, len(detailed))
     if not state["ttft"] and (str(last.get("text") or "").strip() or detailed or tokens.output > 0):
-        metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.observe(max(0.0, time.time() - t0), backend=backend_name)
+        # First seen on a still-running poll: the poll time is the first-token time
+        # (bounded by the poll interval). First seen only on the terminal poll, the
+        # elapsed time would be the whole session duration, not the time to the
+        # first token — do not record it as TTFT. Token/tool deltas above still
+        # count, so the totals stay complete.
+        if last.get("status") not in ("done", "failed"):
+            metrics.FABRIKANT_AGENT_TIME_TO_FIRST_TOKEN_SECONDS.observe(
+                max(0.0, time.time() - t0), backend=backend_name
+            )
         state["ttft"] = True
 
 

@@ -18,12 +18,12 @@ gauges and histograms share label validation so an invalid name or label
 | `fabrikant_agent_tokens_total` | counter | `backend`, `direction` | Agent tokens (`input`/`output`), counted live from positive per-poll deltas of the cumulative backend counts |
 | `fabrikant_agent_tool_calls_total` | counter | `backend`, `tool` | Live tool calls by backend and (sanitized) tool name |
 | `fabrikant_agent_time_to_first_token_seconds` | histogram | `backend` | Seconds from prompt send to the first text, tool call or output token of a session |
-| `fabrikant_egress_requests_total` | counter | `profile`, `host`, `outcome` | Egress proxy requests per host; `outcome` is `allowed`/`denied`, `profile` is `agent`/`chat` |
+| `fabrikant_egress_requests_total` | counter | `profile`, `host`, `outcome` | Egress proxy requests per host (first 100 distinct hosts per profile keep their label, hosts beyond that collapse into `other`); `outcome` is `allowed`/`denied`, `profile` is `agent`/`chat` |
 | `fabrikant_kpi_*` | gauge | `project`, `loop` | Run-store KPIs over stored runs (see `kpis.py`) |
 
-Label values are always bounded sets (step types, outcomes, backends,
-hosts seen in the proxy log) — never run ids, prompts or other unbounded
-data.
+Label values are always bounded sets (step types, outcomes, backends;
+egress hosts are capped per profile — see the catalogue) — never run ids,
+prompts or other unbounded data.
 
 ## Egress metrics
 

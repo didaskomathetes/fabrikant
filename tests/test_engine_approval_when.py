@@ -105,6 +105,18 @@ def test_empty_allowed_string_missing_var_runs_through(runs_dir, projects_dir, t
     assert [s["status"] for s in rec["steps"]] == ["pass", "pass"]
 
 
+def test_static_gate_waiting_is_observed_in_step_duration(runs_dir, projects_dir, tmp_path):
+    """ADR 0088: the static approval gate observes a `waiting` step outcome even
+    though the step itself never executes (like the dynamic gate)."""
+    from fabrikant import metrics
+
+    _write_spec(projects_dir, tmp_path, "aw_waiting_metric", _STEPS)
+    before = metrics.FABRIKANT_STEP_DURATION_SECONDS.count(type="shell", status="waiting")
+    rec = run_loop("aw_waiting_metric", "s", initial_vars={"label": "close"})
+    assert rec["status"] == "needs_approval" and rec["waiting_step"] == "gated"
+    assert metrics.FABRIKANT_STEP_DURATION_SECONDS.count(type="shell", status="waiting") == before + 1
+
+
 def test_unmet_condition_does_not_replace_tier_gate(runs_dir, projects_dir, tmp_path):
     """T2: ein unerfülltes approval_when darf das End-Gate nicht aushebeln."""
     _write_spec(projects_dir, tmp_path, "aw_tier", _STEPS, tier=2)
