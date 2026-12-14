@@ -286,6 +286,19 @@ step logs every rewritten path. On the host the trusted copy wins; this warning 
 file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
 resolver leaves that spelling alone).
 
+**Spec snapshot per run** (ADR 0075 stage 2): when a run starts, fabrikant stores a snapshot with the run in
+the run store — the expanded spec and every file it references (every `prompt_file` next to the spec and the
+whole `scripts/` tree of the spec directory, neighbours of a named script included). A run orchestrator in a
+Kubernetes Job reads the spec from there instead of the server's spec directory, and a resumed run always
+continues with its snapshot, never with a meanwhile-changed spec. A referenced file that cannot be part of
+the snapshot is refused at load/`fabrikant validate` time instead of failing in a pod: an absolute
+`prompt_file` outside the spec directory (and the installation/package fallbacks), a `..` reference, a
+symlink, or a file over the snapshot size limits (5 MiB per file, 25 MiB total). A missing `prompt_file` is
+refused by `fabrikant validate` and at run start. Not snapshot content: files bundled with fabrikant
+(relay prompts, packaged helpers — they ship with the job image), the spec's `env_file` (host secrets; the
+orchestrator's deployment provides its own), and `scripts/...` references that resolve nowhere (the target
+repo's own worktree scripts). The snapshot is taken at run start; a queued run snapshots when it starts.
+
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
 `vars` (`a: "{b}"`); cycles are an error.

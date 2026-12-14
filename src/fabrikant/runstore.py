@@ -452,6 +452,20 @@ class BaseRunStore(ABC):
         """``(owner, heartbeat)`` of the run's store lease; None if there is none."""
         return None
 
+    # ------------------------------------------------------------ Spec snapshot (ADR 0075 stage 2)
+    # The run's spec snapshot (expanded spec + referenced files, fabrikant.spec_snapshot) lives apart from
+    # the run record, keyed by run id: listings never load it, the orchestrator job and a resume read it.
+    # The defaults keep no snapshot (a backend without the table): put returns False, get returns None.
+    def put_spec_snapshot(self, run_id: str, snapshot: dict) -> bool:
+        """Store ``snapshot`` (a :func:`fabrikant.spec_snapshot.build_snapshot` dict) with the run.
+
+        True when stored (replacing any previous one); False when this store keeps no snapshots."""
+        return False
+
+    def get_spec_snapshot(self, run_id: str) -> dict | None:
+        """The snapshot stored with the run, or None (unknown run / none stored / unsupported here)."""
+        return None
+
     # ------------------------------------------------------------ Writing (ADR 0034, step 2)
     def _write_with_precondition(
         self,

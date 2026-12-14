@@ -149,6 +149,7 @@ from .runs import (
 from .runstore import STORE, PreconditionError, RunStoreError
 from .secrets import _redact, _runtime_secrets
 from .sessionlog import SessionLog
+from .spec_snapshot import build_snapshot, restore_snapshot
 from .specs import load_projects, with_default_repo
 from .steps import (
     _notify,
@@ -1059,6 +1060,26 @@ def run_loop(
         raise SetupError(_t("engine.unknown_project", project_name=project_name))
     if spec.get("_error"):
         raise SetupError(f"Spec defekt: {spec['_error']}")
+    # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
+    # files into the store (below, once the record exists) — the orchestrator job reads it from there.
+    # A resume runs the snapshot stored at start, never the meanwhile-changed spec (issue #67); a run
+    # started before snapshots existed falls back to the current spec.
+    snapshot: dict | None = None
+    restored_snapshot = False
+    if resume_id:
+        stored = STORE.get_spec_snapshot(resume_id)
+        if stored is not None:
+            dest = runs_dir_for(project_name) / f"{resume_id}.spec-snapshot"
+            try:
+                spec = restore_snapshot(stored, dest)
+            except ValueError as e:
+                raise SetupError(str(e)) from e
+            restored_snapshot = True
+    else:
+        try:
+            snapshot = build_snapshot(spec)
+        except ValueError as e:
+            raise SetupError(str(e)) from e
     loop = spec["loops"].get(loop_name)
     if not loop:
         raise SetupError(_t("engine.unknown_loop_available", loop_name=loop_name, v2=list(spec["loops"])))
@@ -1082,12 +1103,14 @@ def run_loop(
             initial_vars,
             run_id,
             uses_worktree(loop),
-            _scope_note(project_name, loop_name, loop, held_scope),
+            _scope_note(project_name, loop_name, loop, held_scope)
+            + ([_t("engine.spec_snapshot_restored")] if restored_snapshot else []),
             actor,
             attempt,
             retry_of,
             chain_key,
             replay_of,
+            snapshot=snapshot,
         )
 
 
@@ -1108,8 +1131,10 @@ def _run_loop(
     retry_of: str = "",
     chain_key: str = "",
     replay_of: str = "",
+    snapshot: dict | None = None,
 ) -> dict:
-    """Body of :func:`run_loop` with an already resolved spec snapshot."""
+    """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
+    snapshot to store with a fresh run, :mod:`fabrikant.spec_snapshot`)."""
     run_dir = runs_dir_for(project_name)
     record, run_id, start_i = _init_record(
         spec,
@@ -1128,6 +1153,8 @@ def _run_loop(
         replay_of,
         initial_vars,
     )
+    if snapshot is not None and not STORE.put_spec_snapshot(run_id, snapshot):
+        raise RunStoreError(_t("engine.spec_snapshot_not_stored", run_id=run_id))
     if not resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
