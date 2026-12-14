@@ -294,7 +294,9 @@ continues with its snapshot, never with a meanwhile-changed spec. A referenced f
 the snapshot is refused at load/`fabrikant validate` time instead of failing in a pod: an absolute
 `prompt_file` outside the spec directory (and the installation/package fallbacks), a `..` reference, a
 symlink, or a file over the snapshot size limits (5 MiB per file, 25 MiB total). A missing `prompt_file` is
-refused by `fabrikant validate` and at run start. Not snapshot content: files bundled with fabrikant
+refused by `fabrikant validate` and at the start of a run of the loop that references it (a missing prompt
+in another loop does not block this loop's run; its files are snapshotted best effort). Not snapshot
+content: files bundled with fabrikant
 (relay prompts, packaged helpers — they ship with the job image), the spec's `env_file` (host secrets; the
 orchestrator's deployment provides its own), and `scripts/...` references that resolve nowhere (the target
 repo's own worktree scripts). The snapshot is taken at run start; a queued run snapshots when it starts.

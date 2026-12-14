@@ -1270,6 +1270,5 @@ MESSAGES: dict[str, str] = {
     "spec_snapshot.invalid_snapshot_file": "invalid file entry in spec snapshot: {path}",
     "spec_snapshot.hash_mismatch": "spec snapshot file {path}: content hash mismatch",
     "spec_snapshot.unsupported_version": "unsupported spec snapshot version: {version}",
-    "engine.spec_snapshot_not_stored": "spec snapshot for run {run_id} was not stored",
     "engine.spec_snapshot_restored": "resumed with the spec snapshot stored at run start (meanwhile spec changes are ignored)",
 }

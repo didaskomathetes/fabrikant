@@ -19,8 +19,8 @@ references likewise point at installation files (mounted into step pods, stage 1
 Limits — a referenced file that cannot be part of a snapshot is refused, never silently dropped:
 
 - a ``prompt_file`` that does not exist (refused by :func:`snapshot_errors` in full, by ``fabrikant validate``
-  and when a run builds its snapshot; :func:`fabrikant.specs.load_spec` keeps the historic runtime failure
-  for a missing prompt and only refuses files that exist but cannot be snapshotted);
+  and when a run builds the snapshot for the loop it runs; :func:`fabrikant.specs.load_spec` keeps the historic
+  runtime failure for a missing prompt and only refuses files that exist but cannot be snapshotted);
 - a ``prompt_file``/``scripts/...`` reference with ``..`` (escapes the spec directory),
 - an absolute ``prompt_file`` outside the spec directory, ``FABRIKANT_HOME``/``FABRIKANT_DATA`` and the package,
 - a symlink or a non-regular file, a file over :data:`MAX_FILE_BYTES`, more than :data:`MAX_FILES` files or
@@ -31,6 +31,8 @@ deployment provides it), ``scripts/...`` references that resolve nowhere (they a
 target repo's own scripts, which the worktree exchange carries) and anything a shell command reads at
 runtime beyond the named ``scripts/`` tree. The snapshot is taken at run start; a queued run snapshots when
 it starts, a resumed run always uses its stored snapshot, never the meanwhile-changed spec (issue #67).
+A run refuses only its own loop's snapshot problems (:func:`build_snapshot` with ``loop_name``): a broken
+reference in another loop does not block it, and that loop's files are included only where collectable.
 """
 
 from __future__ import annotations
@@ -102,7 +104,11 @@ def snapshot_hash(snapshot: dict) -> str:
 
 
 class _Collector:
-    """Collects snapshot files from one expanded spec; ``errors`` collects what cannot be snapshotted."""
+    """Collects snapshot files from one expanded spec; ``errors`` collects what cannot be snapshotted.
+
+    Each error is also attributed to the loop whose reference caused it (``scoped_errors``; ``None`` =
+    outside any loop — the ``scripts/`` tree, the snapshot limits), so a run can refuse only its own
+    loop's problems and snapshot the rest best effort."""
 
     def __init__(self, spec: dict) -> None:
         self.spec = spec
@@ -112,12 +118,28 @@ class _Collector:
         self.files: dict[str, Path] = {}  # snapshot-relative posix path → source file
         self.rewrites: dict[str, str] = {}  # original prompt_file value → snapshot-relative value
         self.errors: list[str] = []
+        self.scoped_errors: list[tuple[str | None, str, bool]] = []  # (loop or None, message, is-limit)
         self._errored: set[str] = set()
+        self._scoped_errored: set[tuple[str | None, str, bool]] = set()
+        self._scope: str | None = None  # loop currently walked (None = outside any loop)
 
-    def _fail(self, message: str) -> None:
+    def _fail(self, message: str, *, limit: bool = False) -> None:
         if message not in self._errored:
             self._errored.add(message)
             self.errors.append(message)
+        scoped = (self._scope, message, limit)
+        if scoped not in self._scoped_errored:
+            self._scoped_errored.add(scoped)
+            self.scoped_errors.append(scoped)
+
+    def _scopes(self) -> list[tuple[str | None, Any]]:
+        """Walk units: each loop under its name, the rest of the spec (outside loops) under ``None``."""
+        loops = self.spec.get("loops")
+        if not isinstance(loops, dict):
+            return [(None, self.spec)]
+        scopes: list[tuple[str | None, Any]] = [(str(name), loop) for name, loop in loops.items()]
+        scopes.append((None, {k: v for k, v in self.spec.items() if k != "loops"}))
+        return scopes
 
     def _add(self, source: Path, key: str) -> None:
         """Register ``source`` under ``key`` after the snapshotability checks (symlink, regular file, size)."""
@@ -174,31 +196,36 @@ class _Collector:
         return None
 
     def _prompt_files(self) -> None:
-        for raw in _walk_strings(self.spec, _PROMPT_FILE_KEYS):
-            if not raw or "{" in raw:  # runtime placeholder («{prompt_file}» before substitution)
-                continue
-            resolved = resolve_relative(raw, self.spec_path)
-            key = self._classify(raw, resolved, kind="prompt")
-            if key is not None:
-                self._add(resolved, key)
-                if raw != key:
-                    self.rewrites[raw] = key
-
-    def _script_references(self) -> None:
-        for cmd in _walk_strings(self.spec, _CMD_KEYS):
-            for match in _SCRIPT_PATH_RE.finditer(cmd):
-                raw = match.group(0)
-                rel = raw.removeprefix("./")
-                if ".." in Path(rel).parts:
-                    self._fail(t("spec_snapshot.dotdot_refused", raw=raw))
+        for scope, node in self._scopes():
+            self._scope = scope
+            for raw in _walk_strings(node, _PROMPT_FILE_KEYS):
+                if not raw or "{" in raw:  # runtime placeholder («{prompt_file}» before substitution)
                     continue
-                resolved = resolve_relative(rel, self.spec_path)
-                key = self._classify(rel, resolved, kind="script")
+                resolved = resolve_relative(raw, self.spec_path)
+                key = self._classify(raw, resolved, kind="prompt")
                 if key is not None:
                     self._add(resolved, key)
+                    if raw != key:
+                        self.rewrites[raw] = key
+
+    def _script_references(self) -> None:
+        for scope, node in self._scopes():
+            self._scope = scope
+            for cmd in _walk_strings(node, _CMD_KEYS):
+                for match in _SCRIPT_PATH_RE.finditer(cmd):
+                    raw = match.group(0)
+                    rel = raw.removeprefix("./")
+                    if ".." in Path(rel).parts:
+                        self._fail(t("spec_snapshot.dotdot_refused", raw=raw))
+                        continue
+                    resolved = resolve_relative(rel, self.spec_path)
+                    key = self._classify(rel, resolved, kind="script")
+                    if key is not None:
+                        self._add(resolved, key)
 
     def _scripts_tree(self) -> None:
         """The whole ``scripts/`` tree of the spec directory (neighbours of a shipped script included)."""
+        self._scope = None  # the tree belongs to no single loop: its errors are global (best effort per run)
         if self.spec_dir is None:
             return
         tree = self.spec_dir / "scripts"
@@ -212,11 +239,12 @@ class _Collector:
                 self._add(entry, key)
 
     def _check_limits(self) -> None:
+        self._scope = None  # the limits guard the snapshot as a whole, whoever references the files
         if len(self.files) > MAX_FILES:
-            self._fail(t("spec_snapshot.too_many_files", limit=MAX_FILES))
+            self._fail(t("spec_snapshot.too_many_files", limit=MAX_FILES), limit=True)
         total = sum(p.stat().st_size for p in self.files.values() if p.is_file())
         if total > MAX_TOTAL_BYTES:
-            self._fail(t("spec_snapshot.total_too_large", limit=MAX_TOTAL_BYTES))
+            self._fail(t("spec_snapshot.total_too_large", limit=MAX_TOTAL_BYTES), limit=True)
 
     def collect(self) -> tuple[dict[str, Path], dict[str, str], list[str]]:
         """(files, prompt rewrites, errors); the missing-prompt errors are included (full check)."""
@@ -231,8 +259,8 @@ class _Collector:
 
 def _structural(errors: list[str], collector: _Collector) -> list[str]:
     """The load-time subset: files that exist but cannot be snapshotted (a missing prompt keeps its
-    historic runtime failure in :func:`fabrikant.specs.load_spec`; ``fabrikant validate`` and the run
-    snapshot refuse it — see the module docstring)."""
+    historic runtime failure in :func:`fabrikant.specs.load_spec`; ``fabrikant validate`` and a run of
+    the affected loop refuse it — see the module docstring)."""
     missing = {
         t("spec_snapshot.missing_prompt_file", raw=raw)
         for raw in _walk_strings(collector.spec, _PROMPT_FILE_KEYS)
@@ -256,15 +284,22 @@ def load_snapshot_errors(spec: dict) -> list[str]:
     return _structural(collector.errors, collector) if collector.spec_dir is not None else []
 
 
-def build_snapshot(spec: dict) -> dict:
+def build_snapshot(spec: dict, *, loop_name: str | None = None) -> dict:
     """The deterministic snapshot of an expanded ``spec``: ``{version, spec, files[, hash]}``.
 
     ``files`` is a list of ``{path, sha256, content (base64), executable}`` sorted by path; the stored
     ``spec`` is the expanded spec without ``_``-prefixed bookkeeping keys, with absolute ``prompt_file``
     values rewritten to their snapshot-relative path. Raises :class:`ValueError` on any file that cannot
-    be part of the snapshot (see :func:`snapshot_errors`)."""
+    be part of the snapshot (see :func:`snapshot_errors`).
+
+    With ``loop_name`` (a run of that loop), only that loop's own refusals raise — plus the snapshot-wide
+    limits, which guard the snapshot as a whole: a broken reference in another loop (a missing prompt
+    there) must not block this loop's run, so the rest is snapshotted best effort (files that can be
+    collected are included, the uncollectable reference simply stays out)."""
     collector = _Collector(spec)
     files_by_key, rewrites, errors = collector.collect()
+    if loop_name is not None:
+        errors = [msg for scope, msg, is_limit in collector.scoped_errors if scope == loop_name or is_limit]
     if errors:
         raise ValueError("\n  ".join(errors))
     stored_spec = _jsonable({k: v for k, v in spec.items() if not str(k).startswith("_")})

@@ -114,6 +114,27 @@ def test_missing_prompt_file_refused_by_snapshot_and_validate_not_by_load(tmp_pa
         spec_snapshot.build_snapshot(spec)
 
 
+def test_build_snapshot_for_one_loop_ignores_other_loops_broken_reference(tmp_path):
+    (tmp_path / "specs").mkdir(exist_ok=True)
+    (tmp_path / "specs" / "ok.md").write_text("ok prompt\n")
+    spec = {
+        "name": "snap",
+        "root": str(tmp_path),
+        "_path": str(tmp_path / "specs" / "snap.fabrikant.yaml"),
+        "loops": {
+            "good": {"steps": [_agent("ok.md")]},
+            "bad": {"steps": [_agent("missing.md")]},
+        },
+    }
+    with pytest.raises(ValueError, match="missing"):
+        spec_snapshot.build_snapshot(spec)  # unscoped: the whole spec must be snapshotable
+    with pytest.raises(ValueError, match="missing"):
+        spec_snapshot.build_snapshot(spec, loop_name="bad")
+    snapshot = spec_snapshot.build_snapshot(spec, loop_name="good")
+    assert [f["path"] for f in snapshot["files"]] == ["ok.md"]  # good loop snapshotted, bad left out
+    assert spec_snapshot.snapshot_errors(spec)  # the full check (validate) still refuses the spec
+
+
 def test_absolute_prompt_outside_spec_dir_refused_at_load(tmp_path):
     outside = tmp_path / "elsewhere.md"
     outside.write_text("secret prompt from elsewhere\n")
@@ -188,6 +209,11 @@ def test_snapshot_store_roundtrip_and_replace(store):
     assert store.get_spec_snapshot("r1")["hash"] == "def"
     assert store.get_spec_snapshot("unknown") is None
     assert store.put_spec_snapshot("bad/id", snap) is False
+    # atomic with the record: create(..., spec_snapshot=...) stores both or neither
+    store.create(
+        "p", "r2", {"id": "r2", "project": "p", "loop": "l", "status": "running"}, spec_snapshot={**snap, "hash": "ghi"}
+    )
+    assert store.get_spec_snapshot("r2") == {**snap, "hash": "ghi"}
 
 
 def test_base_store_keeps_no_snapshot():
@@ -213,6 +239,34 @@ def test_base_store_keeps_no_snapshot():
     minimal = _Minimal()
     assert minimal.put_spec_snapshot("r1", {}) is False
     assert minimal.get_spec_snapshot("r1") is None
+
+
+def test_write_with_snapshot_on_store_without_snapshots_is_best_effort():
+    """A store that keeps no snapshots (put -> False, the BaseRunStore default) must not fail a fresh
+    run's record write: the snapshot is ignored, the record is written (no run stuck in `running`)."""
+
+    class _NoSnapshots(BaseRunStore):
+        def _modify(self, project, run_id, mutate):
+            return mutate(None)
+
+        def get_record(self, run_id, project=None):
+            return None
+
+        def load_records(self, project=None, status=None):
+            return []
+
+        def load_report(self, project=None):
+            raise NotImplementedError
+
+        def loop_triggers(self, project, loop, statuses=None):
+            return set()
+
+        def search(self, query):
+            return []
+
+    record = {"id": "r1", "project": "p", "loop": "l", "status": "running"}
+    written = _NoSnapshots().write("p", "r1", record, allow_missing=True, spec_snapshot={"version": 1})
+    assert written is record
 
 
 # ---------------------------------------------------------------- engine: stored at start, used on resume
@@ -250,6 +304,28 @@ def test_fresh_run_stores_snapshot_and_resume_ignores_changed_spec(runs_dir, pro
     assert (tmp_path / "from-snapshot").exists()  # the snapshot's cmd ran …
     assert not (tmp_path / "from-changed-spec").exists()  # … not the meanwhile-changed spec's
     assert (runs_dir / "snap_resume" / f"{rec['id']}.spec-snapshot").is_dir()
+
+
+def test_resume_after_spec_deleted_uses_snapshot(runs_dir, projects_dir, tmp_path):
+    """The snapshot is fetched before the current spec is loaded: a spec deleted (or renamed, or
+    meanwhile invalid) after the pause cannot block the resume (#67)."""
+    steps = (
+        "- name: gated\n  type: shell\n"
+        f"  cmd: touch {tmp_path}/from-snapshot-gone\n"
+        "  approval_when:\n    label: [close]\n"
+        "- name: after\n  type: shell\n  cmd: echo after\n"
+    )
+    _write_spec_file(projects_dir, tmp_path, "snap_gone", steps)
+    rec = run_loop("snap_gone", "s", initial_vars={"label": "close"})
+    assert rec["status"] == "needs_approval"
+
+    (projects_dir / "snap_gone.fabrikant.yaml").unlink()
+    from helpers import approve_gate
+
+    approve_gate("snap_gone", rec["id"])
+    rec2 = run_loop("snap_gone", "s", resume_id=rec["id"])
+    assert rec2["status"] == "pass"
+    assert (tmp_path / "from-snapshot-gone").exists()
 
 
 def test_absolute_prompt_under_home_is_snapshotted_relative(tmp_path, monkeypatch):
@@ -328,3 +404,29 @@ def test_fresh_run_with_missing_prompt_refused_before_record(projects_dir, tmp_p
     with pytest.raises(SetupError, match="missing.md"):
         run_loop("snap_missing", "s")
     assert STORE.load_records("snap_missing") == []
+
+
+def test_fresh_run_of_good_loop_not_blocked_by_missing_prompt_in_other_loop(projects_dir, tmp_path):
+    root = tmp_path / "root-two-loops"
+    root.mkdir(parents=True, exist_ok=True)
+    (projects_dir / "two.fabrikant.yaml").write_text(
+        "\n".join(
+            [
+                "name: two",
+                f"root: {root}",
+                "loops:",
+                "  good:",
+                "    steps:",
+                "      - {name: ok, type: shell, cmd: 'echo ok'}",
+                "  bad:",
+                "    steps:",
+                "      - {name: a, type: agent, prompt_file: missing.md}",
+            ]
+        )
+        + "\n"
+    )
+    rec = run_loop("two", "good")
+    assert rec["status"] == "pass"
+    assert STORE.get_spec_snapshot(rec["id"]) is not None
+    with pytest.raises(SetupError, match="missing.md"):
+        run_loop("two", "bad")

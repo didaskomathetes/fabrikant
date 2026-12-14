@@ -1270,6 +1270,5 @@ MESSAGES: dict[str, str] = {
     "spec_snapshot.invalid_snapshot_file": "ungültiger Datei-Eintrag im Spec-Snapshot: {path}",
     "spec_snapshot.hash_mismatch": "Spec-Snapshot-Datei {path}: Inhalts-Hash stimmt nicht",
     "spec_snapshot.unsupported_version": "nicht unterstützte Spec-Snapshot-Version: {version}",
-    "engine.spec_snapshot_not_stored": "Spec-Snapshot für Run {run_id} wurde nicht gespeichert",
     "engine.spec_snapshot_restored": "fortgesetzt mit dem beim Start gespeicherten Spec-Snapshot (zwischenzeitliche Spec-Änderungen werden ignoriert)",
 }
