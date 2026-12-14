@@ -465,8 +465,8 @@ to the kind.
      answer reaches work by.)*
    - **Quoted text is inert.** *(Amended 2026-12-08, #359.)* The question and the answer are written by agents and
      humans, and the comment is posted under fabrikant's identity, possibly on a public repository. Before it is
-     quoted, every line becomes a quote line (nothing can end the quote), the text is truncated (3000 characters,
-     with a note), and it is neutralized so that nothing in it acts on the code host:
+     quoted, every line becomes a quote line (nothing can end the quote), the text is truncated (3000 characters
+     before neutralization, so the posted quote can be longer; with a note), and it is neutralized so that nothing in it acts on the code host:
      - no mention pings (`@name`, `@org/team`, also after any character but an ASCII letter or digit, and the
        `&commat;` / `&#64;` / `&#x40;` entities that render as `@`; e-mail addresses stay);
      - no cross-references or backlinks (`#123`, `org/repo#123`, `GH-123`, GitLab's `!123` merge requests and
@@ -477,14 +477,16 @@ to the kind.
        prompt tag (builders read PR comments; the same escaping as the prompt-tag neutralization).
 
      Neutralization changes how the text renders, not what people read (zero-width breaks and escapes); it is
-     applied inside code spans too, since a missed one would ping or link. The mention and entity rules live in
-     the shared module `src/fabrikant/inert.py` (also used by PR review comments); the list follows the code
-     (#391).
+     applied inside code spans too, since a missed one would ping or link. The mention lookbehind and the
+     entity defusing live in the shared module `src/fabrikant/inert.py`, which PR review comments use too. Each
+     surface applies its own list: PR review comments keep allowed mentions, `#123` references and bare links. The
+     list above is the one of these notices and follows the code (`escalation._NEUTRALIZERS`, #391).
    - **A secret-shaped answer is never quoted.** *(Amended 2026-12-08, #359.)* A secret-shaped answer is refused
      when it is given, like a note (decision 3). The notice checks again with the same detector, as a second layer:
      an answer that slipped through (stored before the check, or by a path that skipped it) is not quoted; the
      notice says that an answer was given and points to the inbox, where access control applies. The comment may
-     be public; the store is not.
+     be public; the store is not. This second check covers the answer only: the quoted question is checked when the
+     request is created (`human_input` subject validation) and not again when the notice is written.
    - **A human removes the label without answering: the request is withdrawn.** The human resolved the question
      outside fabrikant (ADR 0059 §5): the request becomes `withdrawn` ("resolved outside fabrikant", by whom if
      the host says so), the waiting escalation run ends, and no answer exists for later work. The label stays the
