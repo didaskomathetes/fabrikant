@@ -1,7 +1,8 @@
 """Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
 Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
-only). Run logs (``runs/<project>/<id>.log``) remain files."""
+only). Run logs go through the run log port (:mod:`fabrikant.runlog`, ADR 0083): files
+(``runs/<project>/<id>.log``) by default, the database (``run_log_*`` tables) on Kubernetes."""
 
 from __future__ import annotations
 
@@ -18,7 +19,6 @@ from . import config, metrics, run_lease, sessionlog
 from .i18n import t
 from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
 from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
-from .safepath import path_below
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
@@ -837,26 +837,28 @@ def show_run(run_id: str, project: str | None = None) -> str | None:
 
 
 def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
-    """Path of the log file (`runs/<project>/<id>.log`); None on invalid id/project or missing file."""
-    if not _valid_run_id(run_id):
-        return None
-    if project:
-        if not _valid_project(project):
-            return None
-        f = path_below(config.RUNS_DIR, project, f"{run_id}.log")
-        return f if f.is_file() else None
-    if config.RUNS_DIR.is_dir():
-        for d in config.RUNS_DIR.iterdir():
-            f = path_below(d, f"{run_id}.log")
-            if f.is_file():
-                return f
-    return None
+    """Path of the log file (`<runs>/<project>/<id>.log`, or under `FABRIKANT_RUN_LOG_DIR`); None on
+    invalid id/project or missing file.
+
+    Resolved through the configured store (ADR 0083): only the ``file`` adapter has a path — with the
+    ``database`` store there is none, use :func:`get_run_log` or :func:`run_log_exists`."""
+    from .runlog import FileRunLogStore, configured_store
+
+    store = configured_store()
+    return store.find_path(project, run_id) if isinstance(store, FileRunLogStore) else None
+
+
+def run_log_exists(run_id: str, project: str | None = None) -> bool:
+    """Whether a run log exists in the configured store (ADR 0083 port); False on invalid ids."""
+    from .runlog import configured_store
+
+    return configured_store().exists(project, run_id)
 
 
 def get_run_log(run_id: str, project: str | None = None) -> str | None:
-    """Raw run log (`runs/<project>/<id>.log`) as text.
+    """Raw run log as text, read through the run log port (ADR 0083; file or database store).
 
-    None if the id is invalid or no log file exists (e.g.
-    runs that ran before the log feature)."""
-    f = get_run_log_path(run_id, project)
-    return f.read_text(encoding="utf-8") if f else None
+    None if the id is invalid or no log exists (e.g. runs that ran before the log feature)."""
+    from .runlog import configured_store
+
+    return configured_store().read_text(project, run_id)

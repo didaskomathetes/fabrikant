@@ -137,6 +137,11 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
     for checkpoint_env in ("FABRIKANT_CHECKPOINT_STORE", "FABRIKANT_CHECKPOINT_DIR"):  # ADR 0082: the host default
         monkeypatch.delenv(checkpoint_env, raising=False)
+    for runlog_env in ("FABRIKANT_RUN_LOG_STORE", "FABRIKANT_RUN_LOG_DIR"):  # ADR 0083: the host (file) default
+        monkeypatch.delenv(runlog_env, raising=False)
+    # The test runner may itself sit in a Kubernetes pod: the run-log/checkpoint defaults must stay the
+    # host ones unless a test opts in (ADR 0082/0083 select ``database`` on Kubernetes).
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
@@ -304,3 +309,12 @@ def agent_runtime(request, monkeypatch) -> str:
     monkeypatch.setenv(sandbox.IMAGE_VAR, image)
     monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
     return "docker"
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a test that is both `browser` and `perf`: no CI job can run it. The browser job runs in parallel and
+    excludes `perf` (wall-clock budgets would measure the other workers); the perf step has no Chromium.
+    This aborts every pytest run that collects such a test, whatever `-m` selects, so it shows up locally at once."""
+    both = [i.nodeid for i in items if i.get_closest_marker("browser") and i.get_closest_marker("perf")]
+    if both:
+        raise pytest.UsageError(f"a test cannot be both `browser` and `perf` (see the CI browser job): {both}")

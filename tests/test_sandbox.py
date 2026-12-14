@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -802,6 +803,15 @@ def _local_container(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setattr(sandbox, "render_docker_cmd", render)
     monkeypatch.setattr(sandbox, "docker_cli_env", lambda env: {**os.environ, **env, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def test_entrypoint_ref_writing_commands_carry_an_identity():
+    """Without one, git blocks about 5 s per ref update in a sandbox without network. Only the rendered text
+    can show it: on a host whose name resolves, a missing identity goes unnoticed."""
+    script = sandbox.entrypoint_script()
+    writes = re.findall(r"\bgit\b((?:\s+-c\s+\S+|\s+\\\n)*)\s+(fetch|checkout|commit)\b", script)
+    assert sorted(command for _, command in writes) == ["checkout", "commit", "fetch", "fetch"]
+    assert all("user.name=" in options and "user.email=" in options for options, _ in writes)
 
 
 def test_run_shell_runs_in_subdir_with_origin_main_and_returns_changes(repo, tmp_path, monkeypatch):
