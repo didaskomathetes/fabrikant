@@ -211,7 +211,8 @@ appears read-only (`env`); a UI connection with the same name overrides it.
 - An agent step selects via `connection: <name>`; without it, the connection marked as default applies (if its
   backend matches the step). Precedence: step fields > `connection:` > default > env.
 - An LLM connection can carry a **model list** (`models`: model id plus optional per-model pricing, ADR 0052
-  amendment): the `model` column stays the connection's default model, the chat model picker offers the list, and
+  amendment; price keys `input`, `output`, `cache_read`, `cache_write` in USD per 1M tokens price sandboxed opencode
+  runs the CLI reports no cost for, see backends.md): the `model` column stays the connection's default model, the chat model picker offers the list, and
   `model: <connection>/<model>` resolves in agent steps (an `llm` step pins `provider: <connection>` and overrides
   `model:`). A model outside the list passes through unchanged — the list drives the picker and pricing, not access
   control. A connection whose name collides with an opencode built-in provider id (`opencode`, `opencode-go`) is

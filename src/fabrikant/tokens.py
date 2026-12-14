@@ -17,7 +17,8 @@ from dataclasses import dataclass
 from typing import Any
 
 _THOUSAND = 1_000
-_MILLION = 1_000_000
+#: One million: the price unit (USD per 1M tokens) and the ``M`` of :func:`compact`.
+MILLION = 1_000_000
 
 
 def as_count(value: Any) -> int:
@@ -27,8 +28,8 @@ def as_count(value: Any) -> int:
 
 def compact(n: int) -> str:
     """Short form for logs: ``950``, ``12.3k``, ``1.30M``."""
-    if n >= _MILLION:
-        return f"{n / _MILLION:.2f}M"
+    if n >= MILLION:
+        return f"{n / MILLION:.2f}M"
     if n >= _THOUSAND:
         return f"{n / _THOUSAND:.1f}k"
     return str(n)
@@ -53,8 +54,16 @@ class TokenCounts:
 
     @property
     def fresh_input(self) -> int:
-        """Prompt tokens that did not come from the cache (incl. cache writes)."""
+        """Prompt tokens that did not come from the cache (incl. cache writes) — the display notion.
+
+        Not the pricing base: cache writes have their own price, see :attr:`billable_fresh`."""
         return max(self.input - self.cache_read, 0)
+
+    @property
+    def billable_fresh(self) -> int:
+        """Prompt tokens billed at the plain input price: ``input`` minus cache reads and cache writes
+        (both priced separately); never negative on inconsistent backend counts."""
+        return max(self.input - self.cache_read - self.cache_write, 0)
 
     @classmethod
     def from_poll(cls, d: Any) -> TokenCounts:

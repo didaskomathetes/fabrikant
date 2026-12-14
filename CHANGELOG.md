@@ -6,7 +6,43 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- One-shot agent backends judge staleness by the time since the last output byte, not the session's age,
+  and `opencode_cli` and `claude_code` no longer opt out (ADR 0081, #466): a silent session fails
+  retryable and `step.retries` restarts it. The window is the step's `stale_after` (default 900 s),
+  floored at 1800 s for those two backends, which can be silent while working; `stale_after: 0` disables
+  the check. A step whose timeout is shorter than the window still ends at the timeout.
+
+### Fixed
+
+- A sandboxed agent run that fails or times out no longer loses its evidence (#466, root-cause half of
+  #427): the run log and the step record's `output` carry the end of the CLI's stdout/stderr, the idle
+  time and byte count, and on Kubernetes the pod's status (restart count, `OOMKilled`), read before the
+  pod is deleted. Up to 4000 characters of raw agent output per stream are kept, with pattern-based
+  redaction.
+
+## [0.3.0] - 2026-12-13
+
 ### Added
+
+- Durable run checkpoints (ADR 0082, #298) for loops with a pushing step: after every step a run with
+  changes of its own stores its worktree state (its own commits plus a snapshot of the uncommitted
+  changes, as a git bundle) in the installation's run-artifact store, and the run record names the store
+  and the sha. `FABRIKANT_CHECKPOINT_STORE` picks the adapter per installation: `directory` (next to the
+  run logs, or under `FABRIKANT_CHECKPOINT_DIR`; the default on a host and in the Docker sandbox) or
+  `database` (1 MiB `BLOB`/`bytea` chunks in the run store, new migration 0015; the default on
+  Kubernetes); 64 MiB cap per checkpoint. The server start warns about `directory` on Kubernetes (it
+  needs `ReadWriteMany` storage every run job reaches) and refuses it for a launcher that starts runs
+  outside the server pod without `FABRIKANT_CHECKPOINT_DIR`. A retried run for the same
+  project/loop/issue resumes from the last checkpoint (newer than the issue's last finished run): only
+  from the recorded store, only the recorded sha, after the push policy's protected-path check and the
+  secret scan, rebased onto the current base; the snapshot becomes uncommitted changes again, so no
+  "run checkpoint" commit reaches the pull request. A pod death loses at most the in-flight step.
+  Retention is minimal: a checkpoint is deleted once a successor has taken it over or the work shipped
+  (`pass`/`rejected`); the full policy is #493. Recovery is best effort and never fails a run;
+  replays/golden evals always start from their pinned base. A checkpoint ref on the code host is not
+  part of this release (#495).
 
 - Egress proxy: the opt-in for a private-network LLM host (`egressProxy.privateHosts` of the `fabrikant-steps`
   chart). An additive NetworkPolicy lets the **proxy pods only** — never execution or sandbox pods — reach the
@@ -444,6 +480,34 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Trigger runs no longer get lost on a server restart (#70). A trigger run is stored as a `queued` record before
+  it enters the worker pool, and the next server start requeues it through the trigger path, applying the
+  pause/disable check at that point. A trigger dropped for lack of a free slot leaves an `error` record without
+  its trigger, so a reconcile poll fires it again. The start checks (pause/disable, duplicates) are now one rule
+  shared by manual and trigger starts. A cron `on_start` run that was requeued at start is not fired a second
+  time (docs/operations.md).
+- Starting `fabrikant mcp` or a second server no longer marks live runs as `interrupted` (#51). Besides the
+  host-local lease file, a running run now holds a heartbeat row in the run store (`run_leases` table, new
+  migration 0014). The reaper at server/MCP start skips a run while another live process holds either lease,
+  including a process on another host that shares only the database (ADR 0075 stage 2). If the store lease
+  can't be claimed, the run continues with the file lease alone. If the reaper can't read the store lease, it
+  doesn't reap the run.
+- opencode sandbox backend: `cost_usd` is no longer always unknown for custom-configured models (#289). opencode
+  reports `cost: 0` for a model it has no price for (every model fabrikant configures from a connection) and for
+  opencode Go requests within the plan limits; fabrikant now prices such a run from the connection's `models`
+  entry (`input`, `output`, optional `cache_read`/`cache_write`, USD per 1M tokens) as the API list-price
+  equivalent. A cost the CLI reports still wins; without prices the cost stays unknown (NULL), never a fake `0`.
+  The connections API rejects a malformed price with 400. Billing already follows the connection (#403).
+
+- Release workflow: the Docker `latest` tag moved to every `v*` release, so a patch of an older line (0.2.5
+  after 0.3.0) would have pointed `ghcr.io/didaskomathetes/fabrikant:latest` back at the old line. `latest` is
+  now set only for the highest `vX.Y.Z` release among the repository's tags (`scripts/release-latest.py`);
+  pre-releases never get it (#145).
+- CLI commands no longer crash in environments without a resolvable username: `_cli_actor()` (the audit
+  name for `started_by`/`approved_by`) called `getpass.getuser()`, which raises `OSError` when neither
+  `USER`/`LOGNAME` env nor a passwd entry for the uid exists — exactly the k8s agent-sandbox case, where
+  it turned 14 CLI/decision tests red in sandboxed runs (e.g. the `sonar-main` scan). The audit name now
+  falls back to `cli:uid<uid>` (non-POSIX: `cli:unknown`) (#469).
 - Sonar gate/measures/issues queries used the default project key `fabrikant` instead of the project's real
   key (`[tool.sonar] projectKey` in `pyproject.toml` = `fabrikant:fabrikant`): every API query answered 404,
   so a successful analysis still ended in "quality gate status not fetchable" (exit 75, gate UNKNOWN) —
@@ -648,6 +712,13 @@ All notable changes to fabrikant are documented here. The format follows
   and failed channels are now listed separately, in the configured language.
 - The run variable `{branch}` was `HEAD` in run worktrees; it is now the project's `repo.branch`. This also applies
   to `pr_review` and `human_gate` without a PR number, which look up the open pull request of that branch.
+
+- An approved `approval: true` gate runs its step again (a regression from the decision requests, #337). The engine
+  handed the resumed step its own `step_run` gate request, and a `git` step with `push` took that for the outcome
+  of a `git_push` request: it skipped branch, commit and push and still passed. Now only a step's own request
+  (`git_push`, `human_input`) reaches it. A run that paused after a failed `gate: false` step also resumed at that
+  step instead of at the gate, so the gate opened a second request every time it was approved. It now resumes at the
+  step it waited at, and the earlier failure still ends the run `fail`.
 
 ### Deprecated
 
@@ -875,7 +946,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
 [0.2.3]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.3
 [0.2.2]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.2
