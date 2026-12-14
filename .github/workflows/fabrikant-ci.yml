@@ -151,7 +151,8 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$HOME/.local/bin/helm"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       # The stand-in sandbox image and the fabrikant image (proxy config, isolation gate) are built while the
-      # cluster comes up. Each build is waited for by its own PID, so a failed one fails the step.
+      # cluster comes up, deliberately: it saves about a minute. Each build is waited for by its own PID, so a failed
+      # one fails the step. Should the Calico rollout start to time out under that load, build first again.
       - name: Build the images and create the cluster (Calico, restricted namespace, images loaded)
         run: |
           docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub &
@@ -232,5 +233,6 @@ jobs:
         run: uv sync --frozen
       - name: Install Chromium + System-Abhängigkeiten
         run: uv run playwright install --with-deps chromium
+      # A fixed 4 workers (the hosted runner's vCPUs): each one starts its own Chromium.
       - name: Browser tests
         run: uv run pytest -m "browser and not perf" -n 4 --dist worksteal

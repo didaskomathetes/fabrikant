@@ -10,6 +10,7 @@ IMAGE="${GITLAB_TEST_IMAGE:-gitlab/gitlab-ce@sha256:d3727f8b1a1ee6de44916bb9113f
 NAME="${GITLAB_TEST_NAME:-fabrikant-gitlab-test}"
 PORT="${GITLAB_TEST_PORT:-8929}"
 TIMEOUT_S="${GITLAB_TEST_TIMEOUT_S:-900}"
+POLL_S="${GITLAB_TEST_POLL_S:-2}" # between two readiness checks
 URL="http://127.0.0.1:${PORT}"
 
 up() {
@@ -31,7 +32,7 @@ up() {
       echo "GitLab did not become ready" >&2
       exit 1
     fi
-    sleep 2
+    sleep "$POLL_S"
   done
   # The token goes in over stdin so that it does not appear in a process list.
   printf '%s' "$token" | docker exec -i "$NAME" sh -c 'T=$(cat) gitlab-rails runner "
