@@ -450,6 +450,14 @@ def test_poll_stale_when_no_parts_and_old(monkeypatch):
     assert r["retryable"] is True
 
 
+def test_poll_not_stale_when_stale_after_zero(monkeypatch):
+    """ADR 0081: `stale_after: 0` is the explicit opt-out — an old message must not fail as stale."""
+    old = 1_000_000_000  # weit in der Vergangenheit
+    r = _poll_v1(monkeypatch, [_v1_msg(finish=None, parts=[], created=old)], stale_after=0)
+    assert r["status"] == "running"
+    assert r.get("retryable") is not True
+
+
 def test_poll_running_on_tool_calls_finish(monkeypatch):
     r = _poll_v1(monkeypatch, [_v1_msg(finish="tool-calls", parts=[], created=1e12)])
     assert r["status"] == "running"
