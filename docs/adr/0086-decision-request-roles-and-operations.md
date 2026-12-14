@@ -48,8 +48,8 @@ ADR 0030: "operator" means `operator` or above.
 | `project_change unarchive` | admin (open) | one | any (open) | approve/reject |
 | `project_change purge` (later, #486) | admin | one (open) | UI, CLI only; never MCP | approve/reject |
 | `memory_change create`, `update`, `expire` | operator (open) | one | any | approve/reject |
-| `memory_change seal` | admin | one | open | approve/reject |
-| `memory_change unseal` | admin (open) | four eyes | open | approve/reject |
+| `memory_change seal` | admin | one | UI, CLI; agents (MCP, chat) only if enabled | approve/reject |
+| `memory_change unseal` | admin | four eyes | UI, CLI only | approve/reject |
 | `memory_change erase` (later, #486) | admin (open) | open | UI, CLI only (open) | approve/reject |
 | `egress_change add` | admin | one | any | approve/reject |
 | `egress_change remove`, `deactivate`, `reactivate` | admin (open) | one | any (open) | approve/reject |
@@ -89,14 +89,14 @@ Unchanged, listed for completeness:
 Not decided. Each has a recommendation.
 
 1. **Roles not decided** (rows marked "(open)"). Recommendation: admin for `project_change change` and `unarchive`,
-   for every `egress_change` operation (`reactivate` widens access), for `unseal` and `erase`; `operator` for
+   for every `egress_change` operation (`reactivate` widens access) and for `erase` (`unseal` is decided: admin);
+   `operator` for
    ordinary `spec_change` and `memory_change` operations.
 2. **Which `spec_change` fields need admin** beyond host and `trusted` steps? Recommendation: repository binding
    (`root`, `github`/`hosting`), credential paths (`github_env_file`), and creating or removing a project's only
    spec.
-3. **Sources of `seal` and `unseal`.** Issue #483 lets agents and MCP create requests; the sealing proposal in PR
-   #394 lets only a human admin create them, in UI or CLI. Recommendation: UI and CLI only, settled in the sealing
-   ADR.
+3. **Sources of `seal` and `unseal`. Decided (2026-12-14):** `unseal` from UI and CLI only. `seal` also from agents,
+   only if the installation enables it (off by default); details in the sealing ADR (#394).
 4. **Sources of `erase`, `unarchive` and egress `remove`/`deactivate`/`reactivate`; quorum of `purge` and `erase`.**
    Recommendation: `erase` as `purge` (UI and CLI, never MCP); four eyes for both, decided in the erasure ADR (#486);
    the others like their kind.
@@ -108,5 +108,6 @@ Not decided. Each has a recommendation.
 8. **Local trust without Docker:** with `auth: none` the local operator is admin by convention (ADR 0078 decision 5),
    so an admin requirement decides nothing there. Recommendation: treat it as a record of who approved; a proven
    human principal is #341.
-9. **May the chat copilot create `project_change` or `egress_change` requests** (#516)? Recommendation: not at
-   first; if so, rename its write tool `create_spec_change` and state the permission change.
+9. **May the chat copilot create `project_change` or `egress_change` requests** (#516)? `project_change`: **decided
+   yes** (2026-12-14, ADR 0090); its write tool is renamed or a second one added, and the permission change stated.
+   `egress_change` is open; recommendation: not at first.
