@@ -9,6 +9,10 @@ persistence amendments to ADR 0004 and ADR 0019.
 **Issues:** #86 (remaining file state; several instances on one database),
 #51 (lease-based reaper), #70 (durable queue), epic #114.
 
+**Terminology:** an *instance* in this ADR is a server process sharing one database. It is not the separately
+identified installation of #487 (own `FABRIKANT_INSTANCE` id, own database, same target repository); that
+ownership rule is not decided here.
+
 ## Context
 
 After ADR 0034, runs live in one SQL store, but coordination does not: run slots
@@ -96,7 +100,12 @@ order:
 | Users | `state/users.json` (`auth.py`) | `users` table (scrypt hash + role); sessions stay in-memory per process and need their own multi-instance decision in that follow-up |
 | Agent state | `STATE_DIR/agent/<project>/` (`agent_state.py`) | store blobs per project/file; the copies inside a worktree remain files by design (`seed`/`merge_back`) |
 | Slack cursors | `STATE_DIR/slack/<project>__<loop>.json` (`slack.py`) | store state per loop with conditional cursor advance (decision 3) |
+| Trigger health | `state/trigger-health.json` (`trigger_health.py`, ADR 0077) | store entries per project/loop/trigger; ADR 0077 records this move as pending on #86 |
 | Spec proposals | replaced by `spec_change` decision requests in the store (ADR 0078 stage 3); `spec_proposals.py` only migrates legacy files once | no ongoing state to move; retire the legacy migration module separately once its archive is no longer needed |
+
+**Credentials** were excluded from the move into the database until they have their own design (#477). The `users`
+table is not such a case: it holds salted password hashes, which are only verified and never read back, so it moves
+with the other state. Tokens and keys that must be read back stay out of scope here.
 
 Decisions 2–4 (slots, scheduler, worktrees) are likewise follow-up
 implementations under #86/#70, not part of the pause/branch step: until they
