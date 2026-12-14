@@ -9,9 +9,9 @@ Jobs run in the repository root (no `working-directory`).
 ## Jobs
 
 - `test`: `uv sync --frozen`, then workflow lint (`actionlint` with `shellcheck`, all workflows), `scripts/lint.sh`
-  (ruff check + format, pyright, bandit from severity medium), JS lint (Biome, `biome.json`, only
-  `src/fabrikant/web/app.js`; errors block, warnings don't), a dependency audit (`pip-audit` against the locked
-  environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
+  (ruff check + format, pyright, bandit from severity medium), JS lint (Biome, `biome.json`:
+  `src/fabrikant/web/**/*.js` except `vendor/`; errors block, warnings don't), a dependency audit
+  (`pip-audit` against the locked environment), `fabrikant validate --offline projects/*.fabrikant.yaml`
   (specs incl. vars/templates, without the host-dependent `root` check) and
   `pytest -m "not browser and not perf" -n auto --dist worksteal` (parallel via pytest-xdist, with `--cov=fabrikant`;
   coverage gate `fail_under = 90` in `pyproject.toml`; `worksteal` lets an idle worker take queued tests from a busy
