@@ -153,6 +153,17 @@ class CodexBackend(OneShotCliBackend):
             cmd += ["--model", self.model]
         return cmd
 
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Live view: completed items and the latest cumulative `turn.completed` usage so far."""
+        ev = self._read_events(out)
+        return {
+            "text": ev.text.strip(),
+            "tokens": ev.tokens.as_poll(),
+            "cost": 0.0,
+            "tools": [c["tool"] for c in ev.tool_calls],
+            "tool_calls": ev.tool_calls,
+        }
+
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         ev = self._read_events(out)
         base = {

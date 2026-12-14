@@ -109,6 +109,28 @@ def parse_stream(out: str) -> tuple[dict | None, list[dict]]:
     return result, calls
 
 
+def _stream_text(out: str) -> str:
+    """Assistant text blocks of a stream-json run so far (joined, in stream order).
+
+    For the live view while running: a text block is a model output, so its first
+    appearance marks the first token even before the `result` line (which carries
+    the token totals) arrives."""
+    texts: list[str] = []
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+    return "\n".join(texts).strip()
+
+
 class ClaudeCodeBackend(OneShotCliBackend):
     """Agent-Adapter: Claude Code CLI (`claude -p`, headless Print-Mode)."""
 
@@ -173,6 +195,19 @@ class ClaudeCodeBackend(OneShotCliBackend):
         # Default containment: `acceptEdits` + `--allowedTools Bash` lets the agent
         # edit files in the workdir and run shell commands.
         return [*cmd, "--permission-mode", "acceptEdits", "--allowedTools", "Bash"]
+
+    def _parse_partial(self, out: str, err: str) -> dict:
+        """Live view: tool calls and assistant text so far; token totals only with the
+        `result` line (this adapter does not aggregate per-turn usage from the stream)."""
+        d, calls = parse_stream(out)
+        parsed = self._parse(out, err, 0) if isinstance(d, dict) else {}
+        return {
+            "text": str(parsed.get("text") or "") or _stream_text(out),
+            "tokens": parsed.get("tokens") or TokenCounts().as_poll(),
+            "cost": float(parsed.get("cost") or 0.0),
+            "tools": [c["tool"] for c in calls],
+            "tool_calls": calls,
+        }
 
     def _parse(self, out: str, err: str, returncode: int) -> dict:
         d, calls = parse_stream(out)

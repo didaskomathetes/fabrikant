@@ -779,6 +779,27 @@ def parse_egress_counts(lines: Iterable[str]) -> EgressCounts:
     return counts
 
 
+# The host label comes from untrusted agent traffic: only the first hosts seen by this
+# process keep their own series, all further ones are summed as "other".
+EGRESS_HOST_LABEL_LIMIT = 100
+EGRESS_OTHER_HOST_LABEL = "other"
+_host_labels: set[str] = set()
+
+
+def _bounded_by_host(counts: Mapping[str, int]) -> dict[str, int]:
+    """`counts` with hosts beyond :data:`EGRESS_HOST_LABEL_LIMIT` summed as "other".
+
+    A host keeps the label it was first given, so its counter never moves to "other"
+    later. Not locked: :func:`prometheus_text` serializes the scrapes."""
+    out: dict[str, int] = {}
+    for host, n in counts.items():
+        if host not in _host_labels and len(_host_labels) < EGRESS_HOST_LABEL_LIMIT:
+            _host_labels.add(host)
+        label = host if host in _host_labels else EGRESS_OTHER_HOST_LABEL
+        out[label] = out.get(label, 0) + n
+    return out
+
+
 def render_prometheus(log_paths: Iterable[Path]) -> str:
     """Egress request/denied counters per host over the given proxy logs (missing/unreadable logs are skipped)."""
     total = EgressCounts()
@@ -792,6 +813,7 @@ def render_prometheus(log_paths: Iterable[Path]) -> str:
             total.requests[host] = total.requests.get(host, 0) + n
         for host, n in found.denied.items():
             total.denied[host] = total.denied.get(host, 0) + n
+    total = EgressCounts(_bounded_by_host(total.requests), _bounded_by_host(total.denied))
     return "\n".join(
         [
             metrics.render_samples(
@@ -828,10 +850,11 @@ _prom_lock = threading.Lock()
 
 
 def reset_prometheus_cache() -> None:
-    """Discard the cached egress Prometheus text (tests, admin hooks)."""
+    """Discard the cached egress Prometheus text and host labels (tests, admin hooks)."""
     global _prom_cache
     with _prom_lock:
         _prom_cache = None
+        _host_labels.clear()
 
 
 def prometheus_text() -> str:

@@ -1384,3 +1384,18 @@ def test_agent_poll_interval_backs_off_to_the_maximum(monkeypatch, running_polls
     low, high = agent_step._POLL_INTERVAL_MIN_S, agent_step._POLL_INTERVAL_MAX_S
     assert sleeps == [min(high, low * 2**n) for n in range(running_polls)]
     assert running_polls == 1 or sleeps[-1] == high
+
+
+@pytest.mark.parametrize(("first_status", "observed"), [("running", 1), ("done", 0)])
+def test_agent_ttft_only_from_a_running_poll(monkeypatch, first_status, observed):
+    """Output first seen on the terminal poll would time the whole session, not the first token."""
+    seen: list[float] = []
+    monkeypatch.setattr(agent_step.metrics, "observe_agent_time_to_first_token", lambda *a: seen.append(a[-1]))
+    monkeypatch.setattr(agent_step.time, "sleep", lambda _s: None)
+    done = {"status": "done", "text": "hi", "tokens": {"input": 1, "output": 1}, "cost": 0.0, "tools": []}
+    fake = _FakeBackend([{**done, "status": first_status}, done])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    step = {"name": "agent", "backend": "opencode", "prompt": "hi", "endpoint": "http://e", "model": "ollama/m"}
+    res = agent_step._step_agent({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}, step, lambda m: None)
+    assert res["ok"] is True
+    assert len(seen) == observed

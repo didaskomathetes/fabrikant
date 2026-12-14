@@ -836,6 +836,56 @@ def test_reader_failure_is_raised_instead_of_returning_truncated_output():
         _PipeDrain(cast(subprocess.Popen, proc)).result()
 
 
+def test_poll_running_exposes_live_partial_view(tmp_path):
+    """ADR 0088: while running, `poll` exposes the cumulative-so-far text/tools/tokens
+    from `_parse_partial` — live metrics must not wait for the terminal result."""
+
+    class _LiveBackend(OneShotCliBackend):
+        name = "live"
+
+        def _cli(self) -> str:
+            return sys.executable
+
+        def _build_cmd(self) -> list[str]:
+            script = (
+                "import sys, time; sys.stdin.read();"
+                "sys.stdout.write('hello-live\\n'); sys.stdout.flush(); time.sleep(30)"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse_partial(self, out: str, err: str) -> dict:
+            if "hello-live" not in out:
+                return {}
+            return {
+                "text": "hello-live",
+                "tokens": {"input": 3, "output": 1, "cache_read": 0, "cache_write": 0},
+                "tools": ["shell"],
+                "tool_calls": [{"tool": "shell"}],
+                "bogus": "not exposed",
+            }
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done", "text": out}
+
+    be = _LiveBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    try:
+        result = {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = be.poll(sid, str(tmp_path))
+            if result["status"] == "running" and result.get("text") == "hello-live":
+                break
+            time.sleep(0.05)
+        assert result["status"] == "running" and result["text"] == "hello-live"
+        assert result["tools"] == ["shell"] and result["tool_calls"] == [{"tool": "shell"}]
+        assert result["tokens"] == {"input": 3, "output": 1, "cache_read": 0, "cache_write": 0}
+        assert "bogus" not in result  # only the live-view keys are exposed
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
 def test_exchange_execution_delegates_diagnostics_to_the_transport():
     def boom(session_id):
         raise RuntimeError("down")

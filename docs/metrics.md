@@ -42,7 +42,7 @@ they restart at zero with the process):
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `fabrikant_agent_tool_calls_total` | counter | `backend`, `model`, `tool` | tool calls the agent step recorded, per tool |
-| `fabrikant_agent_time_to_first_token_seconds` | histogram | `backend`, `model` | seconds from session start until first model output (text or tool call) |
+| `fabrikant_agent_time_to_first_token_seconds` | histogram | `backend`, `model` | seconds from session start until first model output (text, tool call or output token), measured at the poll that sees it; not recorded if first seen when the session has already ended |
 
 Together these answer *which model is slow, flaky or expensive*: compare p95 step duration,
 failure share and tokens per `backend`/`model`.
@@ -51,7 +51,7 @@ failure share and tokens per `backend`/`model`.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total` |
+| `fabrikant_egress_requests_total` | counter | `host` | proxied (allowed) requests per host, parsed from the proxy log; refused attempts are subtracted and counted only in `fabrikant_egress_denied_total`. The first 100 distinct hosts keep their own label, further ones are summed as `other` (also for denials) |
 | `fabrikant_egress_denied_total` | counter | `host` | requests the allowlist refused, per host (injection signal, cf. ADR 0051) |
 
 **No bytes per host yet:** the proxy log has no transfer sizes (ADR 0088, #284). The counts are

@@ -27,11 +27,14 @@ explicit follow-ups, not part of this decision.
    exist only in the session log / poll loop. The agent step increments process counters
    (`fabrikant_agent_tool_calls_total{backend,model,tool}`) and a TTFT histogram
    (`fabrikant_agent_time_to_first_token_seconds{backend,model}`) at the points where it
-   already records tool-call events and polls. Metrics recording never raises into the
+   already records tool-call events and polls. The one-shot CLI backends parse their output so far on each
+   poll, so their tool calls and first output are seen while they run. Metrics recording never raises into the
    step. These restart at zero per process, like the existing reaper counter.
 3. **Egress: requests and denials per host, from the proxy log.** `fabrikant.egress` parses the
    logs of both proxies (TTL-cached like the KPI export) and exports
    `fabrikant_egress_requests_total{host}` and `fabrikant_egress_denied_total{host}`.
+   The host comes from untrusted traffic: the first 100 distinct hosts keep their own label, the
+   rest are summed as `other`.
    **Bytes per host are not exported:** the Tinyproxy log has no transfer sizes, and request
    counts are not read as bytes. That criterion of #284 stays open until the egress proxy of
    #484 (currently Squid, which logs transferred bytes) is in place. On Kubernetes the proxy

@@ -661,3 +661,21 @@ def test_default_log_paths_ignore_broken_egress_env(runs_dir, monkeypatch):
     paths = egress._default_log_paths()
     assert [p.name for p in paths] == ["tinyproxy.log", "tinyproxy.log"]
     assert paths[0].parent.parent.name == "egress" and paths[1].parent.parent.name == "egress-chat"
+
+
+def test_render_prometheus_egress_caps_host_labels(tmp_path, monkeypatch):
+    """Untrusted hosts beyond the limit share one series; a labelled host keeps its label."""
+    egress.reset_prometheus_cache()
+    monkeypatch.setattr(egress, "EGRESS_HOST_LABEL_LIMIT", 2)
+    line = "CONNECT   Nov 07 22:51:04.029 [1]: Request (file descriptor 5): CONNECT {}:443 HTTP/1.1"
+    log = tmp_path / "tinyproxy.log"
+    log.write_text("".join(line.format(h) + "\n" for h in ("a.org", "b.org", "c.org", "d.org")))
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_requests_total{host="a.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 2' in text
+    assert "c.org" not in text
+    log.write_text(line.format("z.org") + "\n" + line.format("b.org") + "\n")
+    text = egress.render_prometheus([log])
+    assert 'fabrikant_egress_requests_total{host="b.org"} 1' in text
+    assert 'fabrikant_egress_requests_total{host="other"} 1' in text
+    egress.reset_prometheus_cache()

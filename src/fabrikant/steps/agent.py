@@ -158,6 +158,13 @@ def _tool_name(tool: object) -> str:
     return "tool"
 
 
+def _has_model_output(last: dict) -> bool:
+    """True once a poll shows model output: text, a tool call or output tokens."""
+    return bool(
+        str(last.get("text") or "").strip() or last.get("tools") or TokenCounts.from_poll(last.get("tokens")).output > 0
+    )
+
+
 def _record_agent_messages(
     lg, msgs: list[dict], recorded_n: int, step_name: str, flush: bool = False, backend: str = "", model: str = ""
 ) -> int:
@@ -543,9 +550,12 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
                     # Stream the conversation to the run log (newly completed messages).
                     messages = be.transcript(sid, workdir)
                     progress.observe(messages, last)
-                    if not ttft_recorded and (messages or last.get("tools") or str(last.get("text") or "").strip()):
+                    if not ttft_recorded and _has_model_output(last):
                         ttft_recorded = True
-                        metrics.observe_agent_time_to_first_token(backend_name, model, time.time() - t0)
+                        # First seen on the terminal poll, the elapsed time is the session
+                        # duration, not the time to the first token: not recorded.
+                        if last.get("status") not in ("done", "failed"):
+                            metrics.observe_agent_time_to_first_token(backend_name, model, time.time() - t0)
                     emitted_n = _emit_new_agent_messages(emit, messages, emitted_n)
                     if lg is not None:
                         recorded_n = _record_agent_messages(

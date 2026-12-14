@@ -631,3 +631,20 @@ def test_builtin_provider_refusal_names_opencode_ai():
     res = be._annotate_refusal({"status": "failed", "text": "TypeError: ERR_PROXY_TUNNEL: 403 Filtered"})
     assert OPENCODE_BUILTIN_HOST in res["text"] and egress.ALLOWLIST_VAR in res["text"]
     assert OpenCodeCliBackend()._egress_host() == ""  # no config yet: the hint names only the setting
+
+
+def test_parse_partial_exposes_text_tools_and_tokens_while_running():
+    """Live view (ADR 0088): text/tool parts and `step-finish` token sums so far."""
+    out = "\n".join(
+        [
+            _event("step_start", type="step-start"),
+            _event("tool_use", type="tool", tool="read"),
+            _event("step_finish", type="step-finish", cost=0.25, tokens={"input": 100, "output": 5}),
+            _event("text", type="text", text="working"),
+        ]
+    )
+    partial = OpenCodeCliBackend(model="lan/qwen")._parse_partial(out, "")
+    assert partial["text"] == "working"
+    assert partial["tools"] == ["read"] and partial["tool_calls"][0]["tool"] == "read"
+    assert partial["tokens"] == {"input": 100, "output": 5, "cache_read": 0, "cache_write": 0}
+    assert partial["cost"] == 0.25 and partial["model_calls"] == 1
