@@ -25,7 +25,10 @@ def _catalog(lang: str) -> dict[str, str]:
 
 
 def _app_js() -> str:
-    return "\n".join((WEB_DIR / name).read_text(encoding="utf-8") for name in ("app.js", "dashboard.js"))
+    """Alle First-Party-Skripte in der Lade-Reihenfolge von index.html (ohne vendor/)."""
+    html = _index_html()
+    srcs = re.findall(r'<script src="/([^"]+)"></script>', html)
+    return "\n".join((WEB_DIR / s).read_text(encoding="utf-8") for s in srcs if not s.startswith("vendor/"))
 
 
 def _index_html() -> str:

@@ -109,7 +109,7 @@ function openDashboard(route) {
   dash.route = route;
   if (changed) dash.data = null;
   renderDashboard();
-  loadDashboard();
+  void loadDashboard();
 }
 
 function closeDashboard() {
@@ -312,7 +312,7 @@ function dashRedrawTable() {
 function onDashboardClick(e) {
   const el = e.target.closest("[data-act]");
   if (!el) return;
-  if (el.dataset.act === "dash-reload") loadDashboard();
+  if (el.dataset.act === "dash-reload") void loadDashboard();
   if (el.dataset.act === "dash-sort") {
     dash.desc = dash.sort === el.dataset.key ? !dash.desc : true;
     dash.sort = el.dataset.key;
