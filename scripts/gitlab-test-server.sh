@@ -31,7 +31,7 @@ up() {
       echo "GitLab did not become ready" >&2
       exit 1
     fi
-    sleep 10
+    sleep 2
   done
   # The token goes in over stdin so that it does not appear in a process list.
   printf '%s' "$token" | docker exec -i "$NAME" sh -c 'T=$(cat) gitlab-rails runner "

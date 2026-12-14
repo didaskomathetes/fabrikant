@@ -150,14 +150,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
           install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$HOME/.local/bin/helm"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build the stand-in sandbox image and the fabrikant image (proxy config, isolation gate)
+      # The stand-in sandbox image and the fabrikant image (proxy config, isolation gate) are built while the
+      # cluster comes up. Each build is waited for by its own PID, so a failed one fails the step.
+      - name: Build the images and create the cluster (Calico, restricted namespace, images loaded)
         run: |
-          docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub
-          docker build -t "$FABRIKANT_TEST_K8S_GATE_IMAGE" .
-      - name: Create the cluster (Calico, restricted namespace, images loaded)
-        run: >-
-          bash scripts/kind-cluster.sh up "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE"
-          "$FABRIKANT_TEST_K8S_IMAGE" "$FABRIKANT_TEST_K8S_GATE_IMAGE"
+          docker build -t "$FABRIKANT_TEST_K8S_IMAGE" tests/sandbox_stub &
+          stub=$!
+          docker build -t "$FABRIKANT_TEST_K8S_GATE_IMAGE" . &
+          gate=$!
+          bash scripts/kind-cluster.sh create "$KIND_CLUSTER"
+          wait "$stub"
+          wait "$gate"
+          bash scripts/kind-cluster.sh load "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE" \
+            "$FABRIKANT_TEST_K8S_IMAGE" "$FABRIKANT_TEST_K8S_GATE_IMAGE"
       - name: Isolate the step namespace (chart, helm test) and create one without policies
         run: >-
           bash scripts/kind-cluster.sh isolate "$KIND_CLUSTER" "$FABRIKANT_TEST_K8S_NAMESPACE"
@@ -228,4 +233,4 @@ jobs:
       - name: Install Chromium + System-Abhängigkeiten
         run: uv run playwright install --with-deps chromium
       - name: Browser tests
-        run: uv run pytest -m browser
+        run: uv run pytest -m browser -n 4 --dist worksteal
