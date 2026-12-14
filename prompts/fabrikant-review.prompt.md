@@ -12,7 +12,7 @@ final message is the verdict — nothing else.
 ## Evaluation standard (AGENTS.md, inline — the one-shot backend does not read files)
 Your assessment follows the project rules:
 - Linting + type checking + SAST green (`scripts/lint.sh`: ruff, pyright, bandit; type hints, no `Any` abuse)
-- Tests: 80%+ coverage goal; all logic + edge cases tested (getters/setters excepted)
+- Tests: 90%+ coverage goal; all logic + edge cases tested (getters/setters excepted)
 - Docs: public functions/classes/modules documented — short, up to date
 - Do not remove tests because they are red — fix the code or the test
 - Change specs/ADRs only with explicit confirmation

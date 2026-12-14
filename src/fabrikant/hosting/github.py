@@ -39,6 +39,7 @@ from .base import (
     PullRequest,
     PushCredential,
     RepoRef,
+    RequiredChecks,
     Review,
     SignedPush,
 )
@@ -212,6 +213,64 @@ mutation($id: ID!, $head: GitObjectID!) {
   }
 }
 """
+
+
+# -- required checks (GraphQL `statusCheckRollup` of the head; `isRequired` needs no admin permission) -----------
+# The first `_CHECKS_WINDOW` check runs and statuses of the head: a repository with more checks on one commit is
+# read partially (a red required check beyond the window is then found by the merge API instead).
+_CHECKS_WINDOW = 100
+_REQUIRED_CHECKS_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+      commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
+        __typename
+        ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
+        ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
+      }} }} }} }} }}
+    }}
+  }}
+}}
+"""
+_CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is still running
+# CheckConclusionState values that are a red result. CANCELLED is not: a superseded run (a concurrency group) is
+# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either.
+_CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+_STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
+_STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+
+
+def _check_state(node: dict) -> tuple[str, bool, bool]:
+    """(name, failed, pending) of one ``statusCheckRollup`` context (a ``CheckRun`` or a ``StatusContext``)."""
+    if node.get("__typename") == "StatusContext":
+        state = str(node.get("state") or "")
+        return str(node.get("context") or ""), state in _STATUS_FAILED, state in _STATUS_PENDING
+    pending = str(node.get("status") or "") != _CHECK_RUN_COMPLETED
+    return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
+
+
+def _required_checks_from(pr: dict) -> RequiredChecks:
+    """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
+
+    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red."""
+    nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
+    commit = nodes.get("commit") or {}
+    contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
+    failed: set[str] = set()
+    pending: set[str] = set()
+    for node in contexts:
+        if not isinstance(node, dict) or node.get("isRequired") is not True:
+            continue
+        name, is_failed, is_pending = _check_state(node)
+        if is_failed:
+            failed.add(name)
+        if is_pending:
+            pending.add(name)
+    return RequiredChecks(
+        head_sha=str(commit.get("oid") or ""),
+        failed=tuple(sorted(failed - pending)),
+        pending=tuple(sorted(pending)),
+    )
 
 
 def _graphql_errors(res: Any) -> str:
@@ -422,6 +481,9 @@ class GitHubProvider(Provider, SignedPush):
             raise EnqueueRejected(errors)
         payload = ((res or {}).get("data") or {}).get("enqueuePullRequest") or {}
         return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
+
+    def required_checks(self, ref, number):
+        return _required_checks_from(self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY))
 
     def _repo_vars(self, ref: str) -> dict[str, Any]:
         r = self.parse_repo(ref)

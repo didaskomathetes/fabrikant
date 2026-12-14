@@ -1,0 +1,168 @@
+"""Project/spec/template endpoints for the HTTP API.
+
+Extracted from :class:`fabrikant.server.FabrikantHandler` (issue: split the god
+class): the handler composes this mixin, so ``ROUTES`` references keep
+resolving unchanged."""
+
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+
+import yaml
+
+from . import branches, pause
+from .chat import wake_decided_runs
+from .i18n import t
+from .i18n import t as _t
+from .server_handler_base import HandlerBase
+from .spec_expand import _load_template
+from .specs import SpecConflict, SpecUpdate, load_projects, load_spec_raw, save_spec, spec_hash, spec_path
+
+
+class ProjectEndpointsMixin(HandlerBase):
+    """Projects, specs, templates, branches and loop state endpoints."""
+
+    def _get_projects(self) -> None:
+        """GET /api/projects"""
+        self._json(self._projects_payload())
+
+    def _get_spec_file(self, name: str) -> None:
+        """GET /api/projects/<name>/spec.yaml"""
+        # The path comes from the loaded project, never from the request.
+        spec = load_projects().get(name)
+        p = Path(spec["_path"]) if spec else None
+        if p and p.is_file():
+            body = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/yaml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+        else:
+            self._json({"error": t("api.unknown_project")}, 404)
+
+    def _get_spec(self, name: str) -> None:
+        """GET /api/projects/<name>/spec[?raw=1]"""
+        specs = load_projects()
+        if name not in specs:
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        # The path comes from the loaded project, never from the request.
+        p = Path(specs[name]["_path"])
+        if self._query_params().get("raw") == "1":
+            # Raw (non-expanded) spec as draft source for the
+            # UI graph editor: vars literal, use:/insert: un-inlined, all
+            # loop keys preserved. + _hash for the optimistic lock.
+            if not p.is_file():
+                self._json({"error": t("api.unknown_project")}, 404)
+                return
+            raw = load_spec_raw(p)
+            raw["_hash"] = spec_hash(p)
+            self._json(raw)
+        else:
+            expanded = dict(specs[name])
+            expanded["_hash"] = spec_hash(p)
+            self._json(expanded)
+
+    def _get_branches(self, name: str) -> None:
+        """GET /api/projects/<name>/branches"""
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        repo = spec.get("repo") or {}
+        b = branches.list_branches(spec["root"]) if repo else []
+        self._json({"branches": b, "current": repo.get("branch", "-")})
+
+    def _get_template_params(self, tname: str) -> None:
+        """GET /api/templates/<name>/params[?project=]"""
+        # Template parameters (params block) for the UI graph editor:
+        # shows which with: keys a template knows + their defaults.
+        # ?project=<name> → template resolution as in expansion
+        # (project-local <spec folder>/templates take precedence).
+        q = self._query_params()
+        proj = q.get("project")
+        if proj and proj not in load_projects():
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        proj_path = spec_path(proj) if proj else None
+        try:
+            tpl = _load_template(tname, proj_path)
+        except (ValueError, OSError, yaml.YAMLError) as e:
+            self._json({"error": str(e)}, 404)
+            return
+        self._json({"name": tname, "params": tpl.get("params") or {}})
+
+    def _post_state(self, name: str) -> None:
+        """POST /api/projects/<name>/state"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        loop = str(payload.get("loop") or "") or None
+        try:
+            res = pause.set_state(
+                name,
+                loop,
+                str(payload.get("state", "")),
+                until=payload.get("until"),
+                actor=self._audit_actor,
+            )
+        except pause.UnknownTargetError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        if res["state"] != pause.DISABLED:  # runs whose decided request found the loop disabled are woken now
+            wake_decided_runs(name, loop)
+        self._json({"ok": True, **res})
+
+    def _post_branch(self, name: str) -> None:
+        """POST /api/projects/<name>/branch"""
+        payload = self._read_json()
+        if payload is None:
+            return
+        branch = str(payload.get("branch", "")).strip()
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        if not spec.get("repo"):
+            self._json({"error": t("api.no_repo")}, 400)
+            return
+        if not branch:
+            self._json({"error": t("api.branch_required")}, 400)
+            return
+        available = branches.list_branches(spec["root"])
+        if available and branch not in available:
+            self._json({"error": t("api.branch_missing", branch=branch, available=", ".join(available))}, 400)
+            return
+        branches.save_override(name, branch)
+        self._json({"ok": True, "project": name, "branch": branch})
+
+    def _put_spec(self, name: str) -> None:
+        """PUT /api/projects/<name>/spec (graph view): merge loops per loop, delete loops, update top-level fields.
+
+        Validation, atomic write and optimistic lock live in specs.save_spec (comments are preserved)."""
+        payload = self._read_json()
+        if payload is None:
+            return
+        base_hash = payload.get("base_hash")
+        if base_hash is not None and not isinstance(base_hash, str):
+            self._json({"error": _t("server.base_hash_must_be_a")}, 400)
+            return
+        try:
+            update = SpecUpdate.from_payload({k: v for k, v in payload.items() if k != "base_hash"})
+            saved = save_spec(name, update, base_hash=base_hash)
+        except KeyError:
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        except SpecConflict as e:
+            self._json({"error": str(e)}, 409)
+            return
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "project": name, "spec": saved})

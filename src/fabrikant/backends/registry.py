@@ -11,6 +11,9 @@ Every adapter implements `create(step, endpoint, model, stale_after)`
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
+
 from .. import sandbox
 from ..i18n import t
 from .claude_code import ClaudeCodeBackend
@@ -36,8 +39,19 @@ SANDBOX_ADAPTERS: dict[str, type[AgentBackend]] = {
 }
 
 
+# Deployment default for agent steps that name no backend.
+BACKEND_ENV_VAR = "FABRIKANT_AGENT_BACKEND"
+
+
 def known_backends() -> list[str]:
     return sorted(ADAPTERS)
+
+
+def agent_backend_name(step: Mapping[str, object]) -> str:
+    """The agent step's backend: ``step['backend']``, else ``FABRIKANT_AGENT_BACKEND``; "" when neither is set.
+
+    "" means the agent step runs its legacy ``cmd`` (a shell command on the host)."""
+    return str(step.get("backend") or os.environ.get(BACKEND_ENV_VAR, "")).strip()
 
 
 def create_backend(backend_name: str, step: dict, endpoint: str, model: str, stale_after: int) -> AgentBackend:
