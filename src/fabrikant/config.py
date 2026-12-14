@@ -226,7 +226,7 @@ HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
-# Agent conversation in the run log (runs/<project>/<id>.log): caps so that large
+# Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
 AGENT_LOG_PROMPT_CAP = 2000  # characters of the agent prompt (input)
 AGENT_LOG_TEXT_CAP = 400  # characters per assistant message (text part)
@@ -545,6 +545,19 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_CHECKPOINT_DIR",
         _R,
         "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_STORE",
+        _R,
+        "Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run "
+        "store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `file`",
+    ),
+    EnvVar(
+        "FABRIKANT_RUN_LOG_DIR",
+        _R,
+        "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
         "the runs directory",
     ),
     EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),

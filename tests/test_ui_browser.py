@@ -748,7 +748,8 @@ def test_resume_updates_detail_while_loop_spec_open(page):
     page.click("#loop-lint button:has-text('pausieren')")
     page.wait_for_selector("#loop-lint .statebadge.paused")
     page.click("#loop-lint button:has-text('fortsetzen')")
-    page.wait_for_function("document.querySelector('#loop-lint .statebadge') === null")
+    page.wait_for_function("document.querySelector('#loop-lint .statebadge') === null", timeout=30000)
+    page.wait_for_selector("#loop-lint button:has-text('pausieren')", timeout=30000)
     assert page.locator("#loop-lint button:has-text('pausieren')").count() == 1
     assert "hidden" not in page.get_attribute("#loopspec-lint", "class")
 

@@ -103,7 +103,7 @@ def _require_status(raw: dict, run_id: str, status: RunStatus) -> None:
 
 
 def valid_run_id(run_id: str) -> bool:
-    """Run ids reach paths and the log file name (`runs/<project>/<id>.log`, archive paths) → reject path traversal."""
+    """Run ids reach paths, the file log name (`runs/<project>/<id>.log`) and run-log keys → reject path traversal."""
     return bool(run_id) and "/" not in run_id and "\\" not in run_id and ".." not in run_id
 
 

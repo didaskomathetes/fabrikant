@@ -84,6 +84,8 @@ from .runschema import (
     run_checkpoints,
     run_events,
     run_leases,
+    run_log_chunks,
+    run_log_heads,
     run_vars,
     runs,
     spec_snapshots,
@@ -114,6 +116,18 @@ _WRITE_OPTION = "fabrikant_write"  # execution option: begin the transaction as 
 class InvalidRecordError(RunStoreError):
     """The record cannot be mapped into the relational schema (unknown field, wrong type,
     DB constraint violated). Nothing is written."""
+
+
+class RunLogTooLargeError(RunStoreError):
+    """An append would grow the run log beyond the cap checked under the head lock (ADR 0083).
+
+    Carries the would-be ``size`` and the ``limit`` so the run-log port can report them (and translate
+    to its own :class:`~fabrikant.runlog.RunLogTooLarge`). Nothing of the append lands."""
+
+    def __init__(self, size: int, limit: int):
+        super().__init__(f"run log would grow to {size} bytes, above the limit of {limit} bytes")
+        self.size = size
+        self.limit = limit
 
 
 # ---------------------------------------------------------------- Record → rows
@@ -773,6 +787,147 @@ class SqlRunStore(BaseRunStore):
         where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
         with self.write_tx() as conn:
             conn.execute(delete(run_artifact_chunks).where(where))
+
+    # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
+    def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:
+        """Append ``data`` to the run's log, serialised on its head row; returns the new total byte size.
+
+        One transaction: ``INSERT … ON CONFLICT DO NOTHING`` creates the head (two concurrent first
+        appends cannot both insert — the loser waits, then locks the winner's row below), then
+        ``SELECT … FOR UPDATE`` serialises every append. The size cap is checked under that lock, so
+        concurrent appends cannot both pass it. Appends coalesce into the tail chunk while it is below
+        ``chunk_bytes`` — a log line does not become a row — and each new chunk stores its byte
+        ``start_offset``. A head stored under another project is the caller's error
+        (:class:`RunStoreError`); beyond the cap nothing lands (:class:`RunLogTooLargeError`)."""
+        if chunk_bytes <= 0:
+            raise RunStoreError(f"chunk_bytes must be positive, not {chunk_bytes}")
+        with self.write_tx() as conn:
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            conn.execute(
+                dialect_insert(run_log_heads)
+                .values(run_id=run_id, project=project, next_seq=0, size=0)
+                .on_conflict_do_nothing()
+            )
+            head = (
+                conn.execute(select(run_log_heads).where(run_log_heads.c.run_id == run_id).with_for_update())
+                .mappings()
+                .first()
+            )
+            if head is None:  # the upsert plus the lock guarantee the row; defensive
+                raise RunStoreError(f"run log head for {run_id} vanished")
+            if head["project"] != project:
+                raise RunStoreError(f"run {run_id} logged under project {head['project']!r}, not {project!r}")
+            seq, size = int(head["next_seq"]), int(head["size"])
+            if size + len(data) > max_bytes:
+                raise RunLogTooLargeError(size + len(data), max_bytes)
+            if not data:
+                return size
+            pos = 0
+            if seq > 0:  # coalesce into the tail chunk under the head lock
+                tail = (
+                    conn.execute(
+                        select(run_log_chunks.c.data)
+                        .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                        .with_for_update()
+                    )
+                    .scalars()
+                    .first()
+                )
+                if tail is not None:
+                    tail_data = bytes(tail)
+                    room = chunk_bytes - len(tail_data)
+                    if room > 0:
+                        take = min(room, len(data))
+                        conn.execute(
+                            update(run_log_chunks)
+                            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                            .values(data=tail_data + data[:take])
+                        )
+                        pos = take
+            rows = []
+            while pos < len(data):
+                piece = data[pos : pos + chunk_bytes]
+                rows.append({"run_id": run_id, "seq": seq + len(rows), "start_offset": size + pos, "data": piece})
+                pos += len(piece)
+            if rows:
+                conn.execute(insert(run_log_chunks), rows)
+            size += len(data)
+            conn.execute(
+                update(run_log_heads)
+                .where(run_log_heads.c.run_id == run_id)
+                .values(next_seq=seq + len(rows), size=size)
+            )
+            return size
+
+    def runlog_read(self, project: str | None, run_id: str, offset: int, limit: int | None) -> bytes:
+        """Log bytes from byte ``offset`` (at most ``limit``); empty when the run has no log (or ``offset`` is past it).
+
+        Starts at the chunk containing ``offset`` (via its ``start_offset``) and, with ``limit``, stops
+        before chunks starting at or after ``offset + limit`` — a tailing read never pulls the whole log."""
+        if offset < 0 or (limit is not None and limit <= 0):
+            return b""
+        head_conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            head_conds.append(run_log_heads.c.project == project)
+        remaining = limit
+        out: list[bytes] = []
+        with self.read_tx() as conn:
+            size = conn.execute(select(run_log_heads.c.size).where(and_(*head_conds))).scalar()
+            if size is None or offset >= int(size):
+                return b""
+            first = (
+                conn.execute(
+                    select(run_log_chunks.c.seq, run_log_chunks.c.start_offset)
+                    .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.start_offset <= offset)
+                    .order_by(run_log_chunks.c.start_offset.desc(), run_log_chunks.c.seq.desc())
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            if first is None:
+                return b""
+            conds = [run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq >= int(first["seq"])]
+            if limit is not None:
+                conds.append(run_log_chunks.c.start_offset < offset + limit)
+            chunks = (
+                conn.execute(select(run_log_chunks.c.data).where(and_(*conds)).order_by(run_log_chunks.c.seq))
+                .scalars()
+                .all()
+            )
+            skip = offset - int(first["start_offset"])
+            for chunk in chunks:
+                data = bytes(chunk)
+                if skip >= len(data):
+                    skip -= len(data)
+                    continue
+                if remaining is not None:
+                    data = data[skip:][:remaining]
+                    remaining -= len(data)
+                else:
+                    data = data[skip:]
+                skip = 0
+                out.append(data)
+                if remaining is not None and remaining <= 0:
+                    break
+        return b"".join(out)
+
+    def runlog_size(self, project: str | None, run_id: str) -> int:
+        """Total byte size of the run's log (0 if there is none)."""
+        conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            conds.append(run_log_heads.c.project == project)
+        with self.read_tx() as conn:
+            size = conn.execute(select(run_log_heads.c.size).where(and_(*conds))).scalar()
+        return int(size or 0)
+
+    def runlog_exists(self, project: str | None, run_id: str) -> bool:
+        """Whether the run has a log head (optionally in ``project``)."""
+        conds = [run_log_heads.c.run_id == run_id]
+        if project is not None:
+            conds.append(run_log_heads.c.project == project)
+        with self.read_tx() as conn:
+            return conn.execute(select(literal(1)).where(and_(*conds))).first() is not None
 
 
 def _word_filter(word: str) -> ColumnElement[bool]:
