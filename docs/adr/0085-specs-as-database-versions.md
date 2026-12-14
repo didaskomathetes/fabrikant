@@ -1,6 +1,6 @@
 # ADR 0085: Specs are immutable versions in the database
 
-**Status:** Proposed (2026-12-14)
+**Status:** Accepted (2026-12-15; merge of #537; the open questions below are still undecided)
 **Relates to:** issue #478; ADR 0004 (branch overrides), ADR 0047 (spec sources), ADR 0061 (replay), ADR 0065 (golden
 runs), ADR 0066 (spec review), ADR 0067 (template library), ADR 0069 (distribution), ADR 0075 (Kubernetes), ADR 0078
 (decision requests), issues #153, #476, #477, #483 (roles, a separate ADR), #486, #491
