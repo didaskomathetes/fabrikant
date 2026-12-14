@@ -109,5 +109,5 @@ Not decided. Each has a recommendation.
    so an admin requirement decides nothing there. Recommendation: treat it as a record of who approved; a proven
    human principal is #341.
 9. **May the chat copilot create `project_change` or `egress_change` requests** (#516)? `project_change`: **decided
-   yes** (2026-12-14, ADR 0090); its write tool is renamed or a second one added, and the permission change stated.
+   yes** (2026-12-14, PR #443); its write tool is renamed or a second one added, and the permission change stated.
    `egress_change` is open; recommendation: not at first.
