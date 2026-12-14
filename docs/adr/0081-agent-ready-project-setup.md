@@ -1,7 +1,8 @@
 # ADR 0081: Agent-ready project setup — create or adopt the target repository, stack presets, bootstrap loop
 
 **Status:** Proposed (2026-12-10; revised 2026-12-11: owner decisions on sandbox, egress scope, create-local, MCP
-setup)
+setup; revised 2026-12-14: setup credential lifetime, blast radius, storage/rotation/removal and approval view —
+draft stacked on PR #443, needs approval)
 **Affects:** ADR 0051 (egress: a project-aware proxy with scoped allowlist entries, see "Changes to ADR 0051"),
 ADR 0054 (sandbox: on by default for new installations, installation-level only), ADR 0078 (setup through
 `project_change` and `spec_change` requests, see its amendment 2026-12-11)
@@ -102,11 +103,35 @@ flowchart LR
      loops commit to their run branch as everywhere else, never to the default branch.
      `fabrikant project publish <project> --create github|gitlab` later creates the remote, pushes and switches
      the project to the hosted pipelines.
-   - **Credentials for creation** come from a setup credential the human provides as a connection. It is never the
-     builder or reviewer identity — they do not need, and should not have, the right to create repositories — and
-     it is never handed to an agent. Setup does not need it after apply. The `gh` / `glab` login on the host is a
-     fallback only on the CLI path (a human runs `init --yes`), and only where agents run sandboxed, so no agent
-     process can reach that login.
+   - **Credentials for creation** come from a setup credential the human provides as a named connection dedicated
+     to setup (ADR 0052: the `secret` is encrypted at rest, never returned by the API and masked in log/record
+     output). It is never the builder or reviewer identity — they do not need, and should not have, the right to
+     create repositories — and it is never handed to an agent: only the connection **name** may appear in a plan
+     or a `project_change` subject, never the secret. The `gh` / `glab` login on the host is a fallback only on
+     the CLI path (a human runs `init --yes`), and only where agents run sandboxed, so no agent process can
+     reach that login.
+     - **Lifetime and reuse:** creating a repository does not consume or delete the credential, and every later
+       creation that needs it — a further `project_change` create or `project publish --create` — is its own
+       approved plan/request (decision 1); the first apply is no standing authorization. The credential stays
+       configured until the human removes the connection or revokes/rotates the token at the host; setup never
+       deletes, renews or rotates it by itself. The setup guide recommends a host token with an expiry (at most
+       30 days) issued for setup alone, and removing the connection once no creation is planned; `doctor` lists a
+       still-configured setup connection as a leftover to remove or confirm.
+     - **Blast radius:** the credential is scoped to one named owner (user, organization or group) on one code
+       host: creating a repository under that owner, plus only the post-creation configuration for that created
+       repository named in the plan — labels, protection of the default branch, and access for the builder and
+       reviewer identities (ADR 0010). It may not administer the owner or the host account, manage other
+       repositories, or create identities; whatever a host cannot scope that way is a manual step in the plan,
+       never a wider token used silently.
+     - **Storage, rotation and removal:** added and changed only by the human (`fabrikant connection add` or the
+       UI, ADR 0052); rotation means the human issues a new token at the host and replaces the connection secret,
+       revocation/removal means deleting the host token **and** the connection — deleting the connection alone
+       does not revoke the token, and the guide says so.
+     - **What the human sees:** every plan and `project_change` create that uses it carries, in its security
+       summary (decision 4): the connection name, host and owner, the repository to create (visibility, default
+       branch, initial commit), each protection/access/label change it will make on that repository, the manual
+       steps, and that the credential remains configured until the human removes/revokes it — so approval is for
+       this creation under this owner, not for keeping the credential.
    - **Spec location:** by default the spec goes to `FABRIKANT_DATA/projects` (no chicken-and-egg with the
      repository); `--spec-in-repo` puts it into the bootstrap PR as `.fabrikant/fabrikant.yaml` (ADR 0047). On
      Kubernetes the spec goes into the repository: ADR 0078 decision 11 refuses projects-directory writes there.
