@@ -15,7 +15,7 @@ Agent steps write their **conversation** to the log: the prompt (input, truncate
 calls (live, per completed message) as well as the final text (output). This makes it traceable after a run what
 the agent was given, what it did and what it answered.
 
-`POST /api/runs` returns `run_id` **before** the worker starts — the UI (`web/app.js`) then polls via
+`POST /api/runs` returns `run_id` **before** the worker starts — the UI (`web/history.js`) then polls via
 `GET /api/run/<id>` (avoids the start race in which the new run wasn't yet visible in the history).
 `POST /api/approve`/`/api/reject` (a thin wrapper over the run's [`step_run` request](#run-gates-step_run-requests))
 returns `resumed` (bool): `true` only if the run is being resumed (e.g. after an approval gate); `false` if it was
