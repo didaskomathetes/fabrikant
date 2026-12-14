@@ -14,11 +14,18 @@ supported fallbacks.
 Differences from GitHub that are documented gaps (see ADR 0062):
 
 - ``update_branch`` has no GitLab equivalent → :class:`HostingNotSupported`.
-- ``post_review`` maps ``APPROVE`` to the approve endpoint and ``REQUEST_CHANGES``
-  to a note (GitLab has no "request changes" review state).
+- ``post_review`` maps ``APPROVE`` to the approve endpoint (its text follows as a note)
+  and ``REQUEST_CHANGES`` to a note (GitLab has no "request changes" review state).
 - ``merge_pr`` ignores ``method`` (squash/merge/rebase is a branch setting, not a
   per-merge parameter on GitLab).
 - native issue dependencies are GitHub-only → :class:`HostingNotSupported`.
+- ``default_branch`` and ``branch_rules`` (protected-branch detection, ADR proposal 0078) are not implemented
+  yet → :class:`HostingNotSupported`; the configured ``protected_branches`` and the built-in ones still apply.
+- merge queues (``merge_queue``, ``merge_queue_status``, ``enqueue_pr``): merge trains are not driven yet →
+  :class:`HostingNotSupported`; ``pr_merge`` with ``queue: always`` fails with that message, ``queue: auto`` merges
+  directly as before.
+- ``required_checks`` (pipeline state of the head) is not implemented yet → :class:`HostingNotSupported`; ``pr_merge``
+  does not run update-branch on GitLab, so nothing waits for it.
 """
 
 from __future__ import annotations
@@ -34,18 +41,23 @@ from pathlib import Path
 from typing import Any
 
 from .. import httpsafe, netretry
+from ..failures import is_auth_rejection
+from ..gitenv import basic_auth_headers
 from .base import (
     GITHUB_HOST,
     Comment,
+    Commit,
     CompareResult,
     FileChange,
     HostingConfigError,
     HostingError,
     HostingNotSupported,
+    HostingRefused,
     Issue,
     Provider,
     PullRequest,
     RepoRef,
+    Review,
     WebhookEvent,
     repo_host,
 )
@@ -63,10 +75,26 @@ GITLAB_BASE_URL_KEY = "gitlab_base_url"
 
 # GitLab MR state values (the steps speak GitHub's ``open``/``closed``).
 _MR_STATE_MAP = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+# What GitHub's ``closed`` means for merge requests: closed without merging, or merged.
+_CLOSED_MR_STATES = ("closed", "merged")
+# ``detailed_merge_status`` values while GitLab still computes whether a merge request can be merged (also the
+# pending values of the older ``merge_status``, read where ``detailed_merge_status`` is missing).
+_MERGE_STATUS_PENDING = frozenset({"checking", "unchecked", "preparing", "approvals_syncing"})
+_MERGE_STATUS_WAIT_S = 60.0
+_MERGE_STATUS_POLL_S = 2.0
+_STATE_FROM_GITLAB = {"opened": "open"}  # the normalized state is GitHub's vocabulary
 
 # The MR diff is computed asynchronously after the MR is created; poll briefly for it.
 _DIFF_POLL_TIMEOUT_S = 10.0
 _DIFF_POLL_INTERVAL_S = 1.0
+
+# Git over HTTP takes the token as the password of any non-empty user name; GitLab recommends this one.
+_GIT_USER = "oauth2"
+_GIT_SCHEMES = ("https", "http")
+
+# Notes come newest first by default; the port promises the oldest first.
+_NOTES_ORDER = "order_by=created_at&sort=asc"
+_PAGE_SIZE = 100  # GitLab's maximum ``per_page``
 
 # Oldest GitLab with the modern per-file diffs endpoint (``/merge_request_diffs/:id``).
 _MIN_MR_DIFFS_VERSION = (14, 0)
@@ -119,12 +147,17 @@ def _label_names(raw: dict) -> list[str]:
     return [s.strip() for s in str(labels).split(",") if s.strip()]
 
 
+def _merge_status(raw: dict) -> str:
+    """Merge status of a merge request; ``merge_status`` where ``detailed_merge_status`` is missing (GitLab < 15.6)."""
+    return str(raw.get("detailed_merge_status") or raw.get("merge_status") or "")
+
+
 def _issue_from(raw: dict) -> Issue:
     return Issue(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(str(raw.get("state", "")), str(raw.get("state", ""))),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         is_pr=False,
@@ -133,11 +166,14 @@ def _issue_from(raw: dict) -> Issue:
 
 
 def _pr_from(raw: dict) -> PullRequest:
+    source, target = raw.get("source_project_id"), raw.get("target_project_id")
+    state = str(raw.get("state", ""))
+    author = raw.get("author") or {}
     return PullRequest(
         number=int(raw["iid"]),
         title=str(raw.get("title", "")),
         body=str(raw.get("description") or ""),
-        state=str(raw.get("state", "")),
+        state=_STATE_FROM_GITLAB.get(state, state),
         labels=_label_names(raw),
         url=str(raw.get("web_url", "")),
         head_ref=str(raw.get("source_branch", "")),
@@ -145,6 +181,9 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(raw.get("target_branch", "")),
         mergeable=None,
         raw=raw,
+        from_fork=source is None or source != target,
+        updated_at=str(raw.get("updated_at") or ""),
+        author=str(author.get("username", "")),
     )
 
 
@@ -158,6 +197,56 @@ def _comment_from(raw: dict) -> Comment:
         url=str(raw.get("web_url", "")),
         raw=raw,
     )
+
+
+def _review_from_note(raw: dict) -> Review:
+    """A merge-request note as a review. GitLab has no review object (state is always ``""``).
+
+    The engine's reviews are notes carrying its verdict marker; mapping notes keeps the
+    idempotency rule ("at most one review per SHA") working on GitLab.
+    """
+    author = raw.get("author") or {}
+    return Review(
+        author=str(author.get("username", "")),
+        body=str(raw.get("body") or ""),
+        state="",
+        submitted_at=str(raw.get("created_at", "")),
+        raw=raw,
+    )
+
+
+def _edit_payload(title: str | None, body: str | None, state: str | None) -> dict[str, Any]:
+    """Update payload of an issue or merge request (GitLab: ``description``, ``state_event``)."""
+    payload: dict[str, Any] = {}
+    if title is not None:
+        payload["title"] = title
+    if body is not None:
+        payload["description"] = body
+    if state is not None:
+        payload["state_event"] = "close" if state == "closed" else "reopen"
+    return payload
+
+
+def _commit_from(raw: dict) -> Commit:
+    return Commit(
+        sha=str(raw.get("id", "")),
+        message=str(raw.get("message") or raw.get("title") or ""),
+        parents=[str(p) for p in raw.get("parent_ids") or []],
+        committed_at=str(raw.get("committed_date") or raw.get("created_at") or ""),
+        raw=raw,
+    )
+
+
+def _unified_diff(change: dict) -> str:
+    """One changed file as a git diff: GitLab sends the hunks without the file headers."""
+    old, new = str(change.get("old_path", "")), str(change.get("new_path", ""))
+    old = old or new
+    source = "/dev/null" if change.get("new_file") else f"a/{old}"
+    target = "/dev/null" if change.get("deleted_file") else f"b/{new}"
+    hunks = str(change.get("diff", ""))
+    if hunks and not hunks.endswith("\n"):
+        hunks += "\n"
+    return f"diff --git a/{old} b/{new}\n--- {source}\n+++ {target}\n{hunks}"
 
 
 def _file_from(raw: dict) -> FileChange:
@@ -260,7 +349,10 @@ class GitLabProvider(Provider):
                 with httpsafe.urlopen(req, timeout=60) as r:
                     body = r.read()
                     break
-            except urllib.error.HTTPError:
+            except urllib.error.HTTPError as e:
+                if is_auth_rejection(e.code, e.headers):
+                    detail = e.read().decode(errors="replace")[:300]  # diagnostics on the port error
+                    raise HostingRefused(int(e.code), str(e), detail) from e
                 raise
             except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
                 if attempt == len(waits) or not netretry.may_replay(method, e):
@@ -306,13 +398,7 @@ class GitLabProvider(Provider):
 
     def edit_issue(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
         # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
-        payload: dict[str, Any] = {}
-        if title is not None:
-            payload["title"] = title
-        if body is not None:
-            payload["description"] = body
-        if state is not None:
-            payload["state_event"] = "close" if state == "closed" else "reopen"
+        payload = _edit_payload(title, body, state)
         return _issue_from(self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", payload))
 
     def add_labels(self, ref, number, labels):
@@ -321,6 +407,61 @@ class GitLabProvider(Provider):
         # The ``.../labels`` sub-endpoint is disabled on some instances; the issue
         # update's ``add_labels`` param is the supported, idempotent way to add.
         self._request("PUT", f"/projects/{self._pid(ref)}/issues/{number}", {"add_labels": ",".join(labels)})
+
+    def add_pr_labels(self, ref, number, labels):
+        # Merge request numbers are their own sequence: the issue call would label an unrelated issue.
+        if labels:
+            self._request(
+                "PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", {"add_labels": ",".join(labels)}
+            )
+
+    def remove_pr_label(self, ref, number, label):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        try:
+            current = _label_names(self._request("GET", path))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False  # merge request gone → label gone (idempotent)
+            raise
+        if label not in current:
+            return False
+        self._request("PUT", path, {"remove_labels": label})
+        return True
+
+    def create_pr_comment(self, ref, number, body):
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        return _comment_from(self._request("POST", path, {"body": body}))
+
+    def list_pr_comments(self, ref, number, *, page=1, per_page=100):
+        path = (
+            f"/projects/{self._pid(ref)}/merge_requests/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
+        )
+        return [_comment_from(it) for it in (self._request("GET", path) or [])]
+
+    def edit_pr(self, ref, number, *, title=None, body=None, state=None, state_reason=None, duplicate_issue_id=None):
+        # ``state_reason``/``duplicate_issue_id`` have no GitLab equivalent → ignored (ADR 0062).
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}", _edit_payload(title, body, state))
+
+    def pr_commits(self, ref, number):
+        pid = self._pid(ref)
+        raws: list[dict] = []
+        page = 1
+        while True:
+            batch = self._request(
+                "GET", f"/projects/{pid}/merge_requests/{number}/commits?page={page}&per_page={_PAGE_SIZE}"
+            )
+            raws.extend(batch or [])
+            if len(batch or []) < _PAGE_SIZE:
+                break
+            page += 1
+        # GitLab lists the newest commit first; some versions leave out the parents, which the commit itself names.
+        return [_commit_from(raw if raw.get("parent_ids") else self._commit(pid, raw)) for raw in reversed(raws)]
+
+    def _commit(self, pid: str, raw: dict) -> dict:
+        return self._request("GET", f"/projects/{pid}/repository/commits/{raw['id']}") or raw
+
+    def authenticated_login(self):
+        return str((self._request("GET", "/user") or {}).get("username", ""))
 
     def remove_label(self, ref, number, label):
         path = f"/projects/{self._pid(ref)}/issues/{number}"
@@ -337,7 +478,7 @@ class GitLabProvider(Provider):
 
     def list_issues(self, ref, *, state="open", labels=None, sort="updated", direction="desc", page=1, per_page=100):
         query: dict[str, Any] = {
-            "state": state,
+            "state": _MR_STATE_MAP.get(state, state),
             "order_by": "updated_at" if sort == "updated" else "created_at",
             "sort": direction,
             "page": page,
@@ -353,7 +494,7 @@ class GitLabProvider(Provider):
 
     def list_comments(self, ref, number, *, page=1, per_page=100):
         items = self._request(
-            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?page={page}&per_page={per_page}"
+            "GET", f"/projects/{self._pid(ref)}/issues/{number}/notes?{_NOTES_ORDER}&page={page}&per_page={per_page}"
         )
         return [_comment_from(it) for it in (items or [])]
 
@@ -366,25 +507,63 @@ class GitLabProvider(Provider):
         return _pr_from(self._request("GET", f"/projects/{self._pid(ref)}/merge_requests/{number}"))
 
     def list_prs(self, ref, *, state="open", labels=None, head=None, page=1, per_page=100):
-        query: dict[str, Any] = {
-            "state": _MR_STATE_MAP.get(state, state),
-            "page": page,
-            "per_page": per_page,
-        }
+        if state == "closed":
+            # GitHub's closed pull requests include the merged ones; GitLab keeps ``merged`` apart. Both lists are paged
+            # alike, so a page is short only once both are exhausted (the caller's end-of-list test still holds).
+            return [
+                pr
+                for gitlab_state in _CLOSED_MR_STATES
+                for pr in self._list_mrs(ref, gitlab_state, labels=labels, head=head, page=page, per_page=per_page)
+            ]
+        return self._list_mrs(
+            ref, _MR_STATE_MAP.get(state, state), labels=labels, head=head, page=page, per_page=per_page
+        )
+
+    def _list_mrs(self, ref, state, *, labels, head, page, per_page):
+        query: dict[str, Any] = {"state": state, "page": page, "per_page": per_page}
         if labels:
             query["labels"] = ",".join(labels)
         if head:
-            query["source_branch"] = head
+            # Callers pass GitHub's ``owner:branch``; a branch name cannot contain a colon.
+            query["source_branch"] = head.rsplit(":", 1)[-1]
         items = self._request("GET", f"/projects/{self._pid(ref)}/merge_requests?{urllib.parse.urlencode(query)}")
         return [_pr_from(it) for it in (items or [])]
 
     def merge_pr(self, ref, number, *, method="squash", sha=None):
-        # GitLab: merge method is a branch setting, not a per-merge parameter (gap).
-        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", {})
+        # GitLab: merge method is a branch setting, not a per-merge parameter (gap). ``sha`` makes the host refuse
+        # the merge if the source branch moved on, like GitHub's ``sha``.
+        payload = {"sha": sha} if sha else {}
+        self._wait_for_merge_status(ref, number)
+        self._request("PUT", f"/projects/{self._pid(ref)}/merge_requests/{number}/merge", payload)
         return self.get_pr(ref, number)
+
+    def _wait_for_merge_status(self, ref: str, number: int) -> None:
+        """GitLab answers a merge with 405 until it has computed the merge status of a new merge request.
+
+        Waits a bounded time while it is computing; any other status (approval missing, conflict, ...) is left to
+        the merge call, whose refusal the caller reports."""
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        deadline = time.monotonic() + _MERGE_STATUS_WAIT_S
+        while _merge_status(self._request("GET", path) or {}) in _MERGE_STATUS_PENDING:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(_MERGE_STATUS_POLL_S)
 
     def update_branch(self, ref, number, *, expected_head_sha=None):
         raise HostingNotSupported("gitlab: update_branch (no equivalent API; merge the target into the source via git)")
+
+    # Merge trains are GitLab's merge queue; the adapter does not drive them yet (documented gap): a spec that needs
+    # a queue (`pr_merge` with `queue: always`) fails with this message instead of merging directly.
+    _NO_MERGE_QUEUE = "gitlab: merge queue (merge trains are not supported by the GitLab adapter)"
+
+    def merge_queue(self, ref, branch):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
+
+    def merge_queue_status(self, ref, number):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
+
+    def enqueue_pr(self, ref, number, *, expected_head_sha):
+        raise HostingNotSupported(self._NO_MERGE_QUEUE)
 
     def _mr_changes(self, ref: str, number: int) -> list[dict]:
         """Per-file changes for an MR (newest diff).
@@ -425,29 +604,57 @@ class GitLabProvider(Provider):
         return [_file_from(c) for c in self._mr_changes(ref, number)]
 
     def pr_diff(self, ref, number):
-        return "\n".join(str(c.get("diff", "")) for c in self._mr_changes(ref, number))
+        return "".join(_unified_diff(c) for c in self._mr_changes(ref, number))
 
-    def post_review(self, ref, number, *, event, body=""):
+    def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
+        """Post a review as an approval and/or a note.
+
+        ``APPROVE`` binds the approval to ``commit_id`` (the ``sha`` parameter), so GitLab refuses it
+        when the head moved. A note has no commit binding in the GitLab API: the caller's head check
+        remains the only guarantee for the note itself (documented gap).
+        """
+        mr = f"/projects/{self._pid(ref)}/merge_requests/{number}"
+        # GitLab notes have no per-line anchoring: fold inline comments into the note body.
+        if comments:
+            notes = "\n\n".join(f"**`{c.get('path')}:{c.get('line')}`**\n{c.get('body', '')}" for c in comments)
+            body = f"{body}\n\n{notes}".strip() if body else notes
+        # Approve first: a refused approval (e.g. 401 for the author's own merge request) then leaves no note
+        # behind, like GitHub's review, which is posted with its text or not at all.
         if event == "APPROVE":
-            self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/approve", {})
-        else:  # REQUEST_CHANGES → a note (GitLab has no request-changes state)
-            self._request("POST", f"/projects/{self._pid(ref)}/merge_requests/{number}/notes", {"body": body})
+            self._request("POST", f"{mr}/approve", {"sha": commit_id} if commit_id else {})
+        if body:  # an approval carries no text on GitLab: keep the review text (and its marker) as a note
+            self._request("POST", f"{mr}/notes", {"body": body})
+
+    def list_reviews(self, ref, number):
+        """MR notes as reviews, oldest first (GitLab has no review object; see ``_review_from_note``)."""
+        path = f"/projects/{self._pid(ref)}/merge_requests/{number}/notes"
+        reviews: list[Review] = []
+        page = 1
+        while True:
+            items = self._request("GET", f"{path}?{_NOTES_ORDER}&page={page}&per_page={_PAGE_SIZE}")
+            items = items or []
+            # System notes ("approved this merge request", label changes) are not reviews.
+            reviews.extend(_review_from_note(it) for it in items if not it.get("system"))
+            if len(items) < _PAGE_SIZE:
+                return reviews
+            page += 1
 
     def compare(self, ref, base, head):
         pid = self._pid(ref)
-        fwd = self._request("GET", f"/projects/{pid}/repository/compare?from={base}&to={head}")
-        # ``commit`` is ``null`` for an empty/identical compare — guard the nested access.
-        ahead = int(((fwd or {}).get("commit") or {}).get("count", 0) or 0)
-        rev = self._request("GET", f"/projects/{pid}/repository/compare?from={head}&to={base}")
-        behind = int(((rev or {}).get("commit") or {}).get("count", 0) or 0)
-        return CompareResult(ahead_by=ahead, behind_by=behind)
+
+        def commits_only_in(source: str, target: str) -> int:
+            query = urllib.parse.urlencode({"from": source, "to": target})
+            result = self._request("GET", f"/projects/{pid}/repository/compare?{query}")
+            return len((result or {}).get("commits") or [])  # GitLab lists the commits, it sends no count
+
+        return CompareResult(ahead_by=commits_only_in(base, head), behind_by=commits_only_in(head, base))
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
         raise HostingNotSupported("gitlab: native issue dependencies (GitHub-only, ADR 0031)")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         actions = []
         for f in files:
             if f.get("deleted"):
@@ -455,7 +662,10 @@ class GitLabProvider(Provider):
             else:
                 actions.append({"action": "create", "file_path": f["path"], "content": f["content"]})
         payload: dict[str, Any] = {"branch": branch, "commit_message": message, "actions": actions}
-        if start_branch:
+        if start_sha:
+            # branch does not exist yet — base it on the commit ``start_sha`` (GitLab creates it)
+            payload["start_sha"] = start_sha
+        elif start_branch:
             # branch does not exist yet — base it on ``start_branch`` (GitLab creates it)
             payload["start_branch"] = start_branch
         if author:
@@ -463,6 +673,31 @@ class GitLabProvider(Provider):
             payload["author_email"] = author.get("email", "")
         res = self._request("POST", f"/projects/{self._pid(ref)}/repository/commits", payload)
         return str(res["id"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._request(
+                "DELETE", f"/projects/{self._pid(ref)}/repository/branches/{urllib.parse.quote(branch, safe='')}"
+            )
+        except urllib.error.HTTPError as e:
+            if e.code != 404:  # already gone
+                raise
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """Basic auth with the GitLab token, for an http(s) remote on this provider's API host only.
+
+        A remote with its own credentials keeps them, and the token never goes over plain http to a host whose API
+        speaks https."""
+        url, api = urllib.parse.urlsplit(remote), urllib.parse.urlsplit(self._base)
+        same_host = url.netloc.lower() == api.netloc.lower() and url.scheme in _GIT_SCHEMES
+        if not same_host or url.username or (url.scheme == "http" and api.scheme != "http"):
+            return {}
+        try:
+            token = gitlab_token()
+        except HostingError:
+            return {}
+        return basic_auth_headers(_GIT_USER, token)
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:

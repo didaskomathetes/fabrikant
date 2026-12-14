@@ -25,7 +25,7 @@ MACHINES = [
 # Erwartete Übergänge, unabhängig von den Tabellen ausgeschrieben (ADR 0034 Nr. 2).
 EXPECTED_RUN = {
     "queued": {"running", "error"},
-    "running": {"needs_approval", "pass", "fail", "error"},
+    "running": {"needs_approval", "pass", "fail", "error", "rejected"},  # rejected: a resumed run's gate (ADR 0078)
     "needs_approval": {"running", "rejected", "error"},
     "pass": set(),
     "fail": set(),

@@ -11,6 +11,7 @@ import time
 import pytest
 
 from fabrikant.backends import CopilotBackend
+from fabrikant.backends.copilot import COPILOT_NO_TOOLS
 from fabrikant.steps.agent import _step_agent_backend
 
 _FAKE_EXIT_TIMEOUT_S = 2.0
@@ -165,6 +166,26 @@ def test_create_accepts_tools_list(monkeypatch):
     monkeypatch.delenv("FABRIKANT_COPILOT_TOOLS", raising=False)
     be = CopilotBackend.create({"tools": ["shell", "write"]}, "", "", 900)
     assert be.tools == "shell,write"
+
+
+def test_available_tools_is_a_hard_limit_without_allow_all(monkeypatch):
+    """`available_tools` → `--available-tools`, reads approved, built-in MCP off, never `--allow-all-tools`."""
+    monkeypatch.setenv("FABRIKANT_COPILOT_TOOLS", "shell,write")  # builder approvals: not for a restricted run
+    be = CopilotBackend.create({"available_tools": ["view", "glob", "grep"]}, "", "", 900)
+    cmd = be._build_cmd()
+    assert "--available-tools=view,glob,grep" in cmd
+    assert "--allow-tool=read" in cmd
+    assert "--disable-builtin-mcps" in cmd
+    assert "--allow-all-tools" not in cmd and "--allow-all" not in cmd
+    assert not any("shell" in c or "write" in c for c in cmd)
+
+
+def test_available_tools_keeps_step_approvals(monkeypatch):
+    """A restricted step may name its approvals itself; an empty limit means no tools, not the default."""
+    be = CopilotBackend.create({"available_tools": "view", "tools": "read(src/*)"}, "", "", 900)
+    assert "--allow-tool=read(src/*)" in be._build_cmd()
+    empty = CopilotBackend.create({"available_tools": ""}, "", "", 900)._build_cmd()
+    assert f"--available-tools={COPILOT_NO_TOOLS}" in empty and "--allow-all-tools" not in empty
 
 
 def test_send_prompt_sets_auto_update_env(monkeypatch):
@@ -594,3 +615,105 @@ def test_record_cost_event_carries_premium_requests_only_when_reported():
     _record_cost(lg, "s", usage, {})
     assert lg.events[0][1]["premium_requests"] == 2
     assert "premium_requests" not in lg.events[1][1]
+
+
+# ---------------------------------------------------------------- tool calls (trace)
+# Trimmed from a real `copilot --output-format json` session (gpt-6.1-terra, 2026-12-04).
+_TOOL_EVENTS = [
+    {"type": "session.start", "data": {}},
+    {
+        "type": "tool.execution_start",
+        "timestamp": "2026-12-04T15:14:08.990Z",
+        "data": {
+            "toolCallId": "call_1",
+            "toolName": "bash",
+            "arguments": {"command": "echo hello && ls", "description": "Run"},
+        },
+    },
+    {
+        "type": "tool.execution_complete",
+        "data": {
+            "toolCallId": "call_1",
+            "success": True,
+            "shellExecution": {"exitCode": 0},
+            "result": {"content": "hello\n"},
+        },
+    },
+    {
+        "type": "tool.execution_start",
+        "timestamp": "2026-12-04T15:14:11.370Z",
+        "data": {
+            "toolCallId": "custom_2",
+            "toolName": "apply_patch",
+            "arguments": "*** Begin Patch\n*** Add File: note.txt\n+hi\n*** End Patch\n",
+        },
+    },
+    {
+        "type": "tool.execution_complete",
+        "data": {"toolCallId": "custom_2", "success": False, "result": {"content": "no"}},
+    },
+    {
+        "type": "tool.execution_start",
+        "data": {"toolCallId": "call_3", "toolName": "view", "arguments": {"path": "/work/note.txt"}},
+    },
+    {"type": "assistant.message", "data": {"content": "done", "toolRequests": []}},
+    {"type": "result", "exitCode": 0, "usage": {"premiumRequests": 1}},
+]
+
+
+def _jsonl(events):
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def test_parse_traces_tool_calls_paired_by_call_id():
+    r = CopilotBackend()._parse(_jsonl(_TOOL_EVENTS), "", 0)
+    assert r["status"] == "done" and r["text"] == "done"
+    assert r["tool_calls"] == [
+        {
+            "tool": "bash",
+            "input": {"command": "echo hello && ls", "description": "Run"},
+            "ts": "2026-12-04T15:14:08.990Z",
+            "status": "completed",
+            "output_chars": 6,
+            "exit_code": 0,
+        },
+        {
+            "tool": "apply_patch",
+            "input": {"input": "*** Begin Patch\n*** Add File: note.txt\n+hi\n*** End Patch\n"},
+            "ts": "2026-12-04T15:14:11.370Z",
+            "status": "failed",
+            "output_chars": 2,
+        },
+        {"tool": "view", "input": {"path": "/work/note.txt"}},  # no completion event: no status
+    ]
+    assert r["tools"] == ["bash", "apply_patch", "view"]
+
+
+def test_parse_failed_session_keeps_tool_calls():
+    r = CopilotBackend()._parse(_jsonl(_TOOL_EVENTS[:3]), "boom", 1)
+    assert r["status"] == "failed" and [c["tool"] for c in r["tool_calls"]] == ["bash"]
+
+
+def test_parse_tool_calls_tolerates_malformed_events():
+    from fabrikant.backends._oneshot import TOOL_ARG_MAX
+    from fabrikant.backends.copilot import parse_tool_calls
+
+    out = _jsonl(
+        [
+            {"type": "tool.execution_start", "data": {"toolName": "bash"}},  # no call id
+            {"type": "tool.execution_start", "data": {"toolCallId": "a"}},  # no tool name
+            {"type": "tool.execution_complete", "data": {"toolCallId": "unknown", "success": True}},
+            {"type": "tool.execution_start", "data": {"toolCallId": "b", "toolName": "bash", "arguments": None}},
+            {
+                "type": "tool.execution_complete",
+                "data": {"toolCallId": "b", "success": "yes", "shellExecution": {"exitCode": True}},
+            },
+            {
+                "type": "tool.execution_start",
+                "data": {"toolCallId": "c", "toolName": "bash", "arguments": {"command": "x" * (TOOL_ARG_MAX + 5)}},
+            },
+        ]
+    )
+    calls = parse_tool_calls("not json\n[1]\n" + out)
+    assert calls[0] == {"tool": "bash", "input": {}}
+    assert len(calls[1]["input"]["command"]) == TOOL_ARG_MAX + 1  # capped + "…"

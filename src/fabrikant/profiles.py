@@ -62,8 +62,7 @@ def _local_storage() -> Any:
     """Homelab storage: the existing local run store (ADR 0034).
 
     ``runstore.STORE`` is exactly the instance through which engine, server and CLI read and write;
-    at call time it delegates to the local backend chosen via ``FABRIKANT_RUN_STORE``
-    (JSON files or SQLite)."""
+    at call time it resolves the SQL store (the only backend, #62)."""
     return runstore.STORE
 
 

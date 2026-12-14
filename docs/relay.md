@@ -3,6 +3,8 @@
 Decision and rationale: [ADR 0037](adr/0037-relay-tasks.md). This page covers writing a brief, the flow and how to
 intervene.
 
+Relay works on GitHub only; GitLab support is planned for 0.3.1 ([GitLab](configuration.md#gitlab)).
+
 ## Brief template (issue body)
 
 Title = task. `## Goal`, `## Session` and `## Verify` are required; the rest is optional. Sessions work in
@@ -44,7 +46,13 @@ scope: src/my_import/**, docs/my_import.md
   removing `relay: blocked` adopts the new version.
 - **```` ```verify ````** (optional): a command fabrikant runs after every session. Its last output
   line is the progress evidence (stall detection, status comment). Without it, the `progress`
-  field in the handoff counts.
+  field in the handoff counts. With `FABRIKANT_SANDBOX=1` it runs in the agent container, like the
+  agent: it executes files the session just changed. It gets the agent environment (add names with
+  `FABRIKANT_AGENT_ENV_EXTRA`), no GitHub token, and reaches only what the sandbox may reach (ADR 0051);
+  a command that needs services or variables of the host has to be adjusted. Its tools must be in the
+  sandbox image, and downloads work only from hosts on the egress allowlist. A command that fails there
+  does not fail the step: the error becomes the progress evidence, and if it stays the same, stall
+  detection blocks the task.
 - **Lint:** fabrikant writes `.fabrikant/relay/<N>/ruff.toml` (`exclude = ["*"]`) so worker scripts and audit
   evidence stay byte-for-byte and don't fail the target repo's ruff check. An existing file is kept.
 - **`scope`**: paths a session may commit in addition to `.fabrikant/relay/<N>/`. Everything else

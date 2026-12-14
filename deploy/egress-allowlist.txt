@@ -17,6 +17,13 @@
 # here, otherwise the default-deny proxy blocks agent access.
 # gitlab.example.com
 #
+# GitHub Copilot CLI (`copilot` agent steps and LLM provider): the API host of your plan, besides the builtin
+# github.com. Individual plans:
+# api.githubcopilot.com
+# api.individual.githubcopilot.com
+# Business / Enterprise plans use api.business.githubcopilot.com / api.enterprise.githubcopilot.com instead of the
+# individual host.
+#
 # Python packages (`uv lock`/`uv sync`; read-only, uv verifies hashes):
 # pypi.org
 # files.pythonhosted.org

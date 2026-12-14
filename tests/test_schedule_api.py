@@ -38,6 +38,7 @@ def sched_home(tmp_path, monkeypatch):
         "  slowloop:\n"
         "    description: slow-loop (Queue-Test, eigener Scope ohne Worktree)\n"
         "    worktree: false\n"
+        "    max_parallel: 1\n"
         "    triggers:\n      - {type: manual}\n"
         "    steps:\n      - type: shell\n        name: a\n"
         f"        cmd: 'for i in $(seq {SLOW_RUN_MAX_POLLS}); do [ -e {home / RELEASE_FILE} ] && break; sleep 0.05; done'\n"
@@ -78,7 +79,6 @@ def _req(url, method="GET", body=None):
         return e.code, json.loads(e.read().decode() or "{}")
 
 
-@pytest.mark.run_stores
 def test_get_schedule_shape(sched_url):
     status, body = _req(f"{sched_url}/api/schedule")
     assert status == 200
@@ -87,16 +87,28 @@ def test_get_schedule_shape(sched_url):
     assert len(body["loops"]) == 1  # nur der cron-Loop
     # Queue: leer (keine Runs); Pool-Größe ist Modul-Global (Suite-Zustand erlaubt)
     queue = body["queue"]
-    assert set(queue) == {"pool", "projects", "running", "queued", "approval", "priority_waiters"}
-    assert set(queue["pool"]) == {"workers", "busy", "queue"}
+    assert set(queue) == {
+        "pool",
+        "projects",
+        "loops",
+        "running",
+        "queued",
+        "approval",
+        "queued_resumes",
+        "priority_waiters",
+    }
+    assert set(queue["pool"]) == {"workers", "busy", "queue", "beside", "system_workers", "system_busy", "system_queue"}
     assert queue["projects"] == []
     assert queue["running"] == [] and queue["queued"] == [] and queue["approval"] == []
+    assert queue["queued_resumes"] == []
     assert isinstance(queue["priority_waiters"], dict)
     loop = body["loops"][0]
     assert (loop["project"], loop["loop"], loop["cron"]) == ("sched", "cronloop", "*/10 * * * *")
     assert loop["effective_state"] == "active"
     assert loop["onetime"] is None
     assert loop["last"] is None
+    assert loop["last_fire"] is None  # no cron fire in this server process yet (#389)
+    assert loop["next_due"] == loop["next"][0]
     # Nächste Fire-Zeiten: > now, 10er-Minuten, aufsteigend
     now = datetime.fromisoformat(body["now"])
     assert 0 < len(loop["next"]) <= 5
@@ -106,7 +118,6 @@ def test_get_schedule_shape(sched_url):
     assert loop["next"] == sorted(loop["next"])
 
 
-@pytest.mark.run_stores
 def test_onetime_post_and_delete_roundtrip(sched_url):
     # Ansetzen (Uhrzeit heute — parse_when rollt zurück, falls schon vorbei)
     at = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=37)
@@ -167,7 +178,6 @@ def test_onetime_post_validation(sched_url):
         assert "error" in body
 
 
-@pytest.mark.run_stores
 def test_queue_shows_running_and_waiting(sched_url):
     """Queue-Sektion: laufender Run (Elapsed) + zweiter Run wartet (slot/Scope).
 
@@ -207,10 +217,28 @@ def test_queue_shows_running_and_waiting(sched_url):
     assert proj["slots_used"] == 0 and proj["slots_limit"] == 1
 
 
-@pytest.mark.run_stores
+def test_queue_shows_loop_limit(sched_url):
+    """Issue #387: a loop with its own `max_parallel` is listed with limit, running and waiting runs."""
+
+    def slowloop_entry() -> dict:
+        _, body = _req(f"{sched_url}/api/schedule")
+        return next(e for e in body["queue"]["loops"] if e["loop"] == "slowloop")
+
+    assert slowloop_entry() == {"project": "sched", "loop": "slowloop", "limit": 1, "running": 0, "waiting": 0}
+    for note in ("first", "second"):
+        status, body = _req(f"{sched_url}/api/runs", "POST", {"project": "sched", "loop": "slowloop", "note": note})
+        assert status in (200, 202), body
+    deadline = time.time() + 10
+    entry = slowloop_entry()
+    while (entry["running"], entry["waiting"]) != (1, 1) and time.time() < deadline:
+        time.sleep(0.1)
+        entry = slowloop_entry()
+    assert entry == {"project": "sched", "loop": "slowloop", "limit": 1, "running": 1, "waiting": 1}
+
+
 def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     """Pool-Queue: `now` nur, solange belegte Worker + FIFO-Position < Pool-Größe."""
-    from fabrikant import server
+    from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
 
     monkeypatch.setattr(server, "pool_status", lambda: {"workers": 2, "busy": 1, "queue": 2})
     monkeypatch.setattr(
@@ -223,4 +251,44 @@ def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     )
     _, body = _req(f"{sched_url}/api/schedule")
     est = {e["loop"]: e["est"] for e in body["queue"]["queued"]}
+    assert est == {"cronloop": "now", "manualloop": "worker"}
+
+
+def test_queue_trigger_snapshot_refines_persisted_queued_est(sched_url, monkeypatch):
+    """Persistierter queued Trigger-Record + Pool-Snapshot (gleicher Key): der
+    Snapshot überschreibt die `slot`-Schätzung des Records mit der FIFO-Schätzung
+    (kein Duplikat, kein `slot` für einen im Pool wartenden Trigger-Run)."""
+    from helpers import put_run
+
+    from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
+
+    put_run(
+        "sched",
+        {
+            "id": "r-queued-cron",
+            "project": "sched",
+            "loop": "cronloop",
+            "trigger": "cron",
+            "note": "",
+            "status": "queued",
+            "queued_vars": {},
+            "started": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    monkeypatch.setattr(server, "pool_status", lambda: {"workers": 2, "busy": 1, "queue": 2})
+    monkeypatch.setattr(
+        server,
+        "queued_trigger_snapshot",
+        lambda: [
+            {"project": "sched", "loop": "cronloop", "trigger": "cron", "enqueued_at": 100.0},
+            {"project": "sched", "loop": "manualloop", "trigger": "file", "enqueued_at": 200.0},
+        ],
+    )
+    _, body = _req(f"{sched_url}/api/schedule")
+    queued = body["queue"]["queued"]
+    cron_entries = [e for e in queued if e["loop"] == "cronloop"]
+    assert len(cron_entries) == 1
+    assert cron_entries[0]["id"] == "r-queued-cron"
+    assert cron_entries[0]["est"] == "now"  # Snapshot (busy 1 + FIFO 0 < 2 workers), nicht "slot"
+    est = {e["loop"]: e["est"] for e in queued}
     assert est == {"cronloop": "now", "manualloop": "worker"}

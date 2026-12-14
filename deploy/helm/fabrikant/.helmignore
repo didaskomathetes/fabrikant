@@ -1,0 +1,8 @@
+.git/
+*.swp
+*.bak
+*.tmp
+*~
+fabrikant.env*
+# local development only; pass it with -f from a checkout
+values-k3d.yaml

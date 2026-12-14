@@ -24,7 +24,11 @@ steps the spec helpers named in their command):
 
   1. Host (`prepare_exchange`): state of the worktree (HEAD + uncommitted changes,
      via a temporary index — index and HEAD of the worktree stay untouched)
-     as `git bundle` → read-only mount `/in/base.bundle`.
+     as `git bundle` → read-only mount `/in/base.bundle`. The bundle is *shallow*
+     (#148): the state travels above a parentless boundary commit — the merge-base
+     with the refs the step needs — not the repository history, so deleted files
+     and old secrets stay on the host; without such refs the state is one
+     parentless commit.
   2. Container (`entrypoint_script`): own clone in `/work/repo`, the agent works there;
      afterwards `git add -A` + commit + bundle to `/out/result.bundle` (own,
      empty exchange directory — the only writable mount).
@@ -56,13 +60,19 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR, SCRIPTS_DIR
+from .gitenv import hardened_git_env
 from .i18n import t
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .execution.port import SandboxRuntime
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +84,17 @@ USER_VAR = "FABRIKANT_SANDBOX_USER"
 PIDS_LIMIT_VAR = "FABRIKANT_SANDBOX_PIDS_LIMIT"
 NETWORK_VAR = "FABRIKANT_SANDBOX_NETWORK"
 WORK_SIZE_VAR = "FABRIKANT_SANDBOX_WORK_SIZE"
+TMP_SIZE_VAR = "FABRIKANT_SANDBOX_TMP_SIZE"
+# Name-to-reference mapping for the per-spec `sandbox.image` (#163, ADR 0054 amendment 2026-12-09):
+# the spec names an operator-configured image; the deployment maps each name to its reference
+# (ideally digest-pinned) with one env var per name — `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`.
+IMAGE_NAME_ENV_PREFIX = "FABRIKANT_SANDBOX_IMAGE_"
 PROXY_URL_VAR = "FABRIKANT_EGRESS_PROXY_URL"
+CHAT_NETWORK_VAR = "FABRIKANT_CHAT_SANDBOX_NETWORK"
+CHAT_PROXY_URL_VAR = "FABRIKANT_CHAT_EGRESS_PROXY_URL"
+#: Egress profiles of an execution (:meth:`SandboxConfig.for_egress`): agents and shell steps, or the chat copilot.
+EGRESS_AGENT = "agent"
+EGRESS_CHAT = "chat"
 # Never route loopback through the proxy: tests with a local server (127.0.0.1) would otherwise get 403 from the filter.
 NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 
@@ -85,6 +105,9 @@ DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.
 DEFAULT_WORK_SIZE = "2g"
+# /tmp: test runners and build tools write temp files here (pytest's tmp_path, pip, …). 256m was too
+# small for a parallel test run — on Kubernetes the emptyDir sizeLimit then evicts the whole pod.
+DEFAULT_TMP_SIZE = "1g"
 _CONTAINER_PREFIX = "fabrikant-agent-"
 DOCKER_TIMEOUT = 60  # s, for `docker rm -f` and `docker ps`
 AGENT_LABEL = "fabrikant.agent=1"  # Marker an jedem Agent-Container (Startup-Sweep)
@@ -95,9 +118,7 @@ UNPRIVILEGED_USER = "10001:10001"
 # patch before applying. The container is untrusted.
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_PATCH_BYTES = 128 * 1024 * 1024
-SMALL_TMPFS_SIZE = "256m"  # /tmp and /home/agent (HOME)
-AGENT_TMPFS = f"/tmp:size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
-SHELL_TMPFS = f"/tmp:rw,exec,mode=1777,size={SMALL_TMPFS_SIZE}"  # nosec B108 - mount spec inside the container
+SMALL_TMPFS_SIZE = "256m"  # /home/agent (HOME); /tmp is sized by `SandboxConfig.tmp_size`
 # File modes a result must not create: symlink (points out of the worktree) and
 # gitlink/submodule.
 _FORBIDDEN_MODES = frozenset({"120000", "160000"})
@@ -117,7 +138,9 @@ EX_EXCHANGE = 70
 
 _REF_PREFIX = "refs/fabrikant/sandbox/"
 # Remote-tracking refs that `prepare_exchange(extra_refs=…)` adds to the bundle (e.g. `origin/main` as
-# the diff base of test steps); the entrypoint fetches them into the clone when present.
+# the diff base of test steps); the entrypoint fetches them into the clone when present. They travel
+# shallow like the base (#148): rebuilt above the boundary at their merge-base with the state, so
+# merge-based diffs work in the container without the history below that point.
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _GIT_IDENTITY = {
@@ -136,7 +159,9 @@ _GIT_QUIET_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
 # (Exclude pathspecs do not work: on an ignored directory `git add` ends with exit 1.)
 _LIST_CARRY = ("ls-files", "-o", "-z", f"--exclude-per-directory={HARNESS_LOCAL_FILE}", "--")
 _UNSTAGE_CARRY = ("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--")
-_FORCE_ADD = ("-c", "advice.addEmptyPathspec=false", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
+# `git add` prints "Nothing specified, nothing added." for an empty list (the advice flag only
+# mutes the hint, not the message), so the entrypoint skips it when the listing is empty.
+_FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
 
 
 def entrypoint_script(
@@ -163,7 +188,8 @@ fi
 rc=0
 "$@" || rc=$?
 {{ git add -A && git {unstage} {dirs} \\
-  && git {listing} {dirs} | GIT_LITERAL_PATHSPECS=1 git {force_add} \\
+  && carried=$(mktemp) && git {listing} {dirs} >"$carried" \\
+  && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
   && git -c user.name=fabrikant-sandbox -c user.email=sandbox@fabrikant.invalid \\
     commit -q --no-verify --allow-empty -m "fabrikant-sandbox: Ergebnis" \\
   && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
@@ -209,6 +235,23 @@ class SandboxError(RuntimeError):
     """Exchange with the container failed or result rejected."""
 
 
+class SandboxUnavailable(SandboxError):
+    """The sandbox runtime could not be reached (e.g. the Kubernetes API); retrying later may succeed."""
+
+
+class SandboxResultRejected(SandboxError):
+    """The execution's result failed validation (ADR 0054).
+
+    ``retryable`` marks rejections a fresh session can plausibly heal: the worktree keeps its state, so the
+    agent step restarts the session from the same base (ADR 0035). A history rewrite ("does not descend",
+    e.g. the agent amended the base commit) is the typical case; tampering such as touching ``.git`` is not.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def sandbox_enabled(env: Mapping[str, str] | None = None) -> bool:
     """`FABRIKANT_SANDBOX` is set (1/true/yes/on) → agent container mode."""
     env = os.environ if env is None else env
@@ -237,11 +280,14 @@ class SandboxConfig:
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
     work_size: str = DEFAULT_WORK_SIZE
+    tmp_size: str = DEFAULT_TMP_SIZE
     # ADR 0051: egress proxy in the sandbox network. Default = the proxy container started by
     # `fabrikant egress start`; without a running proxy agent HTTP calls fail (fail-closed).
     proxy_url: str = ""
     # Host directories with fabrikant's helper scripts, mounted read-only at the SAME path (see `_helper_script_dirs`).
     helper_scripts: tuple[str, ...] = ()
+    # Egress profile (`EGRESS_AGENT`/`EGRESS_CHAT`, `for_egress`): runtimes without a network name (Kubernetes) read it.
+    egress: str = "agent"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -259,9 +305,40 @@ class SandboxConfig:
             pids_limit=pids_limit,
             network=env.get(NETWORK_VAR, "") or DEFAULT_NETWORK,
             work_size=env.get(WORK_SIZE_VAR, "") or DEFAULT_WORK_SIZE,
+            tmp_size=env.get(TMP_SIZE_VAR, "") or DEFAULT_TMP_SIZE,
             proxy_url=env.get(PROXY_URL_VAR, "") or egress.agent_proxy_url(),
             helper_scripts=_helper_script_dirs(),
         )
+
+    def for_egress(self, profile: str) -> SandboxConfig:
+        """This configuration for an execution of egress ``profile`` (:data:`EGRESS_AGENT` or :data:`EGRESS_CHAT`).
+
+        A chat container (ADR 0078, "Chat copilot") runs on the chat network behind the chat proxy, whose allowlist
+        holds only the chat CLIs' API hosts and the MCP endpoint; everything else stays as configured."""
+        if profile in ("", EGRESS_AGENT):
+            return self
+        if profile != EGRESS_CHAT:
+            raise SandboxError(t("sandbox.unknown_egress_profile", profile=profile))
+        return replace(
+            self,
+            egress=EGRESS_CHAT,
+            network=os.environ.get(CHAT_NETWORK_VAR, "") or egress.CHAT_SANDBOX_NET,
+            proxy_url=os.environ.get(CHAT_PROXY_URL_VAR, "") or egress.proxy_url(egress.CHAT_PROFILE),
+        )
+
+    @classmethod
+    def for_run(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """The env configuration plus the active run spec's `sandbox:` overrides (image and resources).
+
+        The engine binds the run spec for the whole run (``hosting.spec_context``); outside a run there is no
+        spec, so this equals :meth:`from_env`. The hosting import is local: hosting does not import sandbox,
+        so there is no import cycle."""
+        from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
+
+        overrides = SandboxOverrides.from_spec(current_spec())
+        if step_image := _step_image.get():
+            overrides = replace(overrides, image=step_image)
+        return overrides.apply(cls.from_env(env), env)
 
     @property
     def effective_user(self) -> str:
@@ -271,6 +348,98 @@ class SandboxConfig:
             return self.user
         uid = os.getuid()
         return UNPRIVILEGED_USER if uid == 0 else f"{uid}:{os.getgid()}"
+
+
+# Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
+# run spec and `SandboxConfig.for_run` reads it. Empty fields keep the deployment defaults (`FABRIKANT_SANDBOX_*`).
+SANDBOX_SPEC_KEY = "sandbox"
+
+
+# Per-step image NAME (`image:` on a shell/agent step, #163): same allowlist as `sandbox.image`, takes precedence
+# over it for the step's executions. Bound by the engine per step (:func:`step_image_context`).
+STEP_IMAGE_KEY = "image"
+_step_image: ContextVar[str] = ContextVar("fabrikant_step_image", default="")
+
+
+def step_image_name(step: Mapping[str, object]) -> str:
+    """The step's ``image`` name (stripped), or "" when the step names none (or a non-string, which validation rejects)."""
+    raw = step.get(STEP_IMAGE_KEY)
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+@contextlib.contextmanager
+def step_image_context(step: Mapping[str, object]) -> Iterator[None]:
+    """Bind ``step``'s image name for :meth:`SandboxConfig.for_run` while the step executes.
+
+    Per thread like the run spec (``hosting.spec_context``); a step without ``image`` binds "" so the spec's
+    ``sandbox.image`` or the default applies."""
+    token = _step_image.set(step_image_name(step))
+    try:
+        yield
+    finally:
+        _step_image.reset(token)
+
+
+def image_name_env_var(name: str) -> str:
+    """The deployment env var that configures the reference for sandbox image ``name``.
+
+    Names are operator configuration (#163, ADR 0054 amendment 2026-12-09): specs name images, never
+    references — a spec can come from a target repository (ADR 0047), and a reference from there would
+    let that repository choose the code running with the installation's pull credentials. Mapping:
+    uppercased, ``-``/``.`` → ``_`` (`godot` → ``FABRIKANT_SANDBOX_IMAGE_GODOT``); spec names cannot
+    contain ``_``, so the mapping is injective."""
+    return IMAGE_NAME_ENV_PREFIX + name.strip().upper().replace("-", "_").replace(".", "_")
+
+
+def image_reference_for(name: str, env: Mapping[str, str] | None = None) -> str:
+    """The deployment reference configured for sandbox image ``name``; "" when the name is unconfigured."""
+    env = os.environ if env is None else env
+    return (env.get(image_name_env_var(name)) or "").strip()
+
+
+@dataclass(frozen=True)
+class SandboxOverrides:
+    """The active run spec's `sandbox:` block, typed; empty fields mean "keep the deployment default".
+
+    ``image`` is an operator-configured image NAME, never a reference (#163, ADR 0047); :meth:`apply`
+    resolves it against the deployment configuration."""
+
+    image: str = ""
+    memory: str = ""
+    cpus: str = ""
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, object] | None) -> SandboxOverrides:
+        """Parse ``spec[SANDBOX_SPEC_KEY]``; a missing or non-mapping block yields all-empty defaults."""
+        raw = (spec or {}).get(SANDBOX_SPEC_KEY)
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls(
+            image=str(raw.get("image") or "").strip(),
+            memory=str(raw.get("memory") or "").strip(),
+            cpus=str(raw.get("cpus") or "").strip(),
+        )
+
+    def apply(self, cfg: SandboxConfig, env: Mapping[str, str] | None = None) -> SandboxConfig:
+        """``cfg`` with the non-empty override fields; the rest stays as configured.
+
+        The image name is resolved here — nothing from the spec reaches a runtime unresolved. A name
+        the deployment does not configure is an error: spec validation rejects unknown names earlier,
+        this catches an env change between validation and run (fail-closed, never a silent fallback
+        to the default image)."""
+        image = self.image
+        if image:
+            image = image_reference_for(image, env)
+            if not image:
+                raise ValueError(
+                    t("sandbox.image_name_not_configured", name=self.image, env_var=image_name_env_var(self.image))
+                )
+        return replace(
+            cfg,
+            image=image or cfg.image,
+            memory=self.memory or cfg.memory,
+            cpus=self.cpus or cfg.cpus,
+        )
 
 
 @dataclass(frozen=True)
@@ -285,9 +454,9 @@ class Exchange:
     """Exchange of an agent run: temporary directory (bundles), base commit, host refs."""
 
     tmpdir: Path
-    base: str  # Commit of the worktree state before the agent step
+    base: str  # Commit the container gets as its base — the worktree state above the shallow boundary (#148)
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
-    session_id: str = ""  # for `stop_container` before reading in the result
+    session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
 
     @property
     def in_bundle(self) -> Path:
@@ -311,28 +480,92 @@ def container_name(session_id: str) -> str:
     return (_CONTAINER_PREFIX + _SLUG_RE.sub("-", session_id))[:63]
 
 
-def _git(
+def _run_git(
     workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    """git in the host worktree; error → SandboxError with stderr."""
-    p = subprocess.run(
+    """git in the host worktree, unchecked; repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+    return subprocess.run(
         ["git", *_GIT_QUIET_CONFIG, *args],
         cwd=workdir,
-        env={**os.environ, **(env or {})},
+        env=hardened_git_env({**os.environ, **(env or {})}),
         input=stdin,
         capture_output=True,
         check=False,
     )
+
+
+def _git(
+    workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """git in the host worktree; error → SandboxError with stderr."""
+    p = _run_git(workdir, *args, env=env, stdin=stdin)
     if p.returncode != 0:
         err = p.stderr.decode(errors="replace").strip()
         raise SandboxError(f"git {args[0]} fehlgeschlagen (exit {p.returncode}): {err}")
     return p
 
 
+def init_scratch_repo(path: str) -> None:
+    """Make the empty directory ``path`` a git worktree with one empty commit: the least the exchange
+    needs, for a call that carries no repository content (CLI LLM calls).
+
+    Raises:
+        SandboxError: git failed."""
+    _git(path, "init", "-q")
+    commit = ("commit", "-q", "--no-verify", "--allow-empty", "--no-gpg-sign", "-m", "fabrikant-sandbox: scratch")
+    _git(path, *commit, env=_GIT_IDENTITY)
+
+
+def _enclosing_worktree(directory: str) -> str | None:
+    """Root of the git worktree containing `directory` (a resolved path); None outside any."""
+    while True:
+        if os.path.lexists(os.path.join(directory, ".git")):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def reject_escaping_symlinks(workdir: str) -> None:
+    """A symlink inside a git worktree must not lead the exchange out of it.
+
+    Repository content (committed or created by an agent) decides where such a link points, so
+    following it would bundle another host repository and apply the result there. Links outside
+    any worktree are the operator's own layout. The path is walked as the kernel resolves it.
+
+    Raises:
+        SandboxError: a component of `workdir` is a link that leaves its worktree."""
+    current = os.path.sep
+    for part in os.path.join(os.getcwd(), workdir).split(os.path.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        if not os.path.islink(step):
+            current = step
+            continue
+        target = os.path.realpath(step)
+        top = _enclosing_worktree(current)
+        if top is not None and os.path.commonpath((top, target)) != top:
+            raise SandboxError(t("sandbox.workdir_symlink_leaves_worktree", link=step, top=top))
+        current = target
+
+
+def worktree_root(workdir: str) -> str:
+    """Root of the git worktree that contains ``workdir``.
+
+    Raises:
+        SandboxError: ``workdir`` is not inside a git worktree."""
+    return _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+
+
 def _require_worktree_root(workdir: str) -> None:
     """`workdir` must be the root of a git worktree. In a subdirectory the
     bundle would contain the whole repo and the root-relative patch would be applied in the wrong place."""
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
+    top = worktree_root(workdir)
     if os.path.realpath(top) != os.path.realpath(workdir):
         raise SandboxError(t("sandbox.sandbox_needs_the_worktree_root", top=top, workdir=workdir))
 
@@ -366,17 +599,141 @@ def _worktree_commit(workdir: str, tmpdir: Path, carry: tuple[str, ...] = CARRY_
     return _git(workdir, "commit-tree", tree, "-p", head, "-m", msg, env=index_env).stdout.decode().strip()
 
 
+def _shallow_base(workdir: str, state: str) -> str:
+    """The worktree state as one parentless commit (#148): the bundle carries the state's tree —
+    not the repository history behind it, so deleted files and old secrets stay on the host. The
+    exchange checks still hold: the container's result descends from this commit, and the host
+    has the commit (its tree equals the state's, so the applied diff is the step's change)."""
+    tree = _git(workdir, "rev-parse", "-q", "--verify", f"{state}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: worktree state before the agent step (shallow base)"
+    return _git(workdir, "commit-tree", tree, "-m", msg, env=_GIT_IDENTITY).stdout.decode().strip()
+
+
+def _boundary_commit(workdir: str, merge_base: str) -> str:
+    """The graft boundary of a shallow exchange (#148): the merge-base tree as one parentless
+    commit. The history below it stays on the host; the grafted history above meets it in the
+    container, so merge-base and three-dot diffs against the extra refs keep working there."""
+    tree = _git(workdir, "rev-parse", "-q", "--verify", f"{merge_base}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: shallow exchange boundary (merge-base tree)"
+    return _git(workdir, "commit-tree", tree, "-m", msg, env=_GIT_IDENTITY).stdout.decode().strip()
+
+
+def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
+    """Rebuild `commits` (a `git rev-list --reverse --topo-order` list) onto `boundary` (#148).
+
+    Every commit keeps its tree, message and author/committer; a parent inside the rebuilt set
+    becomes its rebuilt commit, a parent below the cut becomes `boundary`. Returns the rebuilt tip
+    (the last listed commit) — or `boundary` itself when the list is empty."""
+    rebuilt: dict[str, str] = {}
+    tip = boundary
+    for commit in commits.split():
+        raw = _git(workdir, "cat-file", "commit", commit).stdout.decode(errors="surrogateescape")
+        headers, _, message = raw.partition("\n\n")
+        tree, parents = "", []
+        identities: dict[str, str] = {}
+        for line in headers.split("\n"):
+            key, _, value = line.partition(" ")
+            if key == "tree":
+                tree = value
+            elif key == "parent":
+                parents.append(value)
+            elif key in ("author", "committer"):
+                identities[key] = value
+            # gpgsig lines and their indented continuations are dropped: a rebuilt commit cannot
+            # keep a valid signature.
+        env = dict(_GIT_IDENTITY)
+        for prefix, value in identities.items():
+            try:  # "Name <email> <epoch> <tz>" — kept so `git log`/`git blame` stay meaningful
+                who, date, tz = value.rsplit(" ", 2)
+                name, sep, email = who.rpartition(" <")
+                if sep:
+                    env[f"{prefix}_NAME"], env[f"{prefix}_EMAIL"] = name, email.removesuffix(">")
+                env[f"{prefix}_DATE"] = f"{date} {tz}"
+            except ValueError:
+                pass  # unparseable identity: the sandbox identity stays
+        args = ["commit-tree", tree]
+        for parent in parents:
+            args += ["-p", rebuilt.get(parent, boundary)]
+        rebuilt[commit] = tip = (
+            _git(workdir, *args, env=env, stdin=message.encode(errors="surrogateescape")).stdout.decode().strip()
+        )
+    return tip
+
+
+def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, list[tuple[str, str]]]:
+    """The base commit and the rebuilt extra refs of a shallow exchange (#148).
+
+    With extra refs (the diff base of the step's scripts) the state stays connected to the real
+    history down to its merge-base with them: base and refs are rebuilt (tree, message, author
+    kept) above one parentless boundary commit — the merge-base tree — so `git merge-base <ref>
+    HEAD` and `git diff <ref>...HEAD` work in the container while the history below the boundary
+    stays on the host. A ref that shares no history with the state cannot be grafted; it is not
+    rebuilt (it travels as it is).
+
+    Returns: (base commit, [(ref name, rebuilt tip), ...] for the rebuilt refs)."""
+    if not extra_refs:
+        return _shallow_base(workdir, state), []
+    merge_bases: dict[str, str] = {}
+    for ref in extra_refs:
+        p = _run_git(workdir, "merge-base", ref, state)
+        if p.returncode == 0 and (sha := p.stdout.decode().split()):
+            merge_bases[ref] = sha[0]
+    if not merge_bases:
+        return _shallow_base(workdir, state), []
+    boundary_mb = next(iter(merge_bases.values()))
+    boundary = _boundary_commit(workdir, boundary_mb)
+
+    def chain(exclude: str, tip: str) -> str:
+        return _git(workdir, "rev-list", "--reverse", "--topo-order", f"{exclude}..{tip}").stdout.decode()
+
+    base = _rebuild_chain(workdir, chain(boundary_mb, state), boundary)
+    grafted = [(ref, _rebuild_chain(workdir, chain(mb, ref), boundary)) for ref, mb in merge_bases.items()]
+    return base, grafted
+
+
+def _bundle_exchange(
+    workdir: str, tmpdir: Path, ref: str, extra_refs: tuple[str, ...], grafted: list[tuple[str, str]]
+) -> None:
+    """The exchange's input bundle: the base ref plus the extra refs under their own names.
+
+    The rebuilt refs cannot take their name in the worktree (its real refs stay untouched), so a
+    temporary repo assembles the bundle: it fetches the rebuilt tips — reachable from them is only
+    the grafted history — and bundles them under the names the entrypoint fetches. Refs that were
+    not rebuilt travel from the worktree as they are."""
+    path = str(tmpdir / "base.bundle")
+    if not grafted:
+        _git(workdir, "bundle", "create", "-q", path, ref, *extra_refs)
+        return
+    grafted_refs = dict(grafted)
+    as_is = [name for name in extra_refs if name not in grafted_refs]
+    stage = tmpdir / "stage"
+    stage.mkdir()
+    _git(str(stage), "init", "-q")
+    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip in grafted), *(f"+{name}:{name}" for name in as_is)]
+    _git(str(stage), "fetch", "-q", workdir, *specs)
+    _git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
+
+
 def prepare_exchange(session_id: str, workdir: str, extra_refs: tuple[str, ...] = ()) -> Exchange:
     """Provide the worktree state as a bundle for the container (before `docker run`).
+
+    Shallow (#148): the state goes in above a parentless boundary instead of the full repository
+    history — every file of the state travels, the history below the boundary (deleted files, old
+    secrets) stays on the host. With `extra_refs` (the diff base of the step's scripts) the state
+    stays connected to the real history down to its merge-base with them, so merge-base and
+    three-dot diffs against those refs work in the container; without them the state is one
+    parentless commit.
 
     `extra_refs`: additional `refs/remotes/...` to bundle (the container gets them under the same name)."""
     tmpdir = Path(tempfile.mkdtemp(prefix="fabrikant-sandbox-"))  # 0700: no other host user
     ref = _REF_PREFIX + _SLUG_RE.sub("-", session_id)
     try:
+        reject_escaping_symlinks(workdir)
         _require_worktree_root(workdir)
-        base = _worktree_commit(workdir, tmpdir)
+        state = _worktree_commit(workdir, tmpdir)
+        base, grafted = _graft(workdir, state, extra_refs)
         _git(workdir, "update-ref", ref, base)
-        _git(workdir, "bundle", "create", "-q", str(tmpdir / "base.bundle"), ref, *extra_refs)
+        _bundle_exchange(workdir, tmpdir, ref, extra_refs, grafted)
         out = tmpdir / "out"
         out.mkdir()
         out.chmod(0o777)  # FABRIKANT_SANDBOX_USER may be ≠ host user; parent directory is 0700
@@ -447,7 +804,7 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
     try:
         _git(workdir, "merge-base", "--is-ancestor", ex.base, ex.result_ref)
     except SandboxError:
-        raise SandboxError(t("sandbox.result_rejected_does_not_descend")) from None
+        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True) from None
     diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
     raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
     _reject_unsafe_entries(_parse_raw_diff(raw))
@@ -462,26 +819,37 @@ def apply_result(ex: Exchange, workdir: str) -> bool:
 def discard_exchange(ex: Exchange, workdir: str) -> None:
     """Remove refs and temporary directory (best effort, idempotent)."""
     for ref in (ex.ref, ex.result_ref):
-        subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "update-ref", "-d", ref], cwd=workdir, capture_output=True, check=False
-        )
+        _run_git(workdir, "update-ref", "-d", ref)
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str) -> str | None:
-    """After process end: take over the result and clean up. Error message or None.
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> SandboxError | None:
+    """After process end: take over the result and clean up. The error (typed, see ``SandboxResultRejected``) or None.
 
-    The container is ended beforehand: after a timeout/kill of the docker CLI it may keep running
-    and still write to `/out` while we read."""
+    The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
+    and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
+    it, the configured runtime's (``execution.registry``)."""
     try:
         if ex.session_id:
-            stop_container(ex.session_id)
+            (stop or _runtime().stop)(ex.session_id)
         apply_result(ex, workdir)
         return None
-    except (SandboxError, OSError) as e:
-        return str(e)
+    except SandboxError as e:
+        return e
+    except OSError as e:
+        return SandboxError(str(e))
     finally:
         discard_exchange(ex, workdir)
+
+
+def _runtime() -> SandboxRuntime:
+    """The configured isolated sandbox runtime (chosen by ``execution.registry``, default Docker).
+
+    Raises:
+        SandboxError: unknown or unavailable runtime."""
+    from .execution.registry import create_runtime  # local: the registry's adapters import this module
+
+    return create_runtime()
 
 
 def render_docker_cmd(
@@ -536,7 +904,7 @@ def render_docker_cmd(
         "--read-only",
         "--tmpfs",
         # Shell steps: test runners and build tools may put executables in /tmp; agents keep the default (noexec).
-        SHELL_TMPFS if shell else AGENT_TMPFS,
+        f"/tmp:rw,exec,mode=1777,size={cfg.tmp_size}" if shell else f"/tmp:size={cfg.tmp_size}",  # nosec B108
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
@@ -622,28 +990,12 @@ def sweep_stale_containers() -> int:
 def default_branch_refs(workdir: str) -> tuple[str, ...]:
     """The worktree's remote default branch as a ref (`origin/HEAD`, else `origin/main|master`) — the
     usual diff base of lint/test scripts (`--base origin/main`). Empty when there is none."""
-    head = subprocess.run(
-        ["git", *_GIT_QUIET_CONFIG, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD"],
-        cwd=workdir,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    head = _run_git(workdir, "symbolic-ref", "-q", f"{_REMOTE_REFS}origin/HEAD").stdout.decode().strip()
     candidates = (head, f"{_REMOTE_REFS}origin/main", f"{_REMOTE_REFS}origin/master")
     for ref in filter(None, candidates):
-        verified = subprocess.run(
-            ["git", *_GIT_QUIET_CONFIG, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
-            cwd=workdir,
-            capture_output=True,
-            check=False,
-        )
-        if verified.returncode == 0:
+        if _run_git(workdir, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}").returncode == 0:
             return (ref,)
     return ()
-
-
-# `sh -c` in the container: change into the step's subdirectory, then run the command.
-_SHELL_IN_SUBDIR = f'cd "$1" || exit {EX_EXCHANGE}; exec sh -c "$2"'
 
 
 def run_shell(
@@ -654,7 +1006,7 @@ def run_shell(
     timeout: float,
     helper_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Run a shell step's command in the agent container.
+    """Run a shell step's command in an isolated execution (the configured sandbox runtime).
 
     Same exchange as for agents: the worktree state (plus the remote default branch) goes in as a
     bundle, changes come back through `finish_exchange`. `workdir` may be a subdirectory of the
@@ -668,31 +1020,18 @@ def run_shell(
 
     Raises:
         SandboxError: the exchange failed before or after the run (no result bundle, result rejected)."""
-    from .procs import run_group  # local: procs registers atexit hooks
+    from .execution.port import ExecutionRequest  # local: the execution package imports this module
+    from .execution.runner import run
 
-    top = _git(workdir, "rev-parse", "--show-toplevel").stdout.decode().strip()
-    rel = os.path.relpath(os.path.realpath(workdir), os.path.realpath(top))
-    # Read before the exchange: a config error must not leave refs/tmpdir behind.
-    cfg = SandboxConfig.from_env()
-    ex = prepare_exchange(session_id, top, default_branch_refs(top))
-    argv = render_docker_cmd(
-        cfg,
-        session_id,
-        ["sh", "-c", _SHELL_IN_SUBDIR, "fabrikant-shell", rel, cmd],
-        ex,
-        env,
-        ShellOptions(helper_files=tuple(dict.fromkeys(helper_files))),
+    reject_escaping_symlinks(workdir)  # before git follows the path to a worktree
+    runtime = _runtime()
+    request = ExecutionRequest(
+        session_id=session_id,
+        cmd=("sh", "-c", cmd),
+        workdir=workdir,
+        env=env,
+        helper_files=helper_files,
+        shell_step=True,
+        extra_refs=default_branch_refs(workdir),
     )
-    try:
-        proc = run_group(argv, timeout=timeout, env=docker_cli_env(env), stdin=subprocess.DEVNULL)
-    except BaseException:
-        stop_container(session_id)
-        discard_exchange(ex, top)
-        raise
-    has_result = os.path.lexists(ex.result_bundle)  # docker run has returned: the container is done
-    error = finish_exchange(ex, top)
-    if error:
-        raise SandboxError(error)
-    if not has_result:
-        raise SandboxError(t("sandbox.shell_result_missing", code=proc.returncode))
-    return proc
+    return run(runtime, request, timeout, stdin=subprocess.DEVNULL)

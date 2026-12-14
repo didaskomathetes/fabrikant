@@ -15,8 +15,7 @@ from fabrikant.runstore import parse_run
 from fabrikant.steps import notify
 from fabrikant.steps.shell import _step_shell
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _spec(projects_dir, name: str, steps: str) -> str:

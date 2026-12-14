@@ -1,9 +1,12 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
+import functools
 import os
+import shutil
 import sys
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +16,7 @@ os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 from pg_support import TEST_DB_URL, SchemaPerTest
 from sqlite_support import SqliteFromTemplate, build_template
 
-from fabrikant import agentenv, config, connections, procs, sessionlog
+from fabrikant import agentenv, auth, config, connections, procs, sandbox, schedule
 from fabrikant import llm as llm_registry
 from fabrikant.runstore import STORE
 from fabrikant.server import FabrikantHandler
@@ -29,34 +32,85 @@ AMBIENT_ENV_VARS = (
     *agentenv.COPILOT_AUTH_VARS,
     agentenv.EXTRA_ALLOWLIST_VAR,
     "FABRIKANT_SANDBOX",
+    "FABRIKANT_SANDBOX_RUNTIME",
     "FABRIKANT_REVIEWER_LOGIN",
 )
 
 # serve_forever() prüft das Shutdown-Flag nur alle poll_interval Sekunden; der
 # Default (0.5 s) kostete jeden HTTP-Test eine halbe Sekunde im Teardown.
 SERVER_POLL_INTERVAL_S = 0.01
+# Stand-in agent CLIs for integration tests, and the container image built from them (docs/ci.md).
+STUB_DIR = Path(__file__).parent / "sandbox_stub"
+# The stand-in agent CLIs in STUB_DIR (also in the stub image).
+STUB_CLIS = ("claude", "copilot", "opencode")
 
 
-# Run store backend of a test (ADR 0034). Default: SQL, the production default. Marker ``run_stores``:
-# without arguments the test runs once per backend; ``run_stores("json")`` pins it to one (the marker
-# closest to the test wins over a module-level one). The fixture ``store_backend`` implies "all backends".
-RUN_STORES_MARKER = "run_stores"
-RUN_STORE_FIXTURE = "run_store_name"
+def path_without(programs: tuple[str, ...]) -> str:
+    """The host's PATH without the directories that hold one of ``programs`` (e.g. a real ``claude``)."""
+    dirs = os.environ["PATH"].split(os.pathsep)
+    return os.pathsep.join(d for d in dirs if not any(os.path.exists(os.path.join(d, p)) for p in programs))
 
 
-def pytest_generate_tests(metafunc):
-    """Parametrize the active run store backend (see ``RUN_STORES_MARKER``)."""
-    marker = metafunc.definition.get_closest_marker(RUN_STORES_MARKER)
-    if marker is None and "store_backend" not in metafunc.fixturenames:
-        return
-    backends = (marker.args if marker else ()) or config.RUN_STORE_BACKENDS
-    metafunc.parametrize(RUN_STORE_FIXTURE, backends, indirect=True)
+SANDBOX_IMAGE_ENV = "FABRIKANT_TEST_SANDBOX_IMAGE"
+# Kubernetes sandbox runtime tests (marker ``k8s``): a throwaway namespace and the stub image in the cluster.
+K8S_NAMESPACE_ENV = "FABRIKANT_TEST_K8S_NAMESPACE"
+K8S_IMAGE_ENV = "FABRIKANT_TEST_K8S_IMAGE"
+K8S_CONTEXT_ENV = "FABRIKANT_TEST_K8S_CONTEXT"
+# Set in the kind CI job: a missing cluster or setting fails the Kubernetes tests instead of skipping them.
+K8S_REQUIRED_ENV = "FABRIKANT_TEST_K8S_REQUIRED"
+# Network isolation (the step namespace chart deploy/helm/fabrikant-steps installed in the namespace): the proxy as
+# http://<cluster IP>:<port> and an image with python3 for the gate. Without them the tests run with isolation off;
+# with K8S_REQUIRED_ENV they are required.
+K8S_PROXY_URL_ENV = "FABRIKANT_TEST_K8S_PROXY_URL"
+K8S_GATE_IMAGE_ENV = "FABRIKANT_TEST_K8S_GATE_IMAGE"
+# Set in the CI jobs that install a pinned helm: a missing binary fails the chart rendering tests instead of
+# skipping them.
+HELM_REQUIRED_ENV = "FABRIKANT_TEST_HELM_REQUIRED"
 
 
 @pytest.fixture
-def run_store_name(request):
-    """Backend the current test runs on (see ``pytest_generate_tests``)."""
-    return getattr(request, "param", config.RUN_STORE_SQL)
+def needs_helm():
+    """The ``helm`` binary, or a skip (locally) / failure (``HELM_REQUIRED_ENV``) when it is missing."""
+    if shutil.which("helm") is None:
+        if os.environ.get(HELM_REQUIRED_ENV):
+            pytest.fail(f"helm is required here ({HELM_REQUIRED_ENV}) but not installed")
+        pytest.skip("helm not installed")
+
+
+def use_kubernetes_runtime(monkeypatch) -> None:
+    """Point the sandbox at the Kubernetes runtime from the ``FABRIKANT_TEST_K8S_*`` variables.
+
+    Without them the test is skipped, or fails when ``K8S_REQUIRED_ENV`` is set (ADR 0075 decision 12.1)."""
+    namespace, image = os.environ.get(K8S_NAMESPACE_ENV), os.environ.get(K8S_IMAGE_ENV)
+    problem = None
+    try:
+        import kubernetes  # noqa: F401
+    except ImportError:
+        problem = "the kubernetes library is not installed (extra fabrikant[k8s])"
+    if not namespace or not image:
+        problem = f"{K8S_NAMESPACE_ENV} and {K8S_IMAGE_ENV} are not set"
+    proxy_url, gate_image = os.environ.get(K8S_PROXY_URL_ENV, ""), os.environ.get(K8S_GATE_IMAGE_ENV, "")
+    if os.environ.get(K8S_REQUIRED_ENV) and not (proxy_url and gate_image):
+        problem = problem or f"{K8S_PROXY_URL_ENV} and {K8S_GATE_IMAGE_ENV} are not set (network isolation)"
+    if problem:
+        if os.environ.get(K8S_REQUIRED_ENV):
+            pytest.fail(f"Kubernetes tests are required here: {problem}")
+        pytest.skip(problem)
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
+    monkeypatch.setenv("FABRIKANT_K8S_NAMESPACE", namespace)
+    monkeypatch.setenv("FABRIKANT_K8S_CONTEXT", os.environ.get(K8S_CONTEXT_ENV, ""))
+    monkeypatch.setenv("FABRIKANT_K8S_INSTALLATION", "test")
+    monkeypatch.setenv("FABRIKANT_K8S_PULL_POLICY", "IfNotPresent")
+    monkeypatch.setenv("FABRIKANT_K8S_STARTUP_TIMEOUT", "120")
+    isolated = bool(proxy_url and gate_image)
+    monkeypatch.setenv("FABRIKANT_K8S_NETWORK_ISOLATION", "required" if isolated else "off")
+    monkeypatch.setenv("FABRIKANT_K8S_PROXY_URL", proxy_url if isolated else "")
+    monkeypatch.setenv("FABRIKANT_K8S_GATE_IMAGE", gate_image if isolated else "")
+
+
+# Run store backend: the SQL store is the only backend (the JSON backend was removed, #62).
 
 
 @pytest.fixture(scope="session")
@@ -65,8 +119,8 @@ def _sqlite_template(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_template):
-    """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/, sessionlog.db)
+def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
+    """Biegt alle schreibenden FABRIKANT_HOME-Pfade (runs/, state/)
     für jeden Test in ein tmp-Verzeichnis um. Ohne das schreiben Engine-Tests,
     die nur PROJECTS_DIR isolieren, Run-Records ins echte fabrikant/runs/ (sichtbar
     in `fabrikant runs` / UI). Tests, die eigene Pfade brauchen, überschreiben sie
@@ -78,15 +132,38 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, run_store_name, _sqlite_templ
     # Worktrees nie in die echten Wurzeln (XDG-State bzw. Legacy im Repo) schreiben/aufräumen.
     monkeypatch.setattr(config, "WORKTREES_DIR", home / "worktrees")
     monkeypatch.setattr(config, "LEGACY_WORKTREES_DIR", home / "legacy-worktrees")
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(home / "sessionlog.db"))
-    # The default DB (SQLite) lives in the isolated state dir; backend choice: see `run_store_name`.
-    monkeypatch.setenv(config.RUN_STORE_ENV, run_store_name)
+    for removed in config.REMOVED_RUN_STORE_ENVS:  # a leftover in the shell would fail every CLI/MCP test
+        monkeypatch.delenv(removed, raising=False)
     monkeypatch.delenv(config.DB_URL_ENV, raising=False)
+    for checkpoint_env in ("FABRIKANT_CHECKPOINT_STORE", "FABRIKANT_CHECKPOINT_DIR"):  # ADR 0082: the host default
+        monkeypatch.delenv(checkpoint_env, raising=False)
     # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
     default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
     monkeypatch.setattr(config, "db_url", default_db)
-    monkeypatch.setattr(sessionlog, "_conn", None)
     connections._invalidate()  # Secret-Cache gehört zur DB des vorigen Tests
+
+
+#: scrypt cost the tests run with. The parameters ride in every hash string, so the code path is unchanged.
+TEST_SCRYPT_N = 2**8
+#: The production cost, captured before the fixture lowers it: keeps a silent downgrade in ``auth`` visible.
+PRODUCTION_SCRYPT_N = auth.SCRYPT_N
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt(monkeypatch):
+    """Cheaper scrypt cost parameter for the tests: hashing and verification still run the full code path —
+    the parameters travel inside every hash string and ``verify_password`` reads them back — but with
+    ``TEST_SCRYPT_N`` instead of the production cost. The auth tests spent ~100 ms per hash/verify on the KDF
+    alone. The dummy hash for unknown users is built at import time, so it is replaced here by one at the cheap
+    cost (built once per session: a KDF in every test's setup would give part of the saving back)."""
+    monkeypatch.setattr(auth, "SCRYPT_N", TEST_SCRYPT_N)
+    monkeypatch.setattr(auth, "_DUMMY_HASH", _test_dummy_hash())
+
+
+@functools.cache
+def _test_dummy_hash() -> str:
+    """The unknown-user dummy hash at ``TEST_SCRYPT_N`` (``_fast_scrypt`` lowers the cost before the first call)."""
+    return auth.hash_password("dummy")
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +171,12 @@ def _isolated_proc_registry(monkeypatch):
     """Frische procs-Registry pro Test: Backend-Tests registrieren Fake-Popens (erfundene PIDs),
     die ein späteres `kill_all()` sonst an echte Prozessgruppen schicken würde."""
     monkeypatch.setattr(procs, "_live", set())
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cron_fires(monkeypatch):
+    """Fresh in-memory cron fire registry per test (the schedule outlook's `last_fire`, #389)."""
+    monkeypatch.setattr(schedule, "_cron_fires", {})
 
 
 @pytest.fixture(autouse=True)
@@ -130,9 +213,9 @@ def _dispose_sql_stores():
 
 
 @pytest.fixture
-def store_backend(run_store_name, runs_dir):
-    """Active run store backend (``json`` | ``sql``) of a test that runs on every backend (ADR 0034)."""
-    return run_store_name
+def store_backend(runs_dir):
+    """The run store backend under test — SQL is the only backend (#62)."""
+    return "sql"
 
 
 @pytest.fixture
@@ -189,3 +272,35 @@ def _default_message_language(monkeypatch):
     Tests of the default language itself unset the variable explicitly (see test_backend_i18n.py).
     """
     monkeypatch.setenv("FABRIKANT_LANG", "de")
+
+
+@pytest.fixture(
+    params=["host", pytest.param("docker", marks=pytest.mark.docker), pytest.param("kubernetes", marks=pytest.mark.k8s)]
+)
+def agent_runtime(request, monkeypatch) -> str:
+    """Where the stand-in agent CLIs run: as host processes (``host``), in a real agent container
+    (``docker``) or in a pod (``kubernetes``). Docker needs the image::
+
+        docker build -t fabrikant-sandbox-stub tests/sandbox_stub
+        FABRIKANT_TEST_SANDBOX_IMAGE=fabrikant-sandbox-stub uv run pytest -m docker
+
+    Kubernetes needs a namespace and the image in the cluster (see :func:`use_kubernetes_runtime`) and
+    runs with ``-m k8s``.
+
+    Only the host gets the stand-ins on its PATH; an isolated runtime finds them in its image alone.
+    """
+    if request.param == "host":
+        monkeypatch.setenv("PATH", f"{STUB_DIR}{os.pathsep}{os.environ['PATH']}")
+        return "host"
+    # An isolated CLI comes from the image: the server's PATH must not need it, so the host has none of them.
+    monkeypatch.setenv("PATH", path_without(STUB_CLIS))
+    if request.param == "kubernetes":
+        use_kubernetes_runtime(monkeypatch)
+        return "kubernetes"
+    image = os.environ.get(SANDBOX_IMAGE_ENV)
+    if not image:
+        pytest.skip(f"{SANDBOX_IMAGE_ENV} is not set (see the agent_runtime fixture)")
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(sandbox.IMAGE_VAR, image)
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
+    return "docker"

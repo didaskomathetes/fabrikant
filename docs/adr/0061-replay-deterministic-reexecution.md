@@ -1,13 +1,13 @@
 # ADR 0061: Replay — Deterministic Re-Execution of a Finished Run
 
-**Status:** Accepted (2026-11-21); proposed 2026-11-20, accepted on merge to main; references fixed 2026-11-26
+**Status:** Accepted (2026-11-21); proposed 2026-11-20, accepted on merge to main; references fixed 2026-11-26 and 2026-12-02
 **Betrifft:** ADR 0036 (run retry, retry chains), ADR 0034 (run store), ADR 0002 (session log)
 
 ## Context
 
 "Definitive local runtime" (`docs/roadmap.md`, Factory KPIs) requires that every run can be
 replayed: re-execute a finished run with pinned inputs and compare the result. This is the
-basis for the eval harness (#130) and the replayability KPI.
+basis for the eval harness (ADR 0065) and the replayability KPI.
 
 Today a run can only be *resumed* (after approval) or *retried* (on transient failure,
 ADR 0036). Neither re-executes a finished run from scratch with the original inputs:
@@ -76,7 +76,7 @@ The field is informational: it does not affect claims, retry chains, or scheduli
 - New module `fabrikant/replay.py` (`replay_run`, `diff_runs`); new CLI subcommand `replay`.
 - `run_loop` gains a `replay_of` parameter (default `""` — no behavior change for all
   existing callers).
-- The eval harness (#130) builds on `replay_run` + `diff_runs` as its execution primitive.
+- The eval harness (ADR 0065) builds on `replay_run` + `diff_runs` as its execution primitive.
 - No change to the spec format, the engine's step execution, or the store's write path
   (one new column, default `''`).
 

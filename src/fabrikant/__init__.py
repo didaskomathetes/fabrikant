@@ -11,11 +11,15 @@ Module layout:
   specs     spec loading & validation
   branches  branch overrides (state/branch-overrides.json, ADR 0004)
   gitops    git worktrees, GitHub API, HTTP POST
-  runs      run records (runs/<project>/<id>.json)
+  runs      run records (via the run store) and run logs (runs/<project>/<id>.log)
   runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)
   backends/ agent backends (opencode)
+  sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering
+  execution/ sandbox runtime port + registry (where isolated executions run: docker, …)
   steps/    step implementations (shell, git, pr, agent, http, llm, notify)
-  engine    run_loop, step dispatch, worker pool
+  engine    run_loop, step dispatch (re-exports the three slices below)
+  engine_intent / engine_checkpoint / engine_worker
+            intent formatting / checkpoint glue / worker pool + run starting
   scheduler cron + on_file + on_issue + on_pr
   chat      chat commands + LLM copilot
   server    HTTP API + UI

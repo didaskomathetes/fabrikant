@@ -2,7 +2,7 @@
 #
 # Mints a fresh 1h installation token every 30 min for the
 # fabrikant-reviewer app (--role reviewer) and writes it to $FABRIKANT_ENV_FILE
-# (state/github.env). fabrikant re-reads the file on every API call — no restart.
+# (default ~/.config/fabrikant/fabrikant.env). fabrikant re-reads the file on every API call — no restart.
 #
 # Install:
 #   cp deploy/gh-token-refresh-reviewer.{service,timer} ~/.config/systemd/user/
@@ -14,9 +14,9 @@
 #   journalctl --user -u gh-token-refresh-reviewer.service -f
 #
 # Config (REVIEWER_APP_ID, REVIEWER_APP_KEY_FILE, REVIEWER_INSTALLATION_ID) comes
-# from fabrikant/fabrikant.env — the script loads it itself as a fallback.
+# from fabrikant.env in FABRIKANT_HOME — the script loads it itself as a fallback.
 #
-# Path: FABRIKANT_HOME (= the fabrikant/ directory of the checkout) comes from
+# Path: FABRIKANT_HOME (= the root of the checkout) comes from
 # ~/.config/fabrikant/deploy.env — see docs/operations.md, "Local operation".
 
 [Unit]

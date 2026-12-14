@@ -41,9 +41,82 @@ def _run(step: dict, ctx: dict | None = None) -> tuple[dict, list[str]]:
     return llm_step._step_llm(ctx if ctx is not None else {}, step, lines.append), lines
 
 
+def test_step_forwards_run_id_as_session_id(provider, monkeypatch):
+    """Stable x-opencode-session per run (opencode.ai Go: routing + prompt caching)."""
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x"}, {"run_id": "20261204-abc-develop"})
+    assert seen["session_id"] == "20261204-abc-develop"
+
+
+def test_step_without_run_id_passes_no_session_id(provider, monkeypatch):
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x"}, {})
+    assert seen["session_id"] is None
+
+
 def test_resolve_provider_unknown_pinned(provider):
     with pytest.raises(llm_step._ProviderError, match="unbekannt.*dummy"):
         llm_step._resolve_provider({"provider": "nope"})
+
+
+def test_step_model_override_resolves_from_the_connection_list(provider, monkeypatch):
+    """ADR 0052 amendment: ``provider: <connection>`` + ``model:`` picks from the connection's
+    model list; a model outside the list passes through unchanged (the list is not a gate);
+    without an override the connection's default model applies."""
+    from fabrikant import connections
+
+    connections.save_connection(
+        connections.Connection(
+            "multi",
+            connections.ConnectionKind.LLM,
+            driver="http",
+            endpoint="http://127.0.0.1:1/v1",
+            model="default-model",
+            models=(connections.ModelSpec(id="listed"),),
+        )
+    )
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    _run({"prompt": "x", "provider": "multi", "model": "listed"})
+    assert seen["model"] == "listed"  # from the list
+    _run({"prompt": "x", "provider": "multi", "model": "not-in-list"})
+    assert seen["model"] == "not-in-list"  # outside the list: unchanged pass-through
+    _run({"prompt": "x", "provider": "multi"})
+    assert seen["model"] == "default-model"  # bare connection → default model
+
+
+def test_unpinned_step_ignores_the_chat_model_pick(provider, monkeypatch):
+    """The model picked in the chat applies to the chat only: an llm step without ``provider:`` runs
+    the active provider's default model; ``model:`` in the step still overrides."""
+    seen: dict = {}
+
+    def _capture(*a, **kw):
+        seen.update(kw)
+        return {"text": "{}", "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _capture)
+    llm.set_active("dummy", "chat-picked")
+    _run({"prompt": "x"})
+    assert seen["model"] == "test-model"
+    _run({"prompt": "x", "model": "step-model"})
+    assert seen["model"] == "step-model"
 
 
 def test_resolve_provider_none_configured(monkeypatch):

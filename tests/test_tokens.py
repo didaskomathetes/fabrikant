@@ -3,6 +3,7 @@
 import pytest
 
 from fabrikant.backends.opencode import opencode_tokens
+from fabrikant.billing import Billing
 from fabrikant.steps.agent import _agent_usage
 from fabrikant.tokens import TokenCounts, as_count, compact
 
@@ -26,6 +27,11 @@ def test_add_sums_every_field():
 def test_fresh_input_excludes_cache_reads_and_never_goes_negative():
     assert TokenCounts(input=100, cache_read=80, cache_write=15).fresh_input == 20
     assert TokenCounts(input=5, cache_read=9).fresh_input == 0  # inkonsistente Backend-Zahlen
+
+
+def test_billable_fresh_excludes_cache_reads_and_writes_and_never_goes_negative():
+    assert TokenCounts(input=100, cache_read=80, cache_write=15).billable_fresh == 5
+    assert TokenCounts(input=5, cache_read=4, cache_write=3).billable_fresh == 0
 
 
 def test_poll_form_round_trips_and_tolerates_garbage():
@@ -78,3 +84,14 @@ def test_agent_usage_carries_cache_split_of_earlier_attempts():
         "billing": "unknown",
         "cost_usd": 0.75,
     }
+
+
+def test_agent_usage_reported_zero_cost_is_unknown_but_tokens_are_kept():
+    """Issue #289: opencode reports `cost: 0` for a model it has no price for — the usage records the
+    tokens (cache split included) whatever the billing, and `cost_usd` stays unknown, never a fake 0."""
+    last = {"tokens": TokenCounts(900, 40, 700, 50).as_poll(), "cost": 0.0}
+    usage = _agent_usage(last, "opencode", "lan/qwen", billing=Billing.SUBSCRIPTION)
+    assert "cost_usd" not in usage
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (900, 40)
+    assert (usage["cache_read_tokens"], usage["cache_write_tokens"]) == (700, 50)
+    assert usage["billing"] == "subscription"

@@ -202,9 +202,7 @@ _SPEC_AGENT_REVIEW = (
 )
 
 
-@pytest.mark.run_stores
-def test_engine_review_pass(fresh_projects, tmp_path, monkeypatch):
-    projects_dir, fresh_db_env = fresh_projects
+def test_engine_review_pass(projects_dir, tmp_path, monkeypatch):
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)
     monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
     _write_spec(projects_dir, tmp_path, "revpass", _SPEC_AGENT_REVIEW.format(critic="critic-1"))
@@ -217,9 +215,7 @@ def test_engine_review_pass(fresh_projects, tmp_path, monkeypatch):
     assert rev["usage"]["model"] == "critic-1"
 
 
-@pytest.mark.run_stores
-def test_engine_review_fail(fresh_projects, tmp_path, monkeypatch):
-    projects_dir, fresh_db_env = fresh_projects
+def test_engine_review_fail(projects_dir, tmp_path, monkeypatch):
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)
     monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
     _write_spec(projects_dir, tmp_path, "revfail", _SPEC_AGENT_REVIEW.format(critic="critic-2"))
@@ -231,9 +227,7 @@ def test_engine_review_fail(fresh_projects, tmp_path, monkeypatch):
     assert "Bug in Zeile 5" in rev["summary"]
 
 
-@pytest.mark.run_stores
-def test_engine_review_same_model_fails(fresh_projects, tmp_path, monkeypatch):
-    projects_dir, fresh_db_env = fresh_projects
+def test_engine_review_same_model_fails(projects_dir, tmp_path, monkeypatch):
     monkeypatch.setitem(registry.ADAPTERS, "opencode", _DualFake)
     monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
     spec = _SPEC_AGENT_REVIEW.format(critic="builder-model")
@@ -241,16 +235,6 @@ def test_engine_review_same_model_fails(fresh_projects, tmp_path, monkeypatch):
     rec = run_loop("revsame", "s", trigger="test")
     assert rec["status"] == "fail"
     assert "≠ Builder-Modell" in rec["steps"][1]["summary"]
-
-
-@pytest.fixture
-def fresh_projects(projects_dir, tmp_path, monkeypatch):
-    """Isoliertes Session-Log-File, damit Engine-Tests keinen Stray-DB hinterlassen."""
-    monkeypatch.setenv("FABRIKANT_SESSIONLOG", str(tmp_path / "sl" / "test.db"))
-    import fabrikant.sessionlog as sl
-
-    monkeypatch.setattr(sl, "_conn", None)
-    yield projects_dir, tmp_path / "sl" / "test.db"
 
 
 # ---------------------------------------------------------------- Fehlerklasse (ADR 0035)

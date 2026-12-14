@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stand-in for `opencode run --format json` as LLM provider (tests/test_llm_cli_integration.py): reads the
+# system prompt from the `{file:…}` reference in OPENCODE_CONFIG_CONTENT (relative to the cwd, as opencode
+# resolves it), the user prompt from stdin, and answers with what it saw as opencode 2.x JSONL events.
+model=
+agent=
+previous=
+for arg in "$@"; do
+    [ "$previous" = "--model" ] && model=$arg
+    [ "$previous" = "--agent" ] && agent=$arg
+    previous=$arg
+done
+system_ref=$(printf '%s' "$OPENCODE_CONFIG_CONTENT" | sed -n 's/.*{file:\([^}]*\)}.*/\1/p')
+system=$(cat "$system_ref") || exit 1
+prompt=$(cat | tr '\n' ' ')
+case "$OPENCODE_CONFIG_CONTENT" in
+*'"action": "*", "resource": "*", "effect": "deny"'*) denied=all ;;
+*) denied=none ;;
+esac
+echo "written during an LLM call" > leftover.txt
+printf '{"type": "step_start", "timestamp": 1, "sessionID": "ses_1", "part": {"type": "step-start"}}\n'
+printf '{"type": "text", "timestamp": 2, "sessionID": "ses_1", "part": {"type": "text", "text": "system=%s user=%s cwd=%s model=%s agent=%s denied=%s"}}\n' \
+    "$system" "$prompt" "$(pwd)" "$model" "$agent" "$denied"
+printf '{"type": "step_finish", "timestamp": 3, "sessionID": "ses_1", "part": {"type": "step-finish", "reason": "stop", "cost": 0, "tokens": {"input": 7, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}\n'

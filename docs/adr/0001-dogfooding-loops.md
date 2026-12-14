@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-16); personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-16); personal name replaced by GitHub handle 2026-11-26; references fixed 2026-12-02
 **Decided by:** didaskomathetes
 **Amendment:** 2026-10-17 — model assignment decoupled: the invariant is
 reviewer ≠ builder; concrete models are deployment details (they change quickly).
@@ -11,9 +11,39 @@ the "Model" column and §3 paragraph 2.
 **Amendment:** 2026-10-19 — `review-pr` switched to the native `on_pr` trigger
 (§4): the cron + agent + state-file workaround is removed; dedup and
 re-review triggering are handled by the engine.
-**Context:** PR #10 (P0) and PR #11 (P1) are merged. The factory is production-ready enough
+**Context:** The P0 and P1 PRs are merged. The factory is production-ready enough
 to develop itself. A production spec (CMS migration) serves as the template (triage →
 human gate → develop → checks → PR).
+
+## Overview
+
+The six loops chain through labels and triggers; gates pause runs before the
+label change, before the PR, or at the end of the run.
+
+```mermaid
+flowchart LR
+    issue["Issue (label `fabrikant`)"]
+    triage["triage (T1)"]
+    gate1["gate: approval before `apply-label`"]
+    develop["develop (T2)"]
+    gate2["gate before `pr`"]
+    pr["PR (label `fabrikant`)"]
+    review["review-pr (T1)"]
+    reply["pr-reply (cron */15)"]
+    sweep["refactor-sweep (manual, T2)"]
+    refactor["refactor (manual, T2)"]
+
+    issue -- "on_issue" --> triage
+    triage --> gate1
+    gate1 -- "label `ready to develop`" --> develop
+    develop --> gate2
+    gate2 --> pr
+    pr -- "on_pr" --> review
+    review -- "changes requested" --> reply
+    reply -- "new head" --> review
+    sweep -- "issues" --> refactor
+    refactor --> gate2
+```
 
 ## Decision
 

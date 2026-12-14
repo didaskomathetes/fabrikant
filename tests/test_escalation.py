@@ -13,9 +13,9 @@ from helpers import load_script
 import fabrikant
 from fabrikant import config, gitops
 from fabrikant.approval import ApprovalRequest
-from fabrikant.engine import run_loop
+from fabrikant.decisions.model import DecisionRequest
 from fabrikant.failures import ConfigError
-from fabrikant.hosting import get_provider
+from fabrikant.hosting import Issue, get_provider
 from fabrikant.specs import _validate_trigger
 from fabrikant.steps import escalation
 
@@ -64,6 +64,12 @@ def test_latest_marker_wins_and_text_is_cleaned():
     assert esc == escalation.Escalation("blocked", "Braucht MAS-PR.", f"{PR_URL}#issuecomment-3")
 
 
+def test_pre_rename_marker_is_read():
+    comments = [_comment("Needs a human.\n<!-- fabrik-escalate kind=stalled -->", 1)]
+    esc = escalation.Escalation.from_comments(comments)
+    assert esc == escalation.Escalation("stalled", "Needs a human.", f"{PR_URL}#issuecomment-1")
+
+
 def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
     assert escalation.Escalation.from_comments([_comment("<!-- fabrikant-escalate kind=panic -->")]).kind == "blocked"
     manual = escalation.Escalation.from_comments([_comment("nur Text")])
@@ -75,30 +81,6 @@ def test_unknown_kind_and_missing_marker_fall_back_to_blocked(monkeypatch):
 
 
 # ── Step ──
-
-
-def test_step_pauses_with_escalation_request(monkeypatch):
-    item = {"labels": [LABEL], "html_url": PR_URL, "title": "Fix X", "pull_request": {}}
-    _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
-    ctx = _ctx()
-    res = escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
-    assert res["needs_approval"] and ctx[escalation.RESUME_FLAG] == "true"
-    approval = ApprovalRequest.from_dict(res["approval"])
-    assert (approval.reason, approval.kind, approval.why) == ("escalation", "stalled", "Stillstand.")
-    assert (approval.pr, approval.pr_title, approval.issue) == (PR_URL, "Fix X", "")
-
-
-def test_step_on_issue_links_issue(monkeypatch):
-    item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9"}
-    _fake_github(monkeypatch, item, [])
-    res = escalation._step_escalation({"issue_number": "9"}, {"repo": "o/r"}, lambda _: None)
-    assert res["approval"]["issue"].endswith("/issues/9") and "pr" not in res["approval"]
-
-
-def test_step_without_label_is_done(monkeypatch):
-    calls = _fake_github(monkeypatch, {"labels": []}, [])
-    res = escalation._step_escalation(_ctx(), {"repo": "o/r"}, lambda _: None)
-    assert res["done"] and not res.get("needs_approval") and len(calls) == 1
 
 
 @pytest.mark.parametrize(("status", "word"), [(None, "removed"), (404, "was already removed")])
@@ -133,6 +115,38 @@ def test_step_resume_grant_rounds_overridable(monkeypatch):
     assert ctx[escalation.GRANT_ROUNDS_CTX] == 5
 
 
+def test_step_on_issue_asks_a_request_about_the_issue(monkeypatch, projects_dir, tmp_path):
+    """An escalated issue (not a PR): the request's item is the issue, the run approval links it (#62)."""
+    from fabrikant.decisions import service
+
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f"name: p\nroot: {tmp_path}\ngithub: o/r\nloops:\n  escalation:\n    worktree: false\n    steps:\n"
+        "      - {name: wait, type: escalation, repo: o/r}\n"
+    )
+    item = {"labels": [LABEL], "html_url": "https://github.com/o/r/issues/9", "title": "Bug Y"}
+    _fake_github(monkeypatch, item, [_comment("Stillstand.\n<!-- fabrikant-escalate kind=stalled -->")])
+    monkeypatch.setattr(escalation, "_post", lambda *args, **kwargs: None)
+    ctx = {"project": "p", "loop": "escalation", "run_id": "r1", "issue_number": "9"}
+    res = escalation._step_escalation(ctx, {"repo": "o/r"}, lambda _: None)
+    assert res["needs_approval"] and escalation.RESUME_FLAG not in ctx
+    approval = ApprovalRequest.from_dict(res["approval"])
+    assert approval.issue.endswith("/issues/9") and not approval.pr
+    req = service.get(res["approval"]["decision_request"])
+    assert req.subject["item"]["type"] == "issue" and req.subject["item"]["number"] == 9
+    assert (req.subject["kind"], req.subject["why"]) == ("stalled", "Stillstand.")
+
+
+def test_step_without_label_is_done(monkeypatch):
+    """No label on the item: nothing to ask, no request is made (#62)."""
+    from fabrikant.decisions import store
+
+    calls = _fake_github(monkeypatch, {"labels": []}, [])
+    res = escalation._step_escalation(_ctx(), {"repo": "o/r"}, lambda _: None)
+    assert res["done"] and not res.get("needs_approval")
+    assert [method for method, _url in calls] == ["GET"]  # the item only: no comments, no label change
+    assert store.decision_store().list(store.Query(limit=5)).items == []
+
+
 @pytest.mark.parametrize(("ctx", "step"), [({}, {"repo": "o/r"}), (_ctx(), {})])
 def test_step_config_errors(monkeypatch, ctx, step):
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -152,27 +166,6 @@ def test_comments_are_paginated(monkeypatch):
     assert [c["id"] for c in escalation._comments(get_provider("o/r"), "o/r", 7)] == [1, 2, 3]
 
 
-@pytest.mark.run_stores
-def test_engine_pauses_and_resume_continues(runs_dir, projects_dir, tmp_path, monkeypatch):
-    """Durch die Engine: Pause mit kind im Record, Resume entfernt das Label."""
-    from fabrikant import engine
-
-    item = {"labels": [LABEL], "html_url": PR_URL, "pull_request": {}}
-    calls = _fake_github(monkeypatch, item, [_comment("x <!-- fabrikant-escalate kind=exhausted -->")])
-    monkeypatch.setattr(engine, "_step_escalation", escalation._step_escalation)
-    root = tmp_path / "root"
-    root.mkdir()
-    (projects_dir / "esc.fabrikant.yaml").write_text(
-        f"name: esc\nroot: {root}\nloops:\n  e:\n    worktree: false\n    steps:\n"
-        "      - name: gate\n        type: escalation\n        repo: o/r\n        item: '7'\n"
-    )
-    rec = run_loop("esc", "e")
-    assert rec["status"] == "needs_approval" and rec["approval"]["kind"] == "exhausted"
-    assert rec["approval"]["reason"] == "escalation"
-    rec = run_loop("esc", "e", resume_id=rec["id"])
-    assert rec["status"] == "pass" and calls[-1][0] == "DELETE"
-
-
 # ── ApprovalRequest.kind ──
 
 
@@ -187,10 +180,12 @@ def test_approval_kind_round_trip_and_lines():
 
 
 def test_on_pr_exclude_labels(monkeypatch):
+    same_repo = {"repo": {"full_name": "o/r"}}
     prs = [
         {"number": 1, "updated_at": "t", "labels": [{"name": "fabrikant"}]},
         {"number": 2, "updated_at": "t", "labels": [{"name": "fabrikant"}, LABEL]},
     ]
+    prs = [{**pr, "head": same_repo, "base": same_repo} for pr in prs]
     fired = []
     monkeypatch.setattr(fabrikant.scheduler, "_safe_run", lambda n, ln, t, **kw: fired.append(t))
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
@@ -203,12 +198,12 @@ def test_on_pr_exclude_labels(monkeypatch):
 
 
 def test_unprocessed_issues_skip_excluded_without_using_quota(monkeypatch):
-    issues = [{"number": 1, "labels": [LABEL]}, {"number": 2, "labels": []}]
+    issues = [Issue(1, "t", "", "open", [LABEL["name"]], ""), Issue(2, "t", "", "open", [], "")]
     monkeypatch.setattr(
         fabrikant.scheduler, "_iter_open_issues_oldest_first", lambda repo, provider, labels: iter(issues)
     )
     todo = fabrikant.scheduler._unprocessed_issues("o/r", get_provider("o/r"), [], set(), 1, exclude=["needs human"])
-    assert [it["number"] for it in todo] == [2]
+    assert [it.number for it in todo] == [2]
 
 
 @pytest.mark.parametrize(
@@ -234,5 +229,15 @@ def test_constants_match_pr_status_script():
     assert script.HUMAN_LABEL == config.HUMAN_LABEL
     assert script.ESCALATION_KINDS == config.ESCALATION_KINDS
     assert script.ESCALATE_MARKER_RE.pattern == escalation.ESCALATE_MARKER_RE.pattern
+    req = DecisionRequest(
+        id="dr_" + "a" * 24,
+        kind="human_input",
+        source="run:r1",
+        subject={"question": "q?", "why": "@a <!-- x -->", "kind": "blocked"},
+        requested_by="run:r1",
+        requested_at="2026-12-07T10:00:00.000000Z",
+        response="an answer",
+    )
+    assert all(script.HUMAN_INPUT_NOTICE_RE.search(escalation.notice(req, e)) for e in escalation.NOTICE_EVENTS)
     assert set(script.BUILDER_ESCALATION_KINDS) <= set(config.ESCALATION_KINDS)
     assert "escalation" in config.STEP_TYPES

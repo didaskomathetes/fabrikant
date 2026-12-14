@@ -13,7 +13,6 @@ Layout on the branch `fabrikant/relay/<N>`:
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import shutil
@@ -21,10 +20,12 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .. import config, gitops
+from .. import config, gitops, pushpolicy
 from ..apicommit import ApiPusher
 from ..failures import GitError
+from ..gitenv import hardened_git_env
 from ..i18n import t
+from ..pathglob import matches
 from ..secrets import _redact
 from .model import Handoff, HandoffError
 
@@ -78,14 +79,6 @@ def handoff_path(issue: int) -> str:
     return f"{relay_dir(issue)}/{HANDOFF_FILE}"
 
 
-def matches(path: str, pattern: str) -> bool:
-    """Path matches glob; `dir/` and `dir/**` match everything below."""
-    stem = pattern.removesuffix("**").rstrip("/")
-    if pattern.endswith(("/", "/**")):
-        return path == stem or path.startswith(stem + "/")
-    return fnmatch.fnmatchcase(path, pattern)
-
-
 @dataclass(frozen=True)
 class SessionPlan:
     """Recorded by `checkout`, read by `checkin`/`publish` (the agent does not change it)."""
@@ -124,10 +117,18 @@ class Workspace:
         self.private = self.root / PRIVATE_DIR
 
     # ── Git ──────────────────────────────────────────────────────────────────
-    def git(self, *args: str, env: dict | None = None, check: bool = True) -> str:
-        p = subprocess.run(
-            ["git", "-C", str(self.root), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env
+    def _run_git(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+        """``git -C <root> <args>`` with repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            env=hardened_git_env(env),
         )
+
+    def git(self, *args: str, env: dict | None = None, check: bool = True) -> str:
+        p = self._run_git(*args, env=env)
         if check and p.returncode != 0:
             output = _redact((p.stderr or p.stdout).strip())
             raise GitError(f"git {args[0]}: {output}", output)  # Netz → transient, Auth → environment
@@ -170,8 +171,7 @@ class Workspace:
         return notes
 
     def _is_ancestor(self, rev: str, of: str) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "merge-base", "--is-ancestor", rev, of], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 0
+        return self._run_git("merge-base", "--is-ancestor", rev, of).returncode == 0
 
     def changed_paths(self) -> list[str]:
         """Paths changed + untracked by the session (repo-relative, without ignored).
@@ -233,18 +233,21 @@ class Workspace:
         return self.git("rev-parse", "--short", "HEAD").strip()
 
     def _staged(self) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "diff", "--cached", "--quiet"], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 1
+        return self._run_git("diff", "--cached", "--quiet").returncode == 1
 
     def push(self, repo: str, token: str) -> None:
         """HEAD → `fabrikant/relay/<N>` as builder app; any other branch is refused.
 
-        Project with `commit_via: api`: GitHub-signed API commits instead of `git push`."""
+        The push policy applies as to every push (ADR proposal 0078, :func:`fabrikant.pushpolicy.authorize`): `block`
+        and `decide` paths are refused here (the relay makes no decision requests, and does not squash its session
+        chain). Project with `commit_via: api`:
+        GitHub-signed API commits instead of `git push`."""
         branch = branch_name(self.issue)
         if self.current_branch() != branch:
             raise RuntimeError(
                 t("relay.workspace.push_refused_worktree_is_on", v1=self.current_branch(), branch=branch)
             )
+        pushpolicy.authorize(self.root, branch, may_squash=False)  # the commits are the session chain
         if gitops.commit_via() == gitops.COMMIT_VIA_API:
 
             def fetch(name: str) -> None:
@@ -404,8 +407,7 @@ class Workspace:
         return self._in_tree("HEAD", rel)
 
     def _in_tree(self, rev: str, rel: str) -> bool:
-        p = subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", f"{rev}:{rel}"], timeout=GIT_TIMEOUT_S)
-        return p.returncode == 0
+        return self._run_git("cat-file", "-e", f"{rev}:{rel}").returncode == 0
 
     def publish_audit(self) -> str | None:
         """Copy the report + blind evidence (:func:`copy_evidence`) from `.fabrikant-session/audit/` into the relay directory."""

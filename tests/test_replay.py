@@ -14,8 +14,7 @@ from helpers import put_run
 
 from fabrikant import cli, replay
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):

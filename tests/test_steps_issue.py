@@ -182,6 +182,23 @@ def test_http_error_becomes_failed_result(api):
     assert res["ok"] is False and "403" in res["summary"] and "boom" in res["summary"]
 
 
+@pytest.mark.parametrize("code", [401, 403])
+def test_rejected_credentials_flow_through_adapter_and_step(monkeypatch, code):
+    """ADR 0076 integration edge case, full chain: the GitHub adapter normalizes a
+    rejected credential into HostingRefused, and the issue step still returns a
+    classified ``environment`` failure with the host's diagnostic detail — it must
+    not crash with the port error (regression of the lost #241 fix round)."""
+
+    def _reject(method, url, token, payload=None, accept=None):
+        raise http_error(code, url, "err", body=b"boom")
+
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok-dev")
+    monkeypatch.setattr(gitops, "_gh_api", _reject)
+    res = issue._step_issue({"issue_number": "4"}, {"action": "close", "repo": "o/r"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"] and "boom" in res["summary"]
+
+
 def test_invalid_inputs(api):
     assert issue._step_issue({}, {"action": "delete", "repo": "o/r"})["ok"] is False
     assert issue._step_issue({}, {"action": "close", "repo": "o/r"})["ok"] is False  # number fehlt
@@ -517,3 +534,56 @@ def test_failure_kind_static_vs_substituted(api):
     assert (
         issue._step_issue({"t": " "}, {"action": "create", "repo": "o/r", "title": "{t}"})["failure_kind"] == "unknown"
     )
+
+
+# ---------------------------------------------------------------- pull/merge requests (`number: "{pr_number}"`)
+
+
+def test_pull_request_on_github_uses_the_issue_calls(api):
+    """GitHub numbers pull requests like issues: labelling and closing PR #7 are the issue calls."""
+    step = {"repo": "o/r", "number": "{pr_number}"}
+    issue._step_issue({"pr_number": "7"}, step | {"action": "label", "labels": ["x"]})
+    issue._step_issue({"pr_number": "7"}, step | {"action": "close", "comment": "bye"})
+
+    assert [(m, url.removeprefix("https://api.github.com/repos/o/r")) for m, url, _ in api.calls] == [
+        ("POST", "/issues/7/labels"),
+        ("POST", "/issues/7/comments"),
+        ("PATCH", "/issues/7"),
+    ]
+
+
+def _gitlab(monkeypatch, responses=None):
+    from fabrikant.hosting.gitlab import GitLabProvider
+
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_request(self, method, path, payload=None, **kw):
+        calls.append((method, path.removeprefix("/projects/o%2Fr"), payload))
+        return (responses or {}).get((method, path.removeprefix("/projects/o%2Fr")), {"iid": 7, "labels": ["old"]})
+
+    monkeypatch.setattr(GitLabProvider, "_request", fake_request)
+    monkeypatch.setattr(issue, "get_provider", lambda repo: GitLabProvider())
+    return calls
+
+
+def test_pull_request_on_gitlab_addresses_the_merge_request(monkeypatch):
+    calls = _gitlab(monkeypatch)
+    step = {"repo": "o/r", "number": "{pr_number}"}
+    ctx = {"pr_number": "7", "issue_number": "7"}
+
+    assert issue._step_issue(ctx, step | {"action": "label", "labels": ["x"], "remove_labels": ["old"]})["ok"]
+    assert issue._step_issue(ctx, step | {"action": "close", "comment": "bye"})["ok"]
+    assert issue._step_issue(ctx, step | {"action": "edit", "body": "more", "append": True})["ok"]
+
+    assert all("/merge_requests/7" in path for _, path, _ in calls), calls
+    assert ("POST", "/merge_requests/7/notes", {"body": "bye"}) in calls
+    assert ("PUT", "/merge_requests/7", {"state_event": "close"}) in calls
+    assert ("PUT", "/merge_requests/7", {"remove_labels": "old"}) in calls
+
+
+def test_issue_number_on_gitlab_stays_the_issue(monkeypatch):
+    calls = _gitlab(monkeypatch)
+
+    issue._step_issue({"pr_number": "7", "issue_number": "7"}, {"repo": "o/r", "action": "label", "labels": ["x"]})
+
+    assert calls == [("PUT", "/issues/7", {"add_labels": "x"})]

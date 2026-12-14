@@ -1,6 +1,6 @@
 """One-off import of the run JSON and the session log into the SQL run store (ADR 0034 no. 8, #278).
 
-Source: the JSON records under ``runs/`` (:meth:`fabrikant.runstore.RunStore.raw_records`) and the
+Source: the JSON records under ``runs/`` (read only; the JSON backend was removed, #62) and the
 file ``sessionlog.db`` (read only). Target: the SQL store under the DB URL.
 
 - Idempotent: runs that already exist in the target are skipped; session-log entries are only
@@ -19,9 +19,11 @@ Run logs remain files.
 from __future__ import annotations
 
 import copy
+import json
 import shutil
 import sqlite3
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from sqlalchemy.engine import make_url
 
 from .i18n import t
 from .runschema import run_artifacts, run_checkpoints, run_events, runs
-from .runstore import RecordError, RunStore, RunStoreError, parse_run
+from .runstore import RecordError, RunStoreError, parse_run
 from .runstore_sql import SqlRunStore, make_engine, migrate, store_for_url
 
 IN_MEMORY_URL = "sqlite://"
@@ -76,26 +78,31 @@ class MigrationReport:
 
     def lines(self) -> list[str]:
         """Human-readable report (CLI)."""
-        mode = "Dry run (nothing written)" if self.dry_run else "Import"
+        mode = t("runmigrate.mode_dry_run") if self.dry_run else t("runmigrate.mode_import")
         out = [
-            f"{mode} → {self.target}",
+            t("runmigrate.header", mode=mode, target=self.target),
             t(
                 "runmigrate.runs_found_imported_already_present",
                 v1=self.runs_found,
                 v2=self.runs_imported,
                 v3=self.runs_existing,
             ),
-            f"Session-Log: {self.sessions_imported} Sessions ({self.events_imported} Events, "
-            f"{self.checkpoints_imported} checkpoints, {self.artifacts_imported} artifacts) imported, "
-            f"{self.sessions_existing} already present",
+            t(
+                "runmigrate.session_log_summary",
+                sessions=self.sessions_imported,
+                events=self.events_imported,
+                checkpoints=self.checkpoints_imported,
+                artifacts=self.artifacts_imported,
+                existing=self.sessions_existing,
+            ),
         ]
         if self.archive_dir:
-            out.append(f"Archive: {self.runs_archived} run JSON moved to {self.archive_dir}")
+            out.append(t("runmigrate.archive_summary", moved=self.runs_archived, archive_dir=self.archive_dir))
         if self.orphan_sessions:
             total = sum(self.orphan_sessions.values())
             top = ", ".join(f"{p} ({n})" for p, n in self.orphan_sessions.most_common(SAMPLE_LIMIT))
             out.append(t("runmigrate.sessions_without_run_record_not", total=total, top=top))
-        out.append(f"Problems: {len(self.issues)}")
+        out.append(t("runmigrate.problems", count=len(self.issues)))
         out += [f"  ✖ {i.run_id} [{i.source}]: {i.reason}" for i in self.issues]
         return out
 
@@ -121,8 +128,33 @@ def _target_state(url: str) -> tuple[set[str], set[str]]:
         engine.dispose()
 
 
+def _json_raw_records(runs_dir: Path) -> Iterator[tuple[Path, dict | RunStoreError]]:
+    """Legacy JSON record files under ``runs/`` (read only — the JSON backend is gone, #62).
+
+    Sorted, like the old store scan: (path, record) or (path, error with reason) for broken files;
+    ones deleted meanwhile drop out."""
+    for d in sorted(runs_dir.iterdir()) if runs_dir.is_dir() else []:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+                yield f, RunStoreError(t("runmigrate.corrupt_run_record", name=f.name, error=e))
+                continue
+            if not isinstance(data, dict):
+                yield (
+                    f,
+                    RunStoreError(t("runmigrate.run_record_not_an_object", v1=f.name, v2=type(data).__name__)),
+                )
+                continue
+            yield f, data
+
+
 def _import_runs(
-    source: RunStore, store: SqlRunStore, existing: set[str], report: MigrationReport
+    runs_dir: Path, store: SqlRunStore, existing: set[str], report: MigrationReport
 ) -> tuple[set[str], set[Path]]:
     """JSON records → store; returns (ids of all runs in the target, paths of the archivable JSON files).
 
@@ -132,7 +164,7 @@ def _import_runs(
     present = set(existing)
     archivable: set[Path] = set()
     seen: dict[str, str] = {}
-    for path, raw in source.raw_records():
+    for path, raw in _json_raw_records(runs_dir):
         report.runs_found += 1
         run_id, project = path.stem, path.parent.name
         where = f"{project}/{path.name}"
@@ -162,7 +194,9 @@ def _import_runs(
         stored = store.get(run_id, project)
         diff = _run_diff(expected, stored) if stored is not None else [t("runmigrate.unreadable")]
         if diff:
-            report.issues.append(MigrationIssue(run_id, where, f"Mismatch after import: {', '.join(diff)}"))
+            report.issues.append(
+                MigrationIssue(run_id, where, t("runmigrate.mismatch_after_import", fields=", ".join(diff)))
+            )
         else:
             archivable.add(path)
     return present, archivable
@@ -177,19 +211,16 @@ def archive_runs(runs_dir: Path, archive_dir: Path, archivable: set[Path]) -> tu
     issues: list[MigrationIssue] = []
     for path in sorted(archivable):
         dest = archive_dir / path.parent.name / path.name
+        where = f"{path.parent.name}/{path.name}"
         try:
             if dest.exists():
-                issues.append(
-                    MigrationIssue(
-                        path.stem, f"{path.parent.name}/{path.name}", "Archive collision: target already exists"
-                    )
-                )
+                issues.append(MigrationIssue(path.stem, where, t("runmigrate.archive_collision")))
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(dest))
             moved += 1
         except OSError as e:
-            issues.append(MigrationIssue(path.stem, f"{path.parent.name}/{path.name}", f"Archiving failed: {e}"))
+            issues.append(MigrationIssue(path.stem, where, t("runmigrate.archiving_failed", error=e)))
     return moved, issues
 
 
@@ -271,7 +302,7 @@ def migrate_runs(
     else:
         store = store_for_url(db_url)
     try:
-        present, archivable = _import_runs(RunStore(runs_dir), store, existing, report)
+        present, archivable = _import_runs(runs_dir, store, existing, report)
         _import_session_log(sessionlog_path, store, present, with_events, report)
     finally:
         if dry_run:

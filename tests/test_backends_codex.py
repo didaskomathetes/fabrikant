@@ -265,3 +265,60 @@ def test_parse_failure_reports_turn_failed_message_and_keeps_usage():
 def test_parse_failure_falls_back_to_stderr():
     r = CodexBackend()._parse("", "boom", 2)
     assert r["status"] == "failed" and r["text"] == "boom"
+
+
+# ---------------------------------------------------------------- tool calls (trace)
+_TOOLS_JSONL = "\n".join(
+    [
+        '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}',
+        '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls","aggregated_output":"a\\nb\\n","exit_code":0,"status":"completed"}}',
+        '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":"x.py","kind":"update"},{"path":"y.py","kind":"add"}],"status":"completed"}}',
+        '{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"gh","tool":"get_pr","arguments":{"number":7},"status":"failed"}}',
+        '{"type":"item.completed","item":{"id":"w1","type":"web_search","query":"codex exec json"}}',
+        '{"type":"item.completed","item":{"id":"t1","type":"todo_list","items":[]}}',
+        '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"done"}}',
+    ]
+)
+
+
+def test_parse_traces_completed_tool_items_in_order():
+    """Only completed items count (no duplicate from item.started); messages/todo lists are no tool calls."""
+    r = CodexBackend()._parse(_TOOLS_JSONL, "", 0)
+    assert r["text"] == "done"
+    assert r["tool_calls"] == [
+        {
+            "tool": "command_execution",
+            "input": {"command": "ls"},
+            "output_chars": 4,
+            "exit_code": 0,
+            "status": "completed",
+        },
+        {"tool": "file_change", "input": {"changes": "update x.py, add y.py"}, "status": "completed"},
+        {"tool": "mcp__gh__get_pr", "input": {"number": 7}, "status": "failed"},
+        {"tool": "web_search", "input": {"query": "codex exec json"}},
+    ]
+    assert r["tools"] == ["command_execution", "file_change", "mcp__gh__get_pr", "web_search"]
+
+
+def test_parse_failed_run_keeps_its_tool_calls():
+    out = _TOOLS_JSONL + '\n{"type":"turn.failed","error":{"message":"spend cap reached"}}\n'
+    r = CodexBackend()._parse(out, "", 1)
+    assert r["status"] == "failed" and len(r["tool_calls"]) == 4
+
+
+def test_tool_call_caps_long_arguments_and_tolerates_bad_fields():
+    from fabrikant.backends._oneshot import TOOL_ARG_MAX
+    from fabrikant.backends.codex import tool_call_from_item
+
+    call = tool_call_from_item({"type": "command_execution", "command": "x" * (TOOL_ARG_MAX + 5)})
+    assert call is not None and len(call["input"]["command"]) == TOOL_ARG_MAX + 1  # capped + "…"
+    assert "output_chars" not in call and "exit_code" not in call
+    assert tool_call_from_item({"type": "file_change", "changes": "bad"}) == {
+        "tool": "file_change",
+        "input": {"changes": ""},
+    }
+    many = [{"path": f"src/module_{i}.py", "kind": "update"} for i in range(100)]
+    capped = tool_call_from_item({"type": "file_change", "changes": many})
+    assert capped is not None and len(capped["input"]["changes"]) == TOOL_ARG_MAX + 1
+    assert tool_call_from_item({"type": "mcp_tool_call", "server": "s", "tool": "t", "arguments": "bad"})["input"] == {}
+    assert tool_call_from_item({"type": "reasoning", "text": "hm"}) is None

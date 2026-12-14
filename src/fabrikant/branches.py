@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 
 from . import config
+from .gitenv import hardened_git_env
 
 _lock = threading.Lock()
 
@@ -90,6 +91,7 @@ def list_branches(repo_root: str | Path) -> list[str]:
         capture_output=True,
         text=True,
         timeout=30,
+        env=hardened_git_env(),
     )
     if p.returncode != 0:
         return []

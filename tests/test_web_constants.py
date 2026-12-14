@@ -9,10 +9,17 @@ from fabrikant import config
 from fabrikant.runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES
 
 
+def _web_js() -> str:
+    """Alle First-Party-Skripte in der Lade-Reihenfolge von index.html (ohne vendor/)."""
+    html = (config.WEB_DIR / "index.html").read_text(encoding="utf-8")
+    srcs = re.findall(r'<script src="/([^"]+)"></script>', html)
+    return "\n".join((config.WEB_DIR / s).read_text(encoding="utf-8") for s in srcs if not s.startswith("vendor/"))
+
+
 def _js_string_array(name: str) -> set[str]:
-    src = (config.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    src = _web_js()
     m = re.search(rf"^const {name} = (\[[^\]]*\]);", src, re.MULTILINE)
-    assert m, f"{name} nicht in web/app.js gefunden"
+    assert m, f"{name} nicht in den web-Skripten gefunden"
     return set(json.loads(m.group(1)))
 
 
@@ -22,3 +29,12 @@ def _js_string_array(name: str) -> set[str]:
 )
 def test_failed_statuses_match_runmodel(js_name, server):
     assert _js_string_array(js_name) == {s.value for s in server}
+
+
+def test_memory_kinds_and_list_statuses_match_the_server():
+    """The memory view's filters (ADR 0079) offer exactly the server's kinds and list statuses."""
+    from fabrikant.memory.api import LIST_STATUSES
+    from fabrikant.memory.model import KINDS
+
+    assert _js_string_array("MEMORY_KINDS") == set(KINDS)
+    assert _js_string_array("MEMORY_STATUSES") == set(LIST_STATUSES)

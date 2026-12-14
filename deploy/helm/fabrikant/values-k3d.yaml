@@ -1,0 +1,14 @@
+# Local development on the k3d cluster `fabrikant` (local registry, Traefik with a default TLS
+# certificate for fabrikant.localhost). See README.md, "Local k3d cluster".
+image:
+  repository: k3d-fabrikant-registry.localhost:5111/fabrikant
+  tag: dev
+  # `dev` is a moving tag.
+  pullPolicy: Always
+
+ingress:
+  enabled: true
+  className: traefik
+  host: fabrikant.localhost
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"

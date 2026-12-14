@@ -1,10 +1,10 @@
 # fabrikant-autoupdate — pull main + restart fabrikant.service after merges.
 #
-# ff-only pull of origin/main in the main checkout; on changes under fabrikant/
+# ff-only pull of origin/main in the main checkout; on changes in the checkout
 # restart fabrikant.service — but only when idle (no running/queued run);
 # otherwise deferred to the next timer tick.
 #
-# Install (setzt fabrikant.service voraus):
+# Install (requires fabrikant.service):
 #   cp deploy/fabrikant-autoupdate.{service,timer} ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now fabrikant-autoupdate.timer
@@ -13,7 +13,7 @@
 #   systemctl --user status fabrikant-autoupdate.timer
 #   journalctl --user -u fabrikant-autoupdate.service -f
 #
-# Path: FABRIKANT_HOME (= the fabrikant/ directory of the checkout) comes from
+# Path: FABRIKANT_HOME (= the root of the checkout) comes from
 # ~/.config/fabrikant/deploy.env — see docs/operations.md, "Local operation".
 
 [Unit]

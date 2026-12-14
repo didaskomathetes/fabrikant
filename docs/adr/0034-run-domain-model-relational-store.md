@@ -1,9 +1,9 @@
 # ADR 0034: Typed run model + relational storage (SQLite / Postgres)
 
-**Status:** Accepted (2026-10-21)
-**Implementation:** #274 (steps #275–#279, follow-ups #280, #281)
+**Status:** Accepted (2026-10-21); references fixed 2026-12-02
+**Implementation:** in five steps (SQL store, PostgreSQL: issue #85); follow-ups: multiple instances and the remaining state (issue #86)
 **Affects:** replaces ADR 0002 in the role "run JSON = source of truth, session log =
-projection". Touches ADR 0015, 0019, 0028, 0030 and PR #215 (run history).
+projection". Touches ADR 0015, 0019, 0028, 0030 and the run history PR.
 
 ## Context
 
@@ -16,6 +16,42 @@ approve/reject check and write without atomicity, queries read all files. Run JS
 `sessionlog.db` hold the same data twice.
 
 A different storage medium alone (such as JSON columns in a DB) does not solve this.
+
+## Overview
+
+The run and approval state machines are defined once and enforced by the store;
+the reaper can move a stuck run to `error`. The core schema is strictly relational.
+
+```mermaid
+stateDiagram-v2
+    state "Run" as run {
+        [*] --> running
+        running --> needs_approval: approval requested
+        needs_approval --> running: approved
+        needs_approval --> rejected: rejected
+        running --> pass
+        running --> fail
+        running --> error: reaper
+        needs_approval --> error: reaper
+    }
+    state "Approval" as approval {
+        [*] --> pending
+        pending --> queued
+        queued --> approved
+        pending --> approved
+        pending --> rejected
+        queued --> rejected
+    }
+```
+
+```mermaid
+erDiagram
+    RUNS ||--o{ STEPS : "has"
+    RUNS ||--o{ APPROVALS : "has"
+    RUNS ||--o{ REVIEW_RESULTS : "has"
+    RUNS ||--o{ RUN_VARIABLES : "has"
+    RUNS ||--o{ EVENTS : "has"
+```
 
 ## Decision
 
@@ -62,7 +98,7 @@ and search; (4) import and switchover; (5) Postgres.
 - (−) Step 2 touches large parts of the engine; effort approx. 2–3 weeks.
 - (−) Records with an unknown status are not representable in the model and are therefore excluded from
   the search results (visible only via `load_report`); deliberate
-  behaviour change since step 1 — include in the PR text of #277 (SQL store).
+  behaviour change since step 1 — include in the PR text of the SQL store step.
 
 ## Open questions
 

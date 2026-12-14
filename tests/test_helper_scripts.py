@@ -10,7 +10,7 @@ import pytest
 from helpers import SCRIPTS_DIR, load_script
 
 from fabrikant import config
-from fabrikant.spec_sources import resolve_script_paths
+from fabrikant.spec_sources import resolve_script_paths, resolve_script_references
 
 SHIM = SCRIPTS_DIR / "pr-status.py"
 PACKAGED = config.SCRIPTS_DIR / "pr-status.py"
@@ -83,3 +83,35 @@ def test_relative_script_path_falls_back_to_the_packaged_script(monkeypatch, tmp
 def test_substituted_packaged_path_is_not_rewritten(tmp_path):
     cmd = f'python3 "{config.SCRIPTS_DIR}/pr-status.py" --help'
     assert resolve_script_paths(cmd, tmp_path / "x.fabrikant.yaml") == cmd
+
+
+def test_resolution_reports_rewrite_and_worktree_difference(tmp_path):
+    """Host rewrite reports the trusted path and flags a same-named worktree copy with other content."""
+    spec = tmp_path / "project"
+    (spec / "scripts").mkdir(parents=True)
+    (spec / "scripts" / "x.sh").write_text("spec copy\n")
+    work = tmp_path / "work"
+    (work / "scripts").mkdir(parents=True)
+    work_script = work / "scripts" / "x.sh"
+    work_script.write_text("worktree copy\n")
+
+    result = resolve_script_references("sh scripts/x.sh", spec / "spec.yaml", workdir=work)
+    assert result.command == f"sh {spec / 'scripts' / 'x.sh'}"
+    assert result.rewrites[0].written == "scripts/x.sh"
+    assert result.rewrites[0].worktree_differs is True
+    assert result.rewrites[0].worktree == str(work_script)
+
+    work_script.write_text("spec copy\n")
+    same = resolve_script_references("sh scripts/x.sh", spec / "spec.yaml", workdir=work)
+    assert same.rewrites[0].worktree_differs is False
+
+
+def test_missing_script_is_not_reported_as_rewrite(tmp_path):
+    result = resolve_script_references("sh scripts/missing.sh", tmp_path / "spec.yaml", workdir=tmp_path)
+    assert result.command == "sh scripts/missing.sh" and result.rewrites == ()
+
+
+def test_pwd_script_path_is_left_for_the_worktree(tmp_path):
+    """`$PWD/scripts/...` opts into the worktree's copy: the resolver must not rewrite it."""
+    result = resolve_script_references("bash $PWD/scripts/lint.sh", tmp_path / "spec.yaml", workdir=tmp_path)
+    assert result.command == "bash $PWD/scripts/lint.sh" and result.rewrites == ()

@@ -6,22 +6,234 @@ Field-level reference of the spec: [spec-reference.md](spec-reference.md) (gener
 
 ## Environment variables
 
+Values come from the environment or from `fabrikant.env` in `FABRIKANT_HOME` (the environment wins). Never print or
+commit the values marked as secret. More on the topics: [authentication](auth.md),
+[run store](runs.md#run-store-adr-0034), [agent backends](backends.md),
+[security layers](backends.md#security-layers-for-agent-processes), [chat and LLM providers](chat.md#llm-copilot),
+[connections](chat.md#connections-adr-0052), [worktrees](operations.md#parallel-runs-and-worktrees-adr-0028),
+[deployment profile](#deployment-profile-adr-0056).
+
+The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](development.md)).
+
+<!-- [[[cog gen.environment_variables() ]]] -->
+
+### Installation and paths
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_HOME` | — | Home of runs and state. Unset: the current directory if it holds `fabrikant.env`, the checkout, or the XDG data directory |
+| `FABRIKANT_DATA` | `FABRIKANT_HOME` | Data directory for own specs and templates |
+| `FABRIKANT_PROJECTS_PATH` | — | Extra spec search path, colon-separated |
+| `FABRIKANT_WORKTREES` | `$XDG_STATE_HOME/fabrikant/worktrees/<installation>` | Root of the run worktrees |
+| `FABRIKANT_LANG` | `en` | Language of CLI and server messages: `en` or `de` |
+| `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
+
+### Server, authentication and API
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_PORT` | `8321` | Port of `fabrikant serve` (`--port` wins) |
+| `FABRIKANT_HOST` | `127.0.0.1` | Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH` |
+| `FABRIKANT_URL` | `http://127.0.0.1:8321` | Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id |
+| `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
+| `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
+| `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
+| `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
+| `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
+| `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |
+| `FABRIKANT_OIDC_CLIENT_SECRET` (secret) | — | OIDC client secret (required for `oidc`) |
+| `FABRIKANT_OIDC_REDIRECT_URI` | — | OIDC redirect URI (required for `oidc`) |
+| `FABRIKANT_OIDC_ROLE_MAP` | — | `group=role,...` (required for `oidc`) |
+| `FABRIKANT_OIDC_SCOPES` | `openid profile email` | Requested OIDC scopes |
+| `FABRIKANT_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `FABRIKANT_WEBHOOK_ORIGIN` | — | Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off |
+
+### Runs and run store
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_DB_URL` (secret) | SQLite under the state directory | SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password |
+| `FABRIKANT_SECRET_KEY` (secret) | a key file under the state directory | Key that encrypts stored connection secrets |
+| `FABRIKANT_WORKERS` | `4` | Worker pool size for trigger runs (loops with `lane: system` use the system lane instead) |
+| `FABRIKANT_SYSTEM_WORKERS` | `2` | Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's own queue, never in the worker pool |
+| `FABRIKANT_LAUNCHER` | `inprocess` | Substrate that executes runs |
+| `FABRIKANT_CHECKPOINT_STORE` | `database` on Kubernetes, else `directory` | Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` (chunks in the run store); an installation setting, never a spec's |
+| `FABRIKANT_CHECKPOINT_DIR` | the runs directory | Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts) |
+| `FABRIKANT_STALE_HOURS` | `6` | A run still `running` after this many hours ends as `error` |
+| `FABRIKANT_MCP_READONLY` | — | Truthy: the MCP server offers no writing tools |
+| `FABRIKANT_MCP_ALLOW_APPROVALS` | — | Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning |
+| `FABRIKANT_MCP_ALLOW_SPEC_WRITE` | — | Truthy: MCP clients may create `spec_change` decision requests |
+| `FABRIKANT_REDACT_PATTERNS` | — | Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains) |
+
+### Agent backends
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_AGENT_BACKEND` | — | Agent backend when a step names none |
+| `FABRIKANT_AGENT_ENDPOINT` | — | Endpoint of the agent server (opencode) |
+| `FABRIKANT_AGENT_MODEL` | — | Model when a step names none |
+| `FABRIKANT_AGENT_USERNAME` | — | User name for the agent server |
+| `FABRIKANT_AGENT_PASSWORD` (secret) | — | Password for the agent server |
+| `FABRIKANT_AGENT_STALE_AFTER` | `900` | Seconds without progress before a session counts as stale (`stale_after` of the step wins) |
+| `FABRIKANT_AGENT_ENV_EXTRA` | — | Comma-separated names of further variables passed to agent processes |
+| `FABRIKANT_CODEX_SANDBOX` | `workspace-write` | Sandbox mode of the `codex` CLI (`sandbox` of the step wins) |
+| `FABRIKANT_COPILOT_TOOLS` | — | Tools the `copilot` CLI may use (`tools` of the step wins) |
+| `FABRIKANT_FETCH_DETECTORS` | `regex` | Comma-separated injection detectors of `fabrikant fetch` |
+
+### LLM providers
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_LLM_PROVIDERS` | — | Comma-separated names of the LLM providers |
+| `FABRIKANT_LLM_<NAME>_URL` | — | Endpoint of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_CLI` | — | Command-line provider instead of a URL |
+| `FABRIKANT_LLM_<NAME>_MODEL` | — | Model of the provider |
+| `FABRIKANT_LLM_<NAME>_KEY` (secret) | — | API key of an HTTP provider |
+| `FABRIKANT_LLM_<NAME>_SUBSCRIPTION` | — | Any value declares the connection's opencode account a subscription (Go) login — the sandboxed opencode backend records runs on a built-in `opencode` connection as `subscription` billing (the sandbox has no opencode login of its own) |
+| `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
+| `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
+| `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+| `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
+| `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
+
+### Agent sandbox and egress proxy
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_SANDBOX` | off | `1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers |
+| `FABRIKANT_SANDBOX_RUNTIME` | `docker` | Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`) |
+| `FABRIKANT_K8S_NAMESPACE` | — | Kubernetes runtime: namespace of the execution pods (required) |
+| `FABRIKANT_K8S_CONTEXT` | in-cluster, else the current context | Kubernetes runtime: kubeconfig context |
+| `FABRIKANT_K8S_PROXY_URL` | — | Kubernetes runtime: egress proxy `http://host:port` (required with isolation) |
+| `FABRIKANT_K8S_NETWORK_ISOLATION` | `required` | Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies) |
+| `FABRIKANT_K8S_CHAT_PROXY_URL` | — | Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods) |
+| `FABRIKANT_K8S_GATE_IMAGE` | — | Kubernetes runtime: image with `python3` for the isolation gate |
+| `FABRIKANT_K8S_STARTUP_TIMEOUT` | `300` | Kubernetes runtime: seconds until an execution pod must run |
+| `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
+| `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
+| `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
+| `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
+| `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
+| `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |
+| `FABRIKANT_SANDBOX_CPUS` | `2` | CPU limit per container |
+| `FABRIKANT_SANDBOX_PIDS_LIMIT` | `512` | Process limit per container |
+| `FABRIKANT_SANDBOX_WORK_SIZE` | `2g` | Size of the working clone's tmpfs, counted against the memory limit |
+| `FABRIKANT_SANDBOX_TMP_SIZE` | `1g` | Size of the container's /tmp volume (test runners write temp files there) |
+| `FABRIKANT_SANDBOX_USER` | the host user; `10001:10001` as root | `uid:gid` inside the container |
+| `FABRIKANT_SANDBOX_NETWORK` | `fabrikant-sandbox` | Docker network of the agent containers |
+| `FABRIKANT_SANDBOX_SUBNET` | `172.28.0.0/16` | Subnet of the sandbox network |
+| `FABRIKANT_EGRESS_PORT` | `8899` | Host port of the egress proxy |
+| `FABRIKANT_EGRESS_IMAGE` | tinyproxy, pinned by digest | Image of the egress proxy |
+| `FABRIKANT_EGRESS_SUBNET` | `172.27.0.0/16` | Subnet of the egress network |
+| `FABRIKANT_EGRESS_PROXY_URL` | the fabrikant egress proxy | Proxy URL as the agent containers see it |
+| `FABRIKANT_EGRESS_ALLOWLIST` | — | Comma-separated domains allowed in addition to the built-in ones |
+| `FABRIKANT_EGRESS_ALLOWLIST_FILE` | — | File with further allowed domains |
+| `FABRIKANT_CHAT_SANDBOX_NETWORK` | `fabrikant-chat-sandbox` | Docker network of the chat copilot's CLI containers |
+| `FABRIKANT_CHAT_SANDBOX_SUBNET` | `172.29.0.0/16` | Subnet of the chat sandbox network |
+| `FABRIKANT_CHAT_EGRESS_SUBNET` | `172.30.0.0/16` | Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker) |
+| `FABRIKANT_CHAT_EGRESS_PORT` | `8898` | Host port of the chat egress proxy |
+| `FABRIKANT_CHAT_EGRESS_PROXY_URL` | the fabrikant chat egress proxy | Proxy URL as the chat containers see it |
+| `FABRIKANT_CHAT_EGRESS_ALLOWLIST` | — | Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host |
+
+### Code hosting
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FABRIKANT_ENV_FILE` | `~/.config/fabrikant/fabrikant.env` | Env file with the GitHub tokens |
+| `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
+| `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
+| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
+| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token |
+| `FABRIKANT_GITLAB_TOKEN_FILE` | `~/.config/gitlab/token` | File holding the GitLab token |
+
+### Set by fabrikant or its tests
+
 | Variable | Meaning |
 |---|---|
-| `FABRIKANT_HOME` | Home of runs, state and session log. Default: the directory holding `fabrikant.env` when you start from it (see `fabrikant init`), else `~/.local/share/fabrikant` ([plugins.md](plugins.md#install)) |
-| `FABRIKANT_DATA` | Alternative data dir; specs are looked up in `FABRIKANT_DATA/projects` |
-| `FABRIKANT_ENV_FILE` | Path to the env file with `GITHUB_TOKEN` (default `~/.config/fabrikant/fabrikant.env`) |
-| `GITHUB_TOKEN` | GitHub API token (developer identity) |
-| `FABRIKANT_TOKEN` | Optional bearer token for the API `POST` routes ([auth](auth.md)) |
-| `FABRIKANT_WORKERS` | Worker pool size for trigger runs (default 4) |
-| `FABRIKANT_WORKTREES` | Worktree root, see [operations](operations.md#parallel-runs-and-worktrees-adr-0028) |
-| `FABRIKANT_PROJECTS_PATH` | Extra spec search path, colon-separated |
-| `FABRIKANT_LLM_PROVIDERS`, `FABRIKANT_LLM_<NAME>_{URL,MODEL,KEY}` | LLM providers ([chat](chat.md#llm-copilot)) |
-| `FABRIKANT_AGENT_*`, `FABRIKANT_SANDBOX`, `FABRIKANT_EGRESS_*` | Agent backends ([backends](backends.md)) |
-| `FABRIKANT_AUTH`, `FABRIKANT_OIDC_*`, `FABRIKANT_SESSION_TTL` | [Authentication](auth.md) |
-| `FABRIKANT_RUN_STORE`, `FABRIKANT_DB_URL`, `FABRIKANT_SECRET_KEY` | [Run store](runs.md#run-store-adr-0034), [connections](chat.md#connections-adr-0052) |
-| `FABRIKANT_URL` | Base URL used by the relay dispatcher (default `http://127.0.0.1:8321`) |
-| `FABRIKANT_PROFILE` | [Deployment profile](#deployment-profile-adr-0056) |
+| `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
+| `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
+| `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
+| `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
+| `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
+| `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
+| `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
+| `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
+| `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
+| `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
+
+<!-- [[[end]]] -->
+
+Other variables fabrikant reads: `GITHUB_TOKEN` (developer identity) and `GITHUB_REVIEWER_TOKEN` (reviewer
+identity), usually in the file named by `FABRIKANT_ENV_FILE`. The CLIs of the agent backends read their own
+credentials. If a GitHub `git fetch` or `git push` fails (no `gh` credential helper on the host), fabrikant retries
+it once with the developer token as an HTTP Basic header (`x-access-token`), passed through git's environment
+configuration: the token appears neither in the remote URL nor in the process list.
+
+## GitLab
+
+fabrikant talks to GitHub or to a GitLab (gitlab.com or self-managed) through its hosting provider (ADR 0062). For
+GitLab, set in the spec:
+
+```yaml
+hosting: gitlab
+gitlab_host: gitlab.example.org  # or gitlab_base_url: http://gitlab.internal/api/v4
+loops:
+  develop:
+    use: develop
+    with:
+      repo: group/project
+      prompt_file: prompts/builder.md
+      lint_cmd: make lint
+      test_cmd: make test
+      builder_model: builder-model
+      reviewer_model: reviewer-model
+      skip_blocked: false  # GitLab has no issue dependencies
+```
+
+and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
+the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
+agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+`git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
+`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
+remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+
+**Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
+
+- triggers `on_issue` and `on_pr` (forks skipped unless `forks: true`; `states: [closed]` includes merged merge
+  requests), run retries;
+- steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
+  `human_gate`, `pr_merge`, `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
+- templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
+  `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and
+  `hotfix` use the same steps but are not run end to end in CI.
+
+**GitHub only:**
+
+- `relay` (GitLab support is planned for 0.3.1);
+- `commit_via: api` (GitHub signs the API commits);
+- native issue dependencies: the `on_issue` option `skip_blocked` and the `issue` actions `block` and `duplicate_of`.
+  With `skip_blocked: true` an `on_issue` poll on GitLab starts nothing: the `develop` template has the parameter
+  `skip_blocked` (default `true`), set it to `false` there;
+- `update_branch` of `pr_merge`: on GitLab the step merges without it, and GitLab refuses a merge that conflicts;
+- merge queues (`queue` of `pr_merge`): GitLab merge trains are not supported; `queue: always` fails with a clear
+  message, `queue: auto` merges directly as before;
+- the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
+  `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
+  with the review marker for `escalation-check` to find it;
+- dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
+  account.
+
+**Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
+object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
+the head moved; a plain note has no commit binding, so for a note only the engine's head check before posting
+applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
+second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
+anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
+because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
+otherwise refuse it.
 
 ## Minimal spec
 
@@ -38,7 +250,7 @@ github: acme/my-app                         # for on_issue + github_issue alerts
 notify:                                     # alert channels on (default: run_failed)
   slack: https://hooks.slack.com/services/…
   webhooks:                                 # generic: Datadog, CloudWatch, …
-    - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
+    - {name: datadog, url: "https://http-intake.logs.datadoghq.com/v1/input?api_key=…"}
   github_issue: true                        # on run_failed: open an issue in the repo
   issue_labels: [fabrikant]
   events: [run_failed]                      # also: [run_failed, run_passed]; run_failed includes run_exhausted
@@ -49,10 +261,11 @@ loops:
     triggers:
       - {type: on_issue, labels: [migration], poll: 300}   # new issue → loop
     steps:
-      - {type: git, name: prepare, action: prepare, message: "fabrikant: …"}
+      - {type: git, name: prepare, branch: "fabrikant/{issue_number}"}
       - {type: agent, name: changes, prompt_file: prompts/….md}
       - {type: shell, name: checks, cmd: "bash scripts/run_checks.sh"}
-      - {type: pr, name: pr, base: master, title: "…", approval: true}
+      - {type: git, name: ship, commit: {add: ["."], message: "fabrikant: …"}, push: true}
+      - {type: pr, name: pr, repo: acme/my-app, base: master, title: "…", approval: true}
 ```
 
 Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md).
@@ -68,13 +281,17 @@ Step types: [steps.md](steps.md). Triggers and alerts: [triggers.md](triggers.md
 4. The bundled examples in `projects/`
 
 **Paths:** `prompt_file` and `scripts/...` in shell commands are resolved relative to the spec file, then relative
-to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique).
+to the installation (`prompts/...`, `scripts/...` of the factory — so keep script names unique). The shell
+step logs every rewritten path. On the host the trusted copy wins; this warning marks a same-named worktree
+file with different content. Write `$PWD/scripts/...` when the step must run the worktree's own copy (the
+resolver leaves that spelling alone).
 
 **`vars:`** — `{name}` applies throughout the spec (type-preserving if the string is only `{name}`). Other `{x}`
 stay runtime variables (`{issue_number}`, `{root}`, ...; forbidden as `vars` names). `vars` may reference other
 `vars` (`a: "{b}"`); cycles are an error.
 
-**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `review-pr`, `escalation`):
+**Loop templates** (`src/fabrikant/templates/<name>.loop.yaml`; bundled: `develop`, `docs`, `dogfood`, `escalation`, `hotfix`,
+`review-pr`, see [templates.md](templates.md)):
 `use:` + `with:`. Required parameters (`null` in the template) come from `with` or `vars`; further loop keys
 override the template, `insert: [{after: <step>, steps: [...]}]` inserts steps (not together with own `steps:`).
 Unknown `with` keys (neither `params` nor placeholders in the template) are an error. A second project (repo
@@ -104,6 +321,18 @@ the builder app (`BUILDER_APP_*` → `GITHUB_TOKEN`), with `--role reviewer` the
 minutes, or the `deploy/gh-token-refresh*.{service,timer}` units, or the `token-refresh` loop while the server
 runs.
 
+**Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
+permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a
+`decide` rule in `protected_paths` ([steps](steps.md#protected-paths-and-git_push-requests)) names a
+`push_identity: <name>`, a second GitHub App configured like the others: `<NAME>_APP_ID` (client ID or app ID),
+`<NAME>_APP_KEY_FILE` (PEM key) and `<NAME>_INSTALLATION_ID` in `fabrikant.env` or the server environment
+(`builder` and `reviewer` are refused as names). Create the app with the repository permissions **Contents: read and
+write**, **Workflows: read and write** and **Metadata: read**, no events, and install it on **only the target
+repository**. No cron job: fabrikant mints its token when a human approves a `git_push` request, narrowed to that
+repository and those permissions, and keeps it in the server process only (never in a file, an environment
+variable, a step or an agent). The code-host capability is `SignedPush` (ADR 0076 ports); hosts without it (GitLab
+today) cannot use `decide`.
+
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
 steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
@@ -124,5 +353,5 @@ app ("Verified", author = app bot) — for repos with `required_signatures`, wit
 `--profile homelab|cloud` (global, before the subcommand) or `FABRIKANT_PROFILE`; default `homelab`, CLI beats
 env. At startup the profile selects the adapter per port (`fabrikant.profiles`): `homelab` → local store,
 `cloud` → placeholder (`NotImplementedError`, until the follow-up issues land). New ports/adapters are
-registered in `profiles._build_default_registry`; the business logic doesn't know the profile name (guard test
+registered in the default registry of `fabrikant.profiles`; the business logic doesn't know the profile name (guard test
 in `tests/test_profiles.py`).

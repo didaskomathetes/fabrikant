@@ -9,19 +9,36 @@ import re
 import threading
 import time
 import traceback
-from datetime import datetime
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, cron, metrics, pause, retry_chains, schedule, slack
-from .engine import _safe_run, start_priority_run
+from . import config, cron, metrics, pause, retry_chains, schedule, slack, trigger_health
+from .decisions import spec_change, staleness
+from .engine import _safe_run, inflight_trigger_event, restart_cron_gate, start_priority_run
 from .gitops import project_github
-from .hosting import Provider, get_provider
+from .hosting import (
+    Issue,
+    Provider,
+    PullRequest,
+    change_key,
+    get_provider,
+)
+from .hosting.base import HostingRefused
+from .hosting.compat import as_provider
 from .i18n import t as _t
+from .issue_context import _issue_commit_type, issue_vars  # noqa: F401  (re-exported)
 from .runmodel import RunStatus
 from .runs import loop_run_triggers
 from .runstore import STORE, RunStoreError
 from .specs import load_projects
-from .steps import _notify
+from .steps import _notify, escalation
+from .steps.notify import alert_summary
+
+#: Ticks (~2 s each) between two reconciles of the open `human_input` requests (ADR 0078 stage 2) and the stale check
+#: of the other pending decision requests (#378).
+HUMAN_INPUT_RECONCILE_TICKS = 60
 
 DEFAULT_POLL_S = 300  # Default poll interval for on_issue/on_pr
 GH_PER_PAGE = 50  # GitHub page size for issue/PR polls
@@ -32,33 +49,53 @@ PR_SEEN_MAX = 2 * RECONCILE_MAX_PAGES * GH_PER_PAGE  # Retention on_pr-Dedup-His
 # (e.g. if the run hangs in the queue behind busy workers).
 START_GATE_MAX_S = 120
 DEFAULT_MAX_PER_POLL = 2  # on_issue reconcile: max. new runs per poll and loop (ADR 0014)
+#: A tick slower than this logs a warning with its slowest trigger (#389).
+SLOW_TICK_S = 30
+#: Wall time after the tick start from which the remaining trigger polls of a tick wait for the next tick, where they
+#: come first (#389): one slow repository cannot hold back the next cron evaluation.
+POLL_BUDGET_S = 20
+#: Cron catch-up (#389): a cron minute missed between two ticks still fires if it lies within this many times the
+#: cron's shortest interval (`retry_chains.cron_min_interval`), else within ``CRON_CATCHUP_DEFAULT``.
+CRON_CATCHUP_FACTOR = 2
+CRON_CATCHUP_DEFAULT = timedelta(hours=1)
+_MINUTE = timedelta(minutes=1)
+#: Trigger types the poll phase of a tick handles (cron triggers run before them, #389).
+POLL_TRIGGER_TYPES = ("on_file", "on_issue", "on_pr", "on_slack")
 
 
-def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]):
+def _iter_open_issues_oldest_first(repo: str, provider: Provider, labels: list[str]) -> Iterator[Issue]:
     """Open issues, oldest first, lazily over up to RECONCILE_MAX_PAGES pages.
 
-    Returns the raw provider payloads (``Issue.raw``) — the other helpers
-    (`issue_vars`, `_priority_rank`, …) work on the dictionaries. PRs that the
+    PRs that the
     issues API also returns are filtered out via ``is_pr`` (ADR 0062)."""
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         issues = provider.list_issues(
             repo, state="open", labels=labels, sort="created", direction="asc", page=page, per_page=GH_PER_PAGE
         )
-        yield from [it.raw for it in issues if not it.is_pr]
+        yield from [it for it in issues if not it.is_pr]
         if len(issues) < GH_PER_PAGE:
             return
 
 
-def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[dict]:
+def _poll_provider(repo: str, spec: dict) -> Provider:
+    """The provider of a trigger poll, always behind the port.
+
+    ``get_provider`` already normalizes adapters, but a directly injected/plugin
+    provider must not bypass that: wrapping here keeps a raw 401/403 from leaking
+    into the trigger-health classification (ADR 0076/0077)."""
+    return as_provider(get_provider(repo, spec=spec))
+
+
+def _list_pulls(repo: str, provider: Provider, state: str, labels: list[str]) -> list[PullRequest]:
     """PRs of a state, paginated up to RECONCILE_MAX_PAGES pages (≤ 500 PRs).
 
-    Returns the raw provider payloads (``PullRequest.raw``). The server-side label filter
+    The server-side label filter
     has OR semantics (payload reduction only); the AND semantics (PR has ALL
     labels) is enforced client-side in `_check_pr`."""
-    out: list[dict] = []
+    out: list[PullRequest] = []
     for page in range(1, RECONCILE_MAX_PAGES + 1):
         prs = provider.list_prs(repo, state=state, labels=labels, page=page, per_page=GH_PER_PAGE)
-        out.extend(pr.raw for pr in prs)
+        out.extend(prs)
         if len(prs) < GH_PER_PAGE:
             break
     return out
@@ -84,10 +121,10 @@ def _pr_trigger(num: int, head_sha: str = "") -> str:
 
 def _pr_run_trigger(num: int, head_sha: str, updated_at: str, *, per_head: bool, per_update: bool) -> str:
     """Trigger string of an on_pr run per reconcile mode: per change (`updated`), per head
-    (`head`, ADR 0023) or per PR."""
-    if per_update:
+    (`head`, ADR 0023) or per PR. `updated` without `updated_at` keys on the head."""
+    if per_update and updated_at:
         return _pr_update_trigger(num, updated_at)
-    return _pr_trigger(num, head_sha if per_head else "")
+    return _pr_trigger(num, head_sha if per_head or per_update else "")
 
 
 def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
@@ -105,26 +142,16 @@ def _cron_chain_pending(project: str, loop: str, spec: dict) -> bool:
     return chain is not None and chain.state is retry_chains.ChainState.PENDING
 
 
-def issue_vars(issue: dict) -> dict:
-    """Trigger variables of an on_issue run from a GitHub issue (untrusted!)."""
+def pr_vars(pr: PullRequest) -> dict:
+    """Trigger variables of an on_pr run from a pull/merge request (untrusted!)."""
     return {
-        "issue_number": issue["number"],
-        "issue_title": issue.get("title", ""),
-        "issue_body": issue.get("body") or "",
-    }
-
-
-def pr_vars(pr: dict) -> dict:
-    """Trigger variables of an on_pr run from a GitHub PR (untrusted!)."""
-    head = pr.get("head") or {}
-    return {
-        "pr_number": pr["number"],
-        "pr_title": pr.get("title", ""),
-        "pr_url": pr.get("html_url", ""),
-        "pr_head_ref": head.get("ref", ""),
-        "pr_head_sha": head.get("sha", ""),
-        "pr_updated_at": pr.get("updated_at") or "",
-        "pr_body": pr.get("body") or "",
+        "pr_number": pr.number,
+        "pr_title": pr.title,
+        "pr_url": pr.url,
+        "pr_head_ref": pr.head_ref,
+        "pr_head_sha": pr.head_sha,
+        "pr_updated_at": pr.updated_at,
+        "pr_body": pr.body,
     }
 
 
@@ -132,9 +159,9 @@ def pr_vars(pr: dict) -> dict:
 cron_matches = cron.matches
 
 
-def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
+def _new_issues(st: dict, issues: list[Issue]) -> list[Issue]:
     """Event mode: issues that are new since the last poll (first poll: none)."""
-    ids = {it["number"] for it in issues}
+    ids = {it.number for it in issues}
     if st["seen"] is None:
         st["seen"] = ids  # initialize, don't fire
         return []
@@ -143,49 +170,49 @@ def _new_issues(st: dict, issues: list[dict]) -> list[dict]:
     # later reappears (re-label, window shift) must not fire
     # again. Issue numbers are small ints — the set grows bounded.
     st["seen"] = st["seen"] | ids
-    return [it for it in issues if it["number"] in new]
+    return [it for it in issues if it.number in new]
 
 
-def _priority_rank(issue: dict, priority_labels: list[str]) -> int:
+def _priority_rank(issue: Issue, priority_labels: list[str]) -> int:
     """Index of the first label from `priority_labels` that the issue carries.
 
     Without a hit `len(priority_labels)`: unprioritized issues come last.
     """
-    names = {str(lbl.get("name", "")) for lbl in issue.get("labels") or [] if isinstance(lbl, dict)}
-    return next((i for i, p in enumerate(priority_labels) if p in names), len(priority_labels))
+    return next((i for i, p in enumerate(priority_labels) if p in issue.labels), len(priority_labels))
 
 
-def _by_priority(issues: list[dict], priority_labels: list[str]) -> list[dict]:
+def _by_priority(issues: list[Issue], priority_labels: list[str]) -> list[Issue]:
     """Sorted by priority label (ADR 0021), within a level oldest
     (smallest issue number) first — independent of the input order,
     since event mode reads newest first."""
     if not priority_labels:
         return issues
-    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it["number"]))
+    return sorted(issues, key=lambda it: (_priority_rank(it, priority_labels), it.number))
 
 
 # Close reasons with which a blocker counts as done; None = legacy issues without a reason.
 RESOLVED_STATE_REASONS = (None, "completed")
 
 
-def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str]:
+def _unresolved_blockers(repo: str, provider: Provider, issue: Issue) -> list[str]:
     """Blockers of `issue` that are not done (native dependencies, ADR 0031):
     `["#9", "#12 (not_planned)"]`.
 
     Done = closed as `completed`. A blocker closed as `duplicate`/`not_planned`
     keeps blocking — the prerequisite work is still missing; a human
     (or the duplicate close with `duplicate_of`, which re-hangs the relation) must
-    decide. `issue_dependencies_summary` from the list response saves the call
-    for issues without blockers. API errors propagate (fail closed).
+    decide. GitHub's `issue_dependencies_summary` from the list response saves the call
+    for issues without blockers; a host that sends no such summary is asked, so that one without
+    dependencies raises instead of reporting "not blocked". API errors propagate (fail closed).
 
     Native dependencies are a GitHub feature; on GitLab the provider raises
     `HostingNotSupported` (documented gap, ADR 0062) — caught by the poll.
     """
-    summary = issue.get("issue_dependencies_summary") or {}
-    if not summary.get("total_blocked_by"):
+    summary = issue.raw.get("issue_dependencies_summary")
+    if not (summary or {}).get("total_blocked_by") and (summary is not None or provider.sends_dependency_summary):
         return []
     out = []
-    for b in provider.issue_dependencies(repo, issue["number"]):
+    for b in provider.issue_dependencies(repo, issue.number):
         if b.state == "open":
             out.append(f"#{b.number}")
         elif b.raw.get("state_reason") not in RESOLVED_STATE_REASONS:
@@ -193,16 +220,9 @@ def _unresolved_blockers(repo: str, provider: Provider, issue: dict) -> list[str
     return out
 
 
-def _label_names(item: dict) -> set[str]:
-    """Label names of an issue/PR from the REST response."""
-    return {str(lbl.get("name", "")) for lbl in item.get("labels") or [] if isinstance(lbl, dict)}
-
-
-def _without_excluded(items: list[dict], exclude: list[str]) -> list[dict]:
-    """Items without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
-    if not exclude:
-        return items
-    return [it for it in items if not _label_names(it) & set(exclude)]
+def _without_excluded(issues: list[Issue], exclude: list[str]) -> list[Issue]:
+    """Issues without any of the `exclude_labels` (e.g. `needs human`, ADR 0059)."""
+    return [it for it in issues if not set(it.labels) & set(exclude)]
 
 
 def _unprocessed_issues(
@@ -214,7 +234,7 @@ def _unprocessed_issues(
     priority_labels: list[str] | None = None,
     blocked: dict[int, list[str]] | None = None,
     exclude: list[str] | None = None,
-) -> list[dict]:
+) -> list[Issue]:
     """Reconcile mode: up to `limit` open issues whose trigger is not in `done`
     (trigger strings of previous runs, see `loop_run_triggers`) — highest
     priority first, within a level oldest first.
@@ -230,14 +250,14 @@ def _unprocessed_issues(
     `exclude` (`exclude_labels`): issues with one of these labels are skipped without
     occupying quota; they fire as soon as the label is removed.
     """
-    todo: list[dict] = []
+    todo: list[Issue] = []
     for it in _iter_open_issues_oldest_first(repo, provider, labels):
-        if f"on_issue:#{it['number']}" in done or not _without_excluded([it], exclude or []):
+        if f"on_issue:#{it.number}" in done or not _without_excluded([it], exclude or []):
             continue
         if blocked is not None:
             blockers = _unresolved_blockers(repo, provider, it)
             if blockers:
-                blocked[it["number"]] = blockers
+                blocked[it.number] = blockers
                 continue
         todo.append(it)
         if not priority_labels and len(todo) >= limit:
@@ -256,6 +276,31 @@ def _log_blocked(st: dict, repo: str, blocked: dict[int, list[str]] | None) -> N
     st["blocked"] = blocked
 
 
+def unknown_origin_message(provider: Provider, repo: str, num: int) -> str:
+    """Why a PR is not processed although it may not be from a fork, and what to do about it."""
+    return _t("scheduler.pr_origin_unknown", provider=provider.adapter_name, repo=repo, num=num)
+
+
+def _log_skipped_prs(st: dict, repo: str, provider: Provider, skipped: list[PullRequest]) -> None:
+    """Say once per PR why the trigger ignores it: it comes from a fork, or the provider does not say."""
+    logged: set[int] = st.setdefault("forks_logged", set())
+    for pr in sorted(skipped, key=lambda p: p.number):
+        if pr.number in logged:
+            continue
+        logged.add(pr.number)
+        if pr.from_fork is None:
+            print(unknown_origin_message(provider, repo, pr.number))
+        else:
+            print(_t("scheduler.fork_pr_skipped", repo=repo, num=pr.number))
+
+
+def _log_missing_updated_at(st: dict, provider: Provider, found: list[PullRequest]) -> None:
+    """Say once per trigger that only new commits count as a change."""
+    if not st.get("updated_at_logged") and any(not pr.updated_at for pr in found):
+        st["updated_at_logged"] = True
+        print(_t("scheduler.pr_updated_at_missing", provider=provider.adapter_name))
+
+
 def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
     """Trims the dedup history to `limit` entries; `keep` (currently polled PRs)
     is always kept, remaining entries count by PR number (newest first)."""
@@ -264,6 +309,50 @@ def _bounded_seen(seen: dict, keep: set, limit: int = PR_SEEN_MAX) -> dict:
     room = max(limit - len(keep), 0)
     old = sorted((n for n in seen if n not in keep), reverse=True)[:room]
     return {n: seen[n] for n in sorted(keep | set(old))}
+
+
+def _catchup_window(expr: str) -> timedelta:
+    """How far back a tick looks for a missed minute of the cron `expr` (#389)."""
+    interval = retry_chains.cron_min_interval(expr)
+    return CRON_CATCHUP_FACTOR * interval if interval else CRON_CATCHUP_DEFAULT
+
+
+def due_cron_minute(expr: str, last: datetime | None, now: datetime) -> datetime | None:
+    """The cron minute a tick at local time `now` fires for, or None (#389).
+
+    `last` is the minute the trigger was last evaluated. The latest matching minute in ``(last, now]`` wins, bounded
+    to the catch-up window (:func:`_catchup_window`), so a tick that took longer than a minute still fires a minute it
+    jumped over, and several missed minutes fire once. Without `last` (first evaluation after server start or after a
+    pause) or when the clock went back (DST), only the current minute counts: no catch-up storm after a stop."""
+    cur = now.replace(second=0, microsecond=0)
+    lower = cur - _MINUTE if last is None or cur < last else max(last, cur - _catchup_window(expr))
+    minute = cur
+    while minute > lower:
+        if cron_matches(expr, minute):
+            return minute
+        minute -= _MINUTE
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PollJob:
+    """One polling trigger (file, issue, PR, Slack) of an active loop in one tick."""
+
+    project: str
+    spec: dict
+    loop: str
+    index: int  # position in the loop's triggers
+    trig: dict
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        """Stable identity across ticks (where a budget-cut poll phase resumes)."""
+        return (self.project, self.loop, self.index)
+
+    @property
+    def label(self) -> str:
+        """For the slow-tick log line."""
+        return f"{self.project}/{self.loop} {self.trig.get('type')}"
 
 
 def _is_start_cron(trig: dict) -> bool:
@@ -287,7 +376,7 @@ def _pr_fire_kind(
     ``None`` (do not fire). Pure function without I/O — the only place with
     the reconcile-vs-event logic (ADR 0011) and `reconcile: head` (ADR 0023).
 
-    `prev`: dedup history `{num: (state, updated_at)}` of the last poll;
+    `prev`: dedup history `{num: (state, change key)}` of the last poll;
     ``None`` = first poll. `floor`: watermark — PR numbers ≤ `floor` count as
     seen, even if they were displaced from `prev`. `done`: trigger strings
     of previous runs (relevant only in reconcile mode).
@@ -300,7 +389,7 @@ def _pr_fire_kind(
     - `per_update` (`reconcile: updated`): like `per_head`, keyed per observed `updated_at`
       (``on_pr:#N@u<stamp>``, one run per snapshot, not per change); kind ``"update <updated_at>"``.
     - Event mode: ``None`` on the first poll, for an unchanged PR (state +
-      `updated_at` equal) and for PRs displaced below `floor`. Otherwise
+      change key equal) and for PRs displaced below `floor`. Otherwise
       ``"neu"``, ``"state-wechsel <old>→<new>"`` or ``"aktualisiert"``.
     """
     if reconcile:
@@ -315,7 +404,7 @@ def _pr_fire_kind(
     if prev is None:
         return None  # first poll: initialize, don't fire
     old = prev.get(num)
-    if old == (state, updated_at):
+    if old == (state, change_key(updated_at, head_sha)):
         return None  # unchanged
     if old is None and num <= floor:
         return None  # displaced, already seen PR (watermark)
@@ -331,10 +420,13 @@ class Scheduler(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True, name="fabrikant-scheduler")
-        self._last_cron: dict[tuple, str] = {}  # (proj, loop) -> minute that last fired
+        self._last_cron: dict[tuple, datetime] = {}  # (proj, loop) -> cron minute that last fired
+        self._cron_evaluated: dict[tuple, datetime] = {}  # (proj, loop, cron) -> local minute last evaluated
+        self._poll_resume: tuple | None = None  # _PollJob.key the next poll phase starts at (budget cut)
+        self._slowest: tuple[float, str] = (0.0, "")  # slowest trigger of the current tick (s, label)
         self._seen_files: dict[str, dict] = {}  # "proj:loop:glob" -> {mtime, stable_since, fired}
         self._issue_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": set}
-        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: updated_at}}
+        self._pr_state: dict[tuple, dict] = {}  # (proj, loop) -> {"ts": float, "seen": {num: (state, change key)}}
         self._slack_ts: dict[tuple, float] = {}  # (proj, loop) -> letzter Poll
         self._slack_pending: set[tuple[str, str, str]] = set()
         self._first_tick = True
@@ -344,6 +436,7 @@ class Scheduler(threading.Thread):
         self._start_gates: dict[str, list[tuple[threading.Event, float]]] = {}
 
     def run(self):
+        self._log_paused_loops()  # once at start, so a skipped loop is not a mystery (ADR 0019)
         while True:
             try:
                 self.tick()
@@ -351,12 +444,55 @@ class Scheduler(threading.Thread):
                 traceback.print_exc()
             time.sleep(2)
 
+    def _log_paused_loops(self) -> None:
+        """Logs each paused/disabled loop once at start — its triggers are skipped (ADR 0019).
+
+        Best effort: a failure anywhere in the scan (spec loading, malformed state or a
+        broken spec entry) is reported, not raised, so the scheduler thread survives and
+        subsequent ticks keep running."""
+        try:
+            self._scan_paused_loops()
+        except Exception as e:
+            print(_t("scheduler.loop_trigger_scan_failed", e=e))
+
+    def _scan_paused_loops(self) -> None:
+        """Logs paused/disabled loops; a per-loop state error does not stop the scan."""
+        for name, spec in load_projects().items():
+            if spec.get("_error"):
+                continue
+            for lname in spec.get("loops") or {}:
+                try:
+                    if not pause.trigger_blocked(name, lname):
+                        continue
+                    det = pause.effective_state_detail(name, lname)
+                    until = f" (until {det['until']})" if det.get("until") else ""
+                    print(_t("scheduler.loop_trigger_skipped", name=name, lname=lname, state=det["state"], until=until))
+                except Exception as e:
+                    print(_t("scheduler.loop_trigger_scan_failed", e=e))
+
+    @staticmethod
+    def _wake_decided(key: str) -> None:
+        """Wake the runs of ``key`` (``project`` or ``project/loop``) that wait on a decided request (best effort)."""
+        from .chat import wake_decided_runs
+
+        project, _, loop = key.partition("/")
+        try:
+            wake_decided_runs(project, loop or None)
+        except Exception as e:  # noqa: BLE001 — the scheduler goes on; "Resume" or a restart wakes them
+            print(_t("scheduler.wake_decided_failed", key=key, e=e))
+
     def tick(self):
+        """One scheduler pass: one-time runs, then the cron triggers of all projects, then the (slow) polls.
+
+        Crons go first so that a slow code-host poll cannot make them miss their minute (#389); the polls stop at
+        ``POLL_BUDGET_S`` and continue in the next tick. A tick slower than ``SLOW_TICK_S`` logs a warning."""
+        started = time.monotonic()
+        self._slowest = (0.0, "")
         self._tick_n += 1
         if self._tick_n % 60 == 0:  # ~every 2 min
             self._check_stale_runs()
-        pause.resume_expired()
-        now = config.utcnow()
+        for key in pause.resume_expired():  # a pause or disable ran out: wake runs whose decision found it disabled
+            self._wake_decided(key)
         local = datetime.now()
         # The one-time store (schedule view) must not block cron/file/issue/PR.
         try:
@@ -364,11 +500,27 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError, TypeError, KeyError) as e:
             print(_t("scheduler.fabrikant_one_time_runs_not", e=e))
         projects = load_projects()
+        jobs: list[_PollJob] = []
         for name, spec in projects.items():
             if spec.get("_error"):
                 continue
-            with project_github(spec):  # Polls with the project's tokens
-                self._tick_project(name, spec, now, local)
+            loops = self._active_loops(name, spec)
+            with project_github(spec):  # Runs and polls with the project's tokens
+                gate_open = self._tick_crons(name, spec, loops, local)
+            if gate_open:
+                jobs += [
+                    _PollJob(name, spec, lname, i, trig)
+                    for lname, triggers in loops
+                    for i, trig in enumerate(triggers)
+                    if trig.get("type") in POLL_TRIGGER_TYPES
+                ]
+        self._tick_polls(jobs, local, started)
+        if self._tick_n % HUMAN_INPUT_RECONCILE_TICKS == HUMAN_INPUT_RECONCILE_TICKS // 2:  # ~every 2 min
+            with self._timed("decision reconcile"):
+                with staleness.host_lookups():  # one host lookup per item and branch for the whole poll
+                    self._reconcile_human_input(projects)
+                    self._reconcile_stale_requests()
+                self._mirror_spec_changes(projects)
         # Start due retry attempts (ADR 0036, decision 5) — also after
         # restart; exactly one starter per chain (atomic claim).
         try:
@@ -376,32 +528,109 @@ class Scheduler(threading.Thread):
         except (OSError, ValueError) as e:  # z. B. defekter Ketten-Store: Trigger laufen weiter
             print(_t("scheduler.fabrikant_retry_attempts_not_started", e=e))
         self._first_tick = False
+        self._warn_slow_tick(time.monotonic() - started)
 
-    def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, minute: str, local: datetime) -> None:
-        """Cron trigger: at most one fire per minute.
+    @contextlib.contextmanager
+    def _timed(self, label: str) -> Iterator[None]:
+        """Measure a block of the tick; the slowest one goes into the slow-tick warning."""
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            took = time.monotonic() - t0
+            if took > self._slowest[0]:
+                self._slowest = (took, label)
 
-        `on_start: true` additionally fires once per server process as soon as the trigger is active
-        (first tick or first tick after resume) — for loops whose result may already be
+    def _warn_slow_tick(self, took: float) -> None:
+        """Warn when a tick took longer than ``SLOW_TICK_S`` (#389): crons are late, polls delayed."""
+        if took > SLOW_TICK_S:
+            slowest_s, slowest = self._slowest
+            print(_t("scheduler.slow_tick", took=round(took), slowest=slowest or "-", slowest_s=round(slowest_s)))
+
+    def _reconcile_human_input(self, projects: dict) -> None:
+        """fabrikant's open escalations (ADR 0078 stage 2): a label a human removed withdraws the request, a closed
+        item makes it stale. Never stops the tick."""
+        try:
+            escalation.reconcile_open_requests(projects)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.human_input_reconcile_failed", e=e))
+
+    @staticmethod
+    def _reconcile_stale_requests() -> None:
+        """Pending decision requests whose subject no longer applies become ``stale`` and their runs end (ADR 0078,
+        #378): a moved ``git_push`` branch, a merged PR or a new head of a ``step_run`` gate, a changed spec file.
+        A host error leaves a request pending. Never stops the tick."""
+        from .chat import wake_waiting_run
+
+        try:
+            staleness.reconcile_pending(wake=wake_waiting_run)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.stale_reconcile_failed", e=e))
+
+    def _mirror_spec_changes(self, projects: dict) -> None:
+        """Target-repository ``spec_change`` requests (ADR 0078 stage 3): a merged pull request applies the request,
+        a closed one rejects it. Never stops the tick."""
+        try:
+            spec_change.mirror_pull_requests(projects)
+        except Exception as e:  # noqa: BLE001 — the triggers keep running
+            print(_t("scheduler.spec_change_mirror_failed", e=e))
+
+    def _check_cron(self, name: str, lname: str, spec: dict, trig: dict, local: datetime) -> None:
+        """Cron trigger: at most one fire per tick and cron minute, with catch-up (#389).
+
+        A matching minute that passed since the last evaluation (a slow tick jumped over it) still fires, once and
+        late (:func:`due_cron_minute`). `on_start: true` additionally fires once per server process as soon as the
+        trigger is active (first tick or first tick after resume) — for loops whose result may already be
         missing at start, e.g. an expired 1h token after a server pause (token-refresh)."""
         key = (name, lname)
-        if self._last_cron.get(key) == minute:
-            return
+        expr = str(trig.get("cron", ""))
+        cur = local.replace(second=0, microsecond=0)
+        due = due_cron_minute(expr, self._cron_evaluated.get((name, lname, expr)), local)
+        self._cron_evaluated[(name, lname, expr)] = cur
+        if due is not None and self._last_cron.get(key) == due:
+            due = None  # another cron trigger of the loop already fired for this minute
         on_start = bool(trig.get("on_start")) and key not in self._started_cron
-        if not (on_start or cron_matches(trig.get("cron", ""), local)):
+        if not (on_start or due):
             return
         self._started_cron.add(key)
-        self._last_cron[key] = minute
+        self._last_cron[key] = due or cur
         # Pending retry chain: skip the tick — the chain
         # plans the next attempt (ADR 0036, decision 2).
         if _cron_chain_pending(name, lname, spec):
             print(_t("scheduler.fabrikant_cron_tick_skipped_retry", name=name, lname=lname))
             return
+        fire = schedule.CronFire(at=local, due=due or cur)
+        if fire.late_s >= _MINUTE.total_seconds():
+            print(_t("scheduler.cron_fired_late", name=name, lname=lname, late=fire.late_s, due=f"{fire.due:%H:%M}"))
+        schedule.record_cron_fire(name, lname, fire)
         if not on_start:
             _safe_run(name, lname, "cron")
             return
-        done = threading.Event()
+        # Restart: a cron run requeued at server start from its persisted `queued`
+        # record covers this start fire — gate on its completion instead of firing
+        # a second on_start run (or releasing the gate via the in-memory dedup).
+        done = restart_cron_gate(name, lname)
+        if done is None and self._active_cron_run(name, lname):
+            done = inflight_trigger_event(name, lname, "cron") or threading.Event()
+        fire_start = done is None
+        if fire_start:
+            done = threading.Event()
         self._start_gates.setdefault(name, []).append((done, time.monotonic() + START_GATE_MAX_S))
-        _safe_run(name, lname, "cron", done=done)
+        if fire_start:
+            _safe_run(name, lname, "cron", done=done)
+
+    def _active_cron_run(self, name: str, lname: str) -> bool:
+        """A queued/running cron run of the loop exists (e.g. requeued at server start,
+        before its gate was registered — still queued in the pool). Store unreadable → False
+        (the regular fire path; `record_cron_fire` above already touched the store)."""
+        try:
+            records = STORE.load_records(name)
+        except (OSError, RunStoreError):
+            return False
+        return any(
+            rec.get("loop") == lname and rec.get("trigger") == "cron" and rec.get("status") in ("queued", "running")
+            for rec in records
+        )
 
     def _start_gate_open(self, name: str) -> bool:
         """True if no `on_start` fires of the project are running any more (or their wait time is over)."""
@@ -445,38 +674,68 @@ class Scheduler(threading.Thread):
                 outcome = f"neuer Versuch {retry['at']}" if retry else "verworfen"
                 print(_t("scheduler.fabrikant_one_time_not_started", name=name, lname=lname, outcome=outcome, e=e))
 
-    def _tick_project(self, name: str, spec: dict, now: datetime, local: datetime) -> None:
-        """Check the triggers of all loops of a project (cron, file, issue, PR).
+    def _active_loops(self, name: str, spec: dict) -> list[tuple[str, list[dict]]]:
+        """The project's loops whose triggers run: paused/disabled loops get no trigger and no poll (ADR 0019).
+
+        A blocked loop forgets where its crons were last evaluated, so the first tick after a resume fires only a
+        cron due in that minute (plus `on_start`), never the minutes it was paused (#389)."""
+        loops = []
+        for lname, ldef in spec.get("loops", {}).items():
+            if pause.trigger_blocked(name, lname):
+                for key in [k for k in self._cron_evaluated if k[:2] == (name, lname)]:
+                    del self._cron_evaluated[key]
+                continue
+            loops.append((lname, ldef.get("triggers") or []))
+        return loops
+
+    def _tick_crons(self, name: str, spec: dict, loops: list[tuple[str, list[dict]]], local: datetime) -> bool:
+        """Check the cron triggers of a project's active loops; True if its other triggers may run (start gate).
 
         Cron triggers with `on_start` first. As long as their start fire is running (e.g. token-refresh after
         a server pause), all other triggers of the project wait — otherwise they would still read
-        the expired token (401) in the same tick. A deferred cron fires in the next tick of the same
-        minute (`_last_cron` stays untouched until then)."""
-        minute = now.strftime("%Y%m%d%H%M")
-        loops = [
-            (lname, ldef.get("triggers") or [])
-            for lname, ldef in spec.get("loops", {}).items()
-            if not pause.trigger_blocked(name, lname)  # paused/disabled: no trigger, no poll (ADR 0019)
-        ]
+        the expired token (401) in the same tick. A deferred cron fires in a later tick (catch-up, #389)."""
         for lname, triggers in loops:
             for trig in triggers:
                 if _is_start_cron(trig):
-                    self._check_cron(name, lname, spec, trig, minute, local)
+                    with self._timed(f"{name}/{lname} cron"):
+                        self._check_cron(name, lname, spec, trig, local)
         if not self._start_gate_open(name):
-            return
+            return False
         for lname, triggers in loops:
             for trig in triggers:
-                ttype = trig.get("type")
-                if ttype == "cron" and not _is_start_cron(trig):  # Start crons: already checked above
-                    self._check_cron(name, lname, spec, trig, minute, local)
-                elif ttype == "on_file":
-                    self._check_file(name, lname, spec, trig, local)
-                elif ttype == "on_issue":
-                    self._check_issue(name, lname, spec, trig)
-                elif ttype == "on_pr":
-                    self._check_pr(name, lname, spec, trig)
-                elif ttype == "on_slack":
-                    self._check_slack(name, lname, trig)
+                if trig.get("type") == "cron" and not _is_start_cron(trig):  # Start crons: already checked above
+                    with self._timed(f"{name}/{lname} cron"):
+                        self._check_cron(name, lname, spec, trig, local)
+        return True
+
+    def _tick_polls(self, jobs: list[_PollJob], local: datetime, started: float) -> None:
+        """Run the polling triggers after the crons, within ``POLL_BUDGET_S`` of the tick start (#389).
+
+        Polls the budget cuts off run first in the next tick (rotation), so a slow repository delays the others by
+        at most one tick and never starves them; their own poll intervals still apply."""
+        first = next((i for i, job in enumerate(jobs) if job.key == self._poll_resume), 0)
+        self._poll_resume = None
+        ordered = jobs[first:] + jobs[:first]
+        for i, job in enumerate(ordered):
+            if time.monotonic() - started >= POLL_BUDGET_S:
+                self._poll_resume = job.key
+                print(_t("scheduler.poll_budget_exceeded", n=len(ordered) - i, budget=POLL_BUDGET_S))
+                return
+            with project_github(job.spec), self._timed(job.label):  # Polls with the project's tokens
+                self._poll(job, local)
+
+    def _poll(self, job: _PollJob, local: datetime) -> None:
+        """Dispatch one polling trigger to its check."""
+        name, lname, spec, trig = job.project, job.loop, job.spec, job.trig
+        ttype = trig.get("type")
+        if ttype == "on_file":
+            self._check_file(name, lname, spec, trig, local)
+        elif ttype == "on_issue":
+            self._check_issue(name, lname, spec, trig)
+        elif ttype == "on_pr":
+            self._check_pr(name, lname, spec, trig)
+        elif ttype == "on_slack":
+            self._check_slack(name, lname, trig)
 
     def _check_file(self, name: str, lname: str, spec: dict, trig: dict, local: datetime):
         pattern = str(trig.get("glob", "*"))
@@ -505,6 +764,55 @@ class Scheduler(threading.Thread):
         if not state["fired"] and (now - state["stable_since"]) > debounce:
             self._seen_files[key] = {"mtime": newest, "stable_since": now, "fired": True}
             _safe_run(name, lname, f"on_file:{pattern}")
+
+    def _poll_failed(self, name: str, lname: str, trigger: str, repo: str, spec: dict, error: Exception) -> None:
+        """Report a failed trigger poll; 401/403 additionally marks the project degraded.
+
+        The poll interval already throttles this to once per interval. The state
+        change and its alert happen only when the outage is new (`record_failure`
+        returns ``False`` on every further failed poll)."""
+        status = trigger_health.auth_status(error)
+        if status is None:
+            print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: {error}")
+            return
+        new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
+        print(f"[fabrikant] {trigger} Poll {repo} fehlgeschlagen: HTTP {status} (Trigger {trigger}, Repo {repo})")
+        if new_outage:
+            print(f"[fabrikant] {name} degraded: {trigger} rejected {repo} with HTTP {status}")
+            self._notify_outage(spec, name, lname, trigger, repo, status)
+
+    def _credentials_missing(self, name: str, lname: str, trigger: str, repo: str, spec: dict) -> None:
+        """The provider has no credentials: as silent as a rejected token (the dead
+        token-refresh job of #241) — record and alert the same way (ADR 0077)."""
+        self._poll_failed(name, lname, trigger, repo, spec, HostingRefused(401, "credentials missing"))
+
+    def _notify_outage(self, spec: dict, name: str, lname: str, trigger: str, repo: str, status: int) -> None:
+        """Send one alert per outage through the project's configured notify channels.
+
+        Sends the dedicated ``trigger_degraded`` event (not a synthetic run record:
+        webhook/Slack/GitHub-issue receivers can filter outages out, and no fake run
+        id is fabricated). Notification errors must never stop polling."""
+        if not spec.get("notify"):
+            return
+        record = {
+            "id": "",
+            "project": name,
+            "loop": lname,
+            "status": RunStatus.FAIL.value,
+            "trigger": trigger,
+            "failure_kind": "environment",
+            "error": f"{trigger} poll of {repo} failed: HTTP {status} — credentials rejected",
+            "repo": repo,
+            "http_status": status,
+            "event": "trigger_degraded",
+        }
+        try:
+            sent = _notify(spec, record)
+        except Exception as e:  # an alert must not kill the scheduler thread
+            print(f"[fabrikant] trigger outage alert for {name} failed: {e}")
+            return
+        if sent:
+            print(f"[fabrikant] {alert_summary(sent)}")
 
     def _check_issue(self, name: str, lname: str, spec: dict, trig: dict):
         """Polls GitHub issues (optionally label-filtered, AND); new issue → loop start.
@@ -543,8 +851,9 @@ class Scheduler(threading.Thread):
         priority_labels = [str(x) for x in (trig.get("priority_labels") or [])]
         exclude = [str(x) for x in (trig.get("exclude_labels") or [])]
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_issue", repo, spec)
                 return
             if trig.get("reconcile"):
                 max_per_poll = max(1, int(trig.get("max_per_poll", DEFAULT_MAX_PER_POLL)))
@@ -558,16 +867,17 @@ class Scheduler(threading.Thread):
                 issues = provider.list_issues(
                     repo, state="open", labels=labels, sort="created", direction="desc", per_page=GH_PER_PAGE
                 )
-                new = _new_issues(st, [it.raw for it in issues if not it.is_pr])
+                new = _new_issues(st, [it for it in issues if not it.is_pr])
                 todo = _by_priority(_without_excluded(new, exclude), priority_labels)
+            trigger_health.record_success(name, lname, "on_issue")
         except Exception as e:
-            print(f"[fabrikant] on_issue Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_issue", repo, spec, e)
             return
         for it in todo:
-            print(f"[fabrikant] neues Issue {repo}#{it['number']}: {it['title']}")
+            print(f"[fabrikant] neues Issue {repo}#{it.number}: {it.title}")
             # Issue content as variable (untrusted! — only marked in LLM prompts,
             # triage → deterministic mapping, no free LLM action)
-            _safe_run(name, lname, f"on_issue:#{it['number']}", initial_vars=issue_vars(it))
+            _safe_run(name, lname, f"on_issue:#{it.number}", initial_vars=issue_vars(it))
 
     def _check_slack(self, name: str, lname: str, trig: dict, client: slack.SlackClient | None = None):
         """Polls whitelist channels for alerts (ADR 0040); every new hit → exactly one run.
@@ -654,6 +964,9 @@ class Scheduler(threading.Thread):
 
         `exclude_labels` (ADR 0059, e.g. `[needs human]`): PRs with one of these labels do not
         fire; removing the label is itself a change and fires again afterwards.
+
+        PRs from forks do not fire unless the trigger sets `forks: true`: their title, body and
+        diff are written by outsiders and reach agents that may hold credentials.
         """
         repo = trig.get("repo") or spec.get("github")
         if not repo:
@@ -671,27 +984,34 @@ class Scheduler(threading.Thread):
         # Dedup (order kept): `states: [open, open]` would otherwise call the API
         # twice and add the same PRs twice to `prs` → duplicate runs.
         states = list(dict.fromkeys(str(s) for s in (trig.get("states") or ["open"])))
-        prs: list[dict] = []
+        found: list[PullRequest] = []
         try:
-            provider = get_provider(repo, spec=spec)
+            provider = _poll_provider(repo, spec)
             if not provider.has_credentials():
+                self._credentials_missing(name, lname, "on_pr", repo, spec)
                 return
             for state in states:
-                prs.extend(_list_pulls(repo, provider, state, required_labels))
+                found.extend(_list_pulls(repo, provider, state, required_labels))
+            trigger_health.record_success(name, lname, "on_pr")
         except Exception as e:
-            print(f"[fabrikant] on_pr Poll {repo} fehlgeschlagen: {e}")
+            self._poll_failed(name, lname, "on_pr", repo, spec, e)
             return
+        _log_missing_updated_at(st, provider, found)
+        if trig.get("forks") is not True:
+            _log_skipped_prs(st, repo, provider, [pr for pr in found if not pr.same_repository])
+            found = [pr for pr in found if pr.same_repository]
         # AND semantics: the PR must have ALL required labels — the GitHub API
         # filters only OR. Without this e.g. 'needs approval' would also hit
         # non-fabrikant PRs (ADR 0011).
         if required_labels:
-            prs = [pr for pr in prs if set(required_labels) <= _label_names(pr)]
-        prs = _without_excluded(prs, [str(x) for x in (trig.get("exclude_labels") or [])])
-        # Track state + updated_at per PR: a state change (e.g. open→closed)
+            found = [pr for pr in found if set(required_labels) <= set(pr.labels)]
+        excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
+        prs = [pr for pr in found if not excluded & set(pr.labels)]
+        # Track state + change key per PR: a state change (e.g. open→closed)
         # is its own fire event, an update (same state, new
         # updated_at) likewise; unchanged → no fire (dedup).
 
-        cur = {pr["number"]: (pr.get("state", "open"), pr.get("updated_at", "")) for pr in prs}
+        cur = {pr.number: (pr.state or "open", pr.change_key) for pr in prs}
         prev = st["seen"]
         # Merge (not replace): a PR that falls out of the paginated window and
         # returns unchanged must not fire again. Retention: limited to
@@ -707,14 +1027,12 @@ class Scheduler(threading.Thread):
         st["floor"] = floor
         done = loop_run_triggers(name, lname) if reconcile else set()
         for pr in prs:
-            num = pr["number"]
-            state = pr.get("state", "open")
-            upd = pr.get("updated_at", "")
-            head_sha = (pr.get("head") or {}).get("sha", "")
+            num, upd, head_sha = pr.number, pr.updated_at, pr.head_sha
+            state = pr.state or "open"
             kind = _pr_fire_kind(prev, state, upd, num, floor, reconcile, per_head, head_sha, done, per_update)
             if kind is None:
                 continue
-            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.get('title', '')}")
+            print(f"[fabrikant] PR {repo}#{num} ({kind}): {pr.title}")
             trigger = _pr_run_trigger(num, head_sha, upd, per_head=per_head, per_update=per_update)
             _safe_run(name, lname, trigger, initial_vars=pr_vars(pr))
 
@@ -744,4 +1062,4 @@ class Scheduler(threading.Thread):
             chain_info = retry_chains.on_run_finished_safe(spec, r["project"], r.get("loop", ""), r)
             sent = _notify(spec, r, retry_state=chain_info.get("state"))
             if sent:
-                print(f"[fabrikant] Alerts gesendet: {sent}")
+                print(f"[fabrikant] {alert_summary(sent)}")

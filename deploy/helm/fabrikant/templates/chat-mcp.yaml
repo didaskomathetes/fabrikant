@@ -1,0 +1,44 @@
+{{- if .Values.chatMcp.enabled }}
+{{- $k := .Values.sandbox.kubernetes }}
+# The chat MCP listener (ADR 0078 "Chat copilot"): a Service of its own, and a NetworkPolicy on the server pods that
+# admits the listener's port only from the step namespace's chat egress proxy. The HTTP port stays open as before.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-chat-mcp
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "fabrikant.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: chat-mcp
+      port: {{ .Values.chatMcp.port }}
+      targetPort: chat-mcp
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fabrikant.fullname" . }}-chat-mcp
+  labels:
+    {{- include "fabrikant.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "fabrikant.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: {{ .Values.containerPort }}}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "sandbox.kubernetes.namespace is required" $k.namespace | quote }}
+          podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ $k.installation | quote }}
+              {{- toYaml .Values.chatMcp.chatProxyPodSelector | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.chatMcp.port }}}
+{{- end }}

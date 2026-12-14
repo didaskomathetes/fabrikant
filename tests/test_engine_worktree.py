@@ -6,14 +6,12 @@ import json
 import subprocess
 import threading
 
-import pytest
-from helpers import stored_run
+from helpers import approve_gate, stored_run
 
 from fabrikant import agent_state, config
 from fabrikant.engine import run_loop
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _git(cwd, *a):
@@ -50,6 +48,13 @@ def test_run_uses_own_worktree_and_cleans_up(runs_dir, projects_dir, tmp_path, m
     assert not (tmp_path / "wt" / name / rec["id"]).exists()
 
 
+def test_branch_variable_is_the_configured_branch(runs_dir, projects_dir, tmp_path, monkeypatch):
+    name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'test {branch} = main'}")
+    rec = run_loop(name, "s")
+    assert rec["status"] == "pass"
+    assert rec["vars"]["branch"] == "main"
+
+
 def test_failed_run_also_cleans_up(runs_dir, projects_dir, tmp_path, monkeypatch):
     name = _setup(projects_dir, tmp_path, monkeypatch, "- {name: w, type: shell, cmd: 'exit 1'}")
     rec = run_loop(name, "s")
@@ -81,6 +86,7 @@ def test_pause_keeps_worktree_and_resume_reuses_then_cleans(runs_dir, projects_d
     assert rec["status"] == "needs_approval"
     wt = tmp_path / "wt" / name / rec["id"]
     assert (wt / "pre.txt").is_file()
+    approve_gate(name, rec["id"])
     rec2 = run_loop(name, "s", resume_id=rec["id"])
     assert rec2["status"] == "pass"  # pre.txt aus dem Worktree vor der Pause ist noch da
     assert not wt.exists()

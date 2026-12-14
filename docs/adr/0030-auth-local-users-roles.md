@@ -1,7 +1,7 @@
 # ADR 0030: Authentication + authorization (local users, roles)
 
-**Status:** Accepted (2026-10-21, merge #248; proposed 2026-10-20); references fixed 2026-11-26
-**Affects:** the local-only default (`docs/security.md`: binds to 127.0.0.1), security assumptions (issue #159). Complements ADR 0019 (roles).
+**Status:** Accepted (2026-10-21; proposed 2026-10-20); references fixed 2026-11-26 and 2026-12-02
+**Affects:** the local-only default (`docs/security.md`: binds to 127.0.0.1), security assumptions. Complements ADR 0019 (roles).
 
 ## Context
 
@@ -9,10 +9,38 @@ So far only an optional shared bearer token (`FABRIKANT_TOKEN`) plus an Origin c
 `POST` routes; `GET` (runs, logs, specs) is open. A shared server lacks users,
 roles and an audit of who started/approved what.
 
+## Overview
+
+Login issues a server-side session cookie and a per-session CSRF token; on every request the role is
+re-read from the user store, so role changes take effect immediately.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User (browser)
+    participant S as Server (auth)
+    participant D as User store (users.json)
+    participant R as Request handler
+
+    U->>S: POST /api/login (username, password)
+    S->>D: verify scrypt password hash
+    D-->>S: ok
+    S-->>U: session cookie (HttpOnly, SameSite=Strict) + CSRF token
+    loop every request
+        U->>R: request with session cookie
+        R->>D: read the role from the store
+        D-->>R: viewer / operator / admin
+        opt writing request
+            R->>R: require X-CSRF-Token header + Origin check
+        end
+        R-->>U: allow (role sufficient) or deny
+    end
+```
+
 ## Decision
 
 - **Modes** (`FABRIKANT_AUTH`): `none` (default, backward compatible: GET open, POST as before
-  Origin + optional token), `local` (users + roles). `oidc` is follow-up issue #160; the value
+  Origin + optional token), `local` (users + roles). `oidc` is a follow-up (ADR 0046); the value
   is rejected until then.
 - **Bind:** Default `127.0.0.1` (`--host` / `FABRIKANT_HOST`). A non-loopback bind with `none`
   is refused at startup (`auth.check_bind`). No TLS in the process: operate behind a reverse proxy,

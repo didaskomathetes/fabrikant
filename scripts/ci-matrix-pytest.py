@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -46,6 +47,9 @@ DEFAULT_BASE = "origin/main"
 DEFAULT_SHARED = ("libs/", "uv.lock", "pyproject.toml")
 COMPONENT_DEPTH = 2  # src/<component>/… or libs/<lib>/…
 GH_EXPRESSION = "${{"  # values with GitHub expressions cannot be resolved locally
+# A step that runs pytest (`pytest …`, `python -m pytest …`), not one that only names a pytest plugin
+# (`uv pip install pytest-cov==…`): the env of the test step is taken from the first match.
+PYTEST_RUN = re.compile(r"(?:^|\s)(?:-m\s+)?pytest(?=\s|$)", re.MULTILINE)
 EXIT_RED = 1
 EX_TEMPFAIL = 75  # sysexits.h; fabrikant classifies this as `transient` (src/fabrikant/failures.py)
 CRASH_RERUNS = 1  # restarts of a crashed entry before it counts as crashed
@@ -94,7 +98,7 @@ class TestMatrix:
         entries = [MatrixEntry(str(e["package"]), str(e["test_home"])) for e in include]
         if not entries:
             raise ValueError(f"Job {job!r}: keine matrix.include-Einträge mit package/test_home")
-        step = next((s for s in jobdef.get("steps") or [] if "pytest" in str(s.get("run", ""))), {})
+        step = next((s for s in jobdef.get("steps") or [] if PYTEST_RUN.search(str(s.get("run", "")))), {})
         env = {k: str(v) for k, v in (step.get("env") or {}).items() if GH_EXPRESSION not in str(v)}
         return cls(entries, env)
 

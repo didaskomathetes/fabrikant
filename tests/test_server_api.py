@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -14,8 +15,7 @@ from helpers import put_run
 from fabrikant import auth, config, connections, engine, secrets
 from fabrikant.server import FabrikantHandler
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 RUN_ID = "20260101T000000Z-t"
 APPROVAL_RUN_ID = "20260102T000000Z-t-appr"
@@ -83,6 +83,20 @@ def test_get_projects(fabrikant_url):
     data = json.loads(body)
     assert data[0]["name"] == "uitest"
     assert data[0]["loops"][0]["name"] == "t"
+
+
+def test_get_projects_reports_degraded_trigger(fabrikant_url):
+    """A rejected polling credential is visible in the project payload (ADR 0077)."""
+    from fabrikant import trigger_health
+
+    trigger_health.record_failure("uitest", "t", "on_issue", "owner/repo", 401)
+    status, body, _ = _get(f"{fabrikant_url}/api/projects")
+    assert status == 200
+    project = json.loads(body)[0]
+    assert project["degraded"] is True
+    assert project["trigger_health"][0]["trigger"] == "on_issue"
+    assert project["trigger_health"][0]["repo"] == "owner/repo"
+    assert project["trigger_health"][0]["status"] == 401
 
 
 def test_get_projects_includes_pending_approvals(fabrikant_url):
@@ -304,6 +318,79 @@ def test_get_llm(fabrikant_url):
     assert "providers" in json.loads(body)
 
 
+def test_get_llm_lists_what_the_chat_can_use(fabrikant_url, monkeypatch, tmp_path):
+    """The chat dropdown's source: env LLM providers + UI LLM connections; the UI default is active.
+
+    Not listed (ADR 0052, docs/chat.md): the env agent connection, which the chat cannot call. The built-in
+    opencode connection is listed (the `opencode` CLI provider) but not active by fallback."""
+    from fabrikant import llm
+
+    for name in [n for n in os.environ if n.startswith(("FABRIKANT_LLM", "FABRIKANT_AGENT_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "ollama")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_URL", "http://o/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_OLLAMA_MODEL", "m1")
+    LLM = connections.ConnectionKind.LLM
+    connections.save_connection(connections.Connection("oc", LLM, driver=connections.DRIVER_OPENCODE, model="free"))
+    connections.save_connection(
+        connections.Connection("hz", LLM, driver="http", endpoint="http://h/v1", model="q", is_default=True)
+    )
+    try:
+        status, body, _ = _get(f"{fabrikant_url}/api/llm")
+    finally:
+        llm.reset_cache()
+    data = json.loads(body)
+    assert status == 200
+    assert [p["name"] for p in data["providers"]] == ["ollama", "hz", "oc"]
+    assert data["active"] == "hz"
+
+
+def test_post_llm_sets_active_provider_and_model(fabrikant_url, monkeypatch, tmp_path):
+    """ADR 0052 amendment: POST /api/llm accepts ``model`` next to ``provider`` and the choice is
+    persisted; GET reflects both. The model drives the chat/llm completions (active_provider)."""
+    from fabrikant import llm
+
+    monkeypatch.setattr(llm, "_ACTIVE_FILE", tmp_path / "active_llm")
+    llm.reset_cache()
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "local")
+    monkeypatch.setenv("FABRIKANT_LLM_LOCAL_URL", "http://l/v1/chat/completions")
+    monkeypatch.setenv("FABRIKANT_LLM_LOCAL_MODEL", "default-model")
+    try:
+        status, body, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "picked"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 200, body
+        data = json.loads(body)
+        assert data["active"] == "local" and data["active_model"] == "picked"
+        assert llm.active_chat_provider()["model"] == "picked"  # the override flows into completions
+        # A restart reads the persisted choice back (one provider, one model).
+        llm.reset_cache()
+        assert llm.active_name() == "local" and llm.active_model() == "picked"
+        # Without a model the provider default applies again.
+        status, body, _ = _req(
+            f"{fabrikant_url}/api/llm", "POST", {"provider": "local"}, {"Content-Type": "application/json"}
+        )
+        assert status == 200, body
+        assert json.loads(body)["active_model"] == ""
+        assert llm.active_chat_provider()["model"] == "default-model"
+        # A model id with a control character is rejected (it would corrupt state/active_llm).
+        status, _, _ = _req(
+            f"{fabrikant_url}/api/llm",
+            "POST",
+            {"provider": "local", "model": "a\nb"},
+            {"Content-Type": "application/json"},
+        )
+        assert status == 400
+    finally:
+        llm.reset_cache()
+
+
 def test_get_spec_yaml(fabrikant_url):
     status, body, headers = _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")
     assert status == 200
@@ -415,6 +502,20 @@ def test_get_static_missing(fabrikant_url):
     assert status == 404
 
 
+def test_get_static_serves_subdirectories_only_below_web_dir(fabrikant_home, fabrikant_url):
+    (fabrikant_home / "web" / "css").mkdir()
+    (fabrikant_home / "web" / "css" / "app.css").write_text("body{}")
+    (fabrikant_home / "marker.txt").write_text("outside-web-dir")
+    (fabrikant_home / "web" / "link.txt").symlink_to(fabrikant_home / "marker.txt")
+    assert _get(f"{fabrikant_url}/css/app.css")[:2] == (200, "body{}")
+    for path in ("/../marker.txt", "/css/../../marker.txt", "/link.txt", f"//{fabrikant_home}/marker.txt"):
+        conn = http.client.HTTPConnection(fabrikant_url.removeprefix("http://"), timeout=10)
+        conn.request("GET", path)  # http.client sends the path as written, without normalising ".."
+        response = conn.getresponse()
+        assert (response.status, response.read()) == (404, b""), path
+        conn.close()
+
+
 # ---------------------------------------------------------------- POST
 def test_post_runs_starts(fabrikant_url, monkeypatch):
 
@@ -524,9 +625,9 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
-    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None: "antwort")
+    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "antwort")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hallo"})
     assert status == 200
     assert json.loads(body)["reply"] == "antwort"
@@ -549,9 +650,9 @@ def test_post_chat_cancel_missing(fabrikant_url):
 
 
 def test_post_approve(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("ok-resume", True))
+    monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     data = json.loads(body)
@@ -561,9 +662,11 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock belegt → resumed=False, UI soll nicht pollen, sondern die Begründung zeigen."""
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⚠ uitest läuft bereits.", False))
+    monkeypatch.setattr(
+        srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest läuft bereits.", False)
+    )
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
     assert status == 200
     assert json.loads(body)["resumed"] is False
@@ -575,14 +678,22 @@ def test_post_reject_missing(fabrikant_url):
 
 
 def test_post_reject(fabrikant_url, monkeypatch):
-    import fabrikant.server as srv
+    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
-    monkeypatch.setattr(srv, "_chat_resume", lambda proj, rid, approve, actor=None: ("⊘ abgelehnt", False))
-    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", {"project": "uitest", "run_id": RUN_ID})
+    seen = {}
+
+    def decide(proj, rid, approve, note, actor):
+        seen.update(approve=approve, note=note, actor=actor.name)
+        return "⊘ abgelehnt", False
+
+    monkeypatch.setattr(srv, "decide_run_gate", decide)
+    body = {"project": "uitest", "run_id": RUN_ID, "note": "nicht jetzt"}
+    status, body, _ = _req(f"{fabrikant_url}/api/reject", "POST", body)
     assert status == 200
     data = json.loads(body)
     assert data["reply"] == "⊘ abgelehnt"
     assert data["resumed"] is False
+    assert seen == {"approve": False, "note": "nicht jetzt", "actor": "api:127.0.0.1"}
 
 
 def test_post_llm_missing_provider(fabrikant_url):
@@ -654,6 +765,20 @@ def test_post_state_roundtrip(fabrikant_url):
     assert loop["state"]["state"] == "paused" and loop["effective_state"] == "paused"
     status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "active", "loop": "t"})
     assert status == 200
+
+
+def test_projects_payload_loop_inherits_project_state_until(fabrikant_url):
+    """A paused project hides a loop's own state; the UI needs the effective resume time."""
+    until = "2999-01-01T00:00:00+00:00"
+    status, _, _ = _req(f"{fabrikant_url}/api/projects/uitest/state", "POST", {"state": "paused", "until": until})
+    assert status == 200
+    _, body, _ = _get(f"{fabrikant_url}/api/projects")
+    project = json.loads(body)[0]
+    loop = project["loops"][0]
+    assert project["state"] == {"state": "paused", "until": until}
+    assert loop["state"]["state"] == "active"  # own state of the loop stays untouched
+    assert loop["effective_state"] == "paused"  # inherited from the project
+    assert loop["effective_until"] == until
 
 
 def test_post_state_errors(fabrikant_url):
@@ -890,6 +1015,51 @@ def test_connections_put_get_delete_roundtrip_hides_secret(fabrikant_url):
     assert status == 404
 
 
+def test_connection_test_endpoint(fabrikant_url, monkeypatch):
+    from fabrikant import connection_check
+
+    _put_conn(fabrikant_url, "oc", CONN_BODY)
+    seen = []
+    monkeypatch.setattr(
+        connection_check,
+        "create_backend",
+        lambda *a: seen.append(a) or type("B", (), {"health": lambda self: True, "diagnose": lambda self: None})(),
+    )
+    status, body, _ = _req(f"{fabrikant_url}/api/connections/oc/test", "POST")
+    data = json.loads(body)
+    assert status == 200 and data["ok"] is True and isinstance(data["elapsed_ms"], int)
+    assert "pw-secret-123" not in body and seen  # the stored secret reaches the backend, never the answer
+    status, _, _ = _req(f"{fabrikant_url}/api/connections/nope/test", "POST")
+    assert status == 404
+    # ``kind`` picks between connections of the same name: `oc` is an agent connection only.
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=agent", "POST")[0] == 200
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=llm", "POST")[0] == 404
+    assert _req(f"{fabrikant_url}/api/connections/oc/test?kind=bogus", "POST")[0] == 404
+
+
+def test_builtin_opencode_connection_is_listed_as_chat_llm(fabrikant_url):
+    """A built-in opencode LLM connection (free models) shows up in the chat dropdown data as the opencode CLI.
+    (The browser case of the dropdown follows with tests/test_llm_select_browser.py, PR #360.)"""
+    body = {"kind": "llm", "driver": "opencode", "endpoint": "", "model": "deepseek-v4.1-flash-free"}
+    status, resp, _ = _put_conn(fabrikant_url, "free", body)
+    assert status == 200, resp
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    assert json.loads(resp)["drivers"]["llm"].count("opencode") == 1  # selectable as an LLM driver in the UI
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    assert status == 200
+    free = next(p for p in json.loads(resp)["providers"] if p["name"] == "free")
+    assert free == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "models": [],
+        "has_key": False,
+    }
+    status, _, _ = _req(f"{fabrikant_url}/api/llm", "POST", {"provider": "free"}, {"Content-Type": "application/json"})
+    assert status == 200
+
+
 def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_url):
     _put_conn(fabrikant_url, "oc", CONN_BODY)
     _put_conn(fabrikant_url, "oc", {k: v for k, v in CONN_BODY.items() if k != "secret"} | {"model": "p/other"})
@@ -901,6 +1071,61 @@ def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_
 def test_connections_put_invalid_is_400(fabrikant_url):
     status, body, _ = _put_conn(fabrikant_url, "oc", {**CONN_BODY, "driver": "nope"})
     assert status == 400 and "unbekannt" in json.loads(body)["error"]
+
+
+def test_connections_put_roundtrips_the_models_list(fabrikant_url):
+    """ADR 0052 amendment: PUT carries ``models`` (id + optional pricing), GET shows them back;
+    an update without ``models`` keeps the stored list, an explicit empty list clears it."""
+    body = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1",
+        "model": "qwen-big",
+        "models": [{"id": "qwen-big"}, {"id": "qwen-small", "input_usd_per_mtok": 0.5}],
+    }
+    status, resp, _ = _put_conn(fabrikant_url, "multi", body)
+    assert status == 200, resp
+    assert json.loads(resp)["connection"]["models"] == body["models"]
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == body["models"]  # the pricing fields survive the round trip
+    # An update without ``models`` (e.g. only the endpoint changes) keeps the stored list.
+    status, _, _ = _put_conn(
+        fabrikant_url, "multi", {k: v for k, v in body.items() if k != "models"} | {"endpoint": "http://o/v1"}
+    )
+    assert status == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == body["models"] and got["endpoint"] == "http://o/v1"
+    # An explicit empty list clears it.
+    status, _, _ = _put_conn(fabrikant_url, "multi", {**body, "models": []})
+    assert status == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "multi")
+    assert got["models"] == []
+
+
+def test_connections_put_models_listed_for_the_chat_picker(fabrikant_url):
+    """The chat model picker reads GET /api/llm: each provider carries its ``models`` list."""
+    body = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1",
+        "model": "a",
+        "models": [{"id": "a"}, {"id": "b"}],
+    }
+    assert _put_conn(fabrikant_url, "multi", body)[0] == 200
+    status, resp, _ = _get(f"{fabrikant_url}/api/llm")
+    prov = next(p for p in json.loads(resp)["providers"] if p["name"] == "multi")
+    assert prov["models"] == [{"id": "a"}, {"id": "b"}]
+    assert prov["model"] == "a"  # the default model stays independent of the list
+
+
+def test_connections_put_bad_models_is_400(fabrikant_url):
+    status, body, _ = _put_conn(fabrikant_url, "multi", {**CONN_BODY, "models": [{"no_id": 1}]})
+    assert status == 400 and "id" in json.loads(body)["error"]
+    status, body, _ = _put_conn(fabrikant_url, "multi", {**CONN_BODY, "models": "not-a-list"})
+    assert status == 400
 
 
 def test_connections_writes_need_admin_reads_need_viewer():
@@ -975,3 +1200,9 @@ def test_metrics_export_includes_kpis(fabrikant_url):
 def test_get_kpis_costs_bad_date(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/kpis/costs?from=nope")
     assert status == 400
+
+
+def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_home):
+    (fabrikant_home / "outside.fabrikant.yaml").write_text("name: outside\n")
+    assert _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")[0] == 200
+    assert _get(f"{fabrikant_url}/api/projects/../outside/spec.yaml")[0] == 404

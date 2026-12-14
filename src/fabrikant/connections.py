@@ -11,7 +11,9 @@ connection values into an agent step so the backends stay unchanged.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import math
 import os
 import re
 import threading
@@ -28,14 +30,18 @@ from sqlalchemy import RowMapping, delete, insert, select, update
 from . import config, secrets
 from .i18n import t as _t
 from .runschema import connections as connections_table
+from .tokens import MILLION, TokenCounts
 
 log = logging.getLogger("fabrikant.connections")
 
-SECRET_KEY_ENV = "FABRIKANT_SECRET_KEY"
+KEY_ENV = "FABRIKANT_SECRET_KEY"
 SECRET_KEY_FILE = "secret.key"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
 DRIVER_HTTP = "http"  # LLM: OpenAI-compatible endpoint (counterpart to the CLI drivers)
+# LLM: opencode's built-in provider (free models; no endpoint). Agent backend (sandboxed `opencode`) and, as the
+# `opencode` CLI provider, chat and `llm` steps.
+DRIVER_OPENCODE = "opencode"
 AGENT_STEP_TYPES = frozenset({"agent", "review", "pr_review"})
 
 
@@ -57,6 +63,130 @@ class Source(StrEnum):
     ENV = "env"
 
 
+def valid_model_id(model_id: str) -> bool:
+    """A model id is usable when it is non-empty and printable (no newline or other control
+    character) — it is sent to the provider and persisted line-based (``state/active_llm``)."""
+    return bool(model_id) and model_id.isprintable()
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """One model of a multi-model connection (ADR 0052 amendment 2026-12-09).
+
+    ``id`` is the model id sent to the provider. ``pricing`` carries the optional per-model pricing
+    fields, kept as an open mapping and round-tripped unchanged. The price keys
+    (:data:`PRICE_KEYS`: ``input``, ``output`` and optional ``cache_read``/``cache_write``, USD per
+    1M tokens, the shape of opencode's model ``cost``) feed :meth:`list_price` (issue #289); other
+    fields are stored only.
+    """
+
+    id: str
+    # Excluded from the hash: a dict is unhashable, ``id`` alone identifies the entry.
+    pricing: dict[str, Any] = field(default_factory=dict, hash=False)
+
+    def to_payload(self) -> dict[str, Any]:
+        """API/DB form: ``id`` plus the pricing fields (the inverse of :meth:`from_payload`)."""
+        return {"id": self.id, **self.pricing}
+
+    def list_price(self, tokens: TokenCounts) -> float | None:
+        """API list-price equivalent (USD) of ``tokens`` from the price keys, or None when the entry
+        carries no usable ``input`` and ``output`` price (cost unknown, never a fake ``0``).
+
+        ``tokens.input`` includes the cache tokens (:mod:`fabrikant.tokens`): fresh input
+        (:attr:`TokenCounts.billable_fresh`) is billed at ``input``, cache reads/writes at
+        ``cache_read``/``cache_write`` (missing → ``input``)."""
+        prices = {k: _price(self.pricing.get(k)) for k in PRICE_KEYS}
+        p_in, p_out = prices["input"], prices["output"]
+        if p_in is None or p_out is None:
+            return None
+        p_read = p_in if prices["cache_read"] is None else prices["cache_read"]
+        p_write = p_in if prices["cache_write"] is None else prices["cache_write"]
+        total = (
+            tokens.billable_fresh * p_in
+            + tokens.cache_read * p_read
+            + tokens.cache_write * p_write
+            + tokens.output * p_out
+        )
+        return total / MILLION
+
+    @classmethod
+    def from_payload(cls, data: Any) -> ModelSpec:
+        """One ``models`` list entry → :class:`ModelSpec`; requires a non-empty ``id``.
+
+        Raises:
+            InvalidConnection: the entry is not an object, has no ``id`` or an id with control characters.
+        """
+        if not isinstance(data, Mapping):
+            raise InvalidConnection(_t("connections.model_entry_must_be_an_object"))
+        model_id = str(data.get("id") or "").strip()
+        if not model_id:
+            raise InvalidConnection(_t("connections.model_entry_needs_id"))
+        if not valid_model_id(model_id):
+            raise InvalidConnection(_t("connections.model_entry_id_invalid", v1=model_id))
+        return cls(id=model_id, pricing={k: v for k, v in data.items() if k != "id"})
+
+
+#: Price keys of a :class:`ModelSpec` entry (USD per 1M tokens, opencode's model ``cost`` shape).
+PRICE_KEYS: tuple[str, ...] = ("input", "output", "cache_read", "cache_write")
+
+
+def _price(value: Any) -> float | None:
+    """A price field → non-negative finite float; anything else (absent, bool, text, NaN, inf) → None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _check_prices(spec: ModelSpec) -> None:
+    """Strict check of the price keys on the API path (a stored row is read leniently).
+
+    Raises:
+        InvalidConnection: a present price key is not a non-negative number."""
+    for key in PRICE_KEYS:
+        if key in spec.pricing and _price(spec.pricing[key]) is None:
+            raise InvalidConnection(_t("connections.model_price_invalid", v1=spec.id, v2=key))
+
+
+def parse_models(data: Mapping[str, Any]) -> tuple[ModelSpec, ...]:
+    """The ``models`` payload field → tuple of :class:`ModelSpec` (absent/empty → empty tuple).
+
+    A present-but-malformed field (not a list, or an entry without ``id``) raises
+    :class:`InvalidConnection` so the API answers 400 instead of storing garbage."""
+    raw = data.get("models")
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise InvalidConnection(_t("connections.models_must_be_a_list"))
+    specs = tuple(ModelSpec.from_payload(entry) for entry in raw)
+    for spec in specs:
+        _check_prices(spec)
+    return specs
+
+
+def _load_models(raw: Any) -> tuple[ModelSpec, ...]:
+    """DB column → tuple of :class:`ModelSpec`; unreadable/empty → empty tuple (a bad row must not
+    break the listing). Lenient on read: entries without a usable ``id`` are skipped."""
+    if not raw:
+        return ()
+    try:
+        items = raw if isinstance(raw, list) else json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(items, list):
+        return ()
+    out = []
+    for entry in items:
+        with contextlib.suppress(InvalidConnection):
+            out.append(ModelSpec.from_payload(entry))
+    return tuple(out)
+
+
+def _dump_models(models: tuple[ModelSpec, ...]) -> str:
+    """Tuple of :class:`ModelSpec` → the JSON text stored in the ``models`` column."""
+    return json.dumps([m.to_payload() for m in models])
+
+
 @dataclass(frozen=True)
 class Connection:
     """A named connection. ``driver``: agent → backend name; LLM → ``http`` or CLI name."""
@@ -66,6 +196,7 @@ class Connection:
     driver: str = ""
     endpoint: str = ""
     model: str = ""
+    models: tuple[ModelSpec, ...] = ()  # ADR 0052 amendment: the models this connection serves
     username: str = ""
     secret: str = field(default="", repr=False)
     is_default: bool = False
@@ -86,6 +217,9 @@ class Connection:
                 )
             if self.driver == "opencode" and not (self.endpoint and self.model):
                 raise InvalidConnection(_t("connections.opencode_needs_endpoint_and_model"))
+        elif self.driver == DRIVER_OPENCODE:  # also a CLI (llm_cli.CLIS), with its own message
+            if not self.model:
+                raise InvalidConnection(_t("connections.opencode_builtin_needs_model"))
         elif self.driver in llm_cli.CLIS:
             if not self.model:
                 raise InvalidConnection(_t("connections.model_missing"))
@@ -97,6 +231,12 @@ class Connection:
                 _t("connections.llm_driver_unknown_http", v1=self.driver, v2=", ".join(llm_cli.CLIS))
             )
 
+    def model_spec(self, model_id: str = "") -> ModelSpec | None:
+        """The ``models`` entry of ``model_id`` (empty → the default model), or None when the list does not
+        carry it (a model outside the list passes through unpriced)."""
+        wanted = (model_id or self.model).strip()
+        return next((m for m in self.models if m.id == wanted), None)
+
     def public(self) -> dict[str, Any]:
         """API form without secret (``secret_set`` only shows WHETHER one is set)."""
         return {
@@ -105,6 +245,7 @@ class Connection:
             "driver": self.driver,
             "endpoint": self.endpoint,
             "model": self.model,
+            "models": [m.to_payload() for m in self.models],
             "username": self.username,
             "secret_set": bool(self.secret) or self.secret_unreadable,
             "secret_unreadable": self.secret_unreadable,
@@ -112,11 +253,13 @@ class Connection:
             "source": self.source.value,
         }
 
-    def as_llm_provider(self) -> dict[str, str]:
-        """Provider dict in the format of :mod:`fabrikant.llm` (``cli`` or ``url``)."""
+    def as_llm_provider(self) -> dict[str, Any]:
+        """Provider dict in the format of :mod:`fabrikant.llm` (``cli`` or ``url``); ``models`` lists
+        the models this connection serves (empty for single-model connections and env providers)."""
+        base: dict[str, Any] = {"models": [m.to_payload() for m in self.models]}
         if self.driver == DRIVER_HTTP:
-            return {"name": self.name, "url": self.endpoint, "model": self.model, "key": self.secret}
-        return {"name": self.name, "url": "", "cli": self.driver, "model": self.model, "key": ""}
+            return base | {"name": self.name, "url": self.endpoint, "model": self.model, "key": self.secret}
+        return base | {"name": self.name, "url": "", "cli": self.driver, "model": self.model, "key": ""}
 
     @classmethod
     def from_payload(cls, name: str, kind: str, data: Mapping[str, Any]) -> Connection:
@@ -135,6 +278,7 @@ class Connection:
             driver=text("driver"),
             endpoint=text("endpoint"),
             model=text("model"),
+            models=parse_models(data),
             username=text("username"),
             secret=str(data.get("secret") or "").strip(),
             is_default=bool(data.get("is_default")),
@@ -167,7 +311,7 @@ def _create_key_file(path: Path) -> None:
 
 def _load_key() -> bytes:
     """Fernet key: ``FABRIKANT_SECRET_KEY``, otherwise key file (created with 0600 on first need)."""
-    env = os.environ.get(SECRET_KEY_ENV, "").strip()
+    env = os.environ.get(KEY_ENV, "").strip()
     if env:
         return env.encode()
     path = _key_file()
@@ -190,7 +334,7 @@ def decrypt(token: str) -> str:
         return Fernet(_load_key()).decrypt(token.encode()).decode()
     except (InvalidToken, ValueError) as e:
         raise UndecryptableSecret(
-            _t("connections.secret_cannot_be_decrypted_wrong", v1=SECRET_KEY_ENV, v2=SECRET_KEY_FILE)
+            _t("connections.secret_cannot_be_decrypted_wrong", v1=KEY_ENV, v2=SECRET_KEY_FILE)
         ) from e
 
 
@@ -223,13 +367,14 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
         secret = decrypt(row["secret"]) if with_secret else ""
     except UndecryptableSecret:
         unreadable = True
-        log.warning(_t("connections.connection_s_secret_cannot_be"), row["name"], SECRET_KEY_ENV, SECRET_KEY_FILE)
+        log.warning(_t("connections.connection_s_secret_cannot_be"), row["name"], KEY_ENV, SECRET_KEY_FILE)
     return Connection(
         name=row["name"],
         kind=ConnectionKind(row["kind"]),
         driver=row["driver"],
         endpoint=row["endpoint"],
         model=row["model"],
+        models=_load_models(row["models"]),
         username=row["username"],
         secret=secret,
         is_default=bool(row["is_default"]),
@@ -280,9 +425,13 @@ def env_connections() -> list[Connection]:
 
 
 def list_connections(kind: ConnectionKind | None = None, *, with_secret: bool = True) -> list[Connection]:
-    """All connections: env first, UI connections replace env entries of the same name."""
+    """All connections: env first, UI connections replace env entries of the same name.
+
+    ``with_secret=False`` never exposes a secret, including those read from the environment."""
     merged: dict[tuple[ConnectionKind, str], Connection] = {}
     for c in env_connections() + db_connections(with_secret=with_secret):
+        if not with_secret and c.secret:
+            c = replace(c, secret="")
         if kind is None or c.kind is kind:
             merged[(c.kind, c.name)] = c
     return list(merged.values())
@@ -297,8 +446,37 @@ def default_connection(kind: ConnectionKind, *, with_secret: bool = True) -> Con
     return next((c for c in db_connections(kind, with_secret=with_secret) if c.is_default), None)
 
 
-def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connection:
+def _env_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Env connection by name, or the first of the kind for the default lookup (``name=None``).
+
+    ``with_secret=False`` strips the env secret, so the display-only contract of
+    :func:`apply_to_step` holds on the fallback path too."""
+    conn = next((c for c in env_connections() if c.kind is kind and (name is None or c.name == name)), None)
+    return replace(conn, secret="") if conn is not None and not with_secret else conn
+
+
+def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: bool = True) -> Connection | None:
+    """Lookup for dispatch; an unreadable state DB falls back to env connections.
+
+    A Kubernetes worker pod has no server state DB (or an empty one), so a UI connection is
+    unknown there. A raw database error would hide the env connection that still works, so the
+    lookup falls back to :func:`env_connections`. With a healthy DB, UI connections keep their
+    precedence over env entries of the same name. ``name=None`` selects the default connection
+    and falls back to the env default when no UI connection is marked as default."""
+    try:
+        if name is None:
+            return default_connection(kind, with_secret=with_secret) or _env_connection(
+                None, kind, with_secret=with_secret
+            )
+        return get_connection(name, kind, with_secret=with_secret)
+    except Exception:
+        log.warning(_t("connections.state_db_unreadable"), exc_info=True)
+        return _env_connection(name, kind, with_secret=with_secret)
+
+
+def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models: bool = False) -> Connection:
     """Create/replace a connection (after validation). ``keep_secret``: keep the existing secret.
+    ``keep_models``: keep the existing model list (a payload without ``models`` must not wipe it).
 
     One default per kind: ``is_default`` clears the mark on the others."""
     conn.validate()
@@ -307,16 +485,19 @@ def save_connection(conn: Connection, *, keep_secret: bool = False) -> Connectio
         "driver": conn.driver,
         "endpoint": conn.endpoint,
         "model": conn.model,
+        "models": _dump_models(conn.models),
         "username": conn.username,
         "is_default": conn.is_default,
         "updated_at": config.utcnow().isoformat(),
     }
     t = connections_table
     with _store().write_tx() as db:
-        existing = db.execute(select(t.c.kind, t.c.secret).where(t.c.name == conn.name)).mappings().first()
+        existing = db.execute(select(t.c.kind, t.c.secret, t.c.models).where(t.c.name == conn.name)).mappings().first()
         if existing and existing["kind"] != conn.kind.value:
             raise InvalidConnection(_t("connections.already_exists_as_a_connection", v1=conn.name, v2=existing["kind"]))
         values["secret"] = existing["secret"] if (keep_secret and existing) else encrypt(conn.secret)
+        if keep_models and existing:
+            values["models"] = existing["models"]  # pass the stored JSON text through unchanged
         if conn.is_default:
             db.execute(update(t).where(t.c.kind == conn.kind.value).values(is_default=False))
         if existing:
@@ -396,15 +577,18 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
         return step
     name = str(step.get("connection") or "").strip()
     if name:
-        conn = get_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None:
-            raise InvalidConnection(_t("connections.agent_connection_unknown_2", name=name))
+            raise InvalidConnection(
+                f"{_t('connections.agent_connection_unknown_2', name=name)} — "
+                f"{_t('connections.agent_connection_not_visible')}"
+            )
         if step.get("backend") and step["backend"] != conn.driver:
             raise InvalidConnection(
                 _t("connections.backend_does_not_match_connection", v1=step["backend"], name=name, v3=conn.driver)
             )
     else:
-        conn = default_connection(ConnectionKind.AGENT, with_secret=with_secret)
+        conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
         if conn is None or (step.get("backend") and step["backend"] != conn.driver):
             return step
     if conn.secret_unreadable:

@@ -8,6 +8,7 @@ import json
 import time
 
 import pytest
+from conftest import PRODUCTION_SCRYPT_N, TEST_SCRYPT_N
 from helpers import not_none, put_run
 from test_server_api import RUN_ID, _req, fabrikant_home, fabrikant_url  # noqa: F401
 
@@ -55,6 +56,15 @@ def test_password_hash_roundtrip():
 @pytest.mark.parametrize("stored", ["", "garbage", "bcrypt$1$2$3$aa$bb", "scrypt$x$8$1$zz$zz"])
 def test_verify_password_rejects_malformed(stored):
     assert auth.verify_password(PASSWORD, stored) is False
+
+
+def test_the_suite_hashes_at_the_test_cost_and_the_dummy_hash_too():
+    """Pins the autouse ``_fast_scrypt`` fixture: a refactor that stops reading ``auth.SCRYPT_N`` would
+    otherwise silently restore the slow production cost. The production default itself must stay high."""
+    assert auth.SCRYPT_N == TEST_SCRYPT_N
+    assert auth.hash_password(PASSWORD).split("$")[1] == str(TEST_SCRYPT_N)
+    assert auth._DUMMY_HASH.split("$")[1] == str(TEST_SCRYPT_N)  # rebuilt by the fixture, not the import-time one
+    assert PRODUCTION_SCRYPT_N >= 2**14
 
 
 def test_user_store_validation(auth_state):
@@ -227,7 +237,6 @@ def test_cli_serve_reports_bind_refusal(monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------- Modus none: rückwärtskompatibel
-@pytest.mark.run_stores
 def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
     monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
@@ -237,7 +246,6 @@ def test_none_mode_open_get_and_post(fabrikant_url, monkeypatch):
     assert _req(f"{fabrikant_url}/api/login", "POST", {"user": "x", "password": "y"})[0] == 400
 
 
-@pytest.mark.run_stores
 def test_none_mode_token_still_gates_posts_only(fabrikant_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
     assert _req(f"{fabrikant_url}/api/runs")[0] == 200
@@ -268,7 +276,6 @@ ROUTES = [  # (Methode, Pfad, Body, Mindestrolle)
 ]
 
 
-@pytest.mark.run_stores
 @pytest.mark.parametrize("role", auth.ROLES)
 @pytest.mark.parametrize(("method", "path", "body", "needed"), ROUTES)
 def test_role_matrix(local_url, role, method, path, body, needed):
@@ -325,7 +332,6 @@ def test_csrf_required_for_session_posts(local_url):
     assert _req(url, "POST", body, headers)[0] == 200
 
 
-@pytest.mark.run_stores
 def test_csrf_not_needed_for_get(local_url):
     headers = _login(local_url, "viewer")
     assert _req(local_url + "/api/runs", headers={"Cookie": headers["Cookie"]})[0] == 200
@@ -337,7 +343,6 @@ def test_cross_origin_post_rejected_even_with_session(local_url):
     assert _req(local_url + "/api/login", "POST", {"user": "admin", "password": PASSWORD}, headers)[0] == 403
 
 
-@pytest.mark.run_stores
 def test_api_token_is_admin_without_csrf(local_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
     bearer = {"Authorization": "Bearer sekret"}
@@ -351,15 +356,6 @@ def test_api_token_skips_origin_check(local_url, monkeypatch):
     monkeypatch.setenv("FABRIKANT_TOKEN", "sekret")
     headers = {"Authorization": "Bearer sekret", "Origin": "http://automation.example"}
     assert _req(local_url + "/api/projects/uitest/state", "POST", {"state": "active"}, headers)[0] == 200
-
-
-def test_chat_apply_needs_admin(local_url):
-    out = {}
-    for role in (auth.OPERATOR, auth.ADMIN):
-        _, body, _ = _req(local_url + "/api/chat", "POST", {"message": "apply uitest"}, _login(local_url, role))
-        out[role] = json.loads(body)["reply"]
-    assert "admin" in out[auth.OPERATOR]
-    assert "admin" not in out[auth.ADMIN]  # läuft in den normalen "kein Vorschlag"-Pfad
 
 
 # ---------------------------------------------------------------- Audit
@@ -376,7 +372,6 @@ def test_api_run_start_records_user(local_url, monkeypatch):
     assert calls[0]["actor"] == "operator"
 
 
-@pytest.mark.run_stores
 def test_init_record_stores_started_by(runs_dir, projects_dir):
     spec = {"_path": str(projects_dir / "none.yaml")}
     rec, _, _ = engine._init_record(spec, "p", {}, "l", "manual", "", None, "r1", runs_dir, "anna")
@@ -387,7 +382,6 @@ def test_init_record_stores_started_by(runs_dir, projects_dir):
     assert rec["approved_by"] is None and rec["rejected_by"] is None
 
 
-@pytest.mark.run_stores
 def test_queued_record_keeps_started_by(runs_dir):
     engine._write_queued_record("p", "l", "r1", "manual", "", None, "anna")
     rec = runs.get_run("r1", "p")
@@ -399,7 +393,6 @@ def _approval_run(runs_dir):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval", "steps": []})
 
 
-@pytest.mark.run_stores
 def test_approve_records_approved_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(chat, "_start_resume_worker", lambda project, run: True)
@@ -407,11 +400,10 @@ def test_approve_records_approved_by(runs_dir, monkeypatch):
     assert runs.get_run("r1", "p")["approved_by"] == "anna"
 
 
-@pytest.mark.run_stores
 def test_reject_records_rejected_by(runs_dir, monkeypatch):
     _approval_run(runs_dir)
     monkeypatch.setattr(engine, "cleanup_rejected_run", lambda *a, **k: {})
-    chat._chat_resume("p", "r1", False, actor="anna")
+    chat._chat_resume("p", "r1", False, actor="anna", note="not now")
     rec = runs.get_run("r1", "p")
     assert rec["status"] == "rejected" and rec["rejected_by"] == "anna"
 

@@ -17,7 +17,7 @@ from .i18n import t
 # (the UI in web/app.js formatApproval keeps the same order). Labels: i18n `approval.<field>`.
 _TEXT_FIELDS = ("kind", "condition", "why", "what")
 
-_STR_FIELDS = ("reason", "kind", "step", "condition", "why", "what", "issue", "pr", "pr_title")
+_STR_FIELDS = ("reason", "kind", "step", "condition", "why", "what", "issue", "pr", "pr_title", "decision_request")
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,9 @@ class ApprovalRequest:
     pr:          link to the run's PR (on_pr trigger or `pr_url` from the pr step).
     pr_title:    title of this PR — tells the approver WHAT it is about (e.g. which ADR).
     tier:        tier of the loop at the tier gate.
-
+    decision_request:
+                 id of the decision request the run waits on (ADR proposal 0078, decision 6): the request, not the
+                 run, carries what is decided; only its response wakes the run.
     """
 
     reason: str
@@ -51,6 +53,7 @@ class ApprovalRequest:
     pr: str = ""
     pr_title: str = ""
     tier: int | None = None
+    decision_request: str = ""
 
     @classmethod
     def from_dict(cls, data: object) -> ApprovalRequest:
@@ -92,4 +95,6 @@ class ApprovalRequest:
             out.append(f"pr: {self.pr_title} — {self.pr}" if self.pr_title else f"pr: {self.pr}")
         if self.tier is not None:
             out.append(f"tier: {self.tier}")
+        if self.decision_request:
+            out.append(t("approval.decision_request_line", id=self.decision_request))
         return out

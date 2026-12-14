@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..failures import classify_exception, exit_code
 from ..gitops import project_github
+from ..hosting import spec_context
 from ..i18n import t
 from ..runmodel import FailureKind, verdict_line
 from . import commands
@@ -39,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--issue")
     args = parser.parse_args(argv)
     spec, cfg = load(args.project)
-    with project_github(spec):  # GitHub identities of the project (github_env_file)
+    # GitHub identities of the project (github_env_file); the spec for the provider and the push policy.
+    with project_github(spec), spec_context(spec):
         return _run(args, cfg)
 
 

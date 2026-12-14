@@ -16,7 +16,7 @@
 
 # opencode 2.x is not on npm (only 1.x there): release binary from GitHub, verified by SHA-256.
 # Separate stage so curl does not end up in the agent image. Base pinned by digest.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS opencode
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
 ARG OPENCODE_VERSION=2.2.5
 ARG OPENCODE_SHA256=09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e
 ARG OPENCODE_ARM64_SHA256=5a528f42caf576c6cdece6a191eb273d3db54effa5518e0402684d8f8026aeb6
@@ -62,6 +62,14 @@ RUN npm install -g --omit=dev --no-fund --no-audit \
         "@openai/codex@${CODEX_VERSION}" \
         "@github/copilot@${COPILOT_VERSION}" \
     && npm cache clean --force
+
+# copilot unpacks about 260 MB into its cache on first run. In the sandbox HOME is a small, empty tmpfs per run,
+# so unpack once here into a read-only directory the CLI then loads from.
+ENV COPILOT_PKG_CACHE_HOME=/opt/copilot-pkg
+RUN HOME=/tmp/copilot-unpack copilot --version \
+    && rm -rf /tmp/copilot-unpack \
+    && test -n "$(ls -A "$COPILOT_PKG_CACHE_HOME")" \
+    && chmod -R a+rX,go-w "$COPILOT_PKG_CACHE_HOME"
 
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 

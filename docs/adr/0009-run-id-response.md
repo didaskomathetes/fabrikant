@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Draft (2026-10-19) — requires approval (PR #76)
+**Status:** Accepted (2026-12-02: implemented — `POST /api/runs` returns `run_id`, `POST /api/approve`/`/api/reject` return `resumed`, `src/fabrikant/server.py`; draft 2026-10-19); references fixed 2026-12-02
 
 ## Context
 
@@ -16,6 +16,27 @@ An analogous problem at the approval gate: `POST /api/approve`/`/api/reject` onl
 returned a reply string. The UI did not know whether a resume worker had actually
 been started (e.g. it fails if the project lock is held) → it
 could not decide whether to keep following the run.
+
+## Overview
+
+The API returns a `run_id` before the worker starts, so the UI can poll the run directly by ID; approve/reject
+additionally return a machine-readable `resumed` flag that tells the UI whether to keep following the run.
+
+```mermaid
+sequenceDiagram
+    participant UI as Web UI
+    participant API as API
+
+    UI->>API: POST /api/runs
+    API-->>UI: run_id (generated before the worker starts)
+    loop until the run ends
+        UI->>API: GET /api/run/<id>
+        API-->>UI: run state
+    end
+    UI->>API: POST /api/approve or /api/reject
+    API-->>UI: reply + resumed (bool)
+    Note over UI: follow the run only if resumed is true
+```
 
 ## Decision
 

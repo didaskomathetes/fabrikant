@@ -124,8 +124,19 @@ def get_state(project: str, loop: str | None = None) -> dict:
 
 def effective_state(project: str, loop: str) -> str:
     """Effective state of a loop: project state beats loop state."""
-    proj = get_state(project)["state"]
-    return proj if proj != ACTIVE else get_state(project, loop)["state"]
+    return effective_state_detail(project, loop)["state"]
+
+
+def effective_state_detail(project: str, loop: str | None = None) -> dict:
+    """Effective run state incl. `until` of a project (loop=None) or loop.
+
+    Project state beats loop state (ADR 0019), so the `until` of a loop under a
+    paused project is the project's resume time.
+    """
+    proj = get_state(project)
+    if loop is None or proj["state"] != ACTIVE:
+        return proj
+    return get_state(project, loop)
 
 
 def trigger_blocked(project: str, loop: str) -> bool:

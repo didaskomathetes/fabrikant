@@ -21,6 +21,48 @@ triggers call `gitops._gh_api` / `_gh_token` / `_gh_diff` / `_gh_dependencies` w
 The port/adapter pattern (ADR 0057, `RunLauncher`; analogous to `AgentBackend`) is established in
 the codebase and is adopted here for the hosting substrate.
 
+## Overview
+
+The port is the union of the operations steps and triggers need; adapters are
+structural (duck-typed) and do not have to inherit. Steps never see provider
+JSON — only the normalized dataclasses, which keep the raw payload in `.raw`.
+
+```mermaid
+classDiagram
+    class Provider {
+        <<port>>
+        issues: create / get / edit, labels, comments, list
+        PRs and MRs: create / get / list, merge, update-branch, files, diff, review, compare
+        native issue dependencies
+        API commits (commit_via: api)
+        webhook parsing
+    }
+    class GitHubProvider {
+        thin wrapper around the existing gitops helpers
+    }
+    class GitLabProvider {
+        GitLab REST API v4 (PRIVATE-TOKEN)
+        version and capability registration
+    }
+    class Issue
+    class PullRequest
+    class Comment
+    class FileChange
+    class CompareResult
+    class WebhookEvent
+    class RepoRef
+
+    Provider ..|> GitHubProvider
+    Provider ..|> GitLabProvider
+    Provider ..> Issue : returns
+    Provider ..> PullRequest : returns
+    Provider ..> Comment : returns
+    Provider ..> FileChange : returns
+    Provider ..> CompareResult : returns
+    Provider ..> WebhookEvent : returns
+    Provider ..> RepoRef : returns
+```
+
 ## Decision
 
 1. **Port `Provider` (`fabrikant/hosting/base.py`).** The core defines the contract as the union of

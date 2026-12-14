@@ -1,6 +1,6 @@
 # ADR 0027: `on_webhook` trigger (HMAC, tunnel CORS)
 
-**Status:** Accepted (2026-10-20, merge #189; proposed 2026-10-20; changed by ADR 0028; extended by ADR 0058); references fixed 2026-11-26
+**Status:** Accepted (2026-10-20; proposed 2026-10-20; changed by ADR 0028; extended by ADR 0058); references fixed 2026-11-26 and 2026-12-02
 **Complements:** `docs/roadmap.md` Phase 0 (`on_webhook` cut from P0, here P2).
 
 ## Context
@@ -8,6 +8,41 @@
 The server binds to 127.0.0.1 and checks only Origin/an optional bearer token. A
 tunnel (cloudflared) would make it public: `POST /api/runs` without an
 `Origin` header (curl) passes the Origin check and starts shell steps.
+
+## Overview
+
+A webhook request is authenticated by an HMAC signature over the raw body;
+only a verified request with a valid payload can start a run.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller (server)
+    participant S as Server (webhook route)
+    participant R as Run
+
+    C->>S: POST /api/webhook/<project>/<loop> (body, X-Fabrikant-Signature)
+    S->>S: verify HMAC-SHA256 over the raw body
+    alt missing/wrong signature, unknown project/loop, no trigger, unset secret
+        S-->>C: 401 (uniform, no existence oracle)
+    else signature valid
+        S->>S: parse payload into variables
+        alt invalid JSON / not an object
+            S-->>C: 400
+        else missing mapped field
+            S-->>C: 422
+        else body over 1 MB
+            S-->>C: 413
+        else payload valid
+            S->>R: start run (trigger on_webhook)
+            alt project lock held
+                S-->>C: 409
+            else
+                S-->>C: 200 with run_id
+            end
+        end
+    end
+```
 
 ## Decision
 

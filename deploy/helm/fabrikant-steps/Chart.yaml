@@ -1,0 +1,13 @@
+apiVersion: v2
+name: fabrikant-steps
+description: >-
+  The step namespace of fabrikant's Kubernetes sandbox runtime (ADR 0075 stage 1): egress proxy, default-deny
+  NetworkPolicies and the Role of the account that creates execution pods. It holds no Secrets.
+type: application
+version: 0.1.0
+# The fabrikant release the default image tag points to; matches `version` in pyproject.toml (tested).
+appVersion: "0.3.0"
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/didaskomathetes/fabrikant
+sources:
+  - https://github.com/didaskomathetes/fabrikant

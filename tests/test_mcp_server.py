@@ -20,8 +20,7 @@ from fabrikant import engine
 from fabrikant import mcp_server as mcp
 from fabrikant.secrets import MASKED_VALUE, redact_secret_keys
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 def _write_spec(projects_dir, name="p", root=None, loops=None):
@@ -64,10 +63,16 @@ READ_TOOLS = {
     "get_run_log",
     "queue_status",
     "list_approvals",
+    "list_decision_requests",
+    "get_decision_request",
+    "list_memories",
+    "get_memory",
 }
-DEFAULT_TOOLS = READ_TOOLS | {"start_run"}
-APPROVAL_TOOLS = {"approve_run", "reject_run"}
-SPEC_WRITE_TOOLS = {"propose_spec_change", "list_spec_proposals"}
+# Agents may ask a human and withdraw their own request, never answer one (ADR proposal 0078); propose_memory is
+# such a request (ADR 0079).
+DEFAULT_TOOLS = READ_TOOLS | {"start_run", "create_decision_request", "withdraw_decision_request", "propose_memory"}
+#: Removed with ADR 0078 "Stage 2: step_run": an agent never decides a run gate, not even when opted in.
+DECIDING_TOOLS = {"approve_run", "reject_run"}
 
 
 # ------------------------------------------------------------------- registry
@@ -76,18 +81,17 @@ def test_tools_by_default_are_reads_plus_start_run():
 
 
 def test_opt_in_groups_add_their_tools():
-    assert {t.name for t in list_tools(mcp.McpOptions(allow_approvals=True))} == DEFAULT_TOOLS | APPROVAL_TOOLS
-    spec_write = mcp.McpOptions(allow_spec_write=True)
-    assert {t.name for t in list_tools(spec_write)} == DEFAULT_TOOLS | SPEC_WRITE_TOOLS
+    # Spec writes are spec_change requests now (create_decision_request); the flag adds no tool (ADR 0078 stage 3).
+    assert {t.name for t in list_tools(mcp.McpOptions(allow_spec_write=True))} == DEFAULT_TOOLS
 
 
 def test_read_only_wins_over_every_opt_in():
-    everything = mcp.McpOptions(read_only=True, allow_approvals=True, allow_spec_write=True)
+    everything = mcp.McpOptions(read_only=True, allow_spec_write=True)
     assert {t.name for t in list_tools(everything)} == READ_TOOLS
 
 
 def test_hidden_tools_are_refused_at_call_time():
-    for name in ("approve_run", "propose_spec_change"):
+    for name in ("approve_run", "propose_spec_change", "list_spec_proposals"):
         res = call(mcp.McpOptions(), name, {"project": "p", "run_id": "r"})
         assert res.is_error and "Unknown tool" in text(res)
     res = call(mcp.McpOptions(read_only=True), "start_run", {"project": "p", "loop": "l"})
@@ -95,7 +99,7 @@ def test_hidden_tools_are_refused_at_call_time():
 
 
 def test_every_tool_has_annotations_description_and_object_schema():
-    everything = mcp.McpOptions(allow_approvals=True, allow_spec_write=True)
+    everything = mcp.McpOptions(allow_spec_write=True)
     tools = list_tools(everything)
     assert {t.name for t in tools} == {t.name for t in mcp.TOOLS}
     for t in tools:
@@ -106,15 +110,24 @@ def test_every_tool_has_annotations_description_and_object_schema():
     by_name = {t.name: t.annotations for t in tools}
     assert by_name["get_spec"].read_only_hint is True
     assert by_name["start_run"].read_only_hint is False and by_name["start_run"].destructive_hint is False
-    assert by_name["reject_run"].destructive_hint is True
+    assert not DECIDING_TOOLS & set(by_name)
 
 
 def test_env_flags_and_cli_flags_are_or_ed(monkeypatch):
     assert mcp.McpOptions.from_env() == mcp.McpOptions()
     monkeypatch.setenv(mcp.ALLOW_SPEC_WRITE_ENV, "yes")
     monkeypatch.setenv(mcp.READ_ONLY_ENV, "0")
+    opts = mcp.McpOptions.from_env()
+    assert opts == mcp.McpOptions(allow_spec_write=True)
+
+
+def test_allow_approvals_is_accepted_but_offers_nothing(monkeypatch, capsys):
+    """The former opt-in (ADR 0064) keeps old launch configurations working; agents never decide (ADR 0078)."""
+    monkeypatch.setenv(mcp.ALLOW_APPROVALS_ENV, "1")
     opts = mcp.McpOptions.from_env(allow_approvals=True)
-    assert opts == mcp.McpOptions(allow_approvals=True, allow_spec_write=True)
+    assert opts == mcp.McpOptions()
+    assert "ALLOW_APPROVALS" in capsys.readouterr().err
+    assert {t.name for t in list_tools(opts)} == DEFAULT_TOOLS
 
 
 # --------------------------------------------------------------- protocol path
@@ -245,13 +258,23 @@ def test_list_runs_filters(projects_dir, runs_dir):
     _write_spec(projects_dir, "p")
     for i in range(5):
         _write_run(runs_dir, "p", f"r{i}", status="pass")
-    _write_run(runs_dir, "p", "ra", status="needs_approval")
-    _write_run(runs_dir, "p", "rb", status="needs_approval")
+    _write_run(runs_dir, "p", "ra", status="needs_approval", started="2024-01-01T00:00:00Z")
+    _write_run(runs_dir, "p", "rb", status="needs_approval", started="2024-01-01T00:00:01Z")
     assert mcp.list_runs_tool("p", limit=2).count == 2
-    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["ra", "rb"]
+    # Newest first; the distinct start times make the order deterministic.
+    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["rb", "ra"]
     # status is filtered before the limit: up to `limit` runs *of that status*
     assert mcp.list_runs_tool("p", status="needs_approval", limit=1).count == 1
     assert mcp.list_runs_tool("p", limit=10).count == 7
+
+
+def test_list_runs_equal_start_times_resolve_by_id(projects_dir, runs_dir):
+    _write_spec(projects_dir, "p")
+    _write_run(runs_dir, "p", "ra", status="needs_approval")
+    _write_run(runs_dir, "p", "rb", status="needs_approval")
+    # Same start time (the _write_run default): the tie-break is id descending — never the
+    # storage scan order, which differs between filesystems (CI flake, pinned here).
+    assert [r["id"] for r in mcp.list_runs_tool("p", status="needs_approval").runs] == ["rb", "ra"]
 
 
 def test_get_run(projects_dir, runs_dir):
@@ -306,32 +329,22 @@ def test_queue_status(monkeypatch, projects_dir, runs_dir):
     _write_run(runs_dir, "p", "r2", status="needs_approval")
     monkeypatch.setattr(engine, "pool_status", lambda: {"workers": 4, "busy": 1})
     res = mcp.queue_status()
-    assert res.pool.model_dump() == {"workers": 4, "busy": 1, "queue": 0}
+    assert res.pool.model_dump() == {
+        "workers": 4,
+        "busy": 1,
+        "queue": 0,
+        "beside": 0,
+        "system_workers": 0,
+        "system_busy": 0,
+        "system_queue": 0,
+    }
     assert [r.id for r in res.running] == ["r1"] and [r.id for r in res.needs_approval] == ["r2"]
     assert res.queued == []
 
 
 # -------------------------------------------------------- tool handlers: approvals
-@pytest.mark.run_stores("json")
-def test_list_approvals_redacts_note_and_approval(projects_dir, runs_dir):
-    _write_spec(projects_dir, "p")
-    _write_run(
-        runs_dir,
-        "p",
-        "r1",
-        status="needs_approval",
-        note="token=abc123secret",
-        approval={"cmd": "curl -H 'Bearer abcdefgh12345678'", "auth": "x"},
-    )
-    res = mcp.list_approvals("p")
-    dumped = json.dumps(res.model_dump())
-    assert "abc123secret" not in dumped and "abcdefgh12345678" not in dumped
-    assert res.approvals[0].approval["auth"] == MASKED_VALUE
-
-
-@pytest.mark.run_stores("sql")
 def test_list_approvals_redacts_typed_approval_fields(projects_dir, runs_dir):
-    """SQL counterpart of the free-form test above: only the typed approval fields exist there."""
+    """Note and approval fields are redacted; only the typed approval fields exist in the store."""
     _write_spec(projects_dir, "p")
     approval = {"what": "curl -H 'Bearer abcdefgh12345678'", "why": "token=abc123secret"}
     _write_run(runs_dir, "p", "r1", status="needs_approval", note="token=abc123secret", approval=approval)
@@ -348,31 +361,10 @@ def test_list_approvals(projects_dir, runs_dir):
     assert res.count == 1 and res.approvals[0].id == "r1" and res.approvals[0].approval == {"step": "deploy"}
 
 
-@pytest.mark.parametrize(("approve", "reply", "resumed"), [(True, "▶ approved", True), (False, "⊘ rejected", False)])
-def test_approve_reject_delegate_to_resume_as_mcp(monkeypatch, approve, reply, resumed):
-    calls = {}
-
-    def fake_resume(project, run_id, approve, actor=None):
-        calls.update(project=project, run_id=run_id, approve=approve, actor=actor)
-        return reply, resumed
-
-    monkeypatch.setattr(mcp, "_chat_resume", fake_resume)
-    res = (mcp.approve_run if approve else mcp.reject_run)("p", "r1")
-    assert res.reply == reply and res.ok is True
-    assert calls == {"project": "p", "run_id": "r1", "approve": approve, "actor": "mcp"}
-
-
-@pytest.mark.parametrize("approve", [True, False])
-def test_failed_approve_reject_is_a_tool_error(projects_dir, runs_dir, approve):
-    _write_spec(projects_dir, "p")
-    _write_run(runs_dir, "p", "r1", status="pass")  # not needs_approval
-    with pytest.raises(ToolError):
-        mcp._resume("p", "r1", approve=approve)
-
-
-def test_approve_run_requires_args_through_protocol():
-    res = call(mcp.McpOptions(allow_approvals=True), "approve_run", {"project": "p"})
-    assert res.is_error
+def test_deciding_tools_are_unknown_through_protocol():
+    for name in sorted(DECIDING_TOOLS):
+        res = call(mcp.McpOptions(), name, {"project": "p", "run_id": "r1"})
+        assert res.is_error and "Unknown tool" in text(res)
 
 
 # ------------------------------------------------------------ tool handlers: start

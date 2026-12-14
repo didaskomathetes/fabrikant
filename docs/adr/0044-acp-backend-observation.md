@@ -1,39 +1,41 @@
-# ADR 0044: ACP-Backend (OpenHands via SDK/ACP) — beobachten, nicht adoptieren
+# ADR 0044: ACP backend (OpenHands via SDK/ACP) — observe, do not adopt
 
-**Status:** Akzeptiert (2026-11-13); references fixed 2026-11-26
-**Bezug:** `docs/roadmap.md` Phase 3 ("ACP-Backend (wenn Standard)"), `docs/backends.md`.
+> Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-## Kontext
+**Status:** Accepted (2026-11-13); references fixed 2026-11-26
+**Related:** `docs/roadmap.md` phase 3 ("ACP backend (if it becomes a standard)"), `docs/backends.md`.
 
-Das Framework-Draft sieht ein ACP-Backend (Agent Client Protocol; z. B. OpenHands über
-SDK/ACP) als optionalen Worker-Standard vor — aber erst, wenn ACP sich durchgesetzt hat.
-Fabrikant hat heute pluggable Backends (`opencode`, `claude-code`, `codex`, `copilot`,
-oneshot; siehe `docs/backends.md`), die den Bedarf abdecken.
+## Context
 
-## Entscheidung
+The framework draft foresees an ACP backend (Agent Client Protocol; e.g. OpenHands via
+SDK/ACP) as an optional worker standard — but only once ACP has become established.
+Fabrikant today has pluggable backends (`opencode`, `claude-code`, `codex`, `copilot`,
+oneshot; see `docs/backends.md`) that cover the need.
 
-- **Jetzt:** kein ACP-Code, keine Dependency, kein Platzhalter-Backend. Status:
-  **Beobachten**. Der aktuelle Stand wird bei jedem Review dieser ADR neu bewertet.
-- **Adoption** (neuer Backend-Adapter, eigene ADR + Issue) erst, wenn **alle** Kriterien
-  erfüllt sind:
-  1. **Stabilität:** ACP-Spec in einer als stabil markierten Version (kein Preview/0.x
-     mit Breaking Changes in den letzten 6 Monaten).
-  2. **Verbreitung:** mindestens zwei der von Fabrikant genutzten Agents (opencode,
-     Claude Code, Codex, Copilot) sprechen ACP nativ oder über einen gepflegten Adapter.
-  3. **Gleichwertigkeit:** Ein ACP-Client kann die Backend-Schnittstelle
-     (`docs/backends.md`: Session, Prompt, Polling/Streaming, Abbruch, Permissions,
-     Token-Usage) ohne Fabrikant-Sonderpfade erfüllen; Permission-Requests lassen sich
-     auf den Approval-Flow (ADR 0011) abbilden.
-  4. **Mehrwert:** Es ersetzt mehr Backend-Code, als es hinzufügt (z. B. ein Adapter
-     statt N Backend-Module) oder erschließt einen Agent, den Fabrikant sonst nicht
-     anbinden kann.
-  5. **Betrieb:** Ein Referenz-Client ist wartbar (aktive Releases, Lizenz kompatibel)
-     und läuft in CI ohne externe Dienste (Fake-Server).
-- **Beobachtungsstand (2026-10-23):** Kriterien 1–5 nicht belegt/nicht geprüft;
-  Adoption nicht empfohlen. Re-Review: bei Release-Ankündigungen der genannten Agents,
-  spätestens quartalsweise.
+## Decision
 
-## Konsequenzen
+- **For now:** no ACP code, no dependency, no placeholder backend. Status:
+  **observe**. The current state is re-assessed at every review of this ADR.
+- **Adoption** (new backend adapter, own ADR + issue) only once **all** criteria
+  are met:
+  1. **Stability:** the ACP spec in a version marked as stable (no preview/0.x
+     with breaking changes in the last 6 months).
+  2. **Adoption:** at least two of the agents Fabrikant uses (opencode,
+     Claude Code, Codex, Copilot) speak ACP natively or via a maintained adapter.
+  3. **Equivalence:** an ACP client can fulfill the backend interface
+     (`docs/backends.md`: session, prompt, polling/streaming, cancel, permissions,
+     token usage) without special paths in Fabrikant; permission requests can be
+     mapped onto the approval flow (ADR 0011).
+  4. **Added value:** it replaces more backend code than it adds (e.g. one adapter
+     instead of N backend modules) or opens up an agent that Fabrikant cannot
+     otherwise connect.
+  5. **Operations:** a reference client is maintainable (active releases, compatible license)
+     and runs in CI without external services (fake server).
+- **Observation status (2026-10-23):** criteria 1–5 not substantiated/not checked;
+  adoption not recommended. Re-review: on release announcements of the agents named,
+  at the latest quarterly.
 
-Keine Code-Änderung. Die Entscheidung ist umkehrbar; das Backend-Interface bleibt die
-Adapter-Grenze, ein späteres ACP-Backend wäre ein weiteres Modul dahinter.
+## Consequences
+
+No code change. The decision is reversible; the backend interface remains the
+adapter boundary, and a later ACP backend would be another module behind it.

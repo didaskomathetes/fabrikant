@@ -4,6 +4,8 @@ Komplementär zu test_core.py (dort: root-Expansion, verify-Checks). Hier: die
 übrigen Validierungs-Fehlerpfade, damit jeder Zweig von _validate_spec gedeckt ist.
 """
 
+import logging
+
 import pytest
 
 from fabrikant import config, specs
@@ -192,7 +194,7 @@ def test_validate_agent_timeout_non_numeric(tmp_path):
 
 @pytest.mark.parametrize("role", ["dev", "reviewer"])
 def test_validate_agent_github_identity_ok(tmp_path, role):
-    step = {"type": "agent", "prompt": "x", "github_identity": role}
+    step = {"type": "agent", "prompt": "x", "github_identity": role, "allow_agent_token": True}
     specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # kein Raise
 
 
@@ -338,11 +340,26 @@ def test_validate_pr_review_int_field_wrong_type(tmp_path, value):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
 
 
+@pytest.mark.parametrize("value", [0, 1800])
+def test_validate_pr_merge_checks_timeout_ok(tmp_path, value):
+    step = {"type": "pr_merge", "repo": "o/r", "update_branch": True, "update_branch_checks_timeout": value}
+    specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))  # no raise
+
+
+@pytest.mark.parametrize("value", [-1, "soon", "60", 1.5, True])
+def test_validate_pr_merge_checks_timeout_rejected_at_load(tmp_path, value):
+    """`update_branch_checks_timeout` is checked when the spec loads, not when the merge runs."""
+    step = {"type": "pr_merge", "repo": "o/r", "update_branch": True, "update_branch_checks_timeout": value}
+    with pytest.raises(ValueError, match="update_branch_checks_timeout muss int >= 0"):
+        specs._validate_spec(_step(_valid_spec(str(tmp_path)), step))
+
+
 # ------------------------------------------------- Step-Validierungs-Helfer (direkt)
 def test_step_validators_map_covers_all_inline_types():
     """Jeder Step-Type mit Typ-spezifischer Validierung hat einen Eintrag in der Map."""
     assert set(specs._STEP_VALIDATORS) == {
         "shell",
+        "git",
         "http",
         "llm",
         "state",
@@ -350,6 +367,7 @@ def test_step_validators_map_covers_all_inline_types():
         "agent",
         "review",
         "pr_review",
+        "pr_merge",
         "alert_route",
     }
 
@@ -644,18 +662,20 @@ def test_approval_loop_spec_valid(tmp_path):
     assert merge[0].get("method") == "squash"
 
 
-def test_retry_cron_warning_printed_once(monkeypatch, capsys):
-    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal."""
-    monkeypatch.setattr(specs, "_printed_retry_warnings", set())
+def test_retry_cron_warning_logged_once(monkeypatch, capsys, caplog):
+    """Specs werden jeden Tick neu geladen — die Warnung erscheint nur einmal, via logging (stderr, stdout bleibt frei)."""
+    monkeypatch.setattr(specs, "_logged_retry_warnings", set())
     spec = {
         "name": "p",
         "retry": {"max": 3, "backoff": ["25m"]},
         "loops": {"l": {"triggers": [{"type": "cron", "cron": "0 * * * *"}]}},
     }
     ldef = spec["loops"]["l"]
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert specs._validate_retry_cron(spec, "l", ldef) == []
-    assert capsys.readouterr().out.count("Ticks werden übersprungen") == 1
+    with caplog.at_level(logging.WARNING, logger="fabrikant.specs"):
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+        assert specs._validate_retry_cron(spec, "l", ldef) == []
+    assert capsys.readouterr().out == ""  # stdout bleibt frei (list --json, mcp)
+    assert sum("Ticks werden übersprungen" in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize(
@@ -702,3 +722,12 @@ def test_validate_verify_checks_reject_ignored_sandboxed_key(tmp_path):
     check = {"type": "llm", "prompt": "x", "sandboxed": True}
     with pytest.raises(ValueError, match="verify-Check 0.*sandboxed"):
         specs._validate_spec(_step(_valid_spec(str(tmp_path)), {"type": "verify", "checks": [check]}))
+
+
+def test_pr_review_fix_commit_is_a_message(tmp_path):
+    """`fix_commit` is the commit message of fix rounds: a string validates, a boolean is rejected."""
+    s = _valid_spec(str(tmp_path))
+    step = {"type": "pr_review", "repo": "o/r", "model": "m", "fix_commit": "fix: review of #{issue_number} (auto)"}
+    specs._validate_spec(_step(s, step))  # no raise
+    with pytest.raises(ValueError, match="fix_commit.*is not of type 'string'"):
+        specs._validate_spec(_step(s, {**step, "fix_commit": True}))

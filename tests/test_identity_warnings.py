@@ -1,8 +1,12 @@
-"""Warning for `github_identity` tokens that an agent or a sandboxed step can read."""
+"""Validation error for `github_identity` tokens that an agent or a sandboxed step can read (0.3.0).
+
+Since 0.3.0 (ADR 0054 amendment) a step with `github_identity` on an agent or
+sandboxed shell step is a validation error unless it opts in with
+`allow_agent_token: true`. The old warning is gone; the check is now in
+`_validate_step_common`.
+"""
 
 from __future__ import annotations
-
-import logging
 
 import pytest
 import yaml
@@ -11,7 +15,15 @@ from fabrikant import cli, specs
 from fabrikant.i18n import t
 
 AGENT = {"type": "agent", "prompt": "x", "github_identity": "dev"}
+AGENT_OPTIN = {"type": "agent", "prompt": "x", "github_identity": "dev", "allow_agent_token": True}
 SANDBOXED = {"type": "shell", "cmd": "true", "sandboxed": True, "github_identity": "reviewer"}
+SANDBOXED_OPTIN = {
+    "type": "shell",
+    "cmd": "true",
+    "sandboxed": True,
+    "github_identity": "reviewer",
+    "allow_agent_token": True,
+}
 QUIET = [
     {"type": "agent", "prompt": "x"},
     {"type": "shell", "cmd": "true", "github_identity": "dev"},
@@ -24,49 +36,89 @@ def _spec(root, *steps):
     return {"name": "p", "root": str(root), "loops": {"l": {"steps": list(steps)}}}
 
 
-def _warning(where):
-    return t("specs.github_identity_token_readable", where=where)
+def _error(where):
+    return t("specs.github_identity_requires_opt_in", where=where)
 
 
-def test_warns_for_agent_and_sandboxed_shell_steps_only(tmp_path):
+def test_identity_warnings_no_longer_includes_github_identity(tmp_path):
+    """The github_identity warning is a validation error since 0.3.0; identity_warnings
+    only carries the deprecated `protected` key and push-branch template warnings."""
     verify = {"type": "verify", "checks": [QUIET[0], SANDBOXED]}
     spec = _spec(tmp_path, AGENT, *QUIET, SANDBOXED, verify)
-    expected = ["loop l step 0", "loop l step 5", "loop l step 6: verify-Check 1"]
-    assert specs.identity_warnings(spec) == [_warning(where) for where in expected]
+    # No github_identity warnings — they are errors now, not warnings.
+    assert specs.identity_warnings(spec) == []
 
 
 def test_malformed_loops_are_ignored():
     assert specs.identity_warnings({"loops": {"a": None, "b": {"steps": "x"}, "c": {"steps": [1]}}}) == []
 
 
-@pytest.fixture
-def spec_file(tmp_path, monkeypatch):
+def test_validate_fails_for_agent_without_optin(tmp_path, capsys):
     path = tmp_path / "p.fabrikant.yaml"
     path.write_text(yaml.safe_dump(_spec(tmp_path, AGENT)), encoding="utf-8")
-    monkeypatch.setattr(specs.spec_sources, "spec_files", lambda: [path])
-    monkeypatch.setattr(specs, "_logged_identity_warnings", set())
-    return path
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code != 0
+    out = capsys.readouterr().out
+    assert _error("loop l step 0") in out
 
 
-def test_validate_shows_the_warning_and_still_succeeds(spec_file, capsys):
-    args = type("A", (), {"specs": [str(spec_file)], "offline": True})()
+def test_validate_succeeds_for_agent_with_optin(tmp_path, capsys):
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(_spec(tmp_path, AGENT_OPTIN)), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
     with pytest.raises(SystemExit) as exit_info:
         cli.cmd_validate(args)
     assert exit_info.value.code == 0
-    assert f"⚠ p: {_warning('loop l step 0')}" in capsys.readouterr().out
+    assert "allow_agent_token" not in capsys.readouterr().out  # no error mentioned
 
 
-@pytest.mark.parametrize("load", [specs.load_projects, lambda: specs.load_project("p")], ids=["all", "one"])
-def test_spec_load_logs_the_warning_once(spec_file, caplog, capsys, load):
-    with caplog.at_level(logging.WARNING, logger=specs.__name__):
-        load()
-        load()
-    assert [r.getMessage() for r in caplog.records] == [f"[fabrikant] p: {_warning('loop l step 0')}"]
-    assert "github_identity" not in capsys.readouterr().out  # stdout stays clean (MCP protocol)
+def test_validate_fails_for_sandboxed_shell_without_optin(tmp_path, capsys):
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(_spec(tmp_path, SANDBOXED)), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code != 0
+    assert _error("loop l step 0") in capsys.readouterr().out
+
+
+def test_validate_succeeds_for_sandboxed_shell_with_optin(tmp_path, capsys):
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(_spec(tmp_path, SANDBOXED_OPTIN)), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code == 0
+
+
+def test_non_sandboxed_shell_with_github_identity_is_fine(tmp_path, capsys):
+    """A non-sandboxed shell step with github_identity does not need the opt-in
+    (the token is not readable by arbitrary code)."""
+    step = {"type": "shell", "cmd": "true", "github_identity": "dev"}
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(_spec(tmp_path, step)), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code == 0
+
+
+def test_allow_agent_token_must_be_boolean(tmp_path, capsys):
+    step = {"type": "agent", "prompt": "x", "github_identity": "dev", "allow_agent_token": "yes"}
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(_spec(tmp_path, step)), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code != 0
+    assert "allow_agent_token" in capsys.readouterr().out
 
 
 def test_both_catalogs_name_the_remedies():
     from fabrikant.messages import de, en
 
-    key = "specs.github_identity_token_readable"
-    assert "separate shell step" in en.MESSAGES[key] and "Shell-Step" in de.MESSAGES[key]
+    key = "specs.github_identity_requires_opt_in"
+    assert "allow_agent_token" in en.MESSAGES[key]
+    assert "allow_agent_token" in de.MESSAGES[key]

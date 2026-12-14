@@ -130,6 +130,18 @@ def test_shell_host_runs_spec_helper_not_worktree_copy(tmp_path, monkeypatch):
         assert "spec-copy" in res["output"] and "worktree-copy" not in res["output"]
 
 
+def test_shell_logs_rewritten_script_and_warns_on_different_worktree_copy(tmp_path, monkeypatch):
+    """The run log shows which trusted path replaced each reference and warns about the side effect."""
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    ctx, spec_dir = _same_named_helper(tmp_path)
+    messages: list[str] = []
+    _step_shell(ctx, {"type": "shell", "cmd": "sh scripts/which.sh"}, messages.append)
+    log = "\n".join(messages)
+    assert str(spec_dir / "scripts" / "which.sh") in log
+    assert "⚠" in log
+    assert str(tmp_path / "work" / "scripts" / "which.sh") in log
+
+
 def test_shell_sandboxed_keeps_worktree_helper_relative(tmp_path, monkeypatch):
     """In the sandbox the worktree's own copy runs (the code under test); the spec checkout's absolute
     path would not exist in the container."""
@@ -697,3 +709,34 @@ def test_sandboxed_fix_checks_reach_the_container_without_any_token(tmp_path, mo
     assert _run_fix_checks(_ctx(tmp_path), step, NOOP) is None
     assert [c["cmd"] for c in calls] == ["make lint", "make test"]
     assert all("host-token" not in c["env"].values() and c["env"]["EXTRA_OK"] == "yes" for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [("SandboxUnavailable", "transient"), ("SandboxError", "environment")],
+)
+def test_shell_sandbox_failure_kind(tmp_path, monkeypatch, error, kind):
+    """ADR 0075: an unreachable runtime (e.g. the Kubernetes API) is transient, other sandbox failures environment."""
+    from fabrikant import sandbox
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+
+    def fail(*a, **k):
+        raise getattr(sandbox, error)("no result")
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", fail)
+    res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "sandboxed": True}, NOOP)
+    assert res["ok"] is False and res["failure_kind"] == kind
+
+
+def test_shell_on_the_host_sees_the_specs_provider_selection(tmp_path, monkeypatch):
+    """Helper scripts (pr-status.py) choose the same hosting provider as the run."""
+    from fabrikant.hosting import spec_context
+
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    step = {"type": "shell", "cmd": 'echo "$FABRIKANT_HOSTING $FABRIKANT_GITLAB_BASE_URL"'}
+
+    with spec_context({"hosting": "gitlab", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"}):
+        res = _step_shell(_ctx(tmp_path), step, NOOP)
+
+    assert res["ok"] and "gitlab http://127.0.0.1:8929/api/v4" in res["output"]

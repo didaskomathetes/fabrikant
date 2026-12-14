@@ -20,8 +20,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+from ..failures import FailureKind
 
 # --------------------------------------------------------------------------- errors
 
@@ -34,12 +38,41 @@ class HostingConfigError(HostingError, ValueError):
     """The repo/provider configuration is unknown or unsupported (e.g. an unparseable repo ref)."""
 
 
+class HostingRefused(HostingError):
+    """The host refused the request because it rejected the credentials (HTTP 401/403).
+
+    ADR 0076's "refused" port error (naming aligned; the error set's final shape is
+    settled in stage 2 before it is exported in ``fabrikant.sdk``). The adapters
+    translate the host's answer into this error, so callers classify an
+    authentication/authorization failure without reading an HTTP status or a host
+    payload. ``status`` and ``detail`` are for diagnostics only; callers use the type.
+    """
+
+    failure_kind = FailureKind.ENVIRONMENT  # the error carries its class (no hosting import in failures)
+
+    def __init__(self, status: int, message: str = "", detail: str = "") -> None:
+        super().__init__(message or f"credentials rejected (HTTP {status})")
+        self.status = status
+        self.detail = detail or message
+
+
 class HostingNotSupported(HostingError, NotImplementedError):
     """The operation has no equivalent on this provider.
 
     Example: native issue dependencies (``blocked_by``) are a GitHub feature; GitLab has
     no equivalent, so :meth:`Provider.issue_dependencies` raises this there.
     """
+
+
+class EnqueueRejected(HostingError):
+    """The host refused to add a pull request to the merge queue (:meth:`Provider.enqueue_pr`).
+
+    A result, not a credential problem: e.g. the head moved away from ``expected_head_sha``, the pull request is
+    not mergeable, or a required review is missing. ``detail`` is the host's message."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
 
 
 # --------------------------------------------------------------------------- data types
@@ -75,9 +108,18 @@ class Issue:
     raw: dict = field(default_factory=dict, repr=False)
 
 
+def change_key(updated_at: str, head_sha: str) -> str:
+    """What tells two snapshots of a pull request apart (:attr:`PullRequest.change_key`)."""
+    return updated_at or head_sha
+
+
 @dataclass
 class PullRequest:
-    """A normalized pull request / merge request."""
+    """A normalized pull request / merge request.
+
+    Fields added after the first release default to "unknown", never to a value that grants trust, so
+    adapters written before them keep working. Read them through the properties.
+    """
 
     number: int
     title: str
@@ -90,6 +132,26 @@ class PullRequest:
     base_ref: str
     mergeable: bool | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # Whether the source branch lives in another repository; None: the provider does not say.
+    from_fork: bool | None = None
+    updated_at: str = ""  # host timestamp of the last change (ISO 8601); "": not reported
+    author: str = ""  # login of the author; "": not reported (unknown is not trusted as "not own")
+
+    @property
+    def same_repository(self) -> bool:
+        """True only if the source branch is known to be in this repository; unknown is not trusted."""
+        return self.from_fork is False
+
+    @property
+    def merged(self) -> bool:
+        """True only if the host reports the request as merged: GitHub's ``merged``/``merged_at``, GitLab's state
+        ``merged``. A closed request, or a host that does not say, is not merged."""
+        return self.state == "merged" or self.raw.get("merged") is True or bool(self.raw.get("merged_at"))
+
+    @property
+    def change_key(self) -> str:
+        """Changes when the request changes: ``updated_at``, else the head SHA (new commits only)."""
+        return change_key(self.updated_at, self.head_sha)
 
 
 @dataclass
@@ -101,6 +163,32 @@ class Comment:
     body: str
     created_at: str
     url: str
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Review:
+    """A normalized pull/merge request review (the host's review object, not a comment).
+
+    ``state`` is the host review state (``APPROVED``/``CHANGES_REQUESTED``/``COMMENTED``/
+    ``DISMISSED``/``PENDING``); ``""`` when the host does not report one.
+    """
+
+    author: str
+    body: str
+    state: str = ""
+    submitted_at: str = ""
+    raw: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class Commit:
+    """A normalized commit of a pull/merge request."""
+
+    sha: str
+    message: str
+    parents: list[str]
+    committed_at: str  # committer time, ISO 8601 as the host sends it
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -131,6 +219,54 @@ class CompareResult:
     files: list[FileChange] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class MergeQueue:
+    """The merge queue a branch requires (GitHub: ``Repository.mergeQueue``, from a ruleset or classic branch protection).
+
+    ``merge_method`` (``squash``/``merge``/``rebase``) is how the queue merges, whatever the caller asks for;
+    ``""`` when the host does not say."""
+
+    merge_method: str = ""
+    check_timeout_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class MergeQueueEntry:
+    """A pull request's place in a merge queue.
+
+    ``state`` is the host's entry state (GitHub ``MergeQueueEntryState``: ``QUEUED``, ``AWAITING_CHECKS``,
+    ``MERGEABLE``, ``UNMERGEABLE``, ``LOCKED``); ``position`` counts from 1, ``None`` when not reported."""
+
+    state: str
+    position: int | None = None
+
+
+@dataclass(frozen=True)
+class MergeQueueStatus:
+    """Where a pull request stands with the merge queue of its base (:meth:`Provider.merge_queue_status`).
+
+    ``entry``: its place while it is queued, else ``None``. ``merged``: the pull request is merged.
+    ``removed_reason``: the queue removed the pull request and its head has not changed since (the host's reason,
+    e.g. failed checks in the merge group); ``""`` when it was not removed, or a push came after the removal."""
+
+    entry: MergeQueueEntry | None = None
+    merged: bool = False
+    removed_reason: str = ""
+
+
+@dataclass(frozen=True)
+class RequiredChecks:
+    """The required checks on a pull request's head commit (:meth:`Provider.required_checks`).
+
+    ``head_sha``: the commit the checks belong to (the head when the host was asked). ``failed``: names of required
+    checks that finished red and are not running again; ``pending``: names of required checks still running. A
+    required check that has not started yet may be in neither (the host lists checks once they exist)."""
+
+    head_sha: str
+    failed: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
+
+
 @dataclass
 class WebhookEvent:
     """A parsed inbound webhook payload (``on_webhook`` trigger, ADR 0027).
@@ -146,10 +282,6 @@ class WebhookEvent:
     title: str = ""
     url: str = ""
     raw: dict = field(default_factory=dict, repr=False)
-
-
-#: The canonical GitHub host (used for host-based provider inference).
-GITHUB_HOST = "github.com"
 
 
 def repo_host(ref: str | None) -> str | None:
@@ -178,8 +310,8 @@ class Provider(ABC):
     The ABC documents the contract and gives a single place to add operations. New
     adapters should subclass :class:`BaseProvider` (which defaults the optional
     operations to :class:`HostingNotSupported`) and register via
-    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063); duck-typing is also
-    accepted, like ``AgentBackend``/``RunLauncher``.
+    :func:`fabrikant.hosting.registry.register_provider` (ADR 0063). Adapters that don't subclass
+    it are wrapped (:mod:`fabrikant.hosting.compat`), which is deprecated.
 
     All methods take ``ref`` — an ``owner/name`` slug or a full clone/API URL — and
     resolve it via :meth:`parse_repo`. Tokens are resolved per call by the adapter
@@ -189,11 +321,19 @@ class Provider(ABC):
     #: provider name (``github`` / ``gitlab``)
     name: str = "abstract"
 
+    @property
+    def adapter_name(self) -> str:
+        """Class name of the adapter, for messages to its owner."""
+        return type(self).__name__
+
     def has_credentials(self) -> bool:
         """Whether credentials are available (pollers skip silently when not). Default: True."""
         return True
 
     # -- repo / urls ---------------------------------------------------------
+    # True where issue listings say how many blockers an issue has (GitHub): no summary then means none.
+    sends_dependency_summary: bool = False
+
     @abstractmethod
     def parse_repo(self, ref: str) -> RepoRef:
         """Parse ``ref`` (``owner/name`` or a URL) into a :class:`RepoRef`."""
@@ -236,6 +376,66 @@ class Provider(ABC):
 
     @abstractmethod
     def add_labels(self, ref: str, number: int, labels: list[str]) -> None: ...
+
+    # Pull/merge request variants of the issue calls. Default: the issue call, right where both share one number
+    # space (GitHub); a host with separate numbers must override them.
+    def add_pr_labels(self, ref: str, number: int, labels: list[str]) -> None:
+        """Label a pull/merge request."""
+        self.add_labels(ref, number, labels)
+
+    def remove_pr_label(self, ref: str, number: int, label: str) -> bool:
+        """Remove a label from a pull/merge request; ``False`` if it was already gone."""
+        return self.remove_label(ref, number, label)
+
+    def create_pr_comment(self, ref: str, number: int, body: str) -> Comment:
+        """Comment on a pull/merge request."""
+        return self.create_comment(ref, number, body)
+
+    def list_pr_comments(self, ref: str, number: int, *, page: int = 1, per_page: int = 100) -> list[Comment]:
+        """Comments of a pull/merge request, oldest first."""
+        return self.list_comments(ref, number, page=page, per_page=per_page)
+
+    def edit_pr(
+        self,
+        ref: str,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        state_reason: str | None = None,
+        duplicate_issue_id: int | None = None,
+    ) -> None:
+        """Edit a pull/merge request (title, body, ``open``/``closed``); arguments as :meth:`edit_issue`."""
+        self.edit_issue(
+            ref,
+            number,
+            title=title,
+            body=body,
+            state=state,
+            state_reason=state_reason,
+            duplicate_issue_id=duplicate_issue_id,
+        )
+
+    def pr_commits(self, ref: str, number: int) -> list[Commit]:
+        """All commits of a pull/merge request, oldest first. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: pr_commits")
+
+    def authenticated_login(self) -> str:
+        """Login of the account the credentials belong to. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: authenticated_login")
+
+    def default_branch(self, ref: str) -> str:
+        """The repository's default branch, a protected branch of every project (ADR proposal 0078, decision 8).
+
+        Default: not supported (a documented gap: GitHub only so far; fabrikant then protects the configured and the
+        built-in branches)."""
+        raise HostingNotSupported(f"{self.name}: default_branch")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        """Types of the host's rules that apply to ``branch`` (e.g. GitHub ruleset rules ``pull_request``,
+        ``update``). Default: not supported (a documented gap: GitHub only so far)."""
+        raise HostingNotSupported(f"{self.name}: branch_rules")
 
     @abstractmethod
     def remove_label(self, ref: str, number: int, label: str) -> bool:
@@ -285,6 +485,31 @@ class Provider(ABC):
     @abstractmethod
     def update_branch(self, ref: str, number: int, *, expected_head_sha: str | None = None) -> None: ...
 
+    # -- merge queue (optional; GitHub only so far) ----------------------------
+    def merge_queue(self, ref: str, branch: str) -> MergeQueue | None:
+        """The merge queue ``branch`` requires, or ``None`` when merges into it go directly.
+
+        Default: not supported (GitLab merge trains are a documented gap)."""
+        raise HostingNotSupported(f"{self.name}: merge_queue")
+
+    def merge_queue_status(self, ref: str, number: int) -> MergeQueueStatus:
+        """Where pull request ``number`` stands with its base's merge queue. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: merge_queue_status")
+
+    def enqueue_pr(self, ref: str, number: int, *, expected_head_sha: str) -> MergeQueueEntry:
+        """Add pull request ``number`` to its base's merge queue; the host merges it once the queue's checks pass.
+
+        The host refuses (:class:`EnqueueRejected`) when the head is no longer ``expected_head_sha``, so a head
+        nobody approved is never queued. Default: not supported."""
+        raise HostingNotSupported(f"{self.name}: enqueue_pr")
+
+    def required_checks(self, ref: str, number: int) -> RequiredChecks:
+        """The state of the checks pull request ``number`` must pass on its current head before it merges.
+
+        Default: not supported (GitLab: pipelines are a documented gap; callers then rely on the host's merge
+        answer)."""
+        raise HostingNotSupported(f"{self.name}: required_checks")
+
     @abstractmethod
     def pr_files(self, ref: str, number: int) -> list[FileChange]: ...
 
@@ -293,8 +518,27 @@ class Provider(ABC):
         """The PR/MR diff as unified-diff text."""
 
     @abstractmethod
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
-        """Post a review. ``event`` is ``APPROVE`` or ``REQUEST_CHANGES``."""
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
+        """Post a review. ``event`` is ``APPROVE``, ``REQUEST_CHANGES`` or ``COMMENT``.
+
+        ``commit_id`` binds the review to the reviewed commit (head binding): a host that supports it
+        ties the review to that commit, so a push during the review does not receive a verdict for code
+        nobody reviewed. Empty: the host posts without a binding. ``comments`` are inline review
+        comments (``{"path", "line", "side", "body"}``); a host without inline anchoring folds them
+        into the body."""
+
+    def list_reviews(self, ref: str, number: int) -> list[Review]:
+        """Reviews of a pull/merge request, oldest first. Default: none (no idempotency check)."""
+        return []
 
     @abstractmethod
     def compare(self, ref: str, base: str, head: str) -> CompareResult: ...
@@ -323,13 +567,27 @@ class Provider(ABC):
         *,
         author: dict[str, str] | None = None,
         start_branch: str | None = None,
+        start_sha: str | None = None,
     ) -> str:
         """Commit ``files`` to ``branch`` via the host API; return the new commit SHA.
 
         ``files`` is a list of ``{"path": str, "content": str, "deleted": bool}``.
-        If ``branch`` does not exist and ``start_branch`` is given, the new branch is
-        created based on ``start_branch``; without it a new (orphan) branch results.
+        If ``branch`` does not exist, the new branch is created based on the commit ``start_sha``, else on
+        ``start_branch``; without either a new (orphan) branch results. A pull request from a branch based on
+        ``start_sha`` lets the host merge three ways against what moved on since.
         """
+
+    def delete_branch(self, ref: str, branch: str) -> None:
+        """Delete ``branch`` (cleaning up after a failed step); a branch that is already gone is no error."""
+        raise HostingNotSupported(f"{self.name}: delete_branch")
+
+    # -- git over HTTP ---------------------------------------------------------
+    def git_http_headers(self, remote: str) -> dict[str, str]:
+        """HTTP headers that authenticate ``git fetch``/``git push`` against ``remote`` (an origin URL) on this host.
+
+        Empty (the default): git uses its own credential setup. An adapter returns headers only for remotes on the
+        host it is configured for, never for an arbitrary remote."""
+        return {}
 
     # -- webhook parsing -----------------------------------------------------
     def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent | None:
@@ -338,6 +596,42 @@ class Provider(ABC):
         The default returns ``None`` (provider does not emit fabrikant webhooks).
         """
         return None
+
+
+@dataclass(frozen=True)
+class PushCredential:
+    """A short-lived credential of a push identity, narrowed to one repository (ADR proposal 0078, decision 9).
+
+    It lives in the server process only: never in a file, an environment variable, a sandboxed step or an agent.
+    ``token`` is left out of ``repr`` so that a log line cannot print it."""
+
+    identity: str
+    repo: str
+    token: str = field(repr=False)
+
+
+class SignedPush(ABC):
+    """Code-host capability: push one reviewed commit as a separate push identity (ADR proposal 0078).
+
+    An optional interface (ADR 0076, decision 3): an adapter that implements it inherits from it. A project whose
+    ``protected_paths`` contain a ``decide`` rule needs it; without it the spec fails when it is loaded, not after
+    a human has reviewed."""
+
+    @abstractmethod
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        """Mint a credential for the configured push ``identity`` that may write the contents of ``repo`` (CI
+        configuration included) and nothing else. Raises :class:`HostingConfigError` naming what is missing when
+        the identity is not configured."""
+
+    @abstractmethod
+    def push_commit(
+        self, root: Path, repo: str, branch: str, commit: str, *, base: str, create: bool, credential: PushCredential
+    ) -> str:
+        """Recreate the local ``commit`` (first parent ``base``; further parents are published commits it merges) on
+        the host as the credential's identity, so that the host signs it, and move ``branch`` to it: fast-forward
+        only, never forced. ``create``: the branch must not exist yet; otherwise its remote head must still be
+        ``base``. Returns the new commit sha;
+        raises :class:`HostingRefused` or :class:`HostingError` if the host refuses (the branch moved)."""
 
 
 class BaseProvider(Provider):
@@ -417,7 +711,16 @@ class BaseProvider(Provider):
         """No diff on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: pr_diff")
 
-    def post_review(self, ref: str, number: int, *, event: str, body: str = "") -> None:
+    def post_review(
+        self,
+        ref: str,
+        number: int,
+        *,
+        event: str,
+        body: str = "",
+        commit_id: str = "",
+        comments: list[dict] | None = None,
+    ) -> None:
         """No reviews on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: post_review")
 
@@ -440,6 +743,7 @@ class BaseProvider(Provider):
         *,
         author: dict[str, str] | None = None,
         start_branch: str | None = None,
+        start_sha: str | None = None,
     ) -> str:
         """No API commits on this host (default); override to support it."""
         raise HostingNotSupported(f"{self.name}: commit_files")

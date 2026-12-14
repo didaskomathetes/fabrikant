@@ -1,0 +1,86 @@
+{{- if .Values.chat.enabled }}
+{{- $chat := .Values.chat }}
+{{- $proxy := .Values.egressProxy }}
+{{- $mcpUrl := required "chat.mcpUrl is required when chat.enabled" $chat.mcpUrl }}
+{{- $selector := dict "fabrikant.dev/installation" (toString .Values.installation) "fabrikant.dev/component" "chat-egress-proxy" }}
+# The only way out of chat pods (ADR 0078 "Chat copilot"): a tinyproxy of its own whose allowlist is the chat CLIs'
+# API hosts and the server's chat MCP listener. One proxy per profile rather than one proxy with per-client lists:
+# tinyproxy has one filter per instance, and two instances keep two NetworkPolicies that a reader can check apart.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "steps.chatProxyName" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $selector | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s %s %s" (toJson $chat) (toJson $proxy.image) (include "steps.image" .) | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "steps.podSecurity" . | nindent 8 }}
+      initContainers:
+        - name: config
+          image: {{ include "steps.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "fabrikant.k8s.proxyconfig", "--profile", "chat", "/etc/tinyproxy"]
+          env:
+            - {name: FABRIKANT_NO_ENV_FILE, value: "1"}
+            - {name: FABRIKANT_HOME, value: /tmp}
+            - {name: FABRIKANT_CHAT_MCP_URL, value: {{ $mcpUrl | quote }}}
+            - name: FABRIKANT_CHAT_EGRESS_ALLOWLIST
+              value: {{ join "," $chat.allowlist | quote }}
+          securityContext:
+            {{- include "steps.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml $chat.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/tinyproxy}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: tinyproxy
+          image: {{ $proxy.image | quote }}
+          command: ["tinyproxy", "-d", "-c", "/etc/tinyproxy/tinyproxy.conf"]
+          securityContext:
+            {{- include "steps.containerSecurity" . | nindent 12 }}
+          ports:
+            - {name: proxy, containerPort: 8888}
+          readinessProbe:
+            tcpSocket: {port: proxy}
+            periodSeconds: 30
+          resources:
+            {{- toYaml $chat.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/tinyproxy, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          emptyDir: {sizeLimit: 1Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "steps.chatProxyName" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+  ports:
+    - {name: proxy, port: {{ $proxy.port }}, targetPort: proxy}
+{{- end }}

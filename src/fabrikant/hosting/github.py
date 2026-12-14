@@ -15,27 +15,52 @@ for reviews.
 from __future__ import annotations
 
 import base64
+import contextlib
 import re
 import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, NoReturn
 
 from .. import gitops
+from ..failures import is_auth_rejection
 from .base import (
     Comment,
     CompareResult,
+    EnqueueRejected,
     FileChange,
     HostingConfigError,
+    HostingError,
+    HostingRefused,
     Issue,
+    MergeQueue,
+    MergeQueueEntry,
+    MergeQueueStatus,
     Provider,
     PullRequest,
+    PushCredential,
     RepoRef,
+    RequiredChecks,
+    Review,
+    SignedPush,
 )
 from .registry import register_provider
 
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
 _GITHUB_URL = re.compile(r"^(?:https?://|git@)(?:[^@/]+@)?(?P<host>github\.com)[:/](?P<path>.+?)(?:\.git)?/?$")
+
+
+def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
+    """Translate a rejected credential into the port error; other HTTP errors pass through.
+
+    A rate-limited 403 is not a rejected credential and keeps its HTTP error, so the retry
+    classification still treats it as transient. The host's diagnostic body travels on the
+    port error (``detail``): core callers never read the raw response."""
+    if is_auth_rejection(error.code, error.headers):
+        with contextlib.suppress(Exception):  # body read is best-effort
+            detail = error.read().decode(errors="replace")[:300]
+        raise HostingRefused(int(error.code), str(error), detail) from error
+    raise error
 
 
 def _label_names(raw: dict) -> list[str]:
@@ -78,6 +103,13 @@ def _issue_from(raw: dict) -> Issue:
     )
 
 
+def _is_from_fork(head: dict, base: dict) -> bool:
+    """True unless head and base are known to be the same repository (a deleted fork has no head repo)."""
+    source = str((head.get("repo") or {}).get("full_name") or "")
+    target = str((base.get("repo") or {}).get("full_name") or "")
+    return not source or source.lower() != target.lower()
+
+
 def _pr_from(raw: dict) -> PullRequest:
     head = raw.get("head") or {}
     base = raw.get("base") or {}
@@ -93,6 +125,9 @@ def _pr_from(raw: dict) -> PullRequest:
         base_ref=str(base.get("ref", "")),
         mergeable=raw.get("mergeable"),
         raw=raw,
+        from_fork=_is_from_fork(head, base),
+        updated_at=str(raw.get("updated_at") or ""),
+        author=str((raw.get("user") or {}).get("login", "")),
     )
 
 
@@ -119,8 +154,193 @@ def _file_from(raw: dict) -> FileChange:
     )
 
 
-class GitHubProvider(Provider):
-    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers."""
+def _review_from(raw: dict) -> Review:
+    user = raw.get("user") or {}
+    return Review(
+        author=str(user.get("login", "")),
+        body=str(raw.get("body") or ""),
+        state=str(raw.get("state", "") or ""),
+        submitted_at=str(raw.get("submitted_at", "") or ""),
+        raw=raw,
+    )
+
+
+# -- merge queue (GraphQL; field names from docs.github.com/en/graphql/reference) ----------------------------------
+REMOVED_REASON_MERGED = "merged"  # GitHub also logs a removal when the queue merged the pull request
+_REMOVED_EVENT = "RemovedFromMergeQueueEvent"
+_ADDED_EVENT = "AddedToMergeQueueEvent"
+_HEAD_CHANGE_EVENTS = frozenset({"PullRequestCommit", "HeadRefForcePushedEvent"})
+_NO_REASON = "no reason given"
+
+# The recent queue events and head changes of the pull request (oldest first). A removal is "for the current head"
+# only when no commit or force push lies between the pull request's last addition to the queue and the removal:
+# GitHub also dequeues a queued pull request *because* someone pushed to it, and that removal is not a verdict on
+# the new head.
+_TIMELINE_WINDOW = 20
+_MERGE_QUEUE_STATUS_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+      merged
+      mergeQueueEntry {{ state position }}
+      timelineItems(last: {_TIMELINE_WINDOW}, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT,
+                                               PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {{
+        nodes {{ __typename ... on RemovedFromMergeQueueEvent {{ reason }} }}
+      }}
+    }}
+  }}
+}}
+"""
+# The queue a branch requires, from either source (a ruleset's `merge_queue` rule or classic branch protection's
+# "Require merge queue"): `null` when merges into the branch go directly. The rules API only sees rulesets.
+_MERGE_QUEUE_QUERY = """
+query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: $branch) { configuration { mergeMethod checkResponseTimeout } }
+  }
+}
+"""
+_PR_ID_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } }
+}
+"""
+# No `jump`: fabrikant never puts a pull request in front of others.
+_ENQUEUE_MUTATION = """
+mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
+    mergeQueueEntry { state position }
+  }
+}
+"""
+
+
+# -- required checks (GraphQL `statusCheckRollup` of the head; `isRequired` needs no admin permission) -----------
+# The first `_CHECKS_WINDOW` check runs and statuses of the head: a repository with more checks on one commit is
+# read partially (a red required check beyond the window is then found by the merge API instead).
+_CHECKS_WINDOW = 100
+_REQUIRED_CHECKS_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+      commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {_CHECKS_WINDOW}) {{ nodes {{
+        __typename
+        ... on CheckRun {{ name status conclusion isRequired(pullRequestNumber: $number) }}
+        ... on StatusContext {{ context state isRequired(pullRequestNumber: $number) }}
+      }} }} }} }} }}
+    }}
+  }}
+}}
+"""
+_CHECK_RUN_COMPLETED = "COMPLETED"  # CheckStatusState: any other status is still running
+# CheckConclusionState values that are a red result. CANCELLED is not: a superseded run (a concurrency group) is
+# cancelled while its successor runs; STALE/NEUTRAL/SKIPPED are not red either.
+_CHECK_RUN_FAILED = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+_STATUS_FAILED = frozenset({"FAILURE", "ERROR"})  # StatusState
+_STATUS_PENDING = frozenset({"PENDING", "EXPECTED"})
+
+
+def _check_state(node: dict) -> tuple[str, bool, bool]:
+    """(name, failed, pending) of one ``statusCheckRollup`` context (a ``CheckRun`` or a ``StatusContext``)."""
+    if node.get("__typename") == "StatusContext":
+        state = str(node.get("state") or "")
+        return str(node.get("context") or ""), state in _STATUS_FAILED, state in _STATUS_PENDING
+    pending = str(node.get("status") or "") != _CHECK_RUN_COMPLETED
+    return str(node.get("name") or ""), not pending and str(node.get("conclusion") or "") in _CHECK_RUN_FAILED, pending
+
+
+def _required_checks_from(pr: dict) -> RequiredChecks:
+    """``PullRequest.commits(last: 1)`` with its ``statusCheckRollup`` → :class:`RequiredChecks`.
+
+    A check that runs again (a re-run) is pending, not failed, even when an earlier run of it is red."""
+    nodes = ((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}
+    commit = nodes.get("commit") or {}
+    contexts = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
+    failed: set[str] = set()
+    pending: set[str] = set()
+    for node in contexts:
+        if not isinstance(node, dict) or node.get("isRequired") is not True:
+            continue
+        name, is_failed, is_pending = _check_state(node)
+        if is_failed:
+            failed.add(name)
+        if is_pending:
+            pending.add(name)
+    return RequiredChecks(
+        head_sha=str(commit.get("oid") or ""),
+        failed=tuple(sorted(failed - pending)),
+        pending=tuple(sorted(pending)),
+    )
+
+
+def _graphql_errors(res: Any) -> str:
+    """The GraphQL ``errors`` of a response as one line ("" when there are none)."""
+    errors = res.get("errors") if isinstance(res, dict) else None
+    if not errors:
+        return ""
+    return "; ".join(str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors)
+
+
+def _entry_from(raw: Any) -> MergeQueueEntry | None:
+    if not isinstance(raw, dict) or not raw.get("state"):
+        return None
+    position = raw.get("position")
+    return MergeQueueEntry(state=str(raw["state"]), position=position if type(position) is int else None)
+
+
+def _merge_queue_from(raw: Any) -> MergeQueue | None:
+    """``Repository.mergeQueue`` → :class:`MergeQueue` (``None``: the branch has no queue)."""
+    if not isinstance(raw, dict):
+        return None
+    config = raw.get("configuration") or {}
+    timeout = config.get("checkResponseTimeout")
+    return MergeQueue(
+        merge_method=str(config.get("mergeMethod") or "").lower(),
+        check_timeout_minutes=timeout if type(timeout) is int else None,
+    )
+
+
+def _removal_reason(nodes: list) -> str:
+    """The reason of a removal that applies to the current head ("" = none): the last timeline item is a removal
+    and, going back, the pull request's addition to the queue comes before any commit or force push."""
+    items = [n for n in nodes if isinstance(n, dict)]
+    if not items or items[-1].get("__typename") != _REMOVED_EVENT:
+        return ""
+    for item in reversed(items[:-1]):
+        kind = item.get("__typename")
+        if kind == _ADDED_EVENT:
+            break
+        if kind in _HEAD_CHANGE_EVENTS:
+            return ""  # the push dequeued it: a new head, not a verdict on it
+    reason = str(items[-1].get("reason") or "").strip()
+    return "" if reason.lower() == REMOVED_REASON_MERGED else reason or _NO_REASON
+
+
+def _status_from(pr: dict) -> MergeQueueStatus:
+    entry = _entry_from(pr.get("mergeQueueEntry"))
+    merged = pr.get("merged") is True
+    nodes = (pr.get("timelineItems") or {}).get("nodes") or []
+    reason = "" if entry is not None or merged else _removal_reason(nodes)
+    return MergeQueueStatus(entry=entry, merged=merged, removed_reason=reason)
+
+
+# What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
+PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
+
+
+def _app_jwt_api(method: str, url: str, jwt: str, payload: dict | None) -> dict:
+    """GitHub REST call authenticated as the app itself (JWT, ``Bearer`` scheme)."""
+    return gitops._gh_api(method, url, jwt, payload, scheme="Bearer")
+
+
+class GitHubProvider(Provider, SignedPush):
+    """GitHub adapter (default provider). Wraps the existing ``gitops`` helpers.
+
+    :class:`SignedPush`: the push identity is a GitHub App (:mod:`fabrikant.ghapp`) whose installation token is
+    minted per push, narrowed to the repository and :data:`PUSH_PERMISSIONS`; the commit is rebuilt through the
+    Git Data API, so GitHub signs it."""
+
+    sends_dependency_summary = True
 
     name = "github"
     HOST = "github.com"
@@ -139,7 +359,10 @@ class GitHubProvider(Provider):
     def _api(self, method: str, path: str, payload: dict | None = None) -> Any:
         # 4-arg call (no ``accept``): the diff endpoint uses ``accept`` and goes through
         # ``gitops._gh_diff`` directly, so the common path keeps the historical signature.
-        return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        try:
+            return gitops._gh_api(method, f"{self.API}{path}", self._token(), payload)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
@@ -235,15 +458,86 @@ class GitHubProvider(Provider):
         payload = {"expected_head_sha": expected_head_sha} if expected_head_sha else {}
         self._api("PUT", f"/repos/{ref}/pulls/{number}/update-branch", payload)
 
+    # -- merge queue -----------------------------------------------------------
+    def merge_queue(self, ref, branch):
+        repo = self._graphql(_MERGE_QUEUE_QUERY, self._repo_vars(ref) | {"branch": branch}).get("repository")
+        if not isinstance(repo, dict):
+            raise HostingError(f"{ref}: repository not found")
+        return _merge_queue_from(repo.get("mergeQueue"))
+
+    def merge_queue_status(self, ref, number):
+        pr = self._pull_request_node(ref, number, _MERGE_QUEUE_STATUS_QUERY)
+        return _status_from(pr)
+
+    def enqueue_pr(self, ref, number, *, expected_head_sha):
+        pr_id = str(self._pull_request_node(ref, number, _PR_ID_QUERY).get("id") or "")
+        if not pr_id:
+            raise HostingError(f"{ref}#{number}: pull request not found")
+        res = self._api(
+            "POST", "/graphql", {"query": _ENQUEUE_MUTATION, "variables": {"id": pr_id, "head": expected_head_sha}}
+        )
+        errors = _graphql_errors(res)
+        if errors:  # moved head, not mergeable, missing review, ...: GitHub answers 200 with `errors`
+            raise EnqueueRejected(errors)
+        payload = ((res or {}).get("data") or {}).get("enqueuePullRequest") or {}
+        return _entry_from(payload.get("mergeQueueEntry")) or MergeQueueEntry(state="QUEUED")
+
+    def required_checks(self, ref, number):
+        return _required_checks_from(self._pull_request_node(ref, number, _REQUIRED_CHECKS_QUERY))
+
+    def _repo_vars(self, ref: str) -> dict[str, Any]:
+        r = self.parse_repo(ref)
+        return {"owner": r.owner, "name": r.name}
+
+    def _graphql(self, query: str, variables: dict[str, Any]) -> dict:
+        """The ``data`` of a GraphQL query; GraphQL ``errors`` (GitHub answers them with 200) → :class:`HostingError`."""
+        res = self._api("POST", "/graphql", {"query": query, "variables": variables})
+        errors = _graphql_errors(res)
+        if errors:
+            raise HostingError(f"GraphQL: {errors}")
+        data = res.get("data") if isinstance(res, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    def _pull_request_node(self, ref: str, number: int, query: str) -> dict:
+        repo = self._graphql(query, self._repo_vars(ref) | {"number": int(number)}).get("repository") or {}
+        pr = repo.get("pullRequest") if isinstance(repo, dict) else None
+        if not isinstance(pr, dict):
+            raise HostingError(f"{ref}#{number}: pull request not found")
+        return pr
+
     def pr_files(self, ref, number):
         items = self._api("GET", f"/repos/{ref}/pulls/{number}/files")
         return _parse_list(items, _file_from)
 
     def pr_diff(self, ref, number):
-        return gitops._gh_diff(ref, number, self._token())
+        try:
+            return gitops._gh_diff(ref, number, self._token())
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
 
-    def post_review(self, ref, number, *, event, body=""):
-        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", {"event": event, "body": body})
+    def post_review(self, ref, number, *, event, body="", commit_id="", comments=None):
+        payload: dict[str, Any] = {"event": event, "body": body}
+        if commit_id:  # head binding: tie the review to the reviewed commit
+            payload["commit_id"] = commit_id
+        if comments:
+            payload["comments"] = comments
+        self._api("POST", f"/repos/{ref}/pulls/{number}/reviews", payload)
+
+    def list_reviews(self, ref, number):
+        items = self._api("GET", f"/repos/{ref}/pulls/{number}/reviews")
+        return _parse_list(items, _review_from)
+
+    def authenticated_login(self) -> str:
+        return str(self._api("GET", "/user").get("login", ""))
+
+    def default_branch(self, ref: str) -> str:
+        return str((self._api("GET", f"/repos/{ref}") or {}).get("default_branch") or "")
+
+    def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
+        # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
+        # `administration: read`, which the builder app does not have).
+        rules = self._api("GET", f"/repos/{ref}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        return frozenset(str(r.get("type")) for r in rules or [] if isinstance(r, dict) and r.get("type"))
 
     def compare(self, ref, base, head):
         res = self._api(
@@ -262,7 +556,10 @@ class GitHubProvider(Provider):
 
     # -- native issue dependencies (GitHub-only) -----------------------------
     def issue_dependencies(self, ref, number, *, kind="blocked_by"):
-        items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        try:
+            items = gitops._gh_dependencies(ref, number, self._token(), kind)
+        except urllib.error.HTTPError as e:
+            _normalize_http_error(e)
         return [_issue_from(it) for it in (items or [])]
 
     def add_issue_dependency(self, ref, number, *, blocker_id):
@@ -272,15 +569,18 @@ class GitHubProvider(Provider):
         self._api("DELETE", f"/repos/{ref}/issues/{number}/dependencies/blocked_by/{blocker_id}")
 
     # -- API commits (commit_via: api) ---------------------------------------
-    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None):
+    def commit_files(self, ref, branch, message, files, *, author=None, start_branch=None, start_sha=None):
         """Commit ``files`` to ``branch`` via the Git Data API (blobs → tree → commit → ref).
 
         Returns the new commit SHA. GitHub signs commits created by an app this way
-        (``commit_via: api``, ADR 0010). If ``branch`` does not exist and
-        ``start_branch`` is given, the new branch is based on ``start_branch``.
+        (``commit_via: api``, ADR 0010). If ``branch`` does not exist, the new branch is
+        based on the commit ``start_sha``, else on ``start_branch``.
         """
         head = self._branch_head(ref, branch)
-        if head is None and start_branch:
+        exists = head is not None
+        if not exists and start_sha:
+            head = start_sha
+        elif not exists and start_branch:
             head = self._branch_head(ref, start_branch)
         base_tree = self._commit_tree(ref, head) if head else ""
         entries: list[dict[str, Any]] = []
@@ -302,8 +602,15 @@ class GitHubProvider(Provider):
         if author:
             payload["author"] = author
         commit = self._api("POST", "/git/commits", payload)
-        self._set_ref(ref, branch, commit["sha"], exists=head is not None)
+        self._set_ref(ref, branch, commit["sha"], exists=exists)  # a new branch: created, not moved
         return str(commit["sha"])
+
+    def delete_branch(self, ref, branch):
+        try:
+            self._api("DELETE", f"/repos/{ref}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 422):  # already gone
+                raise
 
     def _branch_head(self, ref: str, branch: str) -> str | None:
         try:
@@ -323,6 +630,28 @@ class GitHubProvider(Provider):
             self._api("PATCH", path, {"sha": sha, "force": False})
         else:
             self._api("POST", f"/repos/{ref}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    # -- signed push as a separate identity (ADR proposal 0078) -------------
+    def scoped_push_credential(self, repo: str, identity: str) -> PushCredential:
+        from .. import ghapp  # stdlib-only module, imported where used
+        from ..secrets import register_secret
+
+        try:
+            app = ghapp.AppIdentity.from_env(identity)
+        except LookupError as e:
+            raise HostingConfigError(f"push identity {identity!r} is not configured: missing {e}") from e
+        ref = self.parse_repo(repo)
+        token = ghapp.mint_installation_token(app, _app_jwt_api, repositories=[ref.name], permissions=PUSH_PERMISSIONS)
+        register_secret(token)  # masked in every log line from here on
+        return PushCredential(identity=identity, repo=ref.slug, token=token)
+
+    def push_commit(self, root, repo, branch, commit, *, base, create, credential):
+        from ..apicommit import ApiPusher  # apicommit imports the hosting package
+
+        if credential.repo != self.parse_repo(repo).slug:
+            raise HostingConfigError(f"credential for {credential.repo} used for {repo}")
+        pusher = ApiPusher(root, credential.repo, credential.token)
+        return pusher.push_commit(branch, commit, base=base, create=create).sha
 
 
 def _github_factory(repo: str | None, spec: dict, role: str) -> Provider:

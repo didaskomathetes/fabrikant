@@ -36,7 +36,7 @@ a different run moves the mark to the new run.
 ### 2. Show baselines
 
 ```sh
-fabrikant golden show <project> [--name N]
+fabrikant golden show <project> [<name>]
 ```
 
 Lists the goldens of a project (name, loop, baseline run, `spec_hash`,

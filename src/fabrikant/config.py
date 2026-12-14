@@ -10,14 +10,19 @@ from __future__ import annotations
 
 import hashlib
 import os
-import sys
+import re
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
 from .i18n import t
+
+# The canonical GitHub host (provider selection, git authentication).
+GITHUB_HOST = "github.com"
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -26,8 +31,25 @@ SCRIPTS_DIR = PACKAGE_DIR / "scripts"
 _CHECKOUT_ROOT = PACKAGE_DIR.parent.parent
 APP_DIR_NAME = "fabrikant"
 ENV_FILE_NAME = "fabrikant.env"
+
+
+def user_home() -> Path:
+    """The user's home directory, or a clear error if there is none.
+
+    The default paths (env file, data, worktrees) are derived from it when the module is imported, so a
+    missing home (no `HOME`, no passwd entry — e.g. a container with an arbitrary UID) cannot be deferred:
+    set `HOME`, or set `FABRIKANT_HOME`, `FABRIKANT_ENV_FILE` and `XDG_STATE_HOME` explicitly."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError) as exc:  # no HOME and no passwd entry
+        raise RuntimeError(
+            "fabrikant: cannot determine the home directory (HOME is unset and the user has no passwd entry); "
+            "set HOME, or FABRIKANT_HOME, FABRIKANT_ENV_FILE and XDG_STATE_HOME"
+        ) from exc
+
+
 # Default location of the operator's env file (tokens); overridable via FABRIKANT_ENV_FILE.
-DEFAULT_ENV_FILE = str(Path.home() / ".config" / "fabrikant" / ENV_FILE_NAME)
+DEFAULT_ENV_FILE = str(user_home() / ".config" / "fabrikant" / ENV_FILE_NAME)
 
 
 def is_source_checkout(root: Path) -> bool:
@@ -36,7 +58,7 @@ def is_source_checkout(root: Path) -> bool:
 
 
 def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, cwd: Path | None = None) -> Path:
-    """Writable installation home (runs, state, sessionlog, `fabrikant.env`), ADR 0069.
+    """Writable installation home (run logs, state incl. the default SQLite run store, `fabrikant.env`), ADR 0069.
 
     `FABRIKANT_HOME` wins; then a directory scaffolded by `fabrikant init` (the cwd holds a `fabrikant.env`);
     a source checkout uses its own root (legacy/dev mode); an installed wheel falls back to
@@ -50,7 +72,7 @@ def default_home(env: Mapping[str, str], checkout_root: Path = _CHECKOUT_ROOT, c
     if is_source_checkout(checkout_root):
         return checkout_root
     data_home = env.get("XDG_DATA_HOME", "").strip()
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = Path(data_home).expanduser() if data_home else user_home() / ".local" / "share"
     return base / APP_DIR_NAME
 
 
@@ -62,12 +84,23 @@ FABRIKANT_HOME = default_home(os.environ)
 NO_ENV_FILE_VAR = "FABRIKANT_NO_ENV_FILE"
 
 
+# Rotating credential keys that must NOT be copied into os.environ at import time. They are
+# read fresh from the token file on every use (gitops._gh_token_safe); a value cached here at
+# startup would go stale (a 1h installation token) and shadow the refreshed file (Issue #312).
+# Defined here (not imported from gitops) to avoid a circular import: gitops imports config.
+_ROTATING_TOKEN_KEYS = frozenset({"GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN"})
+
+
 def _load_env_file(p: Path):
     """fabrikant.env: KEY=VALUE lines (os.environ wins).
 
     Explicitly UTF-8: loading runs on every `import fabrikant` — under
     `LC_ALL=C` (container, systemd) the default encoding would be ASCII and
     non-ASCII bytes in the file would crash the import.
+
+    Rotating token keys (:data:`_ROTATING_TOKEN_KEYS`) are skipped: they are resolved from the
+    token file on every use, so caching them here at startup would freeze a 1h installation
+    token and shadow the file that an external refresh keeps updating (Issue #312).
     """
     if os.environ.get(NO_ENV_FILE_VAR) or not p.is_file():
         return
@@ -76,7 +109,10 @@ def _load_env_file(p: Path):
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        k = k.strip()
+        if k in _ROTATING_TOKEN_KEYS:
+            continue
+        os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
 # Load before all env-dependent constants: e.g. FABRIKANT_DATA also takes effect from fabrikant.env.
@@ -119,9 +155,9 @@ def default_worktrees_dir(home: Path, env: Mapping[str, str]) -> Path:
     if state_home:
         base = Path(state_home).expanduser()
         if not base.is_absolute():  # XDG spec: absolute; relative → defensively anchored to $HOME
-            base = Path.home() / base
+            base = user_home() / base
     else:
-        base = Path.home() / XDG_STATE_DEFAULT
+        base = user_home() / XDG_STATE_DEFAULT
     return base / "fabrikant" / "worktrees" / install_id(home)
 
 
@@ -150,6 +186,11 @@ TEMPLATE_SUFFIX = ".loop.yaml"
 WORKTREE_LEASE_SUFFIX = ".lease"
 WORKTREE_LEASE_HEARTBEAT_S = 30.0
 WORKTREE_LEASE_TIMEOUT_S = 300.0
+# Run liveness lease: every running run holds `<STATE_DIR>/run-leases/<project>/<run_id>.lease`
+# and a heartbeat row in the store (`run_leases` table) with the worktree lease's heartbeat
+# cadence and timeout, so a starting server/MCP process reaps only runs whose owner process
+# is gone — also when owner and reaper share only the database, not this host (ADR 0075 stage 2).
+RUN_LEASES_DIRNAME = "run-leases"
 
 DEFAULT_PORT = 8321
 PORT_ENV = "FABRIKANT_PORT"
@@ -211,6 +252,10 @@ ALERT_REASON_CAP = 200
 ALERT_LOOKUP_MAX_PAGES = 50
 # Alert (notify): redact log_tail pattern-based before sending (ADR 0026).
 ALERT_LOG_REDACTION = True
+# Operator-defined redaction patterns for alert texts (secrets.redact_alert_text): one regex per
+# line or `;`-separated; every match is replaced with `[REDACTED]` before an alert is posted
+# (e.g. the operator's own subdomain). Invalid patterns are skipped with a warning.
+REDACT_PATTERNS_ENV = "FABRIKANT_REDACT_PATTERNS"
 STEP_TYPES = (
     "shell",
     "git",
@@ -253,43 +298,32 @@ WORKTREE_STEP_TYPES = ("git", "pr", "agent", "review", "pr_review")
 # Workdir for loops without worktree: empty directory per run (ADR 0020).
 SCRATCH_DIR = STATE_DIR / "scratch"
 
-# Run store (ADR 0034): backend and DB URL, read at call time (tests set the env).
-# Default `sql` (switch #278, existing data via `fabrikant migrate-runs`); `json` = old run-JSON storage.
+# Run store (ADR 0034): the SQL store is the only backend (the JSON backend was removed, #62).
+# A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` fails at startup instead of pretending
+# an empty history.
 RUN_STORE_ENV = "FABRIKANT_RUN_STORE"
-RUN_STORE_JSON = "json"
-RUN_STORE_SQL = "sql"
-RUN_STORE_BACKENDS = (RUN_STORE_JSON, RUN_STORE_SQL)
+SESSIONLOG_ENV = "FABRIKANT_SESSIONLOG"
+# Removed variable → its rejection text for a leftover value (each points at `fabrikant migrate-runs`).
+REMOVED_RUN_STORE_ENVS: dict[str, Callable[[str], str]] = {
+    RUN_STORE_ENV: lambda value: t("config.run_store_env_removed", env=RUN_STORE_ENV, value=value),
+    SESSIONLOG_ENV: lambda value: t("config.sessionlog_env_removed", env=SESSIONLOG_ENV, value=value),
+}
 DB_URL_ENV = "FABRIKANT_DB_URL"
 DB_FILENAME = "fabrikant.db"
 # SQLite: wait this long (ms) for a write lock of another process instead of failing immediately.
 SQLITE_BUSY_TIMEOUT_MS = 10_000
 
 
-def run_store_backend() -> str:
-    """Active run store backend from ``FABRIKANT_RUN_STORE`` (default ``sql``); unknown → ValueError."""
-    backend = os.environ.get(RUN_STORE_ENV, RUN_STORE_SQL).strip().lower() or RUN_STORE_SQL
-    if backend not in RUN_STORE_BACKENDS:
-        raise ValueError(
-            t("config.expected_one_of", v1=RUN_STORE_ENV, backend=backend, v3=", ".join(RUN_STORE_BACKENDS))
-        )
-    return backend
+def reject_run_store_env() -> None:
+    """Fail when a removed run-store variable (``REMOVED_RUN_STORE_ENVS``) is still set (#62).
 
-
-def run_store_deprecation() -> str | None:
-    """Warning for the deprecated JSON backend (removal: #62), or None if it isn't selected.
-
-    Reads the raw value, so that an unknown value is still only reported when the store is used.
-    """
-    if os.environ.get(RUN_STORE_ENV, "").strip().lower() != RUN_STORE_JSON:
-        return None
-    return t("config.run_store_json_deprecated", env=RUN_STORE_ENV, value=RUN_STORE_JSON)
-
-
-def warn_deprecated_run_store() -> None:
-    """Print :func:`run_store_deprecation` to stderr (stdout carries command output and MCP messages)."""
-    warning = run_store_deprecation()
-    if warning:
-        print(f"⚠ {warning}", file=sys.stderr)
+    Any non-blank value fails — including ``FABRIKANT_RUN_STORE=sql`` (the default, so setting it is
+    redundant) — with a pointer to ``fabrikant migrate-runs`` for history that was never imported.
+    The CLI exempts that command: the escape hatch the hint points at must not be blocked by the guard."""
+    for env, rejection in REMOVED_RUN_STORE_ENVS.items():
+        value = os.environ.get(env, "").strip()
+        if value:
+            raise ValueError(rejection(value))
 
 
 def db_url() -> str:
@@ -341,6 +375,22 @@ def configured_workers() -> int:
     return int(os.environ.get("FABRIKANT_WORKERS", str(DEFAULT_WORKERS)))
 
 
+DEFAULT_SYSTEM_WORKERS = (
+    2  # Concurrency cap of the system lane (`lane: system`), overridable via FABRIKANT_SYSTEM_WORKERS
+)
+# Launcher shutdown: wait this long for running system-lane work (queued work is dropped). Clearly shorter than the
+# pod's grace period (Helm `terminationGracePeriodSeconds`, default 30 s) so killing the step process groups
+# afterwards still happens before SIGKILL; tests/test_system_lane.py checks the margin.
+SYSTEM_LANE_DRAIN_S = 20.0
+SHUTDOWN_KILL_MARGIN_S = 10.0  # grace period left after the drain for killing step processes and exiting
+SYSTEM_LANE_STEP_TIMEOUT_S = 120  # default timeout of shell steps in `lane: system` loops (shell default: 600)
+
+
+def configured_system_workers() -> int:
+    """Concurrency cap of the system lane (FABRIKANT_SYSTEM_WORKERS, default :data:`DEFAULT_SYSTEM_WORKERS`)."""
+    return int(os.environ.get("FABRIKANT_SYSTEM_WORKERS", str(DEFAULT_SYSTEM_WORKERS)))
+
+
 LAUNCHER_ENV = "FABRIKANT_LAUNCHER"
 DEFAULT_LAUNCHER = "inprocess"  # Execution substrate for runs (launcher.registry)
 
@@ -369,3 +419,357 @@ def now_id() -> str:
     # run file. 6 hex digits were not enough (birthday paradox:
     # ~11 % collision at 2000 calls).
     return utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex
+
+
+# --- Registry of environment variables (#105) ------------------------------------------------------
+# Every FABRIKANT_* variable the code reads is listed here: tests/test_env_registry.py fails otherwise,
+# and the table in docs/configuration.md is generated from this list. The registry describes; reading
+# stays where the variable is used.
+
+
+class EnvArea(StrEnum):
+    """Topic of a variable: the section it appears in."""
+
+    GENERAL = "Installation and paths"
+    SERVER = "Server, authentication and API"
+    RUNS = "Runs and run store"
+    AGENTS = "Agent backends"
+    LLM = "LLM providers"
+    SANDBOX = "Agent sandbox and egress proxy"
+    HOSTING = "Code hosting"
+
+
+@dataclass(frozen=True)
+class EnvVar:
+    """One environment variable, or a family of them when the name holds ``<NAME>``."""
+
+    name: str
+    area: EnvArea
+    description: str
+    default: str = ""  # as shown in the docs; "" = unset
+    secret: bool = False  # may hold a credential: never print or log the value
+    internal: bool = False  # set by fabrikant itself or by its tests, not by an operator
+
+    def matches(self, name: str) -> bool:
+        """True if the concrete variable ``name`` is this entry."""
+        pattern = re.escape(self.name).replace("<NAME>", "[A-Z0-9_]+")
+        return re.fullmatch(pattern, name) is not None
+
+
+def find_env_var(name: str) -> EnvVar | None:
+    """Registry entry for a concrete name; an exact entry wins over a ``<NAME>`` family."""
+    exact = next((v for v in ENV_VARS if v.name == name), None)
+    return exact or next((v for v in ENV_VARS if v.matches(name)), None)
+
+
+_G, _S, _R, _A, _L, _X, _H = EnvArea
+ENV_VARS: tuple[EnvVar, ...] = (
+    EnvVar(
+        "FABRIKANT_HOME",
+        _G,
+        "Home of runs and state. Unset: the current directory if it holds `fabrikant.env`, the checkout, or the XDG data directory",
+    ),
+    EnvVar("FABRIKANT_DATA", _G, "Data directory for own specs and templates", "`FABRIKANT_HOME`"),
+    EnvVar("FABRIKANT_PROJECTS_PATH", _G, "Extra spec search path, colon-separated"),
+    EnvVar(
+        "FABRIKANT_WORKTREES", _G, "Root of the run worktrees", "`$XDG_STATE_HOME/fabrikant/worktrees/<installation>`"
+    ),
+    EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
+    EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
+    EnvVar("FABRIKANT_PORT", _S, "Port of `fabrikant serve` (`--port` wins)", "`8321`"),
+    EnvVar(
+        "FABRIKANT_HOST",
+        _S,
+        "Bind address of `fabrikant serve` (`--host` wins); other than loopback needs `FABRIKANT_AUTH`",
+        "`127.0.0.1`",
+    ),
+    EnvVar(
+        "FABRIKANT_URL",
+        _S,
+        "Base URL of the running API, used by the relay dispatcher; when set, links to a decision request in chat "
+        "replies and in comments on PRs and issues (escalations) use it, otherwise comments name the request id",
+        "`http://127.0.0.1:8321`",
+    ),
+    EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
+    EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
+    EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),
+    EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
+    EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
+    EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),
+    EnvVar("FABRIKANT_OIDC_CLIENT_SECRET", _S, "OIDC client secret (required for `oidc`)", secret=True),
+    EnvVar("FABRIKANT_OIDC_REDIRECT_URI", _S, "OIDC redirect URI (required for `oidc`)"),
+    EnvVar("FABRIKANT_OIDC_ROLE_MAP", _S, "`group=role,...` (required for `oidc`)"),
+    EnvVar("FABRIKANT_OIDC_SCOPES", _S, "Requested OIDC scopes", "`openid profile email`"),
+    EnvVar("FABRIKANT_OIDC_GROUPS_CLAIM", _S, "ID token claim that holds the groups", "`groups`"),
+    EnvVar(
+        "FABRIKANT_WEBHOOK_ORIGIN",
+        _S,
+        "Origin (`https://host`) of a tunnel that may call the webhook routes; unset: off",
+    ),
+    EnvVar(
+        "FABRIKANT_DB_URL",
+        _R,
+        "SQLAlchemy URL of the SQL run store (the only backend, #62); may contain a password",
+        "SQLite under the state directory",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_SECRET_KEY",
+        _R,
+        "Key that encrypts stored connection secrets",
+        "a key file under the state directory",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_WORKERS",
+        _R,
+        "Worker pool size for trigger runs (loops with `lane: system` use the system lane instead)",
+        "`4`",
+    ),
+    EnvVar(
+        "FABRIKANT_SYSTEM_WORKERS",
+        _R,
+        "Concurrency cap of the system lane: trigger runs of `lane: system` loops beyond it wait in the lane's "
+        "own queue, never in the worker pool",
+        "`2`",
+    ),
+    EnvVar("FABRIKANT_LAUNCHER", _R, "Substrate that executes runs", "`inprocess`"),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_STORE",
+        _R,
+        "Store of the durable run checkpoints (ADR 0082): `directory` (files next to the run logs) or `database` "
+        "(chunks in the run store); an installation setting, never a spec's",
+        "`database` on Kubernetes, else `directory`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHECKPOINT_DIR",
+        _R,
+        "Root of the `directory` checkpoint store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "the runs directory",
+    ),
+    EnvVar("FABRIKANT_STALE_HOURS", _R, "A run still `running` after this many hours ends as `error`", "`6`"),
+    EnvVar("FABRIKANT_MCP_READONLY", _R, "Truthy: the MCP server offers no writing tools"),
+    EnvVar(
+        "FABRIKANT_MCP_ALLOW_APPROVALS",
+        _R,
+        "Deprecated, no effect: agents never decide run gates (ADR 0078); accepted with a warning",
+    ),
+    EnvVar("FABRIKANT_MCP_ALLOW_SPEC_WRITE", _R, "Truthy: MCP clients may create `spec_change` decision requests"),
+    EnvVar(
+        "FABRIKANT_REDACT_PATTERNS",
+        _R,
+        "Extra redaction patterns for alert texts (slack/webhook/issue): one regex per line or `;`-separated; "
+        "matches are replaced with `[REDACTED]` before an alert is posted (e.g. own subdomains)",
+    ),
+    EnvVar("FABRIKANT_AGENT_BACKEND", _A, "Agent backend when a step names none"),
+    EnvVar("FABRIKANT_AGENT_ENDPOINT", _A, "Endpoint of the agent server (opencode)"),
+    EnvVar("FABRIKANT_AGENT_MODEL", _A, "Model when a step names none"),
+    EnvVar("FABRIKANT_AGENT_USERNAME", _A, "User name for the agent server"),
+    EnvVar("FABRIKANT_AGENT_PASSWORD", _A, "Password for the agent server", secret=True),
+    EnvVar(
+        "FABRIKANT_AGENT_STALE_AFTER",
+        _A,
+        "Seconds without progress before a session counts as stale (`stale_after` of the step wins)",
+        "`900`",
+    ),
+    EnvVar("FABRIKANT_AGENT_ENV_EXTRA", _A, "Comma-separated names of further variables passed to agent processes"),
+    EnvVar(
+        "FABRIKANT_CODEX_SANDBOX",
+        _A,
+        "Sandbox mode of the `codex` CLI (`sandbox` of the step wins)",
+        "`workspace-write`",
+    ),
+    EnvVar("FABRIKANT_COPILOT_TOOLS", _A, "Tools the `copilot` CLI may use (`tools` of the step wins)"),
+    EnvVar("FABRIKANT_FETCH_DETECTORS", _A, "Comma-separated injection detectors of `fabrikant fetch`", "`regex`"),
+    EnvVar("FABRIKANT_LLM_PROVIDERS", _L, "Comma-separated names of the LLM providers"),
+    EnvVar("FABRIKANT_LLM_<NAME>_URL", _L, "Endpoint of an HTTP provider"),
+    EnvVar("FABRIKANT_LLM_<NAME>_CLI", _L, "Command-line provider instead of a URL"),
+    EnvVar("FABRIKANT_LLM_<NAME>_MODEL", _L, "Model of the provider"),
+    EnvVar("FABRIKANT_LLM_<NAME>_KEY", _L, "API key of an HTTP provider", secret=True),
+    EnvVar(
+        "FABRIKANT_LLM_<NAME>_SUBSCRIPTION",
+        _L,
+        "Any value declares the connection's opencode account a subscription (Go) login — the "
+        "sandboxed opencode backend records runs on a built-in `opencode` connection as "
+        "`subscription` billing (the sandbox has no opencode login of its own)",
+    ),
+    EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
+    EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
+    EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_URL",
+        _L,
+        "Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs "
+        "authentication)",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_LISTEN",
+        _L,
+        "`host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' "
+        "network; needs authentication",
+    ),
+    EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_RUNTIME",
+        _X,
+        "Where sandboxed executions run: `docker` or `kubernetes` (needs `FABRIKANT_SANDBOX=1`)",
+        "`docker`",
+    ),
+    EnvVar("FABRIKANT_K8S_NAMESPACE", _X, "Kubernetes runtime: namespace of the execution pods (required)"),
+    EnvVar(
+        "FABRIKANT_K8S_CONTEXT", _X, "Kubernetes runtime: kubeconfig context", "in-cluster, else the current context"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_PROXY_URL", _X, "Kubernetes runtime: egress proxy `http://host:port` (required with isolation)"
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_NETWORK_ISOLATION",
+        _X,
+        "Kubernetes runtime: `required` (isolation gate and proxy) or `off` (clusters without NetworkPolicies)",
+        "`required`",
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_UNREACHABLE",
+        _X,
+        "Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_MCP",
+        _X,
+        "Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_CHAT_PROXY_URL",
+        _X,
+        "Kubernetes runtime: the chat egress proxy `http://host:port` of the step chart's chat profile (chat CLI pods)",
+    ),
+    EnvVar("FABRIKANT_K8S_GATE_IMAGE", _X, "Kubernetes runtime: image with `python3` for the isolation gate"),
+    EnvVar(
+        "FABRIKANT_NETCHECK_PROXY",
+        _X,
+        "Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec",
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_STARTUP_TIMEOUT", _X, "Kubernetes runtime: seconds until an execution pod must run", "`300`"),
+    EnvVar("FABRIKANT_K8S_MAX_SECONDS", _X, "Kubernetes runtime: upper bound of a pod's lifetime", "`21600`"),
+    EnvVar(
+        "FABRIKANT_K8S_INSTALLATION",
+        _X,
+        "Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required)",
+    ),
+    EnvVar(
+        "FABRIKANT_EXECUTION_ENV_<NAME>",
+        _X,
+        "Kubernetes runtime: the execution environment in the client process, kept apart from its own settings",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
+    EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_IMAGE_<NAME>",
+        _X,
+        "Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; "
+        "`godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name "
+        "images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09)",
+    ),
+    EnvVar("FABRIKANT_SANDBOX_MEMORY", _X, "Memory limit per container", "`4g`"),
+    EnvVar("FABRIKANT_SANDBOX_CPUS", _X, "CPU limit per container", "`2`"),
+    EnvVar("FABRIKANT_SANDBOX_PIDS_LIMIT", _X, "Process limit per container", "`512`"),
+    EnvVar(
+        "FABRIKANT_SANDBOX_WORK_SIZE", _X, "Size of the working clone's tmpfs, counted against the memory limit", "`2g`"
+    ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_TMP_SIZE",
+        _X,
+        "Size of the container's /tmp volume (test runners write temp files there)",
+        "`1g`",
+    ),
+    EnvVar("FABRIKANT_SANDBOX_USER", _X, "`uid:gid` inside the container", "the host user; `10001:10001` as root"),
+    EnvVar("FABRIKANT_SANDBOX_NETWORK", _X, "Docker network of the agent containers", "`fabrikant-sandbox`"),
+    EnvVar("FABRIKANT_SANDBOX_SUBNET", _X, "Subnet of the sandbox network", "`172.28.0.0/16`"),
+    EnvVar("FABRIKANT_EGRESS_PORT", _X, "Host port of the egress proxy", "`8899`"),
+    EnvVar("FABRIKANT_EGRESS_IMAGE", _X, "Image of the egress proxy", "tinyproxy, pinned by digest"),
+    EnvVar("FABRIKANT_EGRESS_SUBNET", _X, "Subnet of the egress network", "`172.27.0.0/16`"),
+    EnvVar("FABRIKANT_EGRESS_PROXY_URL", _X, "Proxy URL as the agent containers see it", "the fabrikant egress proxy"),
+    EnvVar("FABRIKANT_EGRESS_ALLOWLIST", _X, "Comma-separated domains allowed in addition to the built-in ones"),
+    EnvVar("FABRIKANT_EGRESS_ALLOWLIST_FILE", _X, "File with further allowed domains"),
+    EnvVar(
+        "FABRIKANT_CHAT_SANDBOX_NETWORK",
+        _X,
+        "Docker network of the chat copilot's CLI containers",
+        "`fabrikant-chat-sandbox`",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_TOKEN",
+        _X,
+        "Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory)",
+        secret=True,
+        internal=True,
+    ),
+    EnvVar("FABRIKANT_CHAT_SANDBOX_SUBNET", _X, "Subnet of the chat sandbox network", "`172.29.0.0/16`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_SUBNET",
+        _X,
+        "Subnet of the chat proxy's bridge; its first address is where the chat MCP listener binds (Docker)",
+        "`172.30.0.0/16`",
+    ),
+    EnvVar("FABRIKANT_CHAT_EGRESS_PORT", _X, "Host port of the chat egress proxy", "`8898`"),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_PROXY_URL",
+        _X,
+        "Proxy URL as the chat containers see it",
+        "the fabrikant chat egress proxy",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_EGRESS_ALLOWLIST",
+        _X,
+        "Comma-separated domains chat containers may reach besides the chat CLIs' API hosts and the MCP host",
+    ),
+    EnvVar("FABRIKANT_ENV_FILE", _H, "Env file with the GitHub tokens", "`~/.config/fabrikant/fabrikant.env`"),
+    EnvVar(
+        "FABRIKANT_COMMIT_VIA", _H, "How commits are pushed: `git` or `api` (the project's `commit_via` wins)", "`git`"
+    ),
+    EnvVar(
+        "FABRIKANT_REVIEWER_LOGIN",
+        _H,
+        "Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do",
+    ),
+    EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
+    EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
+    EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
+    EnvVar(
+        "FABRIKANT_HOSTING",
+        _H,
+        "The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_BASE_URL",
+        _H,
+        "The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_PROJECT_ENV_FILE",
+        _H,
+        "Marks the env file as project-specific for subprocesses of a run",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_PROTECTED_PATHS",
+        _H,
+        "The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: "
+        "`python -m fabrikant.push` enforces them (ADR proposal 0078)",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NO_ENV_FILE",
+        _G,
+        "Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests",
+        internal=True,
+    ),
+)

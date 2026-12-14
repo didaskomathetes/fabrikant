@@ -10,6 +10,7 @@ import pytest
 from fabrikant import gitops
 from fabrikant.hosting import get_provider
 from fabrikant.steps import notify
+from fabrikant.steps.notify import ChannelResult
 
 
 def _record(project: str = "p", loop: str = "l", status: str = "fail", rid: str = "r1") -> dict:
@@ -33,6 +34,71 @@ def test_notify_no_matching_event() -> None:
     assert notify._notify(spec, _record(status="pass")) == []
 
 
+def test_notify_trigger_degraded_is_its_own_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR 0077: the outage alert is the dedicated `trigger_degraded` event — no
+    synthetic run record (no fake run id), the repo and status ride in the payload,
+    and `run_failed`-only subscribers receive nothing."""
+    calls: list[dict] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: calls.append(payload) or (200, "ok"))
+    record = {
+        "id": "",
+        "project": "p",
+        "loop": "l",
+        "status": "fail",
+        "trigger": "on_issue",
+        "failure_kind": "environment",
+        "error": "on_issue poll of o/r failed: HTTP 401 — credentials rejected",
+        "repo": "o/r",
+        "http_status": 401,
+        "event": "trigger_degraded",
+    }
+    sent = notify._notify({"notify": {"webhooks": [{"name": "wh", "url": "https://x"}]}}, record)
+    assert sent and sent[0].ok
+    payload = calls[0]
+    assert payload["event"] == "trigger_degraded"
+    assert payload["lauf"] == "" and payload["repo"] == "o/r" and payload["http_status"] == 401
+    # a subscriber that only wants run alerts does not see outages
+    calls.clear()
+    assert (
+        notify._notify({"notify": {"events": ["run_failed"], "webhooks": [{"name": "wh", "url": "https://x"}]}}, record)
+        == []
+    )
+    assert calls == []
+    # explicitly unsubscribed: no fire either
+    assert (
+        notify._notify(
+            {"notify": {"events": ["run_failed", "run_exhausted"], "webhooks": [{"name": "wh", "url": "https://x"}]}},
+            record,
+        )
+        == []
+    )
+
+
+def test_notify_trigger_degraded_opens_github_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = {
+        "id": "",
+        "project": "p",
+        "loop": "l",
+        "status": "fail",
+        "trigger": "on_pr",
+        "repo": "o/r",
+        "http_status": 403,
+        "event": "trigger_degraded",
+        "error": "credentials rejected",
+    }
+    opened: list[str] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: (200, "ok"))
+    monkeypatch.setattr(
+        notify,
+        "_alert_issue",
+        lambda provider, repo, labels, rec, tail: (
+            opened.append(rec["trigger"]) or ChannelResult("github-issue:201", ok=True)
+        ),
+    )
+    notify._notify({"github": "o/r", "notify": {"github_issue": True}}, record)
+    assert opened == ["on_pr"]
+
+
 def test_notify_slack_and_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
 
@@ -49,8 +115,8 @@ def test_notify_slack_and_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
         }
     }
     sent = notify._notify(spec, _record(status="fail"))
-    assert "slack:200" in sent
-    assert "dd:200" in sent
+    assert ChannelResult("slack:200", ok=True) in sent
+    assert ChannelResult("dd:200", ok=True) in sent
     assert len(calls) == 2
 
 
@@ -65,7 +131,7 @@ def test_notify_slack_dict_form(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = {"notify": {"events": ["run_failed"], "slack": {"url": "https://hooks/x"}}}
     sent = notify._notify(spec, _record(status="fail"))
     assert seen["url"] == "https://hooks/x"
-    assert "slack:201" in sent
+    assert ChannelResult("slack:201", ok=True) in sent
 
 
 def test_notify_github_issue(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,7 +143,7 @@ def test_notify_github_issue(monkeypatch: pytest.MonkeyPatch) -> None:
         "github": "o/r",
     }
     sent = notify._notify(spec, _record(status="error"))
-    assert "issue#42" in sent
+    assert ChannelResult("issue#42", ok=True) in sent
 
 
 def test_notify_github_issue_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,7 +156,7 @@ def test_notify_github_issue_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gitops, "_gh_api", _boom)
     spec = {"notify": {"events": ["run_failed"], "github_issue": True}, "github": "o/r"}
     sent = notify._notify(spec, _record(status="fail"))
-    assert any(s.startswith("issue:error") for s in sent)
+    assert any(r.label.startswith("issue:error") and not r.ok for r in sent)
 
 
 def test_notify_github_issue_programming_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +185,7 @@ def test_notify_github_issue_api_error_becomes_channel_entry(monkeypatch: pytest
 
     monkeypatch.setattr(notify, "_alert_issue", _api_err)
     spec = {"notify": {"events": ["run_failed"], "github_issue": True}, "github": "o/r"}
-    assert notify._notify(spec, _record(status="fail")) == ["issue:error(gh down)"]
+    assert notify._notify(spec, _record(status="fail")) == [ChannelResult("issue:error(gh down)", ok=False)]
 
 
 def test_notify_github_issue_no_repo(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,6 +233,56 @@ def test_notify_log_tail_redaction_disabled(runs_dir: Path, monkeypatch: pytest.
     spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
     notify._notify(spec, _record(status="fail"))
     assert "supersecret" in seen["payload"]["log_tail"]
+
+
+def test_notify_log_tail_pii_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PII im Log-Tail (Hostnames, Pfade) wird vor dem Versand redigiert — Alert-Kanäle sind
+    öffentlich (Issue: Alert-Issues lekten lokale Hostnames/Deployment-Pfade)."""
+    d = runs_dir / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\nworkdir /home/alice/llama\n")
+    seen: dict = {}
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: seen.update(payload=payload) or (200, "ok"))
+    spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
+    notify._notify(spec, _record(status="fail"))
+    tail = seen["payload"]["log_tail"]
+    assert "duckdns.org" not in tail and "/home/alice" not in tail
+    assert "[REDACTED]" in tail
+
+
+def test_notify_log_tail_bare_token_redacted(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ein langes base64/hex-Token ohne Known-Prefix, das kein registrierter Secret-Wert ist, wird
+    trotzdem redigiert: default-deny für token-ähnliche Shapes (Issue #321)."""
+    token = "qkcegjzcfn83x2vd01lmwp9kruhbtsypzvdx"
+    d = runs_dir / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text(f"session payload {token} issued\n")
+    seen: dict = {}
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: seen.update(payload=payload) or (200, "ok"))
+    spec = {"notify": {"events": ["run_failed"], "webhooks": [{"name": "w", "url": "https://x"}]}}
+    notify._notify(spec, _record(status="fail"))
+    tail = seen["payload"]["log_tail"]
+    assert token not in tail
+    assert "[REDACTED]" in tail
+
+
+def test_alert_issue_scrubs_pii_from_title_and_body(runs_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Der Alert-Issue-Text (Titel: Fehlertext, Body: Log-Tail) ist vor dem Posten von Secrets und
+    PII gescrubt; der Dedup-Fingerprint bleibt unverändert (aus dem rohen Record)."""
+    d = runs_dir / "fabrikant"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text("egress failed: llama.duckdns.org:8080 unreachable\n")
+    fake = _FakeGitHub()
+    _patch_gh(monkeypatch, fake)
+    rec = _failed("r1", summary="egress to llama.duckdns.org failed from /data/serve")
+    notify._notify(_gh_spec(), rec)
+    (_, _, payload) = fake.posts("/issues")[0]
+    assert payload is not None
+    text = payload["title"] + payload["body"]
+    assert "duckdns.org" not in text
+    assert "/data/serve" not in text
+    assert "[REDACTED]" in text
+    assert f"fabrikant-alert:fp={notify._alert_fingerprint(rec)}" in payload["body"]
 
 
 # ---------------------------------------------------------------- Alert-Dedup
@@ -279,8 +395,8 @@ def test_alert_dedup_comments_on_open_issue(monkeypatch: pytest.MonkeyPatch) -> 
     _patch_gh(monkeypatch, fake)
     first = notify._notify(_gh_spec(), _failed("run-a", sid="aaaaaaaaaaaa"))
     second = notify._notify(_gh_spec(), _failed("run-b", sid="bbbbbbbbbbbb"))
-    assert first == ["issue#100"]
-    assert second == ["issue#100(+)"]
+    assert first == [ChannelResult("issue#100", ok=True)]
+    assert second == [ChannelResult("issue#100(+)", ok=True)]
     assert len(fake.posts("/issues")) == 1
     (comment,) = fake.posts("/issues/100/comments")
     assert comment[2] is not None
@@ -296,7 +412,7 @@ def test_alert_new_issue_for_different_error(monkeypatch: pytest.MonkeyPatch) ->
     _patch_gh(monkeypatch, fake)
     notify._notify(_gh_spec(), _failed("run-a"))
     sent = notify._notify(_gh_spec(), _failed("run-b", summary="agent timeout nach 1800s"))
-    assert sent == ["issue#101"]
+    assert sent == [ChannelResult("issue#101", ok=True)]
     assert len(fake.posts("/issues")) == 2
 
 
@@ -306,7 +422,7 @@ def test_alert_new_issue_after_close(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_gh(monkeypatch, fake)
     notify._notify(_gh_spec(), _failed("run-a"))
     fake.issues[0]["state"] = "closed"
-    assert notify._notify(_gh_spec(), _failed("run-b")) == ["issue#101"]
+    assert notify._notify(_gh_spec(), _failed("run-b")) == [ChannelResult("issue#101", ok=True)]
 
 
 def test_alert_issue_body_carries_marker_and_title_without_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -357,7 +473,7 @@ def test_alert_lookup_failure_still_creates_issue(monkeypatch: pytest.MonkeyPatc
     """Lookup kaputt → lieber Duplikat als verlorener Alert."""
     fake = _FakeGitHub(fail_lookup=True)
     _patch_gh(monkeypatch, fake)
-    assert notify._notify(_gh_spec(), _failed("run-a")) == ["issue#100"]
+    assert notify._notify(_gh_spec(), _failed("run-a")) == [ChannelResult("issue#100", ok=True)]
 
 
 def test_alert_lookup_paginates_beyond_first_page(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -493,8 +609,8 @@ def test_alert_dedup_with_multiple_labels(monkeypatch: pytest.MonkeyPatch) -> No
     spec["notify"]["issue_labels"] = ["fabrikant-alert", "team-x"]
     first = notify._notify(spec, _failed("run-a"))
     second = notify._notify(spec, _failed("run-b", sid="bbbbbbbbbbbb"))
-    assert first == ["issue#100"]
-    assert second == ["issue#100(+)"]
+    assert first == [ChannelResult("issue#100", ok=True)]
+    assert second == [ChannelResult("issue#100(+)", ok=True)]
     get_url = next(c[1] for c in fake.calls if c[0] == "GET")
     # each label quoted, joined by literal commas (a comma *inside* a label would be %2C)
     assert "labels=fabrikant-alert,team-x" in get_url
@@ -528,7 +644,9 @@ def test_alert_post_without_number_reports_error(monkeypatch: pytest.MonkeyPatch
         return {"message": "Validation Failed"}
 
     monkeypatch.setattr(gitops, "_gh_api", _gh_api_no_number)
-    assert notify._notify(_gh_spec(), _failed("run-a")) == ["issue:error(keine Issue-Nummer in API-Antwort)"]
+    assert notify._notify(_gh_spec(), _failed("run-a")) == [
+        ChannelResult("issue:error(keine Issue-Nummer in API-Antwort)", ok=False)
+    ]
 
 
 def test_alert_lookup_unexpected_shape_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -573,7 +691,7 @@ def test_alert_comment_post_failure_reports_error(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", _gh_api)
-    assert notify._notify(_gh_spec(), _failed("run-a")) == ["issue:7(+):error(gh down)"]
+    assert notify._notify(_gh_spec(), _failed("run-a")) == [ChannelResult("issue:7(+):error(gh down)", ok=False)]
 
 
 def test_alert_issue_create_post_failure_reports_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -586,7 +704,7 @@ def test_alert_issue_create_post_failure_reports_error(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", _gh_api)
-    assert notify._notify(_gh_spec(), _failed("run-a")) == ["issue:error(gh down)"]
+    assert notify._notify(_gh_spec(), _failed("run-a")) == [ChannelResult("issue:error(gh down)", ok=False)]
 
 
 # ---------------------------------------------------------------- _step_notify
@@ -643,10 +761,12 @@ def test_notify_silent_while_chain_pending_or_dismissed(posted: list[dict], stat
 def test_notify_exhausted_reaches_run_failed_subscribers(posted: list[dict]) -> None:
     """Wer nur run_failed abonniert hat, bekommt auch den endgültigen Fehlschlag."""
     sent = notify._notify(_retry_spec(["run_failed"]), _record(), retry_state="exhausted")
-    assert sent == ["dd:200"]
+    assert sent == [ChannelResult("dd:200", ok=True)]
     assert posted[0]["event"] == "run_exhausted"
 
 
 def test_notify_exhausted_only_subscription(posted: list[dict]) -> None:
-    assert notify._notify(_retry_spec(["run_exhausted"]), _record(), retry_state="exhausted") == ["dd:200"]
+    assert notify._notify(_retry_spec(["run_exhausted"]), _record(), retry_state="exhausted") == [
+        ChannelResult("dd:200", ok=True)
+    ]
     assert notify._notify(_retry_spec(["run_exhausted"]), _record()) == []  # run_failed nicht abonniert

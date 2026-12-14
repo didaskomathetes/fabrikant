@@ -10,9 +10,10 @@ import pytest
 from helpers import not_none, put_run, stored_run
 
 from fabrikant import chat, config, engine, llm, runs
+from fabrikant.i18n import t
+from fabrikant.steps.notify import ChannelResult, alert_summary
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 @pytest.fixture
@@ -30,14 +31,6 @@ def clean_llm(monkeypatch, tmp_path):
     llm.set_active("dummy")
     yield
     llm.reset_cache()
-
-
-@pytest.fixture(autouse=True)
-def _clear_pending():
-    """_pending_specs ist Modul-State → pro Test leeren (kein Leak zwischen Tests)."""
-    chat._pending_specs.clear()
-    yield
-    chat._pending_specs.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -161,7 +154,7 @@ def test_chat_resume_reject(runs_dir, monkeypatch, tmp_path):
     scratch = tmp_path / "scratch" / "r1"
     scratch.mkdir(parents=True)
     monkeypatch.setattr(config, "SCRATCH_DIR", scratch.parent)
-    out, resumed = chat._chat_resume("p", "r1", False)
+    out, resumed = chat._chat_resume("p", "r1", False, note="nicht jetzt")
     assert "abgelehnt" in out
     assert resumed is False
     assert stored_run("r1", "p")["status"] == "rejected"
@@ -175,7 +168,7 @@ def test_chat_resume_reject_updates_retry_chain(runs_dir, monkeypatch):
     monkeypatch.setattr(
         engine.retry_chains, "record_run_end", lambda project, run: ended.append((project, run["status"]))
     )
-    chat._chat_resume("p", "r1", False)
+    chat._chat_resume("p", "r1", False, note="nicht jetzt")
     assert ended == [("p", "rejected")]
 
 
@@ -183,7 +176,7 @@ def test_chat_resume_reject_logs_scratch_cleanup_failure(runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "status": "needs_approval"})
 
     monkeypatch.setattr(engine, "_cleanup_scratch", lambda _run_id, emit: emit("Scratch-Cleanup fehlgeschlagen"))
-    out, resumed = chat._chat_resume("p", "r1", False)
+    out, resumed = chat._chat_resume("p", "r1", False, note="nicht jetzt")
 
     assert "abgelehnt" in out
     assert resumed is False
@@ -316,7 +309,7 @@ def test_chat_resume_queued_then_rejected_does_not_resume(runs_dir, monkeypatch)
     calls = []
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True)
-    chat._chat_resume("p", "r1", False)
+    chat._chat_resume("p", "r1", False, note="nicht jetzt")
     lock.release()
     deadline = time.time() + 5
     while "r1" in chat._resume_workers and time.time() < deadline:
@@ -333,7 +326,7 @@ def test_chat_resume_queued_approval_with_actor_can_be_rejected(runs_dir, monkey
     monkeypatch.setattr(chat, "run_loop", lambda *a, **k: calls.append(1))
     chat._chat_resume("p", "r1", True, actor="ann")
     assert stored_run("r1", "p")["approved_by"] == "ann"
-    out, _ = chat._chat_resume("p", "r1", False, actor="bob")
+    out, _ = chat._chat_resume("p", "r1", False, actor="bob", note="nicht jetzt")
     assert "abgelehnt" in out
     lock.release()
     deadline = time.time() + 5
@@ -358,7 +351,7 @@ def test_chat_resume_blocked_worker_revokes_approval(runs_dir, monkeypatch):
     rec = stored_run("r1", "p")
     assert rec["status"] == "needs_approval" and rec["approved_by"] is None and "approval_queued" not in rec
     assert chat.requeue_approved_runs() == []
-    out, _ = chat._chat_resume("p", "r1", False, actor="bob")
+    out, _ = chat._chat_resume("p", "r1", False, actor="bob", note="nicht jetzt")
     assert "abgelehnt" in out
 
 
@@ -475,9 +468,17 @@ def test_chat_alert_test_sends(projects_dir, tmp_path, monkeypatch):
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    monkeypatch.setattr(chat, "_notify", lambda spec, rec: ["slack:200"])
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:200", ok=True)])
     out = chat._chat_alert_test(None)
-    assert "Test-Alerts gesendet" in out
+    assert out == t("steps.notify.alerts_delivered", channels="p:slack:200")
+
+
+def test_chat_alert_test_reports_failed_delivery(projects_dir, tmp_path, monkeypatch):
+    (projects_dir / "p.fabrikant.yaml").write_text(
+        f'name: p\nroot: {tmp_path}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
+    )
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:500", ok=False)])
+    assert chat._chat_alert_test(None) == alert_summary([ChannelResult("p:slack:500", ok=False)])
 
 
 def test_chat_alert_test_filter_project(projects_dir, tmp_path, monkeypatch):
@@ -486,7 +487,7 @@ def test_chat_alert_test_filter_project(projects_dir, tmp_path, monkeypatch):
     (projects_dir / "p.fabrikant.yaml").write_text(
         f'name: p\nroot: {root}\nnotify:\n  slack: https://x\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n'
     )
-    monkeypatch.setattr(chat, "_notify", lambda spec, rec: ["slack:200"])
+    monkeypatch.setattr(chat, "_notify", lambda spec, rec: [ChannelResult("slack:200", ok=True)])
     # anderes Projekt gefiltert → kein Send
     assert "Kein Projekt" in chat._chat_alert_test("anderes")
 
@@ -523,7 +524,7 @@ def test_llm_chat_response(clean_llm, monkeypatch, projects_dir):
         "urlopen",
         lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": "hallo"}}]})),
     )
-    assert chat._llm_chat("hi") == "hallo"
+    assert chat._llm_chat("hi").startswith("hallo")  # without a login: plus the note that tools need one
 
 
 def test_llm_chat_empty_content(clean_llm, monkeypatch, projects_dir):
@@ -551,31 +552,6 @@ def test_llm_chat_cancelled(clean_llm, monkeypatch, projects_dir, tmp_path):
     assert chat._llm_chat("hi", ev) == "⊘ abgebrochen"
 
 
-def test_llm_chat_yaml_suggestion(clean_llm, monkeypatch, projects_dir, tmp_path):
-    root = tmp_path / "proj"
-    root.mkdir(parents=True, exist_ok=True)
-    suggestion = (
-        f'```yaml\nname: p\nroot: {root}\nloops:\n  l:\n    steps:\n      - {{type: shell, cmd: "true"}}\n```\n'
-    )
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": suggestion}}]})),
-    )
-    out = not_none(chat._llm_chat("hi"))
-    assert "Vorschlag validiert" in out
-
-
-def test_llm_chat_truncated_yaml(clean_llm, monkeypatch, projects_dir):
-    monkeypatch.setattr(
-        llm.urllib.request,
-        "urlopen",
-        lambda req, timeout=None: _FakeResp(json.dumps({"choices": [{"message": {"content": "```yaml\nname: x"}}]})),
-    )
-    out = not_none(chat._llm_chat("hi"))
-    assert "abgeschnitten" in out
-
-
 # ---------------------------------------------------------------- _chat → LLM fallback
 def test_chat_llm_fallback_no_config(monkeypatch, projects_dir):
     import os
@@ -587,7 +563,3 @@ def test_chat_llm_fallback_no_config(monkeypatch, projects_dir):
     out = chat._chat("was ist fabrikant?")
     assert "Kein LLM konfiguriert" in out
     llm.reset_cache()
-
-
-def test_chat_apply_no_pending(projects_dir):
-    assert "Kein validierter Vorschlag" in chat._chat("apply p")

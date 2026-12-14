@@ -1,10 +1,11 @@
 # ADR 0002: Durable session log in SQLite (end schema)
 
+> **Retired, kept for the archive.** The session log file and the JSON run store it projected were removed in #420. The session log now lives in the SQL run store (`run_events`, `run_artifacts`, `run_checkpoints`); [ADR 0034](0034-run-domain-model-relational-store.md) governs.
+
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-17)
+**Status:** Retired (2026-12-10): the JSON run store was removed in #420; SQL is the only backend
 **Partially superseded by:** ADR 0034 (2026-10-21) — run JSON is no longer the source of truth and the session log no longer a projection; both are absorbed into the relational run store. The event schema remains the foundation.
-**Issue:** #14
 
 ## Context
 
@@ -17,6 +18,59 @@ defined in P1 (as the P2 end schema)."
 
 Goal: a SQLite session log that carries the **end schema** in P1. P2 then swaps
 only the storage backend (Postgres = SQLite + server), not the semantics.
+
+## Overview
+
+One SQLite file holds four tables: a `sessions` row per run, with append-only
+`events`, `artifacts` and `checkpoints` hanging off it.
+
+```mermaid
+erDiagram
+    sessions ||--o{ events : "session_id"
+    sessions ||--o{ artifacts : "session_id"
+    sessions ||--o{ checkpoints : "session_id"
+
+    sessions {
+        TEXT session_id PK
+        TEXT project
+        TEXT loop
+        TEXT trigger
+        TEXT status
+        TEXT spec_hash
+        TEXT started_at
+        TEXT finished_at
+        INTEGER tokens_in
+        INTEGER tokens_out
+        REAL cost_usd
+        TEXT source
+    }
+    events {
+        INTEGER id PK
+        TEXT session_id FK
+        INTEGER seq
+        TEXT ts
+        TEXT kind
+        TEXT step_name
+        TEXT step_type
+        TEXT status
+        TEXT data
+    }
+    artifacts {
+        INTEGER id PK
+        TEXT session_id FK
+        TEXT step_name
+        TEXT kind
+        TEXT path
+        TEXT created_at
+    }
+    checkpoints {
+        TEXT session_id PK,FK
+        INTEGER step_idx PK
+        TEXT step_name
+        TEXT status
+        TEXT data
+    }
+```
 
 ## Decision
 

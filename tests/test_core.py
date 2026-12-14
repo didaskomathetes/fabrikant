@@ -10,8 +10,7 @@ from helpers import put_run, stored_run
 import fabrikant
 from fabrikant import config, specs
 
-# The run store matters here: every test runs on each backend (see conftest).
-pytestmark = pytest.mark.run_stores
+# The run store matters here: the SQL store on SQLite, in CI also on PostgreSQL (see conftest).
 
 
 # ---------------------------------------------------------------- now_id
@@ -329,3 +328,21 @@ def test_env_file_is_skipped_when_opted_out(tmp_path, monkeypatch):
     monkeypatch.delenv(config.NO_ENV_FILE_VAR)
     config._load_env_file(env_file)
     assert os.environ.pop("FABRIKANT_TEST_MARKER") == "loaded"
+
+
+def test_env_file_does_not_cache_rotating_tokens(tmp_path, monkeypatch):
+    """Rotating token keys are not copied into os.environ at import: a 1h installation token
+    cached here would go stale and shadow the token file that an external refresh keeps
+    updating (Issue #312). Non-token keys still load."""
+    env_file = tmp_path / config.ENV_FILE_NAME
+    env_file.write_text(
+        "GITHUB_TOKEN=file-dev\nGITHUB_REVIEWER_TOKEN=file-rev\nGH_TOKEN=file-gh\nFABRIKANT_TEST_MARKER=loaded\n"
+    )
+    for key in ("GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "GH_TOKEN", "FABRIKANT_TEST_MARKER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(config.NO_ENV_FILE_VAR)
+    config._load_env_file(env_file)
+    assert "GITHUB_TOKEN" not in os.environ  # not cached: resolved fresh from the file on every use
+    assert "GITHUB_REVIEWER_TOKEN" not in os.environ
+    assert "GH_TOKEN" not in os.environ
+    assert os.environ.pop("FABRIKANT_TEST_MARKER") == "loaded"  # non-token keys still load

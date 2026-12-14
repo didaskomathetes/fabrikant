@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import urllib.error
+from dataclasses import dataclass
+from http import HTTPStatus
 
 from .. import config
 from ..context import _substitute
@@ -15,7 +17,7 @@ from ..gitops import _http_post
 from ..hosting import HostingError, Provider, get_provider
 from ..i18n import t as _t
 from ..runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind
-from ..secrets import redact_log_tail
+from ..secrets import redact_alert_text
 
 log = logging.getLogger("fabrikant.notify")
 
@@ -60,8 +62,38 @@ _GH_API_ERRORS = (
 _SILENT_RETRY_STATES = frozenset({"pending", "dismissed", "resolved"})
 
 
-def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[str]:
-    """Fires alerts per spec configuration. Returns the list of sent channels.
+@dataclass(frozen=True)
+class ChannelResult:
+    """Outcome of one alert channel: ``label`` is the log entry, ``ok`` whether the alert was delivered."""
+
+    label: str
+    ok: bool
+
+    @classmethod
+    def from_http(cls, channel: str, code: int) -> ChannelResult:
+        """Result of a POST to ``channel``: only 2xx is delivered (``code`` 0 = network error)."""
+        return cls(f"{channel}:{code}", HTTPStatus.OK <= code < HTTPStatus.MULTIPLE_CHOICES)
+
+    def __str__(self) -> str:
+        return self.label
+
+
+def alert_summary(results: list[ChannelResult]) -> str:
+    """Log line for the alert outcome of a run: delivered and failed channels separately."""
+    delivered: list[str] = []
+    failed: list[str] = []
+    for result in results:
+        (delivered if result.ok else failed).append(result.label)
+    parts = []
+    if delivered:
+        parts.append(_t("steps.notify.alerts_delivered", channels=", ".join(delivered)))
+    if failed:
+        parts.append(_t("steps.notify.alerts_failed", channels=", ".join(failed)))
+    return " | ".join(parts)
+
+
+def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[ChannelResult]:
+    """Fires alerts per spec configuration. Returns one result per attempted channel.
 
     ``retry_state`` (ADR 0036, decision 6): state of the retry chain after the
     run. ``"pending"`` → ``run_failed`` is suppressed (the chain is still
@@ -79,40 +111,51 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[st
           - {name: datadog, url: https://http-intake.logs.datadoghq.com/v1/input?api_key=…}
         github_issue: true                         # open an issue on run_failed/run_exhausted
         issue_labels: [fabrikant]
-      notify_events: [run_failed, run_exhausted]   # default; also [run_failed, run_passed]
+      notify_events: [run_failed, run_exhausted, trigger_degraded]  # default; also [run_failed, run_passed]
     """
     cfg = spec.get("notify") or {}
     if not cfg:
         return []
-    events = cfg.get("events") or spec.get("notify_events") or ["run_failed", "run_exhausted"]
-    status = record["status"]
-    if status in FAILED_RUN_STATUSES:
-        if retry_state in _SILENT_RETRY_STATES:
-            return []  # Chain is still retrying or was discarded (ADR 0036, decision 6)
-        ev = "run_exhausted" if retry_state == "exhausted" else "run_failed"
-    elif status == "pass":
-        ev = "run_passed"
-    else:
-        ev = None
+    events = cfg.get("events") or spec.get("notify_events") or ["run_failed", "run_exhausted", "trigger_degraded"]
+    # ``trigger_degraded`` (ADR 0077): a scheduler trigger outage — sent with a dedicated
+    # event instead of a synthetic run record, so receivers can filter it out; there is
+    # no run behind it. It is only suppressed when explicitly not subscribed.
+    ev = str(record.get("event") or "")
+    if not ev:
+        status = record["status"]
+        if status in FAILED_RUN_STATUSES:
+            if retry_state in _SILENT_RETRY_STATES:
+                return []  # Chain is still retrying or was discarded (ADR 0036, decision 6)
+            ev = "run_exhausted" if retry_state == "exhausted" else "run_failed"
+        elif status == "pass":
+            ev = "run_passed"
     if not ev or not (ev in events or (ev == "run_exhausted" and "run_failed" in events)):
         return []
     # log_tail: known secrets are already masked by emit() at log write; additionally
-    # pattern-based redaction (ADR 0026) — single call point for all channels.
+    # pattern-based redaction of secrets and PII (ADR 0026) — single call point for all
+    # channels. A trigger outage has no run log.
     tail = ""
-    logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log"
-    if logf.is_file():
+    logf = config.RUNS_DIR / record["project"] / f"{record['id']}.log" if record.get("id") else None
+    if logf is not None and logf.is_file():
         tail = "\n".join(logf.read_text(encoding="utf-8").splitlines()[-15:])
-        tail = redact_log_tail(tail)
+        tail = redact_alert_text(tail)
     payload = {
         "event": ev,
         "projekt": record["project"],
         "loop": record["loop"],
-        "status": status,
-        "lauf": record["id"],
+        "status": record.get("status", ""),
+        "lauf": record.get("id", ""),
         "trigger": record.get("trigger", ""),
-        "message": f"fabrikant: {record['project']}/{record['loop']} → {status}",
+        "message": f"fabrikant: {record['project']}/{record['loop']} → {record.get('status', '')}",
         "log_tail": tail,
     }
+    if ev == "trigger_degraded":
+        payload["message"] = (
+            f"fabrikant: trigger degraded — {record['project']}/{record['loop']} {record['trigger']} → {record['repo']} (HTTP {record.get('http_status', '?')})"
+        )
+        payload["repo"] = record.get("repo", "")
+        payload["http_status"] = record.get("http_status")
+        payload["error"] = record.get("error", "")
     if ev in ("run_failed", "run_exhausted"):
         kind = parse_kind(record.get("failure_kind"))
         payload["failure_kind"] = kind.value
@@ -122,11 +165,11 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[st
     if slack:
         url = slack["url"] if isinstance(slack, dict) else slack
         code, _ = _http_post(str(url), {"text": f"*{payload['message']}*\n```\n{tail}```"})
-        sent.append(f"slack:{code}")
+        sent.append(ChannelResult.from_http("slack", code))
     for wh in cfg.get("webhooks") or []:
         code, _ = _http_post(str(wh["url"]), {**payload, "channel": wh.get("name", "webhook")})
-        sent.append(f"{wh.get('name', 'webhook')}:{code}")
-    if ev in ("run_failed", "run_exhausted") and cfg.get("github_issue"):
+        sent.append(ChannelResult.from_http(wh.get("name", "webhook"), code))
+    if ev in ("run_failed", "run_exhausted", "trigger_degraded") and cfg.get("github_issue"):
         gh = spec.get("github")
         if gh:
             try:
@@ -141,7 +184,7 @@ def _notify(spec: dict, record: dict, retry_state: str | None = None) -> list[st
                 # stack trace, instead of being swallowed as an apparently normal
                 # channel status.
                 log.exception("Alert issue failed (Run %s)", record["id"])
-                sent.append(f"issue:error({e})")
+                sent.append(ChannelResult(f"issue:error({e})", ok=False))
     return sent
 
 
@@ -219,13 +262,17 @@ def _sanitize_title(text: str, cap: int = 80) -> str:
     return t[:cap].rstrip()
 
 
-def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, tail: str) -> str:
+def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, tail: str) -> ChannelResult:
     """Alert issue with dedup: if an issue is already open for the same fingerprint,
     the run is commented there instead of creating a new issue
     (otherwise: one issue per failed cron run). Closed issues
     do not count — if the error occurs again after closing, there is a
-    new issue. → channel entry `issue#N` or `issue#N(+)` (commented)."""
+    new issue. → channel result labelled `issue#N`, `issue#N(+)` (commented) or an error."""
     step, reason = _failure_reason(record)
+    # The title carries the error text into the (public) issue: scrub secrets and PII from it
+    # too. The fingerprint stays computed from the raw record (`_alert_fingerprint`), so
+    # redaction does not disturb dedup.
+    reason = redact_alert_text(reason)
     marker = _ALERT_MARKER.format(fp=_alert_fingerprint(record))
     kind = parse_kind(record.get("failure_kind"))
     run_info = (
@@ -245,8 +292,8 @@ def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, t
             provider.create_comment(gh, existing, f"Failed again — {run_info}")
         except _GH_API_ERRORS as e:
             log.exception("Alert comment failed (Issue #%s, Run %s)", existing, record["id"])
-            return f"issue:{existing}(+):error({e})"
-        return f"issue#{existing}(+)"
+            return ChannelResult(f"issue:{existing}(+):error({e})", ok=False)
+        return ChannelResult(f"issue#{existing}(+)", ok=True)
     try:
         issue = provider.create_issue(
             gh,
@@ -259,11 +306,11 @@ def _alert_issue(provider: Provider, gh: str, labels: list[str], record: dict, t
         )
     except _GH_API_ERRORS as e:
         log.exception("Alert issue creation failed (Repo %s, Run %s)", gh, record["id"])
-        return f"issue:error({e})"
+        return ChannelResult(f"issue:error({e})", ok=False)
     if not issue.number:  # API response without issue number (shape change, error body)
-        return _t("steps.notify.issue_error_no_issue_number")
+        return ChannelResult(_t("steps.notify.issue_error_no_issue_number"), ok=False)
 
-    return f"issue#{issue.number}"
+    return ChannelResult(f"issue#{issue.number}", ok=True)
 
 
 def _step_notify(ctx: dict, step: dict, emit) -> dict:

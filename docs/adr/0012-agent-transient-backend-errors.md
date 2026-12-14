@@ -14,6 +14,22 @@ polling loop and killed the entire run. For a cron agent loop that fires every
 15 min, a transient backend outage is not a run failure — the next
 run 15 min later would start fresh anyway.
 
+## Overview
+
+Transport errors during polling are treated as transient: the step backs off and keeps polling within the step
+timeout, instead of killing the run. Status-based errors take a different path — they restart the session.
+
+```mermaid
+flowchart TD
+    A["agent step polls the backend (within the step timeout)"] --> B{"transport error from poll / transcript?"}
+    B -- "no" --> C["step runs to completion (done)"]
+    B -- "yes" --> D["log the error, wait with backoff (5s, 10s, …, cap 30s), keep polling"]
+    D --> E{"backend recovers before the timeout?"}
+    E -- "yes" --> C
+    E -- "no: timeout reached" --> F["step fails: agent timeout … · backend error: cause"]
+    G["status-based error (failed + retryable)"] --> H["session restart (step.retries, default 2)"]
+```
+
 ## Decision
 
 The agent step (`src/fabrikant/steps/agent.py`, `_step_agent_backend`) treats

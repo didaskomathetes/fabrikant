@@ -115,6 +115,336 @@ def test_agent_timeout_without_text_or_tools_is_plain(monkeypatch):
     assert "Tools:" not in res["summary"]
 
 
+def test_agent_timeout_flushes_partial_output_to_run_log(monkeypatch):
+    """#427/ADR 0081: on timeout the partial buffer (stdout tail, idle/byte counts)
+    is flushed into the run log instead of discarded; with 1000s idle past the
+    900s window and no recent byte the timeout classifies `transient` (ADR 0035)."""
+    emits: list[str] = []
+
+    class _TimeoutCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {
+                "stdout_tail": "event before the hang",
+                "stderr_tail": "",
+                "idle_s": 1000.0,
+                "output_bytes": 1234,
+            }
+
+    fake = _TimeoutCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    joined = "\n".join(emits)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "partial output 1234 bytes (idle 1000s)" in res["summary"]
+    # The record (`output`) carries the partial tail *and* the liveness counts (#466);
+    # no typed evidence fields (those stay with #472).
+    assert res["output"].startswith("event before the hang")
+    assert "partial output: 1234 bytes, idle 1000s" in res["output"]
+    assert "pod_diagnostics" not in res and "idle_s" not in res and "output_bytes" not in res
+    assert "agent stdout (end):" in joined and "event before the hang" in joined
+    assert "agent partial output: 1234 bytes, idle 1000s at timeout" in joined
+
+
+def _timeout_cli(monkeypatch, *, stale_opt_out=False):
+    """Fake one-shot CLI that hangs silently; returns (emits, run-result) after forcing a timeout."""
+    emits: list[str] = []
+
+    class _SilentCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def _stale_after(self):
+            return None if stale_opt_out else super()._stale_after()
+
+        def partial_output(self, sid):
+            # The #427 signature: the CLI never printed a byte, then went idle.
+            return {"stdout_tail": "", "stderr_tail": "", "idle_s": 1000.0, "output_bytes": 0}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _SilentCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",  # known name; create_backend is patched to the fake above
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    return agent_step._step_agent(ctx, step, emits.append), emits
+
+
+def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
+    """A completely silent (0-byte) hang still leaves liveness evidence in log, summary
+    and the record `output` — the absence of output is itself the evidence (#427) —
+    and classifies `transient` (ADR 0035: no progress until the end); typed liveness
+    fields stay with #472."""
+    res, emits = _timeout_cli(monkeypatch)
+    joined = "\n".join(emits)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "agent partial output: 0 bytes, idle 1000s at timeout" in joined
+    assert "partial output 0 bytes (idle 1000s)" in res["summary"]
+    assert "partial output: 0 bytes, idle 1000s" in res["output"]
+    assert "idle_s" not in res and "output_bytes" not in res
+
+
+def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
+    """A backend that opts out of staleness in `poll` (`_stale_after() is None`, step
+    `stale_after: 0`) is not restarted early, but at the step timeout its byte evidence
+    still classifies per ADR 0035 — silent the whole run is `transient`, and the
+    liveness is flushed to the run log (ADR 0081)."""
+    res, emits = _timeout_cli(monkeypatch, stale_opt_out=True)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "agent partial output: 0 bytes, idle 1000s at timeout" in "\n".join(emits)
+    assert "partial output 0 bytes (idle 1000s)" in res["summary"]
+
+
+def test_agent_step_stale_after_zero_reaches_backend(monkeypatch):
+    """ADR 0081: a step's `stale_after: 0` is the explicit staleness opt-out and must
+    reach the backend as 0 — not fall back to the env/default (900) as falsy."""
+    seen: dict = {}
+    fake = _FakeBackend([{"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}])
+
+    def _create(backend_name, step, endpoint, model, stale_after):
+        seen["stale_after"] = stale_after
+        return fake
+
+    monkeypatch.setattr(agent_step, "create_backend", _create)
+    monkeypatch.delenv("FABRIKANT_AGENT_STALE_AFTER", raising=False)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 0,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert seen["stale_after"] == 0
+    assert res["ok"] is True
+
+
+@pytest.mark.parametrize(("floor", "expected"), [(0, "transient"), (1800, "outcome")])
+def test_agent_timeout_classification_uses_the_floored_window(monkeypatch, floor, expected):
+    """A session that printed and then was silent for 1000 s hung by the step's 900 s window, but not
+    for a backend whose silent-tool floor still allows that silence."""
+
+    class _SilentCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+        _stale_after_min = floor
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {"stdout_tail": "tick", "stderr_tail": "", "idle_s": 1000.0, "output_bytes": 4}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _SilentCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1200.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {"name": "agent", "backend": "claude_code", "prompt": "hallo", "model": "m", "timeout": 1100}
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["failure_kind"] == expected
+
+
+def test_agent_timeout_still_printing_is_outcome(monkeypatch):
+    """ADR 0035/0081: bytes still flowing at the timeout means the agent was working —
+    `outcome` (does not fit the time budget), not `transient`/`unknown`."""
+    emits: list[str] = []
+
+    class _WorkingCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {"stdout_tail": "tick", "stderr_tail": "", "idle_s": 1.0, "output_bytes": 9999}
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _WorkingCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
+def test_agent_timeout_stale_after_zero_observable_still_working_is_outcome(monkeypatch):
+    """ADR 0035 no. 2: `stale_after: 0` (staleness opt-out) must not reach
+    `_Progress.timeout_kind` verbatim for an observable backend — `min(0, elapsed) == 0`
+    would classify every timeout `transient`, even one that progressed right up to it.
+    The window falls back to the whole run instead."""
+    running = {"status": "running", "text": "ich arbeite", "tokens": {}, "cost": 0.0, "tools": ["shell"]}
+    fake = _FakeBackend([running])  # observable: NOT a OneShotCliBackend
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 900,
+        "stale_after": 0,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+
+
+def test_agent_timeout_flushes_execution_diagnostics(monkeypatch):
+    """Pod diagnostics captured before the discard (OOMKilled/restart/log, ADR 0081)
+    reach the run log *and* the record `output` on timeout (#466); no typed field (#472)."""
+    emits: list[str] = []
+
+    class _DiagCli(agent_step.OneShotCliBackend):
+        name = "fakecli"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def partial_output(self, sid):
+            return {
+                "stdout_tail": "",
+                "stderr_tail": "",
+                "idle_s": 1000.0,
+                "output_bytes": 0,
+                "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=1; state.terminated reason=OOMKilled exitCode=137",
+            }
+
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _DiagCli())
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hallo",
+        "model": "m",
+        "timeout": 900,
+        "stale_after": 900,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    joined = "\n".join(emits)
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "agent execution diagnostics:" in joined
+    assert "OOMKilled" in joined and "restartCount=1" in joined
+    # … and the record itself can say the pod was OOMKilled/restarted, without the log.
+    assert "execution_diagnostics" not in res and "OOMKilled" in res["output"] and "restartCount=1" in res["output"]
+    assert "partial output: 0 bytes, idle 1000s" in res["output"]
+
+
 def test_agent_done_returns_output_and_usage(monkeypatch):
     done = {
         "status": "done",
@@ -137,6 +467,45 @@ def test_agent_failed_returns_error_text(monkeypatch):
     assert res["ok"] is False
     assert "LLM 500" in res["summary"]
     assert fake.cancelled is True
+
+
+def test_agent_summary_shows_model_calls_and_logs_step_finishes(monkeypatch):
+    """Model calls next to the tokens (the summed prompt tokens double-count the cache), and per
+    model call a `step_finish` event with its context tokens in the session log."""
+    done = {
+        "status": "done",
+        "text": "fertig",
+        "tokens": {"input": 900, "output": 3},
+        "cost": 0.0,
+        "tools": [],
+        "model_calls": 2,
+        "step_finishes": [{"tokens": {"input": 100, "output": 1}}, {"tokens": {"input": 800, "cache_read": 790}}],
+    }
+    fake = _FakeBackend([done])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    events: list[tuple] = []
+
+    class _Log:
+        def event(self, kind, **data):
+            events.append((kind, data))
+
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": _Log()}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hallo",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 1,
+    }
+    res = agent_step._step_agent(ctx, step, lambda m: None)
+    assert res["ok"] is True
+    assert "2 model calls" in res["summary"]
+    finishes = [d for k, d in events if k == "step_finish"]
+    assert [f["call"] for f in finishes] == [1, 2]
+    assert finishes[0]["tokens"] == {"input": 100, "output": 1}
+    assert finishes[1]["tokens"] == {"input": 800, "cache_read": 790}
 
 
 # ---------------------------------------------------------------- Health-Gate
@@ -210,11 +579,11 @@ class _RetryFakeBackend:
         self.cancelled += 1
 
 
-def _run_retry(monkeypatch, fake, step_extra=None):
+def _run_retry(monkeypatch, fake, step_extra=None, workdir="/tmp/wd"):
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
     monkeypatch.setattr(agent_step.time, "time", lambda: 0.0)  # kein Timeout
-    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    ctx = {"project": "p", "run_id": "r1", "workdir": workdir}
     step = {
         "name": "agent",
         "backend": "opencode",
@@ -239,6 +608,33 @@ def test_agent_retries_transient_failure_then_succeeds(monkeypatch):
     assert res["output"] == "fertig"
     assert fake.attempt == 2  # 2 Versuche
     assert "Retry" in "\n".join(emits)
+
+
+def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
+    """#427: a stale session the retry heals still leaves its partial output and
+    liveness line in the run log — the retry branch must not drop what `poll` collected."""
+    failed = {
+        "status": "failed",
+        "retryable": True,
+        "text": "hang inactive",
+        "stdout_tail": "last event before the stall",
+        "stderr_tail": "",
+        "idle_s": 901.0,
+        "output_bytes": 0,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True and fake.attempt == 2
+    joined = "\n".join(emits)
+    assert "last event before the stall" in joined
+    assert "agent partial output: 0 bytes, idle 901s" in joined
+    # The evidence is flushed before the retry notice, not after the restart.
+    evidence_line = next(i for i, line in enumerate(emits) if "last event before the stall" in line)
+    retry_line = next(i for i, line in enumerate(emits) if "Retry" in line or "retry" in line.lower())
+    assert evidence_line < retry_line
 
 
 def test_agent_retries_exhausted_returns_failure(monkeypatch):
@@ -269,6 +665,114 @@ def test_agent_context_exhausted_is_not_retried(monkeypatch):
     assert res["ok"] is False and res["failure_kind"] == "outcome"
     assert fake.attempt == 1
     assert any("Kontextfenster erschöpft" in line for line in emits)
+
+
+def test_agent_retries_prose_failure_then_succeeds(monkeypatch):
+    """A session that failed only because the model ended with prose restarts (the worktree keeps
+    the work) — like the pr_review verdict retry (#287), but here for the builder changes step."""
+    prose = {
+        "status": "failed",
+        "text": "Added tests and docs. Not implemented: nothing.",
+        "exit_code": 1,
+        "model_output": "Added tests and docs. Not implemented: nothing.",
+        "prose_failure": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose], [done]]))
+    assert res["ok"] is True
+    assert res["output"] == "fertig"
+    assert fake.attempt == 2
+    assert any("Prosa statt Ergebnis" in line for line in emits)
+
+
+def test_agent_retries_text_classified_transient_stream_error(monkeypatch):
+    """A truncated stream (no `retryable` flag, only the error text) is transient: restart the
+    session instead of killing a run that did its work (#289/#290)."""
+    failed = {
+        "status": "failed",
+        "text": "OpenAI Chat stream ended without finish_reason",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [done]]))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert any("transienter Fehler" in line for line in emits)
+
+
+def test_agent_retry_keeps_the_failed_sessions_worktree_changes(monkeypatch, tmp_path):
+    """The issue's core expectation: a restart continues the work instead of dropping it.
+    The failed session's changes stay in the worktree, and the new session starts in the same one."""
+    prose = {"status": "failed", "text": "Added tests and docs.", "prose_failure": True}
+    done = {"status": "done", "text": "fertig", "tokens": {}, "cost": 0.0, "tools": []}
+    partial = tmp_path / "partial.txt"
+
+    class _WorktreeBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__([[prose], [done]])
+            self.seen: list[tuple[str, bool]] = []
+
+        def send_prompt(self, sid, prompt, workdir):
+            self.seen.append((workdir, partial.exists()))
+
+        def poll(self, sid, workdir):
+            partial.write_text("work of the failed session")
+            return super().poll(sid, workdir)
+
+    fake = _WorktreeBackend()
+    res, _, _ = _run_retry(monkeypatch, fake, workdir=str(tmp_path))
+    assert res["ok"] is True
+    assert fake.attempt == 2
+    assert fake.seen == [(str(tmp_path), False), (str(tmp_path), True)]
+
+
+def test_agent_prose_failure_retries_exhausted_reports_prose(monkeypatch):
+    """Without retries the prose failure is reported as before: class `outcome`, prose in `output`."""
+    prose = {"status": "failed", "text": "summary", "model_output": "summary", "prose_failure": True}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[prose]]), {"retries": 0})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"] == "summary"
+    assert fake.attempt == 1
+
+
+def test_agent_prose_failure_with_exhausted_context_is_not_retried(monkeypatch):
+    """Context exhaustion wins over a prose-only ending: the same prompt cannot heal it."""
+    prose = {
+        "status": "failed",
+        "text": "I added the tests. Prompt is too long for the model.",
+        "prose_failure": True,
+    }
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[prose]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "outcome"
+    assert fake.attempt == 1
+    assert any("Kontextfenster erschöpft" in line for line in emits)
+
+
+def test_agent_transient_stream_error_retries_exhausted_stays_transient(monkeypatch):
+    """A truncated stream keeps its class `transient` after all restarts (run retry can pick it up)."""
+    failed = {"status": "failed", "text": "OpenAI Chat stream ended without finish_reason"}
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed]] * 3), {"retries": 2})
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient"
+    assert fake.attempt == 3
+
+
+def test_restart_reason_prefers_prose_then_transient():
+    """The restart-cause helper keeps the message choice deterministic (prose before transient)."""
+    trans = agent_step.Failure(agent_step.FailureKind.TRANSIENT)
+    outcome = agent_step.Failure(agent_step.FailureKind.OUTCOME)
+    assert agent_step._restart_reason({"prose_failure": True, "retryable": True}, trans) == "prose"
+    assert agent_step._restart_reason({"retryable": True}, outcome) == "transient"
+    assert agent_step._restart_reason({}, trans) == "transient"
+    assert agent_step._restart_reason({}, outcome) is None
 
 
 # ---------------------------------------------------------------- Transport-Fehler (ADR 0012)
@@ -693,23 +1197,23 @@ def test_agent_retry_accumulates_usage_of_discarded_attempts(monkeypatch):
 def test_session_failed_reports_exit_and_stderr_tail(monkeypatch):
     """Abgestürzte One-Shot-CLI: Exit-Code mit Signalname in der Summary, das stderr-Ende redigiert
     als `output` und im Run-Log — dort steht die Ursache, nicht im gekürzten `text`."""
-    secret = "super-secret-value-123"
-    monkeypatch.setattr(secrets, "_env_secrets", [secret])
+    planted = "super-secret-value-123"
+    monkeypatch.setattr(secrets, "_env_secrets", [planted])
     lines: list[str] = []
     last = {
         "status": "failed",
         "text": "=" * 60 + "\nBun v1.4.4",
         "exit_code": 134,
-        "stderr_tail": f"token {secret}\npanic(main thread): Segmentation fault at address 0x10",
+        "stderr_tail": f"token {planted}\npanic(main thread): Segmentation fault at address 0x10",
     }
     res = agent_step._session_failed(last, "claude_code-abc", {"model": "m"}, lines.append)
     assert res["ok"] is False
     assert "(exit 134 (SIGABRT))" in res["summary"]
     assert res["exit_code"] == 134
     assert res["output"].endswith("Segmentation fault at address 0x10")
-    assert secret not in res["output"] and "[REDACTED]" in res["output"]
+    assert planted not in res["output"] and "[REDACTED]" in res["output"]
     assert "    panic(main thread): Segmentation fault at address 0x10" in lines
-    assert not any(secret in line for line in lines)
+    assert not any(planted in line for line in lines)
 
 
 def test_session_failed_without_exit_info_keeps_old_shape():
@@ -719,6 +1223,98 @@ def test_session_failed_without_exit_info_keeps_old_shape():
     assert res["summary"] == "agent session failed: boom (session s1)"
     assert "exit_code" not in res and "output" not in res
     assert lines == []
+
+
+def test_session_failed_emits_stdout_tail():
+    """#427/ADR 0081/#466: a stale/failed one-shot session's partial stdout/stderr and
+    liveness reach the run log; stderr stays the preferred base of the record `output`,
+    with the liveness counts and pod diagnostics appended (no typed fields, #472)."""
+    lines: list[str] = []
+    last = {
+        "status": "failed",
+        "retryable": True,
+        "text": "hang inactive",
+        "stdout_tail": "last JSONL event before the hang",
+        "stderr_tail": "panic at the end",
+        "idle_s": 901.0,
+        "output_bytes": 42,
+        "execution_diagnostics": "fab-exec-x:\nphase=Failed\nsandbox: restartCount=0; state.terminated reason=OOMKilled exitCode=137",
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {"model": "m"}, lines.append)
+    joined = "\n".join(lines)
+    assert "agent stdout (end):" in joined and "last JSONL event before the hang" in joined
+    assert "agent stderr (end):" in joined and "panic at the end" in joined
+    assert "agent partial output: 42 bytes, idle 901s" in joined
+    assert "agent execution diagnostics:" in joined and "OOMKilled" in joined and "restartCount=0" in joined
+    assert res["output"].startswith("panic at the end")  # stderr preferred base of `output`
+    assert "partial output: 42 bytes, idle 901s" in res["output"]
+    assert "execution_diagnostics:" in res["output"] and "OOMKilled" in res["output"]
+    assert res["failure_kind"] == "transient"  # retryable stale session
+    # Evidence rides the record `output` text; no typed evidence fields (#472).
+    assert "pod_diagnostics" not in res and "execution_diagnostics" not in res
+    assert "idle_s" not in res and "output_bytes" not in res
+
+
+def test_session_failed_stdout_only_becomes_output_without_stderr():
+    """No stderr: the flushed stdout tail is the evidence that lands in `output`."""
+    lines: list[str] = []
+    last = {"status": "failed", "text": "boom", "stdout_tail": "only-stdout-evidence"}
+    res = agent_step._session_failed(last, "s1", {}, lines.append)
+    assert res["output"] == "only-stdout-evidence"
+    assert any("only-stdout-evidence" in line for line in lines)
+
+
+def test_session_failed_prose_failure_prefers_model_output_over_stdout_tail():
+    """A real opencode_cli prose failure carries `stdout_tail` (raw JSONL events,
+    attached by `poll`). The record `output` must still start with the extracted
+    model prose — pr_review's verdict salvage parses it from there and cannot parse
+    concatenated JSONL — while the JSONL tail still reaches the run log."""
+    from fabrikant.steps.review import _parse_verdict
+
+    lines: list[str] = []
+    prose = '{"verdict": "approved", "findings": [], "summary": "looks good"}'
+    jsonl_tail = json.dumps({"type": "text", "part": {"type": "text", "text": prose}})
+    last = {
+        "status": "failed",
+        "text": prose,
+        "exit_code": 1,
+        "stderr_tail": "",
+        "stdout_tail": jsonl_tail,
+        "idle_s": 1.0,
+        "output_bytes": 123,
+        "model_output": prose,
+        "prose_failure": True,
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {}, lines.append)
+    assert res["prose_failure"] is True
+    assert res["output"].startswith(prose)
+    assert _parse_verdict(res["output"]) is not None  # verdict salvage survives the stdout tail
+    assert any(jsonl_tail in line for line in lines)  # … but the JSONL still reaches the run log
+
+
+def test_session_failed_truncated_text_is_marked_and_starts_at_a_word():
+    """A text longer than the failure budget is cut with a leading ellipsis that
+    starts at a word boundary — the summary must not begin mid-word (observed:
+    '…rs, message keys, and a changelog entry')."""
+    text = "x" * 20 + " " + "word " * 100 + "final tail sentence"
+    res = agent_step._session_failed({"status": "failed", "text": text}, "s1", {}, lambda _lines: None)
+    assert res["summary"].startswith("agent session failed: …")
+    frag = res["summary"].split(": ", 1)[1].removesuffix(" (session s1)")
+    first_word = frag[1:].split(" ")[0]
+    assert first_word == "word"  # snapped to a word boundary, no mid-word fragment
+    assert frag.endswith("final tail sentence")
+    assert len(frag) <= agent_step._FAILURE_TEXT_CHARS
+
+
+def test_failure_tail_keeps_a_text_within_the_budget_whole():
+    text = "a" * agent_step._FAILURE_TEXT_CHARS
+    assert agent_step._failure_tail(text) == text  # no ellipsis, no lost character
+
+
+def test_failure_tail_without_a_nearby_space_cuts_mid_word():
+    """A word boundary that would drop most of the budget is ignored; the cut stays marked."""
+    tail = agent_step._failure_tail("x" * 500 + " end", budget=50)
+    assert tail.startswith("…x") and tail.endswith(" end") and len(tail) == 50
 
 
 def test_session_failed_context_exhausted_warns_as_outcome():
@@ -747,3 +1343,27 @@ def test_session_failed_other_errors_do_not_warn_about_context():
     res = agent_step._session_failed({"status": "failed", "text": "boom"}, "s1", {}, lines.append)
     assert res["failure_kind"] == "unknown"
     assert not any("Kontextfenster" in line for line in lines)
+
+
+def test_session_failed_prose_failure_is_outcome_with_end_of_output():
+    """Exit ≠ 0 without an error event, but the model delivered prose: class `outcome` (not
+    `unknown` — the agent step restarts it, pr_review can retry the verdict), the prose end goes
+    into `output`, and the failure text is cut ONCE, at the end (no mid-word fragment from a
+    double cut)."""
+    lines: list[str] = []
+    prose = "A" * 400 + "\nthe review concludes the PR looks good"
+    last = {
+        "status": "failed",
+        "text": prose,
+        "exit_code": 1,
+        "stderr_tail": "",
+        "model_output": prose,
+        "prose_failure": True,
+    }
+    res = agent_step._session_failed(last, "opencode-abc", {}, lines.append)
+    assert res["failure_kind"] == "outcome"
+    assert res["prose_failure"] is True
+    assert res["output"].endswith("the review concludes the PR looks good")
+    assert "the review concludes the PR looks good" in res["summary"]
+    body = res["summary"].split(": ", 1)[1].rsplit(" (session", 1)[0]
+    assert len(body) <= 300 and body.endswith("the review concludes the PR looks good")

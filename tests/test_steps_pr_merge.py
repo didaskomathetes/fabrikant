@@ -6,16 +6,24 @@ import pytest
 from helpers import http_error
 
 from fabrikant import gitops
+from fabrikant.hosting import GitHubProvider
+from fabrikant.hosting.base import HostingRefused
 from fabrikant.steps import pr_merge
 
+OPEN_PR = {"state": "open", "merged": False, "head": {"sha": "a" * 40, "ref": "f"}, "base": {"ref": "main"}}
 
-def _patch(monkeypatch, response=None, exc=None):
+
+def _patch(monkeypatch, response=None, exc=None, pr=None):
+    """Fake GitHub: the merge answers ``response`` (or raises ``exc``); ``queue: auto`` first reads the PR (``pr``,
+    default open). ``seen`` holds the last call: the merge."""
     seen = {}
 
     def _api(method, url, token, payload=None, accept=None):
         seen.update(method=method, url=url, token=token, payload=payload)
         if exc is not None:
             raise exc
+        if method == "GET":
+            return pr or OPEN_PR
         return response or {}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
@@ -83,6 +91,14 @@ def test_merge_pr_from_step_def(monkeypatch):
     assert "/pulls/4/merge" in seen["url"]
 
 
+def test_already_merged_pr_is_confirmed_without_the_merge_api(monkeypatch):
+    """GitHub answers a merge of a merged PR with 200 `merged: true`: read first, so it does not pass as a merge."""
+    seen = _patch(monkeypatch, {"merged": True}, pr=dict(OPEN_PR, state="closed", merged=True))
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
+    assert res["ok"] is True and res["verdict"] == "merged"
+    assert seen["method"] == "GET"  # no merge call
+
+
 def test_merge_missing_repo_raises():
     with pytest.raises(ValueError, match="repo"):
         pr_merge._step_pr_merge({"pr_number": "1"}, {})
@@ -96,6 +112,17 @@ def test_merge_http_error_kind(monkeypatch, code, kind):
     err = http_error(code, "https://api.github.com/x", "x", body=b"{}")
     _patch(monkeypatch, exc=err)
     assert pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})["failure_kind"] == kind
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_merge_auth_error_from_adapter_is_environment(monkeypatch, code):
+    """ADR 0076: the adapter translates a rejected credential (401/403) into the port
+    error. The step classifies it as ``environment`` without reading an HTTP status itself
+    (regression: the normalized error used to escape the step's HTTPError handler)."""
+    _patch(monkeypatch, exc=HostingRefused(code, f"credentials rejected (HTTP {code})"))
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"]
 
 
 def test_merge_config_and_refusal_kinds(monkeypatch):
@@ -114,12 +141,33 @@ def _pr(head, mergeable: bool | None = True, state="clean"):  # GitHub: mergeabl
     return {"head": {"sha": head}, "base": {"ref": "main"}, "mergeable": mergeable, "mergeable_state": state}
 
 
-def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
-    """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``."""
+def _rollup(head, *contexts):
+    """GraphQL answer of `required_checks`: the head commit with its check runs/statuses."""
+    commit = {"oid": head, "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}}
+    return {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": commit}]}}}}}
+
+
+def _run_check(name, status="COMPLETED", conclusion: str | None = "SUCCESS", required=True):
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "isRequired": required}
+
+
+def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None, checks=None, merge_exc=None):
+    """Fake-GitHub: GET pull liefert ``pr_seq`` nacheinander (letzter bleibt), compare ``behind_by``.
+
+    ``checks``: GraphQL answers of `required_checks` one after the other (the last one stays; default: no checks);
+    ``merge_exc``: the merge raises it."""
     calls = []
-    seq = list(pr_seq)
+    # `queue: auto` first reads the PR (already merged?) and, with `update_branch`, the base's merge queue
+    # (GraphQL; the PR must not be updated if it is queued): that read takes the first PR of the sequence
+    seq = [pr_seq[0], *pr_seq]
+    rollups = list(checks or [_rollup("")])
 
     def _api(method, url, token, payload=None, accept=None):
+        if url.endswith("/graphql"):
+            if "statusCheckRollup" in payload["query"]:
+                calls.append(("GRAPHQL", "required_checks", None))
+                return rollups.pop(0) if len(rollups) > 1 else rollups[0]
+            return {"data": {"repository": {"mergeQueue": None}}}  # no merge queue
         calls.append((method, url.split("/repos/o/r")[1], payload))
         if url.endswith("/update-branch"):
             if update_exc:
@@ -129,12 +177,23 @@ def _patch_update(monkeypatch, *, pr_seq, behind_by=2, update_exc=None):
             return {"behind_by": behind_by}
         if method == "GET":
             return seq.pop(0) if len(seq) > 1 else seq[0]
+        if merge_exc is not None:
+            raise merge_exc
         return {"merged": True}
 
     monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": "tok")
     monkeypatch.setattr(gitops, "_gh_api", _api)
     monkeypatch.setattr(pr_merge, "_UPDATE_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_POLL_INTERVAL_S", 0)
     return calls
+
+
+def _updates(calls) -> list:
+    return [c for c in calls if c[1].endswith("/update-branch")]
+
+
+def _merged(calls) -> bool:
+    return any(c[1].endswith("/merge") for c in calls)
 
 
 STEP = {"repo": "o/r", "update_branch": True}
@@ -145,6 +204,161 @@ def test_update_branch_behind_updates_then_merges(monkeypatch):
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is True
     assert ("PUT", "/pulls/7/update-branch", {"expected_head_sha": OLD}) in calls
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_waits_for_checks_on_new_head(monkeypatch):
+    """Regression: update-branch creates a new head whose required checks are pending again
+    (`mergeable_state: blocked`); merging at once makes GitHub answer HTTP 405 and drops the run.
+    The step polls until the new head is no longer blocked, then merges exactly that head."""
+    calls = _patch_update(
+        monkeypatch,
+        pr_seq=[
+            _pr(OLD),
+            _pr(OLD, None, "unknown"),
+            _pr(NEW, True, "blocked"),  # new head, required checks pending
+            _pr(NEW, True, "blocked"),
+            _pr(NEW, True, "clean"),  # checks green on the new head
+        ],
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 60})
+    assert res["ok"] is True
+    upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
+    merge = next(i for i, c in enumerate(calls) if c[1].endswith("/merge"))
+    polls_after_update = [c for c in calls[upd + 1 : merge] if c[0] == "GET"]
+    assert len(polls_after_update) >= 3  # blocked, blocked, clean — the merge did not race the checks
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_checks_timeout_zero_disables_wait(monkeypatch):
+    """`update_branch_checks_timeout: 0`: merge the updated head at once (old behaviour)."""
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 0})
+    assert res["ok"] is True
+    upd = next(i for i, c in enumerate(calls) if c[1].endswith("/update-branch"))
+    # one poll finds the new head, then straight to the merge — no check-wait polls in between
+    assert calls[upd + 1] == ("GET", "/pulls/7", None) and calls[upd + 2][1].endswith("/merge")
+
+
+def test_update_branch_checks_never_settle_merge_405_is_outcome(monkeypatch):
+    """Bounded wait: checks still pending at the deadline → the step merges anyway and the host decides. GitHub
+    answers HTTP 405 for a head whose required checks are pending: an `outcome` failure, not a crash or a retry."""
+    err = http_error(
+        405, "u", "Method Not Allowed", body=b'{"message": "Required status check \\"test\\" is expected."}'
+    )
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")], merge_exc=err)
+    monkeypatch.setattr(pr_merge, "_UPDATE_CHECKS_WAIT_TIMEOUT_S", 0)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "HTTP 405" in res["summary"] and "is expected" in res["summary"]
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_conflict_during_checks_wait_is_outcome(monkeypatch):
+    """A conflict surfacing while waiting for the new head's checks fails the step (`outcome`)
+    and never reaches the merge API."""
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, False, "dirty")])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert not _merged(calls)
+
+
+def test_update_branch_foreign_push_during_checks_wait_is_never_merged(monkeypatch):
+    """Someone pushes while the step waits for the checks of the head update-branch created: that commit passed no
+    pr_review/human_gate, so the step fails (`outcome`) instead of merging (or queueing) it."""
+    foreign = "foreign333"
+    calls = _patch_update(
+        monkeypatch,
+        pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(foreign, True, "blocked"), _pr(foreign, True, "clean")],
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert NEW[:12] in res["summary"] and foreign[:12] in res["summary"]
+    assert not _merged(calls)
+
+
+def test_update_branch_merges_the_first_head_after_the_update(monkeypatch):
+    """The head the step merges is the first new head the host reports after update-branch (the commit the update
+    created), passed to the merge call as `sha`."""
+    calls = _patch_update(
+        monkeypatch, pr_seq=[_pr(OLD), _pr(OLD, None, "unknown"), _pr(NEW, None, "unknown"), _pr(NEW, True, "clean")]
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is True
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_base_moved_during_wait_updates_again(monkeypatch):
+    """main moves on while the checks of the update run (`mergeable_state: behind`): update again from the head the
+    step made, then merge the newest own head — instead of a merge that GitHub refuses (HTTP 405)."""
+    newer = "newer444"
+    calls = _patch_update(
+        monkeypatch,
+        pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, True, "behind"), _pr(newer, True, "clean")],
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is True
+    assert [c[2] for c in _updates(calls)] == [{"expected_head_sha": OLD}, {"expected_head_sha": NEW}]
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": newer})
+
+
+def test_update_branch_base_keeps_moving_is_bounded(monkeypatch):
+    """A base that moves on after every update: at most `_UPDATE_MAX_ROUNDS` updates, then a clear `outcome`."""
+    heads = ["h1", "h2", "h3"]
+    seq = [_pr(OLD)] + [_pr(h, True, "behind") for h in heads]
+    calls = _patch_update(monkeypatch, pr_seq=seq)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert str(pr_merge._UPDATE_MAX_ROUNDS) in res["summary"]
+    assert len(_updates(calls)) == pr_merge._UPDATE_MAX_ROUNDS == len(heads)
+    assert not _merged(calls)
+
+
+def test_update_branch_red_required_check_fails_fast(monkeypatch):
+    """`blocked` also means a red required check: that does not turn green by waiting, so the step fails at once
+    (`outcome`, the check named) instead of polling until the timeout."""
+    red = _rollup(NEW, _run_check("lint"), _run_check("test", conclusion="FAILURE"))
+    calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked")], checks=[red])
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, {**STEP, "update_branch_checks_timeout": 3600})
+    assert res["ok"] is False and res["failure_kind"] == "outcome"
+    assert "test" in res["summary"] and "lint" not in res["summary"]
+    assert [c for c in calls if c[0] == "GRAPHQL"] == [("GRAPHQL", "required_checks", None)]
+    assert not _merged(calls)
+
+
+@pytest.mark.parametrize(
+    "rollup",
+    [
+        _rollup(NEW, _run_check("test", status="IN_PROGRESS", conclusion=None)),  # still running
+        _rollup(NEW, _run_check("optional", conclusion="FAILURE", required=False)),  # red, but not required
+        _rollup(OLD, _run_check("test", conclusion="FAILURE")),  # red on another head
+    ],
+)
+def test_update_branch_pending_or_unrelated_checks_keep_waiting(monkeypatch, rollup):
+    calls = _patch_update(
+        monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, True, "clean")], checks=[rollup]
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is True
+    assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
+
+
+def test_update_branch_unreadable_checks_fall_back_to_mergeable_state(monkeypatch):
+    """A host that cannot report required checks is asked once; the wait then relies on `mergeable_state`."""
+    from fabrikant.hosting import HostingNotSupported
+
+    calls = _patch_update(
+        monkeypatch, pr_seq=[_pr(OLD), _pr(NEW, True, "blocked"), _pr(NEW, True, "blocked"), _pr(NEW, True, "clean")]
+    )
+    asked = []
+
+    def unsupported(self, ref, number):
+        asked.append(number)
+        raise HostingNotSupported("required_checks")
+
+    monkeypatch.setattr(GitHubProvider, "required_checks", unsupported)
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is True and asked == [7]
     assert calls[-1] == ("PUT", "/pulls/7/merge", {"merge_method": "squash", "sha": NEW})
 
 
@@ -159,7 +373,7 @@ def test_update_branch_not_behind_skips_update(monkeypatch):
 def test_update_branch_disabled_by_default(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD)])
     pr_merge._step_pr_merge({"pr_number": "7"}, {"repo": "o/r"})
-    assert [c[0] for c in calls] == ["PUT"]  # nur der Merge
+    assert [c[0] for c in calls] == ["GET", "PUT"]  # read the PR (already merged?), then only the merge
 
 
 def test_update_branch_422_is_conflict(monkeypatch):
@@ -175,7 +389,7 @@ def test_update_branch_conflict_before_update(monkeypatch):
     calls = _patch_update(monkeypatch, pr_seq=[_pr(OLD, False, "dirty")])
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and res["failure_kind"] == "outcome"
-    assert len(calls) == 1  # kein compare/update/merge
+    assert not any("/compare/" in u or u.endswith(("/update-branch", "/merge")) for _, u, _ in calls)
 
 
 def test_update_branch_unmergeable_after_update(monkeypatch):
@@ -197,3 +411,46 @@ def test_update_branch_other_http_error_classified(monkeypatch):
     _patch_update(monkeypatch, pr_seq=[_pr(OLD)], update_exc=err)
     res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
     assert res["ok"] is False and "HTTP 403" in res["summary"]
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_update_branch_auth_error_from_adapter_is_environment(monkeypatch, code):
+    """ADR 0076 edge case: update-branch sees the adapter-normalized credential
+    rejection; the step returns ``environment`` (the old 401/403 classification)."""
+    _patch_update(
+        monkeypatch, pr_seq=[_pr(OLD)], update_exc=HostingRefused(code, f"credentials rejected (HTTP {code})")
+    )
+    res = pr_merge._step_pr_merge({"pr_number": "7"}, STEP)
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert f"HTTP {code}" in res["summary"]
+
+
+def test_update_branch_unsupported_merges_without_it(monkeypatch):
+    """GitLab has no update-branch: the step merges as is and says so."""
+    from fabrikant.hosting import CompareResult, HostingNotSupported, PullRequest
+
+    merged: list[int] = []
+
+    class _Host:
+        def get_pr(self, repo, number):
+            return PullRequest(number, "t", "", "open", [], "https://gl/mr/4", "f", "abc", "main")
+
+        def compare(self, repo, base, head):
+            return CompareResult(ahead_by=1, behind_by=2)
+
+        def update_branch(self, repo, number, *, expected_head_sha=None):
+            raise HostingNotSupported("gitlab: update_branch")
+
+        def merge_queue(self, repo, branch):
+            raise HostingNotSupported("gitlab: merge trains")
+
+        def merge_pr(self, repo, number, *, method="squash", sha=None):
+            merged.append(number)
+            return self.get_pr(repo, number)
+
+    monkeypatch.setattr(pr_merge, "get_provider", lambda repo: _Host())
+
+    res = pr_merge._step_pr_merge({"pr_number": "4"}, STEP)
+
+    assert res["ok"] is True and merged == [4]
+    assert "update-branch" in res["summary"]

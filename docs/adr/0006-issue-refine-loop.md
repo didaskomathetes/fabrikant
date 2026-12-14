@@ -13,6 +13,20 @@ was not substituted in the git step (branch `fabrikant/auto/{issue_number}`
 was created literally) — fixed in the git and pr steps (variable substitution for
 `branch` and `head`/`base` respectively).
 
+## Overview
+
+The refine loop classifies the issue, enriches its body with background and acceptance criteria, and then applies one
+of three labels — each with a different outcome for the issue.
+
+```mermaid
+flowchart TD
+    A["classify (llm): label + reasoning + background + acceptance criteria"] --> B["refine body: append background + AC sections (idempotent)"]
+    B --> C{"apply label"}
+    C -- "ready for development" --> D["develop loop triggers"]
+    C -- "needs approval" --> E["issue is refined anyway; a human decides and relabels manually"]
+    C -- "close" --> F["issue closed with a reason comment (never deleted)"]
+```
+
 ## Decision
 
 The `triage` loop becomes the **`refine` loop** (`projects/fabrikant.fabrikant.yaml`):

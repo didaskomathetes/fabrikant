@@ -4,6 +4,7 @@
 
 ## Checklist
 
+- [ ] The PR title follows [Conventional Commits](../CONTRIBUTING.md#commit-messages-and-versioning)
 - [ ] `scripts/lint.sh` and `pytest` pass locally
 - [ ] Tests cover new logic and edge cases
 - [ ] Docs updated (public functions, `docs/`, `CHANGELOG.md`)

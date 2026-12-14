@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 
-import pytest
+from helpers import approve_gate, gate_context
 
 from fabrikant import gitops, scheduler
 from fabrikant.engine import run_loop
@@ -121,7 +121,7 @@ def _patch_externals(monkeypatch, verdicts, files):
         v = verdicts[min(review_n - 1, len(verdicts) - 1)]
         return {"ok": True, "output": v, "usage": {"total_tokens": 1}}
 
-    def _git(ctx, base, *args, check=True):
+    def _git(ctx, base, *args):
         calls["git"].append(args)
         if args == ("status", "--porcelain"):
             return "M docs/adr/0010-dual-identity.md"
@@ -147,7 +147,7 @@ def _patch_externals(monkeypatch, verdicts, files):
     monkeypatch.setattr(pr_review, "_git", _git)
     # Push läuft über apicommit.push_branch (git oder API je Projekt) — hier als git-Call protokolliert.
     monkeypatch.setattr(
-        pr_review, "push_branch", lambda base, branch, protected: calls["git"].append(("push", "origin", branch)) or ""
+        pr_review, "push_branch", lambda base, branch: calls["git"].append(("push", "origin", branch)) or ""
     )
     monkeypatch.setattr(human_gate, "_step_llm", _llm)
     return calls
@@ -158,7 +158,6 @@ def _builder_vars():
     return {"last_agent_backend": BUILDER_BACKEND, "last_agent_model": BUILDER_MODEL}
 
 
-@pytest.mark.run_stores
 def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Vollständiger develop-Kern: PR (Label) → Review (Dual-Identity) → Gate-Pause → Resume → Merge."""
     calls = _patch_externals(monkeypatch, [APPROVED], ADR_FILES)
@@ -184,13 +183,14 @@ def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, mon
     # 3) human_gate: ADR-Pfad → kritisch → Pause (merge läuft NICHT)
     assert rec["status"] == "needs_approval"
     assert rec["waiting_step"] == "gate"
-    assert rec["approval"]["reason"] == "criticality"
-    assert "ADR" in rec["approval"]["what"]
+    assert gate_context(rec)["reason"] == "criticality"
+    assert "ADR" in gate_context(rec)["what"]
     assert [s["name"] for s in rec["steps"]] == ["pr", "review", "gate"]
     assert calls["merge"] == []  # Merge vor der Freigabe nicht ausgeführt
     assert calls["llm"] == []  # Heuristik (ADR-Pfad) entscheidet, kein LLM-Call
 
     # 4) Resume nach Approval → Gate überspringt (Flag), Merge läuft
+    approve_gate("dev_e2e", rec["id"])
     rec2 = run_loop("dev_e2e", "develop", resume_id=rec["id"])
     assert rec2["status"] == "pass"
     merge = next(s for s in rec2["steps"] if s["name"] == "merge")
@@ -198,7 +198,6 @@ def test_develop_flow_pr_review_gate_merge(runs_dir, projects_dir, tmp_path, mon
     assert calls["merge"] == [("tok-dev", {"merge_method": "squash"})]
 
 
-@pytest.mark.run_stores
 def test_develop_flow_fix_round_uses_builder(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Dual-Identity (ADR 0010): changes_requested → Fix-Runde nutzt den BUILDER,
     Re-Review den REVIEWER. Der Builder darf nicht selbst reviewen."""
@@ -224,7 +223,6 @@ def test_develop_flow_fix_round_uses_builder(runs_dir, projects_dir, tmp_path, m
     assert rec["waiting_step"] == "gate"
 
 
-@pytest.mark.run_stores
 def test_develop_flow_non_critical_automerger(runs_dir, projects_dir, tmp_path, monkeypatch):
     """Ohne ADR-Pfad greift keine Heuristik → die LLM-Meinung (gemockt: nicht kritisch)
     entscheidet → der Loop läuft autonom durch bis zum Merge (keine Pause)."""
@@ -253,12 +251,12 @@ def _pr(num, labels, sha="abc123"):
         "state": "open",
         "updated_at": "2026-01-01T00:00:00Z",
         "labels": [{"name": x} for x in labels],
-        "head": {"sha": sha, "ref": "fabrikant/auto/42"},
+        "head": {"sha": sha, "ref": "fabrikant/auto/42", "repo": {"full_name": "o/r"}},
+        "base": {"repo": {"full_name": "o/r"}},
         "html_url": f"https://github.com/o/r/pull/{num}",
     }
 
 
-@pytest.mark.run_stores
 def test_on_pr_fires_on_develop_labeled_pr(monkeypatch):
     """Label-Split gegen Doppel-Review: der review-pr-Loop (on_pr, Label `fabrikant`)
     feuert auf PRs mit Label `fabrikant` (manuelle/Refactor-PRs, früher auch develop-PRs).

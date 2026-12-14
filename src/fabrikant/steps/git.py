@@ -1,10 +1,21 @@
-"""Step: git (fetch/branch/commit/push, protected branches).
+"""Step: git (fetch/branch/commit/push; the push policy applies).
 
 `commit` on a clean tree is a successful no-op
 ("nothing to commit") — idempotent re-runs/resumes do not abort.
 
+`branch` reuses an existing work branch: with `track` (default) the remote branch is fetched first, so a
+re-triggered run continues the previous attempt even in a fresh clone (issue #323); a tracking ref whose
+remote branch is gone is dropped. A new branch starts at `origin/<base>` (fetched first) if `base` is set,
+else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
+the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
+diverged from it; that step consumes it and turns the checkpoint's snapshot commit back into uncommitted changes.
+
 `push` goes, depending on the project (`commit_via`), via `git push` or as
-GitHub-signed API commits (`apicommit`).
+GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
+the run's bound branch, never to a protected branch; a net patch touching a `block` path fails; one touching a
+`decide` path becomes a `git_push` decision request and the run waits on it; protected paths only in the pending
+history (changed, then reverted) squash the pending commits into one, pushed as usual. The response wakes the run and re-executes this step, which then reports what the request's effect did (the
+approved patch is pushed by the request, as the push identity, not by the step).
 
 `commit.add` are git pathspecs relative to the workdir (for monorepos the
 project subpath!). Default is `:/` = whole repo. If changes remain after
@@ -14,43 +25,127 @@ silently discarding them (issue #83 / PR #201).
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
-from .. import config, netretry
+from .. import checkpoint, netretry
 from ..apicommit import push_branch
+from ..branchprotection import DETACHED
 from ..context import _substitute, missing_vars
+from ..decisions.model import Actor, DecisionError, DecisionRequest
+from ..decisions.runlink import DECISION_CTX
 from ..failures import GitError, failed
-from ..gitops import repo_lock
+from ..gitauth import origin_url, remote_env
+from ..gitenv import hardened_git_env
+from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
 from ..i18n import t
-from ..runmodel import FailureKind
+from ..pushpolicy import PushNeedsDecision, PushRefused
+from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
 
 # Pathspec magic for the repo root — independent of cwd (subpath worktrees).
 STAGE_ALL = ":/"
 
+# Parts of the step summary that readers rely on (the dashboard counts shipped commits by them).
+SUMMARY_SEPARATOR = ", "
+COMMIT_SUMMARY = "commit"
+PUSH_SUMMARY_PREFIX = "push "
+CHECKPOINT_SUMMARY = "from checkpoint"  # the work branch starts at a recovered checkpoint (ADR 0082)
+CHECKPOINT_DISCARDED_SUMMARY = "checkpoint discarded (conflicts with the base)"
+CHECKPOINT_UNCOMMITTED_SUMMARY = "uncommitted changes restored"
+
 
 # git subcommands with network access: retry on transient errors (netretry).
 _NET_SUBCOMMANDS = frozenset({"fetch", "push", "pull"})
+# What git (in the C locale) says about a corrupt ref it skips. Other "ignoring …" warnings are about config.
+_CORRUPT_REF_WARNINGS = ("warning: ignoring broken ref ", "warning: ignoring dangling symref ")
 
 
-def _git(ctx: dict, base: Path, *args: str, check: bool = True) -> str:
+def _run_git(base: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(base), *args]
     if args and args[0] in _NET_SUBCOMMANDS:
-        p = netretry.run_git(cmd, timeout=300)
-    else:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if check and p.returncode != 0:
-        output = p.stderr.strip() or p.stdout.strip()
-        raise GitError(f"git {' '.join(args)}: {_redact(output)}", output)
-    return (p.stdout or p.stderr).strip()
+        return netretry.run_git(cmd, timeout=300, env=hardened_git_env(remote_env(base)))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=hardened_git_env(env))
+
+
+def _git_error(args: tuple[str, ...], p: subprocess.CompletedProcess[str]) -> GitError:
+    output = p.stderr.strip() or p.stdout.strip()
+    return GitError(f"git {' '.join(args)}: {_redact(output)}", output)
+
+
+def _git(ctx: dict, base: Path, *args: str) -> str:
+    """Run git and return stripped stdout; a non-zero exit raises ``GitError``.
+
+    stderr is never returned: warnings on a successful command are not data (issue #156)."""
+    p = _run_git(base, args)
+    if p.returncode != 0:
+        raise _git_error(args, p)
+    return p.stdout.strip()
+
+
+def _resolve_ref(base: Path, ref: str) -> str | None:
+    """The commit SHA ``ref`` names, or None if it is missing: exit 1 = missing, anything else but 0 is a git
+    failure (issue #156).
+
+    A corrupt ref also exits 1, with a warning: that is a failure too, or a new branch would silently replace it."""
+    args = ("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    p = _run_git(base, args, env={**os.environ, "LC_ALL": "C"})  # the warning is matched by its text
+    if p.returncode not in (0, 1) or (p.returncode == 1 and any(w in p.stderr for w in _CORRUPT_REF_WARNINGS)):
+        raise _git_error(args, p)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def _ref_exists(base: Path, ref: str) -> bool:
+    """Whether ``ref`` exists (see :func:`_resolve_ref`)."""
+    return _resolve_ref(base, ref) is not None
+
+
+def _is_ancestor(base: Path, ancestor: str, descendant: str) -> bool:
+    """Whether ``ancestor`` is an ancestor of ``descendant`` (False if either is missing)."""
+    for sha in (ancestor, descendant):
+        if _resolve_ref(base, sha) is None:
+            return False
+    return _run_git(base, ("merge-base", "--is-ancestor", ancestor, descendant)).returncode == 0
+
+
+def _checkpoint_start(base: Path, recovered: dict[str, str], origin_sha: str | None) -> str | None:
+    """The recovered checkpoint commit a work branch starts at; ``None``: none, or the remote branch diverged.
+
+    The checkpoint wins over a fresh base and over a local branch — and over the remote work branch while that branch
+    is an ancestor of the checkpoint (it carries the pushed work plus the unpushed rounds). A diverged remote branch
+    wins: the checkpoint is stale. The recovery rebase rewrote the checkpoint's SHAs, so a pushed remote branch is an
+    ancestor of the checkpoint's ORIGINAL tip (:data:`~fabrikant.checkpoint.CHECKPOINT_SOURCE_VAR`), not of the rebased
+    one — comparing against the rebase result would discard the unpushed rounds."""
+    sha = _resolve_ref(base, recovered[checkpoint.CHECKPOINT_VAR]) if checkpoint.CHECKPOINT_VAR in recovered else None
+    if not sha:
+        return None
+    source = recovered.get(checkpoint.CHECKPOINT_SOURCE_VAR)
+    source_sha = _resolve_ref(base, source) if source else None
+    return sha if not origin_sha or _is_ancestor(base, origin_sha, source_sha or sha) else None
+
+
+def _checkpoint_on_base(ctx: dict, base: Path, sha: str, recovered: dict[str, str], name: str) -> tuple[str, str]:
+    """``(start point, summary note)`` of a new work branch from the loop's base ``name`` with a recovered checkpoint:
+    the checkpoint's own commits (since the commit the recovery rebased them onto) replayed onto the fetched base. A
+    conflict discards the checkpoint: the branch starts at the base."""
+    fetched = _fetched_base(ctx, base, name)
+    onto = recovered.get(checkpoint.CHECKPOINT_ONTO_VAR)
+    if not onto:
+        return sha, CHECKPOINT_SUMMARY  # no recovery base known: the checkpoint as recovered
+    try:
+        rebased = checkpoint.rebase_onto(base, sha, upstream=onto, onto=fetched)
+    except checkpoint.GIT_ERRORS:  # best effort (ADR 0082): a git failure or timeout discards the checkpoint
+        rebased = None
+    if rebased is None:
+        return fetched, CHECKPOINT_DISCARDED_SUMMARY
+    return rebased, CHECKPOINT_SUMMARY
 
 
 def _nothing_staged(base: Path) -> bool:
     """True if the index has nothing to commit (exit code, locale-independent)."""
-    p = subprocess.run(["git", "-C", str(base), "diff", "--cached", "--quiet"], capture_output=True, timeout=300)
-    return p.returncode == 0
+    return _run_git(base, ("diff", "--cached", "--quiet")).returncode == 0
 
 
 def _unstaged_paths(ctx: dict, base: Path) -> list[str]:
@@ -60,12 +155,82 @@ def _unstaged_paths(ctx: dict, base: Path) -> list[str]:
     return sorted({p for p in (changed + "\n" + untracked).splitlines() if p})
 
 
+def _fetched_base(ctx: dict, base: Path, name: str) -> str:
+    """Fetch the base branch a new work branch starts from; returns its tracking ref."""
+    name = validate_branch_name(_substitute(name, ctx))
+    with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
+        _git_fetch(base, name)
+    return _origin_tracking_ref(name)
+
+
+def _origin_tracking_ref(branch: str) -> str:
+    """Fully qualified: a short `origin/<branch>` would resolve a same-named tag first (gitrevisions)."""
+    return f"refs/remotes/origin/{branch}"
+
+
+def _origin_head(base: Path, branch: str) -> str | None:
+    """The commit of `<branch>` on origin after syncing its tracking ref with the remote (issue #323); None if
+    origin does not have it.
+
+    A fresh worktree only fetched the base: without the sync a re-trigger would start the work branch
+    at the base again and its push would be rejected as non-fast-forward. Without an `origin` remote
+    (local project) the local tracking ref is all there is. The SHA is read under the lock that fetched it:
+    another run in the shared repo may move the tracking ref as soon as the lock is released."""
+    ref = _origin_tracking_ref(branch)
+    tracked_locally = _resolve_ref(base, ref)  # first: a corrupt ref fails here (issue #156)
+    if not origin_url(base):
+        return tracked_locally
+    with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
+        return _resolve_ref(base, ref) if sync_tracking_ref(base, branch) else None
+
+
+def request_push_decision(ctx: dict, needs: PushNeedsDecision, *, wait: bool) -> dict:
+    """Step result for a push the policy stopped at a `decide` path: a `git_push` decision request is made.
+
+    ``wait``: the run pauses on it (git step; a blocking request); otherwise the request does not block (pr_review
+    fixer): the step fails naming it, the run goes on, and an approval still pushes the patch, through the request. A request that cannot be made fails the step."""
+    from ..decisions.git_push import request_push  # loads the kind registry only when a request is made
+
+    run_id = str(ctx.get("run_id") or "")
+    actor = Actor.agent(f"run:{run_id}")
+    try:
+        req = request_push(
+            needs, project=str(ctx["project"]), actor=actor, source=actor.name, run_id=run_id or None, blocks=wait
+        )
+    except DecisionError as e:
+        return failed(t("steps.git.push_decision_refused", reason=e), FailureKind.ENVIRONMENT, output="")
+    if not wait:
+        return failed(t("steps.git.push_held", id=req.id, branch=needs.plan.branch), FailureKind.OUTCOME, output="")
+    return {
+        "ok": True,
+        "needs_approval": True,
+        "approval": {"decision_request": req.id, "what": t("steps.git.push_waits", branch=needs.plan.branch)},
+        "summary": t("steps.git.push_waits_summary", id=req.id, n=len(needs.paths)),
+    }
+
+
+def _decided_push(decided: DecisionRequest) -> dict:
+    """Result of the resumed step: what the `git_push` request's response and effect did."""
+    if decided.status is DecisionStatus.APPLIED:
+        return {"ok": True, "summary": t("steps.git.push_applied", id=decided.id, result=decided.result or "")}
+    if decided.status is DecisionStatus.REJECTED:
+        msg = t("steps.git.push_rejected", id=decided.id, note=decided.note or "")
+        return failed(msg, FailureKind.OUTCOME, output="")
+    msg = t("steps.git.push_not_applied", id=decided.id, status=decided.status, reason=decided.result or "")
+    return failed(msg, FailureKind.ENVIRONMENT, output="")
+
+
 def _step_git(ctx: dict, step: dict) -> dict:
     base = Path(ctx["workdir"])
+    decided = ctx.get(DECISION_CTX)
+    if step.get("push") and isinstance(decided, DecisionRequest):
+        # Resumed by the response to its git_push request: fetch/branch/commit ran before the pause, and the push
+        # is the request's effect — the step reports it.
+        return _decided_push(decided)
     summary_parts = []
     if step.get("fetch"):
         with repo_lock(base):  # shared repo: not parallel to worktree add (issue #460)
-            _git(ctx, base, "fetch", "origin")
+            _git_fetch(base)
         summary_parts.append("fetch")
     if step.get("branch") and (missing := missing_vars(step["branch"], ctx)):
         # Typically a manual run without trigger variables — name it clearly instead of "illegal characters".
@@ -75,17 +240,48 @@ def _step_git(ctx: dict, step: dict) -> dict:
     if branch:
         validate_branch_name(branch)
         # Start point priority: origin/<branch> (track, remote ref exists)
-        # → local branch (exists) → HEAD (NEW branch from the base).
-        # check=False: a missing ref is exit 1 — normal case, no gate.
+        # → local branch (exists) → NEW branch: origin/<base> if given (issue #144), else HEAD.
         start_point = "HEAD"
-        if _git(ctx, base, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
-            start_point = branch
-        if step.get("track", True) and _git(
-            ctx, base, "rev-parse", "--verify", "--quiet", f"origin/{branch}", check=False
-        ):
-            start_point = f"origin/{branch}"
-        _git(ctx, base, "checkout", "-B", branch, start_point)
-        summary_parts.append(f"branch {branch}")
+        if _ref_exists(base, f"refs/heads/{branch}"):
+            start_point = f"refs/heads/{branch}"
+        origin_sha = _origin_head(base, branch) if step.get("track", True) else None
+        if origin_sha:
+            start_point = _origin_tracking_ref(branch)
+        # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
+        # git step with `branch:` never resets to it again.
+        recovered = {} if step.get("detach") else checkpoint.consume(ctx)
+        checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)
+        if checkpoint_sha:
+            start_point = checkpoint_sha
+        if step.get("detach"):
+            # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
+            # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
+            # an approval gate) holds it; a detached HEAD never collides and cannot be committed to or pushed.
+            # Origin only: a local branch may carry another run's unpushed commits. The SHA, not the ref: it was
+            # read under the fetch's lock, the ref may have moved since.
+            if not origin_sha:
+                raise ValueError(t("steps.git.detach_needs_existing_branch", branch=branch))
+            _git(ctx, base, "checkout", "--detach", origin_sha)
+            summary_parts.append(f"detached at origin/{branch} ({origin_sha[:12]})")
+        else:
+            options: list[str] = []
+            note = CHECKPOINT_SUMMARY if checkpoint_sha else ""
+            if start_point == "HEAD" and step.get("base"):
+                start_point = _fetched_base(ctx, base, str(step["base"]))
+                options = ["--no-track"]  # the base must not become the upstream of the work branch
+            elif checkpoint_sha and not origin_sha and step.get("base"):
+                # A new branch from the loop's base: the recovered work moves onto it (the engine rebased it onto
+                # the worktree's HEAD, which need not be the base).
+                start_point, note = _checkpoint_on_base(ctx, base, checkpoint_sha, recovered, str(step["base"]))
+                options = ["--no-track"]
+            if note:
+                summary_parts.append(note)
+            _git(ctx, base, "checkout", *options, "-B", branch, start_point)
+            if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
+                # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
+                # stay on the branch, the commit step commits the rest as usual.
+                summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)
+            summary_parts.append(f"branch {branch}")
     commit = step.get("commit")
     if commit:
         for target in commit.get("add", [STAGE_ALL]):
@@ -102,12 +298,17 @@ def _step_git(ctx: dict, step: dict) -> dict:
             summary_parts.append("commit (no-op: nothing to commit)")
         else:
             _git(ctx, base, "commit", "-m", _substitute(commit["message"], ctx))
-            summary_parts.append("commit")
+            summary_parts.append(COMMIT_SUMMARY)
     if step.get("push"):
-        protected = step.get("protected") or config.PROTECTED_DEFAULT
         cur = _git(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
-        if cur in protected or cur == "HEAD":
-            return failed(t("steps.git.blocked_push_to_protected_branch", cur=cur), FailureKind.ENVIRONMENT, output="")
-        validate_branch_name(cur)
-        summary_parts.append(push_branch(base, cur, protected=protected))
-    return {"ok": True, "summary": ", ".join(summary_parts) or t("steps.git.no_op")}
+        if cur != DETACHED:
+            validate_branch_name(cur)
+        try:
+            summary_parts.append(push_branch(base, cur))
+        except PushRefused as e:  # another branch than the run's, or a protected one
+            return failed(str(e), FailureKind.ENVIRONMENT, output="")
+        except PushNeedsDecision as needs:
+            res = request_push_decision(ctx, needs, wait=True)
+            res["summary"] = SUMMARY_SEPARATOR.join([*summary_parts, res["summary"]])
+            return res
+    return {"ok": True, "summary": SUMMARY_SEPARATOR.join(summary_parts) or t("steps.git.no_op")}

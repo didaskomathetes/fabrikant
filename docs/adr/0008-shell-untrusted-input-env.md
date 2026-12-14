@@ -2,7 +2,7 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-18) — amendment (guard semantics + compatibility) in draft, PR #72; amended 2026-11-03 (PR #347): trust default for `extra_context` sources
+**Status:** Accepted (2026-10-18) — amendment (guard semantics + compatibility) in draft; amended 2026-11-03: trust default for `extra_context` sources; references fixed 2026-12-02
 
 ## Context
 
@@ -20,8 +20,8 @@ backticks/newlines/`$` sequences break the shell semantics:
 - **Command substitution:** backticks (`` `…` ``) or `$(…)` in the value are
   **executed** by the shell → shell injection.
 
-Regression: issue #62 (triage loop `add-acceptance` substituted the
-LLM `acceptance_criteria` inline).
+Regression: the triage loop `add-acceptance` substituted the
+LLM `acceptance_criteria` inline.
 
 ## Decision
 
@@ -55,7 +55,7 @@ LLM `acceptance_criteria` inline).
    `{placeholders}`), not the substituted command — substituted values
    may contain secrets/untrusted text and must not end up in the run log.
 
-4. **Trust default for `extra_context` sources** (PR #347): every source is
+4. **Trust default for `extra_context` sources**: every source is
    untrusted unless it sets `trusted: true`. That is only intended for repo-owned
    files and tool output; issue text and PR comments remain untrusted.
    Untrusted content goes through `untrusted_blocks`. In there `<untrusted`/`<context` tags

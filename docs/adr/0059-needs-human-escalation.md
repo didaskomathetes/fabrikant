@@ -1,6 +1,6 @@
 # ADR 0059: `needs human` — Escalation to a Human on Blockage, Stagnation, and Scope Drift
 
-**Status:** Akzeptiert (2026-11-19); Nachtrag 2026-11-16: escalation kind `access` (ADR 0060)
+**Status:** Accepted (2026-11-19); amendment 2026-11-16: escalation kind `access` (ADR 0060); amended 2026-12-07 by ADR 0078 ("Stage 2: `human_input`"): an escalation is a `human_input` decision request, the label and comment are its notification
 **Betrifft:** ADR 0011 (approval request protocol), ADR 0013 (AC verification in review),
 ADR 0024 (verdict markers, reply lock),
 ADR 0035 (error classes), ADR 0036 (run retry, exhausted jobs), ADR 0039 (convergent
@@ -38,6 +38,24 @@ cannot proceed on its own:
    architecture).
 5. **Access** (addendum, ADR 0060): A run needs a URL that is neither in the origin protocol
    nor in the grant list, or an access profile its loop does not have.
+
+## Overview
+
+All five cases converge on one escalation state with a human gate; the `access`
+variant is the exception — it asks for a permission and never stops the work.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running
+    Running --> Escalated: blockage / stagnation / exhaustion / scope drift<br/>label `needs human`
+    Escalated --> Running: resume (label removed, fresh budget)
+    Escalated --> Running: re-scope (ACs adjusted, note posted)
+    Escalated --> GivenUp: give up (PR closed, issue stays open)
+    GivenUp --> [*]
+    Running --> AccessGate: `access` request (non-stopping)
+    AccessGate --> Running: grant / reject / timeout (24 h)
+    note right of AccessGate: loops keep running while the request is open
+```
 
 ## Decision
 
@@ -117,7 +135,8 @@ In the gate of the fabrikant UI/CLI, with the same operation as approvals:
 | **Give up** (= reject) | PR closed with a reasoning comment. The issue stays open, `needs human` stays on the issue, so `develop` does not pick it up again. |
 
 If the human resolves the problem directly on GitHub (removes the label manually), the
-escalation run ends on its own as done at the next reconcile.
+escalation run ends on its own as done at the next reconcile. (Since ADR 0078 stage 2 the open `human_input`
+request is then `withdrawn`, "resolved outside fabrikant", and no answer is handed to later runs.)
 
 ### 5a. Special case `access` (addendum 2026-11-16, ADR 0060)
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from fabrikant import config
 
 
@@ -47,3 +49,21 @@ def test_install_id_stable_and_distinct(tmp_path):
     assert first == again  # stabil: zweiter Aufruf liefert dasselbe
     assert first != config.install_id(b)  # gleicher Ordnername, andere Installation
     assert first.startswith("fabrikant-")
+
+
+def test_user_home_without_home_gives_a_clear_error(monkeypatch):
+    """No HOME and no passwd entry: the error names the way out instead of a bare Path.home() failure."""
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", staticmethod(no_home))
+    with pytest.raises(RuntimeError, match="HOME.*FABRIKANT_HOME"):
+        config.user_home()
+    with pytest.raises(RuntimeError, match="cannot determine the home directory"):
+        config.default_worktrees_dir(Path("/x/fabrikant"), {})
+
+
+def test_user_home_is_the_normal_home(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    assert config.user_home() == tmp_path

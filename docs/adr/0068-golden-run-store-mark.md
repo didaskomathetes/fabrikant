@@ -1,7 +1,7 @@
 # ADR 0068: Golden Runs — Run-Store Mark + `eval --golden`
 
-**Status:** Accepted (2026-11-24)
-**Relates to:** ADR 0065 (Golden Runs, `fabrikant eval`), ADR 0034 (run store, JSON + SQL), `docs/roadmap.md` First win 2 (#130)
+**Status:** Accepted (2026-11-24); references fixed 2026-12-02
+**Relates to:** ADR 0065 (Golden Runs, `fabrikant eval`), ADR 0034 (run store, JSON + SQL), `docs/roadmap.md` First win 2
 
 ## Context
 
@@ -11,10 +11,33 @@ you usually only know *which run* was the known-good one — "the run we signed
 off last week" — and want to run the eval against it, not reconstruct
 project/loop/name.
 
-The gap (#130, gaps 1+2): the run store (ADR 0034) does not know whether a run
+The gap (ADR 0065, gaps 1+2): the run store (ADR 0034) does not know whether a run
 is marked as a golden baseline. The mark lives only in the sidecar file
 `projects/<project>.golden.json` (`baseline_run`), which sits next to the spec
 and has nothing to do with the run record itself.
+
+## Overview
+
+The run record carries only a *relation* to the baseline — the golden's name.
+The sidecar file stays the source of truth and review source. Single-name
+semantics: a run carries at most one golden name, and at most one run carries
+a given name.
+
+```mermaid
+erDiagram
+    RUN_RECORD {
+        string id PK
+        string golden "name of the golden baseline this run was captured as (nullable)"
+    }
+    GOLDEN_SIDECAR {
+        string project
+        string name "one baseline per name"
+        string baseline_run FK
+    }
+
+    RUN_RECORD ||--o| GOLDEN_SIDECAR : "golden = name (at most one name per run)"
+    GOLDEN_SIDECAR ||--o| RUN_RECORD : "baseline_run (at most one run per name)"
+```
 
 ## Decision
 

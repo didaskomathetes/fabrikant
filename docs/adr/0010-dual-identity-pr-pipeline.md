@@ -2,13 +2,15 @@
 
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
-**Status:** Accepted (2026-10-18); amendment 2026-10-27 (PR #364): concrete
+**Status:** Accepted (2026-10-18); amendment 2026-10-27: concrete
 identities are configuration, not architecture — the invariant "two
 different identities" is the decision.
-Amendment 2026-11-03 (PR #453): identities can be overridden per project
+Amendment 2026-11-03: identities can be overridden per project
 (`github_env_file`); optional GitHub-signed commits (`commit_via: api`).
 Addendum 2026-11-04 (ADR 0013 stage 2): AC verification in `pr_review`
-(structured `acceptance` verdict, `unmet` → `changes_requested`).
+(structured `acceptance` verdict, `unmet` → `changes_requested`); references fixed 2026-12-02.
+Amended 2026-12-08 (#399): with a GitHub merge queue on the base, `pr_merge` enqueues the PR instead of
+merging it; GitHub merges it after the queue's checks.
 
 ## Context
 
@@ -22,6 +24,24 @@ rejected). The same applies to review events in general (APPROVE /
 REQUEST_CHANGES, merge approval): they must come from an identity that is
 separate from the authorizing identity. Fully automatic approval
 therefore necessarily needs **two different identities**.
+
+## Overview
+
+The pipeline runs fully automatic; a human is only involved when the `human_gate`
+classifies the PR as critical. Builder and reviewer are always two different identities.
+
+```mermaid
+flowchart TD
+    dev["develop (builder identity)"] --> push["push branch, open PR (builder)"]
+    push --> review{"pr_review (reviewer identity)"}
+    review -- "REQUEST_CHANGES" --> fix["bounded fix rounds (builder, max_rounds)"]
+    fix --> review
+    review -- "APPROVE" --> gate{"human_gate: critical?"}
+    review -- "still changes_requested after max rounds" --> fail["step fails"]
+    gate -- "critical" --> pause["run pauses (needs_approval)"]
+    pause -- "human approves (fabrikant approve)" --> merge["pr_merge: squash merge (builder)"]
+    gate -- "not critical" --> merge
+```
 
 ## Decision
 
@@ -48,7 +68,7 @@ author) stays the same.
 
 *Historical bindings (configuration, not part of the decision):*
 - 2026-10-18: GitHub-App (builder) + personal PAT (reviewer).
-- 2026-10-27 (PR #364): two GitHub apps — `fabrikant-builder` (builder) +
+- 2026-10-27: two GitHub apps — `fabrikant-builder` (builder) +
   `fabrikant-reviewer` (reviewer), both with 1h installation tokens.
 
 **Example: token handling (GitHub implementation, config):**
@@ -69,6 +89,13 @@ config:
   pushes, re-review; default `max_rounds: 2`). If it is still
   `changes_requested` afterwards → step fails.
 - `pr_merge`: squash merge via the developer token after approval.
+  *(Amended 2026-12-08, #399: when the base branch requires a merge queue, the builder identity (`GITHUB_TOKEN`, the
+  `fabrikant-builder` app's installation token by default) adds the PR to the
+  queue, bound to the approved head (`expectedHeadOid`), and GitHub creates the merge with the queue's method once
+  the queue's checks pass. Branch protection stays the merge gate; GitHub enforces it when the PR enters the queue.
+  The step passes with the verdict `queued` and does not wait; see [steps](../steps.md#pr_merge-and-merge-queues).
+  Under evaluation: merging and enqueueing through the push identity instead of the builder, ADR 0078 amendment
+  2026-12-10, #421.)*
 - `human_gate`: criticality check on the PR diff. Heuristics (ADR paths,
   diff size, keywords) **and** LLM opinion. Critical → run pauses
   (`needs_approval`), a human approves via `fabrikant approve`. Not critical →
@@ -124,7 +151,7 @@ the `pr_review` step (bounded), not via on_pr re-runs — on_pr loops
 should be filtered by `labels` so that review updates are not interpreted as
 new work triggers.
 
-## Amendment 2026-11-03 (PR #453): per-project identities, signed commits
+## Amendment 2026-11-03: per-project identities, signed commits
 
 The invariant (builder ≠ reviewer) remains. Two extensions, both opt-in:
 

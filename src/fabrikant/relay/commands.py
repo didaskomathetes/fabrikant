@@ -13,17 +13,19 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .. import httpsafe, runs
+from .. import httpsafe, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
 from ..secrets import _redact
+from ..steps.shell import container_env
 from . import archive, status
 from .archive import ArchiveError, TrailArchive
 from .config import LOOP_AUDIT, LOOP_SESSION, RUN_LOOPS, RelayConfig, fabrikant_url
@@ -367,12 +369,25 @@ def checkout(ctx: RelayContext, issue: int) -> str:
     return f"relay #{issue} s{plan.session}/{plan.max_sessions}: Checkout ({detail}) · end {plan.hard_deadline}"
 
 
+def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run the verify command where the agent ran: it executes files the session just changed.
+
+    With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
+    GitHub token; otherwise on the host, like the agent itself."""
+    if sandbox.sandbox_enabled():
+        env = container_env(None, {})
+        return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
+    return subprocess.run(["sh", "-c", command], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
 def run_verify(command: str, cwd: Path, timeout: int) -> str:
     """Run the verify command → last output line (progress evidence), redacted."""
     try:
-        p = subprocess.run(["sh", "-c", command], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = _execute_verify(command, cwd, timeout)
     except subprocess.TimeoutExpired:
         return f"timeout after {timeout}s"
+    except sandbox.SandboxError as e:  # never fall back to the host
+        return _redact(t("relay.commands.verify_sandbox_failed", error=e))[:RESULT_MAX_CHARS]
     out = [line for line in (p.stdout or "").splitlines() if line.strip()]
     err = [line for line in (p.stderr or "").splitlines() if line.strip()]
     if p.returncode != 0:

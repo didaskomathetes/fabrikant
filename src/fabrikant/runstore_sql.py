@@ -1,9 +1,10 @@
 """SQL run store (ADR 0034, step 3): SQLAlchemy Core on the schema from :mod:`fabrikant.runschema`.
 
-Same operations and preconditions as the JSON backend (:class:`~fabrikant.runstore.BaseRunStore`);
+Same operations and preconditions as :class:`~fabrikant.runstore.BaseRunStore` defines;
 every write operation is a DB transaction: read run row exclusively (SQLite: ``BEGIN IMMEDIATE``,
 otherwise ``SELECT … FOR UPDATE``) → check precondition → update run row and replace its child
-rows. The session log (ADR 0002) lives in the same table space (:class:`SqlSessionLog`).
+rows. The session log (``run_events``, ``run_checkpoints``, ``run_artifacts``) lives in the same table
+space (:class:`SqlSessionLog`).
 
 Record ↔ rows (:func:`encode_record`, :func:`decode_record`): the store accepts the engine's run records
 (``dict``) strictly — an unknown field or a wrong type raises
@@ -27,6 +28,7 @@ replaced by Python's ``str.lower`` (Unicode, like the reference search in :mod:`
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -50,19 +52,22 @@ from sqlalchemy import (
     insert,
     inspect,
     literal,
+    not_,
     or_,
     select,
     true,
     tuple_,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from . import config
 from .i18n import t as _t
-from .runmodel import FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
+from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
     RECORD_CHILD_TABLES,
@@ -73,9 +78,11 @@ from .runschema import (
     review_acceptance,
     review_findings,
     review_results,
+    run_artifact_chunks,
     run_artifacts,
     run_checkpoints,
     run_events,
+    run_leases,
     run_vars,
     runs,
     step_usage,
@@ -130,6 +137,9 @@ _RUN_FIELDS: Mapping[str, str] = {
     "retry_after": _TEXT,
     "retry_of": _TEXT,
     "replay_of": _TEXT,
+    "push_branch": _TEXT,
+    "checkpoint_store": _TEXT,
+    "checkpoint_sha": _TEXT,
     "golden": _TEXT,
     "attempt": _INT,
     "trigger_key": _TEXT,
@@ -180,6 +190,7 @@ _APPROVAL_FIELDS: Mapping[str, str] = {
     "pr": _TEXT,
     "pr_title": _TEXT,
     "tier": _INT,
+    "decision_request": _TEXT,
 }
 
 _TYPE_CHECKS: Mapping[str, Callable[[Any], bool]] = {
@@ -627,6 +638,99 @@ class SqlRunStore(BaseRunStore):
             records = decode_records(conn, runs.c.id.in_(ids), order) if ids else []
         return [parse_run(r, r["project"]) for r in records]
 
+    # ------------------------------------------------------------ Run leases (ADR 0075 stage 2)
+    @staticmethod
+    def _lease_fresh(heartbeat: float, now: float) -> bool:
+        """Fresh like the file lease (`LeaseInfo.is_fresh`): at most the timeout away from
+        ``now``, symmetric so a clock slightly ahead/behind on another host still counts."""
+        return (
+            math.isfinite(heartbeat) and math.isfinite(now) and abs(now - heartbeat) <= config.WORKTREE_LEASE_TIMEOUT_S
+        )
+
+    def run_lease_claim(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool | None:
+        _check_ids(project, run_id)
+        try:
+            with self.write_tx() as conn:
+                row = (
+                    conn.execute(select(run_leases).where(run_leases.c.run_id == run_id).with_for_update())
+                    .mappings()
+                    .first()
+                )
+                if row is not None and row["owner"] != owner and self._lease_fresh(row["heartbeat"], heartbeat):
+                    return False  # a live foreign orchestrator holds it (maybe on another host)
+                if row is None:
+                    conn.execute(
+                        insert(run_leases).values(run_id=run_id, project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                else:
+                    conn.execute(
+                        update(run_leases)
+                        .where(run_leases.c.run_id == run_id)
+                        .values(project=project, owner=owner, heartbeat=heartbeat)
+                    )
+                return True
+        except InvalidRecordError:
+            return False  # lost an insert race against a concurrent claim (PK conflict)
+
+    def run_lease_renew(self, project: str, run_id: str, owner: str, heartbeat: float) -> bool:
+        _check_ids(project, run_id)
+        with self.write_tx() as conn:
+            result = conn.execute(
+                update(run_leases)
+                .where(run_leases.c.run_id == run_id, run_leases.c.project == project, run_leases.c.owner == owner)
+                .values(heartbeat=heartbeat)
+            )
+            return result.rowcount == 1
+
+    def run_lease_release(self, project: str, run_id: str, owner: str | None = None) -> None:
+        _check_ids(project, run_id)
+        where = and_(run_leases.c.run_id == run_id, run_leases.c.project == project)
+        if owner is not None:
+            where = and_(where, run_leases.c.owner == owner)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_leases).where(where))
+
+    def run_lease(self, project: str, run_id: str) -> tuple[str, float] | None:
+        if not valid_run_id(run_id) or not valid_project(project):
+            return None
+        with self.read_tx() as conn:
+            row = (
+                conn.execute(
+                    select(run_leases.c.owner, run_leases.c.heartbeat).where(
+                        run_leases.c.run_id == run_id, run_leases.c.project == project
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return (row["owner"], float(row["heartbeat"])) if row is not None else None
+
+    # ------------------------------------------------------------ Run artifacts (ADR 0082)
+    # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.
+    def artifact_put(self, run_id: str, kind: str, chunks: Sequence[bytes]) -> None:
+        """Replace the run's artifact ``kind`` with ``chunks`` (one transaction: readers see the old or the new one)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
+            rows = [{"run_id": run_id, "kind": kind, "seq": seq, "data": chunk} for seq, chunk in enumerate(chunks)]
+            conn.execute(insert(run_artifact_chunks), rows)
+
+    def artifact_get(self, run_id: str, kind: str) -> bytes | None:
+        """The run's artifact ``kind`` (its chunks joined in order); None if there is none."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.read_tx() as conn:
+            chunks = conn.execute(
+                select(run_artifact_chunks.c.data).where(where).order_by(run_artifact_chunks.c.seq)
+            ).scalars()
+            data = [bytes(c) for c in chunks]
+        return b"".join(data) if data else None
+
+    def artifact_delete(self, run_id: str, kind: str) -> None:
+        """Delete the run's artifact ``kind`` (a missing one is no error)."""
+        where = and_(run_artifact_chunks.c.run_id == run_id, run_artifact_chunks.c.kind == kind)
+        with self.write_tx() as conn:
+            conn.execute(delete(run_artifact_chunks).where(where))
+
 
 def _word_filter(word: str) -> ColumnElement[bool]:
     """Word as substring (case-insensitive) in id, loop, trigger, status, note or a step summary."""
@@ -636,12 +740,22 @@ def _word_filter(word: str) -> ColumnElement[bool]:
     return or_(*in_run, in_steps)
 
 
+def _status_filter(statuses: frozenset[str]) -> ColumnElement[bool]:
+    """SQL form of :func:`fabrikant.runquery.status_view`: ``needs_approval`` = awaiting a human, ``approval_queued``
+    = approved and waiting for a slot (issue #397)."""
+    queued = and_(runs.c.status == RunStatus.NEEDS_APPROVAL.value, func.coalesce(runs.c.approval_queued, "") != "")
+    conds: list[ColumnElement[bool]] = [and_(runs.c.status.in_(sorted(statuses)), not_(queued))]
+    if APPROVAL_QUEUED_VIEW in statuses:
+        conds.append(queued)
+    return or_(*conds)
+
+
 def _search_filter(q: RunQuery) -> ColumnElement[bool]:
     conds: list[ColumnElement[bool]] = [SqlRunStore._filter(q.project)]
     if q.loop:
         conds.append(runs.c.loop == q.loop)
     if q.statuses:
-        conds.append(runs.c.status.in_(sorted(q.statuses)))
+        conds.append(_status_filter(q.statuses))
     if q.failure_kinds:
         failed = sorted(s.value for s in FAILED_RUN_STATUSES)
         effective = func.coalesce(runs.c.failure_kind, FailureKind.UNKNOWN.value)
@@ -675,9 +789,19 @@ class SqlSessionLog:
             ).scalar_one()
         return int(seq)
 
-    def _insert(self, table: Table, **values: Any) -> None:
+    def seqs(self, run_id: str) -> set[int]:
+        """Sequence numbers of the stored events of a run."""
+        stmt = select(run_events.c.seq).where(run_events.c.run_id == run_id)
+        with self._store.read_tx() as conn:
+            return set(conn.execute(stmt).scalars())
+
+    def _insert(self, table: Table, *, ignore_conflicts: bool = False, **values: Any) -> None:
         with self._store.write_tx() as conn:
-            conn.execute(insert(table).values(**values))
+            stmt = insert(table).values(**values)
+            if ignore_conflicts:
+                dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+                stmt = dialect_insert(table).values(**values).on_conflict_do_nothing()
+            conn.execute(stmt)
 
     def event(self, run_id: str, seq: int, ts: str, kind: str, step_name: str, step_type: str, status: str, data: str):
         """Append an event (``data``: opaque, redacted JSON text)."""
@@ -698,8 +822,16 @@ class SqlSessionLog:
         self._insert(run_artifacts, run_id=run_id, step_name=step_name, kind=kind, path=path, created_at=created_at)
 
     def checkpoint(self, run_id: str, step_idx: int, step_name: str, status: str, data: str) -> None:
-        """Append a checkpoint; a second one for the same step violates the primary key (append-only)."""
-        self._insert(run_checkpoints, run_id=run_id, step_idx=step_idx, step_name=step_name, status=status, data=data)
+        """Append a checkpoint; a second one for the same step is a no-op (append-only)."""
+        self._insert(
+            run_checkpoints,
+            ignore_conflicts=True,
+            run_id=run_id,
+            step_idx=step_idx,
+            step_name=step_name,
+            status=status,
+            data=data,
+        )
 
     def event_data(self, run_id: str, kind: str) -> list[str]:
         """``data`` of all events of ``kind`` of a run, in order."""

@@ -43,12 +43,15 @@ def test_from_env_defaults_and_overrides(monkeypatch):
         sandbox.PIDS_LIMIT_VAR,
         sandbox.NETWORK_VAR,
         sandbox.PROXY_URL_VAR,
+        sandbox.WORK_SIZE_VAR,
+        sandbox.TMP_SIZE_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
     cfg = sandbox.SandboxConfig.from_env()
     assert cfg.image == sandbox.DEFAULT_IMAGE
     assert cfg.memory == "4g" and cfg.cpus == "2" and cfg.pids_limit == 512
     assert cfg.network == "fabrikant-sandbox"
+    assert cfg.work_size == sandbox.DEFAULT_WORK_SIZE and cfg.tmp_size == sandbox.DEFAULT_TMP_SIZE
     assert cfg.proxy_url == egress.agent_proxy_url()  # Default: der von `fabrikant egress start` gestartete Proxy
 
     env = {
@@ -58,11 +61,13 @@ def test_from_env_defaults_and_overrides(monkeypatch):
         sandbox.USER_VAR: "1000:1000",
         sandbox.PIDS_LIMIT_VAR: "128",
         sandbox.PROXY_URL_VAR: "http://fabrikant-egress-proxy:8888",
+        sandbox.TMP_SIZE_VAR: "2g",
     }
     cfg = sandbox.SandboxConfig.from_env(env)
     assert cfg.image == "my/img:1" and cfg.memory == "8g" and cfg.cpus == "4"
     assert cfg.user == "1000:1000" and cfg.pids_limit == 128
     assert cfg.proxy_url == "http://fabrikant-egress-proxy:8888"
+    assert cfg.tmp_size == "2g"
 
 
 def test_from_env_invalid_pids_limit_raises_cleanly(monkeypatch):
@@ -88,8 +93,8 @@ def test_shell_tmp_exec_does_not_change_agent_default():
     cfg = sandbox.SandboxConfig()
     agent_cmd = sandbox.render_docker_cmd(cfg, "agent", ["true"], _EX, {})
     shell_cmd = sandbox.render_docker_cmd(cfg, "shell", ["true"], _EX, {}, sandbox.ShellOptions())
-    assert "/tmp:size=256m" in agent_cmd
-    assert "/tmp:rw,exec,mode=1777,size=256m" in shell_cmd
+    assert "/tmp:size=1g" in agent_cmd
+    assert "/tmp:rw,exec,mode=1777,size=1g" in shell_cmd
 
 
 def _cfg(proxy_url: str = "http://proxy:8888") -> sandbox.SandboxConfig:
@@ -130,7 +135,7 @@ def test_render_docker_cmd_has_hardening_and_mounts():
     # Arbeitsklon im tmpfs (exec für Build-Tools, Größe begrenzt), read-only root fs.
     tmpfs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--tmpfs"]
     assert tmpfs == [
-        "/tmp:size=256m",  # agent sandbox retains its original options
+        "/tmp:size=1g",  # /tmp sized by `tmp_size` (test runners write temp files here)
         "/home/agent:rw,mode=1777,size=256m",
         "/work:rw,exec,mode=1777,size=2g",
     ]
@@ -315,7 +320,7 @@ def repo(tmp_path: Path) -> Path:
     return wt
 
 
-def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> int:
+def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> subprocess.CompletedProcess[bytes]:
     """Das Entrypoint-Skript wie im Container ausführen — `agent` ist ein sh-Snippet im Klon."""
     script = sandbox.entrypoint_script(
         work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
@@ -325,7 +330,17 @@ def _run_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> int:
         ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", agent], env=env, capture_output=True
     )
     assert b"fabrikant-base" not in p.stdout  # git-Ausgaben gehen nach stderr, stdout gehört dem Agenten
-    return p.returncode
+    return p
+
+
+@pytest.mark.parametrize("command", ["true", "mkdir -p .fabrikant-session && echo n > .fabrikant-session/note"])
+def test_entrypoint_adds_no_output_of_its_own(repo, tmp_path, command):
+    """Git says "Nothing specified, nothing added." for an empty list; it must not end up in a step's stderr."""
+    ex = sandbox.prepare_exchange("s-quiet", str(repo))
+    p = _run_container(ex, tmp_path, command)
+    assert p.returncode == 0
+    assert p.stderr == b""
+    sandbox.discard_exchange(ex, str(repo))
 
 
 def _state(wt: Path) -> tuple[str, str, str]:
@@ -335,11 +350,16 @@ def _state(wt: Path) -> tuple[str, str, str]:
 def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     head, staged, refs = _state(repo)
     ex = sandbox.prepare_exchange("sid-1", str(repo))
-    assert ex.base == head.strip()  # sauberer Worktree → HEAD ist die Basis
+    # Sauberer Worktree → Basis ist der HEAD-Baum, aber flach (#148): ein Commit ohne Eltern, keine Geschichte.
+    assert ex.base != head.strip()
+    assert _sh(repo, "git", "rev-list", "--count", ex.base.strip()) == "1\n"
+    assert _sh(repo, "git", "rev-parse", f"{ex.base.strip()}^{{tree}}") == _sh(
+        repo, "git", "rev-parse", f"{head.strip()}^{{tree}}"
+    )
     agent = (
         "printf 'zwei\\n' >> a.txt && rm gone.txt && echo neu > new.txt && echo x > ignored.log && printf 'agent-out'"
     )
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "eins\nzwei\n"
     assert not (repo / "gone.txt").exists()
@@ -351,6 +371,141 @@ def test_roundtrip_applies_agent_changes_as_uncommitted(repo, tmp_path):
     assert not ex.tmpdir.exists()
 
 
+def _deep_repo(tmp_path: Path) -> Path:
+    """Ein Repo mit langer Geschichte und gelöschten Dateien (#148): unkomprimierbarer Inhalt pro Commit,
+    alte Dateien (die "alten Geheimnisse") stehen nur in der Geschichte, nicht im Stand."""
+    wt = tmp_path / "deep"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    for i in range(20):
+        (wt / "current.dat").write_bytes(os.urandom(131072))  # unkomprimierbar: Delta-Packung hilft nichts
+        (wt / f"secret-{i}.dat").write_bytes(f"secret {i}\n".encode())
+        _sh(wt, "git", "add", "-A")
+        _sh(wt, "git", "commit", "-q", "-m", f"c{i}")
+        if i:
+            (wt / f"secret-{i - 1}.dat").unlink()  # alt wird gelöscht, bleibt in der Geschichte
+            _sh(wt, "git", "add", "-A")
+            _sh(wt, "git", "commit", "-q", "-m", f"rm{i}")
+    return wt
+
+
+def test_shallow_bundle_of_a_large_repository_ships_no_history(tmp_path):
+    """#148: Große Repos reisen flach — der Stand als ein Commit, die Geschichte (gelöschte Dateien,
+    alte Geheimnisse) bleibt auf dem Host. Verglichen mit dem Full-History-Bundle der alten Weise."""
+    repo = _deep_repo(tmp_path)
+    head = _sh(repo, "git", "rev-parse", "HEAD").strip()
+    full = tmp_path / "full.bundle"
+    _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
+    ex = sandbox.prepare_exchange("shallow-big", str(repo))
+    try:
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # Stand allein << ganze Geschichte
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")  # der Bundle-Inhalt, wie im Container: init + Fetch der Base-Ref
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        assert _sh(clone, "git", "rev-list", "--count", "refs/heads/base").strip() == "1"  # genau ein Commit
+        assert (
+            _sh(clone, "git", "rev-parse", "refs/heads/base^{tree}").strip()
+            == _sh(repo, "git", "rev-parse", f"{head}^{{tree}}").strip()
+        )  # der Stand selbst ist vollständig
+        listing = _sh(clone, "git", "ls-tree", "-r", "--name-only", "refs/heads/base")
+        assert "current.dat" in listing
+        assert "secret-0.dat" not in listing  # gelöschte Geheimnisse reisen nicht mit
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_roundtrip_on_a_large_repository_still_exchanges(tmp_path):
+    """Die flache Weise lässt den Austausch unverändert: Agentenänderung kommt zurück, Refs bleiben sauber."""
+    deep = _deep_repo(tmp_path)
+    ex = sandbox.prepare_exchange("shallow-rt", str(deep))
+    assert _run_container(ex, tmp_path, "echo mehr >> current.dat && echo neu > neu.txt").returncode == 0
+    assert sandbox.finish_exchange(ex, str(deep)) is None
+    assert (deep / "current.dat").read_bytes().endswith(b"mehr\n")
+    assert (deep / "neu.txt").read_text() == "neu\n"
+    assert "refs/fabrikant/sandbox" not in _sh(deep, "git", "for-each-ref")  # aufgeräumt
+    assert not ex.tmpdir.exists()
+
+
+def test_grafted_exchange_keeps_only_the_history_above_the_merge_base(tmp_path):
+    """#148: with origin/main the bundle carries the state plus the history above its merge-base
+    with origin/main — the history below (the "old secrets") stays on the host, and
+    `git merge-base` / `git diff origin/main...HEAD` work in the clone."""
+    repo = _deep_repo(tmp_path)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~2")
+    full = tmp_path / "full.bundle"
+    _sh(repo, "git", "bundle", "create", "-q", str(full), "HEAD")
+    ex = sandbox.prepare_exchange("graft-deep", str(repo), ("refs/remotes/origin/main",))
+    try:
+        assert ex.in_bundle.stat().st_size * 4 < full.stat().st_size  # state + branch << whole history
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")  # the bundle content, as in the container: init + fetch
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        _sh(clone, "git", "checkout", "-q", "-b", "work", "refs/heads/base")
+        assert _sh(clone, "git", "merge-base", "origin/main", "HEAD").strip()  # not "no merge base"
+        assert "current.dat" in _sh(clone, "git", "diff", "--name-only", "origin/main...HEAD")
+        # below the merge-base stays out: the clone carries less history than the host
+        assert int(_sh(clone, "git", "rev-list", "--count", "HEAD")) < int(
+            _sh(repo, "git", "rev-list", "--count", "HEAD")
+        )
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
+    """A ref with no shared history with the state cannot be grafted: it travels as it is (with
+    its whole history), the state stays shallow."""
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    (repo / "a.txt").write_text("a\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "c0")
+    other = tmp_path / "other"
+    other.mkdir()
+    _sh(other, "git", "init", "-q")
+    _sh(other, "git", "config", "user.name", "t")
+    _sh(other, "git", "config", "user.email", "t@t")
+    (other / "o.txt").write_text("o\n")
+    _sh(other, "git", "add", "-A")
+    _sh(other, "git", "commit", "-q", "-m", "o")
+    _sh(repo, "git", "fetch", "-q", str(other), "HEAD:refs/remotes/other/main")
+    ex = sandbox.prepare_exchange("unrelated", str(repo), ("refs/remotes/other/main",))
+    try:
+        assert _sh(repo, "git", "rev-list", "--count", ex.base).strip() == "1"  # shallow: no merge-base exists
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/*:refs/remotes/*",
+        )
+        assert (
+            _sh(clone, "git", "rev-parse", "refs/remotes/other/main").strip()
+            == _sh(other, "git", "rev-parse", "HEAD").strip()
+        )  # the ref travels unchanged
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
 def test_roundtrip_carries_uncommitted_host_state_without_touching_index(repo, tmp_path):
     (repo / "a.txt").write_text("host-geaendert\n")
     (repo / "untracked.txt").write_text("vom vorigen Step\n")
@@ -359,7 +514,7 @@ def test_roundtrip_carries_uncommitted_host_state_without_touching_index(repo, t
     assert ex.base != head.strip()  # temporärer Commit mit dem Host-Stand
     assert _sh(repo, "git", "status", "--porcelain") == " M a.txt\n?? untracked.txt\n"  # Index unberührt
     agent = "test \"$(cat untracked.txt)\" = 'vom vorigen Step' && echo agent >> a.txt"
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "host-geaendert\nagent\n"
     assert (repo / "untracked.txt").read_text() == "vom vorigen Step\n"
@@ -370,7 +525,7 @@ def test_agent_commits_are_collapsed_into_worktree_changes(repo, tmp_path):
     head = _state(repo)[0]
     ex = sandbox.prepare_exchange("sid-3", str(repo))
     agent = "echo c >> a.txt && git -c user.name=a -c user.email=a@a commit -qam agent && echo d > d.txt"
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert _state(repo)[0] == head
     assert (repo / "a.txt").read_text() == "eins\nc\n" and (repo / "d.txt").exists()
@@ -378,7 +533,7 @@ def test_agent_commits_are_collapsed_into_worktree_changes(repo, tmp_path):
 
 def test_failed_agent_keeps_exit_code_and_changes_are_applied(repo, tmp_path):
     ex = sandbox.prepare_exchange("sid-4", str(repo))
-    assert _run_container(ex, tmp_path, "echo halb >> a.txt; exit 3") == 3
+    assert _run_container(ex, tmp_path, "echo halb >> a.txt; exit 3").returncode == 3
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "a.txt").read_text() == "eins\nhalb\n"
 
@@ -406,7 +561,7 @@ def test_harness_dir_travels_both_ways_but_local_paths_stay(repo, tmp_path):
         f" && echo evidence > {HARNESS_DIR}/audit/ignored.log"  # .gitignore des Repos gilt hier nicht
         f" && mkdir -p {HARNESS_DIR}/audit/work && echo c > {HARNESS_DIR}/audit/work/scratch"
     )
-    assert _run_container(ex, tmp_path, agent) == 0
+    assert _run_container(ex, tmp_path, agent).returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (h / "audit" / "AUDIT.md").read_text() == "report\n"
     assert (h / "audit" / "ignored.log").read_text() == "evidence\n"
@@ -431,7 +586,7 @@ def test_embedded_repo_in_harness_dir_is_not_carried(repo):
 def test_entrypoint_without_harness_dir_still_returns_changes(repo, tmp_path):
     # Kein Austauschverzeichnis (Nicht-Relay-Step): Staging der Carry-Pfade ist ein No-Op.
     ex = sandbox.prepare_exchange("sid-e", str(repo))
-    assert _run_container(ex, tmp_path, "echo neu > new.txt") == 0
+    assert _run_container(ex, tmp_path, "echo neu > new.txt").returncode == 0
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "new.txt").read_text() == "neu\n"
     assert not (repo / HARNESS_DIR).exists()
@@ -512,8 +667,28 @@ def test_symlinked_result_bundle_is_rejected(repo, tmp_path):
     secret = tmp_path / "host-secret"
     secret.write_text("geheim")
     ex.result_bundle.symlink_to(secret)
-    assert "keine reguläre Datei" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "keine reguläre Datei" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
+
+
+def test_descend_rejection_is_retryable(repo):
+    """The 'does not descend' rejection (history rewrite, e.g. an amend of the base
+    commit) is retryable: the worktree state survives untouched, so a fresh session
+    can redo the work (issue #296)."""
+    head = _state(repo)[0]
+    ex = sandbox.prepare_exchange("sid-descend", str(repo))
+    # simulate a container result that is not a descendant of the base commit:
+    # amend the base commit with a tree change (the classic agent history-rewrite) —
+    # the amended commit is a new root, not a descendant of the temporary base
+    (repo / "a.txt").write_text("rewritten\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "--amend", "--no-edit")
+    _sh(repo, "git", "bundle", "create", str(ex.result_bundle), "HEAD")
+    _sh(repo, "git", "reset", "-q", "--hard", head.strip())  # host worktree state back
+    with pytest.raises(sandbox.SandboxResultRejected) as ei:
+        sandbox.apply_result(ex, str(repo))
+    assert ei.value.retryable is True
+    sandbox.discard_exchange(ex, str(repo))
 
 
 @pytest.mark.parametrize("path", [".git/config", "sub/.GIT/hooks/x", ".Git"])
@@ -575,7 +750,7 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
         raise PermissionError("nope")
 
     monkeypatch.setattr(sandbox, "apply_result", boom)
-    assert "nope" in (sandbox.finish_exchange(ex, str(repo)) or "")
+    assert "nope" in str(sandbox.finish_exchange(ex, str(repo)) or "")
     assert not ex.tmpdir.exists()
 
 
@@ -643,6 +818,22 @@ def test_run_shell_runs_in_subdir_with_origin_main_and_returns_changes(repo, tmp
     assert p.returncode == 0, p.stderr
     assert p.stdout.splitlines() == ["base ok", "pkg"]  # origin/main in the clone, cwd = subdirectory
     assert (repo / "pkg" / "fixed.txt").read_text() == "fmt\n"  # the change came back
+    assert "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")  # cleaned up
+
+
+def test_run_shell_diffs_against_origin_main_in_the_clone(repo, tmp_path, monkeypatch):
+    """#148: the shallow base stays connected to the real history down to the merge-base with
+    origin/main — a diff-based script's `git merge-base` and `git diff origin/main...HEAD` work in
+    the clone (a parentless base failed both with "no merge base")."""
+    (repo / "feature.txt").write_text("x\n")
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "feature")
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", "HEAD~1")
+    _local_container(monkeypatch, tmp_path)
+    cmd = "git merge-base origin/main HEAD > /dev/null && git diff --name-only origin/main...HEAD"
+    p = sandbox.run_shell("shell-diff", cmd, str(repo), {}, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == ["feature.txt"]
     assert "refs/fabrikant/sandbox" not in _sh(repo, "git", "for-each-ref")  # cleaned up
 
 
@@ -721,7 +912,9 @@ def test_run_shell_timeout_stops_container_and_discards_exchange(repo, tmp_path,
 
 def test_run_shell_rejected_result_raises_sandbox_error(repo, tmp_path, monkeypatch):
     _local_container(monkeypatch, tmp_path)
-    monkeypatch.setattr(sandbox, "finish_exchange", lambda ex, top: "result rejected: test")
+    monkeypatch.setattr(
+        sandbox, "finish_exchange", lambda ex, top, stop=None: sandbox.SandboxError("result rejected: test")
+    )
     with pytest.raises(sandbox.SandboxError, match="result rejected"):
         sandbox.run_shell("shell-t5", "true", str(repo), {}, timeout=60)
 
@@ -740,3 +933,79 @@ def test_default_branch_refs(repo):
     _sh(repo, "git", "update-ref", "refs/remotes/origin/dev", "HEAD")
     _sh(repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
     assert sandbox.default_branch_refs(str(repo)) == ("refs/remotes/origin/dev",)  # target of origin/HEAD
+
+
+# ── Symlinked workdirs ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def other_repo(tmp_path: Path) -> Path:
+    """A second repository on the host that the exchange must never reach."""
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "private.txt").write_text("private")
+    return other
+
+
+@pytest.mark.parametrize("below", ["", "/deeper"])
+def test_workdir_link_out_of_the_worktree_is_rejected(repo: Path, other_repo: Path, below: str, monkeypatch):
+    (other_repo / "deeper").mkdir()
+    (repo / "sub").symlink_to(other_repo)
+    workdir = f"{repo}/sub{below}"
+    monkeypatch.setattr("fabrikant.procs.run_group", lambda *a, **k: pytest.fail("container started"))
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.prepare_exchange("s1", workdir)
+    with pytest.raises(sandbox.SandboxError, match="symlink|Symlink"):
+        sandbox.run_shell("s2", "true", workdir, {}, 5)
+
+
+def test_workdir_link_chain_and_relative_target_are_rejected(repo: Path, other_repo: Path):
+    (repo / "hop").symlink_to("../other")
+    (repo / "sub").symlink_to("hop")
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.reject_escaping_symlinks(f"{repo}/sub")
+
+
+def test_workdir_links_that_stay_inside_or_lie_outside_a_worktree_pass(repo: Path, tmp_path: Path):
+    (repo / "pkg").mkdir()
+    (repo / "alias").symlink_to("pkg")
+    (tmp_path / "shortcut").symlink_to(repo)  # the operator's link, not part of any repository
+    for workdir in (f"{repo}/alias", f"{tmp_path}/shortcut", f"{tmp_path}/shortcut/alias", f"{repo}/pkg/.."):
+        sandbox.reject_escaping_symlinks(workdir)
+
+
+# ---------------------------------------------------------------- egress profiles (ADR 0078, "Chat copilot")
+def test_for_egress_agent_keeps_the_configuration():
+    cfg = sandbox.SandboxConfig(network="n", proxy_url="http://p:1")
+    assert cfg.for_egress(sandbox.EGRESS_AGENT) is cfg
+    assert cfg.for_egress("") is cfg
+
+
+def test_for_egress_chat_uses_the_chat_network_and_proxy(monkeypatch):
+    monkeypatch.delenv(sandbox.CHAT_NETWORK_VAR, raising=False)
+    monkeypatch.delenv(sandbox.CHAT_PROXY_URL_VAR, raising=False)
+    cfg = sandbox.SandboxConfig(network="fabrikant-sandbox", proxy_url="http://agents:8888", memory="1g")
+    chat = cfg.for_egress(sandbox.EGRESS_CHAT)
+    assert chat.network == egress.CHAT_SANDBOX_NET
+    assert chat.proxy_url == egress.proxy_url(egress.CHAT_PROFILE)
+    assert chat.memory == "1g"
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "none")
+    assert cfg.for_egress(sandbox.EGRESS_CHAT).network == "none"
+
+
+def test_for_egress_unknown_profile_fails():
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.SandboxConfig().for_egress("everything")
+
+
+def test_kubernetes_runtime_needs_the_chat_proxy_for_chat():
+    from fabrikant.execution.port import ExecutionRequest
+    from fabrikant.k8s.runtime import KubernetesRuntime
+    from fabrikant.k8s.settings import K8sSettings
+
+    runtime = KubernetesRuntime(K8sSettings(namespace="ns", proxy_url="http://10.0.0.1:8888", gate_image="g"))
+    with pytest.raises(sandbox.SandboxError, match="FABRIKANT_K8S_CHAT_PROXY_URL"):
+        runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress=sandbox.EGRESS_CHAT))
+    with pytest.raises(sandbox.SandboxError, match="everything"):
+        runtime.start(ExecutionRequest(session_id="s", cmd=("claude",), workdir="/tmp", egress="everything"))

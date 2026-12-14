@@ -6,7 +6,8 @@ import pytest
 from helpers import not_none
 
 from fabrikant import config, connections, llm, secrets
-from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, Source
+from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
+from fabrikant.tokens import TokenCounts
 
 AGENT = ConnectionKind.AGENT
 LLM = ConnectionKind.LLM
@@ -40,6 +41,7 @@ def _no_agent_env(monkeypatch):
         _llm(driver="nope"),
         _llm(endpoint=""),
         _llm(driver="claude", model=""),
+        _llm(driver="opencode", endpoint="", model=""),  # built-in opencode: model fehlt
     ],
 )
 def test_validate_rejects(conn):
@@ -50,6 +52,32 @@ def test_validate_rejects(conn):
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
     _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
+    # built-in opencode-Provider: kein Endpoint nötig, nur model
+    _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
+
+
+def test_validate_messages_name_the_opencode_driver_once():
+    """The built-in opencode driver is also a CLI driver now: its own message stays, the driver list has it once."""
+    from fabrikant.i18n import t
+
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="opencode", endpoint="", model="").validate()
+    assert str(exc.value) == t("connections.opencode_builtin_needs_model")
+    with pytest.raises(InvalidConnection) as exc:
+        _llm(driver="nope").validate()
+    assert str(exc.value).count("opencode") == 1
+
+
+def test_builtin_opencode_connection_is_an_opencode_cli_provider():
+    conn = _llm(name="free", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="")
+    assert conn.as_llm_provider() == {
+        "name": "free",
+        "url": "",
+        "cli": "opencode",
+        "model": "deepseek-v4.1-flash-free",
+        "key": "",
+        "models": [],
+    }
 
 
 def test_from_payload_rejects_unknown_kind():
@@ -168,6 +196,148 @@ def test_delete():
     assert connections.get_connection("oc", AGENT) is None
 
 
+# ---------------------------------------------------------------- Model list (ADR 0052 amendment 2026-12-09)
+def test_models_roundtrip_persists_the_list():
+    models = (ModelSpec(id="qwen-big"), ModelSpec(id="qwen-small", pricing={"input_usd_per_mtok": 0.5}))
+    connections.save_connection(_llm("multi", models=models))
+    got = connections.get_connection("multi", LLM)
+    assert got.models == models  # id + pricing fields survive the DB round trip
+    assert got.model == "m"  # the `model` column stays the default model, independent of the list
+
+
+def test_models_default_empty_for_single_model_connections():
+    connections.save_connection(_llm("single"))
+    assert connections.get_connection("single", LLM).models == ()
+
+
+def test_public_exposes_models_without_the_secret():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"),)))
+    pub = connections.get_connection("multi", LLM).public()
+    assert pub["models"] == [{"id": "a"}]
+    assert "secret" not in pub and pub["secret_set"] is True
+
+
+def test_from_payload_parses_models_and_rejects_bad_ones():
+    conn = Connection.from_payload(
+        "c",
+        "llm",
+        {"driver": "http", "endpoint": "http://e/v1", "model": "m", "models": [{"id": "a"}, {"id": "b", "input": 1}]},
+    )
+    assert conn.models == (ModelSpec(id="a"), ModelSpec(id="b", pricing={"input": 1}))
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": "not-a-list"})
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": [{"no_id": 1}]})
+    with pytest.raises(InvalidConnection):
+        Connection.from_payload("c", "llm", {"models": ["not-an-object"]})
+
+
+def test_from_payload_rejects_model_ids_with_control_characters():
+    """A model id is sent to the provider and persisted line-based: no newline/control characters."""
+    with pytest.raises(InvalidConnection, match=r"a\\nb"):
+        Connection.from_payload("c", "llm", {"models": [{"id": "a\nb"}]})
+
+
+def test_model_spec_is_hashable_despite_its_pricing_dict():
+    spec = ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})
+    assert hash(spec) == hash(ModelSpec(id="a", pricing={"input_usd_per_mtok": 1}))
+    assert len({spec, ModelSpec(id="a", pricing={"input_usd_per_mtok": 1})}) == 1
+
+
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [
+        # 1000 fresh input at $2, 500 cache read at $0.5, 100 cache write at $4, 200 output at $10 (per 1M)
+        ({"input": 2, "output": 10, "cache_read": 0.5, "cache_write": 4}, (1000 * 2 + 500 * 0.5 + 100 * 4 + 200 * 10)),
+        # missing cache prices: cache tokens billed at the input price
+        ({"input": 2, "output": 10}, (1600 * 2 + 200 * 10)),
+        ({"input": 0, "output": 0}, 0.0),  # a free model is priced 0
+        ({}, None),  # no price: unknown, never a fake 0
+        ({"input": 2}, None),  # output price missing
+        ({"input": "2", "output": 10}, None),  # text is not a price
+        ({"input": True, "output": 10}, None),  # nor a bool
+        ({"input": -1, "output": 10}, None),
+        ({"input": float("nan"), "output": 10}, None),
+        ({"input_usd_per_mtok": 2}, None),  # other fields are stored only
+    ],
+)
+def test_model_spec_list_price(pricing, expected):
+    tokens = TokenCounts(input=1600, output=200, cache_read=500, cache_write=100)
+    got = ModelSpec(id="m", pricing=pricing).list_price(tokens)
+    assert got == (None if expected is None else pytest.approx(expected / 1_000_000))
+
+
+def test_connection_model_spec_finds_the_entry_or_the_default():
+    big, small = ModelSpec(id="big", pricing={"input": 1, "output": 2}), ModelSpec(id="small")
+    conn = Connection(name="c", kind=ConnectionKind.LLM, driver="http", model="big", models=(big, small))
+    assert conn.model_spec("small") is small
+    assert conn.model_spec() is big  # empty → the connection's default model
+    assert conn.model_spec("other") is None  # outside the list: passes through unpriced
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("cache_read", "3$"),
+        ("cache_read", None),
+        ("cache_read", -0.5),
+        ("cache_read", True),
+        ("cache_read", float("inf")),
+        ("input", "x"),
+        ("output", float("nan")),
+    ],
+)
+def test_from_payload_rejects_a_malformed_price(key, bad):
+    """API path: a malformed price is a 400, not a silently unpriced run."""
+    entry = {"id": "a", "input": 1, "output": 2} | {key: bad}
+    with pytest.raises(InvalidConnection, match=key):
+        Connection.from_payload("c", "llm", {"models": [entry]})
+
+
+def test_model_spec_list_price_clamps_fresh_input_on_inconsistent_counts():
+    """``input < cache_read + cache_write`` (inconsistent backend numbers): fresh input is 0, not negative."""
+    spec = ModelSpec(id="m", pricing={"input": 2, "output": 10, "cache_read": 1})
+    got = spec.list_price(TokenCounts(input=100, output=0, cache_read=300))
+    assert got == pytest.approx(300 * 1 / 1_000_000)
+
+
+def test_load_models_keeps_entries_with_a_malformed_price():
+    """Read path stays lenient: a stored entry with a bad price keeps its id and is just unpriced."""
+    (spec,) = connections._load_models('[{"id": "a", "input": "x", "output": 1}]')
+    assert spec.id == "a" and spec.list_price(TokenCounts(input=10)) is None
+
+
+def test_load_models_is_lenient_on_broken_rows():
+    """A stored ``models`` value that cannot be read must not break the listing (empty result)."""
+    assert connections._load_models("") == ()
+    assert connections._load_models("not json") == ()
+    assert connections._load_models('{"id": "a"}') == ()  # a JSON object, not a list
+    assert connections._load_models('[{"id": "a"}, {"no_id": 1}, "junk"]') == (ModelSpec(id="a"),)  # skips bad entries
+    assert connections._load_models('[{"id": "a\\nb"}, {"id": "ok"}]') == (ModelSpec(id="ok"),)  # control chars
+
+
+def test_save_without_models_keeps_the_stored_list():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"), ModelSpec(id="b"))))
+    # An update that does not carry models (e.g. only the endpoint changes) must not wipe the list.
+    connections.save_connection(_llm("multi", endpoint="http://other/v1"), keep_models=True)
+    got = connections.get_connection("multi", LLM)
+    assert [m.id for m in got.models] == ["a", "b"]
+    assert got.endpoint == "http://other/v1"
+
+
+def test_save_with_empty_models_clears_the_list():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"),)))
+    connections.save_connection(_llm("multi", models=()))  # keep_models defaults to False → overwrite
+    assert connections.get_connection("multi", LLM).models == ()
+
+
+def test_as_llm_provider_carries_the_models():
+    connections.save_connection(_llm("multi", models=(ModelSpec(id="a"), ModelSpec(id="b"))))
+    prov = llm.get_provider("multi")
+    assert prov["model"] == "m"  # default model
+    assert prov["models"] == [{"id": "a"}, {"id": "b"}]
+
+
 # ---------------------------------------------------------------- Env-Merge
 def test_env_connections_are_read_only_sources(monkeypatch):
     monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
@@ -201,7 +371,14 @@ def test_ui_llm_connection_listed_and_default_selected(monkeypatch):
 
 def test_llm_cli_connection_provider_shape():
     connections.save_connection(_llm("cc", driver="claude", endpoint="", secret=""))
-    assert llm.get_provider("cc") == {"name": "cc", "url": "", "cli": "claude", "model": "m", "key": ""}
+    assert llm.get_provider("cc") == {
+        "name": "cc",
+        "url": "",
+        "cli": "claude",
+        "model": "m",
+        "key": "",
+        "models": [],
+    }
 
 
 # ---------------------------------------------------------------- Step-Auflösung
@@ -227,6 +404,94 @@ def test_apply_unknown_connection_or_backend_conflict_raises():
         connections.apply_to_step({"type": "agent", "connection": "nope"})
     with pytest.raises(InvalidConnection, match="passt nicht"):
         connections.apply_to_step({"type": "review", "connection": "oc", "backend": "codex"})
+
+
+def test_unknown_connection_in_a_worker_without_state_db_explains_the_cause(monkeypatch):
+    """A worker has no server state DB: a UI connection is unknown there — the error says why
+    and what to use instead (env or step fields), instead of only the bare name."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    message = str(exc.value)
+    assert "worker" in message and "state database" in message and "FABRIKANT_AGENT" in message
+
+
+def test_worker_without_a_reachable_state_db_reports_the_cause_instead_of_a_db_error(monkeypatch):
+    """A worker whose state DB is missing/unreadable must not leak a database traceback:
+    the default falls back to env/step fields and an explicit name reports the cause."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    step = {"type": "agent", "prompt": "x"}
+    assert connections.apply_to_step(step) is step
+    with pytest.raises(InvalidConnection) as exc:
+        connections.apply_to_step({"type": "agent", "connection": "ui-only"})
+    assert "state database" in str(exc.value) and "worker" in str(exc.value)
+
+
+def test_env_agent_connection_resolves_without_a_state_db(monkeypatch):
+    """An unreadable state DB must not hide the env-defined agent connection (Issue #238)."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"})
+    assert (out["backend"], out["endpoint"], out["model"]) == ("opencode", "http://e:1", "p/m")
+
+
+def test_display_only_fallback_hides_env_agent_password_without_a_state_db(monkeypatch):
+    """``with_secret=False`` promises no password; the env fallback must strip the env secret too."""
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "env-secret-123")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    out = connections.apply_to_step({"type": "agent", "connection": "env"}, with_secret=False)
+    assert "password" not in out
+    assert connections.resolve_connection(None, AGENT, with_secret=False).secret == ""
+
+
+def test_resolve_default_llm_falls_back_to_env_without_a_state_db(monkeypatch):
+    """A worker's unreadable state DB must not hide the default env LLM provider either."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_URL", "http://env:1/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_MODEL", "m")
+
+    def no_db():
+        raise RuntimeError("no state db")
+
+    monkeypatch.setattr(connections, "_store", no_db)
+    conn = connections.resolve_connection(None, LLM)
+    assert conn is not None and (conn.name, conn.source) == ("envllm", Source.ENV)
+
+
+def test_resolve_default_falls_back_to_env_without_a_ui_default(monkeypatch):
+    """A worker's fresh/empty state DB has no default connection; env stays the fallback (ADR 0052)."""
+    monkeypatch.setenv("FABRIKANT_LLM_PROVIDERS", "envllm")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_URL", "http://env:1/v1")
+    monkeypatch.setenv("FABRIKANT_LLM_ENVLLM_MODEL", "m")
+    assert connections.default_connection(LLM) is None
+    conn = connections.resolve_connection(None, LLM)
+    assert conn is not None and (conn.name, conn.source) == ("envllm", Source.ENV)
+
+
+def test_resolve_prefers_ui_connection_over_env_when_the_state_db_is_healthy(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://env:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    connections.save_connection(_agent(name="env", endpoint="http://ui:1"))
+    assert connections.resolve_connection("env", AGENT).endpoint == "http://ui:1"
 
 
 def test_apply_default_connection_only_when_backend_matches():

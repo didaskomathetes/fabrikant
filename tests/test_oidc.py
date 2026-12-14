@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jwt
 import pytest
+from conftest import SERVER_POLL_INTERVAL_S
 from cryptography.hazmat.primitives.asymmetric import rsa
 from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 
@@ -72,7 +73,7 @@ class FakeIdP:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.issuer = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.issuer_override: str | None = None
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(SERVER_POLL_INTERVAL_S,), daemon=True).start()
 
     def discovery_doc(self):
         return {
@@ -412,7 +413,6 @@ def _session_cookie(headers) -> str:
     return next(c for c in cookies if c.startswith(auth.COOKIE_NAME + "="))
 
 
-@pytest.mark.run_stores
 def test_http_flow_creates_session_with_role(oidc_url, idp):
     status, _, headers = _callback(oidc_url, idp, groups=["fab-admins"])
     assert status == 302 and headers["Location"] == "/"

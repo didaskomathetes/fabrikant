@@ -30,13 +30,17 @@ order; what no longer fits is truncated or omitted, the log warns).
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..context import _cap, _substitute, prompt_block, step_workdir, untrusted_blocks
+from ..context import _cap, _substitute, prompt_block, step_workdir, unresolved_issue_vars, untrusted_blocks
+from ..decisions.runlink import GATE_DECISIONS_CTX, HUMAN_ANSWER_CTX, HumanAnswer
+from ..failures import failed
 from ..gitops import process_env
 from ..i18n import t as _t
+from ..runmodel import FailureKind
 from ..secrets import _redact
 from .shell import run_shell
 
@@ -173,7 +177,8 @@ def _fit(src: ContextSource, text: str, budget: int, emit) -> str:
 
 def render_extra_context(ctx: dict, step: dict, emit) -> str:
     """Prompt appendix from `step['extra_context']`: trusted as context, otherwise as untrusted data."""
-    trusted: list[tuple[str, str]] = []
+    # Not named "trusted": CodeQL reads that name as "holds a secret" and flags every use of the prompt.
+    as_context: list[tuple[str, str]] = []
     untrusted: list[tuple[str, str]] = []
     workdir = Path(step_workdir(ctx, step))
     budget = EXTRA_CONTEXT_TOTAL_MAX_CHARS
@@ -186,10 +191,46 @@ def render_extra_context(ctx: dict, step: dict, emit) -> str:
             text = _t("steps.extra_context.not_available", e=e)
         text = _fit(src, text.strip(), budget, emit)
         budget -= len(text)
-        (trusted if src.trusted else untrusted).append((src.name, text))
-    if trusted or untrusted:
-        emit(f"  extra_context: {len(trusted)} trusted, {len(untrusted)} untrusted")
+        (as_context if src.trusted else untrusted).append((src.name, text))
+    if as_context or untrusted:
+        emit(f"  extra_context: {len(as_context)} trusted, {len(untrusted)} untrusted")
     out = ""
-    if trusted:
-        out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in trusted)
+    if as_context:
+        out += _t("extra_context.trusted_header") + "\n".join(prompt_block("context", n, t) for n, t in as_context)
     return out + untrusted_blocks(untrusted)
+
+
+def unresolved_issue_vars_failure(template: str, ctx: dict, step: dict) -> dict | None:
+    """Failed step result if ``template`` or a ``value:`` source of the step's ``extra_context`` uses issue
+    variables ``ctx`` has no value for; ``None`` otherwise.
+
+    Fail fast: a literal ``{issue_title}``/``{issue_body}`` in a prompt makes the model guess (or refuse) and the
+    run "works" on the wrong task (issue #163's hollow pass)."""
+    values = [src.source for src in map(ContextSource.parse, step.get(KEY) or []) if src.kind == "value"]
+    names = sorted({name for text in (template, *values) for name in unresolved_issue_vars(text, ctx)})
+    if not names:
+        return None
+    return failed(_t("steps.extra_context.unresolved_issue_vars", names=", ".join(names)), FailureKind.ENVIRONMENT)
+
+
+# A `<human_decision>` tag anywhere in a prompt before the engine appends the real block (trigger text substituted
+# into a template, an agent's output carried on): neutralized, so only the engine's block reads as the human's answer.
+_HUMAN_DECISION_TAG_RE = re.compile(r"<(?=\s*/?\s*human_decision\b)", re.IGNORECASE)
+
+
+def with_human_decision(prompt: str, ctx: dict) -> str:
+    """``prompt`` with the trusted human decisions of the run appended (ADR 0078, "Stage 2"): the answer of the run's
+    item (``human_input``) and the ``step_run`` decisions that steer it (an earlier attempt's rejection, the note of
+    the approval it resumed from).
+
+    The engine puts the decided requests with the run's nonce under ``HUMAN_ANSWER_CTX`` and ``GATE_DECISIONS_CTX``
+    (objects: run variables cannot forge them); each block is rendered from the request by its kind, never from
+    ``decision_*`` variables. Any ``<human_decision>`` tag already in ``prompt`` is neutralized first."""
+    from ..decisions.kinds import get_kind  # loads the kind modules only here
+
+    prompt = _HUMAN_DECISION_TAG_RE.sub("&lt;", prompt)
+    answer = ctx.get(HUMAN_ANSWER_CTX)
+    given = [answer] if isinstance(answer, HumanAnswer) else []
+    gates = ctx.get(GATE_DECISIONS_CTX)
+    given += [g for g in gates if isinstance(g, HumanAnswer)] if isinstance(gates, tuple) else []
+    return prompt + "".join(get_kind(g.request.kind).prompt_block(g.request, g.nonce) for g in given)

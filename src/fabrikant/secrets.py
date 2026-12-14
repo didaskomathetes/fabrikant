@@ -1,7 +1,8 @@
-"""Secret masking for logs & run records (env + env files + spec env)."""
+"""Secret masking for logs & run records (env + env files + spec env, including passwords inside URL values)."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -9,6 +10,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import config
 from .i18n import t
@@ -22,6 +24,11 @@ _EXTRA_SECRET_FILES = [
 ]
 # Shorter values are not masked (otherwise the masking would hit arbitrary short words in the log).
 MIN_SECRET_LEN = 8
+# Credentials inside URL values (database, proxy), whatever the variable is called. The password runs up to the
+# last "@", so that unescaped "/", "#", "?" or "@" in it don't cut it short. A host with a port ("host:8080/a@b",
+# "[::1]:80") is not user and password.
+_URL_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/@:?#\[]*:(?!\d{1,5}(?:[/?#]|$))(.*)@[^@]*$")
+_URL_QUERY_PASSWORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*?[?&](?:ssl)?password=([^&#]+)")
 _extra_secrets_cache: list[str] | None = None
 _env_lock = threading.Lock()
 _runtime_secrets: list[str] = []  # spec env values, registered per run
@@ -35,15 +42,31 @@ def register_secret(value: str) -> None:
             _runtime_secrets.append(value)
 
 
+def unregister_secret(value: str) -> None:
+    """Stop masking a value registered with :func:`register_secret` (a short-lived credential that was revoked)."""
+    with _env_lock, contextlib.suppress(ValueError):
+        _runtime_secrets.remove(value)
+
+
 def register_source(source: Callable[[], list[str]]) -> None:
     """Register an additional source for secret values (idempotent)."""
     if source not in _sources:
         _sources.append(source)
 
 
+def _secret_values(name: str, value: str) -> list[str]:
+    """What to mask of the variable ``name=value``: the whole value if the name says it is a secret, and the
+    password of a URL value, as written and percent-decoded."""
+    found = [value] if _SECRET_NAME_RE.search(name) else []
+    for pattern in (_URL_PASSWORD_RE, _URL_QUERY_PASSWORD_RE):
+        if match := pattern.search(value):
+            found += [match.group(1), unquote(match.group(1))]
+    return [v for v in dict.fromkeys(found) if len(v) >= MIN_SECRET_LEN]
+
+
 def _scan_environ() -> list[str]:
     """Read secret values from os.environ (iterates the environment — call only at quiet moments)."""
-    return [v for k, v in os.environ.items() if v and len(v) >= MIN_SECRET_LEN and _SECRET_NAME_RE.search(k)]
+    return [secret for k, v in os.environ.items() for secret in _secret_values(k, v)]
 
 
 _env_secrets: list[str] = _scan_environ()  # Snapshot at import (process start, still single-threaded)
@@ -74,14 +97,17 @@ def _secrets() -> list[str]:
             try:
                 for line in f.read_text().splitlines():
                     m = re.match(r'^\s*([A-Z0-9_]+)=["\']?([^"\']+)', line)
-                    if m and _SECRET_NAME_RE.search(m.group(1)) and len(m.group(2).strip()) >= MIN_SECRET_LEN:
-                        _extra_secrets_cache.append(m.group(2).strip())
+                    if m:
+                        _extra_secrets_cache.extend(_secret_values(m.group(1), m.group(2).strip()))
             except Exception:
                 pass
     vals.extend(_extra_secrets_cache)
-    vals.extend(_runtime_secrets)
+    registered = list(_runtime_secrets)
     for source in _sources:
-        vals.extend(source())
+        registered.extend(source())
+    vals.extend(registered)
+    # Spec env and runtime values are masked whole; a URL among them also hides its password on its own.
+    vals.extend(password for value in registered for password in _secret_values("", value))
     return vals
 
 
@@ -138,14 +164,17 @@ def _redact_record(record: dict) -> dict:
                 appr[k] = _redact(v)
             elif isinstance(v, list):
                 appr[k] = [_redact(x) if isinstance(x, str) else x for x in v]
-    # Run variables (record['vars']): mask string values — variables can
-    # carry secrets (e.g. spec env values), the record is readable in the UI via
-    # /api/run/{id}.
-    vars_ = record.get("vars")
-    if isinstance(vars_, dict):
-        for k, v in vars_.items():
-            if isinstance(v, str):
-                vars_[k] = _redact(v)
+    # Run variables (record['vars']) and queued trigger variables
+    # (record['queued_vars']): mask string values — variables can carry secrets
+    # (e.g. spec env values, or a registered secret inside an untrusted trigger
+    # payload such as issue_body), and the record is readable in the UI via
+    # /api/run/{id} already while the run is still queued.
+    for key in ("vars", "queued_vars"):
+        vars_ = record.get(key)
+        if isinstance(vars_, dict):
+            for k, v in vars_.items():
+                if isinstance(v, str):
+                    vars_[k] = _redact(v)
     return record
 
 
@@ -182,6 +211,44 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+# Long opaque tokens with no known prefix (base64/base64url/hex): default-deny for token shapes
+# that no secret value list knows. A run of ≥ 32 alphabet chars with at least one digit or
+# uppercase — random keys/tokens; an all-lowercase run is a word. Commit SHAs (exactly 40/64
+# lowercase hex chars) stay: logs are full of them and they carry no secret value.
+# Applied only to published text (`redact_alert_text`), NOT in `redact_text`/`redact_for_agent`:
+# run IDs, decision IDs and URL path segments are long digit-bearing runs too, and masking them
+# out of MCP/decision payloads breaks those tools. In a public alert the over-redaction is
+# acceptable (ADR 0026: mask too much rather than too little).
+_ALERT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])(?!(?:[0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f]))"
+    r"(?=[A-Za-z0-9+/=_-]*[0-9A-Z])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"
+)
+
+
+# Literal credentials in text that is to be published (ADR proposal 0078: a reviewed subject is refused, not
+# masked). Narrower than _REDACT_PATTERNS: a reference such as `${{ secrets.TOKEN }}` or `$TOKEN` is no secret.
+_SECRET_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "API token",
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
+        ),
+    ),
+    ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("URL credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@$]+:[^\s/@${}]{4,}@", re.I)),
+)
+
+
+def secret_shapes(text: str) -> list[str]:
+    """What looks like a credential in ``text``: a known secret value of this process or a literal of a known
+    shape (private key, AWS key, API token, bearer token, password in a URL). Empty = nothing found."""
+    found = ["known secret value"] if _redact(text) != text else []
+    found += [name for name, pattern in _SECRET_SHAPES if pattern.search(text)]
+    return found
+
+
 def redact_text(text: str) -> str:
     """Masks typical secret patterns (bearer, API/AWS keys, private-key blocks,
     key=/token= assignments) in free text with `[REDACTED]`. May produce
@@ -191,16 +258,100 @@ def redact_text(text: str) -> str:
     return text
 
 
-def redact_log_tail(text: str) -> str:
-    """`redact_text` controlled via `config.ALERT_LOG_REDACTION`. Fail-safe: on
-    a redaction error the text is returned unredacted (+ warning), so
-    an alert is never lost."""
+# PII scrubbing for text that gets published (alert issues are public by default): deployment-layout
+# paths, local/self-hosted hostnames, private addresses and email addresses/usernames — the operator's
+# own identity, next to the credential shapes of `redact_text` (which stay default-deny).
+# Order matters: email runs before the IP/host patterns (they would split `user@10.0.0.7` apart), and
+# the IPv6 pattern runs before the bare-hostname heuristic (it would cut `fd12:3456:…` at the colon).
+_PII_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Email addresses / usernames — before the IP patterns, so `user@10.0.0.7` goes as a whole; the
+    # domain may also be a bare hostname (`alice@gpu01`), so the username travels no further.
+    re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9\-]+)*\b"),
+    # Hostnames under a local/self-hosted suffix (e.g. a self-hosted LLM endpoint under *.duckdns.org,
+    # Tailscale MagicDNS, router-internal names) and `localhost`. Bare hostnames without a port and
+    # without such a suffix are not recognizable as hostnames — add them via FABRIKANT_REDACT_PATTERNS.
+    re.compile(
+        r"\b(?:localhost|[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home\.arpa|ts\.net|duckdns\.org|dyndns\.org"
+        r"|no-ip\.(?:org|net)|ddns\.net|hopto\.org|sytes\.net|zapto\.org))\b",
+        re.I,
+    ),
+    # Private, loopback, link-local and CGNAT (100.64.0.0/10) IPv4 — the operator's infrastructure;
+    # public IPs are not PII here.
+    re.compile(
+        r"\b(?:10(?:\.\d{1,3}){3}|127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])"
+        r"(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})\b"
+    ),
+    # IPv6 loopback, link-local (with optional zone id) and unique-local addresses (fc00::/7 —
+    # first hextet fc00–fdff). Runs before the bare-hostname heuristic: `fd12:3456:…` would
+    # otherwise be cut apart at the first colon.
+    re.compile(r"(?i)(?:::1\b|fe80:[0-9a-f:]*(?:%\w+)?|f[cd][0-9a-f]{2}(?::[0-9a-f]*){2,}(?:%\w+)?)"),
+    # Bare hostnames used with a port (e.g. `gpu01:8080`): no suffix to match on, but a port follows.
+    # The name must contain a letter, so times and versions (`10:30`, `1.2:3`) stay.
+    re.compile(r"\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)*:\d{2,5}\b"),
+    # Absolute paths under deployment-layout roots (e.g. /data/…, /home/<user>/… — the username travels
+    # with the path), also inside URLs (`http://host:8080/home/alice`). Standard system dirs (/dev,
+    # /proc, /bin, …) are left alone: no PII value, and e.g. `/dev/null` is everywhere.
+    re.compile(r"/(?:home|root|data|mnt|opt|srv|var|etc|usr|tmp|run|media)(?:/[\w.+\-@]+)+"),
+)
+
+
+def redact_pii(text: str) -> str:
+    """Masks personally identifiable / infrastructure data in free text with `[REDACTED]`: email
+    addresses and usernames (`user@host`), absolute paths under deployment roots (``/data/…``,
+    ``/home/<user>/…`` — also inside URLs), local hostnames (``localhost``, bare names with a port
+    like ``gpu01:8080``, names under a local/self-hosted suffix like ``*.duckdns.org``, ``*.ts.net``,
+    ``*.internal``, …) and private/loopback/link-local/CGNAT addresses (IPv4 incl. ``100.64.0.0/10``,
+    IPv6 incl. unique-local ``fc00::/7``). Bare hostnames without port/suffix are not recognizable —
+    add them via ``FABRIKANT_REDACT_PATTERNS``. Complements :func:`redact_text` (credentials); used
+    before text is published (alerts)."""
+    for pat in _PII_PATTERNS:
+        text = pat.sub(REDACTED, text)
+    return text
+
+
+_extra_patterns_cache: tuple[str, tuple[re.Pattern[str], ...]] | None = None
+
+
+def _extra_patterns() -> tuple[re.Pattern[str], ...]:
+    """Operator-defined redaction patterns from ``config.REDACT_PATTERNS_ENV`` (one regex per line, or
+    ``;``-separated), compiled; an invalid pattern is skipped with a warning. Cached per raw value so
+    the env is not re-parsed (and the warning not re-emitted) on every alert."""
+    global _extra_patterns_cache
+    raw = os.environ.get(config.REDACT_PATTERNS_ENV, "")
+    if _extra_patterns_cache is not None and _extra_patterns_cache[0] == raw:
+        return _extra_patterns_cache[1]
+    patterns = []
+    for entry in re.split(r"[\n;]+", raw):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            patterns.append(re.compile(entry))
+        except re.error:
+            log.warning(t("secrets.invalid_redact_pattern", pattern=entry, env=config.REDACT_PATTERNS_ENV))
+    _extra_patterns_cache = (raw, tuple(patterns))
+    return _extra_patterns_cache[1]
+
+
+def redact_alert_text(text: str) -> str:
+    """Scrub text before it is published with an alert (issue body/title, slack, webhook): secret
+    patterns (:func:`redact_text`), long bare base64/hex tokens (:data:`_ALERT_TOKEN_RE` —
+    default-deny for token shapes no secret value list knows), PII (:func:`redact_pii`) and
+    operator patterns (``FABRIKANT_REDACT_PATTERNS``, e.g. the operator's own subdomains).
+    Controlled via ``config.ALERT_LOG_REDACTION``. Fail-safe (ADR 0026): all-or-nothing — on a
+    redaction error the original text is returned unredacted (+ warning), so an alert is never
+    lost."""
     if not config.ALERT_LOG_REDACTION:
         return text
     try:
-        return redact_text(text)
+        scrubbed = redact_text(text)
+        scrubbed = _ALERT_TOKEN_RE.sub(REDACTED, scrubbed)
+        scrubbed = redact_pii(scrubbed)
+        for pat in _extra_patterns():
+            scrubbed = pat.sub(REDACTED, scrubbed)
+        return scrubbed
     except Exception:
-        log.warning(t("secrets.log_tail_redaction_failed_alert"), exc_info=True)
+        log.warning(t("secrets.alert_text_redaction_failed"), exc_info=True)
         return text
 
 

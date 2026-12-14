@@ -3,8 +3,7 @@
 > Originally written in German; translated to English 2026-11-19 (wording only, content unchanged).
 
 **Status:** Accepted (2026-10-17); addendum 2026-11-04 (ADR 0013 stage 2):
-verdict contract extended with `acceptance`
-**Issue:** #12
+verdict contract extended with `acceptance`; references fixed 2026-12-02
 
 ## Context
 
@@ -15,6 +14,26 @@ the run semantics (no verdict in the run record, no gate behavior).
 
 Goal: an engine step that runs **before** the PR step and cleanly resets
 the run on `changes_requested`.
+
+## Overview
+
+The `review` step runs before the PR step with a different model; its verdict
+decides whether the run continues to the PR or fails.
+
+```mermaid
+flowchart LR
+    build["builder step (agent)"]
+    review["review step (different model)"]
+    check{"verdict"}
+    pr["PR step"]
+    fail["run fail (findings in step summary)"]
+
+    build --> review
+    review --> check
+    check -- "approved" --> pr
+    check -- "changes_requested" --> fail
+    check -- "unreadable output" --> fail
+```
 
 ## Decision
 

@@ -1,0 +1,13 @@
+Step namespace {{ .Release.Namespace }} of the fabrikant installation "{{ .Values.installation }}".
+
+Settings of the fabrikant server (FABRIKANT_SANDBOX=1, FABRIKANT_SANDBOX_RUNTIME=kubernetes):
+
+  FABRIKANT_K8S_NAMESPACE={{ .Release.Namespace }}
+  FABRIKANT_K8S_INSTALLATION={{ .Values.installation }}
+  FABRIKANT_K8S_PROXY_URL=http://{{ include "steps.proxyName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.egressProxy.port }}
+  FABRIKANT_K8S_GATE_IMAGE=<an image with python3, pinned by digest, e.g. the fabrikant image>
+
+A server outside the cluster cannot resolve the proxy's name: use its cluster IP instead,
+  kubectl -n {{ .Release.Namespace }} get service {{ include "steps.proxyName" . }} -o jsonpath='{.spec.clusterIP}'
+
+Check that the network plugin enforces the policies:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

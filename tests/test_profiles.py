@@ -44,7 +44,6 @@ def test_invalid_profile_names_allowed_values():
         profiles.resolve_profile("nope", env={})
 
 
-@pytest.mark.run_stores
 def test_homelab_storage_is_local_store():
     """Homelab löst auf genau die Store-Instanz auf, die die Business-Logik nutzt (ADR 0034)."""
     st = profiles.DEFAULT_REGISTRY.resolve(Profile.HOMELAB, Port.STORAGE)

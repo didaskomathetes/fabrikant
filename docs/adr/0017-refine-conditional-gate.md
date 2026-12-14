@@ -1,6 +1,6 @@
 # ADR 0017: Refine loop — human gate only for `needs approval` / `close`
 
-**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26; personal name replaced by GitHub handle 2026-11-26
+**Status:** Accepted (2026-10-19); change of 2026-10-21 accepted (2026-10-21); references fixed 2026-11-26 and 2026-12-02; personal name replaced by GitHub handle 2026-11-26
 **Deciders:** didaskomathetes
 **Change 2026-10-21:** close as a proposal with the label `close proposed`,
 criteria for `needs approval` (see §"Change 2026-10-21").
@@ -11,7 +11,7 @@ gate). The rest of ADR 0006 (steps, label semantics, close path) still applies.
 
 ADR 0006 put a static `approval: true` on `apply-label`: **every** refine run
 paused, even when the issue was already fully specified and was classified as
-`ready for development` (field finding 2026-10-19, issue #16: an issue with
+`ready for development` (field finding 2026-10-19: an issue with
 complete acceptance criteria still had to be approved).
 
 This contradicts the later line:
@@ -27,6 +27,38 @@ uncritical issues is therefore redundant.
 
 In addition, `needs approval` was manual twice over: approving only set the label
 `needs approval`, after which the human had to relabel by hand on GitHub.
+
+## Overview
+
+The refine loop pauses for a human only when the classify step yields `needs
+approval` or `close proposed`; `ready for development` flows straight into
+`develop`.
+
+```mermaid
+flowchart TD
+    classify["classify step"]
+    ready["ready for development"]
+    na["needs approval"]
+    cp["close proposed"]
+
+    classify --> ready
+    classify --> na
+    classify --> cp
+
+    ready --> labelReady["label immediately, no pause"]
+    labelReady --> develop["develop starts"]
+
+    na --> labelNA["label 'needs approval' immediately"]
+    labelNA --> gateNA["pause: human gate"]
+    gateNA -- approve --> promote["'needs approval' → 'ready for development'"]
+    promote --> develop
+    gateNA -- reject --> endNA["label stays, run ends; human decides manually"]
+
+    cp --> labelCP["label 'close proposed' + close proposal in the body"]
+    labelCP --> gateCP["pause: human gate"]
+    gateCP -- approve --> closeIssue["reasoning comment + close"]
+    gateCP -- reject --> endCP["label stays, run ends; human decides manually"]
+```
 
 ## Decision
 
@@ -100,7 +132,7 @@ classify prompt (`projects/fabrikant.fabrikant.yaml`) and are pinned by
 
 **Context:** The classify prompt named topics instead of reasons and ended with
 "when in doubt: `needs approval`" — almost every issue touching the engine was
-gated (e.g. #241, #237). A gated close was visible only in the fabrikant UI, not on
+gated. A gated close was visible only in the fabrikant UI, not on
 GitHub.
 
 **Decision:**

@@ -6,7 +6,7 @@ session registry, `Popen` (prompt via stdin, own process group), the
 only define the differences:
 
   - `name`            class attribute (backend identifier)
-  - `_cli()`          binary name for `health()`
+  - `_cli()`          binary name for `health()` (looked up where the session runs)
   - `_build_cmd()`    argv WITHOUT prompt (prompt goes via stdin)
   - `_parse(out, err, rc)` → {status, text, tokens, cost, tools}
 
@@ -15,7 +15,7 @@ A `failed` result additionally carries `exit_code` and `stderr_tail` (the last
 a crash (CLI crash banner, Python traceback) the cause is at the end.
 
 Optional hooks: `_env()` (additional process env), `_sid_prefix()`,
-`_stale_after()` (None = staleness check disabled, e.g. claude_code).
+`_stale_after()` (the step's `stale_after`; ≤ 0 disables the staleness check).
 `extra_env` (set by the agent step, e.g. the GitHub identity) overlays
 the process env of all adapters.
 
@@ -31,15 +31,18 @@ writing and discard the rest on shutdown (copilot:
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import threading
 import time
 import uuid
+from typing import TypedDict, cast
 
-from .. import procs, sandbox
+from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
+from ..execution.port import DIAGNOSTICS_MARKER, Execution, ExecutionRequest
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
+from ..failures import ENVIRONMENT_EXIT_CODES
 from ..i18n import t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
@@ -47,6 +50,45 @@ from ..tokens import TokenCounts
 # Tail of stderr carried by a `failed` result — large enough for a crash banner including
 # stack (Bun panic, Python traceback), small enough for run record and run log.
 STDERR_TAIL_CHARS = 4000
+# Tail of stdout carried alongside: on a hang/timeout the CLI's last JSONL events are
+# the evidence that used to be discarded unflushed with the drain buffer (#427).
+STDOUT_TAIL_CHARS = 4000
+# Seconds to wait for a killed process's pipes to reach EOF when refreshing the partial
+# snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
+_CANCEL_DRAIN_JOIN_S = 2.0
+TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
+# Minimum effective staleness window for backends that can be silent while working
+# (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
+SILENT_TOOL_STALE_FLOOR_S = 1800
+
+
+class PartialOutput(TypedDict, total=False):
+    """What a one-shot session has printed so far, plus liveness and execution diagnostics."""
+
+    stdout_tail: str
+    stderr_tail: str
+    idle_s: float
+    output_bytes: int
+    execution_diagnostics: str
+
+
+def _pod_diagnostics_from_stderr(err: str) -> str:
+    """The pod-diagnostics block the Kubernetes client appended to stderr, or "".
+
+    Read from the *untruncated* stderr: in the bounded `stderr_tail` the marker and
+    the status summary (OOMKilled/restartCount) can fall outside the tail when the
+    pod-log part is long, and re-querying the pod after the client deleted it would
+    only add misleading `… unavailable` lines (ADR 0081)."""
+    # The last occurrence: the client appends after the CLI's own output, which may quote the marker.
+    idx = err.rfind(DIAGNOSTICS_MARKER)
+    return err[idx + len(DIAGNOSTICS_MARKER) :].strip("\n") if idx >= 0 else ""
+
+
+def cap_tool_arg(value: object) -> object:
+    """Cap long string values of a tool argument (the trace is for orientation, not for payloads)."""
+    if isinstance(value, str) and len(value) > TOOL_ARG_MAX:
+        return value[:TOOL_ARG_MAX] + "…"
+    return value
 
 
 def csv_arg(value: object) -> str:
@@ -69,27 +111,127 @@ def _tail(text: str, limit: int = STDERR_TAIL_CHARS) -> str:
 
 
 class _PipeDrain:
-    """Reads a process's stdout/stderr in the background (`communicate()`),
-    so the CLI never blocks on a full pipe buffer."""
+    """Reads a process's stdout/stderr in the background,
+    so the CLI never blocks on a full pipe buffer.
+
+    The streams are read incrementally (one reader thread per stream) instead of
+    via `communicate()`, so a snapshot of what the process has printed *so far* —
+    tails, last-activity time, byte count — is available while it still runs: on a
+    hang or timeout that partial output is the only evidence (issue #427), and the
+    time since the last byte is the liveness signal for staleness. Processes without
+    readable `stdout`/`stderr` attributes (test fakes) fall back to `communicate()`.
+
+    Only the snapshot tails are bounded. Both streams are retained in full until the
+    session ends, deliberately: `_parse` needs the whole stdout, and the error and
+    diagnostics detection read the whole stderr (as `communicate()` did)."""
 
     def __init__(self, proc: subprocess.Popen):
-        self._result: tuple = (b"", b"")
+        self._lock = threading.Lock()
+        self._out = bytearray()
+        self._err = bytearray()
+        self._fallback: tuple = (b"", b"")
+        self._used_fallback = False
         self._error: BaseException | None = None
+        self._last_activity = time.monotonic()
+        self._output_bytes = 0
         self._thread = threading.Thread(target=self._run, args=(proc,), daemon=True)
         self._thread.start()
 
+    @property
+    def last_activity(self) -> float:
+        """`time.monotonic()` of the last byte read on either stream (spawn time until the first byte)."""
+        with self._lock:
+            return self._last_activity
+
+    @property
+    def output_bytes(self) -> int:
+        """Total bytes read on both streams so far."""
+        with self._lock:
+            return self._output_bytes
+
+    def _append(self, err: bool, chunk: bytes) -> None:
+        with self._lock:
+            (self._err if err else self._out).extend(chunk)
+            self._last_activity = time.monotonic()
+            self._output_bytes += len(chunk)
+
+    def _read_stream(self, stream, err: bool) -> None:
+        read1 = getattr(stream, "read1", stream.read)
+        try:
+            while chunk := read1(65536):
+                self._append(err, chunk)
+        except BaseException as e:  # noqa: BLE001 — re-raised by `result()`
+            # Without this the thread would die alone and truncated output would pass as complete.
+            self._error = e
+        finally:
+            # communicate() closed the pipes after EOF; do the same so the
+            # process's pipe ends are released promptly.
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
     def _run(self, proc: subprocess.Popen) -> None:
         try:
-            self._result = proc.communicate()
+            out_stream, err_stream = getattr(proc, "stdout", None), getattr(proc, "stderr", None)
+            if out_stream is None or err_stream is None:
+                self._used_fallback = True
+                self._fallback = proc.communicate()
+                out_b, err_b = self._fallback
+                if out_b:
+                    self._append(False, out_b if isinstance(out_b, bytes) else str(out_b).encode())
+                if err_b:
+                    self._append(True, err_b if isinstance(err_b, bytes) else str(err_b).encode())
+                return
+            readers = [
+                threading.Thread(target=self._read_stream, args=(out_stream, False), daemon=True),
+                threading.Thread(target=self._read_stream, args=(err_stream, True), daemon=True),
+            ]
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+            proc.wait()
         except BaseException as e:  # noqa: BLE001 — re-raise in the caller thread
             self._error = e
+
+    def snapshot(self) -> PartialOutput:
+        """Partial output so far: tails of both streams plus liveness (`idle_s`, `output_bytes`).
+
+        Safe to call while the process runs; the tails are bounded to
+        :data:`STDOUT_TAIL_CHARS`/`:data:`STDERR_TAIL_CHARS`."""
+        with self._lock:
+            # Slice the bounded tail inside the lock: copying the whole buffer on
+            # every poll would grow with the session's total output.
+            out = bytes(self._out[-STDOUT_TAIL_CHARS * 4 :])
+            err = bytes(self._err[-STDERR_TAIL_CHARS * 4 :])
+            idle_s = time.monotonic() - self._last_activity
+            total = self._output_bytes
+        return {
+            "stdout_tail": _tail(out.decode(errors="replace"), STDOUT_TAIL_CHARS),
+            "stderr_tail": _tail(err.decode(errors="replace"), STDERR_TAIL_CHARS),
+            "idle_s": round(idle_s, 1),
+            "output_bytes": total,
+        }
+
+    def stderr_text(self) -> str:
+        """The full stderr read so far (untruncated — for the pod-diagnostics marker check)."""
+        with self._lock:
+            return bytes(self._err).decode(errors="replace")
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait `timeout` s for the drain thread; True when it finished."""
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def result(self) -> tuple:
         """Waits for EOF on both streams → `(stdout, stderr)`."""
         self._thread.join()
         if self._error is not None:
             raise self._error
-        return self._result
+        if self._used_fallback:
+            return self._fallback
+        with self._lock:
+            return bytes(self._out), bytes(self._err)
 
 
 class OneShotCliBackend:
@@ -102,6 +244,8 @@ class OneShotCliBackend:
         self.model = model
         self.stale_after = stale_after
         self.extra_env: dict[str, str] = {}
+        # Egress profile of an isolated session (`sandbox.EGRESS_AGENT`; the chat copilot sets `EGRESS_CHAT`).
+        self.egress = sandbox.EGRESS_AGENT
         self._sessions: dict[str, dict] = {}
 
     # ------------------------------------------------------------------ Hooks
@@ -127,19 +271,84 @@ class OneShotCliBackend:
     def _sid_prefix(self) -> str:
         return f"{self.name}-"
 
+    # Minimum effective staleness window (s); 0 = the step's `stale_after` verbatim.
+    # Backends that can be silent while working (long tool executions, slow first
+    # token — claude_code/opencode_cli, which previously opted out entirely) raise it
+    # to :data:`SILENT_TOOL_STALE_FLOOR_S` so a merely silent-but-working session is
+    # not killed and restarted into the same long silent step.
+    _stale_after_min = 0
+
     def _stale_after(self) -> int | None:
-        return self.stale_after
+        """Byte-level staleness bound (s without output = stalled, ADR 0081); None disables it.
+
+        Every one-shot backend uses it — including opencode/claude_code (#466): a model that
+        is merely slow but keeps printing is never stale, only a silent session is, and that
+        fails `retryable` so the agent step restarts it. An operator who wants no staleness
+        check at all sets the step's `stale_after` to 0 (explicit opt-out, not a backend default);
+        a larger `stale_after` (above the longest expected silent tool/first token) extends the
+        window, and backends with `_stale_after_min` never go below that floor."""
+        if self.stale_after <= 0:
+            return None
+        return max(self.stale_after, self._stale_after_min)
+
+    def stale_window(self) -> int | None:
+        """The effective staleness window (s) `poll` applies, floor included; None when disabled."""
+        return self._stale_after()
+
+    @staticmethod
+    def _execution_diagnostics(execution: Execution | None) -> str:
+        """Best-effort execution diagnostics (pod status) captured before the execution ends.
+
+        Optional port extension (ADR 0081): runtimes that can report why their sandbox ended
+        implement `diagnostics()` on the execution; others (host, Docker) simply have none.
+        Never raises — diagnostics must not fail the step they diagnose."""
+        fn = getattr(execution, "diagnostics", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn() or "")
+        except Exception:  # noqa: BLE001 - best effort, see docstring
+            return ""
+
+    def _egress_host(self) -> str:
+        """The host the session's model calls go to, for the egress refusal hint (``403 Filtered``): "" when
+        the backend does not know one — the hint then names only the setting that controls the allowlist.
+        Adapters whose API host is not on the built-in allowlist override it."""
+        return ""
 
     # ------------------------------------------------------------- Mechanik
     def health(self) -> bool:
-        return shutil.which(self._cli()) is not None
+        return self._cli_problem() is None
 
     def diagnose(self) -> str | None:
-        cli = self._cli()
-        return None if shutil.which(cli) else t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return self._cli_problem()
 
     def unhealthy_kind(self) -> FailureKind:
-        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI not in PATH
+        return FailureKind.ENVIRONMENT  # unhealthy here means: CLI missing, or the sandbox runtime misconfigured
+
+    def health_verified(self) -> bool:
+        """Can :meth:`health` actually see the CLI? False under an isolated runtime, which takes the CLI
+        from its image and cannot look into it before a session runs: there ``health()`` is True unchecked.
+        Used by the connection test (Settings → Test) so it does not report an unchecked CLI as available."""
+        try:
+            return runtime_for(sandbox.sandbox_enabled()).has_program(self._cli()) is not None
+        except sandbox.SandboxError:
+            return True  # health() already reports this misconfiguration
+
+    def _cli_problem(self) -> str | None:
+        """Why the CLI cannot be started where the session will run, or None.
+
+        Asked through the sandbox runtime port (ADR 0075): on the host the server's PATH decides; an
+        isolated runtime takes the CLI from its image, which it cannot look into before the session runs
+        (no requirement on the server's PATH; a CLI missing there fails the session in `poll`)."""
+        cli = self._cli()
+        try:
+            runtime = runtime_for(sandbox.sandbox_enabled())
+        except sandbox.SandboxError as e:
+            return f"{self.name}: {e}"
+        if runtime.has_program(cli) is False:
+            return t("backends._oneshot.backend_cli_not_in_path", v1=self.name, cli=cli)
+        return None
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         sid = f"{self._sid_prefix()}{uuid.uuid4().hex[:12]}"
@@ -151,26 +360,28 @@ class OneShotCliBackend:
         if s["proc"] is not None:
             raise RuntimeError(t("backends._oneshot.one_shot_backend_exactly_one", v1=self.name))
         kwargs: dict = dict(
-            cwd=directory,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group — cancel() can kill the group
         )
         env = build_agent_env({**(self._env() or {}), **self.extra_env})
-        cmd = self._build_cmd()
-        if sandbox.sandbox_enabled():
-            # ADR 0054: agent command in the hardened container; worktree state goes in via git bundle,
-            # result comes back in poll() (no mount of the worktree).
-            cfg = sandbox.SandboxConfig.from_env()
-            s["sandbox"] = sandbox.prepare_exchange(session_id, directory)
-            cmd = sandbox.render_docker_cmd(cfg, session_id, cmd, s["sandbox"], env)
-        kwargs["env"] = sandbox.docker_cli_env(env) if sandbox.sandbox_enabled() else env
+        # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
+        # hardened container or pod; the worktree state goes in via git bundle and the result comes back
+        # in poll() (no mount of the worktree).
+        runtime = runtime_for(sandbox.sandbox_enabled())
+        request = ExecutionRequest(
+            session_id=session_id, cmd=tuple(self._build_cmd()), workdir=directory, env=env, egress=self.egress
+        )
+        execution = runtime.start(request)
+        kwargs.update(cwd=execution.cwd, env=execution.env)
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(execution.argv, **kwargs)
         except OSError:
-            self._discard_sandbox(s, directory)
+            execution.discard()
             raise
+        s["execution"] = execution  # poll() finishes it, cancel() discards it
+        s["isolated"] = runtime.isolated
         procs.track(proc)  # Server end terminates the group too (own session: no Ctrl+C)
         if proc.stdin is None:  # pragma: no cover — stdin=PIPE, type safety only
             raise RuntimeError(t("backends._oneshot.popen_without_stdin", v1=self.name))
@@ -198,32 +409,86 @@ class OneShotCliBackend:
         if rc is None:
             stale = self._stale_after()
             if stale is not None:
-                age = time.time() - s["started"]
-                if age > stale:
-                    if "sandbox" in s:  # stop the container, discard the exchange
+                # Liveness is byte-level (#427): idle = time since the drain last saw a
+                # byte on stdout/stderr, not the session's total age — a CLI that keeps
+                # printing (tool calls, reasoning) is alive however long it runs, a
+                # silent one is stalled however young. Without a drain (test fakes that
+                # inject a proc directly) the session age is the fallback signal.
+                drain = s.get("drain")
+                idle = (time.monotonic() - drain.last_activity) if drain else time.time() - s["started"]
+                if idle > stale:
+                    partial = drain.snapshot() if drain else self._empty_partial(idle)
+                    if s.get("isolated"):  # stop the container or pod, discard the exchange
                         self.cancel(session_id, directory)
+                        # cancel() captured the refreshed snapshot (incl. pod diagnostics) before discarding.
+                        partial = self.partial_output(session_id) or partial
                     # `retryable`: a hanging CLI is transient — a fresh
                     # session heals it (agent step retry, ADR 0035).
-                    return {
+                    res = {
                         **base,
                         "status": "failed",
                         "retryable": True,
-                        "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(age)),
+                        "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(idle)),
+                        **partial,
                     }
+                    return res
             return {**base, "status": "running", "text": ""}
         procs.untrack(proc)
         drain = s.get("drain") or _PipeDrain(proc)
         out_b, err_b = drain.result()
         out = out_b.decode(errors="replace") if isinstance(out_b, bytes) else (out_b or "")
         err = err_b.decode(errors="replace") if isinstance(err_b, bytes) else (err_b or "")
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            # Take over the container's result into the worktree — also on exit ≠ 0
-            # (like an agent on the host whose changes remain after an error).
-            error = sandbox.finish_exchange(exchange, directory)
-            if error:
-                return self._with_exit({**base, "status": "failed", "text": f"{self.name}: Sandbox — {error}"}, rc, err)
-        return self._with_exit(self._parse(out, err, rc), rc, err)
+        execution: Execution | None = s.pop("execution", None)
+        partial = drain.snapshot()
+        # Capture pod/execution diagnostics before finish() discards the sandbox (ADR 0081):
+        # after the discard the pod (OOMKilled, restarts, log) no longer exists to ask. The
+        # Kubernetes client usually already wrote them to stderr before deleting its pod —
+        # extract them from the *untruncated* stderr into the separate diagnostics key, so
+        # the status summary survives even when the bounded `stderr_tail` cuts it off; only
+        # when the client wrote none do we ask the still-live execution (a second read of a
+        # deleted pod would only add misleading `… unavailable` lines).
+        stderr_diagnostics = _pod_diagnostics_from_stderr(err)
+        if rc != 0 and (
+            diagnostics := stderr_diagnostics
+            or (self._execution_diagnostics(execution) if execution is not None else "")
+        ):
+            partial = {**partial, "execution_diagnostics": diagnostics}
+        # The diagnostics are fabrikant-added, not CLI stderr: parse without them (a
+        # prose-only exit is only recognized on empty stderr — `opencode_cli._parse`),
+        # while `_with_exit` below keeps the full stderr for `stderr_tail`.
+        parse_err = err.rsplit(DIAGNOSTICS_MARKER, 1)[0] if stderr_diagnostics else err
+        if execution is not None:
+            # Take over the execution's result into the worktree — also on exit ≠ 0 (like an agent on the
+            # host whose changes remain after an error). As before the port, a missing result is not an
+            # error of its own here: the agent's exit code and output decide.
+            try:
+                execution.finish()
+            except sandbox.SandboxError as e:
+                res = {**base, "status": "failed", "text": f"{self.name}: Sandbox — {e}", **partial}
+                if isinstance(e, sandbox.SandboxResultRejected) and e.retryable:
+                    # e.g. a history rewrite: a fresh session from the same base can heal it (ADR 0035)
+                    res["retryable"] = True
+                return self._with_exit(res, rc, err)
+        if s.get("isolated") and rc in ENVIRONMENT_EXIT_CODES:
+            # The shell in the execution could not start the CLI (`health` cannot check an isolated image).
+            text = t("backends._oneshot.cli_not_started", v1=self.name, cli=self._cli(), code=rc, var=sandbox.IMAGE_VAR)
+            failure = {
+                **base,
+                "status": "failed",
+                "text": text,
+                "failure_kind": FailureKind.ENVIRONMENT.value,
+                **partial,
+            }
+            return self._with_exit(failure, rc, err)
+        parsed = self._annotate_refusal(self._parse(out, parse_err, rc))
+        if parsed.get("status") == "failed":
+            parsed = {**parsed, **{k: v for k, v in partial.items() if v}}
+        return self._with_exit(parsed, rc, err)
+
+    @staticmethod
+    def _empty_partial(idle: float) -> PartialOutput:
+        """An empty snapshot for a session without a drain (injected fake proc)."""
+        return {"stdout_tail": "", "stderr_tail": "", "idle_s": round(float(idle), 1), "output_bytes": 0}
 
     @staticmethod
     def _with_exit(res: dict, returncode: int, err: str) -> dict:
@@ -231,6 +496,23 @@ class OneShotCliBackend:
         if res.get("status") != "failed":
             return res
         return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+
+    def _annotate_refusal(self, res: dict) -> dict:
+        """A failed result whose text shows a proxy refusal gets the hint it needs
+        (:func:`fabrikant.egress.proxy_refusal_hint`): the host (when the backend knows one,
+        :meth:`_egress_host`) and the setting that controls the allowlist of the session's egress profile
+        (:attr:`egress`) in the configured runtime. The one annotation point of every one-shot CLI — the
+        adapters keep their `_parse` plain."""
+        if res.get("status") != "failed":
+            return res
+        text = str(res.get("text") or "")
+        annotated = egress.annotate_proxy_refusal(
+            text,
+            self._egress_host(),
+            egress.profile_for(self.egress),
+            kubernetes=configured_runtime() == KUBERNETES_RUNTIME,
+        )
+        return {**res, "text": annotated} if annotated != text else res
 
     def transcript(self, session_id: str, directory: str) -> list[dict]:
         """One-shot CLIs have no retrievable dialog → empty.
@@ -240,23 +522,56 @@ class OneShotCliBackend:
         DB (message event)."""
         return []
 
+    def partial_output(self, session_id: str) -> PartialOutput:
+        """What the session printed before it ended/was cancelled (issue #427).
+
+        The drain's live snapshot when available, otherwise the snapshot `cancel()`
+        stashed. Empty dicts/strings mean the CLI printed nothing — that absence is
+        itself the evidence (a silent hang)."""
+        s = self._sessions.get(session_id)
+        if not s:
+            return {}
+        drain = s.get("drain")
+        snap: PartialOutput = (
+            drain.snapshot() if drain is not None else cast(PartialOutput, dict(s.get("partial") or {}))
+        )
+        if not snap.get("output_bytes") and s.get("partial"):
+            stored = s["partial"]
+            snap = cast(PartialOutput, {**stored, **{k: v for k, v in snap.items() if v}})
+        # Pod/execution diagnostics captured by cancel() before the discard (ADR 0081) are
+        # not part of the drain snapshot — always carry them along.
+        if stored_diag := (s.get("partial") or {}).get("execution_diagnostics"):
+            snap["execution_diagnostics"] = stored_diag
+        return snap
+
     def cancel(self, session_id: str, directory: str) -> None:
         s = self._sessions.get(session_id)
         if not s:
             return
         # First: poll() must no longer take over the result of a cancelled run.
-        exchange = s.pop("sandbox", None)
+        execution: Execution | None = s.pop("execution", None)
+        # Flush before the kill (#427): snapshot what the CLI printed so far —
+        # after the kill/discarding the buffer is gone for good.
+        drain = s.get("drain")
+        if drain is not None:
+            s["partial"] = drain.snapshot()
         proc = s["proc"]
         if proc is not None and proc.poll() is None:
             procs.kill_group(proc)
             procs.untrack(proc)
-        if exchange is not None:
-            # killpg only terminates the docker CLI — the container keeps running.
-            sandbox.stop_container(session_id)
-            sandbox.discard_exchange(exchange, directory)
-
-    @staticmethod
-    def _discard_sandbox(s: dict, directory: str) -> None:
-        exchange = s.pop("sandbox", None)
-        if exchange is not None:
-            sandbox.discard_exchange(exchange, directory)
+        if drain is not None and drain.join(timeout=_CANCEL_DRAIN_JOIN_S):
+            # EOF after the kill: refresh so bytes printed during shutdown are kept too.
+            s["partial"] = drain.snapshot()
+        # Capture pod/execution diagnostics before discard deletes the pod (ADR 0081, #466):
+        # OOMKilled/restart status is gone with it. The client may already
+        # have written them to stderr (cancel after a failed poll — the pod is gone by now):
+        # read them from the untruncated stderr (the tail can cut the marker/summary off)
+        # and only ask the still-live execution when the client wrote none.
+        full_err = drain.stderr_text() if drain is not None and callable(getattr(drain, "stderr_text", None)) else ""
+        diagnostics = _pod_diagnostics_from_stderr(full_err) or self._execution_diagnostics(execution)
+        if execution is not None:
+            # killpg only terminates the runtime's client process — the container or pod keeps running
+            # until the execution is discarded through its own runtime.
+            execution.discard()
+        if diagnostics:
+            s["partial"] = {**(s.get("partial") or {}), "execution_diagnostics": diagnostics}

@@ -1,8 +1,8 @@
 # ADR 0024: Review as a GitHub review with verdict marker, inline threads, reply lock
 
-**Status:** Accepted (2026-10-19, merge #130; proposed 2026-10-19)
+**Status:** Accepted (2026-10-19; proposed 2026-10-19); references fixed 2026-12-02
 **Deciders:** Human (approval pending)
-**Context:** PR #124 was stuck in a review loop. The PR was created by the
+**Context:** A PR was stuck in a review loop. The PR was created by the
 personal account — the same account that `review-pr` reviews with. GitHub forbids
 both approve **and** request-changes on one's own PRs
 (`Can not approve your own pull request`); ADR 0010 only solves this for
@@ -18,6 +18,32 @@ like my own answer") prevented the endless loop.
 
 Thirdly, the reviewer could only write a block of prose — concrete, line-precise
 remarks and applicable suggestions were not possible.
+
+## Overview
+
+One review per head SHA as a GitHub review object with a verdict marker,
+evaluated deterministically; `pr-reply` works through the inline threads, and
+the merge check gates on the marker and open threads.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Reviewer (review-pr)
+    participant G as GitHub
+    participant MC as merge-check
+    participant PR as pr-reply
+    participant H as Human
+
+    R->>G: post review: summary + verdict marker (head SHA), optional inline comments
+    MC->>G: evaluate: latest marker for the current head SHA
+    alt marker approved (or human APPROVED review)
+        PR->>G: answer inline comments in the thread
+        PR->>G: apply fitting suggestions, resolve thread if fully implemented
+        MC->>G: no open threads → merge
+    else changes requested, or threads stay open
+        H->>G: human decides
+    end
+```
 
 ## Decision
 

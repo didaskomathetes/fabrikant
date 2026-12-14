@@ -6,12 +6,26 @@ acceptance criteria), verify checks, approvals (+ permissions), run variables (k
 from :mod:`fabrikant.runmodel`, child tables hang off the run via foreign key (``ON DELETE
 CASCADE``).
 
-The only opaque column: ``run_events.data`` — the foreign payload of a session-log event (e.g.
-tool calls of the agent backends) as redacted JSON text, never interpreted by the store.
+Project memory (ADR 0079): ``memories`` holds every version of every memory as its own immutable row (scopes and
+tags in child tables), ``run_memory_refs`` what each run was given (no foreign key to ``memories``: an admin's hard
+delete removes the versions, the references stay).
+
+Opaque columns: ``run_events.data`` — the foreign payload of a session-log event (e.g. tool calls of the agent
+backends) as redacted JSON text, never interpreted by the store — and ``decision_requests.subject``/``context``:
+their shape is owned by the request's kind module (ADR proposal 0078, decision 2), which validates them.
 
 This module is the target definition for ``alembic`` (``target_metadata``). Every change needs
 a new revision under ``fabrikant/migrations/versions``; a test compares ``upgrade head`` with
 these tables.
+
+Run liveness (ADR 0075 stage 2): ``run_leases`` holds one heartbeat row per live run — the
+orchestrator's lease in the shared store, so a reaper on another host/process sees it (the
+host-local file lease of :mod:`fabrikant.run_lease` cannot). No foreign key to ``runs``: the
+lease is claimed before the run record exists.
+
+Run artifacts (ADR 0082, the ``database`` adapter of :mod:`fabrikant.runartifacts`): ``run_artifact_chunks`` holds a run's
+durable bytes (its checkpoint bundle) as ordered ``BLOB``/``bytea`` chunks; the run record names the store and the
+commit (``runs.checkpoint_store``/``checkpoint_sha``).
 """
 
 from __future__ import annotations
@@ -27,12 +41,22 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Table,
     Text,
 )
 
-from .runmodel import AcceptanceStatus, ApprovalReason, ApprovalStatus, FailureKind, RunStatus, StepStatus
+from .runmodel import (
+    AcceptanceStatus,
+    ApprovalReason,
+    ApprovalStatus,
+    DecisionStatus,
+    FailureKind,
+    MemoryStatus,
+    RunStatus,
+    StepStatus,
+)
 
 # Naming convention: stable constraint names (Alembic migrations, error messages in tests).
 NAMING_CONVENTION = {
@@ -106,6 +130,10 @@ runs = Table(
     Column("retry_after", Text),
     Column("retry_of", Text),
     Column("replay_of", Text),
+    Column("push_branch", Text),
+    # Durable run checkpoint (ADR 0082): the store that holds it and the commit it must carry; ''/NULL = none.
+    Column("checkpoint_store", Text),
+    Column("checkpoint_sha", Text),
     Column("golden", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),
@@ -239,6 +267,8 @@ approvals = Table(
     Column("pr", Text),
     Column("pr_title", Text),
     Column("tier", Integer),
+    # The decision request the run waits on (ADR proposal 0078, decision 6); the request holds subject and decision.
+    Column("decision_request", Text),
     CheckConstraint(in_enum("status", ApprovalStatus), name="status"),
     CheckConstraint(_nullable_in_enum("reason", ApprovalReason), name="reason"),
 )
@@ -318,6 +348,9 @@ RECORD_CHILD_TABLES = (
 
 # Named connections (ADR 0052): LLM providers and agent backends, managed in the UI.
 # ``secret`` is Fernet-encrypted (API key or server password), never plaintext.
+# ``models`` (ADR 0052 amendment 2026-12-09): a JSON list of model entries (``id`` plus optional
+# per-model pricing) served by one endpoint/credential set; ``model`` above stays the default model.
+# Stored as JSON text (like ``run_events.data``) — the default store is SQLite, which has no JSONB.
 connections = Table(
     "connections",
     metadata,
@@ -326,9 +359,158 @@ connections = Table(
     Column("driver", Text, nullable=False, server_default=""),
     Column("endpoint", Text, nullable=False, server_default=""),
     Column("model", Text, nullable=False, server_default=""),
+    Column("models", Text, nullable=False, server_default="[]"),
     Column("username", Text, nullable=False, server_default=""),
     Column("secret", Text, nullable=False, server_default=""),
     Column("is_default", Boolean, nullable=False, server_default="0"),
     Column("updated_at", Text, nullable=False, server_default=""),
     CheckConstraint("kind IN ('llm', 'agent')", name="kind_known"),
+)
+
+# Decision requests (ADR proposal 0078): every question to a human. ``subject`` (immutable after creation) and
+# ``context`` are JSON text whose shape the kind module owns; times are ISO-8601 UTC with a fixed width, so that
+# text order is time order (list order and keyset paging).
+decision_requests = Table(
+    "decision_requests",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("kind", Text, nullable=False),
+    Column("project", Text),
+    Column("source", Text, nullable=False),
+    Column("run_id", Text),
+    Column("subject", Text, nullable=False),
+    Column("context", Text, nullable=False, server_default="{}"),
+    Column("status", Text, nullable=False),
+    Column("response", Text),
+    Column("note", Text),
+    Column("result", Text),
+    Column("requested_by", Text, nullable=False),
+    Column("decided_by", Text),
+    Column("requested_at", Text, nullable=False),
+    Column("decided_at", Text),
+    Column("applied_at", Text),
+    Column("blocks", Boolean, nullable=False, server_default="0"),
+    Column("effect_started_at", Text),
+    Column("effect_owner", Text),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint(in_enum("status", DecisionStatus), name="status"),
+)
+Index("ix_decision_requests_status_order", decision_requests.c.status, decision_requests.c.requested_at)
+Index("ix_decision_requests_order", decision_requests.c.requested_at, decision_requests.c.id)
+Index("ix_decision_requests_run", decision_requests.c.run_id)
+
+
+# Project memory (ADR 0079, decision 1). Every version of a memory is its own row (``id``, ``mv_…``) and never changes
+# its content: a change inserts ``version + 1`` with ``supersedes_id`` naming the previous row, which becomes
+# ``superseded``; an expiry sets the newest row ``expired``. ``memory_id`` (``mem_…``) names the memory across its
+# versions. ``project`` NULL = a global memory. Scope bindings and tags are child rows (data, never code); the
+# request that created a version is ``request_id`` (a ``memory_change`` decision request, ADR 0078).
+memories = Table(
+    "memories",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("memory_id", Text, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("project", Text),
+    Column("kind", Text, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("body", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("valid_until", Text),
+    Column("supersedes_id", Text),
+    Column("content_hash", Text, nullable=False),
+    Column("created_by", Text, nullable=False),
+    Column("approved_by", Text, nullable=False),
+    Column("request_id", Text),
+    Column("source_run_id", Text),
+    Column("created_at", Text, nullable=False),
+    Column("expired_at", Text),
+    Column("expired_by", Text),
+    Column("expire_request_id", Text),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("memory_id <> ''", name="memory_id_not_empty"),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("title <> ''", name="title_not_empty"),
+    CheckConstraint("version >= 1", name="version_positive"),
+    CheckConstraint(in_enum("status", MemoryStatus), name="status"),
+)
+Index("ix_memories_memory_version", memories.c.memory_id, memories.c.version, unique=True)
+Index("ix_memories_project_status", memories.c.project, memories.c.status)
+Index("ix_memories_order", memories.c.created_at, memories.c.id)
+# At most one active version per memory, enforced by the database too (a partial unique index).
+Index(
+    "ix_memories_one_active",
+    memories.c.memory_id,
+    unique=True,
+    sqlite_where=memories.c.status == "active",
+    postgresql_where=memories.c.status == "active",
+)
+
+
+def _memory_fk() -> ForeignKey:
+    return ForeignKey("memories.id", ondelete="CASCADE")
+
+
+memory_scopes = Table(
+    "memory_scopes",
+    metadata,
+    Column("memory_version_id", Text, _memory_fk(), primary_key=True),
+    Column("position", Integer, primary_key=True),
+    Column("scope", Text, nullable=False),
+    Column("value", Text, nullable=False, server_default=""),
+    CheckConstraint("scope <> ''", name="scope_not_empty"),
+)
+Index("ix_memory_scopes_scope_value", memory_scopes.c.scope, memory_scopes.c.value)
+
+memory_tags = Table(
+    "memory_tags",
+    metadata,
+    Column("memory_version_id", Text, _memory_fk(), primary_key=True),
+    Column("tag", Text, primary_key=True),
+    CheckConstraint("tag <> ''", name="tag_not_empty"),
+)
+Index("ix_memory_tags_tag", memory_tags.c.tag)
+
+# What a run was given (ADR 0079, decision 6): the memory, its version and the content hash, so a replay gets the
+# same entries — or learns that an entry was deleted. Written from stage 3 (injection at run start) on.
+run_memory_refs = Table(
+    "run_memory_refs",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("memory_id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("content_hash", Text, nullable=False),
+    CheckConstraint("version >= 1", name="version_positive"),
+)
+Index("ix_run_memory_refs_memory", run_memory_refs.c.memory_id)
+
+# Run liveness lease in the store (ADR 0075 stage 2, #51): one row per live run, claimed before
+# the run record exists (hence no FK to ``runs``), renewed by the orchestrator's heartbeat
+# (``heartbeat`` = epoch seconds of the last renewal, owner = opaque per-process token).
+# A starting server/MCP process reaps a ``running`` record only when no fresh foreign row
+# (and no fresh host-local file lease) exists — several processes on one database, on
+# different hosts, must not fail each other's runs.
+run_leases = Table(
+    "run_leases",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column("project", Text, nullable=False),
+    Column("owner", Text, nullable=False),
+    Column("heartbeat", Float, nullable=False),
+    CheckConstraint("run_id <> ''", name="id_not_empty"),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("owner <> ''", name="owner_not_empty"),
+    CheckConstraint("heartbeat > 0", name="heartbeat_positive"),
+)
+
+run_artifact_chunks = Table(
+    "run_artifact_chunks",
+    metadata,
+    Column("run_id", Text, _run_fk(), primary_key=True),
+    Column("kind", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
 )

@@ -1,9 +1,9 @@
-"""Filter of a run search (issue #163, ADR 0034) — shared for JSON and SQL store.
+"""Filter of a run search (issue #163, ADR 0034).
 
-:class:`RunQuery` is the validated, backend-neutral form of the search parameters from
-:func:`fabrikant.runsearch.search_runs`. The JSON store filters in memory with it
-(:meth:`RunQuery.matches`), the SQL store translates it into an indexed ``SELECT``.
-Both sort by :func:`sort_key` descending (newest first).
+:class:`RunQuery` is the validated form of the search parameters from
+:func:`fabrikant.runsearch.search_runs`. The SQL store translates it into an indexed ``SELECT``;
+callers that filter records in memory use :meth:`RunQuery.matches`.
+Results sort by :func:`sort_key` descending (newest first).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from .i18n import t
-from .runmodel import Run
+from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus
 
 SortKey = tuple[str, str, str]
 
@@ -67,6 +67,14 @@ def sort_key(run: Run) -> SortKey:
     return (run.started, run.project, run.id)
 
 
+def status_view(run: Run) -> str:
+    """The status a run filter sees: :data:`APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot, otherwise
+    the stored status."""
+    if run.status is RunStatus.NEEDS_APPROVAL and run.approval_queued:
+        return APPROVAL_QUEUED_VIEW
+    return run.status.value
+
+
 @dataclass(frozen=True)
 class RunQuery:
     """Validated search filters. Empty fields do not filter.
@@ -82,7 +90,9 @@ class RunQuery:
     lower: datetime | None = None
     upper: datetime | None = None
     upper_exclusive: bool = False
-    statuses: frozenset[str] = frozenset()  # RunStatus values; unknown ones match nothing
+    # RunStatus values plus APPROVAL_QUEUED_VIEW; unknown ones match nothing. ``needs_approval`` = awaiting a human,
+    # ``approval_queued`` = approved and waiting for a slot (both stored as ``needs_approval``, issue #397).
+    statuses: frozenset[str] = frozenset()
     loop: str = ""
     failure_kinds: frozenset[str] = frozenset()  # FailureKind values
     after: SortKey | None = None
@@ -115,7 +125,7 @@ class RunQuery:
             return False
         if self.loop and run.loop != self.loop:
             return False
-        if self.statuses and run.status not in self.statuses:
+        if self.statuses and status_view(run) not in self.statuses:
             return False
         if self.failure_kinds and (run.failure_kind is None or run.failure_kind not in self.failure_kinds):
             return False

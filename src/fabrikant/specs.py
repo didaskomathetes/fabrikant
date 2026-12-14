@@ -14,6 +14,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,18 +28,36 @@ try:
 except ImportError:
     yaml = None
 
-from . import alerts, billing, branches, config, slack, spec_sources, specschema, webhook
-from .backends import known_backends
+from . import (
+    alerts,
+    billing,
+    branches,
+    branchprotection,
+    config,
+    filelock,
+    pushpolicy,
+    pushtarget,
+    sandbox,
+    slack,
+    spec_sources,
+    specschema,
+    webhook,
+)
+from .backends import agent_backend_name, known_backends
 from .backends._oneshot import csv_arg
+from .backends.registry import BACKEND_ENV_VAR
 from .failures import SPEC_FAILURE_KINDS
+from .gitauth import origin_url
 from .gitops import GH_TOKEN_ENV, SPEC_ENV_FILE_KEY
 from .hosting import registered_providers
 from .hosting.select import HOSTING_KEY
 from .relay.config import expand_loops as expand_relay_loops
 from .runs import LOCK_KEY_SEP
+from .sandbox import STEP_IMAGE_KEY  # by name: tests/test_spec_key_types.py resolves module constants
 from .spec_expand import expand_spec
 from .steps import extra_context
 from .steps import registry as step_registry
+from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 
 
 class SpecConflict(ValueError):
@@ -167,34 +186,19 @@ def _dump_doc(path: Path, doc: dict) -> str:
 SPEC_BACKUP_SUFFIX = ".bak"
 
 
-def save_spec(
-    name: str, update: SpecUpdate, *, base_hash: str | None = None, dry_run: bool = False, backup: bool = False
-) -> dict:
-    """Saves a :class:`SpecUpdate` into the project's spec file.
+@dataclass(frozen=True)
+class RenderedUpdate:
+    """A :class:`SpecUpdate` rendered against the spec file as it is: the file, its text and hash before, the
+    complete text after (exactly the bytes that would be written) and that text loaded and validated."""
 
-    Flow: load project (unknown → ``KeyError``, broken → ``ValueError``),
-    check optimistic lock (``base_hash`` ≠ current file hash →
-    :class:`SpecConflict`), load the original file round-trip, apply the update
-    (merge loops per loop + ``remove_loops``), check the merged spec via the
-    full :func:`load_spec` path (expand + relay + validation) on a
-    temp file in the same folder — only then write atomically
-    (``os.replace``). On validation errors the file stays untouched.
-    Returns the validated, saved spec (with corrected ``_path``).
+    path: Path
+    base_text: str
+    base_hash: str
+    text: str
+    spec: dict
 
-    ``dry_run``: run every check but leave the file untouched (proposal validation).
-    ``backup``: copy the previous file to ``<file>.bak`` before replacing it.
-    """
-    spec = load_project(name)
-    if not spec:
-        raise KeyError(_t("specs.unknown_project", name=name))
-    if spec.get("_error"):
-        raise ValueError(_t("specs.project_has_a_broken_spec", name=name, v2=spec["_error"]))
-    path = Path(spec["_path"]).resolve()
-    if base_hash is not None and spec_hash(path) != base_hash:
-        raise SpecConflict(_t("specs.spec_was_changed_externally_hash"))
-    doc = _load_doc(path)
-    if not isinstance(doc, dict):
-        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
+
+def _merge_update(doc: dict, update: SpecUpdate) -> None:
     if update.loops is not None:
         # Merge per loop (unknown keys of the existing definition
         # are kept) instead of replacing the whole section.
@@ -208,32 +212,104 @@ def save_spec(
         doc.get("loops", {}).pop(lname, None)
     for key, value in update.project_fields.items():
         doc[key] = value
+
+
+def render_update(name: str, update: SpecUpdate, *, base_hash: str | None = None) -> RenderedUpdate:
+    """Apply ``update`` to the project's spec file in memory and validate the result; nothing is written.
+
+    Unknown project → ``KeyError``, broken spec or invalid result → ``ValueError``, ``base_hash`` ≠ the file's
+    hash → :class:`SpecConflict`. The file is read once: the base text, its hash and the merge come from the same
+    bytes."""
+    spec = load_project(name)
+    if not spec:
+        raise KeyError(_t("specs.unknown_project", name=name))
+    if spec.get("_error"):
+        raise ValueError(_t("specs.project_has_a_broken_spec", name=name, v2=spec["_error"]))
+    path = Path(spec["_path"]).resolve()
+    raw = path.read_bytes()
+    current = hashlib.sha256(raw).hexdigest()
+    if base_hash is not None and current != base_hash:
+        raise SpecConflict(_t("specs.spec_was_changed_externally_hash"))
+    base_text = raw.decode("utf-8")
+    doc = json.loads(base_text) if path.suffix == ".json" else _roundtrip_yaml().load(base_text)
+    if not isinstance(doc, dict):
+        raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
+    _merge_update(doc, update)
     merged = _dump_doc(path, doc)
-    # Validation on exactly the bytes that are written (temp file in the
-    # same folder: relative paths like prompt_file resolve identically).
-    # NamedTemporaryFile (unique name) instead of a fixed <file>.tmp: two
-    # parallel PUTs must not share the temp file.
-    tmp: Path
+    saved = validate_spec_text(path, merged)
+    saved["name"] = spec["name"]
+    return RenderedUpdate(path, base_text, current, merged, saved)
+
+
+def validate_spec_text(path: Path, text: str) -> dict:
+    """Load and validate ``text`` as the spec file ``path`` (full :func:`load_spec` path: expand, relay,
+    validation) without touching ``path``: a temp file in the same folder, so relative paths such as
+    ``prompt_file`` resolve identically. Raises like :func:`load_spec`."""
+    tmp = _temp_spec(path, text)
+    try:
+        saved = load_spec(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    saved["_path"] = str(path)
+    return saved
+
+
+def _temp_spec(path: Path, text: str) -> Path:
+    # NamedTemporaryFile (unique name) instead of a fixed <file>.tmp: two parallel writers must not share it.
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as fd:
-        fd.write(merged.encode("utf-8"))
+        fd.write(text.encode("utf-8"))
         tmp = Path(fd.name)
     try:
         os.chmod(tmp, os.stat(path).st_mode)  # preserve the original file's permissions
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def write_spec_text(path: Path, text: str, *, backup: bool = False) -> dict:
+    """Write ``text`` to the spec file ``path`` atomically after validating exactly these bytes; on a validation
+    error the file stays untouched. Returns the validated spec with its new ``_hash``. The caller holds
+    :func:`spec_write_lock` if it compared the file's hash first."""
+    tmp = _temp_spec(path, text)
+    try:
         saved = load_spec(tmp)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
-    if dry_run:
-        tmp.unlink(missing_ok=True)
-        saved["_path"] = str(path)
-        saved["name"] = spec["name"]
-        return saved
     if backup:
         shutil.copy2(path, path.with_name(path.name + SPEC_BACKUP_SUFFIX))
     os.replace(tmp, path)  # atomic: no half-written spec after a crash
     saved["_path"] = str(path)
-    saved["name"] = spec["name"]  # canonical name, not derived from the temp path
     saved["_hash"] = spec_hash(path)  # new hash → basis for the next optimistic lock
+    return saved
+
+
+def spec_write_lock(path: Path) -> AbstractContextManager[None]:
+    """Exclusive lock for a compare-and-set on the spec file ``path`` across processes (the lock file lives in
+    the state directory, never beside the spec)."""
+    key = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
+    return filelock.locked(config.STATE_DIR / "spec-locks" / key)
+
+
+def save_spec(
+    name: str, update: SpecUpdate, *, base_hash: str | None = None, dry_run: bool = False, backup: bool = False
+) -> dict:
+    """Saves a :class:`SpecUpdate` into the project's spec file.
+
+    Flow: :func:`render_update` (load project, optimistic lock on ``base_hash``, round-trip merge — loops per
+    loop + ``remove_loops`` — and the full :func:`load_spec` validation on exactly the bytes that are written),
+    then an atomic write (:func:`write_spec_text`). On validation errors the file stays untouched. Returns the
+    validated, saved spec (with corrected ``_path``).
+
+    ``dry_run``: run every check but leave the file untouched (proposal validation).
+    ``backup``: copy the previous file to ``<file>.bak`` before replacing it.
+    """
+    rendered = render_update(name, update, base_hash=base_hash)
+    if dry_run:
+        return rendered.spec
+    saved = write_spec_text(rendered.path, rendered.text, backup=backup)
+    saved["name"] = rendered.spec["name"]  # canonical name, not derived from the temp path
     return saved
 
 
@@ -320,6 +396,35 @@ def _validate_worktree(lname: str, ldef: dict, steps: list) -> list[str]:
     return []
 
 
+# Step types a `lane: system` loop may use: short, no agent, no worktree, no sandbox. Descriptive (specs are
+# operator-authored): what keeps the lane light is its cap (FABRIKANT_SYSTEM_WORKERS) and the shell timeout default.
+SYSTEM_LANE_STEP_TYPES = frozenset({"shell", "http", "pr_merge", "issue", "notify", "state", "alert_route"})
+LANES = ("default", "system")
+
+
+def _validate_lane(lname: str, ldef: dict, steps: list) -> list[str]:
+    """``lane: system`` only for light, worktree-less loops (they use the bounded system lane, not the worker pool)."""
+    lane = ldef.get("lane", "default")
+    if lane not in LANES:
+        return [_t("specs.loop_lane_invalid", lname=lname, lane=lane, lanes=", ".join(LANES))]
+    if lane != "system":
+        return []
+    errs = []
+    if ldef.get("worktree", True) is not False:
+        errs.append(_t("specs.loop_lane_system_needs_no_worktree", lname=lname))
+    heavy = sorted(
+        {str(st.get("type")) for st in steps if isinstance(st, dict) and st.get("type") not in SYSTEM_LANE_STEP_TYPES}
+        | {
+            "shell (sandboxed)"
+            for st in steps
+            if isinstance(st, dict) and st.get("type") == "shell" and st.get("sandboxed")
+        }
+    )
+    if heavy:
+        errs.append(_t("specs.loop_lane_system_heavy_steps", lname=lname, steps=", ".join(heavy)))
+    return errs
+
+
 def _validate_failure_kind(st: dict, where: str) -> list[str]:
     """`failure_kind` (ADR 0035): only shell steps read it (class for exit codes ≠ 0); value from SPEC_FAILURE_KINDS."""
     if st.get("type") != "shell":
@@ -358,6 +463,18 @@ def _validate_int_field(st: dict, key: str, where: str, minimum: int) -> list[st
     return []
 
 
+def _validate_pr_review_mentions(st: dict, where: str) -> list[str]:
+    """``allowed_mentions`` (untrusted agent text): list of non-empty logins."""
+    mentions = st.get("allowed_mentions")
+    if mentions is not None and (
+        not isinstance(mentions, list) or not all(isinstance(m, str) and m.strip() for m in mentions)
+    ):
+        errs = [_t("specs.allowed_mentions_must_be_a", where=where, mentions=mentions)]
+    else:
+        errs = []
+    return errs
+
+
 def _validate_pr_review_fix(st: dict, where: str) -> list[str]:
     """pr_review-Fix-Runden: ``fix_variant`` String, ``fix_timeout``/``fix_check_timeout`` int >= 1,
     ``fix_checks`` list of non-empty strings."""
@@ -383,7 +500,8 @@ def _validate_retry_block(raw: object, where: str) -> list[str]:
     return errs
 
 
-_printed_retry_warnings: set[str] = set()
+log = logging.getLogger(__name__)
+_logged_retry_warnings: set[str] = set()
 
 
 def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
@@ -392,17 +510,18 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
     Check the effective policy (loop ``retry`` replaces the project block) against the
     cron interval: backoff value ≥ interval → error; the whole chain
     longer than the interval → warning (no spec error). Specs are reloaded on
-    every scheduler tick and request — each warning is therefore printed only
-    once per process."""
+    every scheduler tick and request — each warning is therefore logged only
+    once per process. Logged (stderr), not printed: stdout carries the
+    protocol of ``fabrikant list --json`` and ``fabrikant mcp``."""
     from .retry_chains import policy_for, validate_retry_cron
 
     policy = policy_for(spec, lname)
     errs, warns = validate_retry_cron(spec, lname, ldef, policy)
     for w in warns:
         msg = f"{spec.get('name', '?')}: {w}"
-        if msg not in _printed_retry_warnings:
-            _printed_retry_warnings.add(msg)
-            print(f"[fabrikant] {msg}")
+        if msg not in _logged_retry_warnings:
+            _logged_retry_warnings.add(msg)
+            log.warning("[fabrikant] %s", msg)
     return errs
 
 
@@ -410,7 +529,6 @@ def _validate_retry_cron(spec: dict, lname: str, ldef: dict) -> list[str]:
 IDENTITY_STEP_TYPES = frozenset({"agent", "shell"})
 
 
-log = logging.getLogger(__name__)
 _logged_identity_warnings: set[str] = set()
 
 
@@ -425,16 +543,117 @@ def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
             yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
 
 
+def _walk_spec_steps(spec: dict) -> Iterator[tuple[str, dict]]:
+    """:func:`_walk_steps` over every loop of ``spec``, located as ``loop <name> step <i>``."""
+    for lname, ldef in (spec.get("loops") or {}).items():
+        yield from _walk_steps(ldef.get("steps") if isinstance(ldef, dict) else None, f"loop {lname} step")
+
+
+@dataclass(frozen=True)
+class _ImageUse:
+    """One image name the spec uses: the spec's ``sandbox.image`` (``where`` "") or a step's ``image`` (#163)."""
+
+    name: str
+    where: str = ""
+
+    def unconfigured(self, *, error: bool) -> str:
+        """The message for a name this environment does not configure: a spec error (sandbox on) or a warning."""
+        fields = {"name": self.name, "env_var": sandbox.image_name_env_var(self.name)}
+        if self.where and error:
+            return _t("specs.step_image_not_configured", where=self.where, **fields)
+        if self.where:
+            return _t("specs.step_image_unconfigured_warning", where=self.where, **fields)
+        if error:
+            return _t("specs.sandbox_image_name_not_configured", **fields)
+        return _t("specs.sandbox_image_name_unconfigured_warning", **fields)
+
+
+def _image_uses(spec: dict) -> list[_ImageUse]:
+    """Every image name the spec uses: ``sandbox.image``, then each step's ``image`` (#163) with its location."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    project = block.get("image") if isinstance(block, dict) else None
+    uses = [_ImageUse(project.strip())] if isinstance(project, str) and project.strip() else []
+    return uses + [
+        _ImageUse(name, where) for where, st in _walk_spec_steps(spec) if (name := sandbox.step_image_name(st))
+    ]
+
+
+def _unconfigured_sandbox_images(spec: dict) -> list[_ImageUse]:
+    """The image uses of the spec (:func:`_image_uses`) this process's deployment config has no reference for.
+
+    The answer depends on the environment, not on the spec alone: where the spec is validated without the
+    deployment's ``FABRIKANT_SANDBOX_IMAGE_<NAME>`` (a developer machine, a target repository's CI) or with
+    the sandbox off, the name is unconfigured but harmless; :func:`_validate_spec` makes it an error only
+    when the sandbox is on, :func:`identity_warnings` reports it otherwise. A run still fails closed
+    (:meth:`fabrikant.sandbox.SandboxOverrides.apply`)."""
+    return [use for use in _image_uses(spec) if not sandbox.image_reference_for(use.name)]
+
+
+def _image_ignored_on_host(st: dict) -> bool:
+    """A shell step names an ``image`` but runs on the host (no ``sandboxed: true``), where no image applies."""
+    return st.get("type") == "shell" and bool(sandbox.step_image_name(st)) and st.get("sandboxed") is not True
+
+
+def _image_may_be_ignored_by_legacy_agent(st: dict) -> bool:
+    """An agent step names an ``image`` but may run its legacy ``cmd`` on the host: no backend in the step or
+    ``FABRIKANT_AGENT_BACKEND`` and no ``connection``. Only a guess at validation time: a default connection
+    can still supply the backend, so this is a warning, never an error."""
+    return (
+        st.get("type") == "agent"
+        and bool(sandbox.step_image_name(st))
+        and bool(st.get("cmd"))
+        and not agent_backend_name(st)
+        and not st.get("connection")
+    )
+
+
+def _image_ignored_by_unsandboxed_agent(st: dict) -> bool:
+    """An agent step with a backend names an ``image`` while the sandbox is off: it then runs its backend CLI on
+    the host, where no image applies (#163). The legacy-``cmd`` case has its own warning
+    (:func:`_image_may_be_ignored_by_legacy_agent`)."""
+    return (
+        st.get("type") == "agent"
+        and bool(sandbox.step_image_name(st))
+        and not sandbox.sandbox_enabled()
+        and not _image_may_be_ignored_by_legacy_agent(st)
+    )
+
+
 def identity_warnings(spec: dict) -> list[str]:
-    """Steps whose ``github_identity`` token is readable by what runs in them: agent steps and
-    ``sandboxed: true`` shell steps. A warning only, never a validation error."""
+    """Deprecated step-level ``protected`` key (protected branches are a project setting now:
+    ``protected_branches``); push branch templates with variables a trigger does not provide
+    (:func:`fabrikant.pushtarget.template_warnings`); a ``sandbox.image`` or step ``image`` name this environment
+    does not configure while the sandbox is off; a step ``image`` a host execution would ignore
+    (:func:`_host_image_warnings`). Warnings only, never validation errors.
+
+    The ``github_identity`` token-readable warning is a validation error since 0.3.0
+    (see :func:`_validate_step_common`); it is no longer listed here."""
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
+        if isinstance(ldef, dict):
+            found += pushtarget.template_warnings(lname, ldef, spec)
         steps = ldef.get("steps") if isinstance(ldef, dict) else None
         for where, st in _walk_steps(steps, f"loop {lname} step"):
-            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
-            if exposed and st.get("github_identity"):
-                found.append(_t("specs.github_identity_token_readable", where=where))
+            if "protected" in st:
+                found.append(
+                    _t("specs.step_protected_deprecated", where=where, key=branchprotection.PROTECTED_BRANCHES_KEY)
+                )
+    if not sandbox.sandbox_enabled():
+        found += [use.unconfigured(error=False) for use in _unconfigured_sandbox_images(spec)]
+    return found + _host_image_warnings(spec)
+
+
+def _host_image_warnings(spec: dict) -> list[str]:
+    """Steps whose ``image`` would be ignored because they run on the host (#163). With the sandbox on, the shell
+    case is a validation error instead (:func:`_validate_step_common`)."""
+    found: list[str] = []
+    for where, st in _walk_spec_steps(spec):
+        if _image_ignored_on_host(st) and not sandbox.sandbox_enabled():
+            found.append(_t("specs.step_image_on_host_warning", where=where))
+        if _image_may_be_ignored_by_legacy_agent(st):
+            found.append(_t("specs.step_image_legacy_agent_warning", where=where, env_var=BACKEND_ENV_VAR))
+        if _image_ignored_by_unsandboxed_agent(st):
+            found.append(_t("specs.step_image_agent_sandbox_off_warning", where=where))
     return found
 
 
@@ -450,25 +669,61 @@ def _log_identity_warnings(projects: dict[str, dict]) -> None:
                 log.warning("[fabrikant] %s", msg)
 
 
+def _is_flag_of(st: dict, key: str, step_type: str) -> bool:
+    """False if the boolean step key ``key`` is set on another step type or is not a boolean."""
+    return key not in st or (st.get("type") == step_type and isinstance(st[key], bool))
+
+
+# Keys of the replaced step-level push gate (ADR proposal 0078: project-level protected_paths/push_identity now).
+_STEP_PUSH_GATE_KEYS = ("approval_paths", "push_identity")
+
+
+# Step types whose executions run in a sandbox image, so they may name one (`image:`, #163).
+_IMAGE_STEP_TYPES = frozenset({"shell", "agent"})
+
+
 def _validate_step_common(st: dict, where: str) -> list[str]:
     """Cross-type step fields: `sandboxed` (shell only, ADR 0054) and `github_identity` (ADR 0010).
 
     Checked for every step, so a key on a step type that ignores it fails validation instead of
     being dropped silently at runtime."""
     errs = []
-    if "sandboxed" in st and (st.get("type") != "shell" or not isinstance(st["sandboxed"], bool)):
+    if not _is_flag_of(st, "sandboxed", "shell"):
         errs.append(_t("specs.sandboxed_only_for_shell", where=where))
-    if "fix_checks_sandboxed" in st and (
-        st.get("type") != "pr_review" or not isinstance(st["fix_checks_sandboxed"], bool)
-    ):
+    if not _is_flag_of(st, "fix_checks_sandboxed", "pr_review"):
         errs.append(_t("specs.fix_checks_sandboxed_only_for_pr_review", where=where))
+    if not _is_flag_of(st, "comment_only", "pr_review"):
+        errs.append(_t("specs.comment_only_only_for_pr_review", where=where))
+    # The step-level push gate of an unreleased stage-1 build: refused, so that such a spec does not push unguarded.
+    errs += [_t("specs.step_push_gate_replaced", where=where, key=k) for k in _STEP_PUSH_GATE_KEYS if k in st]
+    errs += _validate_step_image(st, where)
+    if "allow_agent_token" in st and not isinstance(st["allow_agent_token"], bool):
+        errs.append(_t("specs.allow_agent_token_must_be_bool", where=where))
     gid = st.get("github_identity")
     if gid is not None:
         if st.get("type") not in IDENTITY_STEP_TYPES:
             errs.append(_t("specs.github_identity_only_for_step_types", where=where, v2=sorted(IDENTITY_STEP_TYPES)))
         elif gid not in GH_TOKEN_ENV:
             errs.append(_t("specs.github_identity_must_be_one", where=where, v2=sorted(GH_TOKEN_ENV), gid=gid))
+        else:
+            exposed = st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True)
+            if exposed and not st.get("allow_agent_token"):
+                errs.append(_t("specs.github_identity_requires_opt_in", where=where))
     return errs
+
+
+def _validate_step_image(st: dict, where: str) -> list[str]:
+    """A step's ``image`` (#163): a non-empty name, only on shell/agent steps, and (sandbox on) not on a shell step
+    that runs on the host, where it would be ignored silently."""
+    if STEP_IMAGE_KEY not in st:
+        return []
+    if st.get("type") not in _IMAGE_STEP_TYPES:
+        return [_t("specs.step_image_wrong_step_type", where=where, types=sorted(_IMAGE_STEP_TYPES))]
+    if not sandbox.step_image_name(st):
+        return [_t("specs.step_image_not_a_name", where=where)]
+    if _image_ignored_on_host(st) and sandbox.sandbox_enabled():
+        return [_t("specs.step_image_on_host", where=where)]
+    return []
 
 
 def _validate_step_shell(st: dict, where: str, spec: dict) -> list[str]:
@@ -513,6 +768,12 @@ def _validate_step_verify(st: dict, where: str, spec: dict) -> list[str]:
             errs += extra_context.validate(chk[extra_context.KEY], cwhere, t)
         if isinstance(chk, dict):
             errs += _validate_step_common(chk, cwhere)
+            if t == "pr_review":  # nested pr_review needs repo or project github too
+                errs += _validate_step_pr_review(chk, cwhere, spec)
+            elif t == "verify":  # nested verify: validate its checks recursively
+                errs += _validate_step_verify(chk, cwhere, spec)
+            elif t == "git":  # nested git: same rules as a top-level git step (detach)
+                errs += _validate_step_git(chk, cwhere, spec)
     return errs
 
 
@@ -553,13 +814,29 @@ def _validate_step_review(st: dict, where: str, spec: dict) -> list[str]:
     return errs
 
 
+# Step types whose `repo` defaults to the project-level `github:`.
+REPO_STEP_TYPES = frozenset({"pr", "pr_review", "pr_merge", "issue", "human_gate", "escalation"})
+
+
+def with_default_repo(spec: dict, step: dict) -> dict:
+    """Step with `repo` filled from the project's `github:` when the step has none.
+
+    Recurses into the checks of a `verify` step."""
+    if step.get("type") == "verify" and isinstance(step.get("checks"), list):
+        checks = [with_default_repo(spec, c) if isinstance(c, dict) else c for c in step["checks"]]
+        return {**step, "checks": checks}
+    if step.get("type") in REPO_STEP_TYPES and not step.get("repo") and spec.get("github"):
+        return {**step, "repo": spec["github"]}
+    return step
+
+
 def _validate_step_alert_route(st: dict, where: str, spec: dict) -> list[str]:
     return alerts.validate_route_step(st, spec, where)
 
 
 def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs = []
-    if not st.get("repo"):
+    if not (st.get("repo") or spec.get("github")):
         errs.append(_t("specs.pr_review_without_repo_owner", where=where))
     if not st.get("model"):
         errs.append(_t("specs.pr_review_without_model_required", where=where))
@@ -569,6 +846,24 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
     errs += _validate_int_field(st, "max_rounds", where, 0)
     errs += _validate_int_field(st, "max_findings", where, 1)
     errs += _validate_pr_review_fix(st, where)
+    # Untrusted agent text: only these logins keep their `@mention` in the posted review.
+    errs += _validate_pr_review_mentions(st, where)
+    return errs
+
+
+def _validate_step_pr_merge(st: dict, where: str, spec: dict) -> list[str]:
+    # update_branch_checks_timeout: seconds, 0 = merge the updated head without waiting for its checks.
+    return _validate_int_field(st, UPDATE_CHECKS_TIMEOUT_KEY, where, 0)
+
+
+def _validate_step_git(st: dict, where: str, spec: dict) -> list[str]:
+    if not st.get("detach"):
+        return []
+    errs = [] if st.get("branch") else [_t("specs.git_detach_needs_branch", where=where)]
+    if st.get("commit") or st.get("push"):
+        errs.append(_t("specs.git_detach_no_commit_push", where=where))
+    if st.get("track") is False:  # detach reads the branch on origin; track: false means "not from origin"
+        errs.append(_t("specs.git_detach_needs_track", where=where))
     return errs
 
 
@@ -578,6 +873,7 @@ def _validate_step_pr_review(st: dict, where: str, spec: dict) -> list[str]:
 # e.g. `alert_route` checks the route chain across all loops).
 _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "shell": _validate_step_shell,
+    "git": _validate_step_git,
     "http": _validate_step_http,
     "llm": _validate_step_llm,
     "state": _validate_step_state,
@@ -585,6 +881,7 @@ _STEP_VALIDATORS: dict[str, Callable[[dict, str, dict], list[str]]] = {
     "agent": _validate_step_agent,
     "review": _validate_step_review,
     "pr_review": _validate_step_pr_review,
+    "pr_merge": _validate_step_pr_merge,
     alerts.STEP_TYPE: _validate_step_alert_route,
 }
 
@@ -607,6 +904,16 @@ def _validate_plugin_step(st: dict, where: str) -> list[str]:
         f"{where}: {'/'.join(str(p) for p in e.absolute_path) or '<step>'}: {e.message}"
         for e in sorted(validator.iter_errors(st), key=lambda e: list(e.absolute_path))
     ]
+
+
+def _validate_push_policy(spec: dict, *, check_root: bool) -> list[str]:
+    """`protected_paths` / `push_identity` (ADR proposal 0078, decision 8); the origin of the project root picks the
+    code host whose capability a `decide` rule needs, when `hosting:` does not name it."""
+    if spec.get(pushpolicy.PROTECTED_PATHS_KEY) is None and spec.get(pushpolicy.PUSH_IDENTITY_KEY) is None:
+        return []
+    root = spec.get("root")
+    remote = origin_url(Path(root)) if check_root and isinstance(root, str) and Path(root).is_dir() else ""
+    return pushpolicy.validate(spec, remote=remote or None)
 
 
 def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
@@ -635,9 +942,16 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
         )
     if extra_context.KEY in spec:
         errs += extra_context.validate(spec[extra_context.KEY], "projekt", allow_false=False)
+    errs += _validate_push_policy(spec, check_root=check_root)
+    errs += branchprotection.validate(spec)
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
+    # `sandbox.image` and a step's `image` name an operator-configured image (#163, ADR 0054 amendment): with
+    # the sandbox on, an unconfigured name is a spec error; with it off the image is never used, so only a warning
+    # (identity_warnings).
+    if sandbox.sandbox_enabled():
+        errs += [use.unconfigured(error=True) for use in _unconfigured_sandbox_images(spec)]
     if spec.get("retry") is not None:
         errs += _validate_retry_block(spec["retry"], "retry")
     loops = spec.get("loops")
@@ -661,6 +975,8 @@ def _validate_spec(spec: dict, *, check_root: bool = True) -> None:
                     continue
                 errs.extend(_validate_trigger(lname, i, trig, spec))
             errs += _validate_worktree(lname, ldef, steps)
+            errs += _validate_lane(lname, ldef, steps)
+            errs += pushtarget.validate_loop(lname, ldef)  # a run pushes to one branch (ADR proposal 0078)
             if "retry" in ldef:
                 errs += _validate_retry_block(ldef["retry"], f"loop {lname}.retry")
             group = ldef.get("exclusive_group")
@@ -760,6 +1076,9 @@ def _validate_trigger(lname: str, i: int, trig: dict, spec: dict) -> list[str]:
     on_start = trig.get("on_start")
     if on_start is not None and (ttype != "cron" or not isinstance(on_start, bool)):
         errs.append(_t("specs.loop_trigger_on_start_only", lname=lname, i=i, on_start=on_start))
+    forks = trig.get("forks")
+    if forks is not None and (ttype != "on_pr" or not isinstance(forks, bool)):
+        errs.append(_t("specs.loop_trigger_forks_only", lname=lname, i=i, forks=forks))
     if ttype == "on_pr":
         states = trig.get("states")
         if states is not None and (
