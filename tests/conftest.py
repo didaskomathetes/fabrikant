@@ -309,3 +309,12 @@ def agent_runtime(request, monkeypatch) -> str:
     monkeypatch.setenv(sandbox.IMAGE_VAR, image)
     monkeypatch.setenv(sandbox.NETWORK_VAR, "none")  # the stand-ins need no network
     return "docker"
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a test that is both `browser` and `perf`: no CI job can run it. The browser job runs in parallel and
+    excludes `perf` (wall-clock budgets would measure the other workers); the perf step has no Chromium.
+    This aborts every pytest run that collects such a test, whatever `-m` selects, so it shows up locally at once."""
+    both = [i.nodeid for i in items if i.get_closest_marker("browser") and i.get_closest_marker("perf")]
+    if both:
+        raise pytest.UsageError(f"a test cannot be both `browser` and `perf` (see the CI browser job): {both}")

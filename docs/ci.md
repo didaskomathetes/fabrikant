@@ -20,7 +20,8 @@ Jobs run in the repository root (no `working-directory`).
 - `postgres`: `pytest -m "not browser and not perf" -n auto --dist worksteal` against a PostgreSQL service container
   (`FABRIKANT_TEST_DB_URL`, see [development.md](development.md#run-store-in-tests)).
 - `browser`: `playwright install --with-deps chromium` (browser **and** system libraries), then
-  `pytest -m browser`. Blocking (no `continue-on-error`).
+  `pytest -m "browser and not perf" -n 4 --dist worksteal` (collection fails for a test that is
+  both `browser` and `perf`). Blocking (no `continue-on-error`).
 - `classifier`: the `llm-guard` detector with the extra `injection-llm-guard` and the real model
   (`pytest -m classifier`). torch comes from PyTorch's CPU index, the rest at the locked versions; the model (about
   0.7 GB) is cached. Elsewhere the tests are skipped unless `FABRIKANT_TEST_CLASSIFIER` is set.
