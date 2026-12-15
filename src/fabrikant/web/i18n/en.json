@@ -558,5 +558,7 @@
   "flow.excluding": "not with: {labels}",
   "flow.hint.human": "The run pauses until a person approves or answers.",
   "flow.hint.merged": "The pull request is merged.",
-  "flow.issueMemoriesHint": "Bound to an issue (scope epic) or tagged issue:<n>. They will appear on the issue in the live view."
+  "flow.issueMemoriesHint": "Bound to an issue (scope epic) or tagged issue:<n>. They will appear on the issue in the live view.",
+  "flow.fit": "Fit the map to the window",
+  "flow.externalTitle": "{item} from outside"
 }

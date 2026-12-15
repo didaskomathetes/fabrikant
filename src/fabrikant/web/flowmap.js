@@ -8,11 +8,11 @@
 // loop and selected node live in the URL, so a position can be linked and the back button works.
 
 const FLOW_ROUTE = "#/flow";
-const FLOW_LAYOUT_SPACING = 1.1;
+const FLOW_LAYOUT_SPACING = 1.0;
 const FLOW_LABEL_MAX = 2; // distinct edge labels shown before "+n"
 const FLOW_CERTAINTY_RANK = { certain: 2, possible: 1 };
 
-const flow = { route: null, project: "", data: null, error: "", seq: 0, cy: null, drawn: "" };
+const flow = { route: null, project: "", data: null, error: "", seq: 0, cy: null, drawn: "", anim: 0 };
 
 // ---- routes
 
@@ -67,6 +67,7 @@ async function openFlow(route) {
 }
 
 function closeFlow() {
+  flowStopAnimation();
   if (flow.cy) { flow.cy.destroy(); flow.cy = null; }
   flow.route = null;
   flow.drawn = "";
@@ -104,14 +105,30 @@ function flowExternalLabel(n) {
   return t("flow.externalLabel", { item: t(`flow.item.${n.item}`), labels });
 }
 
-function flowNodeLabel(n) {
+// What a node card says: a title, and a second line (what starts a loop and its memories; a trigger's schedule).
+function flowCard(n) {
   if (n.kind === "loop") {
+    const trig = n.triggers[0];
+    const start = trig ? [trigLabel(trig.type), ...(trig.labels || [])].join(" · ") + (n.triggers.length > 1 ? ` +${n.triggers.length - 1}` : "") : "";
     const mems = flowLoopMemories(n.loop).length;
-    return mems ? `${n.label}\n${t("flow.memCount", { n: mems })}` : n.label;
+    return { title: n.loop, sub: [start, mems ? t("flow.memCount", { n: mems }) : ""].filter(Boolean).join("   ") };
   }
-  if (n.kind === "entry") return [trigLabel(n.label), n.trigger.cron || n.trigger.glob || ""].filter(Boolean).join(" ");
-  if (n.kind === "external") return flowExternalLabel(n);
-  return t(`flow.node.${n.kind}`);
+  if (n.kind === "entry") return { title: trigLabel(n.label), sub: n.trigger.cron || n.trigger.glob || n.trigger.source || "" };
+  if (n.kind === "external") return { title: t("flow.externalTitle", { item: t(`flow.item.${n.item}`) }), sub: n.labels.length ? n.labels.join(" + ") : t("flow.anyLabel") };
+  return { title: t(`flow.node.${n.kind}`), sub: "" };
+}
+
+// One-line name of a node (panels, edge titles).
+function flowNodeLabel(n) {
+  return n.kind === "external" ? flowExternalLabel(n) : flowCard(n).title;
+}
+
+const FLOW_CARD = { charPx: 6.4, padPx: 26, minW: 88, maxW: 230, h1: 30, h2: 44 };
+// Cytoscape data of a card: text and a size that fits it (Cytoscape does not size nodes by their label).
+function flowCardData({ title, sub }) {
+  const longest = Math.max(title.length, sub.length * 0.85);
+  const w = Math.min(FLOW_CARD.maxW, Math.max(FLOW_CARD.minW, Math.round(longest * FLOW_CARD.charPx + FLOW_CARD.padPx)));
+  return { label: sub ? `${title}\n${sub}` : title, w, h: sub ? FLOW_CARD.h2 : FLOW_CARD.h1 };
 }
 
 // One drawn edge per (source, target, kind): the surest certainty, the distinct texts, the underlying edges.
@@ -136,15 +153,15 @@ function flowAggregate(edges) {
 // ---- elements per view
 
 function flowTopElements(data) {
-  const nodes = data.nodes.map((n) => ({ id: n.id, kind: n.kind, label: flowNodeLabel(n), mem: n.kind === "loop" ? flowLoopMemories(n.loop).length : 0 }));
+  const nodes = data.nodes.map((n) => ({ id: n.id, kind: n.kind, ...flowCardData(flowCard(n)), mem: n.kind === "loop" ? flowLoopMemories(n.loop).length : 0 }));
   return { nodes, edges: flowAggregate(data.edges) };
 }
 
 // Drill-down: the loop's steps as a chain; producing steps wired to the loops (and exits) they reach; feeders in front.
 // Positions are fixed (preset layout): the chain in one column, feeders to the left, targets to the right, each level
 // with the first step that reaches it.
-const FLOW_STEP_GAP = 62;
-const FLOW_SIDE_X = 360;
+const FLOW_STEP_GAP = 64;
+const FLOW_SIDE_X = 380;
 
 function flowLoopElements(data, loop) {
   const byId = flowNodes();
@@ -155,12 +172,13 @@ function flowLoopElements(data, loop) {
   const outgoing = data.edges.filter((e) => e.source === loopId && e.step !== null && e.kind !== "entry");
   const incoming = data.edges.filter((e) => e.target === loopId && e.source !== loopId);
   const reaching = new Set(outgoing.map((e) => e.step));
-  const nodes = [{ id: loopId, kind: "loop", label: flowNodeLabel(self), mem: flowLoopMemories(loop).length, position: { x: 0, y: 0 } }];
+  const nodes = [{ id: loopId, kind: "loop", ...flowCardData(flowCard(self)), mem: flowLoopMemories(loop).length, position: { x: 0, y: 0 } }];
   const edges = [];
   let prev = loopId;
   for (const s of self.steps) {
     const kind = s.gate ? "gstep" : reaching.has(s.index) ? "pstep" : "step";
-    nodes.push({ id: stepId(s.index), kind, label: `${s.index + 1}. ${s.name || s.type}`, position: { x: 0, y: (s.index + 1) * FLOW_STEP_GAP } });
+    const card = flowCardData({ title: `${s.index + 1}. ${s.name || s.type}`, sub: s.name && s.name !== s.type ? s.type : "" });
+    nodes.push({ id: stepId(s.index), kind, ...card, position: { x: 0, y: (s.index + 1) * FLOW_STEP_GAP } });
     edges.push({ id: `${prev}>${stepId(s.index)}`, source: prev, target: stepId(s.index), kind: "next", label: "" });
     prev = stepId(s.index);
   }
@@ -168,19 +186,19 @@ function flowLoopElements(data, loop) {
   const side = (id, x, y) => {
     if (placed.has(id) || !byId[id]) return;
     placed.add(id);
-    nodes.push({ id, kind: byId[id].kind, label: flowNodeLabel(byId[id]), mem: 0, context: true, position: { x, y } });
+    nodes.push({ id, kind: byId[id].kind, ...flowCardData(flowCard(byId[id])), mem: 0, context: true, position: { x, y } });
   };
   const usedY = new Set();
   const freeY = (y) => { while (usedY.has(y)) y += FLOW_STEP_GAP; usedY.add(y); return y; };
   // A step that starts its own loop again: the edge bends out to the left instead of running along the chain.
   const out = flowAggregate(outgoing.map((e) => ({ ...e, source: stepId(e.step) })))
-    .map((e) => (e.target === loopId ? { ...e, loopback: true } : e));
+    .map((e) => (e.target === loopId ? { ...e, loopback: true } : { ...e, taxi: "horizontal" }));
   for (const e of out) side(e.target, FLOW_SIDE_X, freeY((e.edges[0].step + 1) * FLOW_STEP_GAP));
   const feeders = flowAggregate(incoming);
   feeders.forEach((e, i) => {
     side(e.source, -FLOW_SIDE_X, i * FLOW_STEP_GAP);
   });
-  return { nodes, edges: [...edges, ...out, ...feeders], preset: true };
+  return { nodes, edges: [...edges, ...out, ...feeders.map((e) => ({ ...e, taxi: "horizontal" }))], preset: true };
 }
 
 // ---- rendering
@@ -193,6 +211,7 @@ function renderFlowShell() {
       <input id="flow-find" list="flow-loops" placeholder="${esc(t("flow.find"))}" autocomplete="off">
       <datalist id="flow-loops"></datalist>
       <button class="ghost" data-act="flow-issue-memories" id="flow-issuemem"></button>
+      <button class="ghost" data-act="flow-fit" title="${esc(t("flow.fit"))}">⤢</button>
       <button class="ghost" data-act="flow-reload" title="${esc(t("flow.reload"))}">↻</button>
     </div>
     <div class="flowlegend">
@@ -229,31 +248,91 @@ function renderFlow() {
   flowSelect(node);
 }
 
+// Cards on a dot grid: the border color says what a node is, the line what it hands on. Literal hex: Cytoscape does
+// not resolve CSS variables. Hand-off edges carry moving dashes (flowAnimate), so the direction of travel shows.
+const FLOW_COLORS = {
+  text: "#d8dee7", dim: "#9aa5b4", card: "#1b1f26", page: "#0d0f12",
+  loop: "#50b867", entry: "#9b59b6", external: "#7d8899", human: "#ffb454", merged: "#4a90d9",
+  step: "#3a4250", pstep: "#e0a030", handoff: "#56b6c2", route: "#e05561", memory: "#c792ea",
+};
+const FLOW_DASH = [7, 5];
 const FLOW_STYLE = [
-  { selector: "node", style: { "label": "data(label)", "color": "#d8dee7", "font-size": 11, "text-valign": "bottom", "text-halign": "center", "text-margin-y": 4, "text-wrap": "wrap", "text-max-width": "160px", "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 3, "width": 30, "height": 30 } },
-  { selector: 'node[kind="loop"]', style: { "background-color": "#50b867", "shape": "round-rectangle", "width": 38, "height": 38 } },
-  { selector: "node[mem > 0]", style: { "border-color": "#c792ea", "border-width": 2.5 } },
-  { selector: 'node[kind="entry"]', style: { "background-color": "#9b59b6", "shape": "diamond", "width": 22, "height": 22, "font-size": 10 } },
-  { selector: 'node[kind="external"]', style: { "background-opacity": 0, "border-color": "#7d8899", "border-width": 1.5, "border-style": "dashed", "shape": "round-rectangle", "color": "#9aa5b4", "font-size": 10 } },
-  { selector: 'node[kind="human"]', style: { "background-color": "#ffb454", "shape": "ellipse" } },
-  { selector: 'node[kind="merged"]', style: { "background-color": "#4a90d9", "shape": "ellipse" } },
-  { selector: 'node[kind="step"]', style: { "background-color": "#5a6472", "shape": "rectangle", "width": 24, "height": 24, "font-size": 10 } },
-  { selector: 'node[kind="pstep"]', style: { "background-color": "#e0a030", "shape": "rectangle", "width": 26, "height": 26, "font-size": 10 } },
-  { selector: 'node[kind="gstep"]', style: { "background-color": "#ffb454", "shape": "octagon", "width": 26, "height": 26, "font-size": 10 } },
-  { selector: "node[?context]", style: { "opacity": 0.75 } },
-  { selector: "node:selected", style: { "border-color": "#ffb454", "border-width": 3 } },
-  { selector: "edge", style: { "width": 1.6, "curve-style": "bezier", "line-color": "#56b6c2", "target-arrow-shape": "triangle", "target-arrow-color": "#56b6c2", "arrow-scale": 0.8, "label": "data(label)", "font-size": 9, "color": "#9aa5b4", "text-rotation": "autorotate", "text-background-color": "#15181d", "text-background-opacity": 0.85, "text-background-padding": 2 } },
-  { selector: 'edge[certainty="possible"]', style: { "line-style": "dashed", "opacity": 0.8 } },
-  { selector: 'edge[kind="route"]', style: { "line-color": "#e05561", "target-arrow-color": "#e05561", "line-style": "dashed" } },
-  { selector: 'edge[kind="entry"]', style: { "line-color": "#5a6472", "target-arrow-color": "#5a6472" } },
-  { selector: 'edge[kind="gate"]', style: { "line-color": "#ffb454", "target-arrow-color": "#ffb454" } },
-  { selector: 'edge[kind="merge"]', style: { "line-color": "#4a90d9", "target-arrow-color": "#4a90d9" } },
-  { selector: 'edge[kind="next"]', style: { "line-color": "#3a4250", "target-arrow-color": "#3a4250", "width": 1.2 } },
-  { selector: "edge[?loopback]", style: { "curve-style": "unbundled-bezier", "control-point-distances": [180], "control-point-weights": [0.5] } },
-  { selector: ".faded", style: { "opacity": 0.12 } },
+  { selector: "node", style: {
+    "shape": "round-rectangle", "corner-radius": 8, "width": "data(w)", "height": "data(h)",
+    "background-color": FLOW_COLORS.card, "border-width": 1.5, "border-color": FLOW_COLORS.step,
+    "label": "data(label)", "color": FLOW_COLORS.text, "font-size": 11, "font-weight": 500, "text-wrap": "wrap",
+    "text-valign": "center", "text-halign": "center", "line-height": 1.35,
+    "transition-property": "opacity, border-width, underlay-opacity", "transition-duration": 180,
+  } },
+  { selector: 'node[kind="loop"]', style: { "border-color": FLOW_COLORS.loop, "background-color": "#1a2620", "border-width": 2 } },
+  { selector: "node[mem > 0]", style: { "outline-color": FLOW_COLORS.memory, "outline-width": 1.5, "outline-offset": 3, "outline-opacity": 0.8 } },
+  { selector: 'node[kind="entry"]', style: { "border-color": FLOW_COLORS.entry, "background-color": "#221b2b", "corner-radius": 15, "font-size": 10 } },
+  { selector: 'node[kind="external"]', style: { "border-color": FLOW_COLORS.external, "border-style": "dashed", "background-opacity": 0, "color": FLOW_COLORS.dim, "font-size": 10 } },
+  { selector: 'node[kind="human"]', style: { "border-color": FLOW_COLORS.human, "background-color": "#2b2315", "corner-radius": 15 } },
+  { selector: 'node[kind="merged"]', style: { "border-color": FLOW_COLORS.merged, "background-color": "#16212d", "corner-radius": 15 } },
+  { selector: 'node[kind="step"]', style: { "font-size": 10, "color": FLOW_COLORS.dim } },
+  { selector: 'node[kind="pstep"]', style: { "border-color": FLOW_COLORS.pstep, "background-color": "#29231a", "font-size": 10 } },
+  { selector: 'node[kind="gstep"]', style: { "border-color": FLOW_COLORS.human, "background-color": "#2b2315", "font-size": 10 } },
+  { selector: "node[?context]", style: { "opacity": 0.8 } },
+  { selector: "node.hover", style: { "underlay-color": FLOW_COLORS.text, "underlay-opacity": 0.08, "underlay-padding": 6, "underlay-shape": "round-rectangle" } },
+  { selector: "node:selected", style: { "border-width": 2.5, "underlay-color": FLOW_COLORS.human, "underlay-opacity": 0.18, "underlay-padding": 8, "underlay-shape": "round-rectangle" } },
+  { selector: "edge", style: {
+    "width": 1.6, "curve-style": "round-taxi", "taxi-direction": "downward", "taxi-radius": 14, "taxi-turn": "50%",
+    "line-color": FLOW_COLORS.handoff, "target-arrow-shape": "triangle-backcurve", "target-arrow-color": FLOW_COLORS.handoff, "arrow-scale": 0.9,
+    "label": "data(label)", "font-size": 9.5, "color": FLOW_COLORS.text, "text-rotation": "none",
+    "text-background-color": FLOW_COLORS.page, "text-background-opacity": 0.92, "text-background-shape": "round-rectangle", "text-background-padding": 3,
+    "text-border-color": "#2c333d", "text-border-width": 1, "text-border-opacity": 1,
+    "transition-property": "opacity", "transition-duration": 180,
+  } },
+  { selector: 'edge[taxi="horizontal"]', style: { "taxi-direction": "horizontal" } },
+  { selector: 'edge[kind="handoff"], edge[kind="route"]', style: { "line-style": "dashed", "line-dash-pattern": FLOW_DASH } },
+  { selector: 'edge[certainty="possible"]', style: { "line-dash-pattern": [2, 5], "opacity": 0.75, "color": FLOW_COLORS.dim } },
+  { selector: 'edge[kind="route"]', style: { "line-color": FLOW_COLORS.route, "target-arrow-color": FLOW_COLORS.route } },
+  { selector: 'edge[kind="entry"]', style: { "line-color": "#4a5260", "target-arrow-color": "#4a5260", "width": 1.2 } },
+  { selector: 'edge[kind="gate"]', style: { "line-color": FLOW_COLORS.human, "target-arrow-color": FLOW_COLORS.human, "width": 1.2 } },
+  { selector: 'edge[kind="merge"]', style: { "line-color": FLOW_COLORS.merged, "target-arrow-color": FLOW_COLORS.merged, "width": 1.2 } },
+  { selector: 'edge[kind="next"]', style: { "curve-style": "straight", "line-color": "#3a4250", "target-arrow-color": "#3a4250", "width": 1.2, "arrow-scale": 0.7 } },
+  { selector: "edge[?loopback]", style: { "curve-style": "unbundled-bezier", "control-point-distances": [200], "control-point-weights": [0.5] } },
+  { selector: "edge.hover", style: { "width": 2.4, "z-index": 10 } },
+  // Overview: edges sharing a run would stack their labels; they show on hover and along the selected path.
+  { selector: "edge.quiet", style: { "text-opacity": 0 } },
+  { selector: "edge.quiet.hover, edge.quiet.lit", style: { "text-opacity": 1, "z-index": 10 } },
+  { selector: ".faded", style: { "opacity": 0.13 } },
 ];
 
+// Moving dashes along hand-off and route edges (possible ones at half speed); off when the system asks for reduced
+// motion. One loop per drawn map, stopped with it.
+const FLOW_ANIM_FRAME_MS = 40;
+function flowAnimate(cy) {
+  flowStopAnimation();
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  const sure = cy.edges('[kind="handoff"][certainty="certain"], [kind="route"]');
+  const maybe = cy.edges('[kind="handoff"][certainty="possible"]');
+  if (sure.empty() && maybe.empty()) return;
+  let offset = 0;
+  let last = 0;
+  const step = (now) => {
+    if (flow.cy !== cy) return;
+    if (now - last >= FLOW_ANIM_FRAME_MS) {
+      last = now;
+      offset = (offset + 1) % 1200;
+      cy.batch(() => {
+        sure.style("line-dash-offset", -offset);
+        maybe.style("line-dash-offset", -offset / 2);
+      });
+    }
+    flow.anim = requestAnimationFrame(step);
+  };
+  flow.anim = requestAnimationFrame(step);
+}
+
+function flowStopAnimation() {
+  if (flow.anim) cancelAnimationFrame(flow.anim);
+  flow.anim = 0;
+}
+
 function flowDraw(el, loop) {
+  flowStopAnimation();
   if (flow.cy) { flow.cy.destroy(); flow.cy = null; }
   el.innerHTML = "";
   if (!window.cytoscape) { el.innerHTML = `<div class="graphmsg err">${esc(t("graph.cytoscapeMissing"))}</div>`; return false; }
@@ -267,22 +346,29 @@ function flowDraw(el, loop) {
     elements: [
       ...els.nodes.map(({ position, ...n }) => ({ data: n, position })),
       ...els.edges.filter((e) => ids.has(e.source) && ids.has(e.target)).map((e) => ({
-        data: { id: e.id, source: e.source, target: e.target, kind: e.kind, certainty: e.certainty || "certain", label: e.label || "", loopback: !!e.loopback },
+        data: { id: e.id, source: e.source, target: e.target, kind: e.kind, certainty: e.certainty || "certain", label: e.label || "", loopback: !!e.loopback, taxi: e.taxi || "" },
       })),
     ],
     style: FLOW_STYLE,
     // Top level, top-down: entries on top, exits at the bottom; the few levels a project has fit a wide screen.
     layout: els.preset
       ? { name: "preset", padding: 24 }
-      : { name: "breadthfirst", directed: true, roots, padding: 24, spacingFactor: FLOW_LAYOUT_SPACING },
+      : { name: "breadthfirst", directed: true, roots, padding: 32, spacingFactor: FLOW_LAYOUT_SPACING, nodeDimensionsIncludeLabels: true, animate: true, animationDuration: 350, animationEasing: "ease-out-cubic" },
     minZoom: 0.2,
     maxZoom: 2.5,
+    wheelSensitivity: 0.3,
   });
   flow.cy._edgesById = Object.fromEntries(els.edges.map((e) => [e.id, e]));
+  if (!els.preset) flow.cy.edges().addClass("quiet");
   flow.cy.on("tap", "node", (ev) => flowGo({ node: ev.target.id() }));
   flow.cy.on("dbltap", 'node[kind="loop"]', (ev) => flowGo({ loop: ev.target.id().slice("loop:".length), node: "" }));
   flow.cy.on("tap", "edge", (ev) => flowShowEdge(flow.cy._edgesById[ev.target.id()]));
-  flow.cy.on("tap", (ev) => { if (ev.target === flow.cy) flowGo({ node: "" }); });
+  flow.cy.on("tap", (ev) => { if (ev.target === flow.cy) flowClosePanel(); });
+  flow.cy.on("mouseover", "node", (ev) => ev.target.union(ev.target.connectedEdges()).addClass("hover"));
+  flow.cy.on("mouseout", "node", (ev) => ev.target.union(ev.target.connectedEdges()).removeClass("hover"));
+  flow.cy.on("mouseover", "edge", (ev) => ev.target.addClass("hover"));
+  flow.cy.on("mouseout", "edge", (ev) => ev.target.removeClass("hover"));
+  flowAnimate(flow.cy);
   return true;
 }
 
@@ -290,17 +376,24 @@ function flowDraw(el, loop) {
 function flowSelect(nodeId) {
   const cy = flow.cy;
   if (!cy) return;
-  cy.elements().removeClass("faded").unselect();
+  cy.elements().removeClass("faded lit").unselect();
   const node = nodeId ? cy.getElementById(nodeId) : null;
   if (!node || node.empty()) { flowHidePanel(); return; }
   const lit = node.union(node.predecessors()).union(node.successors());
   cy.elements().not(lit).addClass("faded");
+  lit.edges().addClass("lit");
   node.select();
-  cy.animate({ center: { eles: node } }, { duration: 200 });
+  cy.animate({ center: { eles: node } }, { duration: 250, easing: "ease-out-cubic" });
   flowShowNode(nodeId);
 }
 
 // ---- focus panel
+
+// ✕, Esc or a click on the empty canvas: deselect if a node is selected (URL), else just close the panel.
+function flowClosePanel() {
+  if (flow.route?.node) flowGo({ node: "" });
+  else flowHidePanel();
+}
 
 function flowHidePanel() {
   const p = $("#flowpanel");
@@ -396,7 +489,8 @@ function onFlowClick(e) {
   const el = e.target.closest("[data-act]");
   if (!el) return;
   switch (el.dataset.act) {
-    case "flow-close": flowGo({ node: "" }); break;
+    case "flow-close": flowClosePanel(); break;
+    case "flow-fit": flow.cy?.animate({ fit: { padding: 32 } }, { duration: 300, easing: "ease-out-cubic" }); break;
     case "flow-drill": flowGo({ loop: el.dataset.loop, node: `loop:${el.dataset.loop}` }); break;
     case "flow-reload": reloadFlow(); break;
     case "flow-issue-memories": flowShowIssueMemories(); break;
@@ -419,4 +513,9 @@ function onFlowChange(e) {
   if (!flowNodes()[`loop:${loop}`]) return;
   e.target.value = "";
   flowGo({ loop: flow.route.loop ? loop : "", node: `loop:${loop}` });
+}
+
+// Esc closes the panel while the flow view is open.
+function onFlowKey(e) {
+  if (e.key === "Escape" && flow.route && !$("#flowpanel")?.classList.contains("hidden")) flowClosePanel();
 }

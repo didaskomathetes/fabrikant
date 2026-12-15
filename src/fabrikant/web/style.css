@@ -726,7 +726,12 @@ button[aria-busy="true"]::before {
 .flowlegend i { display: inline-block; width: 22px; margin-right: 6px; vertical-align: middle; border-top: 2px solid var(--run); }
 .flowlegend i.fl-possible { border-top-style: dashed; }
 .flowlegend i.fl-route { border-top: 2px dashed var(--err); }
-.flowview { position: relative; flex: 1; min-height: 480px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.flowview {
+  position: relative; flex: 1; min-height: 480px; border: 1px solid var(--line); border-radius: 10px;
+  background-color: var(--bg);
+  background-image: radial-gradient(circle, #232932 1px, transparent 1.2px);
+  background-size: 20px 20px;
+}
 .flowpanel { right: 12px; top: 12px; }
 .flowsec { margin: 10px 0; }
 .flowsec-h { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); margin-bottom: 4px; }

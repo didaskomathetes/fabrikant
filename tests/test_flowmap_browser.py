@@ -140,3 +140,19 @@ def test_flow_external_and_unknown_loop(page):
     page.goto(page.url.split("#")[0] + "#/flow/flowtest?loop=nope")
     page.wait_for_selector("#flowcanvas .graphmsg.err")
     assert "nope" in page.inner_text("#flowcanvas")
+
+
+def test_flow_panels_without_a_selected_node_close(page):
+    """Edge and issue-memory panels have no URL state: ✕ and Esc must close them anyway (regression)."""
+    page.goto(page.url.split("#")[0] + "#/flow/flowtest")
+    _wait_drawn(page)
+    edge = page.evaluate("flow.cy.edges('[kind=\"handoff\"]')[0].id()")
+    page.evaluate(f"flow.cy.getElementById('{edge}').emit('tap')")
+    page.wait_for_selector("#flowpanel:not(.hidden)")
+    page.click("#flowpanel [data-act='flow-close']")
+    page.wait_for_selector("#flowpanel.hidden", state="attached")
+    page.evaluate(f"flow.cy.getElementById('{edge}').emit('tap')")
+    page.wait_for_selector("#flowpanel:not(.hidden)")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#flowpanel.hidden", state="attached")
+    assert "node=" not in page.evaluate("location.hash")
