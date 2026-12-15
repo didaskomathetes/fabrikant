@@ -151,6 +151,29 @@ def test_usage_counts_survive_key_masking():
     assert data["usage"] == usage
 
 
+def test_step_finish_token_counts_survive_the_real_session_log():
+    """The per-model-call ``tokens`` map is counts, not a credential: emit-time key masking keeps it."""
+    from fabrikant.steps import agent
+
+    lg = _session_log("s8")
+    lg.start()
+    counts = {"input": 10, "output": 2, "cache_read": 7, "cache_write": 1}
+    usage = {"prompt_tokens": 10, "completion_tokens": 2}
+    agent._record_cost(lg, "a", usage, last={"step_finishes": [{"tokens": counts}, "junk"]})
+    [data] = _event_data("s8", "step_finish")
+    assert data == {"call": 1, "tokens": counts}
+
+
+def test_secret_dict_keys_redacted_in_tool_payloads(monkeypatch):
+    """Parsed tool-call JSON can carry a secret as a key; the emit redaction covers keys too."""
+    monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
+    lg = _session_log("s9")
+    lg.start()
+    lg.event("tool_call", step_name="a", tool={"call": {"geheim-wert-123": "v"}})
+    [data] = _event_data("s9", "tool_call")
+    assert data == {"tool": {"call": {"[REDACTED]": "v"}}}
+
+
 def test_non_json_data_is_stringified_before_redaction(monkeypatch):
     monkeypatch.setattr(secrets, "_runtime_secrets", ["geheim-wert-123"])
 

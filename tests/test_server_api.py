@@ -197,6 +197,27 @@ def test_get_run(fabrikant_url):
     assert json.loads(body)["id"] == RUN_ID
 
 
+def test_get_run_masks_secret_keys_of_run_variables(fabrikant_url):
+    """ADR 0091 stage 2: the store keeps the variables a run reads back; the API view masks secret keys."""
+    rid = "20260104T000000Z-masked"
+    put_run(
+        "uitest",
+        {
+            "id": rid,
+            "project": "uitest",
+            "loop": "t",
+            "status": "pass",
+            "vars": {"github_token": "plain-var-value", "issue_number": "7"},
+            "queued_vars": {"api_key": "plain-queued-value"},
+        },
+    )
+    status, body, _ = _get(f"{fabrikant_url}/api/run/{rid}")
+    assert status == 200
+    run = json.loads(body)
+    assert run["vars"] == {"github_token": secrets.MASKED_VALUE, "issue_number": "7"}
+    assert run["queued_vars"] == {"api_key": secrets.MASKED_VALUE}
+
+
 def test_get_run_missing(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/run/keiner")
     assert status == 404

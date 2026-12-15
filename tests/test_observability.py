@@ -14,9 +14,12 @@ from fabrikant.observability import (
     EventPipeline,
     Level,
     RunLogSink,
+    RunRecordSink,
     log_event,
+    mask_run_state,
     redact_event,
     redact_run_record,
+    run_record_event,
 )
 from fabrikant.runlog import RunLogTooLarge
 
@@ -68,6 +71,7 @@ def test_event_to_dict_carries_correlation_and_attributes():
         "session": "s1",
         "message": "done",
         "attributes": {"n": 1},
+        "state": {},
     }
 
 
@@ -125,8 +129,11 @@ def test_redact_run_record_masks_every_evidence_field(known_secret):
         "id": "r1",
         "error": f"boom {SECRET}",
         "note": 42,  # non-string evidence fields are left alone
-        "approval": {"what": SECRET, "permissions": [SECRET, 1], "nested": {"cmd": SECRET}},
-        "vars": {"issue_body": SECRET, "count": 3},
+        "worktree_cleanup_error": f"rm {SECRET}",
+        "scratch_cleanup_error": SECRET,
+        "state_merge_error": SECRET,
+        "approval": {"what": SECRET, "permissions": [SECRET, 1], "nested": {"cmd": SECRET}, "api_token": "plain"},
+        "vars": {"issue_body": SECRET, "count": 3, "github_token": "plain-var"},
         "queued_vars": "not-a-dict",
         "steps": [
             {
@@ -148,6 +155,9 @@ def test_redact_run_record_masks_every_evidence_field(known_secret):
     assert record["note"] == 42
     assert record["queued_vars"] == "not-a-dict"
     assert record["vars"]["count"] == 3
+    assert record["approval"]["api_token"] == secrets.MASKED_VALUE  # evidence: secret keys masked
+    assert record["vars"]["github_token"] == "plain-var"  # state the run reads back: keys kept
+    assert record["state_merge_error"] == "[REDACTED]"
     assert record["approval"]["permissions"][1] == 1
     assert record["steps"][1]["summary"] == "clean"
     assert record["steps"][0]["review"]["findings"][0]["text"] == "[REDACTED]"
@@ -157,3 +167,34 @@ def test_redact_run_record_leaves_structure_fields(known_secret):
     record = {"id": SECRET, "status": "done", "steps": "garbage"}
     redact_run_record(record)
     assert record == {"id": SECRET, "status": "done", "steps": "garbage"}
+
+
+def test_run_record_event_carries_evidence_and_state():
+    record = {"id": "r1", "project": "p", "status": "done", "note": "n", "vars": {"a": "1"}, "steps": ["x"]}
+    ev = run_record_event(record)
+    assert ev.kind == "run.record"
+    assert (ev.correlation.project, ev.correlation.run_id) == ("p", "r1")
+    assert ev.attributes == {"note": "n", "steps": [None]}
+    assert ev.state == {"vars": {"a": "1"}}
+
+
+def test_run_record_sink_ignores_other_kinds():
+    record = {"note": "keep"}
+    RunRecordSink(record).handle(Event("log", attributes={"note": "changed"}))
+    assert record == {"note": "keep"}
+
+
+def test_mask_run_state_masks_variable_keys_on_a_copy():
+    record = {"id": "r", "vars": {"api_token": "v", "n": 1}, "queued_vars": None}
+    view = mask_run_state(record)
+    assert view["vars"] == {"api_token": secrets.MASKED_VALUE, "n": 1}
+    assert view["queued_vars"] is None
+    assert record["vars"]["api_token"] == "v"
+
+
+def test_redact_event_redacts_secret_dict_keys_and_keeps_token_counts(known_secret):
+    attributes = {"call": {SECRET: 1}, "tokens": {"input": 1}, "token": {"v": "x"}}
+    ev = Event("x", attributes=attributes, state={SECRET: SECRET})
+    out = redact_event(ev)
+    assert out.attributes == {"call": {"[REDACTED]": 1}, "tokens": {"input": 1}, "token": secrets.MASKED_VALUE}
+    assert out.state == {"[REDACTED]": "[REDACTED]"}

@@ -321,15 +321,31 @@ def is_secret_key(key: object) -> bool:
     return bool(_SECRET_KEY_RE.search(name)) and not _NOT_SECRET_KEY_RE.match(name)
 
 
+#: The one container key of token counts (``tokens: {input, output, cache_read, ...}``, per model call).
+_TOKEN_COUNTS_KEY = "tokens"
+
+
+def _is_token_counts(key: object, value: Any) -> bool:
+    """Whether ``key: value`` is a map of token *counts* (numbers only), not a credential."""
+    return (
+        str(key).lower() == _TOKEN_COUNTS_KEY
+        and isinstance(value, dict)
+        and all(isinstance(v, int | float) and not isinstance(v, bool) for v in value.values())
+    )
+
+
 def redact_secret_keys(obj: Any) -> Any:
     """Recursively mask values of secret-looking keys (token, password, api key, ...).
 
     A matching key masks its *entire* value (any type), so a secret held as a list or
     nested dict (e.g. ``api_keys: [...]``, ``credentials: {user, pass}``) is not returned
-    verbatim.
+    verbatim. Exception: ``tokens`` holding only numbers is a token-count map and is kept.
     """
     if isinstance(obj, dict):
-        return {k: MASKED_VALUE if is_secret_key(k) else redact_secret_keys(v) for k, v in obj.items()}
+        return {
+            k: MASKED_VALUE if is_secret_key(k) and not _is_token_counts(k, v) else redact_secret_keys(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [redact_secret_keys(v) for v in obj]
     return obj

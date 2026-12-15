@@ -238,3 +238,13 @@ def test_redact_secret_keys_masks_whole_value_any_type():
     assert out["token"] == secrets.MASKED_VALUE
     assert out["name"] == "n"
     assert out["nested"] == {"ok": 1, "secret": secrets.MASKED_VALUE}
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [({"input": 1, "cache_read": 2.5}, True), ({}, True), ({"input": True}, False), ("ghp_x", False)],
+)
+def test_token_counts_map_is_not_a_secret_key(value, kept):
+    """Bare ``tokens`` holding only numbers is per-call usage (step_finish), anything else stays masked."""
+    out = secrets.redact_secret_keys({"tokens": value})["tokens"]
+    assert (out == value) is kept

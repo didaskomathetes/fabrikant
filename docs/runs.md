@@ -327,7 +327,9 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `sqlite:///$FABRIKANT_HOME/state/fabrikant.db` (WAL, `busy_timeout`, foreign keys). Tables for runs, steps,
   usage, review results (with findings and acceptance criteria), verify checks, approvals, run variables and the session log (`run_events`,
   `run_artifacts`, `run_checkpoints` — written by the session-log sink of the observability pipeline, redacted
-  once at emit, ADR 0091); the DB enforces status, required fields and foreign keys. The schema
+  once at emit, ADR 0091; the run record's evidence goes through the same redaction as a `run.record` event,
+  and `/api/run/{id}` masks secret-looking keys of `vars`/`queued_vars`, which the store keeps for the run
+  to read back); the DB enforces status, required fields and foreign keys. The schema
   migrates to `head` automatically on first access (`src/fabrikant/migrations`). Run search is an indexed
   `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on

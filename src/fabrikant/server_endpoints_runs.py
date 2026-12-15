@@ -24,6 +24,7 @@ from .decisions.runlink import waiting_on
 from .engine import start_priority_run
 from .i18n import t
 from .i18n import t as _t
+from .observability import mask_run_state
 from .runmeta import run_meta
 from .runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
 from .server_handler_base import HandlerBase
@@ -128,6 +129,7 @@ class RunEndpointsMixin(HandlerBase):
                 project = str(r.get("project") or "")
                 line = queued_resumes(load_records(project), {project: load_projects().get(project) or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
+            r = mask_run_state(r)
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:
