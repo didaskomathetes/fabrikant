@@ -30,8 +30,8 @@ neither templates nor prompts. This has costs:
 3. **Origins of a new version:** the UI, MCP and decision requests (decided by the required role, #483),
    `fabrikant spec edit` (an `$EDITOR` round trip) and `spec import`. A GitOps sync is a later origin (#476). UI and
    MCP edits name the part they change. The review of a change is the diff in the decision request.
-4. **Trust comes from who approved a version, not from its origin.** Host and `trusted` steps need an admin-approved
-   version; on Kubernetes host steps are refused.
+4. **Trust comes from who approved a version, not from its origin.** A change that adds, removes or modifies a host
+   step (open question 2) needs an admin-approved version; on Kubernetes host steps are refused.
 5. **Identity is exact.** A part's hash is sha256 of its raw bytes, normalised only for line endings and BOM; there
    is no canonical form. The bundle hash is the hash of a manifest of (part path, file mode, part hash). A run stores
    the version id, the bundle hash (identity) and the hash of the expanded spec (what actually ran), in full length.
@@ -107,15 +107,45 @@ These take effect when this ADR is accepted. The amended ADRs' texts are not cha
 
 Not decided. Each has a recommendation.
 
-1. **Local trust without Docker** (every step is a host step, and with `auth: none` the local operator is admin by
-   convention). Recommendation: treat the local approval as a record of who approved; it is a boundary only where
-   steps are isolated.
-2. **What is a "trusted step"?** Recommendation: define it in this ADR before acceptance, as the list of step
-   settings that let a step act outside its sandbox or with host credentials.
-3. **Release plan.** The 1.0.0 rework, instance ids in branch names (#487) and the registration record overlap.
-   Partly decided (2026-12-14): the sandbox-by-default flip ships in 0.4.0; specs in the database, the registration
-   record and instance ids in branch names in 1.0.0. Recommendation for the rest: one list of all breaking changes
-   with versions, and #443 is re-sequenced after the registration record.
+1. **Local trust without Docker. Decided (2026-12-15):** an approval is a check on who approved only where a step
+   cannot reach the server's state directory (database, `users.json`, key files) or its management API. That holds
+   with `FABRIKANT_SANDBOX=1` (ADR 0054: no state mount, internal network behind the egress proxy, filtered
+   environment) when fabrikant runs on the daemon's host, and with the Kubernetes runtime (ADR 0075). It also needs
+   `auth: local` or `oidc`, so the approver is a signed-in human. With host steps, or with `auth: none` (every caller
+   is an operator, ADR 0078 decision 5), the approval is a record of who approved, nothing more; a proven human
+   principal is #341. A server in a single container without a sandbox runtime is in that second group, because the
+   Docker runtime does not work from inside a container (docs/backends.md). Later: whether a sandbox runtime for
+   single-container hosting is worth building; not urgent.
+2. **What is a host step? Decided (2026-12-15):** the ADR no longer says "trusted step"; `trusted` is already a
+   different setting (`extra_context`: content treated as instruction, not as data). A **host step** is a step that
+   runs a command on the host, as the server's OS user, where it can reach the server's state, key files and the
+   credential files of every project: a `shell` step without `sandboxed: true`; an `agent` step with a legacy `cmd`
+   and no backend; a `pr_review` step with `fix_checks` and without `fix_checks_sandboxed`. Whether an `agent` step
+   is isolated depends on the deployment (`FABRIKANT_SANDBOX`), not on the spec, so it is not a host step by itself
+   (question 1). Credentials the spec hands to a step on purpose (`github_identity`, `allow_agent_token`, a
+   `connection`) are **grants**, not host access: they work inside the sandbox and are limited to their scope. They are
+   decided separately (ADR 0086, question 2). The admin requirement for a host step attaches to the **change**: a
+   version needs an admin when its diff to the previous version adds, removes or modifies a host step. An ordinary
+   edit (a prompt, a model) in a version that contains host steps stays with `operator`. With several users and
+   `auth: local` or `oidc` this is enforced by role; with one user, or where steps are not isolated, the approval
+   screen flags "adds host execution" and the approval is a record (question 1). `done_marker` is not a host setting;
+   whether it needs an admin is ADR 0086 question 2.
+3. **Release plan.** Partly decided (2026-12-14, 2026-12-15): the sandbox-by-default flip (#482) and the required
+   roles per kind and operation (#483, ADR 0086) ship in 0.4.0; specs in the database, the registration record and
+   instance ids in branch names (#487) in 1.0.0, and sealing stage 3 (ADR 0089, with its migration from the stage 1
+   hashes) in 1.0.0 at the earliest; it can be late. The roles start simple: only the existing ADR 0030 roles, `admin`
+   and `operator` (`viewer` stays read-only); no further roles (no privacy role, ADR 0089), and finer ones only when
+   a need shows. The list of what ships when is the GitHub milestones (0.4.0 exists) plus `docs/roadmap.md`, not a new
+   document; #482 and #483 still need the 0.4.0 milestone, and breaking changes are marked in the milestone.
+   Egress scopes and the proxy replacement (the egress ADR proposed in PR #539) are planned for 0.4.x, not 0.4.0
+   (decided 2026-12-15): the metrics need a client-aware proxy, but the change needs the project id (#478), a
+   credentials design (#477) and a Squid reconfigure test first. Until then the metrics PR (#540) reports egress
+   at subnet level.
+   Decided (2026-12-15): the Kubernetes orchestrator job (ADR 0075 stage 2, #114) works in 0.4.0, so the per-run spec
+   snapshot (#522) ships in 0.4.0 as an interim measure and the version tables of this ADR replace it in 1.0.0; its
+   `restore_snapshot` part carries over. #531 (pause state and branch overrides into the store) ships in 0.4.0 and is
+   unrelated to this ADR. The two migrations clash on number 0017: #522 lands first, #531 renumbers. #443 is
+   re-sequenced after the registration record.
 4. **Where do installation and user templates live** (`FABRIKANT_DATA/templates`, `<spec-folder>/templates`)?
    Recommendation: spec-folder templates become parts of the bundle; installation templates are imported as versioned
    template objects that versions pin.

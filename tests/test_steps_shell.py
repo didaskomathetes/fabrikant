@@ -611,6 +611,31 @@ def test_shell_done_marker_ignored_on_failure(tmp_path):
     assert res["ok"] is False and not res.get("done")
 
 
+# ---------------------------------------------------------------- created issues (gate sign-off)
+def test_shell_issue_marker_registers_and_leaves_output(tmp_path):
+    cmd = (
+        "echo created: a; echo '::fabrikant-issue::https://gh/o/r/issues/506'; echo '::fabrikant-issue::#7'; echo done"
+    )
+    ctx = _ctx(tmp_path)
+    res = _step_shell(ctx, {"type": "shell", "cmd": cmd}, NOOP)
+    assert res["ok"] is True
+    assert ctx["created_issues"] == "o/r#506\n#7"  # normalized (URL keeps its repo), first-seen order
+    assert "fabrikant-issue" not in res["output"] and res["summary"] == "done"
+
+
+def test_shell_issue_marker_counted_even_on_failure(tmp_path):
+    """The issue exists before a later failure: the reference still registers (like a warning on exit ≠ 0)."""
+    ctx = _ctx(tmp_path)
+    res = _step_shell(ctx, {"type": "shell", "cmd": "echo '::fabrikant-issue::#9'; exit 1"}, NOOP)
+    assert res["ok"] is False and ctx["created_issues"] == "#9"
+
+
+def test_shell_without_issue_marker_has_no_created_issues(tmp_path):
+    ctx = _ctx(tmp_path)
+    _step_shell(ctx, {"type": "shell", "cmd": "echo hi"}, NOOP)
+    assert "created_issues" not in ctx
+
+
 @pytest.mark.parametrize(("exit_code", "ok"), [(0, True), (2, False)])
 def test_shell_only_warning_output_is_summary(tmp_path, exit_code, ok):
     cmd = f"echo '::fabrikant-warning::config fehlt'; exit {exit_code}"
