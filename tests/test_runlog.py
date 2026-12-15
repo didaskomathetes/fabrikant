@@ -225,6 +225,23 @@ def test_chat_append_through_the_database_port(monkeypatch):
     assert text is not None and text.endswith("rejected\n")
 
 
+def test_chat_append_redacts_once_at_emit(monkeypatch):
+    """The rejection note is human text: a known secret never reaches the stored run log (ADR 0091)."""
+    from fabrikant import secrets
+    from fabrikant.chat import _append_run_log
+
+    secret = "chat-note-s3cr3t-xyz"
+    monkeypatch.setenv(runlog.STORE_ENV, "database")
+    secrets.register_secret(secret)
+    try:
+        _append_run_log(PROJECT, RID, f"rejected: {secret}")
+    finally:
+        secrets.unregister_secret(secret)
+    text = runlog.DatabaseRunLogStore().read_text(PROJECT, RID) or ""
+    assert secret not in text
+    assert text.endswith("rejected: [REDACTED]\n")
+
+
 def test_stream_reconnect_offset_through_the_port(log):
     put_run(PROJECT, {"id": RID, "project": PROJECT, "loop": "l", "status": "fail"})
     log.append_text(PROJECT, RID, "a\nb\nc\n")

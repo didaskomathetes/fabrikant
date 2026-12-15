@@ -48,8 +48,11 @@ per-step/backend/egress metrics of ADR 0088 exist. This ADR builds on both, it d
 
 ## Migration
 
-- **Stage 1 (this change):** event model, emit API, single redaction, the run-log sink; the engine's
-  `emit` goes through the pipeline. The run-log bytes are unchanged (`[HH:MM:SS] message`).
+- **Stage 1 (this change):** event model, emit API, single redaction, the run-log sink; every run-log
+  writer goes through the pipeline — the engine's `emit` and the chat/CLI writer of rejection lines
+  (`chat._append_run_log`, which carries human-written notes). The run-log bytes are unchanged
+  (`[HH:MM:SS] message`). Stage 1 does not finish #472: decisions 3 (except the run-log sink), 5 and
+  6 are delivered in stages 2 and 3, tracked as follow-ups of #472.
 - **Stage 2:** session log and run-record evidence (#471 stores its evidence once, as structured
   step fields, and renders run-log lines from it).
 - **Stage 3:** Prometheus live counters and the alert tail as sinks; process logging setup (#18);
