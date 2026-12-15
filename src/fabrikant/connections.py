@@ -65,7 +65,7 @@ class Source(StrEnum):
 
 def valid_model_id(model_id: str) -> bool:
     """A model id is usable when it is non-empty and printable (no newline or other control
-    character) — it is sent to the provider and persisted line-based (``state/active_llm``)."""
+    character) — it is sent to the provider and shown/persisted as one line (``active_llm`` in the store)."""
     return bool(model_id) and model_id.isprintable()
 
 

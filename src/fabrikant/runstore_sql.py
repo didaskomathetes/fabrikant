@@ -74,9 +74,11 @@ from .i18n import t as _t
 from .runmodel import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, FailureKind, Run, RunStatus
 from .runquery import UTC_SORT_FORMAT, RunQuery, utc_sort_text
 from .runschema import (
+    ACTIVE_LLM_ROW_ID,
     RECORD_CHILD_TABLES,
     VarScope,
     VarType,
+    active_llm,
     approval_permissions,
     approvals,
     branch_overrides,
@@ -100,6 +102,7 @@ from .runschema import (
     verify_checks,
 )
 from .runstore import (
+    ActiveLlm,
     BaseRunStore,
     LoadFailure,
     LoadReport,
@@ -980,6 +983,25 @@ class SqlRunStore(BaseRunStore):
         with self.write_tx() as conn:
             result = conn.execute(delete(branch_overrides).where(branch_overrides.c.project == project))
             return result.rowcount > 0
+
+    # ------------------------------------------------------------ Active LLM (ADR 0052)
+    def active_llm(self) -> ActiveLlm | None:
+        with self.read_tx() as conn:
+            row = conn.execute(select(active_llm.c.provider, active_llm.c.model)).first()
+        return ActiveLlm(row.provider, row.model) if row else None
+
+    def active_llm_put(self, choice: ActiveLlm, *, if_absent: bool = False) -> bool:
+        with self.write_tx() as conn:
+            # Atomic upsert (as in :meth:`branch_override_put`): concurrent instances cannot race the PK.
+            dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            stmt = dialect_insert(active_llm).values(id=ACTIVE_LLM_ROW_ID, provider=choice.provider, model=choice.model)
+            if if_absent:
+                stmt = stmt.on_conflict_do_nothing(index_elements=[active_llm.c.id])
+            else:
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[active_llm.c.id], set_={"provider": choice.provider, "model": choice.model}
+                )
+            return conn.execute(stmt.returning(active_llm.c.id)).first() is not None
 
     # ------------------------------------------------------------ Run artifacts (ADR 0082)
     # The ``database`` adapter of :mod:`fabrikant.runartifacts`: one artifact = ordered chunks of one run and kind.

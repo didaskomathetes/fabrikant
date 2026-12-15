@@ -39,6 +39,10 @@ audit trail of every change (who, when, from, to, until). Replaces ``state/run-s
 Branch overrides (ADR 0004, in the store since the remaining-state migration): ``branch_overrides`` holds at most
 one row per project (the runtime target branch laid over the spec). Replaces ``state/branch-overrides.json``;
 the legacy file is imported once by :mod:`fabrikant.branches`.
+
+Active LLM (ADR 0052, in the store since the remaining-state migration): ``active_llm`` holds at most one row
+(``id = 1``: provider + model picked in the UI). Replaces ``state/active_llm``; the legacy file is imported once
+by :mod:`fabrikant.llm`.
 """
 
 from __future__ import annotations
@@ -558,6 +562,21 @@ branch_overrides = Table(
     Column("branch", Text, nullable=False),
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint("branch <> ''", name="branch_not_empty"),
+)
+
+#: Primary key of the single ``active_llm`` row.
+ACTIVE_LLM_ROW_ID = 1
+
+# Active LLM choice (ADR 0052; moved from state/active_llm into the store): at most one row, the provider and
+# model picked at runtime (``model = ''`` = the provider's default). No row = the configured default applies.
+active_llm = Table(
+    "active_llm",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),
+    Column("provider", Text, nullable=False),
+    Column("model", Text, nullable=False, server_default=""),
+    CheckConstraint(f"id = {ACTIVE_LLM_ROW_ID}", name="singleton"),
+    CheckConstraint("provider <> ''", name="provider_not_empty"),
 )
 
 # Spec snapshot per run (ADR 0075 stage 2): the run's expanded spec + referenced files as canonical JSON
