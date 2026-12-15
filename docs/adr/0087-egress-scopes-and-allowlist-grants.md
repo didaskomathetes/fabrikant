@@ -1,11 +1,13 @@
 # ADR 0087: Egress requirements, scopes, per-run credentials and approved allowlist additions (amends ADR 0051)
 
-**Status:** Proposed (2026-12-14)
+**Status:** Accepted (2026-12-15; planned for 0.4.x; the open questions below are still undecided, and the
+proxy choice stands only if the reconfigure test of question 3 passes)
 **Relates to:** issue #484; ADR 0051 (egress default-deny), ADR 0054 (sandbox), ADR 0075 (Kubernetes), ADR 0078
 (decision requests); issues #142, #173, #431, #443, #477, #478, #483, #485, #494, #516
 **Would amend (on acceptance):** ADR 0051
-**Depends on:** the project id (#478) and the per-operation roles (#483), each proposed in its own ADR; credentials
-design (#477)
+**Depends on:** the project id (#478) and the per-operation roles (ADR 0086, #483); credentials design (#477)
+**Release:** 0.4.x, after its dependencies; not 0.4.0 (ADR 0085, open question 3). Roles are `admin` and `operator`
+only (ADR 0086 decision 7); adding a host needs an admin (decision 4), the other operations are ADR 0086 question 1.
 
 ## Context
 
@@ -14,7 +16,9 @@ proxy, clients admitted by subnet, no notion of which project or run a request c
 extra host opens it for every project. Keying entries on the project name would not help: a spec controls its name,
 so a renamed or re-created project could inherit entries. A spec has no `egress:` key today; #431 had proposed one,
 which would let whoever writes a spec grant itself access. The filter is a file, which ADR 0078 and ADR 0075 do not
-treat as durable state.
+treat as durable state. **The metrics need it too:** Tinyproxy identifies a client only by its
+subnet, so egress requests and bytes cannot be broken down by run or project (#284); the metrics PR (#540) reports
+them per host only, and its egress part is reworked when the new proxy's log format and per-run credentials exist.
 
 ## Decision
 
