@@ -13,6 +13,7 @@ import yaml
 
 from . import branches, pause
 from .chat import wake_decided_runs
+from .flowmap import build_flow_map
 from .i18n import t
 from .i18n import t as _t
 from .server_handler_base import HandlerBase
@@ -75,6 +76,14 @@ class ProjectEndpointsMixin(HandlerBase):
         repo = spec.get("repo") or {}
         b = branches.list_branches(spec["root"]) if repo else []
         self._json({"branches": b, "current": repo.get("branch", "-")})
+
+    def _get_flow(self, name: str) -> None:
+        """GET /api/projects/<name>/flow — the flow map of the expanded spec (ADR 0092)."""
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        self._json(build_flow_map(spec).to_dict())
 
     def _get_template_params(self, tname: str) -> None:
         """GET /api/templates/<name>/params[?project=]"""

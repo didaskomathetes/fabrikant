@@ -41,6 +41,10 @@ After `pip install` of the package (same environment as fabrikant), `type: greet
 schema or `needs_worktree`), `ok`, `failed`, `FailureKind`, `substitute`. Plugins cannot override built-in
 step types, and a plugin that fails to import is logged and skipped.
 
+A step that creates, labels, closes or merges issues/PRs can declare it for the [flow map](flow-map.md):
+`register_step("ticket", handler, flow_effects=lambda step: [FlowEffect(Kind.ISSUE, Action.CREATE, Labels.of(step["labels"]))])`
+(types from `fabrikant.flowmap`). Without it the step is invisible on the map.
+
 ## Custom hosting providers
 
 A package adds a code host by subclassing `fabrikant.hosting.BaseProvider` and exposing a factory

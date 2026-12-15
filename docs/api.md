@@ -23,6 +23,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/projects/<name>/spec.yaml` | GET | — | viewer | The spec file as it is on disk (YAML) |
 | `/api/templates/<name>/params?project=` | GET | — | viewer | Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence |
 | `/api/projects/<name>/branches` | GET | — | viewer | Available branches + current branch (ADR 0004) |
+| `/api/projects/<name>/flow` | GET | — | viewer | Flow map: how issues/PRs travel between the loops (ADR 0092) |
 | `/api/projects/<name>/branch` | POST | `{"branch"}` | admin | Switch the target branch (override, ADR 0004) |
 | `/api/projects/<name>/state` | POST | `{"state","loop"?,"until"?}` | operator | Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019) |
 | `/api/runs?project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=` | GET | — | viewer | Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or `cursor`, the history search: free text (run ID, loop, trigger, status, note, step summaries; not the log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` (ADR 0034, 0035) |

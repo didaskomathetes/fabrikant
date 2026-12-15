@@ -34,6 +34,7 @@ EXPECTED_ACCESS = {
         "GET /api/projects/<name>/spec.yaml",
         "GET /api/templates/<name>/params",
         "GET /api/projects/<name>/branches",
+        "GET /api/projects/<name>/flow",
         "GET /api/runs",
         "GET /api/run/<id>",
         "GET /api/run/<id>/log",

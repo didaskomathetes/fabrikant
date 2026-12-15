@@ -298,6 +298,7 @@ ROUTES: tuple[Route, ...] = (
         query="project=",
     ),
     Route("GET", f"{_PROJECT}/branches", _H._get_branches, "Available branches + current branch (ADR 0004)"),
+    Route("GET", f"{_PROJECT}/flow", _H._get_flow, "Flow map: how issues/PRs travel between the loops (ADR 0092)"),
     Route(
         "POST",
         f"{_PROJECT}/branch",
