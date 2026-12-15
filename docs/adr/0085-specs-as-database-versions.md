@@ -30,8 +30,8 @@ neither templates nor prompts. This has costs:
 3. **Origins of a new version:** the UI, MCP and decision requests (decided by the required role, #483),
    `fabrikant spec edit` (an `$EDITOR` round trip) and `spec import`. A GitOps sync is a later origin (#476). UI and
    MCP edits name the part they change. The review of a change is the diff in the decision request.
-4. **Trust comes from who approved a version, not from its origin.** Host and `trusted` steps need an admin-approved
-   version; on Kubernetes host steps are refused.
+4. **Trust comes from who approved a version, not from its origin.** A change that adds, removes or modifies a host
+   step (open question 2) needs an admin-approved version; on Kubernetes host steps are refused.
 5. **Identity is exact.** A part's hash is sha256 of its raw bytes, normalised only for line endings and BOM; there
    is no canonical form. The bundle hash is the hash of a manifest of (part path, file mode, part hash). A run stores
    the version id, the bundle hash (identity) and the hash of the expanded spec (what actually ran), in full length.
@@ -116,8 +116,18 @@ Not decided. Each has a recommendation.
    principal is #341. A server in a single container without a sandbox runtime is in that second group, because the
    Docker runtime does not work from inside a container (docs/backends.md). Later: whether a sandbox runtime for
    single-container hosting is worth building; not urgent.
-2. **What is a "trusted step"?** Recommendation: define it in this ADR before acceptance, as the list of step
-   settings that let a step act outside its sandbox or with host credentials.
+2. **What is a host step? Decided (2026-12-15):** the ADR no longer says "trusted step"; `trusted` is already a
+   different setting (`extra_context`: content treated as instruction, not as data). A **host step** is a step that
+   runs a command on the host or holds a host credential: a `shell` step without `sandboxed: true`; an `agent` step
+   with a legacy `cmd` and no backend; a `pr_review` step with `fix_checks` and without `fix_checks_sandboxed`; and any
+   step with `github_identity` (with `allow_agent_token` where the step is sandboxed or an agent). Whether an `agent`
+   step is isolated depends on the deployment (`FABRIKANT_SANDBOX`), not on the spec, so it is not a host step by
+   itself (question 1). The admin requirement attaches to the **change**: a version needs an admin when its diff to
+   the previous version adds, removes or modifies a host step or one of these settings. An ordinary edit (a prompt,
+   a model) in a version that contains host steps stays with `operator`. With several users and `auth: local` or
+   `oidc` this is enforced by role; with one user, or where steps are not isolated, the approval screen flags
+   "adds host execution" and the approval is a record (question 1). `done_marker` is not a host setting; whether it
+   needs an admin is ADR 0086 question 2.
 3. **Release plan.** The 1.0.0 rework, instance ids in branch names (#487) and the registration record overlap.
    Partly decided (2026-12-14): the sandbox-by-default flip ships in 0.4.0; specs in the database, the registration
    record and instance ids in branch names in 1.0.0. Recommendation for the rest: one list of all breaking changes

@@ -27,8 +27,8 @@ creating or archiving a project, sealing a memory. Follow-up designs also began 
    can opt out; the warning is shown once and stays visible in `doctor`.
 5. **Response type** is approve/reject (ADR 0078: a rejection needs a note), or a choice where the operation asks for
    one. `project_change archive` asks what happens to running runs: finish, finish without push, or cancel.
-6. **A request with several requirements takes the strictest role.** A spec version with host or `trusted` steps
-   needs an admin, whatever the operation.
+6. **A request with several requirements takes the strictest role.** A spec change whose diff adds, removes or modifies a host
+   step (ADR 0085, question 2) needs an admin, whatever the operation.
 7. **Wording:** "`operator` role" means the ADR 0030 role; "the operator" means the person who installed fabrikant.
 
 ## Operations
@@ -39,7 +39,7 @@ ADR 0030: "operator" means `operator` or above.
 
 | kind, operation | role | quorum | sources | response |
 |---|---|---|---|---|
-| `spec_change` with host or `trusted` steps | admin | one | any | approve/reject |
+| `spec_change` that changes a host step | admin | one | any | approve/reject |
 | `spec_change` changing repository binding or credential paths | admin (open) | one | any | approve/reject |
 | `spec_change`, other | operator (open) | one | any | approve/reject |
 | `project_change create` | admin | one | any | approve/reject |
@@ -92,7 +92,7 @@ Not decided. Each has a recommendation.
    for every `egress_change` operation (`reactivate` widens access) and for `erase` (`unseal` is decided: admin);
    `operator` for
    ordinary `spec_change` and `memory_change` operations.
-2. **Which `spec_change` fields need admin** beyond host and `trusted` steps? Recommendation: repository binding
+2. **Which `spec_change` fields need admin** beyond host steps (decided in ADR 0085, question 2)? `done_marker` is one candidate, since it can end a run and skip later gates. Recommendation: repository binding
    (`root`, `github`/`hosting`), credential paths (`github_env_file`), and creating or removing a project's only
    spec.
 3. **Sources of `seal` and `unseal`. Decided (2026-12-14):** `unseal` from UI and CLI only. `seal` also from agents,
